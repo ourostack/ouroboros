@@ -198,16 +198,56 @@ pub(super) fn status_process(root: &Path, json: bool) -> (i32, String) {
     if json {
         cmd.arg("--json");
     }
-    let start = std::time::Instant::now();
-    let out = cmd.output().unwrap();
-    let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-    // Allow a slow CI process launch, but never one SQLite busy timeout (5 s).
+    status_process_samples(|| {
+        let start = Instant::now();
+        let out = cmd.output().unwrap();
+        let elapsed = start.elapsed();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        (elapsed, (out.status.code().unwrap(), text))
+    })
+}
+
+fn status_process_samples(mut launch: impl FnMut() -> (Duration, (i32, String))) -> (i32, String) {
+    let (mut fastest, reply) = launch();
+    // #5119, 2026-12-29: at most three launches filter a measured 4.47 s
+    // scheduling outlier; a repeatable SQLite busy timeout (5 s) must still fail.
+    for _ in 1..3 {
+        if fastest.as_secs() < 4 {
+            break;
+        }
+        fastest = fastest.min(launch().0);
+    }
+    assert!(fastest.as_secs() < 4, "{fastest:?}: {}", reply.1);
+    reply
+}
+
+#[test]
+fn status_launch_jitter_does_not_hide_the_first_reply_or_a_sqlite_wait() {
+    let mut calls = 0;
+    let reply = status_process_samples(|| {
+        calls += 1;
+        if calls == 1 {
+            (
+                Duration::from_millis(4470),
+                (EXIT_REFUSED, "original response".into()),
+            )
+        } else {
+            let elapsed = if calls == 2 {
+                Duration::from_millis(4470)
+            } else {
+                Duration::from_secs(3)
+            };
+            (elapsed, (EXIT_DONE, "later response".into()))
+        }
+    });
+    assert_eq!(calls, 3);
+    assert_eq!(reply, (EXIT_REFUSED, "original response".into()));
     assert!(
-        start.elapsed().as_secs() < 4,
-        "{:?}: {text}",
-        start.elapsed()
+        std::panic::catch_unwind(|| {
+            status_process_samples(|| (Duration::from_secs(5), (EXIT_DONE, "locked".into())))
+        })
+        .is_err()
     );
-    (out.status.code().unwrap(), text)
 }
 
 #[test]
@@ -271,7 +311,21 @@ fn status_is_starting_while_preparing_the_desk() {
 }
 
 #[test]
+#[ignore = "subprocess fixture holding the real startup lock until its parent closes stdin"]
+fn status_startup_lock_fixture() {
+    use std::io::BufRead;
+
+    let mut input = std::io::stdin().lock();
+    let mut root = String::new();
+    input.read_line(&mut root).unwrap();
+    let _starting = ouro_daemon::control_api::Startup::begin(Path::new(root.trim_end())).unwrap();
+    input.read_line(&mut String::new()).unwrap();
+}
+
+#[test]
 fn status_during_startup_uses_the_live_startup_lock_not_a_leftover_file() {
+    use std::io::Write;
+
     struct Startup(std::process::Child);
     impl Drop for Startup {
         fn drop(&mut self) {
@@ -297,23 +351,35 @@ fn status_during_startup_uses_the_live_startup_lock_not_a_leftover_file() {
                 "token": "test", "agent": "synthetic", "started_at_ms": 1})
         .to_string(),
     );
-    // Hold a real synthetic startup before the control API can answer.
+    // Hold the real startup guard without a separate SQLite-open budget expiring underneath it.
     let mut startup = Startup(
-        Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
-            .args(["up", "--foreground", "--synthetic", "--bundle"])
-            .arg(&root)
-            .env("HOME", dir.path())
-            .env("USERPROFILE", dir.path())
-            .stdin(Stdio::null())
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::status_startup_lock_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdin(Stdio::piped())
             .spawn()
             .unwrap(),
     );
+    writeln!(startup.0.stdin.as_mut().unwrap(), "{}", root.display()).unwrap();
     let start = std::time::Instant::now();
     while !root.join("state/daemon.starting.owner").exists() {
         assert!(startup.0.try_wait().unwrap().is_none());
-        assert!(start.elapsed().as_secs() < 4);
+        // #5119: healthy process startup gets ten seconds, not the status lock-wait guard.
+        assert!(start.elapsed().as_secs() < 10);
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    let owner = std::fs::read(root.join("state/daemon.starting.owner")).unwrap();
+    // #5119: exceed the accepted 4.47 s + 4.47 s + 3 s sampling case without expiring startup.
+    std::thread::sleep(Duration::from_secs(12));
+    assert!(startup.0.try_wait().unwrap().is_none());
+    assert_eq!(
+        std::fs::read(root.join("state/daemon.starting.owner")).unwrap(),
+        owner
+    );
     let (exit, text) = status_process(&root, false);
     assert_eq!(exit, EXIT_DONE, "{text}");
     assert!(text.contains("daemon is starting"), "{text}");
@@ -2277,6 +2343,13 @@ mod first_up {
         let up = m.cli("up");
         assert_eq!(up["data"]["already_running"], false, "{up}");
         assert!(up.to_string().contains("gh auth login"), "{up}");
+        // `hatch` passes this on.
+        let startup = if cfg!(target_os = "macos") {
+            "Installed a LaunchAgent for the next login."
+        } else {
+            "systemd starts ouro-v2-daemon-Ada.service when Linux starts."
+        };
+        assert_eq!(up["data"]["startup"], startup, "{up}");
         assert!(!h.join("copy.git").exists());
         if cfg!(target_os = "macos") {
             let file = h.join("Library/LaunchAgents/bot.ouro.v2.Ada.plist");
@@ -2536,9 +2609,10 @@ mod first_up {
         write(h, file, "a job for another agent");
         let up = m.cli("up");
         assert_eq!(up["data"]["already_running"], true);
+        // `hatch` passes this on.
+        let startup = up["data"]["startup"].as_str().unwrap();
         assert!(
-            up.to_string()
-                .contains("Couldn't confirm automatic startup"),
+            startup.starts_with("Couldn't confirm automatic startup"),
             "{up}"
         );
         assert_eq!(
@@ -2840,4 +2914,157 @@ fn a_daemon_frozen_with_sigstop_is_brought_back_by_its_minder() {
     assert_eq!(mind(), "", "a daemon stopped on purpose stays stopped");
     assert!(ouro_daemon::read_descriptor(&root).is_none_or(|d| d.pid == back.pid));
     assert!(!ouro(&["status", "--bundle", b, "--json"]).contains("\"daemon_running\":true"));
+}
+
+/// The red to turn green in ourostack/ouroboros#4124: a throwaway agent got a setting its daemon
+/// can't start with, and stayed cut off. The minder now puts the old setting back with the daemon
+/// dead, and the agent answers. `launchctl`, `plutil` and `systemctl` are stand-ins, first on
+/// PATH, so no job of this machine is touched.
+#[cfg(unix)]
+#[test]
+fn the_undo_runs_with_the_daemon_dead() {
+    use std::os::unix::fs::PermissionsExt;
+    // A Mac's own temporary folder makes the daemon's socket path longer than macOS allows.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let root = bundle(&home.join("AgentBundles"), "synthetic");
+    let b = root.to_str().unwrap().to_owned();
+    let exe = env!("CARGO_BIN_EXE_ouro-v2");
+    let loaded = home.join("loaded").display().to_string();
+    for (name, text) in [
+        (
+            "launchctl",
+            format!(
+                "case \"$1 $2\" in\n\
+                 print\\ */bot.*.minder) [ -f '{loaded}' ];;\n\
+                 print\\ */bot.*) exit 1;;\n\
+                 bootout*) rm -f '{loaded}';;\n\
+                 bootstrap*) touch '{loaded}';;\n\
+                 esac"
+            ),
+        ),
+        (
+            "plutil",
+            "case \"$2\" in json) exec cat \"$5\";; xml1) exec cp \"$5\" \"$4\";; esac".into(),
+        ),
+        (
+            "systemctl",
+            "unit=\"$HOME/.config/systemd/user/$5\"\n\
+             case \"$*\" in\n\
+             *is-enabled*) exit 1;;\n\
+             *FragmentPath*) [ ! -f \"$unit\" ] || echo \"$unit\";;\n\
+             esac"
+                .into(),
+        ),
+    ] {
+        let rel = format!("bin/{name}");
+        write(&home, &rel, &format!("#!/bin/sh\n{text}\n"));
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(home.join(rel), mode).unwrap();
+    }
+    let path = format!("{}/bin:{}", home.display(), std::env::var("PATH").unwrap());
+    let ouro = {
+        let (home, root) = (home.clone(), root.clone());
+        move |args: &[&str]| {
+            let out = Command::new(exe)
+                .args(args)
+                .args(["--bundle", &b])
+                .current_dir(&root)
+                .env("HOME", &home)
+                .env("PATH", &path)
+                .env_remove("OURO_AGENT_HOME")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            format!("{}{}", text(&out.stdout), text(&out.stderr))
+        }
+    };
+    /// Stops the daemon the test leaves running.
+    struct Cleanup<F: Fn(&[&str]) -> String>(F);
+    impl<F: Fn(&[&str]) -> String> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)(&["down"]);
+        }
+    }
+    let kept = Cleanup(ouro);
+    let ouro = &kept.0;
+    ouro(&["migrate-arc"]);
+    let up = ouro(&["up", "--json"]);
+    assert!(up.contains("\"ok\":true"), "{up}");
+    let before = ouro_daemon::read_descriptor(&root).unwrap();
+
+    let saved = root.join("state/agent.json.saved");
+    std::fs::copy(root.join("agent.json"), saved).unwrap();
+    let set = ouro(&[
+        "undo-later",
+        "cp state/agent.json.saved agent.json",
+        "--what",
+        "a new setting",
+    ]);
+    assert!(set.starts_with("Undo 1 is set."), "{set}");
+    assert!(!set.contains("won't start or restart"), "{set}");
+    assert_eq!(ouro(&["mind"]), "", "it isn't due yet");
+    write(&root, "agent.json", "{\"name\":");
+    let pid = before.pid.to_string();
+    Command::new("kill").arg(&pid).status().unwrap();
+    let running = || {
+        let mut alive = Command::new("kill");
+        let alive = alive.args(["-0", &pid]).stderr(Stdio::null());
+        alive.status().unwrap().success()
+    };
+    for _ in 0..200 {
+        if !running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!running(), "the daemon goes when it is told to");
+    let up = ouro(&["up", "--json"]);
+    assert!(!up.contains("\"ok\":true"), "{up}");
+    assert_eq!(
+        ouro(&["mind"]),
+        "",
+        "it isn't due yet, and the agent is cut off"
+    );
+
+    // The due time moved back is the five minutes going by.
+    let state = root.join("state/undo.json");
+    let mut undos: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    undos["undos"][0]["due_ms"] = undos["undos"][0]["armed_ms"].clone();
+    std::fs::write(&state, undos.to_string()).unwrap();
+    let said = ouro(&["mind"]);
+    assert!(said.contains("so it was undone (undo 1)"), "{said}");
+    assert!(said.contains("a new one answers now"), "{said}");
+    let back = ouro_daemon::read_descriptor(&root).unwrap();
+    assert_ne!(back.pid, before.pid);
+    let client = ouro_daemon::ControlClient::from_descriptor(&back);
+    assert!(client.health().is_ok());
+    let late = ouro(&["undo-later", "keep"]);
+    assert!(late.contains("\"a new setting\" was undone at"), "{late}");
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    let told = store.list_scheduled_tasks().unwrap();
+    assert!(
+        told.iter()
+            .any(|t| t.prompt.contains("\"a new setting\"") && t.prompt.contains("undone at")),
+        "{told:?}"
+    );
+
+    std::fs::write(&state, "{").unwrap();
+    let broken = ouro(&["mind", "--json"]);
+    assert!(broken.contains("undo_failed"), "{broken}");
+
+    // Nothing looks at an agent kept elsewhere, so no undo is promised for one.
+    let elsewhere = bundle(&home.join("elsewhere"), "synthetic");
+    let out = Command::new(exe)
+        .args(["undo-later", "true", "--what", "x", "--bundle"])
+        .arg(&elsewhere)
+        .env("HOME", &home)
+        .env_remove("OURO_AGENT_HOME")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("only an agent kept in"), "{said}");
+    assert!(!elsewhere.join("state/undo.json").exists());
 }

@@ -356,7 +356,8 @@ fn mcp_client_resilient_startup_records_diagnostics_without_crashing_healthy_ser
     ];
 
     let mcp = McpClientTools::from_entries(&root, entries, Vec::new(), creds, redactor)
-        .with_timeout(Duration::from_secs(3));
+        // #5119, 2026-12-29: a healthy child gets time to start beside the hanging one.
+        .with_timeout(Duration::from_secs(20));
 
     let descs = mcp.descriptors();
     assert!(

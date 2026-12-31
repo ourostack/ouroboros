@@ -26,6 +26,55 @@ static NEXT: LazyLock<Regex> =
 /// Programs that only search for or record the words.
 const ONLY_MENTION: [&str; 5] = ["grep", "egrep", "rg", "git", "gh"];
 
+/// Programs that only say the words, while nothing in the command could run what they say.
+const ONLY_SAY: [&str; 2] = ["echo", "printf"];
+
+/// A function named like one of those, whose body does run.
+#[allow(clippy::expect_used)]
+static DEFINES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\S+\s*\(\s*\)").expect("a valid pattern"));
+
+/// A pipe, a variable or a substitution, which could run what [`ONLY_SAY`] says.
+#[allow(clippy::expect_used)]
+static COULD_RUN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[$`|]|[<>]\(").expect("a valid pattern"));
+
+/// `cat` writing a here-document to a file, up to the first line of its text. With its end word in quotes, the shell reads
+/// nothing in that text.
+#[allow(clippy::expect_used)]
+static WRITES_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    let end = r#"<<[ \t]*(?:'(\w+)'|"(\w+)")"#;
+    let file = r"[ \t]+>>?[ \t]*[\w./~-]+";
+    Regex::new(&format!(
+        r"(?:^|[;&|\n])[ \t]*cat(?:{file}[ \t]+{end}|[ \t]+{end}{file})[ \t]*\n"
+    ))
+    .expect("a valid pattern")
+});
+
+/// `command` without the text it only writes to files. What it can't tell apart stays in.
+fn without_written_text(command: &str) -> String {
+    let mut kept = String::new();
+    let mut rest = command;
+    while let Some(found) = WRITES_TEXT.captures(rest) {
+        let Some(start) = found.get(0) else { break };
+        // Any of these could mean the shell doesn't read this `cat` as a command.
+        if rest[..start.start()].contains(['\'', '"', '\\', '<', '#', '`']) {
+            break;
+        }
+        let end = (1..found.len()).find_map(|i| found.get(i));
+        let text = &rest[start.end()..];
+        let mut read = 0;
+        let ends = text.split_inclusive('\n').find_map(|line| {
+            read += line.len();
+            (Some(line.trim_end_matches('\n')) == end.map(|e| e.as_str())).then_some(read)
+        });
+        let Some(ends) = ends else { break };
+        kept.push_str(&rest[..start.end()]);
+        rest = &text[ends..];
+    }
+    kept + rest
+}
+
 /// Programs that pass on what they read, so the value would be this call's output, and ones that run another program,
 /// which could be one of those.
 const SHOWS: &str = "awk base bat cat column cut dd echo egrep expand fmt fold gawk grep head hexdump iconv jq less more nl od openssl paste pr printf rev rg sed sort strings tac tail tee tr uniq xxd yq \
@@ -40,10 +89,13 @@ pub(crate) fn refusal(command: &str, trust: Trust, bundle: &Path) -> Option<Stri
     // A shell joins continued lines before it reads a word, but not after a comment, so both readings count.
     let joined = &command.replace("\\\r\n", "").replace("\\\n", "");
     let reads = [command, joined].into_iter().any(|text| {
-        let bare = text.replace(['\'', '"', '\\'], "");
+        let bare = without_written_text(text).replace(['\'', '"', '\\'], "");
+        let said = !COULD_RUN.is_match(&bare);
         NEXT.split(&bare).any(|part| {
             let program = part.split_whitespace().next().map_or("", name);
-            GET.is_match(part) && !ONLY_MENTION.contains(&program)
+            GET.is_match(part)
+                && (DEFINES.is_match(part)
+                    || !ONLY_MENTION.contains(&program) && !(said && ONLY_SAY.contains(&program)))
         })
     });
     if !reads {

@@ -56,6 +56,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use ouro_core::exec::OutputOnceEnded;
 use ouro_core::hooks::{HookConfigError, Hooks};
 use ouro_core::redact::SecretRedactor;
 use std::sync::Arc;
@@ -906,7 +907,7 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, PluginError> {
         .args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .output_once_ended()
         .map_err(|e| PluginError::Git {
             message: format!("cannot run git: {e}"),
         })?;

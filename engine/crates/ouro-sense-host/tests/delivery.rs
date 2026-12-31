@@ -7,7 +7,7 @@ use ouro_arc::{SideEffectAttempt, SideEffectStatus, TurnStatus};
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const ANSWER: &str = "Here is the whole long answer, every word of it.";
@@ -774,10 +774,12 @@ fn imessage(c: &mut ouro_sense_host::config::HostConfig) {
 #[derive(Default)]
 struct FoundLater {
     found: AtomicBool,
+    posts: AtomicUsize,
 }
 
 impl SenseHandler for FoundLater {
     fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.posts.fetch_add(1, Ordering::SeqCst);
         Err(RpcError::new(code::UNCONFIRMED, "no answer"))
     }
 
@@ -800,7 +802,13 @@ fn an_answer_found_by_a_later_look_is_told_with_what_it_had_read() {
     let own = "side:imessage:imessage:q1";
     // One that follows up adds when it began.
     let again = "side:imessage:imessage:q1@1800000000000";
-    for (key, wrote_again) in [(own, false), (own, true), (again, true)] {
+    for (key, wrote_again, failed_write) in [
+        (own, false, false),
+        (own, true, false),
+        (again, true, false),
+        (own, true, true),
+        (again, true, true),
+    ] {
         let runner = FnRunner::new(|_, _| TurnReply::Silent);
         let rig = rig_with(runner.clone(), imessage);
         let phone = Arc::new(FoundLater::default());
@@ -821,7 +829,24 @@ fn an_answer_found_by_a_later_look_is_told_with_what_it_had_read() {
         assert!(told().is_empty(), "{:?}", told());
 
         phone.found.store(true, Ordering::SeqCst);
-        rig.host.check_imessage_sends("imessage:room").unwrap();
+        let db = rusqlite::Connection::open(rig.store.path()).unwrap();
+        if failed_write {
+            db.execute_batch(
+                "CREATE TRIGGER fail_receipt BEFORE UPDATE ON side_effect_journal
+                WHEN NEW.status = 'receipt' BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;",
+            )
+            .unwrap();
+            assert!(rig.host.check_imessage_sends("imessage:room").is_err());
+            rig.host.sweep_stuck_outbound();
+            assert!(told().is_empty());
+            db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+            rig.host.sweep_stuck_outbound();
+            wait_for("the saved late answer", || told().len() == 1);
+        } else {
+            rig.host.check_imessage_sends("imessage:room").unwrap();
+        }
+        rig.host.sweep_stuck_outbound();
+        assert_eq!(phone.posts.load(Ordering::SeqCst), 1);
         let told = told();
         assert_eq!(told.len(), 1, "{told:?}");
         assert_eq!(told[0].1.text, ANSWER);

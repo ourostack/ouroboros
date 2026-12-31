@@ -91,6 +91,14 @@ function record(state: ApprovalState, result: string | null = null): ApprovalRec
 }
 
 describe("approval terminal transcript projection", () => {
+  it("does not duplicate an already-materialized legacy MCP failure", () => {
+    const raw = "[mcp error] shop/restart: busy"
+    const messages = [...checkpoint().preCallMessages, assistantMessage(), { role: "tool" as const, tool_call_id: "call_restart", content: raw }]
+    expect(sessionEvents.materializeApprovalTerminal({
+      messages, checkpoint: checkpoint(), record: record("failed", raw), currentSessionRevision: REVISION,
+    })).toMatchObject({ messages, materialized: false, resumeProvider: true })
+  })
+
   it.each(["denied", "expired", "drifted", "abandoned_before_attempt"] as const)(
     "A001a coverage preserves no-action truth for %s after the conversation advances",
     (state) => {

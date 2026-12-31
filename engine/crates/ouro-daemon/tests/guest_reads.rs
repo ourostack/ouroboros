@@ -373,13 +373,13 @@ fn a_guest_sees_and_cancels_only_the_tasks_its_own_chat_scheduled() {
     let task = |title: &str| json!({"title": title, "prompt": "Say hello.", "in_minutes": 60});
     let (made, _) = w.call("chat:robin", Trust::Friend, "schedule_task", task(PRIVATE));
     let made: Value = serde_json::from_str(&made).unwrap();
+    let id = json!({"id": made["task"]["id"].as_str().unwrap()});
     for trust in GUESTS {
-        for input in [json!({}), json!({"id": made["id"]})] {
+        for input in [json!({}), id.clone()] {
             let (said, _) = w.call(SAM, trust, "list_scheduled_tasks", input);
             assert!(!said.contains(PRIVATE), "{said}");
         }
-        let id = json!({"id": made["id"]});
-        let (said, failed) = w.call(SAM, trust, "cancel_scheduled_task", id);
+        let (said, failed) = w.call(SAM, trust, "cancel_scheduled_task", id.clone());
         assert!(failed && !said.contains(PRIVATE), "{said}");
     }
     w.call(SAM, Trust::Friend, "schedule_task", task("Sam's own"));
@@ -406,7 +406,7 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
         assert!(!failed, "{text}");
         serde_json::from_str::<Value>(&text).unwrap()
     };
-    let board = |w: &World, session: &str, trust, beside| {
+    let board = |w: &World, session: &str, trust| {
         let model = ScriptedModel::new(Box::new(|_, _| {
             Ok(vec![
                 ModelEvent::Block(ContentBlock::text("Reading only.")),
@@ -416,7 +416,6 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
         w.clock.advance(10);
         let mut turn = TurnRequest::new(session, "What's waiting?");
         turn.trust = trust;
-        turn.beside = beside;
         if session == "habit:heartbeat" {
             turn.transport = Some("habit".into());
             turn.lane = ouro_daemon::scheduler_lane(&w.daemon);
@@ -424,9 +423,6 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
         w.daemon.run_turn(&turn, &model).unwrap();
         let seen = model.requests();
         assert_eq!(seen.len(), 1);
-        if beside == Some(false) {
-            assert!(!seen[0].tools.iter().any(|t| t.name == "family_request"));
-        }
         seen[0]
             .messages
             .iter()
@@ -440,7 +436,7 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
     assert_eq!(first["status"], "pending");
     let check = json!({"id": id});
     w.daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
-    let waiting = board(&w, "habit:heartbeat", Trust::Family, None);
+    let waiting = board(&w, "habit:heartbeat", Trust::Family);
     assert!(
         waiting.contains("lower-trust") && waiting.contains("family_request"),
         "{waiting}"
@@ -459,10 +455,8 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
         request(&w, "cli", Trust::Family, json!({}))["pending"],
         json!([id])
     );
-    assert!(!board(&w, SAM, Trust::Friend, None).contains(id));
-    assert!(!board(&w, "other", Trust::Own, None).contains(id));
-    let side = board(&w, "chat:owner#side", Trust::Family, Some(false));
-    assert!(!side.contains("family_request"), "{side}");
+    assert!(!board(&w, SAM, Trust::Friend).contains(id));
+    assert!(!board(&w, "other", Trust::Own).contains(id));
     let seen = request(
         &w,
         "cli",
@@ -485,7 +479,7 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
     );
     assert!(!seen.to_string().contains("fake-vault-value"));
     assert!(!seen.to_string().contains("</turn_context>"));
-    assert!(board(&w, "cli", Trust::Family, None).contains(id));
+    assert!(board(&w, "cli", Trust::Family).contains(id));
     let decline = json!({"id": id, "status": "declined", "reason": "The alert still matters."});
     for (session, trust, input) in [
         (doctor, Trust::Friend, decline.clone()),
@@ -512,7 +506,7 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
     let result = request(&w, "cli", Trust::Family, decline.clone());
     assert_eq!(result["status"], "declined");
     w.daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
-    assert!(!board(&w, "habit:heartbeat", Trust::Family, None).contains(id));
+    assert!(!board(&w, "habit:heartbeat", Trust::Family).contains(id));
     let received = request(&w, doctor, Trust::Friend, check.clone());
     assert_eq!(received["status"], "declined");
     assert_eq!(received["reason"], decline["reason"]);
@@ -588,6 +582,54 @@ fn a_family_request_needs_a_private_review_and_the_first_decision_stands() {
     assert_eq!(
         serde_json::from_str::<Value>(&text).unwrap()["pending"],
         json!([])
+    );
+}
+
+#[test]
+fn another_session_lists_a_task_without_its_link_key_and_reads_it_whole_by_id() {
+    let w = world();
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let hidden = "https://plans.example/s/[REDACTED:link-key]";
+    let task = json!({"title": "Plan", "prompt": format!("Update {link}"), "in_minutes": 60});
+    let (made, _) = w.call("cli", Trust::Own, "schedule_task", task);
+    let made: Value = serde_json::from_str(&made).unwrap();
+    let id = json!({"id": made["task"]["id"].as_str().unwrap()});
+
+    let (mine, _) = w.call("cli", Trust::Own, "list_scheduled_tasks", json!({}));
+    assert!(mine.contains(link), "{mine}");
+    let other = |tool: &str, input: Value| w.call("cli:other", Trust::Own, tool, input).0;
+    let listed = other("list_scheduled_tasks", json!({}));
+    assert!(
+        listed.contains(hidden) && !listed.contains(link) && listed.contains("shows it whole"),
+        "{listed}"
+    );
+    let whole = other("list_scheduled_tasks", id.clone());
+    assert!(whole.contains(link), "{whole}");
+    // Wherever a brief ends inside a link, no start of its key is left.
+    for before in [60, 85, 92] {
+        let prompt = format!("{:.<before$} {link}", "Update");
+        let task = json!({"title": "Cut", "prompt": prompt, "in_minutes": 60});
+        w.call("cli", Trust::Own, "schedule_task", task);
+    }
+    let listed = other("list_scheduled_tasks", json!({}));
+    assert!(listed.contains("Update....."), "{listed}");
+    assert!(!listed.contains("q7Zt"), "{listed}");
+    let cancelled = other("cancel_scheduled_task", id);
+    assert!(
+        cancelled.contains(hidden) && !cancelled.contains(link),
+        "{cancelled}"
+    );
+
+    let watch = json!({"title": "Plan", "prompt": "Tell me.", "on_event": link});
+    let (made, _) = w.call("cli", Trust::Own, "schedule_task", watch);
+    let made: Value = serde_json::from_str(&made).unwrap();
+    assert!(made.to_string().contains(link), "{made}");
+    let id = json!({"id": made["watch_id"].as_str().unwrap()});
+    let cancelled = other("cancel_scheduled_task", id);
+    assert!(
+        cancelled.contains(hidden) && !cancelled.contains(link),
+        "{cancelled}"
     );
 }
 
@@ -798,7 +840,12 @@ fn the_social_picture_is_for_the_agents_own_turns() {
 /// A guest's request leaves some of the chat's history out, and the saved history stays as it was.
 #[test]
 fn a_guests_shorter_request_neither_splits_nor_measures_the_whole_history() {
-    let w = world();
+    let mut w = world();
+    let path = w.root.join("agent.json");
+    let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    agent["context"]["contextMargin"] = json!(20);
+    std::fs::write(&path, agent.to_string()).unwrap();
+    w.daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
     let group = |trust, asked: &str, model: &ScriptedModel| {
         let mut turn = TurnRequest::new("chat:orchard-group", asked);
         turn.trust = trust;
@@ -824,19 +871,100 @@ fn a_guests_shorter_request_neither_splits_nor_measures_the_whole_history() {
     let kept = || {
         let dir = std::fs::read_dir(w.root.join("state/session-usage")).unwrap();
         let of_group = |p: &PathBuf| p.to_string_lossy().contains("orchard-group");
-        let path = dir.map(|e| e.unwrap().path()).find(of_group).unwrap();
-        std::fs::read_to_string(path).unwrap()
+        let path = dir.map(|e| e.unwrap().path()).find(of_group)?;
+        Some(std::fs::read_to_string(path).unwrap())
+    };
+    let kept_is = |tokens: u64| {
+        let kept = kept().map(|kept| serde_json::from_str::<Value>(&kept).unwrap());
+        kept.is_some_and(|kept| kept["prompt_tokens"] == tokens)
     };
     group(Trust::Friend, "Open?", &measured(300, false));
-    assert!(kept().contains("300"), "a whole request counts: {}", kept());
+    assert!(kept_is(300), "a whole request counts: {:?}", kept());
     group(Trust::Family, "Still open?", &measured(700, false));
     let note = Some("desk/_record/diary/2026-12-09.md");
     in_the_group(&w, Trust::Family, "Is Robin's order in?", note, "It is in.");
-    // Nine messages, of which six are to go. The sixth is the call that read the note, so its
-    // result, the seventh, goes with it.
     let cut = group(Trust::Friend, "And today?", &measured(20, true));
-    assert_eq!((cut.overflow_retries, cut.trimmed_messages), (1, 7));
-    assert!(kept().contains("700"), "a part does not count: {}", kept());
+    assert_eq!(cut.overflow_retries, 1);
+    // The sixth message is the call that read the note, the seventh its result.
+    assert!(
+        cut.trimmed_messages > 0 && cut.trimmed_messages != 6,
+        "{cut:?}"
+    );
+    assert!(kept_is(700), "a part does not count");
+
+    group(Trust::Family, "Closed now?", &measured(700, false));
+    in_the_group(&w, Trust::Family, "And Robin's order?", note, "Still in.");
+    let before = kept();
+    group(Trust::Friend, "Tomorrow?", &measured(20, false));
+    assert!(before.is_some());
+    assert_eq!(kept(), before, "a part does not count");
+}
+
+/// A guest's turn can't measure the whole chat, so the measure from before its cut is all the next
+/// turn has, and must not have it cut a chat that already fits.
+#[test]
+fn one_large_measure_cuts_a_chat_with_guests_once_and_growth_cuts_it_again() {
+    let w = world();
+    let group = |trust, asked: &str, tokens: u64| {
+        let model = ScriptedModel::new(Box::new(move |_, _| {
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::text("Yes.")),
+                ModelEvent::Usage(ouro_core::Usage {
+                    input_tokens: tokens,
+                    ..Default::default()
+                }),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        let mut turn = TurnRequest::new("chat:orchard-group", asked);
+        turn.trust = trust;
+        w.clock.advance(10);
+        w.daemon.run_turn(&turn, &model).unwrap().trimmed_messages
+    };
+    let long = "The orchard opens at nine. ".repeat(1_500);
+    for _ in 0..4 {
+        assert_eq!(group(Trust::Family, &long, 1_000), 0);
+    }
+    let note = Some("desk/_record/diary/2026-12-09.md");
+    in_the_group(&w, Trust::Family, "Is Robin's order in?", note, "It is in.");
+    assert_eq!(group(Trust::Family, "And the gate?", 400_000), 0);
+
+    assert!(group(Trust::Friend, "Open?", 20) > 0, "400,000 is too long");
+    assert_eq!(group(Trust::Friend, "And today?", 20), 0, "it fits now");
+
+    let longer = "The orchard opens at nine. ".repeat(8_000);
+    let cut_again = (0..8).any(|_| group(Trust::Friend, &longer, 20) > 0);
+    assert!(cut_again, "a chat that grows too long is still cut");
+}
+
+/// The last measure of the whole chat can be from long before what guests have said since.
+#[test]
+fn what_guests_say_after_a_whole_measure_counts_toward_the_limit() {
+    let w = world();
+    let group = |trust, asked: &str| {
+        // Counts a request much as a provider would, instructions and tools included.
+        let model = ScriptedModel::new(Box::new(move |request, _| {
+            let fixed = json!([request.system, request.tools]).to_string().len() / 4;
+            let chat = ouro_core::message::estimate_tokens(&request.messages);
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::text("Yes.")),
+                ModelEvent::Usage(ouro_core::Usage {
+                    input_tokens: (fixed + chat) as u64,
+                    ..Default::default()
+                }),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        let mut turn = TurnRequest::new("chat:orchard-group", asked);
+        turn.trust = trust;
+        w.clock.advance(10);
+        w.daemon.run_turn(&turn, &model).unwrap().trimmed_messages
+    };
+    assert_eq!(group(Trust::Family, "Is the gate shut?"), 0);
+    let long = "The orchard opens at nine. ".repeat(4_000);
+    let turns: Vec<_> = (0..12).map(|_| group(Trust::Friend, &long)).collect();
+    assert_eq!(turns[..3], [0, 0, 0], "it still fits");
+    assert!(turns.iter().any(|&cut| cut > 0), "{turns:?}");
 }
 
 #[test]
@@ -871,7 +999,7 @@ fn a_chat_is_still_measured_when_a_guests_turn_is_not_told_who_left_a_note() {
         let kept = usage.map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap());
         assert!(
             kept.into_iter()
-                .any(|kept| kept.contains(&tokens.to_string()))
+                .any(|kept| kept.contains(&format!("\"prompt_tokens\":{tokens},")))
         );
     }
 }

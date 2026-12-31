@@ -11,12 +11,14 @@
 //! moment it moves the clock past the wait and polls. The host also polls on a small thread of
 //! its own, every [`OutageReplayPolicy::tick`] while any turn waits: the thread starts the
 //! first time a turn waits, sleeps while none does, and stops with the host. The same thread
-//! settles answers left unconfirmed while their sense stays connected
+//! looks for owed messages whose next try is due, as [`crate::host::Host::replay_owed`] does, goes on
+//! with a turn the store couldn't start or settle, and settles answers left unconfirmed while their
+//! sense stays connected
 //! ([`crate::host::Host::sweep_stuck_outbound`]), while any may be.
 
 use crate::link::lock;
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -178,7 +180,18 @@ impl Replays {
     /// Books `key` to replay through `sense_id` once `due_ms` has passed, in place of any
     /// booking it had.
     pub(crate) fn book(&self, key: &str, sense_id: &str, due_ms: u64) {
-        let mut state = lock(&self.shared.state);
+        self.book_in(lock(&self.shared.state), key, sense_id, due_ms);
+    }
+
+    /// [`Self::book`], unless `key` is already booked for no later than `due_ms`.
+    pub(crate) fn book_sooner(&self, key: &str, sense_id: &str, due_ms: u64) {
+        let state = lock(&self.shared.state);
+        if state.booked.get(key).is_none_or(|b| b.due_ms > due_ms) {
+            self.book_in(state, key, sense_id, due_ms);
+        }
+    }
+
+    fn book_in(&self, mut state: MutexGuard<'_, State>, key: &str, sense_id: &str, due_ms: u64) {
         state.seq += 1;
         let booking = Booking {
             sense_id: sense_id.into(),

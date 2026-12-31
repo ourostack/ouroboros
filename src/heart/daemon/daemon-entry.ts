@@ -7,6 +7,7 @@ import { DaemonProcessManager, type RuntimeCredentialBootstrap } from "./process
 import { readServiceRecord, resolveDaemonWorkerLimits } from "./linux-service"
 import { OuroDaemon, type DaemonHealthResult, type DaemonResponse } from "./daemon"
 import { emitNervesEvent } from "../../nerves/runtime"
+import "../connect-time"
 import { registerGlobalLogSink } from "../../nerves/index"
 import { FileMessageRouter } from "./message-router"
 import { HealthMonitor, readDiskFreeBytes, readDiskUsagePercent } from "./health-monitor"

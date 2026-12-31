@@ -1,0 +1,1 @@
+- When a running v2 daemon's answer is empty or cut short, `ouro-v2 cancel` says the daemon is running but didn't answer, and exits with an error. It used to report success without having stopped anything. `up`, `chat`, `run-turn`, `approvals` and every other command that asks the daemon now treat such an answer the same way.

@@ -8,6 +8,7 @@ use super::{
     Startup, Status, parse_entries,
 };
 use crate::agent_json::{McpEdit, edit_mcp};
+use crate::friends_living::FRIENDS_PACKAGE as FRIENDS;
 use crate::heart::copies::Turn;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{Clock, SystemClock};
@@ -17,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak, mpsc};
 use std::time::Duration;
 
-const FRIENDS: &str = "@ouro.bot/friends";
 const REGISTRY: &str = "https://registry.npmjs.org";
 
 pub(super) fn read_config(root: &Path) -> Result<(String, Value), String> {
@@ -28,16 +28,24 @@ pub(super) fn read_config(root: &Path) -> Result<(String, Value), String> {
     Ok((text, config))
 }
 
+/// Whether a command is `npx`, by name or by its full path, as some `agent.json` files have it (#3850).
+fn is_npx(command: &str) -> bool {
+    let path = Path::new(command);
+    let named = path.is_absolute() || path.components().count() == 1;
+    let file = path.file_name().and_then(|name| name.to_str());
+    named && matches!(file, Some("npx" | "npx.cmd"))
+}
+
 // Only the package argument of this known invocation, never a server name, scope prefix,
 // argument to another program, version range, or npm option.
-fn version(entry: &McpServerEntry) -> Option<Version> {
+pub(super) fn version(entry: &McpServerEntry) -> Option<Version> {
     let McpEntryTransport::Stdio { command, args, .. } = &entry.transport else {
         return None;
     };
     let [yes, spec, ..] = args.as_slice() else {
         return None;
     };
-    if command != "npx" || !matches!(yes.as_str(), "-y" | "--yes") {
+    if !is_npx(command) || !matches!(yes.as_str(), "-y" | "--yes") {
         return None;
     }
     Version::parse(spec.strip_prefix(FRIENDS)?.strip_prefix('@')?).ok()
@@ -170,9 +178,11 @@ impl Package {
     }
 }
 
-// Friends through alpha.58 reports a constant 0.1.0 in initialize. For that handshake the
-// evidence is the exact npx invocation that connected, never the current file or latest tag.
-fn running(client: &Client, launch: &Version) -> Option<Version> {
+/// The Friends version `client` is connected to: what it says itself, or `launch`, the exact npx
+/// invocation that connected, when it says the `0.1.0` that Friends has reported for every alpha.
+/// A server of another name, such as a proxy or a fork, says its own version and not that of the
+/// Friends behind it.
+pub(super) fn running(client: &Client, launch: &Version) -> Option<Version> {
     let info = client.server_info();
     if info["name"] != "friends-mcp-server" {
         return None;
@@ -493,7 +503,7 @@ impl McpClientTools {
 
     /// How long a server may take to start. Only tests set `registry`, and theirs may take longer:
     /// what they check is which release runs, however busy the machine is.
-    pub(super) fn start_limit(&self) -> Duration {
+    pub(crate) fn start_limit(&self) -> Duration {
         match self.registry.get() {
             // 2 min: Copilot 2026-12-28, a busy GitHub Mac took over 15 s to start a small Python script; guess, not measured
             Some(_) => self.timeout.max(Duration::from_secs(120)),
@@ -883,6 +893,24 @@ impl McpClientTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn npx_is_known_by_its_full_path_too() {
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let full = |name: &str| format!("{root}opt/homebrew/bin/{name}");
+        for npx in ["npx", "npx.cmd", &full("npx"), &full("npx.cmd")] {
+            assert!(is_npx(npx), "{npx}");
+        }
+        for other in [
+            "",
+            "./npx",
+            "tools/npx",
+            &full("npx-wrapper"),
+            &full("npx/run"),
+        ] {
+            assert!(!is_npx(other), "{other}");
+        }
+    }
 
     #[test]
     fn a_release_waits_for_the_ouro_it_needs() {

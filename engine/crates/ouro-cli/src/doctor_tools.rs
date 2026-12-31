@@ -163,16 +163,63 @@ fn whereabouts(status: Option<&Value>, copies: &Value) -> Option<OneMac> {
     }))
 }
 
-/// `read_chat`. A Mac set up for it that fails is red whatever the others say, since what they say
-/// is only that they are set up. `None` when no machine is and nobody texts the agent.
+/// `read_chat`, by every reader on this Mac: this login's own, and those of logins that let it in.
+/// One that fails is red whatever the others say, since what they say is only that they are set
+/// up. `None` when no machine has one and nobody texts the agent.
 fn read_chat(home: &Path, copies: &Value, probe: bool, texts: bool) -> Option<OneMac> {
     let tool = For::ReadChat;
-    if !messages::is_set_up(home) {
-        return elsewhere(copies, tool).or_else(|| {
+    let now = ouro_core::Clock::now_ms(&ouro_core::SystemClock);
+    let own = own_reader(home, probe, now);
+    let others = messages::offered(home, this_kvm, now, probe);
+    let others = others.into_iter().map(|other| {
+        let login = other.login;
+        match other.found {
+            Ok(None) => unknown(
+                tool,
+                &format!("`{login}`'s login is set up; `ouro-v2 doctor --probe` tries it"),
+            ),
+            Ok(Some(fresh)) => works(tool, format!("this Mac reads `{login}`'s chats, {fresh}")),
+            // Only someone in that login can do anything about it.
+            Err(why) => broken(
+                tool,
+                &format!("can't read `{login}`'s Messages from their login on this Mac"),
+                why,
+                true,
+            ),
+        }
+    });
+    let here: Vec<OneMac> = own.into_iter().chain(others).collect();
+    let found = joined(here).or_else(|| {
+        elsewhere(copies, tool).or_else(|| {
             let how = "no machine says it can read your person's own chats; `ouro-v2 connect-messages` does that on the Mac where they, not you, are signed in to Messages";
             let mut found = works(tool, how);
             found.lacking = true;
             texts.then_some(found)
+        })
+    });
+    let Some(offer) = messages::unanswered(home) else {
+        return found;
+    };
+    let mut found = found.unwrap_or_else(|| {
+        let mut none = works(tool, "nothing reads your person's own chats yet");
+        none.lacking = true;
+        none
+    });
+    found.line.says += &format!(". {offer}");
+    Some(found)
+}
+
+/// The reader of the login the agent runs as, if it was ever set up.
+fn own_reader(home: &Path, probe: bool, now_ms: u64) -> Option<OneMac> {
+    let tool = For::ReadChat;
+    if !messages::is_set_up(home) {
+        return messages::was_installed(home).then(|| {
+            broken(
+                tool,
+                "the Messages reader is installed here but its socket is missing",
+                "open the macOS login where Messages was connected; if it is already open, run `ouro-v2 connect-messages` in that login".into(),
+                true,
+            )
         });
     }
     if !probe {
@@ -181,9 +228,12 @@ fn read_chat(home: &Path, copies: &Value, probe: bool, texts: bool) -> Option<On
             "set up here; `ouro-v2 doctor --probe` tries it",
         ));
     }
-    Some(match messages::blocked(home, this_kvm) {
-        None => works(tool, "this Mac reads your person's own chats"),
-        Some(why) => {
+    Some(match messages::tried(home, this_kvm, now_ms) {
+        Ok(fresh) => works(
+            tool,
+            format!("this Mac reads your person's own chats, {fresh}"),
+        ),
+        Err(why) => {
             let says = if messages::needs_access(&why) {
                 "set up here, but macOS doesn't permit it to read Messages"
             } else {
@@ -193,6 +243,33 @@ fn read_chat(home: &Path, copies: &Value, probe: bool, texts: bool) -> Option<On
             broken(tool, says, why, person)
         }
     })
+}
+
+/// One line for them all, since a report has one for each tool. It is red when one is, and which
+/// ones are is its problem: how fresh the others are changes meanwhile.
+fn joined(mut all: Vec<OneMac>) -> Option<OneMac> {
+    if all.len() < 2 {
+        return all.pop();
+    }
+    let lines = || all.iter().map(|one| &one.line);
+    let says = |lines: Vec<&Line>| {
+        let says: Vec<&str> = lines.iter().map(|l| l.says.as_str()).collect();
+        says.join("; ")
+    };
+    let red: Vec<&Line> = lines().filter(|l| !l.ok).collect();
+    let person = red
+        .iter()
+        .any(|l| l.actor.as_deref() == Some("human-required"));
+    let fixes: Vec<&str> = red.iter().filter_map(|l| l.fix.as_deref()).collect();
+    let everything = says(lines().collect());
+    let mut found = match red.is_empty() {
+        true => works(For::ReadChat, everything),
+        false => broken(For::ReadChat, &everything, fixes.join(" "), person),
+    };
+    found.line.problem = (!red.is_empty()).then(|| says(red.clone()));
+    found.line.unread = lines().any(|l| l.unread);
+    found.lacking = all.iter().all(|one| one.lacking);
+    Some(found)
 }
 
 /// What the agent's other machines say of `tool`: one does it, one that did has gone quiet, or one
@@ -414,6 +491,112 @@ mod tests {
         assert!(!gone.line.ok && gone.lacking && gone.line.says.contains("only studio"));
         let old = json!([{"name": "studio", "alive": true, "answers": null}]);
         assert!(read(old, true).unwrap().line.unread);
+    }
+
+    #[test]
+    fn an_installed_chat_reader_without_a_socket_needs_its_login_open() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("bot.ouro.imsg.plist"), "").unwrap();
+        let other = json!([{"name": "other", "alive": true, "answers": ["read_chat"]}]);
+        for probe in [false, true] {
+            let found = read_chat(home.path(), &other, probe, false).unwrap();
+            assert!(!found.line.ok && found.lacking);
+            let fix = found.line.fix.unwrap();
+            assert!(
+                fix.contains("login") && fix.contains("connect-messages"),
+                "{fix}"
+            );
+        }
+    }
+
+    /// A folder of homes: the agent's, and another login's reader that lets it in, which says
+    /// `answer` to everything.
+    #[cfg(unix)]
+    fn let_in(answer: Option<Value>) -> (tempfile::TempDir, std::path::PathBuf) {
+        use std::io::{BufRead, Write};
+        use std::os::unix::{fs::MetadataExt, net::UnixListener};
+        let homes = tempfile::tempdir().unwrap();
+        let agent = homes.path().join("agent");
+        std::fs::create_dir(&agent).unwrap();
+        let me = agent.metadata().unwrap().uid();
+        let theirs = homes
+            .path()
+            .join(format!("Shared/ouro-messages-{me}-for-{me}"));
+        std::fs::create_dir_all(&theirs).unwrap();
+        let only_owner = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&theirs, only_owner).unwrap();
+        let id = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output();
+        let login = String::from_utf8(id.unwrap().stdout).unwrap();
+        let reads = agent.join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&reads).unwrap();
+        std::fs::write(reads.join("reads-from"), format!("{me} {login}")).unwrap();
+        let listener = UnixListener::bind(theirs.join("sock")).unwrap();
+        // Without an answer nobody listens, and the socket's file is still there.
+        if let Some(answer) = answer {
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let mut asked = String::new();
+                    let _ = std::io::BufReader::new(&stream).read_line(&mut asked);
+                    let _ = writeln!(stream, "{answer}");
+                }
+            });
+        }
+        (homes, agent)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_login_that_lets_the_agent_read_is_red_when_closed_and_says_how_fresh_it_is_when_open() {
+        let (_homes, agent) = let_in(None);
+        for probe in [false, true] {
+            let closed = read_chat(&agent, &json!([]), probe, false).unwrap();
+            assert!(!closed.line.ok && closed.lacking, "{}", closed.line.says);
+            assert_eq!(closed.line.actor.as_deref(), Some("human-required"));
+            let fix = closed.line.fix.unwrap();
+            assert!(
+                fix.contains("Sign in to it on this Mac and leave it open"),
+                "{fix}"
+            );
+            assert!(fix.contains("connect-messages --for "), "{fix}");
+        }
+
+        let chats = json!([{"id": 1, "last_message_at": "2026-12-22T09:16:16Z"}]);
+        let (_homes, agent) = let_in(Some(json!({"result": {"chats": chats.clone()}})));
+        let unasked = read_chat(&agent, &json!([]), false, false).unwrap();
+        assert!(unasked.line.ok && unasked.line.unread);
+        let open = read_chat(&agent, &json!([]), true, false).unwrap();
+        assert!(open.line.ok && !open.lacking, "{}", open.line.says);
+        assert!(
+            open.line
+                .says
+                .contains("newest message 2026-12-22T09:16:16Z ("),
+            "{}",
+            open.line.says
+        );
+
+        // One the agent never said yes to isn't asked, and isn't a problem.
+        std::fs::remove_file(agent.join(".ouro-cli/imsg/reads-from")).unwrap();
+        let offered = read_chat(&agent, &json!([]), true, false).unwrap();
+        assert!(offered.line.ok && offered.lacking);
+        let says = offered.line.says;
+        assert!(says.contains("connect-messages --from "), "{says}");
+        assert!(!says.contains("newest message"), "{says}");
+
+        // This login's own reader is in the same line, and what is wrong with it is the problem.
+        let (_homes, agent) = let_in(Some(json!({"result": {"chats": chats}})));
+        let agents = agent.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("bot.ouro.imsg.plist"), "").unwrap();
+        let both = read_chat(&agent, &json!([]), true, false).unwrap();
+        assert!(!both.line.ok && !both.lacking);
+        assert!(both.line.says.contains("socket is missing"));
+        assert!(both.line.says.contains("newest message"));
+        let problem = both.line.problem.unwrap();
+        assert!(!problem.contains("newest message"), "{problem}");
     }
 
     #[test]

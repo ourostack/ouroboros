@@ -169,6 +169,7 @@ impl Outbox {
 
 /// The daemon on `build`, at `now_ms`, with its iMessage sense connected.
 struct Running {
+    daemon: Arc<Daemon>,
     host: Host,
     plugin: SenseClient,
     outbox: Arc<Outbox>,
@@ -190,6 +191,8 @@ fn start(root: &Path, build: &str, fixed: bool, now_ms: u64) -> Running {
     // As `build_sense_host` builds it, on the build named.
     let mut config = host_config_from_daemon(&daemon, vec![]);
     config.build = build.into();
+    // The clock jumps by hours here, so the host's own thread would try again whenever it ticked.
+    config.outage_replay.tick = None;
     let host = Host::new(HostParts {
         config,
         store: daemon.arc_store().unwrap(),
@@ -219,6 +222,7 @@ fn start(root: &Path, build: &str, fixed: bool, now_ms: u64) -> Running {
     );
     assert!(plugin.wait_connected(WAIT));
     Running {
+        daemon,
         host,
         plugin,
         outbox,
@@ -302,7 +306,9 @@ fn the_group_is_answered_once_the_fixed_build_starts_with_no_new_message() {
     // 16:00: Theo writes. Their turn is told the group still owes an answer.
     d.clock.advance(HOUR - 5 * 60 * 1000);
     d.writes(THEO_CHAT, THEO, "a2", "anything I should know?");
-    let theo_turn = d.requests().last().unwrap().clone();
+    let theo_turn = (d.requests().into_iter())
+        .find(|r| r.contains("anything I should know?"))
+        .unwrap();
     for part in [
         "owed answers",
         "\\\"Book club\\\" (imessage): 2 unanswered message(s), the oldest 60 min ago",
@@ -359,5 +365,27 @@ fn the_group_is_answered_once_the_fixed_build_starts_with_no_new_message() {
     let last = d.requests().last().unwrap().clone();
     let this_turn = last.rsplit("time_utc:").next().unwrap();
     assert!(!this_turn.contains("owed answers"), "{this_turn}");
+    d.stop();
+}
+
+#[test]
+fn resuming_one_sense_answers_the_messages_its_pause_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = start(&root, "broken", false, T15);
+    d.writes(GROUP, JUNO, "e1", "Slugger?");
+    d.daemon.set_sense_paused("imessage", true).unwrap();
+    d.stop();
+
+    let d = start(&root, "fixed", true, T15 + HOUR);
+    assert!(d.host.wait_idle(WAIT));
+    assert!(d.outbox.to(GROUP).is_empty(), "held while paused");
+    let resume = json!({"senseId": "imessage", "paused": false});
+    let (host, model) = (Some(&d.host), d.provider.as_ref());
+    d.daemon
+        .execute_action("set_sense_paused", &resume, host, model, LaneName::Outward)
+        .unwrap();
+    assert!(d.host.wait_idle(WAIT));
+    assert_eq!(d.outbox.to(GROUP), [ANSWER]);
     d.stop();
 }

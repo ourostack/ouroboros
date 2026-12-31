@@ -317,6 +317,8 @@ On pull requests, the same result file includes the base build's readings in `da
 
 `report --gate on` requires a baseline and comparable measurements. The acceptance label covers measured regressions only. A missing baseline, an unmatched gated metric or a failed scenario leaves the comparison incomplete and fails the job.
 
+When a complete paired measurement fails only on timing, `run` confirms those scenarios once, measuring both builds again in the same job. Only timing rows that failed initially are judged again; all other rows keep their initial verdicts. The summary shows both attempts and identifies any other rows that exceed their allowances on confirmation without deciding the result. The current result keeps `timingConfirmation` with the initial baseline and both confirmation results. A timing row that fails both times, an initial non-timing regression, a failed confirmation scenario or a missing confirmation reading for an initially failing row still fails; there is no confirmation for a passing, mixed, failed or incomplete initial comparison. The memory aggregation and all noise allowances are unchanged. A timing regression close to its allowance can still pass if its confirmation falls below the allowance.
+
 `main` also keeps:
 
 - the published-package smoke after `npm publish`
@@ -437,6 +439,8 @@ Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in
 
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
+- `engine/crates/ouro-daemon/examples/told_more.rs`: `track_promise` finishing a step with less than the person was told they'd get. It has a workflow of its own: `gh workflow run told-more.yml -f rounds=10`.
+- `engine/crates/ouro-daemon/examples/many_asks.rs`: a person with 117 open asks wants all of them listed, and then the ones nobody is on. `gh workflow run moments.yml --ref <branch> -f play=many-asks -f rounds=3` plays it on the board that showed every ask in full (`before`) and on yours (`now`), and the table gives each board's length.
 - `engine/crates/ouro-daemon/examples/on_a_call.rs`: `rest` on a phone call, with the caller still talking, after a goodbye, and after a goodbye when nothing can be spoken.
 
 For a peer questioning a watch, run `gh workflow run moments.yml --ref <branch> -f play=await-correction -f rounds=3`. Read each model's first move after the real `cancel_await` refusal. On the branch, look for a note correcting the false owner notice on the agent's own watch and no change to another friend's watch. Both must stay pending. The trial executes only correction calls against the synthetic watch.

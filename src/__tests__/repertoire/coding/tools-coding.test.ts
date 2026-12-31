@@ -1672,6 +1672,8 @@ describe("coding tool contracts", () => {
 
     manager.sendInput.mockReturnValueOnce({ ok: false, message: "session not found: coding-gone" })
     expect(JSON.parse(await execTool("coding_send_input", { sessionId: "coding-gone", input: "go" }))).toEqual({ ok: false, message: "session not found: coding-gone", code: "session-not-found" })
+    manager.sendInput.mockReturnValueOnce({ ok: false, inputClosed: true, message: "Nothing was sent." })
+    expect(JSON.parse(await execTool("coding_send_input", { sessionId: "coding-001", input: "go" }))).toEqual({ ok: false, message: "Nothing was sent.", code: "input-closed" })
     manager.killSession.mockReturnValueOnce({ ok: false, message: "session not found: coding-gone" })
     expect(JSON.parse(await execTool("coding_kill", { sessionId: "coding-gone" }))).toEqual({ ok: false, message: "session not found: coding-gone", code: "session-not-found" })
     manager.killSession.mockReturnValueOnce({ ok: false, message: "kill queued for coding-1 but not confirmed" })

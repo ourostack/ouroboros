@@ -52,7 +52,8 @@ fn mock_mcp_server() {
     let mode = std::env::var("MOCK_MODE").unwrap_or_default();
     if mode == "leaf" {
         append_line(&dir.join("leaf.log"), &std::process::id().to_string());
-        std::thread::sleep(Duration::from_secs(10));
+        // #5119: stay stalled beyond the parent's healthy startup budget.
+        std::thread::sleep(Duration::from_secs(60));
         return;
     }
     let start = record_start(&dir);
@@ -378,7 +379,8 @@ fn startup_deadline_includes_secret_lookup_and_publishes_healthy_tools_first() {
             redactor,
         )
         .with_startup_log(log.clone())
-        .with_timeout(Duration::from_secs(2)),
+        // #5119, 2026-12-29: healthy startup and inspection must precede the blocked lookup.
+        .with_timeout(Duration::from_secs(20)),
     );
     let boot = mcp.clone();
     let (tx, rx) = mpsc::channel();
@@ -398,7 +400,7 @@ fn startup_deadline_includes_secret_lookup_and_publishes_healthy_tools_first() {
         "echo #1: one"
     );
     assert!(rx.try_recv().is_err(), "the slow server is still starting");
-    assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap().len(), 3);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(30)).unwrap().len(), 3);
     worker.join().unwrap();
     let failure = server(&mcp, "slow");
     assert_eq!(failure["status"], "failed");
@@ -676,7 +678,8 @@ fn startup_deadline_reaps_a_stalled_server_and_its_child_without_showing_payload
         ],
         quick_policy(),
     )
-    .with_timeout(Duration::from_secs(2))
+    // #5119, 2026-12-29: allow the server and its child healthy process-start time.
+    .with_timeout(Duration::from_secs(20))
     .with_startup_log(log.clone());
     mcp.ensure_connected();
     let stalled = server(&mcp, "stalled");
@@ -705,11 +708,12 @@ fn a_crash_does_not_reset_the_startup_deadline_for_backoff() {
         dir.path(),
         vec![mock_entry("crashy", dir.path(), CRASH_AT_STARTUP)],
         RestartPolicy {
-            backoff: Duration::from_secs(10),
+            backoff: Duration::from_secs(60),
             ..quick_policy()
         },
     )
-    .with_timeout(Duration::from_secs(2));
+    // #5119, 2026-12-29: two process starts fit; the next backoff still cannot.
+    .with_timeout(Duration::from_secs(20));
     mcp.ensure_connected();
     // The first restart is immediate. The next one is outside the startup budget.
     assert_eq!(server(&mcp, "crashy")["restarts"], 1);

@@ -1,0 +1,1 @@
+On a Mac, `ouro-v2 doctor` now says when macOS killed `ouro-v2` or a sense over its code signature, which happened at the first start after a macOS update. A green `macos_kills` line names the programs and when. launchd starts them again, and the line has the command to run if one is still down. An update that macOS does this to once is no longer put back for it.

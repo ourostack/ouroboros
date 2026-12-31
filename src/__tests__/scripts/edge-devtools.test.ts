@@ -2,7 +2,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
 const { launchEdge, openTab } = require(path.resolve(__dirname, "../../../scripts/edge-devtools.cjs"))
 
@@ -29,6 +29,12 @@ const removals = (calls: Array<[string, any]>) => calls.filter(([m]) => m === "W
 const KEY = { credentialId: "cred", rpId: "github.com", privateKey: "pk", isResidentCredential: true }
 
 describe("openTab", () => {
+  it("keeps a disposable tab in its off-the-record browser context", async () => {
+    const browser = fakeBrowser()
+    await openTab(browser, { browserContextId: "disposable" })
+    expect(browser.calls[0]).toEqual(["Target.createTarget", { url: "about:blank", browserContextId: "disposable" }])
+  })
+
   it("adds an agent-only key once from the clock and leaves arm() a no-op, never touching a vault", async () => {
     const before = Math.floor(Date.now() / 1000)
     const browser = fakeBrowser()
@@ -87,11 +93,16 @@ const server = new WebSocketServer({ port: 0, host: "127.0.0.1" }, () => setTime
   fs.mkdirSync(profile, { recursive: true })
   fs.writeFileSync(profile + "/DevToolsActivePort", server.address().port + "\\n/devtools/browser/x")
 }, 200))
-server.on("connection", (socket) => socket.on("message", (data) => socket.send(JSON.stringify({ id: JSON.parse(data).id, result: { pid: process.pid } }))))
+server.on("connection", (socket) => socket.on("message", (data) => {
+  const message = JSON.parse(data)
+  socket.send(JSON.stringify({ id: message.id, result: { pid: process.pid } }))
+  if (message.method === "Test.disconnect") socket.close()
+}))
 `
 
 describe("launchEdge", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edge-devtools-"))
+  beforeEach(() => fs.mkdirSync(dir, { recursive: true }))
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }))
 
   it("reaches a new Edge on a profile an earlier one used, and says when Edge can't start", async () => {
@@ -108,5 +119,24 @@ describe("launchEdge", () => {
     expect(new Set(pids).size).toBe(2)
 
     await expect(launchEdge({ profile, app: path.join(dir, "missing") })).rejects.toThrow("could not start Microsoft Edge")
+  })
+
+  it("runs shutdown once and rejects commands after DevTools disconnects", async () => {
+    const app = path.join(dir, "edge")
+    fs.writeFileSync(app, FAKE_EDGE, { mode: 0o755 })
+    let closedMessage = ""
+    const browser = await launchEdge({
+      profile: path.join(dir, "profile"), app,
+      beforeClose: async (send: (method: string) => Promise<unknown>) => {
+        await send("Storage.clearCookies").catch((error: Error) => { closedMessage = error.message; throw error })
+      },
+    })
+    await browser.send("Test.disconnect")
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const closing = browser.close()
+    expect(browser.close()).toBe(closing)
+    await closing
+    expect(closedMessage).toBe("Storage.clearCookies: Edge closed")
+    await expect(browser.send("Browser.getVersion")).rejects.toThrow("Edge closed")
   })
 })

@@ -2,6 +2,7 @@
 //! daemon, each connected sense), and under `--probe` whether that is on main. Lanes install
 //! their own builds over each other; this line says what a machine actually runs.
 
+use crate::auto_update::Restarting;
 use serde_json::{Value, json};
 use std::process::Command;
 
@@ -122,7 +123,12 @@ fn release(build: &Value) -> Option<crate::updater::ParsedVersion> {
         .and_then(crate::updater::parse_version)
 }
 
-fn sense_issues(status: &Value, running: &[(String, String)], says: &mut String) -> Vec<Value> {
+fn sense_issues(
+    status: &Value,
+    running: &[(String, String)],
+    moving: Option<&Restarting>,
+    says: &mut String,
+) -> Vec<Value> {
     let daemon = &status["engine"];
     let mut issues = Vec::new();
     let mut add = |name: &str, source: &str, commit: Option<&str>, problem: &str| {
@@ -144,6 +150,8 @@ fn sense_issues(status: &Value, running: &[(String, String)], says: &mut String)
                 .is_some_and(|(s, d)| s < d);
         if let Some(problem) = file["problem"].as_str() {
             add(name, "installed", None, problem);
+        } else if moving.is_some_and(|m| commit == Some(m.commit.as_str())) {
+            // From the build the job moves this agent onto, which is older when it puts one back.
         } else if older {
             add(name, "installed", commit, "older");
         } else if commit.is_some()
@@ -156,6 +164,8 @@ fn sense_issues(status: &Value, running: &[(String, String)], says: &mut String)
             && live != "unknown"
             && daemon["commit"].is_string()
             && daemon["commit"] != live.as_str()
+            // The job restarts the daemon first and then each sense, so either can be ahead.
+            && moving.is_none_or(|m| ![&m.commit, &m.from].contains(&live))
         {
             let problem = if older && commit == Some(live.as_str()) {
                 "older"
@@ -185,8 +195,13 @@ pub(crate) fn behind(status: &Value, commit: &str) -> Vec<String> {
 }
 
 /// Extend the existing running-build verdict with evidence from the daemon's launch path.
-/// An unrelated invoking CLI is never evidence that the daemon needs a restart.
-pub(crate) fn report(status: Option<&Value>, github: Option<Github>) -> Value {
+/// An unrelated invoking CLI is never evidence that the daemon needs a restart. While the update
+/// job is `restarting` agents onto what it installed, neither is one still on the old build.
+pub(crate) fn report(
+    status: Option<&Value>,
+    github: Option<Github>,
+    restarting: Option<&Restarting>,
+) -> Value {
     let running = running(status);
     let mut out = verdict(&running, github);
     let Some(status) = status else { return out };
@@ -201,6 +216,13 @@ pub(crate) fn report(status: Option<&Value>, github: Option<Github>) -> Value {
     out["installed_verified"] = json!(!unverified);
     out["missing_commits"] = json!(missing);
     out["daemon_on_main_at_build"] = daemon["on_main"].clone();
+    let moving = restarting.filter(|r| {
+        !unverified
+            && installed["commit"] == r.commit
+            && running
+                .iter()
+                .any(|(bin, live)| bin != "ouro-v2" && *live != r.commit)
+    });
     let mut says = out["says"].as_str().unwrap_or_default().to_owned();
     if let Some(on_main) = daemon["on_main"].as_bool() {
         says.push_str(if on_main {
@@ -247,10 +269,20 @@ pub(crate) fn report(status: Option<&Value>, github: Option<Github>) -> Value {
         } else {
             "; installed build unverified: the daemon didn't report it"
         });
-    } else if unknown {
+    } else if unknown && moving.is_none() {
         says.push_str("; can't tell which build is newer");
     }
-    let issues = sense_issues(status, &running, &mut says);
+    if let Some(r) = moving {
+        let at = ouro_arc::format_iso8601_utc(r.at_ms);
+        says.push_str(&if r.back {
+            format!("; the update job put {} back at {at} and restarts each agent here onto it once it has no turn running (or at once, if the newer build failed)", r.tag)
+        } else {
+            format!("; the update job installed {} at {at} and restarts each agent here onto it once it has no turn running (or at once, if the release had waited a day), or puts the old build back if one is busy for an hour", r.tag)
+        });
+        out["restarting"] = json!(r);
+    }
+    let (behind, unknown) = (behind && moving.is_none(), unknown && moving.is_none());
+    let issues = sense_issues(status, &running, moving, &mut says);
     out["sense_issues"] = json!(issues);
     let unheard = unheard(status);
     if !unheard.is_empty() {
@@ -617,14 +649,14 @@ mod tests {
         }
         // Nor does the daemon's own word that its build wasn't on main.
         let refused = |_: &str, _: &str| Err(limited());
-        let v = report(Some(&status), Some(&refused));
+        let v = report(Some(&status), Some(&refused), None);
         assert_eq!(v["ok"], true, "{v}");
         // A daemon that is only behind the installed branch build is restarted onto it.
         let mut behind = status.clone();
         behind["agent"] = json!("slugger");
         behind["installed_engine"]["commit"] = json!(OLD);
         behind["missing_commits"] = json!([OLD]);
-        let v = report(Some(&behind), Some(&refused));
+        let v = report(Some(&behind), Some(&refused), None);
         assert!(
             v["fix"]
                 .as_str()
@@ -699,7 +731,7 @@ mod tests {
             "engine":{"commit": OLD, "version":"0.1.0", "on_main":true},
             "installed_engine":{"commit": MAIN, "version":"v2-alpha.20", "on_main":true},
         });
-        let result = report(Some(&status), None);
+        let result = report(Some(&status), None, None);
         assert_eq!(result["ok"], false);
         assert!(
             result["says"]
@@ -722,7 +754,7 @@ mod tests {
             {"id":"teams","connected":false,"health":{"commit":OLD}},
             {"id":"custom","connected":true,"health":{"commit":BRANCH}}
         ]});
-        let result = report(Some(&status), None);
+        let result = report(Some(&status), None, None);
         assert_eq!(result["ok"], false);
         assert_eq!(
             result["sense_issues"],
@@ -732,11 +764,11 @@ mod tests {
         );
         assert!(result["fix"].to_string().contains("--agent slugger`"));
         status["installed_build_unknown"] = json!(true);
-        assert_eq!(report(Some(&status), None)["fix"], RELEASE_REPAIR);
+        assert_eq!(report(Some(&status), None, None)["fix"], RELEASE_REPAIR);
         status["installed_build_unknown"] = json!(false);
         status["installed_engine"]["commit"] = json!(STRAY);
         assert!(
-            report(Some(&status), None)["fix"]
+            report(Some(&status), None, None)["fix"]
                 .as_str()
                 .unwrap()
                 .starts_with("compare")
@@ -767,18 +799,18 @@ mod tests {
                 .contains("sense-imessage doesn't say")
         );
 
-        let waiting = report(Some(&status(Value::Null)), None);
+        let waiting = report(Some(&status(Value::Null)), None, None);
         assert_eq!(waiting["ok"], true, "{waiting}");
         assert_eq!(waiting["unread"], true, "an earlier fault has not cleared");
         let says = waiting["says"].to_string();
         assert!(says.contains("sense-imessage has just connected"), "{says}");
-        let reported = report(Some(&status(json!({"commit": MAIN}))), None);
+        let reported = report(Some(&status(json!({"commit": MAIN}))), None, None);
         assert_ne!(reported["unread"], true, "{reported}");
 
         // A fault GitHub has nothing to do with is still told while a sense is waited for.
         let mut stray = status(Value::Null);
         stray["engine"]["on_main"] = json!(false);
-        let stray = report(Some(&stray), None);
+        let stray = report(Some(&stray), None, None);
         assert_eq!(stray["ok"], false, "{stray}");
         assert_eq!(stray["fix"], RELEASE_REPAIR);
     }
@@ -795,7 +827,7 @@ mod tests {
                 "sense-voice":{"problem":"unverified"}
             },
         });
-        let result = report(Some(&status), None);
+        let result = report(Some(&status), None, None);
         assert_eq!(result["ok"], false);
         assert_eq!(result["sense_issues"][0]["problem"], "older");
         assert_eq!(result["sense_issues"][1]["problem"], "different");
@@ -817,20 +849,137 @@ mod tests {
     #[test]
     fn an_old_daemon_cannot_claim_a_verified_install_or_be_mistaken_for_a_newer_cli() {
         let mut status = json!({"engine":{"version":"v2-alpha.17", "commit": OLD}});
-        let legacy = report(Some(&status), None);
+        let legacy = report(Some(&status), None, None);
         assert_eq!(legacy["ok"], false);
         assert_eq!(legacy["installed_verified"], false);
         assert!(legacy["says"].as_str().unwrap().contains("unverified"));
         status["installed_build_unknown"] = json!(true);
-        let missing = report(Some(&status), None);
+        let missing = report(Some(&status), None, None);
         assert_eq!(missing["ok"], false);
         assert!(missing["says"].as_str().unwrap().contains("launch file"));
         status["installed_build_unknown"] = json!(false);
         status["installed_engine"] = status["engine"].clone();
-        assert_eq!(report(Some(&status), None)["ok"], true);
+        assert_eq!(report(Some(&status), None, None)["ok"], true);
         status["installed_engine"] = json!({"version":"v2-alpha.18","commit": MAIN});
-        let result = report(Some(&status), None);
+        let result = report(Some(&status), None, None);
         assert_eq!(result["ok"], false);
         assert!(result["fix"].as_str().unwrap().contains("restart"));
+    }
+
+    /// The daemon on the build before, with v2-alpha.21 (`MAIN`) installed under it.
+    fn waiting() -> Value {
+        json!({
+            "agent": "slugger",
+            "engine": {"commit": OLD, "version": "v2-alpha.20", "on_main": true},
+            "installed_engine": {"commit": MAIN, "version": "v2-alpha.21", "on_main": true},
+            "installed_senses": {"sense-mail": {"commit": MAIN, "version": "v2-alpha.21"}},
+            "senses": {"senses": [{"id": "mail", "connected": true, "health": {"commit": OLD}}]},
+        })
+    }
+
+    /// The report while launchd runs the job as `job`, and the job's record says it installed
+    /// `commit` as process 42.
+    fn during(status: &Value, job: Option<&str>, commit: Option<&str>) -> Value {
+        let state = crate::auto_update::State {
+            restarting: commit.map(|commit| Restarting {
+                tag: "v2-alpha.21".into(),
+                commit: commit.into(),
+                from: if commit == OLD { MAIN } else { OLD }.into(),
+                at_ms: 1_766_880_000_000,
+                pid: 42,
+                back: commit == OLD,
+            }),
+            ..Default::default()
+        };
+        let launchd = |program: &str, _: &[&str]| match (program, job) {
+            ("id", _) => Ok("501\n".to_string()),
+            (_, Some(pid)) => Ok(format!("job = {{\n\tstate = running\n\tpid = {pid}\n}}")),
+            _ => Err("Could not find service".into()),
+        };
+        let now = crate::auto_update::restarting(state, &launchd);
+        report(Some(status), None, now.as_ref())
+    }
+
+    #[test]
+    fn an_update_waiting_to_restart_the_agent_is_not_red() {
+        let result = during(&waiting(), Some("42"), Some(MAIN));
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(result["fix"].is_null(), "{result}");
+        let says = result["says"].as_str().unwrap();
+        assert!(
+            says.contains("the update job installed v2-alpha.21 at 2025-12-28T00:00:00")
+                && says.contains("restarts each agent here onto it once it has no turn running"),
+            "{says}"
+        );
+        // The line others read, whose colour is what wakes an agent.
+        let lines = crate::doctor_report::lines(&json!({"build": result}));
+        let line = lines.iter().find(|l| l.area == "build").unwrap();
+        assert!(line.ok && line.fix.is_none(), "{:?}", line.says);
+
+        // A sense that started again during the wait runs the new release already.
+        let mut status = waiting();
+        status["senses"]["senses"][0]["health"]["commit"] = json!(MAIN);
+        assert_eq!(during(&status, Some("42"), Some(MAIN))["ok"], true);
+        // The new daemon is up, and the job hasn't restarted this sense yet.
+        let mut after = waiting();
+        after["engine"] = after["installed_engine"].clone();
+        assert_eq!(during(&after, Some("42"), Some(MAIN))["ok"], true);
+        assert_eq!(during(&after, None, Some(MAIN))["ok"], false);
+        // A daemon from a local build has no order against a release, but the job knows.
+        status["engine"]["version"] = json!("0.1.0");
+        assert_eq!(during(&status, Some("42"), Some(MAIN))["ok"], true);
+    }
+
+    #[test]
+    fn a_release_being_put_back_is_not_red_and_is_not_offered_again() {
+        let old = json!({"commit": OLD, "version": "v2-alpha.20", "on_main": true});
+        let mut status = waiting();
+        status["engine"] = status["installed_engine"].clone();
+        status["installed_engine"] = old.clone();
+        status["installed_senses"]["sense-mail"] = old;
+        status["senses"]["senses"][0]["health"]["commit"] = json!(MAIN);
+        let result = during(&status, Some("42"), Some(OLD));
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(result["fix"].is_null(), "{result}");
+        let says = result["says"].as_str().unwrap();
+        assert!(says.contains("put v2-alpha.21 back"), "{says}");
+        assert_eq!(during(&status, None, Some(OLD))["ok"], false);
+    }
+
+    #[test]
+    fn a_daemon_behind_with_no_update_under_way_is_still_red() {
+        for (what, job, commit) in [
+            ("the job is gone", None, Some(MAIN)),
+            ("the record is an earlier job's", Some("43"), Some(MAIN)),
+            ("the job installed nothing", Some("42"), None),
+            (
+                "someone installed another build since",
+                Some("42"),
+                Some(STRAY),
+            ),
+        ] {
+            let result = during(&waiting(), job, commit);
+            assert_eq!(result["ok"], false, "{what}");
+            let fix = result["fix"].as_str().unwrap();
+            assert!(fix.contains("restart --agent slugger"), "{what}: {fix}");
+        }
+    }
+
+    #[test]
+    fn an_update_under_way_hides_no_other_fault() {
+        let mut status = waiting();
+        status["installed_senses"]["sense-mail"] = json!({"problem": "missing"});
+        let result = during(&status, Some("42"), Some(MAIN));
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["sense_issues"][0]["binary"], "sense-mail");
+        assert_eq!(result["fix"], RELEASE_REPAIR);
+
+        let mut status = waiting();
+        status["engine"]["on_main"] = json!(false);
+        assert_eq!(during(&status, Some("42"), Some(MAIN))["ok"], false);
+
+        let mut status = waiting();
+        status["senses"]["senses"][0]["health"]["commit"] = json!(BRANCH);
+        assert_eq!(during(&status, Some("42"), Some(MAIN))["ok"], false);
     }
 }

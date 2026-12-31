@@ -9,8 +9,9 @@
 use crate::breaker::{BreakReason, LoopBreaker};
 use crate::exec::{
     Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest,
-    Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome,
-    Trust, Usage, collect_response, collect_response_streaming, offered_tools, random_hex,
+    OutputOnceEnded, Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext,
+    ToolExecutor, ToolOutcome, Trust, Usage, collect_response, collect_response_streaming,
+    offered_tools, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
@@ -83,6 +84,8 @@ pub struct TurnConfig {
     pub trust: Trust,
     /// Who approved the call this turn resumes with. Only that call runs with their trust.
     pub approver: Option<Trust>,
+    /// The turn whose approval this one answers, when it goes on with that turn's work.
+    pub goes_on: Option<crate::effort::GoesOn>,
     pub approval_ttl_ms: u64,
     /// Renewable lease duration for an in-flight [`ApprovalStage::Executing`] claim.
     pub execution_lease_ms: u64,
@@ -103,6 +106,8 @@ pub struct TurnConfig {
     pub chat: Option<serde_json::Value>,
     /// Only a host providing the built-in terminal action opts in to silent completion.
     pub rest_enabled: bool,
+    /// The host needs a final result, even after tools ran. A deliberate rest still ends the turn.
+    pub expects_result: bool,
     /// What the turn answers, which its calls' [`ToolContext::action_key`]s come from.
     pub cause: Option<Arc<Cause>>,
 }
@@ -153,6 +158,7 @@ impl TurnConfig {
             effort: None,
             trust: Trust::Friend,
             approver: None,
+            goes_on: None,
             approval_ttl_ms: 15 * 60 * 1000,
             execution_lease_ms: DEFAULT_EXECUTION_LEASE_MS,
             subagent_depth: 0,
@@ -163,6 +169,7 @@ impl TurnConfig {
             waiting: None,
             chat: None,
             rest_enabled: false,
+            expects_result: false,
             cause: None,
         }
     }
@@ -431,7 +438,7 @@ fn detect_local_host_id() -> String {
         }
     }
     #[cfg(unix)]
-    if let Ok(out) = std::process::Command::new("hostname").output()
+    if let Ok(out) = std::process::Command::new("hostname").output_once_ended()
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout);
@@ -448,7 +455,7 @@ fn detect_local_host_id() -> String {
         }
     }
     #[cfg(windows)]
-    if let Ok(out) = std::process::Command::new("hostname").output()
+    if let Ok(out) = std::process::Command::new("hostname").output_once_ended()
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout);
@@ -487,7 +494,7 @@ pub fn is_os_pid_alive(pid: u32) -> bool {
     {
         let Ok(out) = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
+            .output_once_ended()
         else {
             return true;
         };
@@ -695,6 +702,8 @@ impl ResumeReport {
 pub enum TurnError {
     #[error(transparent)]
     Model(#[from] ModelError),
+    #[error("the model gave no result (it stopped with {0:?})")]
+    NoResult(StopReason),
     #[error(transparent)]
     Approval(#[from] ApprovalError),
     #[error("the model refused the turn, but approval settlement was not confirmed; do not retry")]
@@ -718,6 +727,7 @@ fn begin_turn_trace(deps: &TurnDeps, cfg: &TurnConfig) -> i64 {
     let id = i64::from_ne_bytes(bytes);
     deps.telemetry
         .emit(event(deps, cfg, "turn_start", Level::Info).attr("turn_id", id));
+    deps.cancel.set_ready(true);
     id
 }
 
@@ -749,9 +759,14 @@ fn run_hooks(
     if !deps.hooks.handles(event) {
         return HookOutcome::default();
     }
-    let out = deps
-        .hooks
-        .run_in_session(&cfg.session_id, cfg.trust, event, subject, input);
+    let out = deps.hooks.run_in_session(
+        &cfg.session_id,
+        cfg.trust,
+        event,
+        subject,
+        input,
+        deps.cancel,
+    );
     record_hooks(deps, cfg, &out);
     out
 }
@@ -5927,7 +5942,9 @@ fn drive(
         }
         breaker.begin_step();
         let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
+        deps.cancel.set_ready(false);
         deliver_steering(deps, cfg, history, dctx, &mut wait)?;
+        deps.cancel.beat();
         // The reply this step goes on with, when the output token limit cut it.
         let so_far = mid_reply(history).0;
         let continuing = so_far.is_some();
@@ -5947,6 +5964,19 @@ fn drive(
         let mut tools = offered_tools(deps.tools, cfg.trust);
         sort_tool_descriptors(&mut tools);
 
+        let with_choice;
+        let goes_on = cfg.goes_on.as_ref();
+        let cfg = match crate::effort::chosen_effort(history, dctx.turn_start, goes_on) {
+            None => cfg,
+            chosen => {
+                with_choice = TurnConfig {
+                    effort: chosen,
+                    ..cfg.clone()
+                };
+                &with_choice
+            }
+        };
+
         let mut system = cfg.system.clone();
         if let Some(bounds) = format_bound_orientation(cfg, breaker.steps(), usage, now_ms) {
             append_uncached_system_note(&mut system, bounds);
@@ -5964,6 +5994,7 @@ fn drive(
         }
         // A request the provider refuses outright fails the same way every time, so a stored
         // block it no longer accepts would sink every later turn: send it repaired, once.
+        deps.cancel.set_ready(true);
         let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
         let sent = match deps.model.complete(&request, deps.cancel) {
             Err(ModelError::InvalidRequest(why)) => {
@@ -6097,13 +6128,20 @@ fn drive(
             let blank =
                 text.trim().is_empty() && stop != StopReason::MaxTokens && !continuing && !wrote;
             let answers_a_chat = can_rest && cfg.chat.is_some();
-            if blank && (!ran_tool || answers_a_chat) && !empty_retried && steps_left {
+            if blank
+                && (!ran_tool || answers_a_chat || cfg.expects_result)
+                && !empty_retried
+                && steps_left
+            {
                 empty_retried = true;
                 deps.telemetry.emit(
                     event(deps, cfg, "empty_end_turn_retry", Level::Warn)
                         .attr("step", breaker.steps()),
                 );
                 continue;
+            }
+            if blank && cfg.expects_result {
+                return Err(TurnError::NoResult(stop));
             }
             // Only `rest` ends a chat's turn quietly. This fails instead, so it is recovered.
             if blank && answers_a_chat {
@@ -6687,7 +6725,8 @@ struct CallStep {
 /// approval decision for the call at `start` when resuming: that call runs (or is refused)
 /// exactly as decided, without hooks or policy. While a person's words or an urgent note wait, a
 /// consequential call runs only when it says it is safe to run twice; otherwise it and the
-/// calls after it are skipped so the model can re-plan.
+/// calls after it are skipped so the model can re-plan. While a warning waits, so is any other
+/// call that changes something.
 fn process_calls(
     deps: &TurnDeps,
     cfg: &TurnConfig,
@@ -6780,12 +6819,12 @@ fn process_calls(
                 }
             }
         } else {
-            let yielding = descriptors
-                .iter()
-                .find(|d| d.name == calls[i].name && d.yields_to_guidance(&calls[i].input));
-            if let Some(tool) = yielding
-                && deps.cancel.has_steering()
-            {
+            let tool = descriptors.iter().find(|d| d.name == calls[i].name);
+            let yielding = tool.filter(|d| {
+                d.yields_to_guidance(&calls[i].input) && deps.cancel.has_steering()
+                    || d.yields_to_warning(&calls[i].input) && deps.cancel.holds_changes()
+            });
+            if let Some(tool) = yielding {
                 deps.telemetry.emit(
                     event(deps, cfg, "tool_calls_preempted", Level::Info)
                         .attr("tool", calls[i].name.as_str())

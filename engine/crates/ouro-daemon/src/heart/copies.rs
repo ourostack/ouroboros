@@ -58,6 +58,7 @@ pub(crate) mod cancels;
 pub(crate) mod loss;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
+mod takeover;
 
 const REFS: &str = "refs/ouro/copies/";
 const MINUTE: u64 = 60_000;
@@ -244,9 +245,9 @@ impl Here {
         if host.is_some_and(crate::hands::tools::finds_people) {
             answers.push(For::Whereabouts.tool().into());
         }
-        let messages_home = daemon.messages_home.clone();
-        let messages_home = messages_home.filter(|home| messages::is_set_up(home));
-        if messages_home.is_some() {
+        let home = daemon.messages_home.as_ref();
+        let messages_home = home.filter(|home| messages::is_set_up(home)).cloned();
+        if home.is_some_and(|home| messages::can_ask_here(home)) {
             answers.push(For::ReadChat.tool().into());
         }
         Self {
@@ -508,6 +509,7 @@ struct State {
     acts_blind: bool,
     /// Work this copy is on, with its chat and when it began.
     acting: HashMap<String, (String, u64)>,
+    takeovers: HashMap<String, takeover::Active>,
     /// Since when each piece of shared work waits its turn, when it was last asked about here, and
     /// when it was first.
     asked: HashMap<String, (u64, u64, u64)>,
@@ -596,6 +598,8 @@ pub struct Copies {
     state: Mutex<State>,
     /// Held while git runs, so two never do at once.
     git: Mutex<()>,
+    /// How long one git command may take. Its own, so a test can hold one for longer.
+    git_limit: Duration,
     stop: AtomicBool,
     kicked: (Mutex<bool>, Condvar),
     calls: calls::Calls,
@@ -640,9 +644,10 @@ pub fn host_id() -> &'static str {
 
 #[cfg(target_os = "macos")]
 fn os_machine_id() -> Option<String> {
+    use ouro_core::exec::OutputOnceEnded;
     let out = std::process::Command::new("/usr/sbin/ioreg")
         .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-        .output()
+        .output_once_ended()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     // `    "IOPlatformUUID" = "0A1B…"`
@@ -817,6 +822,7 @@ impl Copies {
             log,
             state: Mutex::new(state),
             git: Mutex::new(()),
+            git_limit: GIT_LIMIT,
             stop: AtomicBool::new(false),
             kicked: (Mutex::new(false), Condvar::new()),
             calls: calls::Calls::default(),
@@ -834,7 +840,7 @@ impl Copies {
         stdin: Option<&str>,
         stop: &AtomicBool,
     ) -> Result<String, String> {
-        self.git_for(GIT_LIMIT, repo, args, stdin, stop)
+        self.git_for(self.git_limit, repo, args, stdin, stop)
     }
 
     fn git_for(
@@ -855,7 +861,7 @@ impl Copies {
             let in_bundle = |args: &[&str]| {
                 let mut c = git_in(bundle);
                 c.args(args);
-                run_until(c, None, GIT_LIMIT, stop)
+                run_until(c, None, self.git_limit, stop)
             };
             let agent = bundle.file_stem().unwrap_or_default().to_string_lossy();
             let taken = format!("--remotes={}", self.place.remote);
@@ -1340,6 +1346,9 @@ impl Copies {
         state.acts_blind |= blind;
         let last_note = state.peers.values().map(|p| p.note.at_ms).max();
         drop(state);
+        if fetched.is_ok() {
+            self.tell_takeovers();
+        }
         for (machine, send, status) in relay_answers {
             self.store
                 .settle_forwarded_reminder(&machine, &send, status)
@@ -1433,7 +1442,10 @@ impl Copies {
 
     /// Work begun with [`Say::Act`] whose end the store doesn't show has ended.
     fn ended(&self, key: &str) {
-        lock(&self.state).acting.remove(key);
+        let mut state = lock(&self.state);
+        state.acting.remove(key);
+        Self::forget_ended_takeover(&mut state, key);
+        drop(state);
         self.kick();
     }
 
@@ -1718,29 +1730,37 @@ impl Copies {
         }
         state.asked.remove(key);
         state.acting.insert(key.into(), (chat.into(), now));
+        Self::remember_takeover(&mut state, key, chat, now);
         drop(state);
         self.kick();
         Say::Act
     }
 
     /// The due tasks to leave for now, asked before each run: all but the first that is this
-    /// copy's to run.
-    pub fn tasks_to_leave(&self) -> ouro_arc::Result<Vec<String>> {
+    /// copy's to run. Those in `held` wait here, so none of them is that one: another copy can run
+    /// it, and what comes after it goes on.
+    pub fn tasks_to_leave(&self, held: &[String]) -> ouro_arc::Result<Vec<String>> {
         let mut leave = Vec::new();
         let holding = self.store.held_reminders()?;
-        if holding.is_empty() && self.alone() && {
+        let now = self.clock.now_ms();
+        let (alone, no_takeover_evidence) = {
             let state = lock(&self.state);
-            state.unread.is_empty()
+            let none_handed = holding.is_empty()
                 && state
                     .peers
                     .values()
-                    .all(|p| p.note.handed.is_empty() && p.note.holding.is_empty())
-        } {
+                    .all(|p| p.note.handed.is_empty() && p.note.holding.is_empty());
+            (
+                none_handed && state.alone(now) && state.unread.is_empty(),
+                state.peers.is_empty() && state.takeovers.is_empty(),
+            )
+        };
+        if alone && no_takeover_evidence {
             return Ok(leave);
         }
-        let now = self.clock.now_ms();
         let mut on = None;
         let mut running = Vec::new();
+        let mut pending = Vec::new();
         for task in self.store.list_scheduled_tasks()? {
             if let Some(at) = task.next_run_ms.filter(|_| task.status == "running") {
                 running.push(task_run(&task.id, at));
@@ -1750,13 +1770,16 @@ impl Copies {
             let Some(due) = due.filter(|_| task.enabled && task.status == "active") else {
                 continue;
             };
-            if crate::heart::hand_off::stays(&self.store, &task.id) {
-                continue;
-            }
             let key = task_run(&task.id, due);
             let chat = format!("scheduled:{}", task.id);
+            if alone || crate::heart::hand_off::stays(&self.store, &task.id) {
+                Self::remember_takeover(&mut lock(&self.state), &key, &chat, now);
+                pending.push(key);
+                continue;
+            }
             let home = task.machine_id.as_deref();
-            if holding.contains_key(&key)
+            if held.contains(&task.id)
+                || holding.contains_key(&key)
                 || on.is_some()
                 || self.turn_of(&key, &chat, None, home) == Say::Wait
             {
@@ -1771,6 +1794,8 @@ impl Copies {
         state.acting.retain(|key, _| {
             !key.starts_with("scheduled:") || on.as_ref() == Some(key) || running.contains(key)
         });
+        pending.extend(running);
+        Self::forget_unstarted_takeovers(&mut state, &pending);
         Ok(leave)
     }
 

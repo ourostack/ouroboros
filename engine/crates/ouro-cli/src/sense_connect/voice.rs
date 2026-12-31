@@ -275,7 +275,8 @@ impl Connect<'_> {
         // Until they are saved, running this again without them would use the old ones.
         // Without a job, `ouro connect voice` takes this for a first set-up.
         let anew = new_token || new_key || self.option("--listen").is_none();
-        let again = match anew {
+        // The vault still has those of a line that is being brought here.
+        let again = match anew && self.bringing.is_none() {
             true => self.give_again(),
             false => self.again(),
         };
@@ -373,29 +374,30 @@ impl Connect<'_> {
                         let problem = format!(
                             "OpenAI won't have {model} read the replies with this key: {why}; nothing was changed"
                         );
-                        // Bringing every channel takes no options for one of them.
-                        if self.bringing.is_some() {
-                            let without = Line {
-                                speech_model: Some("none"),
-                                ..*line
-                            };
-                            let without = Connect {
-                                asked: without.flags(),
-                                ..*self
-                            };
-                            return Err((
-                                problem,
-                                format!(
-                                    "let the key's project use that model on platform.openai.com, then run `{}` again; or, to have {MODEL} read them, {}",
-                                    carry::command(self.bundle),
-                                    without.give_again()
-                                ),
-                            ));
-                        }
+                        // The whole command, since what ran may be `--bring`, which takes no options.
+                        let without = Line {
+                            speech_model: Some("none"),
+                            ..*line
+                        };
+                        let without = Connect {
+                            asked: without.flags(),
+                            ..*self
+                        };
+                        let without = match anew {
+                            true => without.give_again(),
+                            false => without.again(),
+                        };
+                        let then = match self.bringing {
+                            Some(_) => format!("then run `{}` again", carry::command(self.bundle)),
+                            None => format!(
+                                "then run this again; give `{}` another `--speech-model` or `--voice`",
+                                self.command()
+                            ),
+                        };
                         return Err((
                             problem,
                             format!(
-                                "let the key's project use that model on platform.openai.com, name another model with `--speech-model` or another voice with `--voice`, or add `--speech-model none` to have {MODEL} read them, then run this again"
+                                "let the key's project use that model on platform.openai.com, {then}; or, to have {MODEL} read them, {without}"
                             ),
                         ));
                     }
@@ -632,8 +634,13 @@ impl Connect<'_> {
 
     /// How to give a secret again.
     fn give_again(&self) -> String {
+        // None is saved on a computer the line has yet to come to.
+        let or = match self.bringing {
+            Some(_) => "",
+            None => ", or only the one to change",
+        };
         format!(
-            "run `{}{} --api-key-file <path>`, where the file has the Twilio auth token and the OpenAI API key, each on a line of its own, or only the one to change",
+            "run `{}{} --api-key-file <path>`, where the file has the Twilio auth token and the OpenAI API key, each on a line of its own{or}",
             self.command(),
             self.asked
         )

@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod approved_call_waits;
 mod blank_fields;
 mod boot;
 mod capabilities;
@@ -19,6 +20,9 @@ mod imessage_restart;
 mod lanes_reminders_checkpoints;
 mod live_steer_and_continuity;
 mod mail_sender;
+mod many_asks;
+#[path = "common/many_asks.rs"]
+mod many_asks_agent;
 mod mcp_contract_revalidation;
 mod mcp_resilience;
 mod mcp_sampling;
@@ -37,6 +41,7 @@ mod scheduler_config_wiring;
 mod scheduler_hot_reload;
 mod search_memory_friend;
 mod send_message_attachments;
+mod set_effort;
 #[cfg(target_os = "macos")]
 mod sign_ins;
 mod state_upkeep;

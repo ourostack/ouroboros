@@ -395,7 +395,10 @@ describe("turn-local canonical tool selection", () => {
     expect(outcome.kind).toBe(kind)
     expect(outcome.text).toContain(text)
     expect(view.manager.callTool).toHaveBeenCalledOnce()
-    expect(await execTool("shared_status", {}, context)).toContain(text)
+    const legacy = await execTool("shared_status", {}, context)
+    expect(legacy).toContain(text)
+    if (state === "remote_error") expect(legacy).toMatch(/^error: \[mcp error\]/)
+    if (state === "transport_error") expect(legacy).toMatch(/^\[mcp error\]/)
   })
 
   it.each(["schema", "handler"] as const)("rejects a native %s changed after selection", async (change) => {

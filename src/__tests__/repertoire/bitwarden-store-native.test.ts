@@ -108,12 +108,15 @@ describe("BitwardenCredentialStore native reads", () => {
     expect(bwCalls).toEqual([])
   })
 
-  it("retries a transient reader failure", async () => {
+  it.each([
+    ["a dropped connection", () => new Error("fetch failed: ECONNRESET")],
+    ["no address connecting, which Node throws with no message", () => Object.assign(new AggregateError([new Error("connect ETIMEDOUT 192.0.2.1:443"), new Error("connect EHOSTUNREACH 2001:db8::1:443")]), { code: "ETIMEDOUT" })],
+  ])("retries a transient reader failure: %s", async (_what, failure) => {
     let calls = 0
+    const failing = new NativeVaultReader("https://vault.ouro.bot", "agent@ouro.bot", "secret", { request: async () => { throw failure() }, now: () => 0, hostname: () => "host-a", platform: "linux" })
     const reader = fakeReader(async () => {
       calls += 1
-      if (calls === 1) throw new Error("vault request to /api/sync failed: fetch failed: ECONNRESET")
-      return ITEMS
+      return calls === 1 ? await failing.items() : ITEMS
     })
     await expect(store(reader).getRawSecret("runtime/config", "password")).resolves.toBe("{}")
     expect(calls).toBe(2)

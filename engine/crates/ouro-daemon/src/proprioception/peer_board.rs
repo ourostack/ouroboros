@@ -14,7 +14,7 @@ use super::related::{Page, cards_in, plain};
 use ouro_arc::ArcStore;
 use ouro_core::Trust;
 use ouro_core::redact::SecretRedactor;
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord, sender_among};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -79,6 +79,11 @@ fn peers(friends: &[FriendRecord]) -> impl Iterator<Item = &FriendRecord> {
     friends
         .iter()
         .filter(|f| f.trust_level == Trust::Family && is_agent(f))
+}
+
+/// Whether another friend file has this DID too and gives it less than Family.
+fn held_back(friends: &[FriendRecord], did: &str) -> bool {
+    sender_among(friends, "a2a", did).is_some_and(|f| f.trust_level < Trust::Family)
 }
 
 /// A person's ids, hashed: two agents that know the same person find a mark in common, and neither
@@ -406,7 +411,7 @@ pub(crate) fn made(
     let mut names = BTreeMap::new();
     for peer in peers(&friends) {
         let board = board(peer);
-        for did in dids(peer) {
+        for did in dids(peer).filter(|did| !held_back(&friends, did)) {
             boards.insert(did, board.clone());
             names.insert(did, &peer.name);
         }
@@ -450,6 +455,9 @@ fn newest(arc: &ArcStore, friends: &[FriendRecord]) -> Vec<Board> {
             let ids = &f.external_ids;
             ids.iter().any(|e| e.matches("a2a", &sent.peer, None))
         };
+        if held_back(friends, &sent.peer) {
+            continue;
+        }
         let Some(peer) = peers(friends).find(from) else {
             continue;
         };
@@ -763,5 +771,29 @@ mod tests {
         ] {
             assert!(!says(text, kept), "{kept} in {text}");
         }
+    }
+
+    /// A second file with the peer's DID gives it less, so nothing goes to it, whichever is first.
+    #[test]
+    fn a_did_another_file_shuts_out_gets_no_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("friends")).unwrap();
+        let write = |file: &str, trust: &str, state: &str, did: &str| {
+            let ids = json!([{"provider":"a2a","externalId":did}]);
+            std::fs::write(
+                root.join("friends").join(file),
+                json!({"id":file, "name":file, "kind":"agent", "trustLevel":trust,
+                    "admissionState":state, "externalIds":ids})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write("a.json", "family", "active", "did:test:shared");
+        write("m.json", "family", "active", "did:test:own");
+        write("z.json", "stranger", "revoked", "did:test:shared");
+        let made = made(root, None, 24, 0, &SecretRedactor::new());
+        let boards = made["boards"].as_object().unwrap();
+        assert_eq!(boards.keys().collect::<Vec<_>>(), ["did:test:own"]);
     }
 }

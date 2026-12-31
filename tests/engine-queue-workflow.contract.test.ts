@@ -194,3 +194,49 @@ else {
     expect(wait([going], { WAIT_SECONDS: "2", POLL_SECONDS: "1" }).engine).toBe("true")
   })
 })
+
+describe.each([
+  ["rust-v2.yml", "rust-v2", ["rust", "install", "audit"]],
+  ["rust-v2-sim.yml", "rust-v2-sim", ["sim-and-eval", "lived-in"]],
+])("the required check at the end of %s", (workflow, check, tests) => {
+  const text = readFileSync(join(process.cwd(), ".github", "workflows", workflow), "utf8")
+  const gate = text.slice(text.indexOf("\n  gate:\n"))
+
+  // Whether the job runs and, if it does, whether its step passes. GitHub counts a skipped job as a pass.
+  const report = (changes: string, engine: string, results: string[]): "skipped" | "passes" | "fails" => {
+    const values: Record<string, string> = { "needs.changes.result": changes, "needs.changes.outputs.engine": engine }
+    tests.forEach((job, at) => (values[`needs.${job}.result`] = results[at]!))
+    const condition = /\n    if: >-\n((?: {6}.*\n)+)/.exec(gate)![1]!
+      .replace(/needs\.[\w.-]+/g, (name) => JSON.stringify(values[name]))
+      .replace("always()", "true")
+      .replace(/==/g, "===")
+    if (!(new Function(`return ${condition}`)() as boolean)) return "skipped"
+    mkdirSync(checkout, { recursive: true })
+    const env = Object.fromEntries([...gate.matchAll(/^ {10}(\w+): \$\{\{ (needs\.\S+) \}\}$/gm)].map(([, key, name]) => [key!, values[name!]!]))
+    try {
+      runStep(workflow, `Evaluate ${check} gate`, env)
+      return "passes"
+    } catch {
+      return "fails"
+    }
+  }
+  const all = (result: string): string[] => tests.map(() => result)
+
+  it("needs no machine when everything passed, or there was nothing to test", () => {
+    expect(report("success", "true", all("success"))).toBe("skipped")
+    expect(report("success", "false", all("skipped"))).toBe("skipped")
+  })
+
+  it("fails for anything else", () => {
+    for (const bad of ["failure", "cancelled", "skipped"]) {
+      tests.forEach((_, at) => expect(report("success", "true", all("success").with(at, bad))).toBe("fails"))
+      expect(report(bad, "", all("skipped"))).toBe("fails")
+      expect(report(bad, "false", all("skipped"))).toBe("fails")
+    }
+    expect(report("success", "", all("skipped"))).toBe("fails")
+  })
+
+  it("keeps the required name when it's skipped, which GitHub reports unevaluated", () => {
+    expect(gate).toContain(`\n    name: ${check}\n`)
+  })
+})

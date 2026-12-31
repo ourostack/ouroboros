@@ -80,8 +80,8 @@ fn a_failed_group_turn_tells_the_owner_in_their_chat_and_says_nothing_in_the_gro
     assert!(sent_to(&rec, GROUP).is_empty(), "nothing goes to the group");
     assert_eq!(
         sent_to(&rec, OWNER_CHAT)[1],
-        "A turn in Test Group failed (HTTP 400 from the model) and I couldn't recover, so I \
-         didn't answer there."
+        "A turn in Test Group failed (HTTP 400 from the model) and I couldn't recover, so I haven't answered there yet. \
+         I'll keep trying."
     );
     let notice = rec.outbound.lock().unwrap()[1].clone();
     assert_eq!(notice.idempotency_key, "notice:chat:chat-dm:g1:1:1");
@@ -108,8 +108,8 @@ fn repeated_failures_in_the_same_group_tell_the_owner_once_and_flag_the_streak()
     assert_eq!(
         sent_to(&rec, OWNER_CHAT)[1..],
         [
-            "A turn in a group chat failed (HTTP 400 from the model) and I couldn't recover, so I \
-          didn't answer there.",
+            "A turn in a group chat failed (HTTP 400 from the model) and I couldn't recover, so I haven't answered there yet. \
+         I'll keep trying.",
             // The third failure in a row is a streak, told once on its own.
             "Turns in a group chat have failed 3 times in a row (last: HTTP 400 from the model); \
           something in its history may keep breaking them."
@@ -131,7 +131,8 @@ fn a_failure_in_the_owners_own_chat_is_told_there_when_recovery_fails_too() {
     assert!(rig.host.wait_idle(T));
     assert_eq!(
         sent_to(&rec, OWNER_CHAT)[1],
-        "My answer failed (HTTP 400 from the model) and I couldn't recover, so I didn't answer."
+        "My answer failed (HTTP 400 from the model) and I couldn't recover, so I haven't answered yet. \
+         I'll keep trying."
     );
     client.shutdown();
 }
@@ -218,8 +219,8 @@ fn a_failure_in_someone_elses_chat_is_told_to_the_owner_not_them() {
     assert!(sent_to(&rec, "dm;-;bob").is_empty(), "bob hears nothing");
     assert_eq!(
         sent_to(&rec, OWNER_CHAT)[1],
-        "A turn in my chat with bob failed (HTTP 400 from the model) and I couldn't recover, so \
-         I didn't answer there."
+        "A turn in my chat with bob failed (HTTP 400 from the model) and I couldn't recover, so I haven't answered there yet. \
+         I'll keep trying."
     );
     client.shutdown();
 }
@@ -348,8 +349,8 @@ fn an_abandoned_turn_whose_recovery_fails_tells_the_owner() {
     assert!(rig.host.wait_idle(T));
     assert_eq!(
         sent_to(&rec, OWNER_CHAT)[1],
-        "A turn in Quiet Group failed (HTTP 500 from the model) and I couldn't recover, so I \
-         didn't answer there."
+        "A turn in Quiet Group failed (HTTP 500 from the model) and I couldn't recover, so I haven't answered there yet. \
+         I'll keep trying."
     );
     client.shutdown();
 }
@@ -585,8 +586,8 @@ fn another_family_members_failure_is_told_to_the_owner_not_them() {
     assert!(sent_to(&rec, "dm;-;erin").is_empty(), "erin hears nothing");
     assert_eq!(
         sent_to(&rec, OWNER_CHAT)[1],
-        "A turn in my chat with erin failed (HTTP 400 from the model) and I couldn't recover, so \
-         I didn't answer there."
+        "A turn in my chat with erin failed (HTTP 400 from the model) and I couldn't recover, so I haven't answered there yet. \
+         I'll keep trying."
     );
     client.shutdown();
 }
@@ -693,8 +694,8 @@ fn a_recovery_that_cannot_reach_the_model_says_it_could_not_recover() {
     assert!(sent_to(&rec, GROUP).is_empty());
     assert_eq!(
         sent_to(&rec, OWNER_CHAT)[1],
-        "A turn in Test Group failed (model unreachable) and I couldn't recover, so I didn't \
-         answer there."
+        "A turn in Test Group failed (model unreachable) and I couldn't recover, so I haven't answered there yet. \
+         I'll keep trying."
     );
     client.shutdown();
 }

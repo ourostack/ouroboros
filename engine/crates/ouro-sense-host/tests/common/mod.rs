@@ -30,6 +30,9 @@ pub struct Recorder {
     pub typing: Mutex<Vec<TypingState>>,
     pub paused: Mutex<Vec<bool>>,
     pub executed: Mutex<Vec<String>>,
+    /// What an action answers in place of its result, while it is set.
+    pub action_error: Mutex<Option<RpcError>>,
+    pub action_result: Mutex<Option<serde_json::Value>>,
     pub cancelled: Mutex<Vec<String>>,
     /// What `sense.probe` answers; `None` keeps the SDK's "no round trip" default, and an
     /// error starting "unknown method" answers as a sense built before `sense.probe` would.
@@ -63,7 +66,14 @@ impl SenseHandler for Recorder {
     }
     fn execute_action(&self, r: &ActionRequest) -> ActionResult {
         self.executed.lock().unwrap().push(r.request_id.clone());
-        ActionResult::ok(&r.request_id, serde_json::json!({"done": true}))
+        if let Some(error) = self.action_error.lock().unwrap().clone() {
+            return ActionResult::error(&r.request_id, error);
+        }
+        let said = self.action_result.lock().unwrap().clone();
+        ActionResult::ok(
+            &r.request_id,
+            said.unwrap_or_else(|| serde_json::json!({"done": true})),
+        )
     }
     fn probe(&self) -> Result<String, RpcError> {
         match self.probe.lock().unwrap().clone() {
@@ -361,6 +371,8 @@ pub struct FnRunner {
     pub arrived_read: Mutex<Vec<Option<Vec<String>>>>,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
+    /// The one turn that did, when it matters which.
+    pub wrote_as: Mutex<Option<String>>,
 }
 
 impl FnRunner {
@@ -375,6 +387,7 @@ impl FnRunner {
             arrived: Mutex::default(),
             arrived_read: Mutex::default(),
             wrote: false.into(),
+            wrote_as: Mutex::default(),
         })
     }
 }
@@ -383,10 +396,12 @@ impl TurnRunner for FnRunner {
     fn already_sent(
         &self,
         _: &str,
-        _: &str,
+        key: &str,
         _: &ouro_sense_host::runner::ReplyTo,
     ) -> Result<bool, String> {
-        Ok(self.wrote.load(std::sync::atomic::Ordering::SeqCst))
+        let which = self.wrote_as.lock().unwrap();
+        let this = which.as_ref().is_none_or(|which| which == key);
+        Ok(this && self.wrote.load(std::sync::atomic::Ordering::SeqCst))
     }
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         (self.run)(req, on_delta)

@@ -379,11 +379,11 @@ fn a_peer_that_was_not_reached_gets_the_same_sealed_bytes_through_its_relay() {
 
 #[test]
 fn an_unreached_peer_without_a_relay_is_retryable_and_says_whether_it_may_have_arrived() {
-    // A port nothing listens on: the request never left this machine.
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}/", listener.local_addr().unwrap())
-    };
+    // A port nothing listens on: the request never left this machine. It's the near end of an open
+    // connection, so no other test can be given it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let closed = format!("http://{}/", near.local_addr().unwrap());
     let rig = Rig::new(Some(&closed), None);
     let err = rig.send("k-closed").unwrap_err();
     assert_eq!(err.code, code::RETRYABLE);

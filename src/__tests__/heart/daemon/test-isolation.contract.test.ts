@@ -209,6 +209,8 @@ const OURO_DAEMON_INSTANTIATION_ALLOWLIST = new Set<string>([
   "src/__tests__/heart/daemon/daemon-letters.test.ts",
   // Sends habit wakes to a daemon that is never started; its bundles root and socket path are in a temporary folder.
   "src/__tests__/heart/daemon/habit-lost-run.test.ts",
+  // Sends mcp.call to a daemon that is never started; its bundles root is a temporary folder and its MCP servers are mocked.
+  "src/__tests__/repertoire/mcp-call-from-a-shell.test.ts",
   // Pairing-regression test constructs OuroDaemon to exercise the new
   // try/catch in start() that emits daemon.server_error on mid-startup
   // throws. Can't be tested through a higher-level seam because the

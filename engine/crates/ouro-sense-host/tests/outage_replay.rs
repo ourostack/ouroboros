@@ -249,7 +249,7 @@ fn a_note_left_between_a_turns_attempts_waits_for_the_next_turn() {
 }
 
 #[test]
-fn a_replay_that_keeps_failing_waits_longer_each_time_and_gives_up_at_the_bound() {
+fn a_replay_that_keeps_failing_waits_longer_each_time_and_goes_on_past_the_bound() {
     let provider = Arc::new(Provider::default());
     let (rig, clock) = rig(provider.runner(), |_| {});
     let (client, rec) = connected(&rig, text_caps());
@@ -269,14 +269,10 @@ fn a_replay_that_keeps_failing_waits_longer_each_time_and_gives_up_at_the_bound(
     assert_eq!(rig.host.poll_outage_replays(), 1);
     assert!(rig.host.wait_idle(T));
 
-    // The third attempt is the last (`max_turn_attempts`): the turn is abandoned, an alert
-    // says so, and the person hears it will not be picked up after all.
+    // The third attempt is the turn's last (`max_turn_attempts`): it is abandoned, and an alert
+    // says so. The person was told it will be tried again, and it will: the message stays owed.
     assert_eq!(turn(&rig, KEY), (TurnStatus::Abandoned, 3));
-    assert_eq!(
-        keys(&rec),
-        vec![format!("notice:{KEY}:1:1"), format!("notice:{KEY}:3:1")]
-    );
-    assert!(rec.texts()[1].contains("I've stopped trying"));
+    assert_eq!(keys(&rec), vec![format!("notice:{KEY}:1:1")]);
     let alerts = rig.host.take_alerts();
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].kind, "turn_abandoned");
@@ -289,10 +285,17 @@ fn a_replay_that_keeps_failing_waits_longer_each_time_and_gives_up_at_the_bound(
     assert_eq!(provider.runs(), 3);
 
     clock.advance(DAY_MS);
-    assert_eq!(rig.host.poll_outage_replays(), 0);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
     assert!(rig.host.wait_idle(T));
-    assert_eq!(provider.runs(), 3);
-    assert_eq!(rec.texts().len(), 2);
+    assert_eq!(provider.runs(), 4);
+    assert_eq!(rec.texts().len(), 1);
+    provider.set_down(false);
+    clock.advance(DAY_MS);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts().len(), 2, "answered");
+    clock.advance(DAY_MS);
+    assert_eq!(rig.host.poll_outage_replays(), 0);
     assert_eq!(host_events(&rig, "connected").len(), 1);
     client.shutdown();
 }
@@ -319,8 +322,7 @@ fn a_replay_that_fails_again_never_repeats_the_notice_the_person_already_has() {
     assert_eq!(rig.host.poll_outage_replays(), 1);
     assert!(rig.host.wait_idle(T));
     assert_eq!(turn(&rig, KEY), (TurnStatus::Abandoned, 3));
-    assert_eq!(rec.texts().len(), 2);
-    assert!(rec.texts()[1].contains("I've stopped trying"));
+    assert_eq!(rec.texts().len(), 1);
     client.shutdown();
 }
 
@@ -590,7 +592,7 @@ fn a_follow_up_the_failed_turn_took_in_is_replayed_after_it() {
 }
 
 #[test]
-fn a_follow_up_is_given_up_with_the_turn_it_steered() {
+fn a_follow_up_given_up_with_the_turn_it_steered_is_answered_with_it() {
     let (gate, provider) = (Arc::new(Gate::default()), Arc::new(Provider::default()));
     let (rig, clock) = rig(parks_once(&gate, &provider), |c| {
         c.max_turn_attempts = 1;
@@ -598,20 +600,21 @@ fn a_follow_up_is_given_up_with_the_turn_it_steered() {
     let (client, rec) = connected(&rig, text_caps());
     steer_a_failing_turn(&rig, &client, &gate, &provider);
 
-    // One attempt is all the turn gets: no promise to pick it up, just that it stopped.
+    // One attempt is all the turn gets.
     assert_eq!(turn(&rig, KEY), (TurnStatus::Abandoned, 1));
     assert_eq!(turn(&rig, KEY2).0, TurnStatus::Abandoned);
     assert_eq!(rec.texts().len(), 1);
-    assert!(rec.texts()[0].contains("I've stopped trying"));
+    assert!(rec.texts()[0].contains("I'll keep trying"));
     let alerts = rig.host.take_alerts();
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].key, KEY);
 
     provider.set_down(false);
     clock.advance(DAY_MS);
-    assert_eq!(rig.host.poll_outage_replays(), 0);
+    assert_eq!(rig.host.poll_outage_replays(), 1, "one turn for both");
     assert!(rig.host.wait_idle(T));
-    assert_eq!(provider.runs(), 1);
+    assert_eq!(provider.runs(), 2);
+    assert_eq!(rec.texts().len(), 2);
     client.shutdown();
 }
 

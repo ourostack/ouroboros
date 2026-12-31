@@ -148,10 +148,10 @@ fn only_a_server_configured_for_sampling_reaches_the_agents_model() {
 
 #[test]
 fn a_slow_answer_from_our_model_fails_no_call_but_the_daemons_own() {
-    let sampler = Arc::new(Echo(Mutex::default(), Duration::from_secs(4)));
-    let mcp = tools(vec![entry("friends", true)], sampler)
-        .with_timeout(Duration::from_secs(3))
-        .with_call_timeout(Duration::from_secs(1));
+    // #5119, 2026-12-29: healthy startup and call gaps get at least ten seconds.
+    let sampler = Arc::new(Echo(Mutex::default(), Duration::from_secs(11)));
+    let mcp =
+        tools(vec![entry("friends", true)], sampler).with_call_timeout(Duration::from_secs(10));
     let call = ToolCall {
         id: "t".into(),
         name: "mcp__friends__think".into(),
@@ -170,6 +170,7 @@ fn a_slow_answer_from_our_model_fails_no_call_but_the_daemons_own() {
     assert_eq!(outcome.content, "sampled: a quiet room");
 
     // Every turn waits for the daemon's own calls, so those don't wait for the model.
+    let mcp = mcp.with_timeout(Duration::from_secs(3));
     let ended = mcp.call("friends", "think", json!({})).unwrap();
     let why = ended.unwrap_err();
     assert!(why.contains("did not finish within 3s"), "{why}");

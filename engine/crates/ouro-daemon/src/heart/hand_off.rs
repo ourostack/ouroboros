@@ -18,9 +18,10 @@ use ouro_arc::{
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust, random_hex,
+    ToolOutcome, Trust, deed, random_hex, telling_arg,
 };
 use ouro_hands::CompositeTools;
+use ouro_hands::alarms::brief;
 use ouro_mind::now::{NEWS_PREFIX, gist};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,6 +43,9 @@ pub(crate) struct HandOff {
     /// What the person wrote, letter for letter.
     #[serde(skip_serializing_if = "Option::is_none")]
     words: Option<String>,
+    /// The plan it belongs to and which part, or where one was looked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    part_of: Option<String>,
     /// Who asked for it and where, for a habit it makes. `None` when that isn't known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) origin: Option<HabitOrigin>,
@@ -67,6 +71,10 @@ pub(crate) struct HandOff {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     said: Vec<Said>,
     said_n: u32,
+    /// What it wrote that the asker is shown with a link's key hidden, whole: `without_keys` says
+    /// it can be looked up, also once the job has written more.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hidden: Vec<String>,
     /// How its last turn ended, until the asker has been told.
     #[serde(skip_serializing_if = "Option::is_none")]
     ended: Option<Ended>,
@@ -113,9 +121,23 @@ enum Kind {
 }
 
 impl HandOff {
-    fn tell(&mut self, kind: Kind, text: String) {
+    fn tell(&mut self, kind: Kind, mut text: String) {
+        // It wrote what this quotes for itself; what it asks or finishes with is for the chat.
+        if kind == Kind::Quiet {
+            self.keep_hidden(&text);
+            text = without_keys(&text);
+        }
         self.news_n += 1;
         self.news = Some(News { kind, text });
+    }
+
+    /// Keeps `text`, which the asker is shown by `without_keys`, if that hides part of it.
+    fn keep_hidden(&mut self, text: &str) {
+        let text = text.trim();
+        if ouro_core::redact::hide_link_keys(text) != text && !self.hidden.iter().any(|t| t == text)
+        {
+            self.hidden.push(text.into());
+        }
     }
 
     /// The news has reached the asker, or is on its way in a reminder of its own.
@@ -138,6 +160,9 @@ impl HandOff {
     fn body(&self, id: &str, trust: Trust, kind: Kind, text: &str) -> String {
         let mut body = format!("{text}\n\nThe job: {}\n", self.job);
         body.push_str(&format!("Done means: {}\n", self.done_when));
+        if let Some(part_of) = &self.part_of {
+            body.push_str(&format!("Part of: {part_of}\n"));
+        }
         if let Some(words) = &self.words {
             body.push_str(&format!("What they asked, in their words:\n{words}\n"));
         }
@@ -336,6 +361,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
     }
     let need = |key: &str| text(input, key).ok_or_else(|| format!("`{key}` is required"));
     let (job, done_when, words) = (need("job")?, need("done_when")?, text(input, "words"));
+    let part_of = text(input, "part_of");
     let answer_to = match &input["answer_to"] {
         Value::Null => None,
         to if text(to, "sense").is_some() && text(to, "conversation_id").is_some() => {
@@ -373,6 +399,12 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
             "This job was handed to you from a conversation. Do it here, on your own, until it is \
              done.\n\nThe job: {job}\nDone means: {done_when}\n"
         );
+        if let Some(part_of) = part_of {
+            prompt.push_str(&format!(
+                "Part of: {part_of}\nIf that names a plan, read it first and do this as part of it, not \
+                 beside it.\n"
+            ));
+        }
         if let Some(words) = words {
             prompt.push_str(&format!("What they asked, in their words:\n{words}\n"));
         }
@@ -387,8 +419,10 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
         }
         prompt.push_str(
             "\nYour final text goes back to that conversation, which tells the person, so don't \
-             write to them yourself. Make it the whole result. When you can't go on without an \
-             answer, call `hand_off` with `ask` and end your turn: the answer starts you again \
+             write to them yourself. Make it the whole result. If one of your own tools failed, or \
+             left out something this needed, report it with report_friction even if you found a \
+             way round it, and say so in the result. When you can't go on without an answer, \
+             call `hand_off` with `ask` and end your turn: the answer starts you again \
              here. If you have to stop early, end with why, what is done and which parts are left.",
         );
         let trust = ctx.trust.as_str();
@@ -402,6 +436,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
             job: job.into(),
             done_when: done_when.into(),
             words: words.map(Into::into),
+            part_of: part_of.map(Into::into),
             group: (tries > 1).then(|| made.clone()),
             nth,
             ..HandOff::default()
@@ -421,11 +456,18 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
         Some(_) => "to be told to the person where they asked",
         None => "in a turn of your own, since `answer_to` names no chat",
     };
+    let unplaced = match part_of {
+        Some(_) => "",
+        None => {
+            " You didn't say which plan this is part of: look for one, and tell the job with `id` and \
+             `say`."
+        }
+    };
     Ok(json!({
         "handed_off": ids,
         "next": format!(
             "It works on its own now. You are woken once each when it ends, asks something or goes \
-             quiet, {back}, so don't wait for it or look in on it. Tell the person you're on it."
+             quiet, {back}, so don't wait for it or look in on it. Tell the person you're on it.{unplaced}"
         ),
     }))
 }
@@ -529,9 +571,48 @@ fn last_text(history: &[Message]) -> String {
         .unwrap_or_default()
 }
 
+/// What a job whose saved history is `history` is doing now, for the chat that waits for it.
+fn doing(history: &[Message], redactor: &SecretRedactor) -> String {
+    let last = history.iter().rposition(|m| m.role == Role::Assistant);
+    let (step, after) = last.map_or((&[][..], &[][..]), |at| history[at..].split_at(1));
+    let answered = |id: &str| {
+        let mut blocks = after.iter().flat_map(|m| &m.content);
+        blocks
+            .any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id))
+    };
+    let calls = step.iter().flat_map(Message::tool_uses);
+    let open: Vec<String> = calls
+        .filter(|(id, ..)| !answered(id))
+        .map(|(_, name, input)| {
+            // Hidden while each secret still stands beside its key.
+            let clean = redactor.redact_json(&deed(name, input));
+            let arg = serde_json::from_str(&clean).map_or(clean, |input| telling_arg(&input));
+            let arg = brief(redactor, &arg);
+            let name = redactor.redact(name);
+            match arg.is_empty() {
+                true => format!("`{name}`"),
+                false => format!("`{name}`: {arg}"),
+            }
+        })
+        .collect();
+    match &open[..] {
+        // A turn that goes on after an approval saves its calls only with their results.
+        [] => "It shows no call under way, so it is most likely waiting for the model.".into(),
+        [call] => format!("It is in one call, which has no result yet:\n- {call}"),
+        // The results of a step are saved together, once its last call has ended.
+        calls => format!(
+            "Its last step made these calls, and none shows a result yet. This can't tell which \
+             of them is running:\n- {}",
+            calls.join("\n- ")
+        ),
+    }
+}
+
 /// How a turn of a handed-off job went, kept before its task is settled so a restart between the
 /// two loses nothing.
 pub(crate) struct Went<'a> {
+    /// The occurrence whose history belongs to this result, including after a restart.
+    pub key: &'a str,
     /// What it wrote, `None` when that is only in its history.
     pub text: Option<&'a str>,
     /// Why it stopped, `None` when it finished.
@@ -547,8 +628,9 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         .session_history_generation(&session)
         .map_err(|e| e.to_string())?;
     let history = saved_history(arc, &session);
-    let text = went.text.filter(|t| !t.trim().is_empty());
-    let text = text.map_or_else(|| last_text(&history), Into::into);
+    let turn = crate::resume::span(&history, went.key)
+        .map(|(_, start, end)| &history[start..end])
+        .unwrap_or_default();
     update(arc, id, |job, _| {
         job.seen = seen;
         if went.again {
@@ -576,9 +658,29 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         for said in job.said.iter_mut().filter(|s| s.n <= known) {
             said.tried = true;
         }
-        job.ended = Some(Ended { stopped, text });
+        job.ended = Some(ending(turn, went.text, stopped));
         Ok(())
     })
+}
+
+/// Only a terminal reply is a result. Earlier words are progress, quoted only with a stop reason.
+fn ending(history: &[Message], text: Option<&str>, stopped: Option<String>) -> Ended {
+    let reply = text
+        .map(str::to_string)
+        .or_else(|| ouro_core::turn::finished_reply(history));
+    let stopped = stopped.or_else(|| {
+        reply
+            .as_ref()
+            .is_none_or(|t| t.trim().is_empty())
+            .then(|| "its turn ended without a final reply, so it gave no result".into())
+    });
+    let text = match stopped {
+        None => reply.unwrap_or_default(),
+        Some(_) => reply
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| last_text(history)),
+    };
+    Ended { stopped, text }
 }
 
 /// A job as one pass of the scan reads and changes it.
@@ -609,6 +711,7 @@ impl Row {
 /// Starts the jobs that can go on, and wakes the chats that jobs have news for.
 pub(crate) fn scan(
     arc: &ArcStore,
+    redactor: &SecretRedactor,
     now_ms: u64,
     quiet_after_ms: u64,
     scan: &mut Scan,
@@ -646,7 +749,7 @@ pub(crate) fn scan(
         if row.job.done {
             continue;
         }
-        if let Err(e) = step(arc, row, now_ms, quiet_after_ms, scan) {
+        if let Err(e) = step(arc, redactor, row, now_ms, quiet_after_ms, scan) {
             scan.errors.push(format!("job `{}`: {e}", row.id));
         }
     }
@@ -692,6 +795,10 @@ pub(crate) fn scan(
         };
         rows[at].job.tell(Kind::Ended, text);
         for i in tries {
+            let ended = rows[i].job.ended.clone();
+            if let Some(ended) = ended.filter(|e| e.stopped.is_some()) {
+                rows[i].job.keep_hidden(&ended.text);
+            }
             rows[i].job.group = None;
             if i != at {
                 rows[i].job.done = true;
@@ -701,7 +808,7 @@ pub(crate) fn scan(
         // Together, so no try is told of twice or lost.
         let rows: Vec<&Row> = rows.iter().filter(|r| r.job != r.kept).collect();
         save(arc, &rows, None)?;
-        return self::scan(arc, now_ms, quiet_after_ms, scan);
+        return self::scan(arc, redactor, now_ms, quiet_after_ms, scan);
     }
     for row in &mut rows {
         if let Err(e) = wake(arc, row, now_ms, scan) {
@@ -709,6 +816,27 @@ pub(crate) fn scan(
         }
     }
     Ok(())
+}
+
+/// What a job wrote for itself before it was over, its links' keys hidden.
+fn without_keys(text: &str) -> String {
+    let shown = ouro_core::redact::hide_link_keys(text);
+    let how = if shown == text { "" } else { WHOLE_NOTE };
+    shown + how
+}
+
+const WHOLE_NOTE: &str = "\n(Where a link reads [REDACTED:link-key], its key lets anyone in; \
+    list_scheduled_tasks with the job's `id` shows this whole in `wrote`, read from the machine \
+    the job ran on. A guest's chat finds the job only on that machine.)";
+
+/// What job `id` wrote that its asker was shown with a link's key hidden, whole and oldest first.
+pub(crate) fn wrote(arc: &ArcStore, id: &str, machine: Option<&str>) -> Option<Value> {
+    let job = of(arc, id)?;
+    // A copied database has the job as it was then.
+    if arc.elsewhere()(machine) {
+        return Some(json!("only the job's own `machine` can show this"));
+    }
+    (!job.hidden.is_empty()).then(|| json!(job.hidden))
 }
 
 fn how_it_ended(ended: &Ended) -> String {
@@ -721,7 +849,8 @@ fn how_it_ended(ended: &Ended) -> String {
         }
         (Some(why), false) => format!(
             "It stopped early: {why}. Whatever this doesn't show as done is left. The last thing it \
-             wrote:\n{text}"
+             wrote:\n{}",
+            without_keys(text)
         ),
     }
 }
@@ -729,6 +858,7 @@ fn how_it_ended(ended: &Ended) -> String {
 /// Moves one job on by what its task and its history show now, and keeps that.
 fn step(
     arc: &ArcStore,
+    redactor: &SecretRedactor,
     row: &mut Row,
     now_ms: u64,
     quiet_after_ms: u64,
@@ -766,14 +896,24 @@ fn step(
             if still && !job.quiet && job.question.is_none() {
                 job.quiet = true;
                 let minutes = now_ms.saturating_sub(since) / 60_000;
-                let why = job.stuck.as_ref().map_or_else(
-                    || "It may be in one long step, or stuck.".to_string(),
-                    |why| format!("Its last try failed ({why}), and it will be tried again."),
-                );
-                let wrote = last_text(&saved_history(arc, &session));
+                let history = saved_history(arc, &session);
+                // Until its turn saves a step, the history is of the turn before it. A tick looks
+                // for new history before it claims, at the same time.
+                let saved_since = job.moved_ms > task.claimed_at_ms.unwrap_or_default();
+                let now = || doing(if saved_since { &history } else { &[] }, redactor);
+                let why = match &job.stuck {
+                    None => now(),
+                    Some(why) if task.status == "running" => {
+                        format!("The try before this one failed ({why}). {}", now())
+                    }
+                    Some(why) => {
+                        format!("Its last try failed ({why}), and it will be tried again.")
+                    }
+                };
+                let wrote = last_text(&history);
                 let wrote = match wrote.trim() {
                     "" => String::new(),
-                    wrote => format!(" The last thing it wrote:\n{wrote}"),
+                    wrote => format!("\nThe last thing it wrote:\n{wrote}"),
                 };
                 job.tell(
                     Kind::Quiet,
@@ -800,10 +940,18 @@ fn step(
         }
         status if job.ended.is_none() => {
             // A build that doesn't keep how it went ran it.
-            job.ended = Some(Ended {
-                stopped: (status == "failed").then(|| "its turn failed".into()),
-                text: last_text(&saved_history(arc, &session)),
-            });
+            let history = saved_history(arc, &session);
+            let at = crate::resume::opened(&history);
+            let current = history.get(at).and_then(crate::resume::turn_key);
+            let current = current
+                .and_then(|key| key.rsplit_once(':')?.1.parse::<u64>().ok())
+                .is_some_and(|due| due >= job.began_ms);
+            let turn = if current { &history[at..] } else { &[] };
+            job.ended = Some(ending(
+                turn,
+                None,
+                (status == "failed").then(|| "its turn failed".into()),
+            ));
         }
         _ => {}
     }

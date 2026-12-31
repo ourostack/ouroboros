@@ -33,10 +33,11 @@ function lineTail(text: string, owner: ShellSessionOwner): string {
 }
 
 /** Runs in `cwd` when given, else in the owner's home. */
-export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, cwd?: string): ShellSession {
+export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, env?: NodeJS.ProcessEnv, cwd?: string): ShellSession {
   const id = randomUUID()
   const proc = spawn("sh", ["-c", command], {
     cwd: cwd ?? owner.agentRoot,
+    env,
     stdio: ["pipe", "pipe", "pipe"],
   })
 

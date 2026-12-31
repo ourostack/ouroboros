@@ -399,6 +399,10 @@ pub struct JobMonitor {
     /// Drain the previous job's log before starting a fresh command on resume.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume_job: bool,
+    /// Asked to run the command afresh, however the job stands: one still running is stopped, and
+    /// one that has exited is no news. `resume_job` is set with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_again: bool,
     /// True once the monitor has nothing left to do.
     #[serde(default)]
     pub done: bool,

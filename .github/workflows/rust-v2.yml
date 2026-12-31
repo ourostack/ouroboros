@@ -2,9 +2,8 @@ name: rust-v2
 
 # Ouroboros v2 engine (engine/): format, lint and test on every OS before a change to it merges. Pull requests
 # run Linux and Windows; the merge queue adds macOS.
-# Uses a fast path-detection job (`changes`) and an always-reporting summary gate
-# (`rust-v2`) so the check can be required on main without stalling non-engine PRs
-# or merge-queue builds.
+# Uses a fast path-detection job (`changes`) and a closing job (`rust-v2`),
+# so the check can be required on main without stalling non-engine PRs or merge-queue builds.
 
 on:
   pull_request:
@@ -15,13 +14,12 @@ on:
     paths:
       - "engine/**"
       - ".github/workflows/rust-v2.yml"
-  workflow_dispatch:
+  # By hand: rust-v2-by-hand.yml.
+  workflow_call:
     inputs:
       system:
-        description: Which system to test. The merge queue tests all three before anything merges.
-        type: choice
-        options: [linux, windows, macos, all]
-        default: linux
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -275,7 +273,7 @@ jobs:
         # GitHub has too few Macs for every pull request (#3074), so there the macOS jobs wait for the merge
         # queue, which still runs them all before a change to engine/ merges. A run by hand tests Linux unless it
         # names another system. Ask for macOS only to find a fault that shows there: each such run takes a
-        # Mac that the queue is waiting for. gh workflow run rust-v2.yml --ref <branch> -f system=macos
+        # Mac that the queue is waiting for. gh workflow run rust-v2-by-hand.yml --ref <branch> -f system=macos
         os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || inputs.system == 'linux' && '["ubuntu-latest"]' || inputs.system == 'windows' && '["windows-latest"]' || inputs.system == 'macos' && '["macos-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
         # process is slow, they take longest. On Windows that is 25 to 29 minutes, so they get two jobs of
@@ -353,6 +351,17 @@ jobs:
             "daemon": "-p ouro-daemon -- --skip copies::a_",
             "rest": "--workspace --exclude ouro-daemon"
           }')[matrix.part || 'all'] }} ${{ matrix.os == 'ubuntu-latest' && '-- --test-threads=16' || '' }}
+
+      # Only this disposable-database regression uses SQLite's no-sync file layer.
+      # A separate target keeps its SQLite object out of ordinary and release builds.
+      - name: Concurrent database opening with native locks and no disk syncs
+        if: ${{ !startsWith(matrix.part, 'daemon') }}
+        shell: bash
+        run: >-
+          cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"'
+          test --locked -p ouro-arc --target-dir target/arc-opening-no-sync
+          --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked
+          -- --ignored --exact
 
       - name: Start a daemon after its login keychain was set aside
         if: matrix.os == 'macos-latest'
@@ -487,14 +496,18 @@ jobs:
           echo "::error::The audit couldn't fetch what it needs in 3 tries. Run this job again."
           exit 1
 
-  # Always-reporting summary gate for required branch/merge-queue status checks.
-  # Passes when `changes` reports nothing to test; otherwise
+  # The required check for pull requests and the merge queue. Passes when `changes` reports nothing to test; otherwise
   # requires the cross-OS `rust` matrix, `install` and `audit` to succeed.
   gate:
-    # A run by hand on one system has a name of its own, so its pass can't stand in for the required check.
-    name: ${{ (inputs.system == '' || inputs.system == 'all') && 'rust-v2' || format('rust-v2 on {0} alone', inputs.system) }}
+    # Skipped when everything passed: a merge queue takes a skipped required check as a pass, and there a machine for this job
+    # took 5 minutes to come, 25 at worst (#3074). Anything else runs it, and it fails. A skipped job's name isn't worked out,
+    # so keep it plain text, or the check never reports.
+    name: rust-v2
     needs: [changes, rust, install, audit]
-    if: always()
+    if: >-
+      always() && !(needs.changes.result == 'success' && (needs.changes.outputs.engine == 'false' ||
+      (needs.changes.outputs.engine == 'true' && needs.rust.result == 'success' &&
+      needs.install.result == 'success' && needs.audit.result == 'success')))
     runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
     defaults:

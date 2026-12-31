@@ -12,6 +12,7 @@ if (!agentName) {
 
 import { configureDaemonRuntimeLogger } from "../heart/daemon/runtime-logging"
 import { emitNervesEvent } from "../nerves/runtime"
+import "../heart/connect-time"
 import { exitSense } from "./entry-failure"
 import { leaveCommandsRunning } from "../repertoire/stop-process-tree"
 

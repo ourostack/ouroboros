@@ -18,7 +18,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** The generator's version, written into every generated file; it is core's version. */
-export const ACTIONS_VERSION = "1.17.14";
+export const ACTIONS_VERSION = "1.17.26";
 const GENERATOR = `ouro-actions ${ACTIONS_VERSION}`;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -116,8 +116,13 @@ export interface StringField extends FieldBase {
 export interface NumberField extends FieldBase {
   kind: "number" | "integer";
   min?: number;
+  /**
+   * The value must be more than this: `exclusiveMinimum: 0` for a scale factor, which can be 0.5 and never 0. Use it in
+   * place of `min`. The JSON Schemas carry it as `exclusiveMinimum`, and the Swift refuses an input outside it.
+   */
+  exclusiveMinimum?: number;
   max?: number;
-  /** Input only, and optional: the value left out takes; within `min` and `max`, and a whole number for an integer. */
+  /** Input only, and optional: the value left out takes; within the field's limits, and a whole number for an integer. */
   default?: number;
 }
 export interface BooleanField extends FieldBase {
@@ -490,6 +495,7 @@ function checkDefault(at: string, f: Field, input: boolean): void {
     const whole = f.kind === "integer";
     if (typeof v !== "number" || !Number.isFinite(v) || (whole && !Number.isInteger(v))) throw new Error(`${at}: default ${JSON.stringify(v)} is not ${whole ? "a whole number" : "a number"}. Fix: ${whole ? "a whole number" : "a number"} within min and max, or drop default.`);
     if (f.min !== undefined && v < f.min) throw new Error(`${at}: default ${v} is below min ${f.min}. Fix: a default of ${f.min} or more, or a lower min.`);
+    if (f.exclusiveMinimum !== undefined && v <= f.exclusiveMinimum) throw new Error(`${at}: default ${v} is not more than exclusiveMinimum ${f.exclusiveMinimum}. Fix: a default above ${f.exclusiveMinimum}, or a lower exclusiveMinimum.`);
     if (f.max !== undefined && v > f.max) throw new Error(`${at}: default ${v} is above max ${f.max}. Fix: a default of ${f.max} or less, or a higher max.`);
   }
 }
@@ -546,6 +552,13 @@ function checkField(at: string, f: Field, input: boolean, top: boolean): void {
       }
     }
     if (f.format !== undefined && !(STRING_FORMATS as readonly string[]).includes(f.format)) throw new Error(`${at}: format is ${JSON.stringify(f.format)}. Fix: one of ${STRING_FORMATS.join(", ")}, or leave it out.`);
+  }
+  if ("exclusiveMinimum" in f && f.exclusiveMinimum !== undefined) {
+    const limit: unknown = f.exclusiveMinimum;
+    if (f.kind !== "number" && f.kind !== "integer") throw new Error(`${at}: exclusiveMinimum is only for a number or integer field. Fix: drop exclusiveMinimum.`);
+    if (typeof limit !== "number" || !Number.isFinite(limit) || (f.kind === "integer" && !Number.isSafeInteger(limit))) throw new Error(`${at}: exclusiveMinimum is ${JSON.stringify(limit)}. Fix: ${f.kind === "integer" ? "a whole number" : "a number"} the value must be more than, such as 0.`);
+    if (f.min !== undefined) throw new Error(`${at}: has both min and exclusiveMinimum, two lower limits. Fix: min for "at least", or exclusiveMinimum for "more than".`);
+    if (f.max !== undefined && (f.kind === "integer" ? Math.floor(f.max) : f.max) <= limit) throw new Error(`${at}: max ${f.max} leaves no value more than exclusiveMinimum ${limit}. Fix: a higher max, or a lower exclusiveMinimum.`);
   }
   if (f.kind === "boolean" && f.const !== undefined && f.const !== true) throw new Error(`${at}: const is ${JSON.stringify(f.const)}. Fix: const: true, for a confirmation a program must send, or leave it out.`);
   if (f.kind === "boolean" && f.const !== undefined && f.nullable) throw new Error(`${at}: a const field can't be nullable, since const: true takes only true. Fix: drop nullable.`);
@@ -869,6 +882,7 @@ function fieldSchema(f: Field): Record<string, Json> {
   const s: Record<string, Json> = { type: f.nullable ? [type, "null"] : type, description: describe(f) };
   if (f.kind === "enum") s["enum"] = [...f.values];
   if ((f.kind === "number" || f.kind === "integer") && f.min !== undefined) s["minimum"] = f.min;
+  if ((f.kind === "number" || f.kind === "integer") && f.exclusiveMinimum !== undefined) s["exclusiveMinimum"] = f.exclusiveMinimum;
   if ((f.kind === "number" || f.kind === "integer") && f.max !== undefined) s["maximum"] = f.max;
   if (f.kind === "string" && f.maxLength !== undefined) s["maxLength"] = f.maxLength;
   if (f.kind === "string" && f.pattern !== undefined) s["pattern"] = f.pattern;
@@ -931,6 +945,7 @@ function flagSpec(f: Field): Record<string, Json> {
   if (f.kind === "enum") s["values"] = [...f.values];
   if (f.kind === "number" || f.kind === "integer") {
     if (f.min !== undefined) s["min"] = f.min;
+    if (f.exclusiveMinimum !== undefined) s["exclusiveMinimum"] = f.exclusiveMinimum;
     if (f.max !== undefined) s["max"] = f.max;
   }
   if (f.default !== undefined) s["default"] = f.default;
@@ -1120,6 +1135,10 @@ function swiftEnums(a: Action, intent: boolean): string[] {
   return out;
 }
 
+/** The checks the Swift input must pass before the handler runs: one per field with an exclusiveMinimum. */
+const swiftLimits = (a: Action) =>
+  Object.entries(a.input).flatMap(([n, f]) => ((f.kind === "number" || f.kind === "integer") && f.exclusiveMinimum !== undefined ? [{ n, f, limit: String(f.exclusiveMinimum) }] : []));
+
 function renderSwift(set: ActionSet): string {
   const L: string[] = [
     `// Generated by ${GENERATOR} from the "${set.name}" action set. Don't edit; run generate.`,
@@ -1200,6 +1219,21 @@ function renderSwift(set: ActionSet): string {
     "    public let action: String",
     "}",
     "",
+    // Only a set that declares such a limit gets the type, so no other app's file changes.
+    ...(set.actions.some((a) => swiftLimits(a).length)
+      ? [
+          "/// An input value outside its field's declared limit, refused before the handler runs. Siri and Shortcuts show",
+          "/// the person `message`.",
+          "public struct OuroActionOutOfRange: Error, Sendable, Equatable, CustomLocalizedStringResourceConvertible {",
+          "    public let action: String",
+          "    public let field: String",
+          "    public let message: String",
+          "",
+          '    public var localizedStringResource: LocalizedStringResource { "\\(message)" }',
+          "}",
+          "",
+        ]
+      : []),
     `/// The "${set.name}" action set.`,
     "public enum OuroActions {",
     "    public static let consent: [String: OuroActionConsent] = [",
@@ -1225,6 +1259,7 @@ function renderSwift(set: ActionSet): string {
   for (const a of set.actions) {
     const P = a.names.pascal;
     const agentDoor = a.consent !== "person-only";
+    const limits = swiftLimits(a);
     L.push(`// MARK: ${a.id} (${a.consent})`, "");
     L.push(...swiftEnums(a, agentDoor));
     L.push(...swiftStruct(a, `${P}Input`, a.input), "");
@@ -1260,7 +1295,18 @@ function renderSwift(set: ActionSet): string {
     L.push("    /// The handler alone, with no door and no record: what Reins, the test door, calls.");
     L.push(`    public static func run(_ input: ${P}Input) async throws -> ${P}Output {`);
     L.push(`        guard let perform else { throw OuroActionNotBound(action: id) }`);
-    L.push("        return try await perform(input)", "    }", "}", "");
+    if (limits.length) L.push("        try check(input)");
+    L.push("        return try await perform(input)", "    }");
+    if (limits.length) {
+      L.push("", "    /// Throws OuroActionOutOfRange for a value outside its field's declared limit. A value left out passes.");
+      L.push(`    public static func check(_ input: ${P}Input) throws {`);
+      for (const { n, f, limit } of limits) {
+        const refuse = `throw OuroActionOutOfRange(action: id, field: ${swiftLit(n)}, message: ${swiftLit(`${f.label} must be more than ${limit}.`)})`;
+        L.push(swiftOptional(f) ? `        if let value = input.${swiftId(n)}, !(value > ${limit}) {` : `        if !(input.${swiftId(n)} > ${limit}) {`, `            ${refuse}`, "        }");
+      }
+      L.push("    }");
+    }
+    L.push("}", "");
     const fields = personFields(a);
     if (agentDoor) {
       L.push(`public struct ${P}Intent: AppIntent {`);
@@ -1295,6 +1341,7 @@ function renderSwift(set: ActionSet): string {
         // doesn't warn about an #available else that can't run at the app's deployment target, so from those versions
         // the file builds with no warning. Below them, the else warns once. scripts/apple-check.sh builds both.
         const question = `IntentDialog(${P}Action.confirmation)`;
+        if (limits.length) L.push("        // Refused before the person is asked, since a yes couldn't run it.", `        try ${P}Action.check(self.input)`);
         L.push(
           "        // Consequential: the person says yes before it acts.",
           `        if let confirm = ${P}Action.confirm {`,

@@ -22,8 +22,8 @@ use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_OBLIGATIONS, Mark, Moment, MomentKind,
-    RunningInbound, ScheduledTask, Span, TASK_PAUSED, day_from_ms, lifecycle_open, record_due_ms,
-    record_time_ms,
+    RunningInbound, ScheduledTask, Span, TASK_PAUSED, TASK_WATCHING, day_from_ms, lifecycle_open,
+    record_due_ms, record_time_ms,
 };
 use ouro_core::{Message, Role, Trust};
 use ouro_mind::now::{
@@ -66,6 +66,17 @@ fn place(on: &str, what: &str) -> String {
         return what.into();
     }
     format!("on {on}: {what}")
+}
+
+/// Whether an ask saved from session `key` was made in the chat `session`: its sub-agents count, and
+/// machines can write one iMessage chat two ways.
+fn asked_in(key: &str, session: &str) -> bool {
+    let chat = |s: &'_ str| {
+        let s = s.split("/sub-").next().unwrap_or(s).to_string();
+        let sense = s.split(':').next().unwrap_or_default().to_string();
+        (sense, same_chat(&s).to_string())
+    };
+    chat(key) == chat(session)
 }
 
 impl View<'_> {
@@ -134,6 +145,7 @@ impl View<'_> {
             .map(|t| {
                 let asked = running.iter().flatten().find(|r| {
                     session_of(&r.transport, &r.payload).as_deref() == Some(&t.session_id)
+                        && !ouro_sense_host::relay::is_relay(&r.payload["params"]["transport_meta"])
                 });
                 let ext = asked
                     .and_then(|r| r.payload["params"]["sender_external_id"].as_str())
@@ -153,7 +165,7 @@ impl View<'_> {
             working,
             asked,
             untold: self.untold(&labels),
-            due: self.promises(now_ms),
+            due: self.promises(now_ms, false),
             waiting: self.waiting(&labels, now_ms),
             people: people_times(
                 arc,
@@ -303,6 +315,11 @@ impl View<'_> {
                             None => Ok(r.body["keptBy"].as_str().unwrap_or_default().to_string()),
                         },
                         due: record_due_ms(&r.body).map(day_from_ms),
+                        soon: record_due_ms(&r.body)
+                            .is_some_and(|at| at <= now_ms.saturating_add(DUE_SOON_MS)),
+                        here: r.body["origin"]["key"]
+                            .as_str()
+                            .is_some_and(|key| asked_in(key, self.session)),
                         id: r.id.clone(),
                     };
                     (at, asked)
@@ -374,6 +391,11 @@ impl View<'_> {
             .into_iter()
             .map(|r| r.body)
             .collect();
+        // The board is for a session that may not be the one they came from.
+        for t in &mut tasks {
+            t.title = ouro_core::redact::hide_link_keys(&t.title);
+            t.prompt = ouro_core::redact::hide_link_keys(&t.prompt);
+        }
         let paused = self.arc.flag(crate::PAUSE_CONTROL_FLAG)?;
         let mut there = self.copies.map(Copies::watching).unwrap_or_default();
         there.retain(|(on, w)| {
@@ -642,10 +664,58 @@ impl View<'_> {
             .collect()
     }
 
+    /// Every open ask and promise in full, `friend`'s only when given, with what is live on the cards
+    /// and tasks keeping them. The board counts some of it ([`NowBoard::render`]).
+    pub(crate) fn every_promise(
+        &self,
+        friend: Option<&str>,
+        now_ms: u64,
+    ) -> ouro_arc::Result<String> {
+        // What can't be read must not look like nothing owed.
+        for kind in PROMISE_KINDS {
+            self.arc.list(kind)?;
+        }
+        let labels = Labels::new(self.arc, self.bundle_root);
+        let (asked, since) = self.asked(&labels, now_ms);
+        let mut board = NowBoard {
+            asked,
+            untold: self.untold(&labels),
+            due: self.promises(now_ms, true),
+            all_family: self.whole,
+            session: Some(self.session.into()),
+            ..NowBoard::default()
+        };
+        let open = OpenCards::read(self.bundle_root, |_, _, _| {}).0;
+        board.cards_unknown = open.partial;
+        board.remote_unknown = self.copies.is_some_and(|copies| !copies.observing());
+        let running = self
+            .arc
+            .running_inbound(now_ms.saturating_sub(RUNNING_WINDOW_MS));
+        let active = self.steering.active(None);
+        let work =
+            running.and_then(|rows| self.work(&mut board, since, &open, &active, &rows, now_ms));
+        board.work_unknown = work.is_err();
+        if let Some(friend) = friend {
+            board.asked.retain(|a| a.friend_id == friend);
+            board.untold.retain(|u| u.friend_id == friend);
+            board.due.retain(|d| d.friend_id.as_deref() == Some(friend));
+        }
+        // Other open cards are the board's to show.
+        let mut on = HashSet::new();
+        for ask in &board.asked {
+            on.extend(ask.kept_by.as_deref().ok());
+            let rows = ask.left.iter().filter_map(|step| step.row.as_ref());
+            on.extend(rows.filter_map(|row| Some(row.id.split_once('#')?.0)));
+        }
+        board.work.retain(|w| on.contains(w.id.as_str()));
+        Ok(board.render_promises())
+    }
+
     /// Every open promise nothing is keeping, and any due within [`DUE_SOON_MS`], soonest due
-    /// first. None is left out or only counted: the board is what keeps a promise from going
-    /// quiet. It shows where only Family reads, and to the friend it was made to.
-    fn promises(&self, now_ms: u64) -> Vec<Due> {
+    /// first; with `all`, the rest too. None is left out or only counted: the board is what keeps
+    /// a promise from going quiet. It shows where only Family reads, and to the friend it was made
+    /// to.
+    fn promises(&self, now_ms: u64, all: bool) -> Vec<Due> {
         let mut due: Vec<(Option<u64>, Due)> = Vec::new();
         for kind in PROMISE_KINDS {
             for r in self.arc.list(kind).unwrap_or_default() {
@@ -658,14 +728,15 @@ impl View<'_> {
                 let theirs = kind == KIND_OBLIGATIONS
                     && self.friend_id.is_some()
                     && self.friend_id == r.body["origin"]["friendId"].as_str();
-                if (self.whole || theirs) && (soon || unkept.is_some()) {
+                if (self.whole || theirs) && (all || soon || unkept.is_some()) {
                     let promise = Due {
                         friend_id: r.body["origin"]["friendId"].as_str().map(str::to_string),
-                        title: title(&r.body).unwrap_or(&r.id).to_string(),
+                        title: ouro_core::redact::hide_link_keys(title(&r.body).unwrap_or(&r.id)),
                         id: r.id,
                         day: at.map(day_from_ms),
                         overdue: at.is_some_and(|at| at < now_ms),
                         unkept,
+                        on: r.body["keptBy"].as_str().map(str::to_string),
                     };
                     due.push((at, promise));
                 }
@@ -677,7 +748,8 @@ impl View<'_> {
 
     /// What the other sessions said and decided since this one last looked, for its running turn.
     pub(crate) fn news(&self, now_ms: u64) -> Option<String> {
-        self.said(now_ms, false).0.render_news()
+        let news = self.said(now_ms, false).0.render_news()?;
+        Some(ouro_core::redact::hide_link_keys(&news))
     }
 
     /// The turn's history is saved, so what [`Self::board`] and [`Self::news`] showed is read.
@@ -730,13 +802,13 @@ impl View<'_> {
                     chat: labels.session(&m.session),
                     by: labels.sender(&m.key, &m.session),
                     since: labels.since(&m, now_ms),
-                    text: m.text,
+                    text: ouro_core::redact::hide_link_keys(&m.text),
                     ago_ms,
                 });
             } else if whole {
                 board.rested.push(Rested {
                     chat: labels.session(&m.session),
-                    reason: m.text,
+                    reason: ouro_core::redact::hide_link_keys(&m.text),
                     ago_ms,
                 });
             } else if new {
@@ -884,17 +956,19 @@ fn session_of(transport: &str, payload: &Value) -> Option<String> {
     })
 }
 
-/// A received message in full or a preview of a running prompt.
+/// A received message in full or a preview of a running prompt, its links' keys hidden first, so a
+/// cut can't leave part of one.
 fn asked_text(payload: &Value) -> Option<String> {
     let blocks = payload["params"]["content_blocks"].as_array();
     let text = match blocks {
-        Some(blocks) => blocks
-            .iter()
-            .filter(|b| b["kind"] == "text")
-            .filter_map(|b| b["text"].as_str())
-            .collect::<Vec<_>>()
-            .join(" "),
-        None => ouro_mind::now::prompt_preview(payload["message"].as_str()?),
+        Some(blocks) => {
+            let texts = blocks.iter().filter(|b| b["kind"] == "text");
+            let texts: Vec<_> = texts.filter_map(|b| b["text"].as_str()).collect();
+            ouro_core::redact::hide_link_keys(&texts.join(" "))
+        }
+        None => ouro_mind::now::prompt_preview(&ouro_core::redact::hide_link_keys(
+            payload["message"].as_str()?,
+        )),
     };
     (!text.trim().is_empty()).then_some(text)
 }
@@ -1113,6 +1187,9 @@ impl<'a> Labels<'a> {
         if self.arc.has_session_history(asked).unwrap_or(false) {
             return Ok((asked.to_string(), Vec::new()));
         }
+        if let Some(id) = self.waiting_task(asked) {
+            return Ok((format!("scheduled:{id}"), Vec::new()));
+        }
         let mut ids = self.arc.sessions().map_err(|e| e.to_string())?;
         for turn in running {
             if !ids.contains(&turn.session_id) {
@@ -1210,6 +1287,23 @@ impl<'a> Labels<'a> {
         ))
     }
 
+    /// The task or watch of this machine that `asked` names, by its id or its session's, and that
+    /// can still run. Its session begins with its first turn, which reads what was left for it. A
+    /// `refusal-` task never would: its turn starts from a clean history.
+    fn waiting_task<'n>(&self, asked: &'n str) -> Option<&'n str> {
+        let id = asked.strip_prefix("scheduled:").unwrap_or(asked);
+        let task = self.arc.get_scheduled_task(id).ok()??.body;
+        let waits = matches!(
+            task.status.as_str(),
+            "active" | "running" | TASK_WATCHING | TASK_PAUSED
+        );
+        let elsewhere = match monitors::of(self.arc, id) {
+            Some(watch) => monitors::kept_by(self.arc, &task, &watch).is_some(),
+            None => self.arc.elsewhere()(task.machine_id.as_deref()),
+        };
+        (waits && !elsewhere && !id.starts_with("refusal-")).then_some(id)
+    }
+
     /// Which of `fit` `asker`'s board shows newest: in flight, else the last to speak or rest.
     fn newest_shown(
         &self,
@@ -1248,6 +1342,16 @@ impl<'a> Labels<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_ask_belongs_to_its_chat_however_a_machine_or_a_sub_agent_wrote_it() {
+        use super::asked_in;
+        let chat = "imessage:any;-;+15550100100";
+        assert!(asked_in("imessage:iMessage;-;+15550100100", chat));
+        assert!(asked_in("imessage:any;-;+15550100100/sub-1-a", chat));
+        assert!(!asked_in("imessage:any;-;+15550100200", chat));
+        assert!(!asked_in("mail:+15550100100", chat));
+    }
+
     use super::*;
     use crate::hands::tools::DaemonTools;
     use crate::proprioception::related::Shelf;

@@ -11,8 +11,8 @@ use crate::{
     sense_connect, user_home_dir,
 };
 use ouro_daemon::credentials::CredentialLookup;
-use ouro_daemon::models::{Switch, SwitchError};
-use ouro_daemon::providers::OURO_PROVIDERS;
+use ouro_daemon::models::{Switch, SwitchError, leave_it};
+use ouro_daemon::providers::{OURO_PROVIDERS, Silence};
 use ouro_daemon::{CredentialError, Daemon, SYNTHETIC_PROVIDER};
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -68,6 +68,8 @@ struct Answers {
     manner: Option<String>,
     provider: String,
     model: String,
+    /// Whether the answers name the model.
+    chose_model: bool,
     /// None for the offline model, which needs no account.
     credential: Option<Zeroizing<String>>,
     talk: Option<Talk>,
@@ -203,6 +205,10 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
         replaced = make(&answers, &root, hands, &again)?;
     }
 
+    let open = |root: &Path| {
+        let then = format!("; then run `{again}`, which carries on from there");
+        reopen(root, &format!("{agent} is only part set up: "), &then)
+    };
     let half = |problem: String, fix: &str| {
         stop(
             "hatch_unfinished",
@@ -210,7 +216,9 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
             format!("{fix}; then run `{again}`, which carries on from there"),
         )
     };
-    if let Some((problem, fix)) = went_wrong((hands.start)(open(&root)?)) {
+    let started = (hands.start)(open(&root)?);
+    let again_later = starts_again(&started);
+    if let Some((problem, fix)) = went_wrong(started) {
         return Err(half(format!("it didn't start: {problem}"), &fix));
     }
     let mut bot = None;
@@ -250,6 +258,7 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
             ));
         }
     }
+    let Thinks { model, said, .. } = thinks_with(&answers, &open(&root)?, &word);
     mark_finished(&root, person).map_err(|e| {
         let at = marker.display();
         half(
@@ -265,6 +274,7 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
         }
         None => format!("{person} can talk to it on that computer with `{chat}`."),
     };
+    let meet = format!("{meet} {said}");
     let kept = match resumed {
         true => {
             " It was already made, so it keeps what it was told about them then; they can tell it what has changed."
@@ -278,13 +288,13 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
         false => "",
     };
     let summary = format!(
-        "{agent} is {person}'s own agent now, running on {}. {meet}{kept}{older} Delete {file}: it holds secrets.",
+        "{agent} is {person}'s own agent now, running on {}. {meet}{kept}{older}{again_later} Delete {file}: it holds secrets.",
         hands.computer
     );
     let mut out = done(&answers, &root, &summary);
     out.data = Some(json!({
         "agent": agent, "person": person, "bundle": root, "computer": hands.computer,
-        "telegram": bot, "already_here": false, "carried_on": resumed,
+        "telegram": bot, "already_here": false, "carried_on": resumed, "model": model,
     }));
     out.next = vec![next_step(chat, format!("talk to {agent} on this computer"))];
     Ok(ExecResult::Outcome {
@@ -295,8 +305,12 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
 
 /// An agent whose setup got to the end is only seen to be running: what it is by now is its own.
 fn running(answers: &Answers, root: &Path, hands: &Hands, word: &str) -> Result<ExecResult, Stop> {
+    let exists = format!("{} is already set up, and ", answers.agent);
+    let open = |root: &Path| reopen(root, &exists, "");
     let agent = &answers.agent;
-    if let Some((problem, fix)) = went_wrong((hands.start)(open(root)?)) {
+    let started = (hands.start)(open(root)?);
+    let again_later = starts_again(&started);
+    if let Some((problem, fix)) = went_wrong(started) {
         return Err(stop(
             "hatch_unfinished",
             format!("{agent} is set up, and didn't start: {problem}"),
@@ -304,18 +318,30 @@ fn running(answers: &Answers, root: &Path, hands: &Hands, word: &str) -> Result<
         ));
     }
     let summary = format!(
-        "{agent} was already set up here for {}, and it is running. Nothing in it was changed.",
+        "{agent} was already set up here for {}, and it is running. Nothing in it was changed.{again_later}",
         answers.person
     );
+    let Thinks {
+        provider,
+        model,
+        said,
+    } = thinks_with(answers, &open(root)?, word);
+    let summary = format!("{said} {summary}");
     let mut out = done(answers, root, &summary);
     out.data = Some(json!({
         "agent": agent, "person": answers.person, "bundle": root,
-        "computer": hands.computer, "already_here": true,
+        "computer": hands.computer, "already_here": true, "model": model,
     }));
-    out.next = vec![next_step(
-        format!("{TOOL_NAME} auth --agent {word}"),
-        "replace its model credential",
-    )];
+    out.next = vec![match provider.as_str() {
+        SYNTHETIC_PROVIDER => next_step(
+            format!("{TOOL_NAME} chat --agent {word}"),
+            format!("talk to {agent} on this computer"),
+        ),
+        provider => next_step(
+            keep_key(word, provider),
+            "replace its model credential with the one on standard input",
+        ),
+    }];
     Ok(ExecResult::Outcome {
         text: summary,
         outcome: Box::new(out),
@@ -342,12 +368,100 @@ fn open(root: &Path) -> Result<Daemon, Stop> {
         stop(
             "bundle_unreadable",
             format!("{} doesn't open: {e}", root.display()),
-            format!(
-                "run `{TOOL_NAME} doctor --bundle {}`",
-                shell_word(&root.to_string_lossy())
-            ),
+            // `doctor` can't open it either.
+            "repair the file it names",
         )
     })
+}
+
+/// Opens an agent that is already made, so whoever reads that it doesn't open has to hear, with
+/// `exists`, that it is there.
+fn reopen(root: &Path, exists: &str, then: &str) -> Result<Daemon, Stop> {
+    open(root).map_err(|why| {
+        let (problem, fix) = went_wrong(refused(why)).unwrap_or_default();
+        let (problem, fix) = (format!("{exists}{problem}"), format!("{fix}{then}"));
+        stop("hatch_unfinished", problem, fix)
+    })
+}
+
+/// The command that keeps the credential it is given on standard input.
+fn keep_key(word: &str, provider: &str) -> String {
+    format!("{TOOL_NAME} auth --agent {word} --provider {provider} --credential-stdin")
+}
+
+/// What the agent answers people with, and what to tell them about it.
+struct Thinks {
+    provider: String,
+    model: String,
+    said: String,
+}
+
+/// It comes from the agent's own settings: one that was already made keeps its model whatever the
+/// answers say now, so this says when that isn't the one they name. The answers can be old, and its
+/// person can have moved it since, so whether to move it is theirs to say.
+fn thinks_with(answers: &Answers, daemon: &Daemon, word: &str) -> Thinks {
+    let Answers {
+        agent,
+        person,
+        provider: asked_provider,
+        model: asked,
+        ..
+    } = answers;
+    let named = |lane| {
+        let lane = daemon.bundle().agent.lane(lane);
+        let or_none = |name: &Option<String>| name.clone().unwrap_or_else(|| "nothing".into());
+        (or_none(&lane.provider), or_none(&lane.model))
+    };
+    let outward = named(LaneName::Outward);
+    let inner = named(LaneName::Inner);
+    let on = |(provider, model): &(String, String)| format!("{model} on `{provider}`");
+    let mut said = match inner == outward {
+        true => format!("{agent} thinks with {}.", on(&outward)),
+        false => format!(
+            "{agent} thinks with {} when it talks to people, and {} otherwise.",
+            on(&outward),
+            on(&inner)
+        ),
+    };
+    let uses = |lane: &(String, String)| lane.0 == *asked_provider;
+    let has_account = uses(&outward) || uses(&inner);
+    let only_account = uses(&outward) && uses(&inner);
+    // It has the key already when one of its lanes is on that account.
+    let key = match &answers.credential {
+        Some(credential) if !has_account => {
+            let what = match credential.starts_with('{') {
+                true => "all of `credentials`",
+                false => "the key",
+            };
+            format!(
+                "give {what} on standard input to `{}` and ",
+                keep_key(word, asked_provider)
+            )
+        }
+        _ => String::new(),
+    };
+    let to =
+        format!("{TOOL_NAME} models --agent {word} --lane both --provider {asked_provider} --use");
+    if answers.chose_model {
+        let same = ouro_daemon::models::same_model(asked, &outward.1)
+            && ouro_daemon::models::same_model(asked, &inner.1);
+        if !(only_account && same) {
+            said += &format!(
+                " The answers name {asked} on `{asked_provider}`. If {person} wants that for everything now, {key}run `{to} {}`.",
+                shell_word(asked)
+            );
+        }
+    } else if !has_account {
+        said += &format!(
+            " The answers name an account with `{asked_provider}`, which it doesn't use, and no model. If {person} wants that account, agree on a model with them; then {key}run `{to} <model>`."
+        );
+    }
+    let (provider, model) = outward;
+    Thinks {
+        provider,
+        model,
+        said,
+    }
 }
 
 /// What a step that ends in its own answer got stuck on, and what to do about it.
@@ -358,6 +472,18 @@ fn went_wrong(step: ExecResult) -> Option<(String, String)> {
     let error = outcome.error?;
     let fix = error.fix.unwrap_or_else(|| "clear what it names".into());
     Some((error.problem, fix))
+}
+
+/// What `up` said about starting the agent again after a restart: how it will, or why that isn't
+/// sure. On a Mac and Windows it says nothing when that was set up before.
+fn starts_again(step: &ExecResult) -> String {
+    let ExecResult::Outcome { outcome, .. } = step else {
+        return String::new();
+    };
+    match outcome.data.as_ref().and_then(|d| d["startup"].as_str()) {
+        Some(said) if !said.is_empty() => format!(" {said}"),
+        _ => String::new(),
+    }
 }
 
 /// The text of a file, in UTF-8 or as PowerShell's `>` and `Set-Content -Encoding UTF8` save it.
@@ -554,7 +680,9 @@ fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecRe
             "use an API key from platform.claude.com, or another provider".into(),
         ));
     }
-    let model = word(&given["model"]).unwrap_or_else(|| default_model(&provider).into());
+    let chosen = word(&given["model"]);
+    let chose_model = chosen.is_some();
+    let model = chosen.unwrap_or_else(|| default_model(&provider).into());
     Ok(Ok(Answers {
         agent,
         person,
@@ -562,6 +690,7 @@ fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecRe
         manner: word(&given["manner"]),
         provider,
         model,
+        chose_model,
         credential,
         talk,
     }))
@@ -685,10 +814,23 @@ fn move_in(
         })
         .and_then(|()| {
             (hands.answers)(&daemon, &switch).map_err(|e| {
-                no_model(
-                    format!("{model} on `{provider}`: {e}"),
-                    "check that the credential in the answers file is current and its account can pay, or add a `model` that account has",
-                )
+                let fix = match &e {
+                    SwitchError::TestFailed {
+                        cause: Silence::Busy,
+                        retry_after_ms,
+                        ..
+                    } => leave_it(*retry_after_ms),
+                    SwitchError::TestFailed { cause: Silence::Unreachable, .. } => "check this computer's network connection and any `baseUrl` in the answers file".into(),
+                    SwitchError::Write(_) | SwitchError::ChangedMeanwhile => "check that this computer's disk has room and its AgentBundles folder can be written to".into(),
+                    _ => "check that the credential in the answers file is current and its account can pay, or add a `model` that account has".to_string(),
+                };
+                let mut why = no_model(format!("{model} on `{provider}`: {e}"), &fix);
+                if matches!(e, SwitchError::TestFailed { cause: Silence::Busy, .. })
+                    && let Some(fix) = why.error.as_mut().and_then(|error| error.fix.as_mut())
+                {
+                    fix.push_str(". If it says the same again, check any `baseUrl` in the answers file and whether the provider has an outage");
+                }
+                why
             })
         })
         .and_then(|()| std::fs::rename(staging, root).map_err(|e| not_made(agent, e)));

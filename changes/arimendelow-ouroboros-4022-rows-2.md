@@ -1,0 +1,1 @@
+When an agent opens, links or ticks part of what a person asked for, each part it wrote in words now gets its own row on the desk card, and the reply has the calls that add those rows. Before, the now board could show a part's state only if the agent had used the card's exact row ids, and one agent had done that for none of its 223 unfinished parts.
