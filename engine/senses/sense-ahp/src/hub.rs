@@ -25,6 +25,7 @@ use ouro_sense_sdk::{
     OutboundParams, RpcError, UiStyle, code as sense_code, now_ms,
 };
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
@@ -61,8 +62,8 @@ pub struct HubConfig {
     pub provider: String,
     pub server_name: String,
     pub server_version: String,
-    /// Where sessions, chats and finished turns are saved so a restart keeps them; `None`
-    /// keeps them in memory only.
+    /// Where sessions, chats, finished turns and pending messages are saved so a restart keeps
+    /// them; `None` keeps them in memory only.
     pub state_file: Option<PathBuf>,
     /// Where files attached to prompts are staged for the host. `None` stages them beside the
     /// state file (see [`HubConfig::staging_root`]).
@@ -162,6 +163,7 @@ struct ActiveTurn {
     ephemeral: bool,
     /// The host finished replying but an input request is still open.
     finishing: bool,
+    pending_id: Option<String>,
 }
 
 /// One choice on an approval card, with the digest the host issued for it.
@@ -178,6 +180,7 @@ struct PendingApproval {
     request_id: String,
     turn_id: String,
     options: Vec<ApprovalOption>,
+    answer: Option<(ChatToolCallConfirmedAction, ActionOrigin)>,
 }
 
 pub(crate) struct Waiter {
@@ -194,6 +197,7 @@ struct StreamState {
     replaced: u32,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct QueuedItem {
     id: String,
     message: Message,
@@ -217,6 +221,8 @@ pub(crate) struct Chat {
     turns: Vec<Value>,
     active: Option<ActiveTurn>,
     queued: VecDeque<QueuedItem>,
+    /// Pending messages already moved into a turn but not yet accepted by the host.
+    inflight: Vec<QueuedItem>,
     /// AHP's single steering slot: the steering message waiting for the host to take it,
     /// which clients see as the chat's `steeringMessage` until then.
     steering: Option<PendingSteer>,
@@ -241,6 +247,7 @@ impl Chat {
             turns: Vec::new(),
             active: None,
             queued: VecDeque::new(),
+            inflight: Vec::new(),
             steering: None,
             seen: HashSet::new(),
             loaded_from: 0,
@@ -635,6 +642,14 @@ impl State {
         else {
             return;
         };
+        if let Some(id) = chat
+            .active
+            .as_ref()
+            .and_then(|turn| turn.pending_id.as_deref())
+        {
+            chat.inflight.retain(|item| item.id != id);
+            self.dirty = true;
+        }
         let streams: Vec<String> = chat
             .streams
             .iter()
@@ -679,6 +694,7 @@ impl State {
             owner,
             ephemeral,
             finishing: false,
+            pending_id: queued_id.map(str::to_string),
         });
         self.dirty = true;
         let mut action = json!({"type": "chat/turnStarted", "turnId": turn_id, "startedAt": started_at, "message": message});
@@ -796,6 +812,11 @@ impl State {
         } else {
             "queued"
         };
+        if let Some(chat) = self.chats.get_mut(chat_uri) {
+            chat.inflight.push(item.clone());
+        }
+        self.dirty = true;
+        self.flush();
         self.publish(
             chat_uri,
             json!({"type": "chat/pendingMessageRemoved", "kind": kind_name, "id": item.id}),
@@ -860,6 +881,8 @@ impl State {
                 sending: true,
             });
         }
+        self.dirty = true;
+        self.flush();
         self.deliver(InboundJob {
             params,
             chat: chat_uri.into(),
@@ -1069,6 +1092,7 @@ impl State {
                 request_id,
                 turn_id,
                 options,
+                answer: None,
             });
         }
         true
@@ -1316,6 +1340,10 @@ impl Hub {
             state.store = Some(path);
         }
         state.dirty = false;
+        let chats: Vec<String> = state.chats.keys().cloned().collect();
+        for chat in chats {
+            state.start_next_queued(&chat);
+        }
         Ok(Arc::new(Hub {
             state: Mutex::new(state),
             host_probe: OnceLock::new(),
@@ -1931,6 +1959,7 @@ impl Hub {
             .and_then(|c| c.steering.take())
             .is_some();
         if taken {
+            st.dirty = true;
             st.publish(
                 chat,
                 json!({"type": "chat/pendingMessageRemoved", "kind": "steering", "id": id}),
@@ -1987,6 +2016,125 @@ impl Hub {
             Some(turn) => st.note_steering(chat, &turn, id, &message, failure),
             None => st.refused_turn(chat, item, failure),
         }
+    }
+
+    /// The host accepted a pending message that had already become a turn.
+    pub(crate) fn pending_delivered(&self, chat: &str, id: &str) {
+        let mut st = self.lock();
+        let changed = if let Some(c) = st.chats.get_mut(chat) {
+            let before = c.inflight.len();
+            c.inflight.retain(|item| item.id != id);
+            before != c.inflight.len()
+        } else {
+            false
+        };
+        st.dirty |= changed;
+    }
+
+    /// Publishes an approval choice only after the host accepts it.
+    pub(crate) fn approval_delivered(&self, chat_uri: &str, request_id: &str) {
+        let mut st = self.lock();
+        let (pending, action, origin) = {
+            let Some(chat) = st.chats.get_mut(chat_uri) else {
+                return;
+            };
+            let Some(pos) = chat
+                .approvals
+                .iter()
+                .position(|p| p.request_id == request_id)
+            else {
+                return;
+            };
+            let Some((action, origin)) = chat.approvals[pos].answer.take() else {
+                return;
+            };
+            (chat.approvals.remove(pos), action, origin)
+        };
+        let chosen = action
+            .selected_option_id
+            .as_deref()
+            .and_then(|id| pending.options.iter().find(|o| o.id == id))
+            .or_else(|| {
+                pending
+                    .options
+                    .iter()
+                    .find(|o| o.approve == action.approved)
+            });
+        let selected = chosen.map(ApprovalOption::to_json);
+        let label = chosen.map(|o| o.label.clone());
+        let approved = action.approved;
+        let tool_call_id = action.tool_call_id.clone();
+        st.publish(
+            chat_uri,
+            to_json(&StateAction::ChatToolCallConfirmed(action)),
+            Some(origin),
+        );
+        let mut part = st.tool_part(chat_uri, &tool_call_id).unwrap_or_default();
+        for key in ["status", "confirmationTitle", "options"] {
+            if let Some(o) = part.as_object_mut() {
+                o.remove(key);
+            }
+        }
+        if let Some(option) = selected {
+            merge(&mut part, json!({"selectedOption": option}));
+        }
+        if approved {
+            let done = match label {
+                Some(l) => format!("Approved: {l}"),
+                None => "Approved".to_string(),
+            };
+            st.publish(
+                chat_uri,
+                json!({"type": "chat/toolCallComplete", "turnId": pending.turn_id,
+                    "toolCallId": tool_call_id,
+                    "result": {"success": true, "pastTenseMessage": done}}),
+                None,
+            );
+            merge(
+                &mut part,
+                json!({"status": "completed", "confirmed": "user-action", "success": true,
+                    "pastTenseMessage": done}),
+            );
+        } else {
+            merge(
+                &mut part,
+                json!({"status": "cancelled", "reason": "denied"}),
+            );
+        }
+        st.set_tool_part(chat_uri, &tool_call_id, part);
+        let finish = st.chats.get(chat_uri).is_some_and(|c| {
+            c.approvals.is_empty() && c.active.as_ref().is_some_and(|t| t.finishing)
+        });
+        if finish {
+            st.end_turn(chat_uri, End::Complete, None, PeerToolError::ShuttingDown);
+        }
+    }
+
+    /// Returns an approval to its pending state if the host refuses its answer.
+    pub(crate) fn approval_delivery_failed(&self, chat_uri: &str, request_id: &str, reason: &str) {
+        let mut st = self.lock();
+        let turn = {
+            let Some(chat) = st.chats.get_mut(chat_uri) else {
+                return;
+            };
+            let Some(pending) = chat
+                .approvals
+                .iter_mut()
+                .find(|p| p.request_id == request_id)
+            else {
+                return;
+            };
+            if pending.answer.take().is_none() {
+                return;
+            }
+            pending.turn_id.clone()
+        };
+        st.push_part(
+            chat_uri,
+            &turn,
+            json!({"kind": "systemNotification",
+                "content": format!("Your approval could not reach Ouroboros ({reason}); it is still pending.")}),
+        );
     }
 }
 
@@ -2164,19 +2312,25 @@ impl State {
                     client_id: client_id.into(),
                     attachments,
                 };
-                let kind = a.kind;
+                if steering {
+                    chat.steering = Some(PendingSteer {
+                        item: item.clone(),
+                        sending: false,
+                    });
+                } else {
+                    chat.queued.push_back(item.clone());
+                }
                 self.dirty = true;
+                self.flush();
                 self.publish(
                     chat_uri,
                     to_json(&StateAction::ChatPendingMessageSet(a)),
                     Some(origin.clone()),
                 );
                 if !busy {
-                    self.consume_pending(chat_uri, item, kind);
+                    self.start_next_queued(chat_uri);
                 } else if steering {
                     self.steer(chat_uri, item);
-                } else if let Some(c) = self.chats.get_mut(chat_uri) {
-                    c.queued.push_back(item);
                 }
                 Ok(())
             }
@@ -2199,6 +2353,7 @@ impl State {
                         )));
                     }
                 }
+                self.dirty = true;
                 self.publish(
                     chat_uri,
                     to_json(&StateAction::ChatPendingMessageRemoved(a)),
@@ -2275,6 +2430,7 @@ impl State {
                 }
                 ordered.extend(rest);
                 chat.queued = ordered;
+                self.dirty = true;
                 self.publish(
                     chat_uri,
                     to_json(&StateAction::ChatQueuedMessagesReordered(a)),
@@ -2314,6 +2470,11 @@ impl State {
                 a.tool_call_id, pending.turn_id
             )));
         }
+        if pending.answer.is_some() {
+            return Err(AhpError::InvalidParams(
+                "the approval answer is still being delivered".into(),
+            ));
+        }
         let chosen = match a.selected_option_id.as_deref() {
             Some(id) => Some(pending.options.iter().find(|o| o.id == id).ok_or_else(|| {
                 AhpError::InvalidParams(format!("`{id}` is not an option of this approval"))
@@ -2334,81 +2495,38 @@ impl State {
         else {
             return Err(AhpError::Internal("approval has no options".into()));
         };
-        let selected = chosen.map(ApprovalOption::to_json);
-        let label = chosen.map(|o| o.label.clone());
-        let pending = chat.approvals.remove(pos);
-        let finish = chat.approvals.is_empty() && chat.active.as_ref().is_some_and(|t| t.finishing);
         let approved = a.approved;
-        let tool_call_id = a.tool_call_id.clone();
-        self.publish(
-            chat_uri,
-            to_json(&StateAction::ChatToolCallConfirmed(a)),
-            Some(origin.clone()),
-        );
-        let mut part = self.tool_part(chat_uri, &tool_call_id).unwrap_or_default();
-        for key in ["status", "confirmationTitle", "options"] {
-            if let Some(o) = part.as_object_mut() {
-                o.remove(key);
-            }
-        }
-        if let Some(option) = selected {
-            merge(&mut part, json!({"selectedOption": option}));
-        }
-        if approved {
-            let done = match label {
-                Some(l) => format!("Approved: {l}"),
-                None => "Approved".to_string(),
-            };
-            self.publish(
-                chat_uri,
-                json!({"type": "chat/toolCallComplete", "turnId": pending.turn_id,
-                    "toolCallId": tool_call_id,
-                    "result": {"success": true, "pastTenseMessage": done}}),
-                None,
-            );
-            merge(
-                &mut part,
-                json!({"status": "completed", "confirmed": "user-action", "success": true,
-                    "pastTenseMessage": done}),
-            );
-        } else {
-            merge(
-                &mut part,
-                json!({"status": "cancelled", "reason": "denied"}),
-            );
-        }
-        self.set_tool_part(chat_uri, &tool_call_id, part);
         let decision = if approved {
             Decision::Granted
         } else {
             Decision::Denied
         };
+        let request_id = pending.request_id.clone();
+        let params = InboundParams {
+            idempotency_key: format!("ahp:{chat_uri}:input:{request_id}"),
+            transport: crate::TRANSPORT.into(),
+            conversation_id: chat_uri.into(),
+            thread_id: None,
+            sender_external_id: client_id.into(),
+            sent_at: now_ms(),
+            content_blocks: vec![ContentBlock::ApprovalAnswer {
+                request_id: request_id.clone(),
+                digest,
+                decision,
+            }],
+            attachments: vec![],
+            transport_meta: json!({
+                "ahp": {"channel": chat_uri, "client_id": client_id},
+                "admitted": true,
+            }),
+        };
+        chat.approvals[pos].answer = Some((a, origin.clone()));
         self.deliver(InboundJob {
-            params: InboundParams {
-                idempotency_key: format!("ahp:{chat_uri}:input:{}", pending.request_id),
-                transport: crate::TRANSPORT.into(),
-                conversation_id: chat_uri.into(),
-                thread_id: None,
-                sender_external_id: client_id.into(),
-                sent_at: now_ms(),
-                content_blocks: vec![ContentBlock::ApprovalAnswer {
-                    request_id: pending.request_id,
-                    digest,
-                    decision,
-                }],
-                attachments: vec![],
-                transport_meta: json!({
-                    "ahp": {"channel": chat_uri, "client_id": client_id},
-                    "admitted": true,
-                }),
-            },
+            params,
             chat: chat_uri.into(),
             turn_id: None,
             steering: None,
         });
-        if finish {
-            self.end_turn(chat_uri, End::Complete, None, PeerToolError::ShuttingDown);
-        }
         Ok(())
     }
 

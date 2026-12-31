@@ -63,9 +63,9 @@
 //! - `chat/pendingMessageSet` of kind steering starts a turn when the chat is idle.
 //! - Attachments sent as links (`resource`) are not fetched, and staged files are not cleaned
 //!   up; a file sent again reuses its staged copy.
-//! - A turn still running when the sense stops is saved as cancelled (a crash loses it), and
-//!   queued and pending steering messages are not kept. Each chat keeps its last 200
-//!   finished turns. Without a state file nothing is saved.
+//! - A turn still running when the sense stops is saved as cancelled (a crash loses it), but
+//!   queued and pending steering messages are restored and delivered with the same idempotency
+//!   key. Each chat keeps its last 200 finished turns. Without a state file nothing is saved.
 
 mod conn;
 mod envelope;
@@ -117,9 +117,8 @@ pub struct AhpSenseConfig {
     pub hub: HubConfig,
     /// Overrides the host's heartbeat interval (tests).
     pub heartbeat_override: Option<Duration>,
-    /// How long one message is retried while a retry may help (the host has no credit free,
-    /// is not connected, or refuses it as retryable) before its turn fails or, for a steering
-    /// message, the running turn is told it is still pending.
+    /// How long a prompt is retried while a retry may help before its turn fails. Approval
+    /// answers retry until the host accepts them.
     pub delivery_timeout: Duration,
 }
 
@@ -301,18 +300,22 @@ fn deliver_loop(hub: &Hub, client: &SenseClient, work: &Receiver<Delivery>, time
 }
 
 /// Sends one job, trying again until `timeout` while a retry may help ([`retry_may_help`]).
-/// A retry reuses the idempotency key, so the host never takes a message twice. True once the
-/// host acknowledged it. A failure is never silent: a prompt's turn ends with `chat/error`,
-/// and a steering message stays pending or is refused in the running turn (see
-/// `Hub::steering_failed`). Nothing is sent once its turn ended or a client removed its
-/// steering message.
+/// Approval answers keep retrying until accepted. A retry reuses the idempotency key, so the
+/// host never takes a message twice. True once the host acknowledged it. Nothing is sent once
+/// its turn ended or a client removed its steering message.
 fn deliver(hub: &Hub, client: &SenseClient, job: &InboundJob, timeout: Duration) -> bool {
     let wanted = || match (&job.steering, &job.turn_id) {
         (Some(id), _) => hub.is_steering_pending(&job.chat, id),
         (None, Some(turn)) => hub.is_turn_open(&job.chat, turn),
         (None, None) => true,
     };
-    let deadline = Instant::now() + timeout;
+    let approval_id = match job.params.content_blocks.as_slice() {
+        [ouro_sense_sdk::ContentBlock::ApprovalAnswer { request_id, .. }] => {
+            Some(request_id.clone())
+        }
+        _ => None,
+    };
+    let deadline = approval_id.is_none().then(|| Instant::now() + timeout);
     let (failure, retry) = loop {
         if !wanted() {
             return false;
@@ -321,6 +324,14 @@ fn deliver(hub: &Hub, client: &SenseClient, job: &InboundJob, timeout: Duration)
             Ok(ack) if ack.accepted => {
                 if let Some(id) = &job.steering {
                     hub.steering_delivered(&job.chat, id);
+                } else if let Some(id) = job
+                    .params
+                    .idempotency_key
+                    .strip_prefix(&format!("ahp:{}:pending:", job.chat))
+                {
+                    hub.pending_delivered(&job.chat, id);
+                } else if let Some(id) = &approval_id {
+                    hub.approval_delivered(&job.chat, id);
                 }
                 return true;
             }
@@ -328,7 +339,8 @@ fn deliver(hub: &Hub, client: &SenseClient, job: &InboundJob, timeout: Duration)
             Err(e) => e,
         };
         let retry = retry_may_help(&error);
-        if !retry || Instant::now() >= deadline || hub.is_closed() {
+        if !retry || deadline.is_some_and(|deadline| Instant::now() >= deadline) || hub.is_closed()
+        {
             break (error.to_string(), retry);
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -337,6 +349,8 @@ fn deliver(hub: &Hub, client: &SenseClient, job: &InboundJob, timeout: Duration)
         hub.steering_failed(&job.chat, id, &failure, retry);
     } else if let Some(turn) = &job.turn_id {
         hub.delivery_failed(&job.chat, turn, &failure);
+    } else if let Some(id) = &approval_id {
+        hub.approval_delivery_failed(&job.chat, id, &failure);
     }
     false
 }
