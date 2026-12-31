@@ -186,6 +186,9 @@ impl View<'_> {
                 running.and_then(|rows| self.work(&mut board, since, open, &active, &rows, now_ms));
             board.work_unknown = work.is_err();
         }
+        if crate::heart::obligations::carry::reconcile_board(arc, &mut board).is_err() {
+            board.work_unknown = true;
+        }
         board
     }
 

@@ -657,7 +657,10 @@ impl ArcStore {
     /// the host's confirmation or the exact outbound receipt, even after a crash mid-send.
     pub fn reminder_handoffs(&self, run: &str) -> Result<ReminderHandoffs> {
         self.read_transaction(|tx| {
-            let sql = "SELECT t.status, coalesce(f.value, 0) OR j.receipt IS NOT NULL, \
+            let sql = "SELECT t.status, coalesce(f.value, 0) OR (j.receipt IS NOT NULL \
+                 AND coalesce(json_extract(j.receipt, '$.delivered_at'), 1) != 0 \
+                 AND coalesce(json_extract(j.receipt, '$.confirmed'), 1) != 0 \
+                 AND json_extract(j.receipt, '$.attachment_error') IS NULL), \
                  json_extract(r.value, '$.machine'), json_extract(r.value, '$.send'), a.body, \
                  json_extract(r.value, '$.start_before') \
                  FROM runtime_blobs b, json_each(b.body) r \

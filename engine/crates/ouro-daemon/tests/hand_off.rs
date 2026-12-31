@@ -75,8 +75,22 @@ fn world_with_tool(
     model: Arc<ScriptedModel>,
     tool: Option<Arc<dyn ouro_core::ToolExecutor>>,
 ) -> World {
+    world_with_transport(model, tool, "teams")
+}
+
+fn world_with_transport(
+    model: Arc<ScriptedModel>,
+    tool: Option<Arc<dyn ouro_core::ToolExecutor>>,
+    transport: &str,
+) -> World {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), "handy", json!({}));
+    let root = make_bundle(
+        dir.path(),
+        "handy",
+        json!({
+            "senses":{"cli":{"enabled":true},"teams":{"enabled":true,"transport":transport}}
+        }),
+    );
     let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
     let (daemon, scheduler) = open_with_tool(&root, &clock, &model, tool);
     let teams = Some(TeamsSense::connect(&daemon, &root));
@@ -1248,6 +1262,37 @@ fn a_job_that_ticks_its_steps_goes_on_and_tells_its_result_once() {
         assert_eq!(ask["status"] == "kept", steps.len() == 2, "{ask}");
         assert_eq!(ask["told"].is_string(), steps.len() == 2, "{ask}");
     }
+}
+
+#[test]
+fn a_job_reports_to_the_transport_behind_the_sense() {
+    let w = world_with_transport(
+        model(|_, request| {
+            if has_result(request) {
+                Ok(say("Tram A is cheaper."))
+            } else {
+                tick(1)
+            }
+        }),
+        None,
+        "chat-dm",
+    );
+    w.asked(&["compare fares"]);
+    let mut ask = w
+        .arc()
+        .get_record(KIND_OBLIGATIONS, "trams")
+        .unwrap()
+        .unwrap();
+    ask.body["origin"]["key"] = json!("chat-dm:conv-nora");
+    w.arc()
+        .cas_update(KIND_OBLIGATIONS, "trams", ask.generation, &ask.body)
+        .unwrap();
+    let mut job = comparison();
+    job["job"] = json!("Promise-Step: trams#1\nCompare fares.");
+    w.hand_off(&job);
+    w.settle();
+    assert_eq!(w.sent().len(), 1);
+    assert!(w.ask()["told"].is_string());
 }
 
 #[test]

@@ -214,16 +214,21 @@ pub(crate) fn share(arc: &ArcStore) -> ouro_arc::Result<Vec<Value>> {
                 if !state.closed {
                     // A peer's note can arrive before the ask. Keep its proof locally until
                     // this copy can check it, without silencing the rest of this copy's note.
-                    let Some(ask) = tx.get_record(KIND_OBLIGATIONS, &state.ask)? else {
-                        return Ok(None);
-                    };
-                    let coherent = if state.step == 0 {
-                        !report_ended(&ask.body) || report_version(&ask) < state.report_version
+                    let ask = tx.get_record(KIND_OBLIGATIONS, &state.ask)?;
+                    let coherent = if let Some(ask) = ask {
+                        if state.step == 0 {
+                            !report_ended(&ask.body) || report_version(&ask) < state.report_version
+                        } else {
+                            ask.body["status"] == ASKED
+                                && ask.body["steps"]
+                                    .get(state.step - 1)
+                                    .is_some_and(|step| step["done"].is_null())
+                        }
+                    } else if state.step == 0 && state.uncertain {
+                        // A send can precede the local ask. Its hold must reach the sender's peers.
+                        true
                     } else {
-                        ask.body["status"] == ASKED
-                            && ask.body["steps"]
-                                .get(state.step - 1)
-                                .is_some_and(|step| step["done"].is_null())
+                        return Ok(None);
                     };
                     if !coherent {
                         return Err(ouro_arc::ArcError::Invalid {
@@ -443,6 +448,58 @@ impl Begun {
         self.trust = Some(self.trust.map_or(trust, |old| old.min(trust)));
         self.sessions.insert(session);
     }
+}
+
+/// A report or its receipt can reach a copy before its copy of the ask changes.
+/// Keep the board's own audience and words; a peer can only change what is owed.
+pub(crate) fn reconcile_board(
+    arc: &ArcStore,
+    board: &mut ouro_mind::now::NowBoard,
+) -> ouro_arc::Result<()> {
+    let mut reports = BTreeMap::new();
+    for id in board
+        .asked
+        .iter()
+        .map(|a| &a.id)
+        .chain(board.untold.iter().map(|a| &a.id))
+    {
+        let Some(record) = arc.get_record(KIND, &stem(id, 0))? else {
+            continue;
+        };
+        let state: Carry = serde_json::from_value(record.body)?;
+        let Some(ask) = arc.get_record(KIND_OBLIGATIONS, id)? else {
+            continue;
+        };
+        if report_version(&ask) > state.report_version {
+            continue;
+        }
+        if state.uncertain {
+            board.uncertain_reports.insert(id.clone());
+        }
+        reports.insert(id.clone(), state);
+    }
+    board
+        .untold
+        .retain(|u| reports.get(&u.id).is_none_or(|r| !r.closed));
+    board.due.retain(|d| !reports.contains_key(&d.id));
+    board.asked.retain(|ask| {
+        let Some(state) = reports.get(&ask.id) else {
+            return true;
+        };
+        if !state.closed
+            && let Some(body) = &state.report
+        {
+            board.untold.push(ouro_mind::now::Untold {
+                id: ask.id.clone(),
+                friend_id: ask.friend_id.clone(),
+                who: ask.who.clone(),
+                words: ask.words.clone(),
+                left: super::steps_left(body),
+            });
+        }
+        false
+    });
+    Ok(())
 }
 
 /// One scan, with no model or network call. An unreadable source fails explicitly; it must
@@ -917,9 +974,10 @@ fn covered(
             .values()
             .any(|turn| turn.promise_steps.iter().any(|key| keys.contains(key)))
         || daemon.copies().is_some_and(|copies| {
-            sessions
-                .iter()
-                .any(|session| copies.session_running(session))
+            copies.handling(&keys)
+                || sessions
+                    .iter()
+                    .any(|session| copies.session_running(session))
         })
     {
         return Ok(true);
@@ -1021,13 +1079,14 @@ pub(crate) fn inherit_report_revision(
 ) -> ouro_arc::Result<Option<u64>> {
     if let Some(record) = arc.get_record(KIND, &stem(id, 0))? {
         let state: Carry = serde_json::from_value(record.body)?;
-        let reporting = session
-            .strip_prefix("scheduled:")
-            .filter(|task| task.starts_with(&format!("{}-", record.id)));
+        let reporting = session.strip_prefix("scheduled:").filter(|task| {
+            task.starts_with(&format!("{}-", record.id)) || task.starts_with("wake-handoff-")
+        });
         let local = body["outcomeRevision"].as_u64().unwrap_or(0);
-        if reporting
-            .is_some_and(|task| state.task.as_deref() != Some(task) || state.report_version < local)
-        {
+        if reporting.is_some_and(|task| {
+            (state.task.as_deref() != Some(task) && !state.reminders.contains(task))
+                || state.report_version < local
+        }) {
             return Err(ouro_arc::ArcError::Invalid {
                 what: "promise report",
                 detail: "This report was superseded. Check the current result with `track_promise` before reporting it. Do not repeat the earlier send.".into(),
@@ -1106,48 +1165,44 @@ pub(crate) fn reminder_told(
     chat: &str,
     told: Option<&str>,
 ) -> ouro_arc::Result<()> {
+    let _publication = publication_lock()?;
+    arc.transaction(|tx| settle_report(tx, task, chat, told))
+}
+
+pub(crate) fn settle_report(
+    tx: &ouro_arc::Tx<'_>,
+    task: &ScheduledTask,
+    chat: &str,
+    told: Option<&str>,
+) -> ouro_arc::Result<()> {
     if !hand_off::is_ending(task) {
         return Ok(());
     }
-    let _publication = publication_lock()?;
-    let uncertain = arc.transaction(|tx| {
-        let mut uncertain = false;
-        for record in tx.list_records(KIND)? {
-            let mut state: Carry = serde_json::from_value(record.body)?;
-            if !state.reminders.contains(&task.id)
-                || state
-                    .report
-                    .as_ref()
-                    .is_none_or(|body| body["origin"]["key"] != chat)
-            {
-                continue;
-            }
-            if let Some(told) = told {
-                if let Some(ask) = tx.get_record(KIND_OBLIGATIONS, &state.ask)?
-                    && report_needed(&ask.body)
-                    && report_version(&ask) == state.report_version
-                    && ask.body["origin"]["key"] == chat
-                {
-                    let mut body = ask.body;
-                    body["told"] = Value::from(told);
-                    tx.cas_update(KIND_OBLIGATIONS, &state.ask, ask.generation, &body)?;
-                }
-                state.close();
-            } else {
-                state.uncertain = true;
-                uncertain = true;
-            }
-            save(tx, &record.id, Some(record.generation), &state)?;
+    for record in tx.list_records(KIND)? {
+        let mut state: Carry = serde_json::from_value(record.body)?;
+        if !state.reminders.contains(&task.id)
+            || state
+                .report
+                .as_ref()
+                .is_none_or(|body| body["origin"]["key"] != chat)
+        {
+            continue;
         }
-        Ok(uncertain)
-    })?;
-    if uncertain {
-        arc.record_steer(
-            &format!("{}:unconfirmed", task.id),
-            chat,
-            "The handoff report went out without confirmation. Check this chat before recording the result as told. Do not resend it automatically.",
-            task.last_run_ms.or(task.created_at_ms).unwrap_or_default(),
-        )?;
+        if let Some(told) = told {
+            if let Some(ask) = tx.get_record(KIND_OBLIGATIONS, &state.ask)?
+                && report_needed(&ask.body)
+                && report_version(&ask) == state.report_version
+                && ask.body["origin"]["key"] == chat
+            {
+                let mut body = ask.body;
+                body["told"] = Value::from(told);
+                tx.cas_update(KIND_OBLIGATIONS, &state.ask, ask.generation, &body)?;
+            }
+            state.close();
+        } else {
+            state.uncertain = true;
+        }
+        save(tx, &record.id, Some(record.generation), &state)?;
     }
     Ok(())
 }
@@ -2820,7 +2875,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let close = |told: Value| {
+        let close = |task: &str, told: Value| {
             tools.execute(
                 &ToolCall {
                     id: "close".into(),
@@ -2829,7 +2884,7 @@ mod tests {
                 },
                 &ToolContext {
                     bundle_id: "carry-proof".into(),
-                    session_id: format!("scheduled:{}", tasks[0].id),
+                    session_id: format!("scheduled:{task}"),
                     trust: Trust::Own,
                     approved: false,
                     subagent_depth: 0,
@@ -2838,7 +2893,7 @@ mod tests {
             )
         };
         for invalid in [Value::Null, json!("missing"), json!("old-receipt")] {
-            let result = close(invalid);
+            let result = close(&tasks[0].id, invalid);
             assert!(
                 result.is_error && result.content.contains("own receipt"),
                 "{}",
@@ -2847,7 +2902,13 @@ mod tests {
             scan(&delayed.daemon).unwrap();
             assert!(ready(&delayed.daemon, &tasks[0], NOW).unwrap());
         }
-        let result = close(json!("new-receipt"));
+        let result = close("wake-handoff-old-1", json!("old-receipt"));
+        assert!(
+            result.is_error && result.content.contains("superseded"),
+            "{}",
+            result.content
+        );
+        let result = close(&tasks[0].id, json!("new-receipt"));
         assert!(!result.is_error, "{}", result.content);
         scan(&delayed.daemon).unwrap();
         assert!(delayed.wakes().iter().all(|task| !task.enabled));
@@ -3099,6 +3160,29 @@ mod tests {
             peer.take_from(&w);
             w.take_from(&peer);
             w.arc.cancel_scheduled_task(&wake.id).unwrap();
+            if receipt.is_none() {
+                let missing = World::new();
+                let ask = missing
+                    .arc
+                    .get_record(KIND_OBLIGATIONS, "proof")
+                    .unwrap()
+                    .unwrap();
+                missing
+                    .arc
+                    .delete_record(KIND_OBLIGATIONS, "proof", ask.generation)
+                    .unwrap();
+                for fact in &stale {
+                    learn(&missing.arc, &read_shared(fact).unwrap()).unwrap();
+                }
+                reminder_told(&missing.arc, &wake, "imessage:synthetic-chat", None).unwrap();
+                let reopened = ArcStore::open_bundle(missing.dir.path()).unwrap();
+                assert!(
+                    share(&reopened)
+                        .unwrap()
+                        .iter()
+                        .any(|fact| fact["state"]["uncertain"] == true)
+                );
+            }
             for target in [&w, &peer] {
                 for fact in &stale {
                     learn(&target.arc, &read_shared(fact).unwrap()).unwrap();
@@ -3112,7 +3196,145 @@ mod tests {
                 assert_eq!(report.body["closed"], receipt.is_some());
                 assert_eq!(report.body["uncertain"], receipt.is_none());
                 assert!(target.wakes().iter().all(|task| !task.enabled));
+                let mut req = crate::TurnRequest::new("imessage:synthetic-chat", "What happened?");
+                req.trust = Trust::Family;
+                req.friend_id = Some("synthetic-person".into());
+                let board = target
+                    .daemon
+                    .view(&req, &target.arc, &req.session)
+                    .board(NOW, None);
+                assert!(board.asked.is_empty());
+                let shown = board.render().unwrap_or_default();
+                assert_eq!(
+                    shown.contains("check the chat"),
+                    receipt.is_none(),
+                    "{shown}"
+                );
+                assert!(!shown.contains("tell them, then"), "{shown}");
+                assert_eq!(board.untold.len(), usize::from(receipt.is_none()));
             }
+        }
+    }
+
+    #[test]
+    fn a_relay_receipt_and_its_report_survive_restart_together() {
+        for (at, status) in [
+            (0, ouro_arc::ReminderRelay::Unconfirmed),
+            (NOW, ouro_arc::ReminderRelay::Delivered),
+        ] {
+            let w = World::new();
+            let mut ask = w
+                .arc
+                .get_record(KIND_OBLIGATIONS, "proof")
+                .unwrap()
+                .unwrap();
+            ask.body["status"] = json!("kept");
+            ask.body["told"] = json!(false);
+            ask.body["steps"][0]["done"] = json!("finished");
+            w.arc
+                .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &ask.body)
+                .unwrap();
+            let mut wake = w.task("wake-handoff-proof-1", "active", Some(NOW));
+            wake.title = "A job you handed off is over: proof".into();
+            w.arc
+                .transaction(|tx| bind_reminder(tx, &wake, "Promise-Step: proof#1"))
+                .unwrap();
+            w.arc
+                .claim_due_scheduled_task(NOW, "claim", false, &[])
+                .unwrap()
+                .unwrap();
+            w.arc
+                .record_inbound_for_reminder(
+                    &InboundEvent {
+                        transport: "imessage",
+                        idempotency_key: "relay",
+                        payload: &json!({}),
+                    },
+                    NOW,
+                    Some(("run", "send")),
+                )
+                .unwrap();
+            w.arc
+                .begin_side_effect_with_payload(
+                    &SideEffectAttempt {
+                        idempotency_key: "send",
+                        action: "sense.outbound",
+                        digest: "test",
+                        supports_idempotency: true,
+                        can_reconcile: false,
+                    },
+                    &json!({}),
+                    None,
+                    NOW,
+                )
+                .unwrap();
+            w.arc
+                .record_receipt("send", &json!({"delivered_at": at}), NOW)
+                .unwrap();
+            w.arc.complete_turn("relay").unwrap();
+            assert_eq!(
+                w.arc.reminder_handoffs("run").unwrap().outcome,
+                Some(status)
+            );
+            let receipt = HabitReceipt::new(
+                "relay-result",
+                &wake.id,
+                "scheduled_task",
+                NOW,
+                if at == 0 { "undelivered" } else { "completed" },
+                0,
+                "terminal report",
+                false,
+            );
+            let settle = |tx: &ouro_arc::Tx<'_>| {
+                settle_report(
+                    tx,
+                    &wake,
+                    "imessage:synthetic-chat",
+                    (at != 0).then_some("sent"),
+                )
+            };
+            assert!(
+                w.arc
+                    .finish_handed_reminder_with("claim", &receipt, |tx| {
+                        settle(tx)?;
+                        Err(ouro_arc::ArcError::Invalid {
+                            what: "test",
+                            detail: "interrupted".into(),
+                        })
+                    })
+                    .is_err()
+            );
+            assert_eq!(
+                w.arc
+                    .get_scheduled_task(&wake.id)
+                    .unwrap()
+                    .unwrap()
+                    .body
+                    .status,
+                "running"
+            );
+            assert_eq!(
+                w.arc
+                    .get_record(KIND_OBLIGATIONS, "proof")
+                    .unwrap()
+                    .unwrap()
+                    .body["told"],
+                false
+            );
+            assert!(
+                w.arc
+                    .finish_handed_reminder_with("claim", &receipt, settle)
+                    .unwrap()
+            );
+            let back = Daemon::open(w.dir.path())
+                .unwrap()
+                .with_clock(w.clock.clone());
+            scan(&back).unwrap();
+            assert!(w.wakes().is_empty());
+            let report = w.arc.get_record(KIND, &stem("proof", 0)).unwrap().unwrap();
+            assert_eq!(report.body["closed"], at != 0);
+            assert_eq!(report.body["uncertain"], at == 0);
         }
     }
 

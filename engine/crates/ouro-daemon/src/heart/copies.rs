@@ -144,6 +144,10 @@ struct Note {
     relay_answers: HashMap<String, ouro_arc::ReminderRelay>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     promise_carries: Vec<Value>,
+    /// Only the home copy can run a handed-off job. Other copies need its assignments,
+    /// including while it waits for an answer without a running turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    handoff_steps: Vec<String>,
     /// Chats where it asked for an approval that is still open.
     #[serde(default)]
     asking: Vec<String>,
@@ -1031,7 +1035,10 @@ impl Copies {
                 None => match store.get_side_effect(&send).map_err(err)? {
                     Some(row)
                         if row.action == ouro_sense_sdk::method::OUTBOUND
-                            && row.receipt.is_some() =>
+                            && row
+                                .receipt
+                                .as_ref()
+                                .is_some_and(crate::Delivered::confirmed_receipt) =>
                     {
                         ouro_arc::ReminderRelay::Delivered
                     }
@@ -1060,6 +1067,12 @@ impl Copies {
             &tasks,
             store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
         );
+        let handoff_steps = tasks
+            .iter()
+            .filter(|task| super::hand_off::is_untold(store, task) && task.status != "cancelled")
+            .flat_map(monitors::assigned_steps)
+            .map(str::to_owned)
+            .collect();
         // A watch or a handed-off job is told of only by its own machine.
         tasks.retain(|t| !paused_here(t) && !crate::heart::hand_off::stays(store, &t.id));
         // Until the task is settled, how its run ended is not the last word on it.
@@ -1120,6 +1133,7 @@ impl Copies {
             receipts,
             task_sources: store.task_sources(&tasks).map_err(err)?,
             promise_carries: super::obligations::carry::share(store).map_err(err)?,
+            handoff_steps,
             tasks,
             handed,
             holding: store.held_reminders().map_err(err)?,
@@ -1524,6 +1538,18 @@ impl Copies {
                 .collect::<Vec<_>>()
         };
         up.flat_map(on).collect()
+    }
+
+    pub(crate) fn handling(&self, steps: &std::collections::BTreeSet<String>) -> bool {
+        let now = self.clock.now_ms();
+        lock(&self.state).peers.values().any(|peer| {
+            peer.alive(now)
+                && peer
+                    .note
+                    .handoff_steps
+                    .iter()
+                    .any(|key| steps.contains(key))
+        })
     }
 
     pub(crate) fn session_running(&self, session: &str) -> bool {
@@ -2509,12 +2535,8 @@ fn malformed_promise_carry_does_not_discard_the_peers_other_work() {
     );
 }
 
-#[test]
-fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_steps() {
-    use crate::proprioception::{now_board::View, steering::Steering};
-
-    let dir = tempfile::tempdir().unwrap();
-    let now = 1_797_777_000_000;
+#[cfg(test)]
+fn test_copies(dir: &tempfile::TempDir, now: u64) -> (Copies, Copies) {
     let copy = |name: &str| {
         let bundle = dir.path().join(name);
         let store = ArcStore::open_bundle(&bundle).unwrap();
@@ -2535,7 +2557,100 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
             Arc::new(ouro_core::telemetry::NullSink),
         )
     };
-    let (here, peer) = (copy("here"), copy("studio"));
+    (copy("here"), copy("studio"))
+}
+
+#[test]
+fn a_forwarded_reminder_must_have_a_confirmed_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_797_777_000_000;
+    let (here, peer) = test_copies(&dir, now);
+    let mut note = here.note(now, false).unwrap();
+    for (key, at) in [("unconfirmed", 0), ("confirmed", now)] {
+        note.handed
+            .entry("run".into())
+            .or_default()
+            .push(("studio".into(), key.into(), None));
+        peer.store
+            .begin_side_effect_with_payload(
+                &ouro_arc::SideEffectAttempt {
+                    idempotency_key: key,
+                    action: "sense.outbound",
+                    digest: "test",
+                    supports_idempotency: true,
+                    can_reconcile: false,
+                },
+                &json!({}),
+                None,
+                now,
+            )
+            .unwrap();
+        peer.store
+            .record_receipt(key, &json!({"delivered_at":at}), now)
+            .unwrap();
+    }
+    lock(&peer.state)
+        .peers
+        .insert("here".into(), Peer::new(note, now, None));
+    let answers = peer.note(now, false).unwrap().relay_answers;
+    assert_eq!(answers["unconfirmed"], ouro_arc::ReminderRelay::Unconfirmed);
+    assert_eq!(answers["confirmed"], ouro_arc::ReminderRelay::Delivered);
+}
+
+#[test]
+fn a_job_waiting_for_an_answer_is_covered_only_while_its_home_is_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_797_777_000_000;
+    let (here, peer) = test_copies(&dir, now);
+    let mut job = peer.store.wake_task(
+        "handoff-paper".into(),
+        "Paper".into(),
+        "Work.\n\nThe job: Promise-Step: paper#1\nDone means: printed.".into(),
+        "family",
+        now,
+    );
+    job.status = ouro_arc::TASK_WATCHING.into();
+    peer.store.create_scheduled_task(&job).unwrap();
+    peer.store
+        .put_record(
+            ouro_arc::KIND_HAND_OFFS,
+            &job.id,
+            &json!({"question":"Which paper?"}),
+        )
+        .unwrap();
+    let hearing = |stopped| {
+        let note = peer.note(now, stopped).unwrap();
+        assert!(note.tasks.iter().all(|task| task.id != job.id));
+        lock(&here.state)
+            .peers
+            .insert("studio".into(), Peer::new(note, now, None));
+        here.handling(&std::collections::BTreeSet::from(["paper#1".into()]))
+    };
+    assert!(hearing(false));
+    assert!(!hearing(true));
+    let record = peer
+        .store
+        .get_record(ouro_arc::KIND_HAND_OFFS, &job.id)
+        .unwrap()
+        .unwrap();
+    peer.store
+        .cas_update(
+            ouro_arc::KIND_HAND_OFFS,
+            &job.id,
+            record.generation,
+            &json!({"done":true}),
+        )
+        .unwrap();
+    assert!(!hearing(false));
+}
+
+#[test]
+fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_steps() {
+    use crate::proprioception::{now_board::View, steering::Steering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_797_777_000_000;
+    let (here, peer) = test_copies(&dir, now);
     let ask = json!({"status":"asked", "words":"prepare proofs", "origin":{"friendId":"pat"},
         "steps":[{"step":"front"}, {"step":"back"}]});
     here.store

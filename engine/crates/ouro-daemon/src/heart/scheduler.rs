@@ -1313,6 +1313,14 @@ impl BackgroundScheduler {
         }
     }
 
+    fn report_chat(&self, sense: &str, chat: &str) -> String {
+        let Some(host) = self.daemon.sense_host() else {
+            return format!("{sense}:{chat}");
+        };
+        let (transport, conversation) = host.goes_to(sense, chat);
+        format!("{transport}:{conversation}")
+    }
+
     /// A relay either sends the line, hears it in the chat's answer, or finishes without
     /// confirming it. The relay already wakes the agent about an omission or doubtful send;
     /// report that here rather than starting a competing retry.
@@ -1389,15 +1397,20 @@ impl BackgroundScheduler {
             receipt.outcome = "undelivered".into();
             receipt.summary = truncate_summary(&format!("Not delivered: {diagnostic}"));
         }
-        if !arc.finish_handed_reminder(claim, &receipt)? {
-            return Ok(true);
+        {
+            let to = self.report_chat(sense, chat);
+            let _publication = super::obligations::carry::publication_lock()?;
+            if !arc.finish_handed_reminder_with(claim, &receipt, |tx| {
+                super::obligations::carry::settle_report(
+                    tx,
+                    task,
+                    &to,
+                    delivered.then_some("the busy chat sent it"),
+                )
+            })? {
+                return Ok(true);
+            }
         }
-        super::obligations::carry::reminder_told(
-            arc,
-            task,
-            &format!("{sense}:{chat}"),
-            delivered.then_some("the busy chat sent it"),
-        )?;
         self.daemon.mark_snapshots_dirty();
         let now = self.daemon.clock().now_ms();
         if !delivered {
@@ -1751,7 +1764,7 @@ impl BackgroundScheduler {
             if let Err(e) = super::obligations::carry::reminder_told(
                 arc,
                 &claimed.task,
-                &format!("{sense}:{conv}"),
+                &self.report_chat(sense, conv),
                 told,
             ) {
                 report.errors.push(e.to_string());
