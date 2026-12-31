@@ -8,7 +8,7 @@
 
 use ouro_core::{
     CancelToken, ContentBlock, Effect, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, Role, StopReason, Usage,
+    ModelStream, Role, StopReason, Trust, Usage,
 };
 use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
@@ -498,13 +498,11 @@ fn told_of_a_cut_off_child(tool: &str, input: &Value) -> (tempfile::TempDir, Str
     let before = Daemon::open(&root).unwrap();
     let gate = Arc::new(Gate::default());
     let model: Arc<dyn ModelExecutor> = Arc::new(ActingChild(Arc::clone(&gate)));
-    let spawned = call(
-        &before,
-        &model,
-        "chat-1",
-        "subagent_spawn",
-        json!({"task": format!("CALL {tool} {input}"), "allowed_tools": [tool]}),
-    );
+    let input = json!({"task": format!("CALL {tool} {input}"), "allowed_tools": [tool]});
+    let mut ask = TurnRequest::new("chat-1", &format!("/tool subagent_spawn {input}"));
+    ask.trust = Trust::Family;
+    let spawned = before.run_turn_arc(&ask, Arc::clone(&model)).unwrap();
+    let spawned: Value = serde_json::from_str(&spawned.text).unwrap();
     let id = spawned["id"].as_str().unwrap().to_string();
     gate.wait_until_holding(1);
 
@@ -536,7 +534,10 @@ fn a_parent_hears_what_its_cut_off_child_already_did() {
     let input = json!({"path": "sent.txt", "content": "synthetic order"});
     let (dir, id, told) = told_of_a_cut_off_child("write_file", &input);
     let wrote = dir.path().join("companion.ouro").join("sent.txt");
-    assert!(wrote.is_file(), "the child acted before it was cut off");
+    assert!(
+        wrote.is_file(),
+        "the child acted before it was cut off: {told}"
+    );
     for part in [
         "`write_file`",
         "synthetic order",
