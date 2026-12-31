@@ -224,6 +224,8 @@ export interface OuroCliDeps {
   runSerpentGuide?: (forV2?: GuideForV2) => Promise<string | null>
   /** Where ouro-v2 is installed, or null. */
   findOuroV2?: () => string | null
+  /** Installs ouro-v2 where findOuroV2 looks; unset where this computer has none to install. */
+  installOuroV2?: () => Promise<void>
   /** The Copilot address GitHub gives a token's account. */
   discoverCopilotBaseUrl?: (token: string) => Promise<string>
   runAuthFlow?: (input: RuntimeAuthInput) => Promise<RuntimeAuthResult>

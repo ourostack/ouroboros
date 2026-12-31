@@ -5,7 +5,7 @@ import valid from "semver/functions/valid"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { pinHoldsUntil } from "../versioning/self-update"
 import { readUpdateState, SELF_UPDATE_FAILURE_OUTCOMES } from "../versioning/update-state"
-import { runCliUpdateCheckWithTimeout, updaterAgentLine, v2Missing, writeVersionIntentWithRecoveryLauncher } from "./cli-exec"
+import { getOuroV2, runCliUpdateCheckWithTimeout, updaterAgentLine, v2Missing, writeVersionIntentWithRecoveryLauncher } from "./cli-exec"
 import type { OuroCliCommand, OuroCliDeps } from "./cli-types"
 import { runV2Command } from "./v2-daemon"
 import { v2AgentsHere } from "./v2-lifecycle"
@@ -37,7 +37,9 @@ export async function updateEverything(command: UpdateCommand, deps: OuroCliDeps
   const [v2Agent] = v2AgentsHere(deps)
   if (v2Agent && !command.check) deps.writeStdout("Updating ouro-v2.")
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
-  const exitCode = await (deps.runV2Command ?? runV2Command)("update", ["update", ...(command.check ? ["--check"] : [])])
+  let exitCode = await (deps.runV2Command ?? runV2Command)("update", ["update", ...(command.check ? ["--check"] : [])])
+  // Installing it brings the newest.
+  if (exitCode === null && v2Agent && !command.check && await getOuroV2(`${v2Agent.name} can't run`, deps)) exitCode = 0
   emitNervesEvent({ component: "daemon", event: "daemon.update_everything_end", message: "updated ouro and ouro-v2", meta: { ouro: ouro.ok, ouroV2: exitCode } })
   if (exitCode === null) {
     if (v2Agent) throw v2Missing(`${v2Agent.name} runs on ouro-v2`, `ouro-v2 was${command.check ? "n't checked" : "n't updated"}`, `update${command.check ? " --check" : ""}`)

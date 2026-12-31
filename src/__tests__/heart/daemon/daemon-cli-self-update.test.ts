@@ -287,7 +287,19 @@ describe("ouro update", () => {
   it.each([[["update"], "ouro-v2 wasn't updated", "update"], [["update", "--check"], "ouro-v2 wasn't checked", "update --check"]])("says how to install ouro-v2 when an agent needs it: %j", async (args, effect, run) => {
     v2Agent()
     const { deps } = machine({ runV2Command: async () => null })
-    await expect(runOuroCli(args, deps)).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining(`so ${effect}.\nIf it is installed somewhere else, run it from there: <path to ouro-v2> ${run}\n`) })
+    await expect(runOuroCli(args, deps)).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining(`so ${effect}.\nTo install it`) })
+    await expect(runOuroCli(args, deps)).rejects.toThrow(`run it from there: <path to ouro-v2> ${run}`)
+  })
+
+  it("installs ouro-v2 when an agent needs it, and only looks with --check", async () => {
+    v2Agent()
+    const installOuroV2 = vi.fn(async () => undefined)
+    const { deps, exitCodes } = machine({ runV2Command: async () => null, installOuroV2 })
+    await expect(runOuroCli(["update", "--check"], deps)).rejects.toMatchObject({ code: "v2-missing" })
+    expect(installOuroV2).not.toHaveBeenCalled()
+    await runOuroCli(["update"], deps)
+    expect(installOuroV2).toHaveBeenCalledOnce()
+    expect(exitCodes).toEqual([])
   })
 
   it("changes nothing with --check", async () => {

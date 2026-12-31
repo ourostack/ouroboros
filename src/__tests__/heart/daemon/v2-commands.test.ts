@@ -324,7 +324,7 @@ describe("commands ouro-v2 does", () => {
 
   it("says how to get ouro-v2 when it is missing", async () => {
     const { run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => null) })
-    await expect(run("sessions")).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining("install-a-shared-binary") })
+    await expect(run("sessions")).rejects.toMatchObject({ code: "v2-missing", message: expect.stringMatching(/run: ouro update|install-a-release/) })
     // The error is logged, so what was searched for stays out of it, whether or not the line names the bundle itself.
     for (const line of [["memory", "search", "diagnosis"], ["memory", "search", "diagnosis", "--bundle", "/b"]]) {
       await expect(run(...line)).rejects.toMatchObject({ code: "v2-missing", message: expect.not.stringContaining("diagnosis") })

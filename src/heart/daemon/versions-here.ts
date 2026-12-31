@@ -7,6 +7,7 @@ import { getAgentBundlesRoot } from "../identity"
 import { readMachineIdentity } from "../machine-identity"
 import { syncNow } from "../sync"
 import { pinHoldsUntil } from "../versioning/self-update"
+import { howToGetOuroV2 } from "../versioning/install-ouro-v2"
 import { readUpdateState } from "../versioning/update-state"
 import type { VersionIntent } from "../versioning/version-intent"
 import { listAllBundleAgents } from "./agent-discovery"
@@ -146,7 +147,7 @@ export async function rollBack(command: RollbackCommand, deps: OuroCliDeps): Pro
   } else if (!version) {
     const [agent] = v2AgentsHere(deps)
     if (agent) {
-      say({ ok: false, text: `ouro-v2: not rolled back: ${agent.name} runs on ouro-v2, and it isn't on this terminal's PATH or in ~/.local/bin.\nIf it is installed somewhere else, run it from there: <path to ouro-v2> rollback\nIf it isn't installed, install the release you want: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary` })
+      say({ ok: false, text: `ouro-v2: not rolled back: ${agent.name} runs on ouro-v2, and it isn't on this terminal's PATH or in ~/.local/bin.\n${howToGetOuroV2()}\nIf it is installed somewhere else, run it from there: <path to ouro-v2> rollback` })
     }
   }
   // Stopping v1's daemon stops its agents, and one of them may be what runs this, so everything else is done and said by now.

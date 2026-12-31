@@ -41,21 +41,17 @@ When the machine restarts, or Windows stops WSL2, the keyring locks again. Run t
 
 If no password works, you may have mistyped it the first time. Move that keyring aside with `mv ~/.local/share/keyrings/login.keyring ~/.local/share/keyrings/login.keyring.old` and run the second command with a new password. Then save your API key again, or sign in to GitHub Copilot again, with `npx ouro.bot@latest auth --agent <agent> --provider <provider>`. The provider is `anthropic`, `openai-codex`, `github-copilot` or `minimax`.
 
-1. Download the file for your machine from the [newest v2 release](https://github.com/ourostack/ouroboros/releases?q=%22Ouroboros+v2%22&expanded=true) and unpack it. A Mac with Apple silicon is `aarch64-apple-darwin` and an Intel Mac is `x86_64-apple-darwin`. Linux and WSL2 are `x86_64-unknown-linux-gnu`, or `aarch64-unknown-linux-gnu` on Arm. On Windows, take the Linux file and work inside WSL2, because the guide in step 3 doesn't run on Windows itself. The Windows file makes an agent without that guide, [from a file of answers](engine/README.md#set-up-an-agent-for-somebody). From a terminal, copy the file's link and run `curl -LO <link>`, then `tar xzf <file>`.
-2. In the unpacked folder, put `ouro-v2` where `ouro` looks for it. This fetches the newest release and checks it:
+Then make your first agent. The guide asks who it is and which model it uses:
 
-   ```sh
-   ./ouro-v2 update --install-dir ~/.local/bin
-   ```
+```sh
+npx ouro.bot@latest
+```
 
-   If you downloaded it with a browser on a Mac, first run `xattr -dr com.apple.quarantine .` there: the programs are signed but not notarized, so macOS blocks them.
-3. Make your first agent. The guide asks who it is and which model it uses, and it runs on v2 because `ouro-v2` is there. (If this machine already runs v1 agents, a new one is made on v1 too, until you [move them](docs/migrations/v1-to-v2-cutover.md).)
+On a computer with no agents yet, this first installs `ouro-v2`, the program that runs them, in `~/.local/bin`. (If this machine already runs v1 agents, a new one is made on v1 too, until you [move them](docs/migrations/v1-to-v2-cutover.md).) From then on you type `ouro`: open a new terminal, or run `source ~/.zshrc`, so your shell finds it.
 
-   ```sh
-   npx ouro.bot@latest
-   ```
+On Windows, do this inside WSL2, because the guide doesn't run on Windows itself. To make an agent on Windows itself, [install `ouro-v2` there](engine/README.md#install-a-release) and [give it a file of answers](engine/README.md#set-up-an-agent-for-somebody).
 
-To try it first with no account and no API key, run `~/.local/bin/ouro-v2 up --synthetic` after step 2. With no agent yet, it makes one called `tryout` and says how to talk to it and remove it. A stand-in answers instead of an AI and repeats back what you write, so you see how ouro-v2 runs, not what an agent is like. If your terminal can't find `ouro-v2` when you run what it prints, type `~/.local/bin/ouro-v2` instead.
+To try it first with no account and no API key, [install `ouro-v2` by itself](engine/README.md#install-a-release) and run `~/.local/bin/ouro-v2 up --synthetic`. With no agent yet, it makes one called `tryout` and says how to talk to it and remove it. A stand-in answers instead of an AI and repeats back what you write, so you see how ouro-v2 runs, not what an agent is like. If your terminal can't find `ouro-v2` when you run what it prints, type `~/.local/bin/ouro-v2` instead.
 
 If an update breaks something, `~/.local/bin/ouro-v2 rollback` puts back the release you had before it.
 
