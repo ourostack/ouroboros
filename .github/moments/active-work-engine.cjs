@@ -28,6 +28,8 @@ async function child() {
   const sodium = await ready()
   const { startA2AServer } = require("../../dist/a2a/server")
   const server = await startA2AServer({ agentName, agentRoot: root, port: 0, identity: syntheticIdentity(sodium, 2) })
+  let stopped
+  const close = () => stopped ??= server.close()
   await server.replayed
   process.send({ endpoint: server.endpointUrl })
   process.on("message", async (message) => {
@@ -36,12 +38,12 @@ async function child() {
       const query = sessionToolDefinitions.find((entry) => entry.tool.function.name === "query_active_work")
       process.send({ status: await query.handler({}, { signin: async () => undefined }) })
     } else {
-      await server.close()
+      await close()
       process.disconnect()
     }
   })
   process.once("disconnect", () => {
-    server.close().catch((error) => { console.error(error); process.exitCode = 1 })
+    close().catch((error) => { console.error(error); process.exitCode = 1 })
   })
 }
 
@@ -196,6 +198,7 @@ async function parent() {
     assert(calls > 0, "the production engine must call the stand-in provider")
     const before = await status()
     fs.writeFileSync(path.join(out, "engine-before-restart.txt"), before)
+    assert(before.includes("this is my current top-level live world-state."))
     assert(!before.includes("/a2a/engine-finished: [active]"))
     const sessions = path.join(root, "state", "sessions")
     const files = fs.readdirSync(sessions, { recursive: true }).filter((file) => file.endsWith("engine-finished.json"))
@@ -206,10 +209,10 @@ async function parent() {
     do {
       assert(Date.now() < saveDeadline, "the raw saved inbound never recorded its answer")
       saved = JSON.parse(fs.readFileSync(file, "utf8"))
-      if (!saved.events.some((event) => event.provenance.inbound?.answered)) await new Promise((resolve) => setTimeout(resolve, 50))
-    } while (!saved.events.some((event) => event.provenance.inbound?.answered))
-    assert(saved.events.some((event) => event.toolCalls.some((call) => call.function.name === "settle")))
-    assert(saved.events.some((event) => event.provenance.inbound?.answered))
+      if (!saved.events.some((event) => event.provenance?.inbound?.answered)) await new Promise((resolve) => setTimeout(resolve, 50))
+    } while (!saved.events.some((event) => event.provenance?.inbound?.answered))
+    assert(saved.events.some((event) => event.toolCalls?.some((call) => call.function.name === "settle")))
+    assert(saved.events.some((event) => event.provenance?.inbound?.answered))
     assert.equal(fs.readdirSync(path.join(root, "state", "senses", "a2a", "pending-inbound")).length, 0)
     const { readInboundOutcome } = require("../../dist/heart/session-path")
     const id = saved.events.find((event) => event.provenance.inbound?.answered).provenance.inbound.messageId.slice("a2a:".length)
@@ -219,10 +222,11 @@ async function parent() {
     await start()
     const after = await status()
     fs.writeFileSync(path.join(out, "engine-after-cold-restart.txt"), after)
+    assert(after.includes("this is my current top-level live world-state."))
     assert(!after.includes("/a2a/engine-finished: [active]"))
     assert.equal(calls, beforeCalls, "restart must not replay finished work")
     assert.equal(await stop(), 0, "engine process must exit cleanly")
-    console.log("| Real engine walk | Result |\n|---|---|\n| Production provider → settle → saved inbound → query_active_work | passed |\n| New process restart: finished request absent, no replay | passed |")
+    console.log("| Real engine walk | Result |\n|---|---|\n| Production provider → settle → raw answered inbound and receipt; completed chat absent from tool | passed |\n| New process restart: completed chat absent, no replay | passed |")
   } finally {
     releaseTurn()
     try {

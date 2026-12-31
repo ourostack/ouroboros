@@ -47,6 +47,9 @@ function bundle(name: string): TmpBundleHandle {
 
 async function start(options: Parameters<typeof startA2AServer>[0]): Promise<A2AServerHandle> {
   const server = await startA2AServer(options)
+  const close = server.close
+  let stopped: Promise<void> | undefined
+  server.close = () => stopped ??= close()
   closers.push(() => server.close())
   return server
 }
