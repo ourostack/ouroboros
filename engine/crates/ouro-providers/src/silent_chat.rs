@@ -1,7 +1,8 @@
 //! A chat's request that hears nothing back is asked once more beside itself, and the first of
 //! the two to answer is the answer: from its first words on, the other is dropped. The first
 //! request goes as it would alone, its retries included. If it ends before either has answered, the
-//! turn gets what it came to, unless it failed for good while the second was still at work.
+//! second may still answer. The turn gets what the first came to once the second has ended too or
+//! has gone quiet itself, or at once when the second could only come to the same.
 
 use crate::retry::{RetryingExecutor, Tries};
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -253,9 +254,13 @@ impl Race {
             }
             let is_silent = |since: u64| now.saturating_sub(since.max(heard)) >= SILENT_MS;
             if let Some(ended) = &asked[0].ended {
-                // However quiet the second is: nothing else can still answer the person.
-                let at_work = asked.get(1).is_some_and(|second| second.ended.is_none());
-                if !(is_lost(ended) && at_work) {
+                let second_may_answer = asked.get(1).is_some_and(|second| {
+                    let quiet = || second.tries.unanswered_since().is_some_and(is_silent);
+                    // However quiet it is after a loss: nothing else can still answer the person.
+                    second.ended.is_none()
+                        && (is_lost(ended) || (is_worth_asking_again(ended) && !quiet()))
+                });
+                if !second_may_answer {
                     return Some(0);
                 }
             }
@@ -339,14 +344,20 @@ impl Race {
     }
 }
 
-/// Whether a request failed in a way that only the other one's answer can mend. The turn hears of
-/// the rest at once, because it changes the request or waits for a sign-in itself.
+/// Whether a request failed in a way that only the other one's answer can mend.
 fn is_lost(ended: &Result<(), ModelError>) -> bool {
     matches!(ended, Err(error) if error.is_outage()
     || matches!(
         error,
         ModelError::Invalid(_) | ModelError::Refused(_) | ModelError::UnsupportedModel(_)
     ))
+}
+
+/// Whether a request without an answer ended in a way the turn can mend itself, though the same
+/// request asked again may be answered: its response was blank, or its sign-in was refused. The
+/// turn hears of the rest at once, because it has to change the request.
+fn is_worth_asking_again(ended: &Result<(), ModelError>) -> bool {
+    matches!(ended, Ok(()) | Err(ModelError::SignInRefused { .. }))
 }
 
 /// Whether `event` is part of an answer: words or a tool call, not thinking or a bare ending.

@@ -461,6 +461,9 @@ fn jobs_keep_the_slow_initial_request_without_a_concurrent_attempt() {
     });
     rig.start();
     rig.clock.now.store(300_000, Ordering::SeqCst);
+    // Long enough for a race that would ask again to have looked at the time.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(rig.started.try_recv().is_err());
     rig.send(1, ModelEvent::TextDelta("slow job".into()));
     rig.end(1);
     assert_eq!(worker.join().unwrap().text(), "slow job");
@@ -756,40 +759,97 @@ fn a_first_request_that_fails_is_retried_while_the_second_stays_silent() {
     assert_eq!(collect_response(stream).unwrap().text(), "the retry");
 }
 
+/// Ends request `id` with thinking and no answer.
+fn say_nothing(rig: &Rig, id: usize, ending: &StopReason) {
+    rig.send(id, ModelEvent::ThinkingDelta("hm".into()));
+    rig.usage(id);
+    rig.send(id, ModelEvent::Stop(ending.clone()));
+    let _ = rig.events[id - 1].send(None);
+}
+
 /// What a turn does about a response without an answer depends on how it ended.
 #[test]
-fn a_first_response_without_an_answer_is_what_the_turn_gets_at_once() {
+fn when_neither_answers_the_turn_gets_how_the_first_ended() {
     for ending in [StopReason::EndTurn, StopReason::MaxTokens] {
-        for second_ends_first in [true, false] {
+        for order in [[2, 1], [1, 2]] {
             let rig = Rig::new(None);
             let stream = rig.stream(true);
             rig.start();
             rig.clock.set(30_000);
-            let (_, second) = rig.start();
-            let say_nothing = |id: usize| {
-                rig.send(id, ModelEvent::ThinkingDelta("hm".into()));
-                rig.usage(id);
-                rig.send(id, ModelEvent::Stop(ending.clone()));
-                let _ = rig.events[id - 1].send(None);
-            };
-            if second_ends_first {
-                say_nothing(2);
-                rig.clock.settle();
-            }
-            say_nothing(1);
+            rig.start();
+            say_nothing(&rig, order[0], &ending);
+            rig.clock.settle();
+            say_nothing(&rig, order[1], &ending);
             let response = collect_response(stream).unwrap();
             assert_eq!(response.text(), "");
             assert_eq!(response.stop, ending);
             assert_eq!(response.usage.output_tokens, 7);
-            if !second_ends_first {
-                assert!(second.is_cancelled());
-                say_nothing(2);
-            }
             let dropped = rig.discarded.recv_timeout(WATCHDOG).unwrap();
             assert_eq!(dropped.attrs["attempt"], 2);
             assert_eq!(dropped.attrs["output_tokens"], 7);
+            assert!(rig.started.try_recv().is_err());
         }
     }
+}
+
+#[test]
+fn a_first_response_without_an_answer_alone_is_what_the_turn_gets_at_once() {
+    let rig = Rig::new(None);
+    let stream = rig.stream(true);
+    rig.start();
+    say_nothing(&rig, 1, &StopReason::EndTurn);
+    assert_eq!(collect_response(stream).unwrap().text(), "");
+    assert!(rig.started.try_recv().is_err());
+}
+
+#[test]
+fn a_second_at_work_can_answer_after_the_first_came_to_nothing() {
+    for refused in [false, true] {
+        let rig = Rig::new(None);
+        let stream = rig.stream(true);
+        rig.start();
+        rig.clock.set(30_000);
+        let (_, second) = rig.start();
+        rig.send(2, ModelEvent::ThinkingDelta("a good question".into()));
+        if refused {
+            let refusal = ModelError::SignInRefused {
+                provider: None,
+                why: "synthetic".into(),
+            };
+            rig.events[0].send(Some(Err(refusal))).unwrap();
+        } else {
+            say_nothing(&rig, 1, &StopReason::EndTurn);
+        }
+        rig.clock.settle();
+        rig.clock.set(59_000);
+        assert!(!second.is_cancelled());
+        rig.send(2, ModelEvent::TextDelta("hello".into()));
+        rig.end(2);
+        assert_eq!(collect_response(stream).unwrap().text(), "hello");
+        if !refused {
+            let dropped = rig.discarded.recv_timeout(WATCHDOG).unwrap();
+            assert_eq!(dropped.attrs["attempt"], 1);
+            assert_eq!(dropped.attrs["output_tokens"], 7);
+        }
+        assert!(rig.started.try_recv().is_err());
+    }
+}
+
+/// The turn asks again itself, which is no slower than waiting for one that says nothing.
+#[test]
+fn a_silent_second_is_not_waited_for_after_the_first_came_to_nothing() {
+    let rig = Rig::new(None);
+    let stream = rig.stream(true);
+    rig.start();
+    rig.clock.set(30_000);
+    let (_, second) = rig.start();
+    say_nothing(&rig, 1, &StopReason::EndTurn);
+    rig.clock.settle();
+    assert!(!second.is_cancelled());
+    rig.clock.now.store(60_000, Ordering::SeqCst);
+    assert_eq!(collect_response(stream).unwrap().text(), "");
+    assert!(second.is_cancelled());
+    let _ = rig.events[1].send(None);
 }
 
 #[test]
@@ -808,6 +868,9 @@ fn an_answer_that_has_begun_is_left_alone_however_slow_it_is() {
         rig.send(1, progress.clone());
         assert_eq!(stream.next().unwrap().unwrap(), progress);
         rig.clock.now.store(300_000, Ordering::SeqCst);
+        // Long enough for a race that would ask again to have looked at the time.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(rig.started.try_recv().is_err());
         rig.send(1, ModelEvent::TextDelta("initial answer".into()));
         rig.end(1);
         assert_eq!(collect_response(stream).unwrap().text(), "initial answer");
