@@ -296,11 +296,19 @@ impl Cards {
                 let row = link
                     .filter(|(_, row)| row_id(row))
                     .map(|(card, row)| self.row(root, card, row));
+                // In words, it still can't be judged when its card can't be read.
+                let card = link.map(|(card, _)| card).or(body["keptBy"].as_str());
+                let card = card.filter(|card| row.is_none() && card.contains('/'));
+                let lost = card.is_some_and(|card| {
+                    let page = self.page(root, card);
+                    page.is_none_or(|page| page.rows.is_none() || page.status == "cancelled")
+                });
                 Some(Step {
                     number: i + 1,
                     text: text.to_string(),
                     by: Vec::new(),
                     row,
+                    lost,
                 })
             })
             .collect()

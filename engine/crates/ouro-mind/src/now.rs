@@ -122,6 +122,8 @@ pub struct Step {
     /// work now. Family only.
     pub by: Vec<String>,
     pub row: Option<CardRow>,
+    /// It is only in words, and the card it is on is gone, cancelled or can't be read.
+    pub lost: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +165,7 @@ impl Step {
     /// work judges a wait that is only in words.
     fn held(&self) -> bool {
         !self.by.is_empty()
+            && !self.lost
             && self.row.as_ref().is_none_or(|row| {
                 let done = |state: &str| matches!(state, "delivered" | "dropped");
                 match &row.state {
@@ -1089,6 +1092,7 @@ mod tests {
                 paused: false,
                 wait: Some(RowWait::Over("a/tool#3 closed 1h ago".into())),
             }),
+            lost: false,
         };
         assert_eq!(
             step.detail(false).unwrap().trim(),
@@ -1211,6 +1215,7 @@ mod tests {
             text: "call".into(),
             by: vec!["task call".into()],
             row: None,
+            lost: false,
         };
         let ask = |n: usize| Asked {
             id: format!("a{n}"),
@@ -1301,6 +1306,7 @@ mod tests {
                     Vec::new()
                 },
                 row,
+                lost: false,
             };
             let case = format!("{step:?}");
             let text = nine(step.clone(), false, false, on()).render().unwrap();
@@ -1358,6 +1364,7 @@ mod tests {
             text: "pay".into(),
             by: Vec::new(),
             row: None,
+            lost: false,
         };
         let mut board = nine(step.clone(), false, false, Ok("trips/boat".into()));
         for ask in &mut board.asked {
@@ -1387,6 +1394,7 @@ mod tests {
             text: "pay".into(),
             by: Vec::new(),
             row: None,
+            lost: false,
         };
         let mut board = nine(step, false, false, Ok("trips/boat".into()));
         board.asked[0].left.clear();
@@ -1410,6 +1418,7 @@ mod tests {
                 text: "pay".into(),
                 by: Vec::new(),
                 row: None,
+                lost: false,
             },
             false,
             false,
@@ -1592,6 +1601,7 @@ mod tests {
                     text: "private step".into(),
                     by: vec!["watch private-watch".into()],
                     row: None,
+                    lost: false,
                 }],
                 paused: false,
                 done: 0,
