@@ -12,6 +12,7 @@ pub mod media;
 mod refusal_fallback;
 pub mod responses;
 pub mod retry;
+mod silent_chat;
 pub mod sse;
 pub mod transport;
 pub mod wire;

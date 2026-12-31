@@ -303,6 +303,36 @@ fn exhausted_chain_returns_the_error_that_can_be_retried_soonest_and_logs() {
 }
 
 #[test]
+fn a_cancelled_request_is_no_failure_of_its_provider() {
+    struct CancelledMidway;
+    impl ModelExecutor for CancelledMidway {
+        fn complete(&self, _: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+            c.cancel();
+            Err(ModelError::Unavailable("connection closed".into()))
+        }
+    }
+    let b = Scripted::new(vec![Scripted::ok("unwanted")]);
+    let (c, sink) = chain(vec![
+        FailoverEntry::new("outward", "a", "m1", Arc::new(CancelledMidway)),
+        entry("b", "m2", &b),
+    ]);
+    assert!(c.complete(&req("x"), &CancelToken::new()).is_err());
+    assert_eq!(b.calls(), 0);
+    assert!(c.transitions().is_empty());
+    assert!(sink.events().is_empty());
+}
+
+#[test]
+fn moving_to_the_next_provider_is_heard_as_a_beat() {
+    let a = Scripted::new(vec![Err(ModelError::Unreachable("a down".into()))]);
+    let b = Scripted::new(vec![Scripted::ok("from b")]);
+    let (c, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    let cancel = CancelToken::new();
+    assert!(c.complete(&req("x"), &cancel).is_ok());
+    assert_eq!(cancel.beats(), 1);
+}
+
+#[test]
 fn a_lone_provider_never_fails_over_by_itself() {
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::json(503, &json!({})));

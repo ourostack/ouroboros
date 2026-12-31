@@ -217,7 +217,10 @@ impl FailoverStream {
             if req.may_ask(&entry.model).is_err() {
                 continue;
             }
+            self.cancel.asks_model(&entry.model);
             let asked = Some(self.state.clock.now_ms());
+            // How long the turn has stood still counts from here.
+            self.cancel.beat();
             match entry
                 .executor
                 .complete(&req, &self.cancel)
@@ -228,6 +231,8 @@ impl FailoverStream {
                     self.current = stream;
                     return Ok(());
                 }
+                // Nobody waits for a cancelled request, so its end is no failure to tell of.
+                Err(e) if self.cancel.is_cancelled() => return Err(e),
                 Err(e) if e.fails_over() => {
                     self.state
                         .record(entry, self.state.after(next_idx, &req), &e, true, asked);
@@ -314,7 +319,12 @@ impl ModelExecutor for FailoverChain {
                 skipped.get_or_insert(why);
                 continue;
             }
+            cancel.asks_model(&entry.model);
             let asked = Some(self.state.clock.now_ms());
+            if i > 0 {
+                // How long the turn has stood still counts from here.
+                cancel.beat();
+            }
             match entry.executor.complete(&req, cancel).and_then(prime_stream) {
                 Ok(stream) => {
                     return Ok(Box::new(FailoverStream {
@@ -328,6 +338,8 @@ impl ModelExecutor for FailoverChain {
                         done: false,
                     }));
                 }
+                // Nobody waits for a cancelled request, so its end is no failure to tell of.
+                Err(e) if cancel.is_cancelled() => return Err(e),
                 Err(mut e) if e.fails_over() => {
                     if let ModelError::SignInRefused { provider, .. } = &mut e {
                         provider.get_or_insert_with(|| entry.provider.clone());

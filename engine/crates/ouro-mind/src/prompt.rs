@@ -149,6 +149,7 @@ impl AssembledPrompt {
             thinking: None,
             effort: None,
             fallback: None,
+            silent_chat: None,
         }
     }
 }

@@ -1,6 +1,7 @@
 use crate::common::*;
 use ouro_core::exec::{
-    Effort, ModelError, ModelEvent, StopReason, SystemBlock, ThinkingConfig, Usage,
+    CancelToken, Effort, ModelError, ModelEvent, ModelExecutor, StopReason, SystemBlock,
+    ThinkingConfig, Usage,
 };
 use ouro_core::message::{ContentBlock, Message, ToolDescriptor};
 use ouro_providers::{
@@ -16,6 +17,49 @@ fn provider(t: &Arc<FakeTransport>) -> OpenAiCompatibleProvider {
         OpenAiCompatConfig::generic("compat", "https://compat.test/v1", "test-key"),
         t.clone(),
     )
+}
+
+#[test]
+fn interrupted_chat_keeps_known_usage_without_double_counting_completion() {
+    let prefix = concat!(
+        "data: {\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":7,",
+        "\"prompt_tokens_details\":{\"cached_tokens\":3}},",
+        "\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+    );
+    let expected = Usage {
+        input_tokens: 11,
+        output_tokens: 7,
+        cache_read_tokens: 3,
+        cache_write_tokens: 0,
+    };
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(prefix));
+    let cancel = CancelToken::new();
+    let mut stream = provider(&t).complete(&req("m"), &cancel).unwrap();
+    assert_eq!(
+        stream.next(),
+        Some(Ok(ModelEvent::TextDelta("partial".into())))
+    );
+    cancel.cancel();
+    assert_eq!(stream.next(), Some(Err(ModelError::Cancelled)));
+    assert_eq!(stream.next(), None);
+    let work = cancel.model_work();
+    assert_eq!(work.len(), 1);
+    assert_eq!((work[0].usage, work[0].broke_off), (expected, true));
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(&format!(
+        "{prefix}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+    )));
+    assert_eq!(
+        ouro_core::collect_response(
+            provider(&t)
+                .complete(&req("m"), &CancelToken::new())
+                .unwrap()
+        )
+        .unwrap()
+        .usage,
+        expected
+    );
 }
 
 #[test]
