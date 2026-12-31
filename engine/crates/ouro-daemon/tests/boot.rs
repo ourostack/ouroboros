@@ -2347,6 +2347,7 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
     );
     assert!(volatile.contains("sense: teams"), "{volatile}");
     assert!(!volatile.contains("reply_to:"), "{volatile}");
+    assert!(!volatile.contains("Ask at most one question"), "{volatile}");
     assert!(
         volatile.contains("sender: Alex (friend_id: friend-alex)"),
         "{volatile}"
@@ -2378,6 +2379,95 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
             && line.contains("transport")),
         "{limited}"
     );
+}
+
+#[test]
+fn less_detail_is_remembered_for_that_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let model = CapturingSynthetic::new();
+    let runner = DaemonTurnRunner::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        LaneName::Outward,
+    );
+    let request = |chat: &str, key: &str, text: &str| SenseTurnRequest {
+        session_id: format!("teams:{chat}"),
+        text: text.into(),
+        sender: BoundSender {
+            transport: "teams".into(),
+            external_id: "aad-user-1".into(),
+            friend_id: Some("friend-alex".into()),
+            display_name: Some("Alex".into()),
+            friend_trust: Trust::Family,
+            ceiling: Trust::Family,
+            effective: Trust::Family,
+        },
+        attempt: 1,
+        cancel: CancelToken::new(),
+        media: Vec::new(),
+        group: None,
+        reply_to: Some(ReplyTo {
+            sense: "teams".into(),
+            conversation_id: chat.into(),
+            message_id: Some("msg-8".into()),
+            in_reply_to: None,
+        }),
+        // Without the chat's history, so only what the chat keeps can carry the ask.
+        clean_context: true,
+        inbound_key: Some(key.into()),
+        answers: None,
+    };
+    let arc = daemon.arc_store().unwrap();
+    let context_of = |chat: &str, original: &str, delivered: &str| {
+        let key = format!("teams:{chat}:{original}");
+        let params = ouro_sense_sdk::InboundParams {
+            idempotency_key: key.clone(),
+            transport: "teams".into(),
+            conversation_id: chat.into(),
+            thread_id: None,
+            sender_external_id: "aad-user-1".into(),
+            sent_at: 1,
+            content_blocks: vec![ouro_sense_sdk::ContentBlock::Text {
+                text: original.into(),
+            }],
+            attachments: vec![],
+            transport_meta: json!({}),
+        };
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "teams",
+                idempotency_key: &key,
+                payload: &json!({"sense_id": "teams", "params": params}),
+            },
+            1,
+        )
+        .unwrap();
+        runner.run(&request(chat, &key, delivered), &mut |_| {});
+        turn_context(model.seen.lock().unwrap().last().unwrap()).to_string()
+    };
+
+    let asked = context_of(
+        "conv-42",
+        "Less detail, please.",
+        "[Earlier reply may not have arrived.]\nLess detail, please.",
+    );
+    assert!(asked.contains("detail: less."), "{asked}");
+    let later = context_of("conv-42", "What is the result?", "What is the result?");
+    assert!(later.contains("detail: less."), "{later}");
+    let elsewhere = context_of("conv-43", "Okay", "[Earlier reply: More detail.]\nOkay");
+    assert!(!elsewhere.contains("detail:"), "{elsewhere}");
+    let elsewhere = context_of("conv-43", "And the fares?", "And the fares?");
+    assert!(!elsewhere.contains("detail:"), "{elsewhere}");
+    context_of(
+        "conv-42",
+        "More detail from now on.",
+        "More detail from now on.",
+    );
+    let more = context_of("conv-42", "And the fares?", "And the fares?");
+    assert!(more.contains("detail: more."), "{more}");
+    assert!(!more.contains("detail: less."), "{more}");
 }
 
 #[test]
@@ -2515,10 +2605,11 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
     );
     assert!(
         volatile.contains(
-            "sense: imessage\nreply_to: {\"conversation_id\":\"any;+;group-1\",\"sense\":\"imessage\"}\nmessage_id: msg-1\n"
+            "sense: imessage\nreply_to: {\"conversation_id\":\"any;+;group-1\",\"sense\":\"imessage\"}\n"
         ),
         "{volatile}"
     );
+    assert!(volatile.contains("\nmessage_id: msg-1\n"), "{volatile}");
     let bare = turn_context(&seen[1]);
     assert!(bare.contains("chat: group\n"), "{bare}");
     // Written in a thread: the line is all it takes to answer there.

@@ -304,6 +304,162 @@ fn a_finished_strand_wakes_the_chat_that_asked() {
     }
 }
 
+/// A model that, opening a turn, hands off the tram job with `extra` added, then says it started.
+fn hands_off_with(extra: Value) -> Arc<ScriptedModel> {
+    model(move |_, request| {
+        if has_result(request) {
+            return Ok(say("I've started comparing the fares."));
+        }
+        let mut input = json!({
+            "job": "Compare tram A and tram B.",
+            "done_when": "Every fare is in the table.",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            input[key] = value.clone();
+        }
+        Ok(call("start", "hand_off", input))
+    })
+}
+
+/// Nora's message in thread `msg-7` of her Teams chat, as a turn.
+fn noras_message(text: &str) -> TurnRequest {
+    let mut req = TurnRequest::new("teams:conv-nora", text);
+    req.transport = Some("teams".into());
+    req.trust = Trust::Family;
+    req.sender_name = Some("Nora".into());
+    req.reply_to = Some(ReplyTo {
+        sense: "teams".into(),
+        conversation_id: "conv-nora".into(),
+        message_id: Some("msg-8".into()),
+        in_reply_to: Some("msg-7".into()),
+    });
+    req
+}
+
+impl World {
+    /// Where the tram job that a turn handed off will send its news.
+    fn trams_answer_to(&self) -> Value {
+        let arc = self.arc();
+        let mut jobs = arc.list_scheduled_tasks().unwrap().into_iter();
+        let job = jobs
+            .find(|task| task.title.contains("Compare tram A"))
+            .expect("the hand-off was saved");
+        let record = arc.get_record(ouro_arc::KIND_HAND_OFFS, &job.id);
+        record.unwrap().unwrap().body["answer_to"].clone()
+    }
+}
+
+#[test]
+fn later_news_goes_back_to_the_thread_it_was_asked_in() {
+    let w = world(hands_off_with(json!({})));
+    w.daemon
+        .run_turn_arc(
+            &noras_message("Compare the two trams."),
+            Arc::clone(&w.model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+
+    assert_eq!(
+        w.trams_answer_to(),
+        json!({"sense": "teams", "conversation_id": "conv-nora", "in_reply_to": "msg-7"})
+    );
+    w.settle();
+    assert_eq!(w.sent().len(), 1);
+}
+
+#[test]
+fn news_goes_where_the_hand_off_says_when_it_names_a_place() {
+    let elsewhere = json!({"sense": "teams", "conversation_id": "conv-fares"});
+    let w = world(hands_off_with(json!({"answer_to": elsewhere})));
+    w.daemon
+        .run_turn_arc(
+            &noras_message("Compare the two trams, in the fares thread."),
+            Arc::clone(&w.model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+
+    assert_eq!(w.trams_answer_to(), elsewhere);
+    w.settle();
+    let sent = w.teams.as_ref().unwrap().sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].conversation_id, "conv-fares");
+    assert_eq!(sent[0].in_reply_to, None);
+}
+
+/// [`Step`], offered in a chat's own turn.
+struct ChatStep(Step);
+
+impl ToolExecutor for ChatStep {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let steps = self.0.descriptors().into_iter();
+        steps.map(ToolDescriptor::in_chat).collect()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.0.execute(call, ctx)
+    }
+}
+
+#[test]
+fn news_of_a_job_handed_off_after_a_yes_goes_to_the_thread_that_asked() {
+    use ouro_core::policy::ApprovalAnswer;
+
+    let effects = Arc::new(AtomicUsize::new(0));
+    let w = world_with_tool(
+        model(|_, request| {
+            Ok(if has_result(request) {
+                say("I'll ask first.")
+            } else {
+                call("step", "synthetic_step", json!({}))
+            })
+        }),
+        Some(Arc::new(ChatStep(Step(Arc::clone(&effects))))),
+    );
+    w.daemon
+        .run_turn_arc(
+            &noras_message("File the step, then compare the two trams."),
+            Arc::clone(&w.model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+    let approvals = w.daemon.approvals_snapshot().unwrap();
+    let approval = &approvals["approvals"][0];
+    let answer = ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    // The yes comes without a chat of its own, so only the saved opening knows the thread.
+    let resumed = ScriptedModel::new(|n, _| {
+        Ok(if n == 0 {
+            call(
+                "start",
+                "hand_off",
+                json!({
+                    "job": "Compare tram A and tram B.",
+                    "done_when": "Every fare is in the table.",
+                    "words": WORDS,
+                }),
+            )
+        } else {
+            say("I've started comparing the fares.")
+        })
+    });
+    w.daemon
+        .decide_approval_arc(
+            &answer,
+            None,
+            LaneName::Outward,
+            Arc::clone(&resumed) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        w.trams_answer_to(),
+        json!({"sense": "teams", "conversation_id": "conv-nora", "in_reply_to": "msg-7"})
+    );
+}
 fn progress_with_a_side_effect() -> Vec<ouro_core::ModelEvent> {
     let mut step = call(
         "follow-up",
@@ -2972,7 +3128,6 @@ fn a_hand_off_it_cannot_carry_is_refused_with_why() {
             "put the question in your reply",
         ),
         (Trust::Family, json!({}), "pass one of these"),
-        (Trust::Family, without("words"), "`words` is required"),
         (
             Trust::Family,
             without("done_when"),

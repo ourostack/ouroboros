@@ -4,6 +4,7 @@
 //! debounced git-sync snapshot export, and the authenticated loopback HTTP/WebSocket Control API.
 
 pub mod agent_json;
+mod chat_detail;
 pub mod composed_ui;
 pub mod control_api;
 mod conversations;
@@ -301,6 +302,17 @@ const REMARK: &str = "Before you answer, look anything up or redo any work, go t
 /// Told in a chat that streams, so the agent's own text is its voice there and `send_message`,
 /// which arrives whole and silences that text, is not.
 const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It goes where the message that opened this turn was written, in its thread or the main chat; answer one from anywhere else in the chat with send_message. For the message that opened it, write plain text just before the tool calls it goes with (it is sent as its own message), and use send_message only to send a file. As soon as you know the answer to a question of theirs, open your reply with it, even if that reply only calls find_tools or record_feedback; notes, cards and hand-offs go after it. Until then, or when they asked no question, write a word or an update there. End with any answer they don't have yet; if there's none, write only what's new, such as something you said you'd do that failed, or call rest. Once you use send_message here, plain text no longer reaches them this turn: send the rest with it too.";
+
+/// Told under a chat's `reply_to`: how to write what reaches a person there.
+const CHAT_REPLY_WORDS: &str = include_str!("chat_reply_words.txt");
+
+/// Where the turn that message opened was asked, from its saved turn context, so a turn resumed
+/// by a yes from anywhere still knows.
+fn reply_to_from_context(message: &Message) -> Option<ReplyTo> {
+    turn_context_of(message)?
+        .lines()
+        .find_map(|line| serde_json::from_str::<ReplyTo>(line.strip_prefix("reply_to: ")?).ok())
+}
 
 /// How long someone on a chat goes without a word before the turn is made to write one. Chosen by
 /// the agent on #6564, 2027-01-02, so that in the middle the first words go out within 10 s, about
@@ -6767,7 +6779,7 @@ impl Daemon {
         let clock = self.turn_clock(&req, 0);
         let own = (base.clone(), clock.clone(), None);
         let session = left.session.as_str();
-        let tools = self.tools_with_subagents(asked, shared, &hooks, own, None, (&cancel, None));
+        let tools = self.tools_with_subagents(asked, None, shared, &hooks, own, None, (&cancel, None));
         let stops = self.stops();
         heart::hand_off::sub_agent_stands_still_when_told(&shared.arc, session, &cancel, stops);
         if let Some(model) = model {
@@ -7858,6 +7870,56 @@ impl Daemon {
         (measured, by, self.budget(cfg).with_fixed(scaled(fixed)))
     }
 
+    /// Only the inbound message can set a preference, not the notes attached to its turn.
+    fn chat_detail(&self, req: &TurnRequest, to: &ReplyTo) -> Option<chat_detail::Detail> {
+        let bundle = self.bundle();
+        let root = bundle.root();
+        let chat = format!("{}:{}", to.sense, to.conversation_id);
+        let read = || -> ouro_arc::Result<Option<chat_detail::Detail>> {
+            let Some((arc, key)) = self.state.get().zip(req.inbound_key.as_deref()) else {
+                return Ok(None);
+            };
+            let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+            let Some(payload) = arc.arc.find_payload(sql, &[key])? else {
+                return Ok(None);
+            };
+            Ok(chat_detail::from_inbound(&payload))
+        };
+        let detail = match read() {
+            Ok(detail) => detail,
+            Err(error) => {
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "chat_detail_inbound_unread",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("session_id", req.session.as_str())
+                    .attr("error", error.to_string()),
+                );
+                None
+            }
+        };
+        let Some(detail) = detail else {
+            return chat_detail::saved(root, &chat);
+        };
+        if let Err(e) = chat_detail::save(root, &chat, detail) {
+            // This turn still has it; only later ones would not.
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "chat_detail_unsaved",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", req.session.as_str())
+                .attr("error", e.to_string()),
+            );
+        }
+        Some(detail)
+    }
+
     fn volatile_context(&self, req: &TurnRequest, now_ms: u64) -> String {
         let sense = turn_sense(req);
         let mut lines = self.clock_lines(req.friend_id.as_deref(), now_ms, Some(req));
@@ -7886,6 +7948,12 @@ impl Daemon {
                 "reply_to: {}",
                 neutralize_turn_context_tags(&to.arguments().to_string())
             ));
+            if HANDS_OFF_IN.contains(&sense) {
+                lines.push(CHAT_REPLY_WORDS.trim().into());
+                if let Some(detail) = self.chat_detail(req, to) {
+                    lines.push(chat_detail::line(detail).into());
+                }
+            }
             if let Some(id) = &to.message_id {
                 // What `in_reply_to` takes to answer this message inline.
                 lines.push(format!("message_id: {}", neutralize_turn_context_tags(id)));
@@ -9807,6 +9875,7 @@ impl Daemon {
                                 ),
                                 friend: req.friend_id.clone(),
                             },
+                            req.reply_to.clone(),
                             shared,
                             &hooks,
                             (
@@ -10755,6 +10824,7 @@ impl Daemon {
     fn tools_with_subagents(
         &self,
         asked: AskedBy,
+        reply_to: Option<ReplyTo>,
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
         (cfg_preview, turn_clock, look): (TurnConfig, ouro_core::TurnClock, Option<TurnConfig>),
@@ -10770,7 +10840,7 @@ impl Daemon {
         } = asked.clone();
         let base = self.live_tools(shared);
         let message = cfg_preview.message.as_deref();
-        let base = hand_off::asked_by(origin.clone(), friend, message, &shared.arc, base);
+        let base = hand_off::asked_by(origin.clone(), friend, message, reply_to, &shared.arc, base);
         let base = heart::scheduler::writing_for(origin, &shared.files, base);
         let bundle = self.bundle();
         let lane = [LaneName::Outward, LaneName::Inner]
@@ -11098,6 +11168,7 @@ impl Daemon {
         // The approver's chat and the session's latest board can have different
         // readers. Only the saved opening can establish a group's original audience.
         let opening = history.get(opened);
+        let opening_reply_to = opening.and_then(reply_to_from_context);
         let audience = opening.and_then(|m| m.group_all_family);
         let group = audience.is_some()
             || req.group.is_some()
@@ -11167,6 +11238,7 @@ impl Daemon {
                 habit: habit_origin,
                 friend,
             },
+            opening_reply_to,
             shared,
             &hooks,
             (
@@ -14555,5 +14627,28 @@ mod shared_orientation_tests {
         ] {
             assert!(STATIC_INSTRUCTIONS.contains(line), "missing: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_to_context_tests {
+    use super::*;
+
+    #[test]
+    fn recovers_the_opening_reply_address_from_saved_context() {
+        let message = attach_turn_context(
+            &Message::user_text("Compare the two trams."),
+            "reply_to: {\"sense\":\"teams\",\"conversation_id\":\"conv-nora\",\"in_reply_to\":\"msg-7\"}",
+        );
+
+        assert_eq!(
+            reply_to_from_context(&message),
+            Some(ReplyTo {
+                sense: "teams".into(),
+                conversation_id: "conv-nora".into(),
+                message_id: None,
+                in_reply_to: Some("msg-7".into()),
+            })
+        );
     }
 }

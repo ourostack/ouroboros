@@ -1854,7 +1854,7 @@ impl ToolExecutor for ScheduleTools {
                 "done_when": {"type": "string", "description": "What is true when it is done."},
                 "words": {"type": "string", "description": "What the person wrote, letter for letter, with anything they agreed to since. Give it with `say` too when they wrote something new: whoever tries the finished work knows only this."},
                 "part_of": {"type": "string", "description": "Always give it with job: the open card or bigger ask of theirs this helps finish, as `track/slug` and which part, or else where you looked."},
-                "answer_to": {"type": "object", "description": "Your turn context's `reply_to` as it is, if it has one.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
+                "answer_to": {"type": "object", "description": "Only to send the news somewhere else: it goes to this turn's `reply_to`, thread included, by itself.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
                 "by": {"type": "string", "description": "When they want it, if they said."},
                 "tries": {"type": "integer", "minimum": 1, "description": "Copies doing the same job side by side, each its own way."},
                 "id": {"type": "string", "description": "The job. `list_scheduled_tasks` shows what it asks, and in `stands_still` the words that hold it; wrote has whole what a reply hid."},

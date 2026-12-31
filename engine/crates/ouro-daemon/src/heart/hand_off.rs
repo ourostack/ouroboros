@@ -46,6 +46,7 @@ use ouro_mind::now::{NEWS_PREFIX, gist};
 use ouro_sense_host::control::{WaitWord, wait_word};
 use ouro_sense_host::host::{Ask, Host};
 use ouro_sense_host::relay::About;
+use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::InboundParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -955,19 +956,21 @@ struct Asked {
     friend: Option<String>,
     wanted: Option<Wanted>,
     since_ms: u64,
+    reply_to: Option<ReplyTo>,
     store: Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 }
 
-/// `tools`, with the jobs made through them keeping who asked.
+/// `tools`, with the jobs made through them keeping who asked and where.
 pub(crate) fn asked_by(
     origin: Option<HabitOrigin>,
     friend: Option<String>,
     message: Option<&Answering>,
+    reply_to: Option<ReplyTo>,
     store: &Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 ) -> Arc<dyn ToolExecutor> {
-    if origin.is_none() && message.is_none() {
+    if origin.is_none() && message.is_none() && reply_to.is_none() {
         return tools;
     }
     let asked = Asked {
@@ -975,10 +978,27 @@ pub(crate) fn asked_by(
         origin,
         wanted: message.map(Wanted::of),
         since_ms: message.map_or(0, Answering::knows_ms),
+        reply_to,
         store: Arc::clone(store),
         tools: Arc::clone(&tools),
     };
     Arc::new(CompositeTools::new(vec![Arc::new(asked), tools]))
+}
+
+impl Asked {
+    /// `call` with this turn's address, when it hands off a job and names nowhere else for it.
+    fn addressed(&self, call: &ToolCall) -> Option<ToolCall> {
+        let to = self.reply_to.as_ref()?;
+        let named = call.input.get("answer_to").is_some_and(|v| !v.is_null());
+        if call.name != "hand_off" || text(&call.input, "job").is_none() || named {
+            return None;
+        }
+        let mut call = call.clone();
+        call.input
+            .as_object_mut()?
+            .insert("answer_to".into(), to.arguments());
+        Some(call)
+    }
 }
 
 impl ToolExecutor for Asked {
@@ -1015,6 +1035,8 @@ impl ToolExecutor for Asked {
                 Ok(())
             });
         }
+        let addressed = self.addressed(call);
+        let call = addressed.as_ref().unwrap_or(call);
         let done = self.tools.execute_cancellable(call, ctx, cancel);
         // A command that isn't watched makes no job, whatever it prints.
         if call.name == "shell" && call.input["wake_on"].as_str().is_none_or(str::is_empty) {
@@ -1274,9 +1296,6 @@ fn start(
             );
         }
     };
-    if answer_to.is_some() && words.is_none() {
-        return Err("`words` is required with `answer_to`: copy what the person wrote".into());
-    }
     let tries = match &input["tries"] {
         // Some models write 0 for a number they don't use.
         n if n.is_null() || *n == 0 => 1,
@@ -1480,10 +1499,15 @@ fn who_asked(
     let field = |key| to.and_then(|to| text(to, key));
     let named = field("sense").zip(field("conversation_id"));
     let (sense, mut asked) = host.asked_by(asker, named, trust)?;
-    if named == Some((&sense, &asked.conversation_id))
-        && let Some(id) = field("in_reply_to")
-    {
-        asked.transport_meta["reply_to"] = json!({"message_id": id});
+    if let Some(named) = named {
+        if named != (&sense, &asked.conversation_id) {
+            return None;
+        }
+        if let Some(id) = field("in_reply_to") {
+            asked.transport_meta["reply_to"] = json!({"message_id": id});
+        } else if let Some(meta) = asked.transport_meta.as_object_mut() {
+            meta.remove("reply_to");
+        }
     }
     Some((sense, asked))
 }
