@@ -42,6 +42,19 @@ function checkOwner(bare: string, owner: string, source: string) {
   expect(git(bare, "show", "-s", "--format=%an <%ae>%n%cn <%ce>", owner)).toBe(`${identity}\n${identity}`)
 }
 
+// What `cargo metadata` says about a workspace of two packages, one of them left out of its default members.
+function writeMetadata(base: string) {
+  fs.writeFileSync(path.join(base, "repo/engine/Cargo.lock"), ["alpha", "beta", "serde"].map((name) => `[[package]]\nname = "${name}"\n`).join("\n"))
+  fs.writeFileSync(path.join(base, "cargo-metadata"), JSON.stringify({
+    workspace_root: path.join(base, "repo/engine"),
+    workspace_members: ["a", "b"], workspace_default_members: ["a"],
+    packages: [
+      { id: "a", name: "alpha", targets: [{ name: "alpha", kind: ["lib"] }, { name: "alpha-test", kind: ["test"] }], dependencies: [{ name: "just-added" }] },
+      { id: "b", name: "beta", targets: [{ name: "beta-test", kind: ["test"] }] },
+    ],
+  }))
+}
+
 // A clone whose origin is a local folder, a `gh` that answers as GitHub would, and a `rustup` that
 // says it was the one called. gh 2.97 and later refuse to print a log, which holds colour codes,
 // without --allow-escape-sequences, and older ones don't know that flag.
@@ -329,13 +342,7 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
 
   it("rejects unknown packages and test targets before uploading", () => {
     const { base, bare, repo, cargo, calls } = setUp()
-    fs.writeFileSync(path.join(base, "cargo-metadata"), JSON.stringify({
-      workspace_members: ["a", "b"], workspace_default_members: ["a", "b"],
-      packages: [
-        { id: "a", name: "alpha", targets: [{ name: "alpha-test", kind: ["test"] }] },
-        { id: "b", name: "beta", targets: [{ name: "beta-test", kind: ["test"] }] },
-      ],
-    }))
+    writeMetadata(base)
     const before = [git(bare, "count-objects"), git(repo, "status", "--porcelain")]
     const badPackage = cargo(["--remote-only", "test", "-p", "missing"])
     expect(badPackage.status).toBe(1)
@@ -343,6 +350,9 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     const badTest = cargo(["--remote-only", "test", "-p", "alpha", "--test", "main"])
     expect(badTest.status).toBe(1)
     expect(badTest.stderr).toContain("Available test targets: alpha-test")
+    const badAnywhere = cargo(["--remote-only", "test", "--workspace", "--test", "main"])
+    expect(badAnywhere.status).toBe(1)
+    expect(badAnywhere.stderr).toContain("Available test targets: alpha-test, beta-test")
     expect(calls()).toEqual([])
     expect(fs.existsSync(path.join(base, "api"))).toBe(false)
     expect([git(bare, "count-objects"), git(repo, "status", "--porcelain")]).toEqual(before)
@@ -350,17 +360,29 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
 
   it("forwards valid multiple selectors and ignores selectors after --", () => {
     const { base, cargo, request } = setUp()
-    fs.writeFileSync(path.join(base, "cargo-metadata"), JSON.stringify({
-      workspace_members: ["a", "b"], workspace_default_members: ["a", "b"],
-      packages: [
-        { id: "a", name: "alpha", targets: [{ name: "alpha-test", kind: ["test"] }] },
-        { id: "b", name: "beta", targets: [{ name: "beta-test", kind: ["test"] }] },
-      ],
-    }))
+    writeMetadata(base)
     const args = ["test", "-p", "alpha", "--package=beta", "--test=alpha-test", "--test", "beta-test", "--", "--test", "missing"]
     const run = cargo(["--remote-only", ...args])
     expect(run.status, run.stderr).toBe(0)
     expect(JSON.parse(request().inputs.args)).toEqual(args)
+  })
+
+  it.each([
+    ["a pattern for the test", ["test", "--test", "alpha-*"]],
+    ["a pattern for the package", ["test", "-p", "al*", "--test", "alpha-test"]],
+    ["a dependency", ["check", "-p", "serde"]],
+    ["a dependency beside a test", ["test", "-p", "serde", "--test", "anything"]],
+    ["a version", ["check", "-p", "serde@1.0.0"]],
+    ["a test outside the default members", ["test", "--test", "beta-test"]],
+    ["a dependency the lock file doesn't have yet", ["check", "-p", "just-added"]],
+    ["a package bundled with another flag", ["test", "-p", "alpha", "-qp", "beta", "--test", "beta-test"]],
+    ["the whole workspace beside one package", ["test", "-p", "alpha", "--workspace", "--test", "beta-test"]],
+  ])("leaves %s to cargo on the runner", (_, args) => {
+    const { base, cargo, calls } = setUp()
+    writeMetadata(base)
+    const run = cargo(["--remote-only", ...args])
+    expect(run.status, run.stderr).toBe(0)
+    expect(calls()).toEqual(["dispatch"])
   })
 
   it.each(["unavailable", "invalid"])("sends the run when metadata is %s", (metadata) => {
@@ -597,7 +619,18 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     expect(run.status).toBe(1)
     expect(run.stderr).toContain("timed out")
     expect(run.stderr).toContain("may still be running")
-    expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "cancel 30 30"])
+    expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "status 330 30", "status 660 30", "status 990 30", "cancel 1020 30"])
+  })
+
+  it("does not cancel a waiting run over one stalled status reply", () => {
+    const { base, cargo, calls, trace } = setUp({ answers: ["queued"] })
+    // The first look stalls, and GitHub answers again from the second.
+    fs.writeFileSync(path.join(base, "status.error"), "partial")
+    fs.writeFileSync(path.join(base, "status.timeout"), "137")
+    const run = cargo(["--remote-only", "test"])
+    expect(run.status, run.stderr).toBe(0)
+    expect(calls()).toEqual(["dispatch"])
+    expect(trace().slice(0, 4)).toEqual(["dispatch 0 30", "status 0 30", "status 330 30", "status 630 30"])
   })
 
   it.each([[403, 124], [429, 137]])("honors HTTP %i even when the remote-only status call exits %i", (http, exit) => {

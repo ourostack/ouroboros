@@ -97,7 +97,7 @@ fi
 call_limit=30
 
 # Validate only selectors we can identify unambiguously; Cargo remains authoritative.
-packages=() tests=() ambiguous=
+packages=() tests=() whole= ambiguous=
 for ((i = 1; i < ${#args[@]}; i++)); do
   case "${args[i]}" in
     --) break ;;
@@ -108,44 +108,45 @@ for ((i = 1; i < ${#args[@]}; i++)); do
     --package=*) packages+=("${args[i]#*=}") ;;
     -p=*) packages+=("${args[i]#*=}") ;;
     -p?*) packages+=("${args[i]#-p}") ;;
+    -[!-]*p*) ambiguous=1 ;; # -qp name
     --test=*) tests+=("${args[i]#*=}") ;;
-    --workspace | --all | --exclude | --exclude=*) ambiguous=1 ;;
+    --workspace | --all) whole=1 ;;
     --manifest-path | --features | -F | --target | --profile | --jobs | -j)
       i=$((i + 1)) ;;
   esac
 done
-for package in ${packages[@]+"${packages[@]}"}; do
-  [[ "$package" =~ ^[a-zA-Z0-9_-]+$ ]] || ambiguous=1
+[ -z "$whole" ] || packages=()
+# A package can be given as a URL or version, and either name as a pattern.
+for name in ${packages[@]+"${packages[@]}"} ${tests[@]+"${tests[@]}"}; do
+  [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || ambiguous=1
 done
 if [ -z "$ambiguous" ] && [ -n "${packages[*]-}${tests[*]-}" ] &&
   metadata_timer=$(command -v timeout || command -v gtimeout) &&
-  metadata=$("$metadata_timer" -s KILL "$call_limit" bash -c \
+  metadata=$(RUSTUP_AUTO_INSTALL=0 "$metadata_timer" -s KILL "$call_limit" bash -c \
     'exec -a cargo "$@"' _ "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" metadata --locked --no-deps --format-version 1 \
     --manifest-path "${manifest_path:-$manifest_dir/Cargo.toml}" 2>/dev/null) &&
   jq -e '(.packages | type == "array") and (.workspace_members | type == "array") and
     all(.packages[]; (.name | type == "string") and (.id | type == "string") and (.targets | type == "array"))' \
-    >/dev/null 2>&1 <<< "$metadata"; then
+    >/dev/null 2>&1 <<< "$metadata" &&
+  locked=$(grep '^name = ' "$(jq -r .workspace_root <<< "$metadata")/Cargo.lock" 2>/dev/null); then
   package_json=$(jq -cn '$ARGS.positional' --args -- ${packages[@]+"${packages[@]}"})
   test_json=$(jq -cn '$ARGS.positional' --args -- ${tests[@]+"${tests[@]}"})
-  validation=$(jq -r --argjson requested "$package_json" --argjson tests "$test_json" '
+  # Cargo also takes a dependency's name, which the lock file lists, or a manifest if it is new. Its tests aren't known here.
+  validation=$(jq -r --argjson requested "$package_json" --argjson tests "$test_json" --arg locked "$locked" '
     .workspace_members as $members |
     [.packages[] | select(.id as $id | $members | index($id))] as $available |
     [$available[] | .name] as $names |
-    [$requested[] | select(. as $name | $names | index($name) | not)] as $missing |
-    (if ($requested | length) > 0 then
-      [$available[] | select(.name as $name | $requested | index($name))]
-    else
-      (.workspace_default_members // $members) as $defaults |
-      [$available[] | select(.id as $id | $defaults | index($id))]
-    end) as $selected |
-    [$selected[].targets[] | select(.kind | index("test")) | .name] | unique as $targets |
-    [$tests[] | select(. as $test | $targets | index($test) | not)] as $missing_tests |
-    (if ($missing | length) > 0 then
+    ($requested - $names) as $others |
+    ($others - [$locked | split("\n")[] | ltrimstr("name = \"") | rtrimstr("\"")]
+      - [.packages[].dependencies[]?.name]) as $missing |
+    [$available[] | select(.name as $name | ($requested | length) == 0 or ($requested | index($name)))
+      | .targets[] | select(.kind | index("test")) | .name] as $targets |
+    ($tests - $targets) as $missing_tests |
+    if ($missing | length) > 0 then
       "Unknown package(s): \($missing | join(", ")). Available packages: \($names | sort | join(", "))."
-    else empty end),
-    (if ($missing_tests | length) > 0 and ($missing | length) == 0 then
-      "Unknown test target(s): \($missing_tests | join(", ")). Available test targets: \($targets | join(", "))."
-    else empty end)
+    elif ($others | length) == 0 and ($missing_tests | length) > 0 then
+      "Unknown test target(s): \($missing_tests | join(", ")). Available test targets: \($targets | unique | join(", "))."
+    else empty end
   ' <<< "$metadata" 2>/dev/null) || validation=
   if [ -n "$validation" ]; then
     say "$validation Nothing sent."
@@ -375,7 +376,12 @@ read_api() {
   trap 'exit 130' INT TERM HUP
   [ -z "$interrupted" ] || exit 130
   [ -z "$refusal" ] || exit 1
-  case "$status" in 124 | 137) stop "GitHub request timed out: $url" ;; esac
+  case "$status" in
+    124 | 137)
+      # While the run is going, a stalled reply is one missed look, not a reason to cancel it.
+      [ -n "$run" ] || stop "GitHub request timed out: $url"
+      answer="no reply within ${limit}s" ;;
+  esac
   return "$status"
 }
 
@@ -411,7 +417,8 @@ read_status() {
 
 SECONDS=0 seen='' attempt='' etag=''
 # 300s: tooling drain 2026-12-24, protect shared quota; documented in #3644.
-# Four unanswered checks: launcher author 2026-12-24, allow transient errors; guess.
+# Four looks in a row without a usable answer: launcher author 2026-12-24, allow transient errors; guess.
+# A run that is queued or going is waited for: GitHub ends one that hangs or never gets a runner.
 checks=4 interval=300
 deadline=
 # A dropped connection is worth waiting out; a run or sign-in that is gone is not. GitHub can also
