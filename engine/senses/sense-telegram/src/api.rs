@@ -41,6 +41,10 @@ pub enum UploadAs {
 // 15 s: #5533 2026-12-30, how long an upload may make no progress at all; a guess, not measured
 const STALLED: Duration = Duration::from_secs(15);
 
+// 60 s: slugger/telegram-inbound-files 2026-12-31, a download that brings nothing for this long is
+// taken for dead. A proxy may fetch all 20 MB before it passes any on; a guess, not measured
+const FILE_STALLED: Duration = Duration::from_secs(60);
+
 /// How much of a request's body was handed over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Handed {
@@ -76,7 +80,6 @@ impl Read for Body<'_> {
 pub struct TelegramApi {
     root: Url,
     bot_token: String,
-    timeout: Duration,
     agent: ureq::Agent,
 }
 
@@ -109,7 +112,6 @@ impl TelegramApi {
         Ok(Self {
             root,
             bot_token: cfg.bot_token,
-            timeout: cfg.timeout,
             agent,
         })
     }
@@ -123,15 +125,17 @@ impl TelegramApi {
 
     /// Where Telegram keeps the file `file_id` names, for [`TelegramApi::download`].
     pub fn file_path(&self, file_id: &str) -> Result<String, RpcError> {
-        let file = self
-            .call("getFile", &json!({"file_id": file_id}))
-            .map_err(|e| RpcError {
-                // A proxy may answer with the address it was asked for.
-                message: e.message.replace(&self.bot_token, "<bot token>"),
-                ..e
-            })?;
+        let file = self.call("getFile", &json!({"file_id": file_id}))?;
         let path = file["file_path"].as_str().map(str::to_string);
         path.ok_or_else(|| RpcError::new(code::TERMINAL, "Telegram didn't say where it is"))
+    }
+
+    /// `error` as anyone may read it: a proxy can answer with the address it was asked for.
+    fn without_token(&self, error: RpcError) -> RpcError {
+        RpcError {
+            message: error.message.replace(&self.bot_token, "<bot token>"),
+            ..error
+        }
     }
 
     /// The content of the file at `file_path`. It may take any time as long as it keeps coming.
@@ -143,8 +147,8 @@ impl TelegramApi {
             self.bot_token
         ));
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(self.timeout)
-            .timeout_read(self.timeout)
+            .timeout_connect(FILE_STALLED)
+            .timeout_read(FILE_STALLED)
             .redirects(0)
             .build();
         // Never the error's own text: it can hold the URL, and the URL holds the token.
@@ -174,7 +178,7 @@ impl TelegramApi {
             .post(self.method_url(method_name).as_str())
             .set("Content-Type", "application/json")
             .send_string(&body.to_string());
-        match resp {
+        let answer = match resp {
             Ok(r) => parse_envelope(method_name, &r.into_string().unwrap_or_default()),
             Err(ureq::Error::Status(status, r)) => {
                 let desc = refusal(status, r);
@@ -189,7 +193,8 @@ impl TelegramApi {
                 code::RETRYABLE,
                 format!("telegram {method_name}: transport failure"),
             )),
-        }
+        };
+        answer.map_err(|e| self.without_token(e))
     }
 
     /// Sends `text` into the chat, in forum topic `thread` when given, as a quoted reply to
@@ -356,7 +361,8 @@ impl TelegramApi {
                 },
             },
         };
-        Err(RpcError::new(c, format!("telegram {method_name}: {why}")))
+        let error = RpcError::new(c, format!("telegram {method_name}: {why}"));
+        Err(self.without_token(error))
     }
 
     pub fn edit_message_text(

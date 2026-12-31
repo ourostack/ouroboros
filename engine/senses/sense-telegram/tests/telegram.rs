@@ -497,7 +497,9 @@ fn a_refused_poll_is_reported_and_clears_once_telegram_hands_over_messages() {
     std::thread::spawn(move || {
         for request in server.incoming_requests() {
             let (status, body) = if refuses_now.load(Ordering::SeqCst) {
-                let why = "Conflict: terminated by other getUpdates request";
+                // A proxy can say what it was asked for, and that holds the token.
+                let asked = request.url();
+                let why = format!("Conflict: terminated by other getUpdates request ({asked})");
                 (409, json!({"ok": false, "description": why}))
             } else {
                 std::thread::sleep(Duration::from_millis(20));
@@ -525,6 +527,7 @@ fn a_refused_poll_is_reported_and_clears_once_telegram_hands_over_messages() {
     assert_eq!(status, HealthStatus::Error);
     let detail = detail.unwrap();
     assert!(detail.contains("Conflict"), "{detail}");
+    assert!(detail.contains("<bot token>"), "{detail}");
     assert!(!detail.contains("BOTTOKEN"), "{detail}");
     refuses.store(false, Ordering::SeqCst);
     assert_eq!(reaches(HealthStatus::Running).0, HealthStatus::Running);
