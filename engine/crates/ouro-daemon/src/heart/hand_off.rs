@@ -1730,6 +1730,7 @@ mod turn_tests {
             kept: job.clone(),
             job,
             task: arc.get_scheduled_task("job").unwrap(),
+            awaits_yes: false,
         };
         let older = InTurn::begin(
             &arc,
