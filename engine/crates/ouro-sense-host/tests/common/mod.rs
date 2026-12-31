@@ -86,6 +86,9 @@ impl SenseHandler for Recorder {
             Some(Err(why)) if why.starts_with("unknown method") => {
                 Err(RpcError::new(code::METHOD_NOT_FOUND, why))
             }
+            Some(Err(why)) if why.starts_with("not serving") => {
+                Err(RpcError::new(code::UNSUPPORTED, why))
+            }
             Some(Err(why)) => Err(RpcError::new(code::RETRYABLE, why)),
             None => Err(RpcError::new(code::UNSUPPORTED, "no round trip to try")),
         }

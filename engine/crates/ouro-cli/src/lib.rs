@@ -574,6 +574,10 @@ const COMMANDS: &[Command] = &[
                 "Also have this one sense, such as imessage, try the service it stands for, and call no model",
             ),
             Flag::bool_opt(
+                "moved",
+                "After a move to this machine: try each thing the agent could do before (senses, models, tool servers, Mac-only readers, sign-ins), and list what works here, what doesn't and how to bring it, and what couldn't be tried. Calls the models and starts the tool servers",
+            ),
+            Flag::bool_opt(
                 "all",
                 "Check every agent in ~/.ouro-cli/fleet.json where it lives (this machine, or its own ouro-v2 doctor over ssh)",
             ),
@@ -5304,6 +5308,19 @@ fn execute(
             valid: vec!["--sense".into(), "--agent".into(), "--bundle".into()],
         });
     }
+    if p.command == "doctor"
+        && has(p, "moved")
+        && let Some(other) = ["all", "fix", "tell", "sense"]
+            .into_iter()
+            .find(|o| has(p, o) || flag(p, o).is_some())
+    {
+        return Err(Usage {
+            thing: "--moved".into(),
+            problem: format!("`--moved` can't be combined with `--{other}`"),
+            fix: format!("leave out `--{other}`"),
+            valid: vec!["--moved".into(), "--agent".into(), "--bundle".into()],
+        });
+    }
     if p.command == "doctor" && has(p, "dry-run") && !has(p, "fix") {
         return Err(Usage {
             thing: "--dry-run".into(),
@@ -5317,6 +5334,8 @@ fn execute(
 
     if p.command == "doctor"
         && !has(p, "dry-run")
+        // Always about this machine.
+        && !has(p, "moved")
         && (flag(p, "bundle").is_none() || flag(p, "tell").is_some())
         && let Some(result) = doctor_for_fleet(p)
     {
@@ -5757,6 +5776,38 @@ fn execute_for_bundle(
         "peer-board" => peer_board_cli::run(&daemon, agent),
         "doctor" if has(p, "fix") => {
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
+        }
+        "doctor" if has(p, "moved") => {
+            let scope = match flag(p, "bundle") {
+                Some(bundle) => format!(" --bundle {}", memory_cli::shell_word(bundle)),
+                None => format!(" --agent {}", memory_cli::shell_word(&agent)),
+            };
+            let (data, text) = match doctor_report::moved::run(&daemon, &agent, &scope) {
+                Ok(told) => told,
+                Err(why) => return Ok(refused(why)),
+            };
+            let mut out = OutcomeBuilder::done("doctor", doctor_report::moved::headline(&data));
+            out.target = Some(AxRef {
+                kind: "bundle".into(),
+                id: agent,
+                name: None,
+            });
+            out.findings = data["ok"] != true;
+            out.postcondition = Postcondition {
+                checked: true,
+                holds: Some(true),
+                how: "asked the running daemon for each sense, model and tool server; `abilities` marks what gave no answer `untried`, and `compared_with` says which machines' records were read"
+                    .into(),
+            };
+            out.data = Some(data);
+            out.next = vec![next_step(
+                format!("{TOOL_NAME} doctor --moved{scope} --json"),
+                "after a fix, try everything again",
+            )];
+            ExecResult::Outcome {
+                outcome: Box::new(out),
+                text,
+            }
         }
         "doctor" => {
             let mut data = report(&daemon, &agent, has(p, "probe"));

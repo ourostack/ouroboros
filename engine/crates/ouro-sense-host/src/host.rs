@@ -8748,17 +8748,26 @@ impl Host {
     /// ([`method::REPAIR`]): `Ok(Some(what it said))`, `Ok(None)` when it has none, isn't
     /// connected (which doctor already says) or repaired nothing, or `Err(why it failed)`.
     pub fn ask(&self, sense_id: &str, method: &str) -> Result<Option<String>, String> {
+        self.ask_if_it_can(sense_id, method).map(|(says, _)| says)
+    }
+
+    /// [`Self::ask`], and whether the sense said that it has no live test.
+    pub fn ask_if_it_can(
+        &self,
+        sense_id: &str,
+        method: &str,
+    ) -> Result<(Option<String>, bool), String> {
         let Ok(link) = self.link_for(sense_id) else {
-            return Ok(None);
+            return Ok((None, false));
         };
         match link.request(method, &serde_json::json!({}), PROBE_TIMEOUT) {
-            Ok(v) => Ok(v["says"].as_str().map(str::to_string)),
-            // A sense built before the method existed doesn't know it.
-            Err(LinkError::Rejected(e))
-                if e.code == code::UNSUPPORTED || e.code == code::METHOD_NOT_FOUND =>
-            {
-                Ok(None)
+            Ok(v) => Ok((v["says"].as_str().map(str::to_string), false)),
+            // One that has a test but can't run it yet says something else.
+            Err(LinkError::Rejected(e)) if e.code == code::UNSUPPORTED => {
+                Ok((None, e.message == ouro_sense_sdk::NO_PROBE))
             }
+            // A sense built before the method existed doesn't know it.
+            Err(LinkError::Rejected(e)) if e.code == code::METHOD_NOT_FOUND => Ok((None, false)),
             Err(LinkError::Rejected(e)) => Err(e.message),
             Err(e) => Err(e.to_string()),
         }
