@@ -2108,9 +2108,11 @@ fn hears(
     heard.into_inner().unwrap().1
 }
 
+type HangUp = Arc<dyn Fn() + Send + Sync>;
+
 /// A chat sense whose connection drops in the middle of the first message it is given.
 fn cut_off_once(rig: &Rig) -> (SenseClient, Arc<Scripted>) {
-    let hang_up: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::default();
+    let hang_up: Arc<Mutex<Option<HangUp>>> = Arc::default();
     let (now, host) = (hang_up.clone(), rig.host.clone());
     let sense = Scripted::new(move |p, n| {
         if p.kind == OutboundKind::Message && n == 1 {
