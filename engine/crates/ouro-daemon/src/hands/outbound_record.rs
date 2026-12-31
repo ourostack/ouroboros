@@ -496,6 +496,16 @@ pub(crate) fn send_id(key: &str, line: &str) -> String {
     format!("{SEND_MARK}{}:{}", digest(key), digest(line))
 }
 
+/// The ids of the messages sent to a chat from outside its own turns, from its saved `history`:
+/// those recorded there, and those a running turn was handed.
+pub(crate) fn sends_from_outside(history: &[Message]) -> impl Iterator<Item = &str> {
+    history
+        .iter()
+        .flat_map(|m| m.id.iter().chain(&m.read_notes))
+        .map(String::as_str)
+        .filter(|id| id.starts_with(SEND_MARK))
+}
+
 /// The lines about sends to a chat that its running turns were handed, by digest.
 #[derive(Debug, Default)]
 pub(crate) struct TakenSends(HashSet<String>);
