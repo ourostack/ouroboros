@@ -1694,14 +1694,9 @@ impl<L: Fn(&str)> crate::ouro_update::Job for OuroJob<L> {
         lock(&self.passes).begin()
     }
 
-    fn pass(&self, again: bool) -> Option<crate::ouro_update::Kept> {
-        let run = if again {
-            crate::ouro_update::run_again
-        } else {
-            crate::ouro_update::run
-        };
+    fn pass(&self) -> Option<crate::ouro_update::Kept> {
         let (agents, now) = (self.mac.agents(), self.mac.now_ms());
-        let did = run(&self.home, &agents, &launchd::system, now);
+        let did = crate::ouro_update::run(&self.home, &agents, &launchd::system, now);
         if let Some(did) = &did {
             (self.log)(&format!("ouro: {}", did.says));
         }
@@ -1850,6 +1845,27 @@ mod tests {
         assert!(first.begin(), "the pass it was started for still runs");
         first.running = false;
         assert!(first.over() && !first.begin() && first.over());
+    }
+
+    #[test]
+    fn the_job_may_end_once_an_ouro_pass_has_kept_what_to_do_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let passes = Arc::new(Mutex::new(Passes::default()));
+        let ouro = OuroJob {
+            home: dir.path().into(),
+            mac: Mac {
+                dir: dir.path().into(),
+                starter: None,
+                state: dir.path().into(),
+                target: updater::current_target().unwrap(),
+                ordinary: RefCell::default(),
+            },
+            passes: passes.clone(),
+            log: |_: &str| {},
+        };
+        assert!(crate::ouro_update::Job::begin(&ouro));
+        crate::ouro_update::Job::keep_retry(&ouro, &Default::default());
+        assert!(lock(&passes).over());
     }
 
     /// `tag` installed, and checked on the one agent.

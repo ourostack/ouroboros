@@ -1755,10 +1755,11 @@ fn whole_list(answer: &[u8]) -> Result<String, String> {
     Ok(list.into_owned())
 }
 
-// 50 releases: butler-sanctuary for #5664 12-31, how far past the installed `ouro` a look sees.
-// About 11 came out an hour on 12-30, and a pass at least hourly installs the newest; asking by
-// name keeps the answer to a few KB, where all of its 3,700 tags are about 250; guess, not measured.
-const OURO_RELEASES_AHEAD: u64 = 50;
+// 1,000 numbers: butler-sanctuary for #5664 12-31, how far past the installed `ouro` a look sees.
+// About 11 releases came out an hour on 12-30 and one can skip ten numbers, so a Mac that slept for
+// days still sees them all; asked for by the hundred, the answer stays a few KB, where all 3,700
+// tags are about 250; guess, not measured.
+const OURO_HUNDREDS_AHEAD: u64 = 10;
 
 /// A release of `ouro` itself, by its version and the commit it was built from.
 #[derive(Debug, Clone, PartialEq)]
@@ -1767,49 +1768,54 @@ pub(crate) struct OuroRelease {
     pub commit: String,
 }
 
-/// The tags of the `ouro` releases from `installed` on.
-fn ouro_tags(installed: &str) -> Result<Vec<String>, String> {
+/// The installed `ouro` release: what its tag starts with, and its number.
+fn ouro_tag(installed: &str) -> Result<(String, u64), String> {
     let numbered = installed
         .rsplit_once('.')
-        .and_then(|(line, n)| Some((line, n.parse::<u64>().ok()?)));
-    let (line, n) = numbered.ok_or_else(|| format!("`ouro` {installed} has no release number"))?;
-    let last = n.saturating_add(OURO_RELEASES_AHEAD);
-    Ok((n..=last)
-        .map(|n| format!("refs/tags/v{line}.{n}"))
-        .collect())
+        .and_then(|(line, n)| Some((format!("refs/tags/v{line}."), n.parse().ok()?)));
+    numbered.ok_or_else(|| format!("`ouro` {installed} has no release number"))
 }
 
-/// The commit the installed `ouro` was built from, and the releases after it, oldest first, from
-/// git's answer about `tags` ([`ouro_tags`]).
-fn newer_ouro_in(answer: &[u8], tags: &[String]) -> Result<(String, Vec<OuroRelease>), String> {
+/// What the tags of the releases from number `n` on start with, a hundred numbers to each.
+fn ouro_tags(line: &str, n: u64) -> Vec<String> {
+    match n / 100 {
+        0 => vec![line.to_owned()],
+        first => (first..=first.saturating_add(OURO_HUNDREDS_AHEAD))
+            .map(|hundred| format!("{line}{hundred}"))
+            .collect(),
+    }
+}
+
+/// The commit `ouro` number `n` was built from, and the releases after it, oldest first, from git's
+/// answer about [`ouro_tags`].
+fn newer_ouro_in(answer: &[u8], line: &str, n: u64) -> Result<(String, Vec<OuroRelease>), String> {
     let list = whole_list(answer)?;
-    let commits: BTreeMap<&str, &str> = list
+    let commits: BTreeMap<u64, &str> = list
         .lines()
-        .filter_map(|line| {
-            let (commit, tag) = line.split_once(' ')?;
-            Some((tag, commit.get(4..)?))
+        .filter_map(|found| {
+            let (commit, tag) = found.split_once(' ')?;
+            Some((tag.strip_prefix(line)?.parse().ok()?, commit.get(4..)?))
         })
         .collect();
-    let installed = tags.first().and_then(|tag| commits.get(tag.as_str()));
-    let installed = installed.ok_or("the installed `ouro` has no release tag")?;
-    let newer = tags.iter().skip(1).filter_map(|tag| {
-        Some(OuroRelease {
-            commit: (*commits.get(tag.as_str())?).to_owned(),
-            version: tag.strip_prefix("refs/tags/v")?.to_owned(),
-        })
+    let installed = commits
+        .get(&n)
+        .ok_or("the installed `ouro` has no release tag")?;
+    let version = line.trim_start_matches("refs/tags/v");
+    let newer = commits.range(n.saturating_add(1)..);
+    let newer = newer.map(|(n, commit)| OuroRelease {
+        version: format!("{version}{n}"),
+        commit: (*commit).to_owned(),
     });
     Ok(((*installed).to_owned(), newer.collect()))
 }
 
 /// [`newer_ouro_in`] by the list every `git fetch` reads, so neither npm nor GitHub's API is asked.
 pub(crate) fn newer_ouro(installed: &str) -> Result<(String, Vec<OuroRelease>), String> {
-    let tags = ouro_tags(installed)?;
-    let request = list_refs(tags.iter().map(String::as_str));
+    let (line, n) = ouro_tag(installed)?;
+    let request = list_refs(ouro_tags(&line, n).iter().map(String::as_str));
     let transport = HttpsReleaseTransport::new(crate::cli_version());
-    newer_ouro_in(
-        &transport.ask_for_tags(&tag_list_url(DEFAULT_REPO), &request)?,
-        &tags,
-    )
+    let answer = transport.ask_for_tags(&tag_list_url(DEFAULT_REPO), &request)?;
+    newer_ouro_in(&answer, &line, n)
 }
 
 /// The newest published `v2-*` release that `wanted` accepts, by the list every `git fetch` reads.
@@ -2667,7 +2673,7 @@ mod tests {
         for tag in ["v1-9.0.0", "v2-2.0.9", "v2-2.0.10"] {
             git(&["tag", tag]);
         }
-        for n in [9, 10, 12, 60] {
+        for n in [3699, 3700, 3728, 3755, 4900] {
             git(&["commit", "-q", "--allow-empty", "-m", "b"]);
             git(&["tag", &format!("v0.1.0-alpha.{n}")]);
         }
@@ -2701,7 +2707,8 @@ mod tests {
         let mut transport = HttpsReleaseTransport::new("v2-2.0.9").with_github_token(None);
         transport.allow_http_in_tests = true;
         let list = transport.ask_for_tags(&url, &list_refs([V2_TAGS])).unwrap();
-        let tags = ouro_tags("0.1.0-alpha.9").unwrap();
+        let (line, n) = ouro_tag("0.1.0-alpha.3700").unwrap();
+        let tags = ouro_tags(&line, n);
         let request = list_refs(tags.iter().map(String::as_str));
         let ouro = transport.ask_for_tags(&url, &request).unwrap();
         answers.join().unwrap();
@@ -2717,7 +2724,7 @@ mod tests {
         let found = newer_release(&github, Some("v2-2.0.9"), current_target().unwrap());
         assert_eq!(found, Ok(Some("v2-2.0.10".into())));
 
-        // `ouro`'s own releases, asked for by name: 60 is further ahead than a look sees.
+        // `ouro`'s own releases, asked for by the hundred: 4900 is further ahead than a look sees.
         let commit = |tag: &str| {
             let out = Command::new("git")
                 .args(["rev-parse", tag])
@@ -2726,17 +2733,16 @@ mod tests {
                 .unwrap();
             String::from_utf8(out.stdout).unwrap().trim().to_owned()
         };
-        let newer = [10, 12].map(|n| OuroRelease {
+        let newer = [3728, 3755].map(|n| OuroRelease {
             version: format!("0.1.0-alpha.{n}"),
             commit: commit(&format!("v0.1.0-alpha.{n}")),
         });
         assert_eq!(
-            newer_ouro_in(&ouro, &tags),
-            Ok((commit("v0.1.0-alpha.9"), newer.to_vec()))
+            newer_ouro_in(&ouro, &line, n),
+            Ok((commit("v0.1.0-alpha.3700"), newer.to_vec()))
         );
-        let untagged = ouro_tags("0.1.0-alpha.11").unwrap();
-        assert!(newer_ouro_in(&ouro, &untagged).is_err());
-        assert!(newer_ouro_in(&ouro[..90], &tags).is_err());
+        assert!(newer_ouro_in(&ouro, &line, 3701).is_err());
+        assert!(newer_ouro_in(&ouro[..90], &line, n).is_err());
     }
 
     #[test]

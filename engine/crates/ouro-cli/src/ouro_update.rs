@@ -30,6 +30,10 @@ const PASS_ENDS_WITHIN: Duration = Duration::from_secs(45 * 60);
 // updater stale, so one lost connection or slow check isn't a red line; derived from formatUpdateStatusLine.
 const TRANSIENT_IS_RED: u32 = 3;
 
+// 50 min: butler-sanctuary for #5664 12-31, a little under the hour between two jobs, so each job's
+// first failure counts and one repeated in between doesn't; derived from the hourly job.
+const COUNTS_AGAIN_AFTER_MS: u64 = 50 * 60 * 1000;
+
 // 4 days: this session for #3238 12-23, a guess: the job is hourly, and a laptop can sleep through
 // a long weekend without its updates having stopped.
 const STOPPED_AFTER_MS: u64 = 4 * 24 * 60 * 60 * 1000;
@@ -45,6 +49,9 @@ pub(crate) struct Kept {
     /// Passes in a row where the installed release's `--version` check timed out.
     #[serde(default)]
     pub check_timeouts: u32,
+    /// When `unreachable` or `check_timeouts` last went up.
+    #[serde(default)]
+    pub counted_ms: u64,
     /// The agent whose `autoUpdate` kept the job from running a pass. Only the job sees every
     /// agent its install starts; doctor and `ouro` read the one in another folder here.
     #[serde(default)]
@@ -221,8 +228,8 @@ pub(crate) trait Job {
     /// Whether another pass may start. The job then lasts until that pass is over and
     /// [`Job::keep_retry`] has kept what to do next.
     fn begin(&self) -> bool;
-    /// Runs a pass when it is ouro-v2's to run. `again` when this job has run one already.
-    fn pass(&self, again: bool) -> Option<Kept>;
+    /// Runs a pass when it is ouro-v2's to run.
+    fn pass(&self) -> Option<Kept>;
     /// The commit of the installed `ouro`, and the releases after it, oldest first.
     fn newer(&self) -> Result<(String, Vec<OuroRelease>), String>;
     /// Whether a change after the commit `base`, up to `commit`, is a priority fix.
@@ -232,22 +239,29 @@ pub(crate) trait Job {
     fn keep_retry(&self, retry: &Retry);
 }
 
+/// Whether `time` has gone by since `since`. A clock set back since counts as yes, or the wait would
+/// last until the clock is back where it was.
+fn waited(since: u64, time: u64, now: u64) -> bool {
+    now.checked_sub(since).is_none_or(|gone| gone >= time)
+}
+
 /// Whether a release is urgent, asked once for each pair of commits, and again every
 /// [`ASK_AGAIN_MS`] while the check fails.
 #[derive(Default)]
 struct Asked {
     pair: (String, String),
     urgent: Option<bool>,
-    again_ms: u64,
+    asked_ms: u64,
 }
 
 impl Asked {
     fn urgent(&mut self, job: &dyn Job, base: String, commit: &str) -> bool {
         let pair = (base, commit.to_owned());
-        if self.pair != pair || (self.urgent.is_none() && job.now_ms() >= self.again_ms) {
+        let again = || waited(self.asked_ms, ASK_AGAIN_MS, job.now_ms());
+        if self.pair != pair || (self.urgent.is_none() && again()) {
             self.urgent = job.urgent(&pair.0, &pair.1).ok();
             self.pair = pair;
-            self.again_ms = job.now_ms() + ASK_AGAIN_MS;
+            self.asked_ms = job.now_ms();
         }
         self.urgent == Some(true)
     }
@@ -280,15 +294,13 @@ pub(crate) fn watch(job: &dyn Job) {
     // The number of the release a pass refused. Only a priority fix after it is a reason to hurry.
     let mut refused: Option<u64> = None;
     let mut retry = job.retry();
-    let mut again = false;
     loop {
         if !job.begin() {
             return;
         }
-        let Some(did) = job.pass(again).filter(|did| did.held.is_none()) else {
+        let Some(did) = job.pass().filter(|did| did.held.is_none()) else {
             return;
         };
-        again = true;
         let kind = did.says.split(':').next().unwrap_or_default();
         let ahead = job.newer().ok().map(|(_, ahead)| ahead);
         let refuses = matches!(kind, "pinned" | "rejected" | "rolled-back");
@@ -302,17 +314,17 @@ pub(crate) fn watch(job: &dyn Job) {
                 .wanted
                 .filter(|v| ahead.iter().any(|r| r.version == *v));
         }
-        let failed = !refuses && (!did.ok || kind == "deferred");
+        let failed = !refuses && (!did.ok || matches!(kind, "deferred" | "busy"));
         retry.gap_ms = if failed || retry.wanted.is_some() {
             (retry.gap_ms * 2).clamp(first_gap, LONGEST_GAP_MS)
         } else {
             0
         };
         job.keep_retry(&retry);
-        let next_ms = job.now_ms() + retry.gap_ms;
+        let since = job.now_ms();
         loop {
             job.pause(LOOK_EVERY);
-            let due = job.now_ms() >= next_ms;
+            let due = waited(since, retry.gap_ms, job.now_ms());
             if failed && due {
                 break;
             }
@@ -371,24 +383,6 @@ pub(crate) fn run(
     run_within(home, agents, launchctl, now_ms, PASS_ENDS_WITHIN)
 }
 
-/// [`run`] for a job that has run a pass already. Three slow passes in a row are red because they
-/// stand for three hours, so one repeated within the hour isn't counted again.
-pub(crate) fn run_again(
-    home: &Path,
-    agents: &[Agent],
-    launchctl: launchd::Runner<'_>,
-    now_ms: u64,
-) -> Option<Kept> {
-    let last = kept(home).unwrap_or_default();
-    let mut did = run(home, agents, launchctl, now_ms)?;
-    if did.unreachable > 0 || did.check_timeouts > 0 {
-        did.unreachable = did.unreachable.min(last.unreachable.max(1));
-        did.check_timeouts = did.check_timeouts.min(last.check_timeouts.max(1));
-        keep(home, &did);
-    }
-    Some(did)
-}
-
 fn run_within(
     home: &Path,
     agents: &[Agent],
@@ -437,10 +431,19 @@ fn run_within(
         ..Kept::default()
     };
     if !ok {
+        let last = kept(home).unwrap_or_default();
+        // Three in a row are red because they stand for three hours.
+        let count = |before: u32| {
+            if before == 0 || waited(last.counted_ms, COUNTS_AGAIN_AFTER_MS, now_ms) {
+                (before.saturating_add(1), now_ms)
+            } else {
+                (before, last.counted_ms)
+            }
+        };
         if pass.says.starts_with("unreachable:") {
-            pass.unreachable = kept(home).map_or(0, |k| k.unreachable).saturating_add(1);
+            (pass.unreachable, pass.counted_ms) = count(last.unreachable);
         } else if pass.says.starts_with("check-timed-out:") {
-            pass.check_timeouts = kept(home).map_or(0, |k| k.check_timeouts).saturating_add(1);
+            (pass.check_timeouts, pass.counted_ms) = count(last.check_timeouts);
         }
     }
     keep(home, &pass);
@@ -448,7 +451,14 @@ fn run_within(
 }
 
 fn keep(home: &Path, kept: &Kept) {
-    let _ = serde_json::to_vec_pretty(kept).map(|text| std::fs::write(kept_file(home), text));
+    // Renamed into place, since a file cut short by a full disk would lose the last result.
+    let (file, part) = (
+        kept_file(home),
+        home.join(".ouro-cli/auto-update-ouro.json.part"),
+    );
+    if let Ok(text) = serde_json::to_vec_pretty(kept) {
+        let _ = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, file));
+    }
 }
 
 fn held(agent: &str) -> String {
@@ -782,9 +792,29 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         passes: RefCell<Vec<u64>>,
         asked: Cell<u32>,
         retry: RefCell<Retry>,
+        /// Whether the clock is yet to be set back from minute 20 to minute 5.
+        clock_goes_back: Cell<bool>,
     }
 
-    impl Hour<'_> {
+    impl<'a> Hour<'a> {
+        fn new(
+            retry: Retry,
+            newest: &'a dyn Fn(u64) -> Result<u64, String>,
+            ends: &'a dyn Fn(u64) -> &'static str,
+            fixes: &'a [u64],
+        ) -> Self {
+            Hour {
+                now: Cell::new(0),
+                newest,
+                ends,
+                fixes,
+                installed: Cell::new(1),
+                passes: RefCell::default(),
+                asked: Cell::new(0),
+                retry: RefCell::new(retry),
+                clock_goes_back: Cell::new(false),
+            }
+        }
         fn minute(&self) -> u64 {
             self.now.get() / 60_000
         }
@@ -798,18 +828,20 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             self.now
                 .set(self.now.get() + u64::try_from(time.as_millis()).unwrap());
             assert!(self.minute() < 200, "the job never ended");
+            if self.minute() == 20 && self.clock_goes_back.take() {
+                self.now.set(5 * 60_000);
+            }
         }
         fn begin(&self) -> bool {
             self.minute() < 60
         }
-        fn pass(&self, again: bool) -> Option<Kept> {
-            assert_eq!(again, !self.passes.borrow().is_empty());
+        fn pass(&self) -> Option<Kept> {
             self.passes.borrow_mut().push(self.minute());
             let says = (self.ends)(self.minute());
             if let Some(version) = says.strip_prefix("updated: v") {
                 self.installed.set(version.parse().unwrap());
             }
-            let ok = ["updated", "current", "deferred", "pinned"];
+            let ok = ["updated", "current", "deferred", "pinned", "busy"];
             Some(Kept {
                 ok: ok.iter().any(|kind| says.starts_with(kind)),
                 says: says.into(),
@@ -869,16 +901,7 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         ends: &dyn Fn(u64) -> &'static str,
         fixes: &[u64],
     ) -> (Vec<u64>, u32, Retry) {
-        let job = Hour {
-            now: Cell::new(0),
-            newest,
-            ends,
-            fixes,
-            installed: Cell::new(1),
-            passes: RefCell::default(),
-            asked: Cell::new(0),
-            retry: RefCell::new(retry),
-        };
+        let job = Hour::new(retry, newest, ends, fixes);
         watch(&job);
         let (passes, retry) = (job.passes.into_inner(), job.retry.into_inner());
         (passes, job.asked.get(), retry)
@@ -927,6 +950,22 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             _ => "updated: v2",
         };
         assert_eq!(hour(&|_| Ok(2), &not_yet, &[]).0, [0, 1]);
+        // Somebody runs `ouro update` by hand just then, which says nothing about how it ends.
+        let by_hand = |minute| match minute {
+            0 => "install-failed: npm said no",
+            1 => "busy: another ouro self-update is already running",
+            _ => "updated: v2",
+        };
+        assert_eq!(hour(&|_| Ok(2), &by_hand, &[]).0, [0, 1, 3]);
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_hold_up_a_failed_ouro_pass() {
+        let broken = |_| "install-failed: the disk is full";
+        let job = Hour::new(Retry::default(), &|_| Ok(2), &broken, &[]);
+        job.clock_goes_back.set(true);
+        watch(&job);
+        assert_eq!(job.passes.into_inner(), [0, 1, 3, 7, 15, 5, 35]);
     }
 
     #[test]
@@ -1024,18 +1063,33 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
     }
 
     #[test]
-    fn repeats_within_the_hour_do_not_count_towards_the_three_hours() {
-        let offline = "echo 'self-update: unreachable: offline'; exit 1";
-        let home = Home::new(offline, &[v2(json!({}))]);
-        for _ in 0..2 {
-            home.run().unwrap();
-            for _ in 0..4 {
-                run_again(home.path(), &[], &no_job, 1_000).unwrap();
-            }
-            assert!(!home.red());
-        }
+    fn a_result_that_cannot_be_written_leaves_the_last_one() {
+        let home = Home::new("echo 'self-update: current: a'", &[v2(json!({}))]);
         home.run().unwrap();
-        assert!(home.red());
+        std::fs::create_dir(home.path().join(".ouro-cli/auto-update-ouro.json.part")).unwrap();
+        home.install("echo 'self-update: install-failed: disk full'; exit 1");
+        home.run().unwrap();
+        assert_eq!(kept(home.path()).unwrap().says, "current: a");
+    }
+
+    #[test]
+    fn failures_within_the_hour_do_not_count_towards_the_three_hours() {
+        for result in ["unreachable: offline", "check-timed-out: --version"] {
+            let red_after = |minutes: &[u64]| {
+                let failing = format!("echo 'self-update: {result}'; exit 1");
+                let home = Home::new(&failing, &[v2(json!({}))]);
+                for minute in minutes {
+                    run(home.path(), &[], &no_job, minute * 60_000).unwrap();
+                }
+                home.red()
+            };
+            let two_jobs = [60, 61, 63, 67, 75, 91, 120, 121, 123, 127, 135, 151];
+            assert!(!red_after(&two_jobs), "{result}");
+            assert!(red_after(&[&two_jobs[..], &[180]].concat()), "{result}");
+            // An urgent release's pass just before the next job, or a job that an install ended.
+            assert!(!red_after(&[118, 120, 180]), "{result}");
+            assert!(!red_after(&[60, 70, 80]), "{result}");
+        }
     }
 
     #[test]
@@ -1121,8 +1175,8 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         let offline = "echo 'self-update: unreachable: no source answered'; exit 1";
         let home = Home::new(offline, &[v2(json!({}))]);
         let red: Vec<bool> = (0..4)
-            .map(|_| {
-                home.run();
+            .map(|hour| {
+                run(home.path(), &[], &no_job, hour * 3_600_000);
                 home.red()
             })
             .collect();
