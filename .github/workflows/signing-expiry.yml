@@ -1,0 +1,17 @@
+name: Signing certificate expiry
+# Warns 60 days before the certificate our Mac releases sign with expires. How to renew it: ourostack/.github's tools/signing-expiry.
+on:
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    uses: ourostack/.github/.github/workflows/signing-expiry-reusable.yml@main
+    permissions:
+      contents: read
+      issues: write
+    secrets:
+      certificate-base64: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_BASE64 }}
+      certificate-password: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}

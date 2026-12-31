@@ -1,0 +1,816 @@
+name: rust-v2-release
+
+# Cross-platform release packaging for Ouroboros v2 (ouro-v2):
+# - A push to main that changes what the binaries are built from, or this gate, releases itself. Nobody types
+#   a version or pushes a tag: the number goes up by one for each commit since the last v2-X.Y.Z tag,
+#   and `release` creates that tag with the GitHub Release, once everything below has passed.
+#   Every push builds for Linux and Windows and asks for a Mac at once. A Mac can take an hour to come, so it
+#   takes the newest unreleased commit when it does, whichever push asked for it (#5558,
+#   engine/tools/release_mac.py). Merges that land meanwhile share that release, and a Mac with nothing left to
+#   build stops within a minute. A failed release makes no tag; the next one carries its changes.
+#   A manual run on main releases main as it is.
+# - It builds stripped binaries across macOS (arm64 + x86_64),
+#   Linux (x86_64 + native arm64), and Windows (x86_64), signs and notarizes the macOS ones, runs the lived-in release gate
+#   (engine/tools/lived-in, strict) on the macOS arm64 and Linux x86_64 binaries before
+#   they are packaged, verifies engine/Dockerfile.v2 on native linux/amd64 and linux/arm64,
+#   emits deterministic archives + SHA256SUMS.txt, attests SLSA build provenance, and
+#   publishes a GitHub Release. `release` needs every build, so a failing gate stops it.
+# - A manual run on another branch does all of that except publish.
+# - Pull requests touching release packaging, Dockerfile.v2 or the lived-in gate: run a
+#   Linux packaging + lived-in gate + Dockerfile.v2 dry-run and the Windows startup check.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      # What the binaries are built from: INPUTS in engine/crates/ouro-cli/src/build_source.rs.
+      - "engine/Cargo.toml"
+      - "engine/Cargo.lock"
+      - "engine/rust-toolchain.toml"
+      - "engine/build-commit.rs"
+      - "engine/crates/**"
+      - "engine/senses/**"
+      - "engine/.cargo/**"
+      - ".cargo/**"
+      # What can fail a release, so its fix lets out the change it held up.
+      - "engine/Dockerfile.v2"
+      - "engine/.dockerignore"
+      - "engine/tools/package-release.py"
+      - "engine/tools/release_mac.py"
+      - "engine/tools/Register-OuroStartup.ps1"
+      - "engine/tools/lived-in/**"
+      - ".github/workflows/rust-v2-release.yml"
+  workflow_dispatch:
+    inputs:
+      windows_startup_only:
+        description: Check unattended Windows startup only, without signing, packaging or publishing
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - ".github/workflows/rust-v2-release.yml"
+      - "engine/Dockerfile.v2"
+      - "engine/build-commit.rs"
+      - "engine/crates/ouro-core/release-binaries.txt"
+      - "engine/.dockerignore"
+      - "engine/tools/package-release.py"
+      - "engine/tools/release_mac.py"
+      - "engine/tools/test_release_mac.py"
+      - "engine/tools/Register-OuroStartup.ps1"
+      - "engine/tools/lived-in/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  # Each push has its own, so none waits for the one before.
+  group: rust-v2-release-${{ github.event_name == 'push' && github.run_id || github.ref }}${{ inputs.windows_startup_only && '-windows-startup' || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUSTFLAGS: "-C debuginfo=0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Lightweight PR validation: proves the packaging script, deterministic archive +
+  # SHA256SUMS.txt flow, and distroless engine/Dockerfile.v2 actually build and run
+  # without publishing any artifacts or releases.
+  pr-dry-run:
+    name: packaging & Dockerfile.v2 dry-run
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install pinned Rust toolchain
+        working-directory: engine
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-release-dryrun-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-release-dryrun-
+
+      - name: Check packager syntax
+        run: python3 -m py_compile engine/tools/package-release.py
+
+      - name: Tests of what a release Mac takes
+        run: python3 engine/tools/test_release_mac.py
+
+      - name: Lived-in gate self-tests
+        run: python3 -m unittest discover -s engine/tools/lived-in
+
+      - name: Verify Cargo.lock has only public crates.io sources
+        run: |
+          BAD=$(grep -E '^source =' engine/Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Non-public registry source in engine/Cargo.lock: $BAD"
+            exit 1
+          fi
+
+      - name: Build stripped ouro-v2 and sense binaries
+        working-directory: engine
+        env:
+          OURO_V2_VERSION: v2-dryrun
+        run: |
+          read -ra BINS < crates/ouro-core/release-binaries.txt
+          BUILD_ARGS=()
+          for b in "${BINS[@]}"; do
+            BUILD_ARGS+=(--bin "$b")
+          done
+          cargo build --release --locked "${BUILD_ARGS[@]}"
+          for b in "${BINS[@]}"; do
+            test -x "./target/release/$b"
+          done
+          ./target/release/ouro-v2 --version | tee "$RUNNER_TEMP/version.txt"
+          grep -qx "ouro-v2 v2-dryrun ($(git rev-parse HEAD))" "$RUNNER_TEMP/version.txt"
+          ./target/release/ouro-v2 help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
+
+      # A synthetic week in an agent's life against the release binaries just built;
+      # exits 1 when any scenario fails. The scorecard lands on the job's summary page.
+      - name: Lived-in release gate (strict)
+        run: |
+          mkdir -p "$RUNNER_TEMP/lived-in"
+          python3 engine/tools/lived-in/run_lived_in.py --mode strict \
+            --bin-dir engine/target/release \
+            --output "$RUNNER_TEMP/lived-in/scorecard.json" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --artifacts-dir "$RUNNER_TEMP/lived-in/worlds"
+
+      - name: Upload lived-in scorecard and worlds
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: lived-in-pr-dry-run
+          path: ${{ runner.temp }}/lived-in/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Run deterministic packaging self-test and dry-run archive flow
+        run: |
+          read -ra BINS < engine/crates/ouro-core/release-binaries.txt
+          BIN_ARGS=()
+          EXPECT_ARGS=()
+          for b in "${BINS[@]}"; do
+            BIN_ARGS+=(--binary "engine/target/release/$b")
+            EXPECT_ARGS+=(--expect-binary "$b")
+          done
+
+          python3 engine/tools/package-release.py self-test \
+            "${BIN_ARGS[@]}" \
+            --license LICENSE
+
+          DRY_DIST="$RUNNER_TEMP/dryrun-dist"
+          mkdir -p "$DRY_DIST"
+          python3 engine/tools/package-release.py package \
+            "${BIN_ARGS[@]}" \
+            --target x86_64-unknown-linux-gnu \
+            --version v2-dryrun \
+            --format tar.gz \
+            --out-dir "$DRY_DIST" \
+            --license LICENSE
+          python3 engine/tools/package-release.py checksums \
+            --dir "$DRY_DIST" \
+            --output "$DRY_DIST/SHA256SUMS.txt"
+          cat "$DRY_DIST/SHA256SUMS.txt"
+          (cd "$DRY_DIST" && sha256sum -c SHA256SUMS.txt)
+          python3 engine/tools/package-release.py verify \
+            --dir "$DRY_DIST" \
+            --checksums "$DRY_DIST/SHA256SUMS.txt" \
+            "${EXPECT_ARGS[@]}"
+
+      - name: Build and verify distroless engine/Dockerfile.v2
+        run: |
+          docker build \
+            --build-arg VERSION=v2-dryrun \
+            --build-arg "COMMIT=$(git rev-parse HEAD)" \
+            -f engine/Dockerfile.v2 \
+            -t ouro-v2:dryrun \
+            engine
+
+          VER_OUT=$(docker run --rm ouro-v2:dryrun --version)
+          echo "Container --version: $VER_OUT"
+          test "$VER_OUT" = "ouro-v2 v2-dryrun ($(git rev-parse HEAD))"
+          docker run --rm ouro-v2:dryrun --version --json |
+            jq -e --arg commit "$(git rev-parse HEAD)" '.data | .commit == $commit and has("main") and .main == null and has("on_main") and .on_main == null'
+
+          docker run --rm ouro-v2:dryrun help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
+
+          EXPOSED=$(docker image inspect ouro-v2:dryrun --format '{{json .Config.ExposedPorts}}')
+          echo "ExposedPorts: $EXPOSED"
+          test "$EXPOSED" = "null" -o "$EXPOSED" = "{}"
+
+          USER_CFG=$(docker image inspect ouro-v2:dryrun --format '{{.Config.User}}')
+          echo "User: $USER_CFG"
+          test "$USER_CFG" = "65532" -o "$USER_CFG" = "nonroot"
+
+  windows-startup:
+    name: Windows startup dry-run
+    if: github.event_name == 'pull_request' || inputs.windows_startup_only
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-release-x86_64-pc-windows-msvc-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+      - name: Build the Windows daemon and loopback sense
+        working-directory: engine
+        env:
+          OURO_V2_VERSION: v2-dryrun
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin ouro-v2 --bin sense-ahp
+      - name: Verify unattended Windows startup
+        run: python engine/tools/lived-in/windows_startup.py engine/target/x86_64-pc-windows-msvc/release
+
+  resolve-version:
+    name: resolve release version
+    if: ${{ !inputs.windows_startup_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - name: Checkout every tag, without old file contents
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: engine/tools
+
+      - name: Number this commit
+        id: resolve
+        run: |
+          python3 engine/tools/release_mac.py version | tee "$RUNNER_TEMP/version.txt"
+          VERSION="$(sed -n 's/^version=//p' "$RUNNER_TEMP/version.txt")" RELEASED="$(sed -n 's/^released=//p' "$RUNNER_TEMP/version.txt")"
+          PUBLISH=true
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            PUBLISH=false
+            echo "On main this would release $VERSION."
+            VERSION="v2-0.0.0-${GITHUB_SHA::7}"
+          elif [ -n "$RELEASED" ] && [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "::error::Everything on main is already in $RELEASED."
+            exit 1
+          fi
+          printf '%s\n' "version=$VERSION" "publish=$PUBLISH" | tee -a "$GITHUB_OUTPUT"
+
+  build-binaries:
+    name: build (${{ matrix.target }})
+    needs: resolve-version
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            format: tar.gz
+            ext: ""
+            lived_in: true
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            format: tar.gz
+            ext: ""
+            lived_in: false
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            format: zip
+            ext: ".exe"
+            lived_in: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          # A release records that its commit is on main. Fetch the graph, not old file contents.
+          # A branch build leaves that unknown, or the lived-in gate's doctor calls it red.
+          fetch-depth: ${{ needs.resolve-version.outputs.publish == 'true' && '0' || '1' }}
+          filter: blob:none
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Rust toolchain and target
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "${{ matrix.target }}"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-release-${{ matrix.target }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-release-${{ matrix.target }}-
+
+      - name: Build stripped release binaries
+        working-directory: engine
+        env:
+          OURO_V2_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          read -ra BINS < crates/ouro-core/release-binaries.txt
+          BUILD_ARGS=()
+          for b in "${BINS[@]}"; do
+            BUILD_ARGS+=(--bin "$b")
+          done
+          cargo build --release --locked --target "${{ matrix.target }}" "${BUILD_ARGS[@]}"
+          for b in "${BINS[@]}"; do
+            ls -lh "target/${{ matrix.target }}/release/${b}${{ matrix.ext }}"
+          done
+
+      - name: Smoke-verify binaries
+        working-directory: engine
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          PUBLISH: ${{ needs.resolve-version.outputs.publish }}
+        run: |
+          read -ra BINS < crates/ouro-core/release-binaries.txt
+          BIN="target/$TARGET/release/ouro-v2${{ matrix.ext }}"
+          if [ "$PUBLISH" = true ]; then
+            "./$BIN" --version --json | jq -e \
+              --arg tag "$VERSION" --arg commit "$(git rev-parse HEAD)" \
+              --arg main "$(git rev-parse --verify refs/remotes/origin/main)" \
+              '.data | if .version == $tag and .commit == $commit and .main == $main and .on_main == true
+                       then . else error("release identity or main ancestry mismatch: \(.)") end'
+          fi
+          OUT=$("./$BIN" --version | tr -d '\r')
+          echo "Version output: $OUT"
+          test "$OUT" = "ouro-v2 $VERSION ($(git rev-parse HEAD))"
+          "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
+          for b in "${BINS[@]}"; do
+            test -f "target/$TARGET/release/${b}${{ matrix.ext }}"
+          done
+
+      - name: Verify unattended Windows startup
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: python engine/tools/lived-in/windows_startup.py engine/target/${{ matrix.target }}/release
+
+      # The release gate: a synthetic week in an agent's life against the exact binaries
+      # about to be packaged. A failure fails this build, so `release` never publishes.
+      - name: Lived-in release gate (strict)
+        if: matrix.lived_in
+        run: |
+          mkdir -p "$RUNNER_TEMP/lived-in"
+          python3 engine/tools/lived-in/run_lived_in.py --mode strict \
+            --bin-dir "engine/target/${{ matrix.target }}/release" \
+            --output "$RUNNER_TEMP/lived-in/scorecard.json" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --artifacts-dir "$RUNNER_TEMP/lived-in/worlds"
+
+      - name: Upload lived-in scorecard and worlds
+        if: ${{ !cancelled() && matrix.lived_in }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: lived-in-${{ matrix.target }}
+          path: ${{ runner.temp }}/lived-in/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Package deterministic archive
+        run: |
+          read -ra BINS < engine/crates/ouro-core/release-binaries.txt
+          BIN_ARGS=()
+          for b in "${BINS[@]}"; do
+            BIN_ARGS+=(--binary "engine/target/${{ matrix.target }}/release/${b}${{ matrix.ext }}")
+          done
+          python engine/tools/package-release.py package \
+            "${BIN_ARGS[@]}" \
+            --target "${{ matrix.target }}" \
+            --version "${{ needs.resolve-version.outputs.version }}" \
+            --format "${{ matrix.format }}" \
+            --out-dir "$RUNNER_TEMP/dist" \
+            --license LICENSE
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist/ouro-v2-*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Both Mac builds, on one Mac. It asks for the Mac at once and picks the commit when it has it: see release_mac.py.
+  build-macos:
+    name: build (macOS)
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !inputs.windows_startup_only
+    runs-on: macos-15
+    # Both builds, signing and the gate took about 21 minutes on 30 December 2026; 60 leaves room for an empty cache.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      commit: ${{ steps.take.outputs.commit }}
+      run: ${{ steps.take.outputs.run }}
+      version: ${{ steps.take.outputs.version }}
+      publish: ${{ steps.take.outputs.publish }}
+    steps:
+      - name: Checkout with every tag, without old file contents
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Take the newest commit that isn't released
+        id: take
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            python3 engine/tools/release_mac.py take --run "$GITHUB_RUN_ID" | tee "$RUNNER_TEMP/take.txt"
+            echo "publish=true" >> "$RUNNER_TEMP/take.txt"
+          elif [ "$GITHUB_REF" = refs/heads/main ]; then
+            python3 engine/tools/release_mac.py version | tee "$RUNNER_TEMP/version.txt"
+            grep -qx 'released=' "$RUNNER_TEMP/version.txt" # `resolve-version` says which release has it
+            printf '%s\n' "commit=$GITHUB_SHA" "run=$GITHUB_RUN_ID" "publish=true" "$(grep '^version=' "$RUNNER_TEMP/version.txt")" | tee "$RUNNER_TEMP/take.txt"
+          else
+            printf '%s\n' "commit=$GITHUB_SHA" "run=$GITHUB_RUN_ID" "publish=false" "version=v2-0.0.0-${GITHUB_SHA::7}" | tee "$RUNNER_TEMP/take.txt"
+          fi
+          cat "$RUNNER_TEMP/take.txt" >> "$GITHUB_OUTPUT"
+
+      # Tells the next Mac that this one has it. It isn't a lock: one that stops halfway leaves the commit free again.
+      - name: Say which commit this Mac has
+        if: steps.take.outputs.commit && steps.take.outputs.publish == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mac-takes-${{ steps.take.outputs.commit }}
+          path: ${{ runner.temp }}/take.txt
+          overwrite: true
+          retention-days: 2
+
+      - name: Checkout that commit
+        if: steps.take.outputs.commit
+        env:
+          COMMIT: ${{ steps.take.outputs.commit }}
+        run: |
+          git checkout --quiet --detach "$COMMIT"
+          # A branch build leaves unknown whether it's on main, or the lived-in gate's doctor calls it red.
+          if [ "${{ steps.take.outputs.publish }}" != true ]; then git update-ref -d refs/remotes/origin/main; fi
+
+      - name: Setup Python
+        if: steps.take.outputs.commit
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Rust toolchain and targets
+        if: steps.take.outputs.commit
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Cache cargo
+        if: steps.take.outputs.commit
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-release-apple-darwin-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: |
+            rust-v2-release-apple-darwin-
+            rust-v2-release-aarch64-apple-darwin-
+
+      - name: Build stripped release binaries
+        if: steps.take.outputs.commit
+        working-directory: engine
+        env:
+          OURO_V2_VERSION: ${{ steps.take.outputs.version }}
+        run: |
+          read -ra BINS < crates/ouro-core/release-binaries.txt
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin "${BINS[@]/#/--bin=}"
+          ls -lh "${BINS[@]/#/target/aarch64-apple-darwin/release/}" "${BINS[@]/#/target/x86_64-apple-darwin/release/}"
+
+      # macOS ties a privacy grant, such as Full Disk Access, to who signed a program and the
+      # identifier it was signed with. An ad-hoc build is only its own hash, so each update lost its
+      # grants. 743GT2AJ24 is the team Ouro MD ships with; a renewed certificate keeps the grants,
+      # another team or identifier loses them on every Mac.
+      # Apple only notarizes programs with the hardened runtime. Under it, macOS refuses the calendar,
+      # contacts, photos, camera and microphone without asking, unless the program is signed with
+      # each one's entitlement (seen on macOS 15 and 26, #4090). ouro-v2 runs the owner's commands and
+      # answers for them, so it gets them, and by Apple's documentation those for location and for
+      # controlling other apps, which weren't seen refused.
+      - name: Sign with the Developer ID
+        if: steps.take.outputs.commit
+        working-directory: engine/target
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_BASE64 }}
+          PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          P12="$RUNNER_TEMP/signing.p12"
+          trap 'rm -f "$P12"; security delete-keychain "$KEYCHAIN"' EXIT
+          LOCK="$(uuidgen)"
+          security create-keychain -p "$LOCK" "$KEYCHAIN"
+          security unlock-keychain -p "$LOCK" "$KEYCHAIN"
+          base64 --decode <<< "$CERTIFICATE" > "$P12"
+          security import "$P12" -k "$KEYCHAIN" -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$LOCK" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          read -ra BINS < "$GITHUB_WORKSPACE/engine/crates/ouro-core/release-binaries.txt"
+          for b in "${BINS[@]/#/aarch64-apple-darwin/release/}" "${BINS[@]/#/x86_64-apple-darwin/release/}"; do
+            ENTITLEMENTS=()
+            if [ "${b##*/}" = ouro-v2 ]; then
+              ENTITLEMENTS=(--entitlements "$GITHUB_WORKSPACE/engine/crates/ouro-cli/ouro-v2.entitlements")
+            fi
+            # Apple's timestamp server doesn't always answer, and a Mac takes most of an hour to come again.
+            for pause in 10 30 60 stop; do
+              codesign --force --options runtime ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} --timestamp --identifier "bot.ouro.${b##*/}" \
+                --sign "Developer ID Application: Ari Mendelow (743GT2AJ24)" "$b" && break
+              [ "$pause" != stop ] || exit 1
+              echo "Signing $b failed; trying again in $pause seconds."
+              sleep "$pause"
+            done
+            codesign --verify --strict "$b"
+            codesign -d -r- "$b" 2>/dev/null | tee "$RUNNER_TEMP/requirement.txt"
+            grep -qxF "designated => identifier \"bot.ouro.${b##*/}\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"743GT2AJ24\"" "$RUNNER_TEMP/requirement.txt"
+          done
+
+      # macOS checks a program it hasn't met before with Apple. A bare binary can't carry its
+      # ticket, so each Mac looks it up online: when Apple is slower than the wait, the release goes
+      # on and the ticket counts from the moment Apple grants it. A refusal stops the release, and so
+      # does an Apple that won't sign us in, can't be reached in three tries, or hangs on an upload.
+      # Nothing asks again about a release that went on; the next one's own answer should show it.
+      - name: Notarize with Apple
+        if: steps.take.outputs.commit
+        timeout-minutes: 15 # a guess, 2026-12-27, by the same agent as the wait below: 31 s was usual
+        working-directory: engine/target
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          notary() {
+            xcrun notarytool "$@" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id 743GT2AJ24
+          }
+          ask() { # the field of Apple's answer, then the notarytool command
+            local field="$1" pause answer; shift
+            for pause in 10 20 0; do
+              if answer="$(notary "$@" --output-format json 2> "$RUNNER_TEMP/notary.err" | jq -er "$field")"; then echo "$answer"; return; fi
+              cat "$RUNNER_TEMP/notary.err" >&2
+              # Asking again with a sign-in Apple refused could lock the account.
+              if grep -qE '\b40[13]\b' "$RUNNER_TEMP/notary.err"; then return 1; fi
+              sleep "$pause"
+            done
+            return 1
+          }
+          read -ra BINS < "$GITHUB_WORKSPACE/engine/crates/ouro-core/release-binaries.txt"
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            mkdir -p "$RUNNER_TEMP/notary/$t"
+            cp "${BINS[@]/#/$t/release/}" "$RUNNER_TEMP/notary/$t/"
+          done
+          ditto -c -k "$RUNNER_TEMP/notary" "$RUNNER_TEMP/notary.zip"
+          ID="$(ask .id submit "$RUNNER_TEMP/notary.zip")"
+          # 5 minutes: chosen 2026-12-27 for #4090 by the agent that added this step, a guess that keeps
+          # a slow day at Apple from holding a release for long.
+          notary wait "$ID" --timeout 5m || true
+          STATUS="$(ask .status info "$ID")"
+          echo "Apple says $STATUS for submission $ID"
+          case "$STATUS" in
+            Accepted) ;;
+            "In Progress") echo "::warning::Apple hasn't finished notarizing submission $ID; the release goes on without waiting for it" ;;
+            *) notary log "$ID" || true; exit 1 ;;
+          esac
+
+      - name: Smoke-verify binaries
+        if: steps.take.outputs.commit
+        working-directory: engine/target
+        env:
+          VERSION: ${{ steps.take.outputs.version }}
+          PUBLISH: ${{ steps.take.outputs.publish }}
+        run: |
+          read -ra BINS < ../crates/ouro-core/release-binaries.txt
+          BIN=aarch64-apple-darwin/release/ouro-v2
+          if [ "$PUBLISH" = true ]; then
+            "./$BIN" --version --json | jq -e \
+              --arg tag "$VERSION" --arg commit "$(git rev-parse HEAD)" \
+              --arg main "$(git rev-parse --verify refs/remotes/origin/main)" \
+              '.data | if .version == $tag and .commit == $commit and .main == $main and .on_main == true
+                       then . else error("release identity or main ancestry mismatch: \(.)") end'
+          fi
+          OUT=$("./$BIN" --version)
+          echo "Version output: $OUT"
+          test "$OUT" = "ouro-v2 $VERSION ($(git rev-parse HEAD))"
+          "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
+          # This Mac can't run the Intel ones, so only their kind is checked.
+          for b in "${BINS[@]/#/x86_64-apple-darwin/release/}"; do
+            grep x86_64 <<< "$(file "$b")"
+          done
+
+      # The release gate, on the exact binaries about to be packaged: see `build-binaries`.
+      - name: Lived-in release gate (strict)
+        if: steps.take.outputs.commit
+        run: |
+          mkdir -p "$RUNNER_TEMP/lived-in"
+          python3 engine/tools/lived-in/run_lived_in.py --mode strict \
+            --bin-dir engine/target/aarch64-apple-darwin/release \
+            --output "$RUNNER_TEMP/lived-in/scorecard.json" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --artifacts-dir "$RUNNER_TEMP/lived-in/worlds"
+
+      - name: Upload lived-in scorecard and worlds
+        if: ${{ !cancelled() && steps.take.outputs.commit }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: lived-in-aarch64-apple-darwin
+          path: ${{ runner.temp }}/lived-in/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Package deterministic archives
+        if: steps.take.outputs.commit
+        run: |
+          read -ra BINS < engine/crates/ouro-core/release-binaries.txt
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            python engine/tools/package-release.py package \
+              "${BINS[@]/#/--binary=engine/target/$t/release/}" \
+              --target "$t" \
+              --version "${{ steps.take.outputs.version }}" \
+              --format tar.gz \
+              --out-dir "$RUNNER_TEMP/dist" \
+              --license LICENSE
+          done
+
+      # Named by commit, because this run can hold another commit's Mac builds beside its own Linux ones.
+      - name: Upload both archives
+        if: steps.take.outputs.commit
+        uses: actions/upload-artifact@v7
+        with:
+          name: mac-${{ steps.take.outputs.commit }}
+          path: ${{ runner.temp }}/dist/ouro-v2-*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  build-container:
+    name: container (${{ matrix.arch }})
+    needs: resolve-version
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Build and verify distroless engine/Dockerfile.v2
+        run: |
+          VERSION="${{ needs.resolve-version.outputs.version }}"
+          docker build \
+            --build-arg "VERSION=$VERSION" \
+            --build-arg "COMMIT=$(git rev-parse HEAD)" \
+            -f engine/Dockerfile.v2 \
+            -t "ouro-v2:${VERSION}-${{ matrix.arch }}" \
+            engine
+
+          VER_OUT=$(docker run --rm "ouro-v2:${VERSION}-${{ matrix.arch }}" --version)
+          echo "Container --version: $VER_OUT"
+          test "$VER_OUT" = "ouro-v2 $VERSION ($(git rev-parse HEAD))"
+          docker run --rm "ouro-v2:${VERSION}-${{ matrix.arch }}" --version --json |
+            jq -e --arg commit "$(git rev-parse HEAD)" '.data | .commit == $commit and has("main") and .main == null and has("on_main") and .on_main == null'
+
+          EXPOSED=$(docker image inspect "ouro-v2:${VERSION}-${{ matrix.arch }}" --format '{{json .Config.ExposedPorts}}')
+          test "$EXPOSED" = "null" -o "$EXPOSED" = "{}"
+
+  release:
+    name: checksums, provenance & release
+    # For the commit the Mac took, which can be another push's.
+    needs: build-macos
+    if: needs.build-macos.outputs.commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COMMIT: ${{ needs.build-macos.outputs.commit }}
+      ITS_RUN: ${{ needs.build-macos.outputs.run }}
+      VERSION: ${{ needs.build-macos.outputs.version }}
+    steps:
+      - name: Checkout with every tag, without old file contents
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.build-macos.outputs.commit }}
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Wait for its Linux and Windows builds
+        run: python3 engine/tools/release_mac.py wait --run "$ITS_RUN"
+
+      - name: Download its Linux and Windows archives
+        uses: actions/download-artifact@v8
+        with:
+          run-id: ${{ needs.build-macos.outputs.run }}
+          github-token: ${{ github.token }}
+          pattern: release-*
+          path: ${{ runner.temp }}/release-dist
+          merge-multiple: true
+
+      - name: Download its Mac archives
+        uses: actions/download-artifact@v8
+        with:
+          name: mac-${{ needs.build-macos.outputs.commit }}
+          path: ${{ runner.temp }}/release-dist
+
+      # Every file has to be this version's, and so this commit's.
+      - name: Check that all five are here
+        run: |
+          cd "$RUNNER_TEMP/release-dist"
+          ls -l
+          test "$(find . -type f | wc -l)" -eq 5
+          test "$(find . -type f -name "ouro-v2-$VERSION-*" | wc -l)" -eq 5
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          DIST="${{ runner.temp }}/release-dist"
+          read -ra BINS < engine/crates/ouro-core/release-binaries.txt
+          EXPECT_ARGS=()
+          for b in "${BINS[@]}"; do
+            EXPECT_ARGS+=(--expect-binary "$b")
+          done
+          python3 engine/tools/package-release.py checksums \
+            --dir "$DIST" \
+            --output "$DIST/SHA256SUMS.txt"
+          cat "$DIST/SHA256SUMS.txt"
+          (cd "$DIST" && sha256sum -c SHA256SUMS.txt)
+          python3 engine/tools/package-release.py verify \
+            --dir "$DIST" \
+            --checksums "$DIST/SHA256SUMS.txt" \
+            "${EXPECT_ARGS[@]}"
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ouro-v2-release-${{ needs.build-macos.outputs.version }}
+          path: ${{ runner.temp }}/release-dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attest build provenance
+        if: needs.build-macos.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/release-dist/ouro-v2-*.tar.gz
+            ${{ runner.temp }}/release-dist/ouro-v2-*.zip
+            ${{ runner.temp }}/release-dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: needs.build-macos.outputs.publish == 'true'
+        run: |
+          DIST="${{ runner.temp }}/release-dist"
+          # The page opens with what the README says about v2's state, then lists the changes.
+          sed -n '/<!-- v2-state:start -->/,/<!-- v2-state:end -->/{/<!--/!p;}' README.md > "$RUNNER_TEMP/state.md"
+          test -s "$RUNNER_TEMP/state.md" || { echo "::error::README.md has no text between its v2-state markers"; exit 1; }
+          # A newer one can go out while this one builds, and an older one never follows it.
+          git fetch --quiet --tags origin
+          HAS_IT="$(git tag --list 'v2-*' --contains "$COMMIT" | tail -n 1)"
+          if [ -n "$HAS_IT" ]; then
+            echo "::notice::$HAS_IT already has this commit, so nothing is published."
+            exit 0
+          fi
+          PREVIOUS="$(git tag --merged "$COMMIT" --list 'v2-*' | grep -xE 'v2-[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)"
+          # This creates the tag. Never "Latest": that is v1's npm release, which coverage.yml reads.
+          gh release create "$VERSION" "$DIST"/ouro-v2-* "$DIST/SHA256SUMS.txt" \
+            --target "$COMMIT" \
+            --title "Ouroboros $VERSION" \
+            --notes-file "$RUNNER_TEMP/state.md" \
+            --generate-notes \
+            --notes-start-tag "$PREVIOUS" \
+            --latest=false

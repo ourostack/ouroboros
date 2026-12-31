@@ -1,0 +1,72 @@
+name: rust-v2-macos
+
+# The macOS half of rust-v2, for the merge queue. Each queue build asks for a Mac, and a Mac that comes tests whichever build
+# would land the most by then, which is often not the one that asked: engine/tools/queue_macos.py says why and how (#5604).
+# Its answer is the check `rust-v2 on macOS` on the commit it tested. A run stops within a minute when no build needs a Mac.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "engine/tools/*queue_macos*"
+      - ".github/workflows/rust-v2-macos.yml"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  mac:
+    # Never `rust (macos-latest)`, and never red for a failed test: this run belongs to the build that asked, and it's mostly
+    # others that were tested. The check on each one's commit says what happened.
+    name: a Mac for the merge queue
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref }}
+          filter: blob:none
+          persist-credentials: false
+
+      # `main`'s copy decides, and stays the same when the checkout moves from build to build.
+      - id: tools
+        run: |
+          mkdir "$RUNNER_TEMP/tools" && cp engine/tools/queue_macos.py "$RUNNER_TEMP/tools/"
+
+      # Only rust-v2's run on main saves this. Saving it here would hand an unmerged change's build to everybody.
+      - name: Restore main's cargo cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-macos-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-macos-latest-
+
+      - name: Test the queue's builds until none needs a Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$RUNNER_TEMP/tools/queue_macos.py" work bash engine/tools/queue_macos_tests.sh
+
+  tests:
+    name: tests of which queued build a Mac takes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            engine/tools
+            .github/workflows
+      - run: python3 engine/tools/test_queue_macos.py
