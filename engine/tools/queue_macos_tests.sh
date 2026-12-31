@@ -26,6 +26,7 @@ rustup show active-toolchain || rustup toolchain install
 # test, and cargo-nextest cuts the rest by each test's name, so together the others run every one of them once. Without PIECE this
 # runs them all.
 piece="${PIECE:-}"
+[ "$piece" != 1/1 ] || piece=  # one piece is all of them
 if [ -n "$piece" ] && [ "${piece%/*}" != "${piece#*/}" ]; then
   cargo nextest run --workspace --locked --no-fail-fast --test-threads 12 --status-level fail --final-status-level fail \
     --partition "hash:${piece%/*}/$((${piece#*/} - 1))"

@@ -182,14 +182,14 @@ def at_fault(builds):
 
 
 def run(*command, **more):
-    return subprocess.run(command, check=True, capture_output=True, text=True, **more).stdout.strip()
+    return subprocess.run(command, check=True, capture_output=True, text=True, timeout=600, **more).stdout.strip()
 
 
 def api(path, *more):
     for pause in (5, 15, 30, None):
         try:
             return json.loads(run("gh", "api", path, *more) or "null")
-        except (subprocess.CalledProcessError, ValueError) as error:
+        except (subprocess.SubprocessError, ValueError) as error:
             if pause is None:
                 raise
             print(f"{path[:80]}: {getattr(error, 'stderr', '') or error}; asking again in {pause} s", file=sys.stderr)
@@ -264,10 +264,10 @@ def fetch(*oids):
     for pause in (5, 20, None):
         try:
             return run("git", "fetch", "--quiet", "--no-tags", "--filter=blob:none", "origin", *oids)
-        except subprocess.CalledProcessError as error:
+        except subprocess.SubprocessError as error:
             if pause is None:
                 raise
-            print(f"git fetch: {error.stderr}; again in {pause} s", file=sys.stderr)
+            print(f"git fetch: {getattr(error, 'stderr', '') or error}; again in {pause} s", file=sys.stderr)
             time.sleep(pause)
 
 
@@ -281,6 +281,8 @@ def read():
     builds, lately = commits(), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 30 * 60))
     fetch(*(b["commit"] for b in builds))
     ahead, here = None, {str(r["id"]) for r in macs("in_progress")}
+    # Past the time one piece may take, its Mac hangs, so another may have the piece.
+    hangs = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - (LONGEST + 15) * 60))
     # A Mac does one thing at a time, so only its newest check can be going. An older one that never ended was written twice.
     newest = {}
     for c in (c for b in builds for c in b["mac"]):
@@ -297,7 +299,7 @@ def read():
             b["pieces"].append({"mac_passed_at": max((c["completedAt"] for c in own if c["conclusion"] in PASS), default=""), "failed": len(failures), "failed_at": min((c["completedAt"] for c in failures), default=""),
                                 # From its start: one that began before the build ahead passed says nothing about what that pass shows.
                                 "failed_last": max((c["startedAt"] for c in failures), default=""), "failed_lately": last > lately,
-                                "going": any(c["status"] != "COMPLETED" and run_of(c) in here and c["databaseId"] == newest[run_of(c)] for c in own)})
+                                "going": any(c["status"] != "COMPLETED" and run_of(c) in here and c["databaseId"] == newest[run_of(c)] and c["startedAt"] > hangs for c in own)})
         b["out"] = any(c["conclusion"] not in (None, "SUCCESS") for c in b["others"][-1:]) or cant_land(b)
     return whole(builds)
 
@@ -467,6 +469,10 @@ def wait(builds):
 
 
 def work(minutes, command):
+    # A run asked for before this tool cut builds into pieces has main's newest tool, but the steps it was asked for with.
+    if not shutil.which("cargo-nextest"):
+        print("This run came from before builds were tested in pieces, so another Mac takes them.")
+        return
     end = time.monotonic() + minutes * 60
     log = os.path.join(os.environ["RUNNER_TEMP"], "tests.log")
     awake = False
@@ -494,7 +500,7 @@ def work(minutes, command):
             try:
                 clean(b["commit"])
                 break
-            except (OSError, subprocess.CalledProcessError) as error:
+            except (OSError, subprocess.SubprocessError) as error:
                 print(f"couldn't get this Mac ready: {getattr(error, 'stderr', '') or error}", file=sys.stderr)
                 if not left:  # this run ends, so its piece is free for another
                     raise
@@ -555,8 +561,8 @@ def main():
         for _ in range(more):
             try:
                 run("gh", "workflow", "run", "rust-v2-macos.yml", "--repo", os.environ["GITHUB_REPOSITORY"], "--ref", os.environ["ASK_FROM"])
-            except subprocess.CalledProcessError as error:
-                print(f"couldn't ask for one: {error.stderr}", file=sys.stderr)
+            except subprocess.SubprocessError as error:
+                print(f"couldn't ask for one: {getattr(error, 'stderr', '') or error}", file=sys.stderr)
 
 
 if __name__ == "__main__":
