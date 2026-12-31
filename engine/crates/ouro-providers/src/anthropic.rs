@@ -253,6 +253,7 @@ fn convert_message(
                 is_error,
                 cache_control,
                 media,
+                ..
             } => {
                 let wire_content = if media.is_empty() {
                     json!(content)

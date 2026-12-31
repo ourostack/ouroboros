@@ -250,6 +250,7 @@ fn cache_control_placement() {
         Message::user(vec![ContentBlock::ToolResult {
             tool_use_id: "t".into(),
             content: "ok".into(),
+            tool_search: false,
             is_error: true,
             cache_control: Some(CacheControl::ephemeral()),
             media: Vec::new(),

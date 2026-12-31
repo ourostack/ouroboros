@@ -53,6 +53,9 @@ pub enum ContentBlock {
     ToolResult {
         tool_use_id: String,
         content: String,
+        /// Journal provenance, independent of the search name a later turn allocates.
+        #[serde(default, skip_serializing_if = "is_false")]
+        tool_search: bool,
         #[serde(default)]
         is_error: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +115,7 @@ impl ContentBlock {
         Self::ToolResult {
             tool_use_id: id.into(),
             content: content.into(),
+            tool_search: false,
             is_error,
             cache_control: None,
             media: Vec::new(),
@@ -127,6 +131,7 @@ impl ContentBlock {
         Self::ToolResult {
             tool_use_id: id.into(),
             content: content.into(),
+            tool_search: false,
             is_error,
             cache_control: None,
             media,
@@ -333,8 +338,10 @@ fn sendable_block(block: &ContentBlock, max_px: u32) -> Option<ContentBlock> {
             is_error,
             cache_control,
             media,
+            ..
         } => Some(ContentBlock::ToolResult {
             tool_use_id: tool_use_id.clone(),
+            tool_search: false,
             content: if is_blank(content) {
                 EMPTY_TOOL_RESULT.to_string()
             } else {

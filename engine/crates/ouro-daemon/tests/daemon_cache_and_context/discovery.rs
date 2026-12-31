@@ -1112,11 +1112,24 @@ fn check_restarted_search(sibling: Option<&'static str>) {
 
 #[test]
 fn an_approved_result_counts_even_when_another_daemon_resumes_it() {
+    for (before, after) in [(false, false), (false, true), (true, false), (true, true)] {
+        check_approved_search(before, after);
+    }
+}
+
+fn check_approved_search(before: bool, after: bool) {
     use ouro_core::policy::ApprovalAnswer;
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({"desk":false}));
-    let open = || {
+    let open = |collision: bool| {
         let mut tools = Fictional::catalog();
+        if collision {
+            tools.0.push(ToolDescriptor::new(
+                "find_tools",
+                "Installed tool",
+                json!({"type":"object"}),
+            ));
+        }
         let reserve = tools
             .0
             .iter_mut()
@@ -1126,14 +1139,18 @@ fn an_approved_result_counts_even_when_another_daemon_resumes_it() {
         reserve.effect = ouro_core::Effect::Consequential;
         daemon(&root).0.with_extra_tools(Arc::new(tools))
     };
-    let d = open();
-    let model = Scripted::new(|n, _| match n {
-        0 => ask("f", "find_tools", json!({"names":["flight_book"]})),
+    let d = open(before);
+    let search = if before { "find_tools_2" } else { "find_tools" };
+    let model = Scripted::new(move |n, _| match n {
+        0 => ask("f", search, json!({"names":["flight_book"]})),
         1 => stream(vec![
             Ok(ModelEvent::TextDelta("The offer".into())),
             Ok(ModelEvent::Stop(StopReason::MaxTokens)),
         ]),
-        2 => ask("run", "flight_book", json!({"record":"sample"})),
+        2 if before => ask("installed", "find_tools", json!({"record":"sample"})),
+        step if step == 2 + usize::from(before) => {
+            ask("run", "flight_book", json!({"record":"sample"}))
+        }
         _ => reply("finished", Usage::default()),
     });
     let request = turn("trip", "book", "one");
@@ -1142,6 +1159,22 @@ fn an_approved_result_counts_even_when_another_daemon_resumes_it() {
     let store = d.arc_store().unwrap();
     let cp = store.list_session_approvals("trip").unwrap().remove(0);
     assert_eq!(cp.tool_call.name, "flight_book");
+    let searches = |history: &[Message]| {
+        history
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|b| {
+                matches!(
+                    b,
+                    ContentBlock::ToolResult {
+                        tool_search: true,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    assert_eq!(searches(&saved_history(&root, "trip")), 1);
     drop(d);
     let answer = ApprovalAnswer {
         checkpoint_id: cp.id,
@@ -1149,9 +1182,37 @@ fn an_approved_result_counts_even_when_another_daemon_resumes_it() {
         approved: true,
         actor_trust: Trust::Family,
     };
-    assert_completed(&open().resume(&request, &answer, model.as_ref()).unwrap());
+    assert_completed(
+        &open(after)
+            .resume(&request, &answer, model.as_ref())
+            .unwrap(),
+    );
+    let calls = model.requests(Call::Loop);
+    let resumed = calls.last().unwrap();
+    assert_eq!(searches(&resumed.messages), 0);
+    let current = resumed.tools.iter().find(|t| t.is_tool_search).unwrap();
+    assert_eq!(
+        current.name,
+        if after { "find_tools_2" } else { "find_tools" }
+    );
+    let wire = ouro_providers::responses::build_body(resumed, None)
+        .unwrap()
+        .to_string();
+    assert!(!wire.contains("\"tool_search\""));
+    if before {
+        assert!(wire.contains("processed find_tools for sample"));
+    }
     let report =
         ouro_daemon::nerves::surface_usage::usage_report(&store, NEW_YEAR_MS, 1, &[]).unwrap();
+    assert_eq!(report.iter().map(|row| row.searches).sum::<u64>(), 1);
+    assert_eq!(
+        report.iter().find(|u| u.name == search).unwrap().searches,
+        1
+    );
+    if before {
+        let installed = report.iter().find(|u| u.name == "find_tools").unwrap();
+        assert_eq!((installed.calls, installed.searches), (1, 0));
+    }
     let used = report.iter().find(|u| u.name == "flight_book").unwrap();
     assert_eq!((used.calls, used.after_search), (1, 1));
 }

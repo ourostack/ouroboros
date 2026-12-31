@@ -5976,6 +5976,11 @@ fn drive(
             message.group_all_family = None;
             message.pending_trim = None;
             message.wait = None;
+            for block in &mut message.content {
+                if let ContentBlock::ToolResult { tool_search, .. } = block {
+                    *tool_search = false;
+                }
+            }
         }
         // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
         // may be signed for another route, which refuses the request.
@@ -6809,7 +6814,6 @@ fn untried_matches(
     history: &[Message],
     mut start: usize,
     completed: &[ContentBlock],
-    search: &str,
 ) -> HashSet<String> {
     // Approval recovery starts at the last user-role message. A harness
     // continuation is still part of the same turn, never a new request.
@@ -6848,16 +6852,19 @@ fn untried_matches(
         let results = history.get(index + 1).map_or(completed, |m| &m.content[..]);
         let calls = paired_results(message, results);
         if index + 1 < history.len()
-            && let Some((_, result)) = calls.iter().rev().find(|(name, _)| *name == search)
+            && let Some((media, failed)) = calls.iter().rev().find_map(|(_, result)| match result {
+                Some(ContentBlock::ToolResult {
+                    tool_search: true,
+                    media,
+                    is_error,
+                    ..
+                }) => Some((media, *is_error)),
+                _ => None,
+            })
         {
-            let Some(ContentBlock::ToolResult {
-                media,
-                is_error: false,
-                ..
-            }) = result
-            else {
+            if failed {
                 return HashSet::new();
-            };
+            }
             return media
                 .iter()
                 .filter_map(|part| match part {
@@ -6926,15 +6933,21 @@ fn settle(
     let mut usage = event(deps, cfg, "tool_call", Level::Debug)
         .attr("tool", call.name.as_str())
         .attr("is_error", is_error);
-    if found.search == Some(call.name.as_str()) {
+    let tool_search = found.search == Some(call.name.as_str());
+    if tool_search {
         usage = usage.attr("tool_search", true);
     } else if !is_error && found.untried.remove(&call.name) {
         usage = usage.attr("after_search", true);
     }
     deps.telemetry.emit(usage);
-    results.push(ContentBlock::tool_result_with_media(
-        &call.id, content, is_error, media,
-    ));
+    results.push(ContentBlock::ToolResult {
+        tool_use_id: call.id.clone(),
+        content,
+        tool_search,
+        is_error,
+        cache_control: None,
+        media,
+    });
 }
 
 /// Counts `call`, which took `took` and whose result is the last of `results`, and says there how
@@ -7024,9 +7037,7 @@ fn process_calls(
         .map(|d| d.name.as_str());
     let mut found = SearchMatches {
         search,
-        untried: search.map_or_else(HashSet::new, |name| {
-            untried_matches(history, turn_start, &results, name)
-        }),
+        untried: untried_matches(history, turn_start, &results),
     };
     // Unknown tools group with reads: policy refuses them before anything runs.
     let is_read = |name: &str| {
