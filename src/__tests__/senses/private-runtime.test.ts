@@ -2438,10 +2438,16 @@ describe("private runtime", () => {
     expect(options.isFollowUpWaiting()).toBe(false)
     fs.appendFileSync(file, "\nCorrection from a peer: wrong shelf.")
     expect(options.isFollowUpWaiting()).toBe(true)
+    const { readAwaitDefinition } = await import("../../heart/awaiting/await-files")
+    const corrected = readAwaitDefinition(agentRoot, "inner-wait")
+    expect(options.toolContext.awaitNoteIsCurrent(corrected)).toBe(false)
     expect(options.drainSteeringFollowUps()).toEqual([{ text: "Correction from a peer: wrong shelf." }])
+    expect(options.toolContext.awaitNoteIsCurrent(corrected)).toBe(true)
+    expect(options.toolContext.awaitNoteIsCurrent({ ...corrected, created_at: "2099-01-01T00:00:00Z" })).toBe(false)
     expect(options.drainSteeringFollowUps()).toEqual([])
     fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("filed_for_friend_id: self", "filed_for_friend_id: another") + "\nAnother person's note.")
     expect(options.isFollowUpWaiting()).toBe(false)
+    expect(options.toolContext.awaitNoteIsCurrent(readAwaitDefinition(agentRoot, "inner-wait"))).toBe(false)
   })
 
   it("wakes a guest's await as that guest, in a chat of its own, with none of what waits in the private one", async () => {

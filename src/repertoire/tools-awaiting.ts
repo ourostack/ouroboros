@@ -580,13 +580,19 @@ function appendCorrection(name: string, observation: string, peer: string, agent
   return JSON.stringify({ verdict: "correction", recorded: true, status: "pending", note: "I added the correction for my next check. The wake time is unchanged." })
 }
 
-async function resolveAwaitTool(name: string, verdict: string, observation: string, agentRoot: string, agentName: string, ask?: { question: unknown; choices: unknown }, message?: unknown): Promise<string> {
+function changedBeforeDecision(): string {
+  return JSON.stringify({ error: "The watch changed before I could act. Nothing was sent. Read the latest note and decide again.", code: "await-changed" })
+}
+
+async function resolveAwaitTool(args: Record<string, string>, ctx: ToolContext | undefined, agentRoot: string, agentName: string, authorized: AwaitFile | null): Promise<string> {
+  const { name, verdict, observation, message } = args
   // The words for whoever asked; without them they get the condition and observation, which read as unsourced notes.
   const content = typeof message === "string" && message.trim() ? message.trim() : undefined
   const nameError = validateName(name)
   if (nameError) return JSON.stringify({ error: nameError, code: "invalid-await-name" })
 
   const existing = readAwaitDefinition(agentRoot, name)
+  if (authorized && !isDeepStrictEqual(authorized, existing)) return changedBeforeDecision()
   if (!existing) {
     if (verdict === "ask_owner" && readAwaitDoneDefinition(agentRoot, name)?.status === "asked_owner") {
       return JSON.stringify({ error: `await "${name}" has already asked the owner and is closed; wait for the owner's reply instead of asking again`, code: "already-asked-owner" })
@@ -596,6 +602,7 @@ async function resolveAwaitTool(name: string, verdict: string, observation: stri
   if (existing.status !== "pending") {
     return JSON.stringify({ error: `await "${name}" is not pending (status: ${existing.status})`, code: "await-not-pending" })
   }
+  if (ctx?.autonomousAwaitName === name && ctx.awaitNoteIsCurrent && !ctx.awaitNoteIsCurrent(existing)) return changedBeforeDecision()
 
   if (verdict !== "yes" && verdict !== "no" && verdict !== "ask_owner") {
     return JSON.stringify({ error: `verdict must be exactly "yes", "no", "ask_owner", or "correction" (got ${JSON.stringify(verdict)}); use "no" with an observation while still waiting`, code: "invalid-verdict" })
@@ -605,7 +612,7 @@ async function resolveAwaitTool(name: string, verdict: string, observation: stri
     return JSON.stringify({ error: "observation is required", code: "missing-observation" })
   }
 
-  if (verdict === "ask_owner") return askOwnerTool(name, observation, ask?.question, ask?.choices, existing, agentRoot, agentName)
+  if (verdict === "ask_owner") return askOwnerTool(name, observation, args.question, args.choices, existing, agentRoot, agentName)
 
   if (verdict === "no") {
     // Update runtime state via recordAwaitCheck-style write
@@ -956,6 +963,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       const agentName = getAgentName()
       if (isHouseCareAwait(a.name) && a.verdict !== "no") return JSON.stringify({ error: `${HOUSE_CARE_AWAIT} is the package-managed daily house-care sweep and never resolves: finish every tick with verdict 'no' and a one-line observation, and send any owner digest with house_digest_send`, code: "house-care-only-no" })
       if (a.verdict === "correction") return correctAwait(a.name, a.observation, ctx, agentRoot)
+      let authorized: AwaitFile | null = null
       if (ctx?.relationshipAuthorization || ctx?.currentSession?.channel === "a2a") {
         const awaitName = String(a.name ?? "")
         const { session, requestId } = relationshipScopeFor(ctx, awaitName)
@@ -979,13 +987,21 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
           binding = inspectRelationshipFollowUp(agentRoot, { friendId: session.friendId, channel: session.channel, key: session.key, requestId, awaitName })
         }
         if (binding && !binding.active) {
-          if (isBrokenBindingReason(binding.reason)) failBrokenAwait(agentRoot, agentName, awaitName, binding.reason)
-          else cancelStaleAwait(agentRoot, agentName, awaitName, binding.reason)
-          return JSON.stringify({ error: binding.reason, code: "await-binding-inactive" })
+          const { reason } = binding
+          return withAwaitDecision(agentRoot, awaitName, () => {
+            if (!isDeepStrictEqual(existing, readAwaitDefinition(agentRoot, awaitName))) return changedBeforeDecision()
+            if (isBrokenBindingReason(reason)) failBrokenAwait(agentRoot, agentName, awaitName, reason)
+            else cancelStaleAwait(agentRoot, agentName, awaitName, reason)
+            return JSON.stringify({ error: reason, code: "await-binding-inactive" })
+          })
         }
         if (!binding?.active) return JSON.stringify({ error: "resolve_await is limited to the current relationship request or bound external event", code: "outside-request" })
+        authorized = existing
       }
-      return resolveAwaitTool(a.name, a.verdict, a.observation, agentRoot, agentName, { question: a.question, choices: a.choices }, a.message)
+      const resolve = () => resolveAwaitTool(a, ctx, agentRoot, agentName, authorized)
+      // A self wake must check the note it saw and advance the event in the same critical section.
+      // Request deliveries may wait on another service; their archive checks the instance again after sending.
+      return a.verdict === "yes" && !authorized?.request_id ? withAwaitDecision(agentRoot, a.name, resolve) : resolve()
     },
     ax: { id: "tool:resolve_await", group: "turn-awaits", when: "Record what you saw on a scheduled check, or flag an error in your own watch when a family peer points it out.", effect: "write", errors: [
       { code: "invalid-await-name", means: "name was empty or had characters other than letters, digits, underscores and hyphens.", fix: "Call again with a name such as dentist_reply or pr-1234-merged." },

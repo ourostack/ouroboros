@@ -203,6 +203,8 @@ export interface ToolContext extends ProductToolContext {
   /** Set only on autonomous private-runtime turns (no person present); absent on owner-initiated turns. */
   /** The name of the await this turn ticks, set by the private runtime for every await turn (relationship or system). */
   readonly autonomousAwaitName?: string;
+  /** The private wake has seen this watch and all peer corrections to it. */
+  readonly awaitNoteIsCurrent?: (file: import("../heart/awaiting/await-parser").AwaitFile) => boolean;
   readonly autonomousTurnKind?: "await" | "habit" | "external-event" | "instinct" | "scheduler";
   /**
    * Where the turn came from, set by the code that starts it and never by a caller: "sense-ingress" for a person's

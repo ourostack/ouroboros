@@ -180,6 +180,8 @@ function awaitCorrections(agentRoot: string, initial: AwaitFile) {
       && current.body.startsWith(seen) ? current.body.slice(seen.length) : ""
   }
   return {
+    awaitNoteIsCurrent: (file: AwaitFile) => file.created_at === initial.created_at
+      && file.filed_for_friend_id === SELF_FRIEND_ID && file.body === seen,
     isFollowUpWaiting: () => Boolean(unread()),
     drainSteeringFollowUps: () => {
       const text = unread()
@@ -1600,6 +1602,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
   let attentionQueue: AttentionItem[] = []
 
   const externalRunStartedAt = now().toISOString()
+  const corrections = parsedAwait?.filed_for_friend_id === SELF_FRIEND_ID ? awaitCorrections(mcpOwner.agentRoot, parsedAwait) : undefined
   const externalRunBase = options?.externalEvent ? {
     agent: agentName,
     triggerType: "inbound" as const,
@@ -1675,7 +1678,8 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
       traceId,
       toolChoiceRequired: true,
       mcpManager,
-      ...(parsedAwait?.filed_for_friend_id === SELF_FRIEND_ID ? awaitCorrections(mcpOwner.agentRoot, parsedAwait) : {}),
+      isFollowUpWaiting: corrections?.isFollowUpWaiting,
+      drainSteeringFollowUps: corrections?.drainSteeringFollowUps,
       ...(options?.externalEvent
         ? { tools: externalEventToolsResolved }
         : relationshipAwaitToolsResolved !== undefined ? { tools: relationshipAwaitToolsResolved, lateServersJoinTools: true }
@@ -1687,6 +1691,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
         autonomousTurnKind: options?.externalEvent ? "external-event" as const
           : reason === "await" || reason === "habit" || reason === "instinct" ? reason : "scheduler" as const,
         ...(reason === "await" && options?.awaitName ? { autonomousAwaitName: options.awaitName } : {}),
+        awaitNoteIsCurrent: corrections?.awaitNoteIsCurrent,
         // A product's tools need its runtime on every private turn (await, habit, instinct, external event).
         ...(await privateTurnProductContext(agentName, options?.externalEvent?.source)),
         ...(relationshipAwait ? {

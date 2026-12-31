@@ -742,14 +742,18 @@ describe("tools-awaiting", () => {
       }
     })
 
-    it("refuses a peer decision if the watch changed after authorization but before delivery", async () => {
+    it.each([false, true])("leaves a replacement alone after peer authorization (tick: %s)", async (tick) => {
       await file("another")
       const replacement = readAwaitDefinition(agentRoot, name)!
       const read = vi.spyOn(awaitFiles, "readAwaitDefinition").mockReturnValueOnce({
         ...replacement, filed_for_friend_id: "peer", filed_from: "a2a", filed_from_key: "conv",
       })
       try {
-        expect((await correct(chat(), { ...correction, verdict: "yes" })).code).toBe("await-changed")
+        const ctx = tick ? {
+          ...chat(), awaitTick: { awaitName: name, friendId: "peer", channel: "a2a", key: "conv", requestId: null },
+          relationshipAuthorization: { authorizedContextScopes: [], advertisedToolNames: ["resolve_await"], authorizeTool: vi.fn() },
+        } : chat()
+        expect((await correct(ctx, { ...correction, verdict: "yes" })).code).toBe("await-changed")
         expect(mockDeliverAwaitAlert).not.toHaveBeenCalled()
         expect(readAwaitDefinition(agentRoot, name)).toEqual(replacement)
       } finally {
