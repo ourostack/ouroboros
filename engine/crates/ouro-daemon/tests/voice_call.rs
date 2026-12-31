@@ -150,6 +150,24 @@ impl ModelExecutor for SameCall {
     }
 }
 
+/// [`SameCall`], with a message that comes in just before the call is made.
+struct SteersFirst(SameCall, CancelToken, AtomicUsize);
+
+impl ModelExecutor for SteersFirst {
+    fn complete(&self, req: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        let events = self.0.complete(req, c)?;
+        if self.2.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(events);
+        }
+        let turn = self.1.clone();
+        Ok(Box::new(events.inspect(move |event| {
+            if matches!(event, Ok(ModelEvent::Stop(_))) {
+                turn.steer("Are you there?");
+            }
+        })))
+    }
+}
+
 struct World {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -902,5 +920,64 @@ fn a_message_during_a_call_is_read_and_the_call_goes_on() {
         (&on["outcome"], &on["call_id"]),
         (&json!("on"), &json!("CA1"))
     );
+    assert_eq!(w.asked().len(), 1, "it rang once");
+}
+
+/// A message can already be waiting when a call from before a restart is picked up again.
+#[test]
+fn a_message_waiting_as_a_call_is_picked_up_again_does_not_lose_it() {
+    let can = [ActionName::VoicePlaceCall, ActionName::VoiceFollow];
+    let mut w = a_voice_that_talks(vec![]);
+    let broke = RpcError::new(code::TERMINAL, "the daemon stopped here");
+    w.phone.news.lock().unwrap().push_back(Err(broke));
+    let place = json!({"to": "+15550142", "opening": "Hi!"});
+    assert!(w.repeats(&place).0);
+    w.restarts(&can);
+    let named = json!({"news": "none", "call_id": "CA1"});
+    w.phone.news.lock().unwrap().push_back(Ok(named));
+    let mut req = TurnRequest::new("owner", "Phone them");
+    req.trust = Trust::Family;
+    let cancel = CancelToken::new();
+    let began = std::time::Instant::now();
+    let model = Arc::new(SteersFirst(
+        SameCall(place),
+        cancel.clone(),
+        AtomicUsize::new(0),
+    ));
+    w.daemon
+        .run_turn_unjournaled_arc(&req, model, cancel.clone())
+        .unwrap();
+    assert!(began.elapsed() < WAIT, "{:?}", began.elapsed());
+    let (error, text) = w.last_result();
+    assert!(!error, "{text}");
+    let on: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (&on["outcome"], &on["call_id"]),
+        (&json!("on"), &json!("CA1"))
+    );
+    assert_eq!(w.asked().len(), 1, "it rang once");
+}
+
+/// Nobody picked up while the connection was down.
+#[test]
+fn a_call_nobody_answered_meanwhile_says_so_and_is_settled() {
+    let w = a_voice_that_talks(vec![]);
+    let broke = RpcError::new(code::TERMINAL, "the daemon stopped here");
+    w.phone.news.lock().unwrap().push_back(Err(broke));
+    let place = json!({"to": "+15550142", "opening": "Hi!"});
+    assert!(w.repeats(&place).0);
+    let key = w.asked()[0]["key"].clone();
+    let missed = json!({"news": "unanswered", "call_id": "CA1", "to": "+15550142",
+        "from": "+15550199", "outcome": "no-answer", "key": key});
+    w.phone.news.lock().unwrap().push_back(Ok(missed));
+    for replayed in [false, true] {
+        let (error, text) = w.repeats(&place);
+        assert!(!error, "{text}");
+        assert!(
+            text.contains("no-answer") && text.contains("nothing was said"),
+            "{text}"
+        );
+        assert_eq!(text.contains("replayed"), replayed, "{text}");
+    }
     assert_eq!(w.asked().len(), 1, "it rang once");
 }

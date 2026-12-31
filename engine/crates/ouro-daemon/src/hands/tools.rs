@@ -1669,12 +1669,7 @@ impl DaemonTools {
                     drop(questions);
                     return self.on_the_phone(Phoned::Call(id), None, cancel);
                 }
-                call["note"] = json!(match outcome.as_str() {
-                    "answered" => format!("they (or their voicemail) picked up; the call is its own session (`voice_pstn:{id}`), which starts once they've answered your opening, or kept quiet for a few seconds after it"),
-                    "ringing" => "still ringing when the wait ran out, so don't call again: if they pick up, the call starts its own session".into(),
-                    "hung-up" => "they picked up but hung up before anything was said".into(),
-                    _ => "they didn't pick up; nothing was said".into(),
-                });
+                call["note"] = json!(became_of(&outcome, &id));
                 let _ = store.record_receipt(&key, &call, now);
                 Ok(call.to_string())
             }
@@ -1737,7 +1732,9 @@ impl DaemonTools {
             let asked = host.request_action(VOICE_SENSE, ActionName::VoiceFollow, args);
             let done = asked.ok().and_then(|request| {
                 wait_while_connected(&host, &request, || {
-                    cancel.is_cancelled() || (answer.is_none() && cancel.has_steering())
+                    // Until the call has a name, there would be nothing to come back to.
+                    let named = matches!(call, Phoned::Call(_));
+                    cancel.is_cancelled() || (named && answer.is_none() && cancel.has_steering())
                 })
             });
             let Some(done) = done else {
@@ -1767,6 +1764,21 @@ impl DaemonTools {
                 questions().insert(id.clone(), None);
             }
             match news["news"].as_str() {
+                Some("unanswered") => {
+                    questions().remove(id);
+                    let outcome = news["outcome"].as_str().unwrap_or_default();
+                    let call = json!({
+                        "call_id": id,
+                        "to": news["to"],
+                        "from": news["from"],
+                        "outcome": outcome,
+                        "note": became_of(outcome, id),
+                    });
+                    if let Some(key) = news["key"].as_str() {
+                        let _ = host.store().record_receipt(key, &call, self.clock.now_ms());
+                    }
+                    return Ok(call.to_string());
+                }
                 Some("asks") => {
                     let question = news["question"]["id"].as_str().map(str::to_string);
                     questions().insert(id.clone(), question);
@@ -2829,6 +2841,16 @@ fn lock_questions(
     of: &Mutex<HashMap<String, Option<String>>>,
 ) -> std::sync::MutexGuard<'_, HashMap<String, Option<String>>> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a call the voice doesn't hold came to, for the agent that made it.
+fn became_of(outcome: &str, id: &str) -> String {
+    match outcome {
+        "answered" => format!("they (or their voicemail) picked up; the call is its own session (`voice_pstn:{id}`), which starts once they've answered your opening, or kept quiet for a few seconds after it"),
+        "ringing" => "still ringing when the wait ran out, so don't call again: if they pick up, the call starts its own session".into(),
+        "hung-up" => "they picked up but hung up before anything was said".into(),
+        _ => "they didn't pick up; nothing was said".into(),
+    }
 }
 
 /// The voice's result for `request`, for as long as the connection that brings it is there and

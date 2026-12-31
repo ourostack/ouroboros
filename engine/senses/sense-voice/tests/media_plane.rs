@@ -3659,3 +3659,80 @@ fn a_line_that_is_gone_ends_the_call_and_a_silent_one_does_not() {
     drop(callee);
     sense.stop();
 }
+
+/// What they say while the socket is down is heard by a session that already knows the call: it
+/// answers by itself as soon as they stop.
+#[test]
+fn a_new_session_knows_the_call_before_it_hears_a_word() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+    let (entered, opening) = mpsc::channel();
+    let (release, go_on) = mpsc::channel();
+    *cloud.handshake.lock().unwrap() = Some(HeldHandshake {
+        entered,
+        release: go_on,
+    });
+    let from = cloud.model_frames.lock().unwrap().len();
+    cloud.drop_now.store(true, Ordering::SeqCst);
+    opening.recv_timeout(WAIT).unwrap();
+    for _ in 0..5 {
+        callee.media(&[0x10; 160]);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    release.send(()).unwrap();
+    let after = || cloud.model_frames.lock().unwrap()[from..].to_vec();
+    let is = |frame: &Value, kind: &str| frame["type"] == kind;
+    let heard = |frames: &[Value]| (frames.iter()).position(|f| is(f, "input_audio_buffer.append"));
+    assert!(wait_until(WAIT, || heard(&after()).is_some()));
+    std::thread::sleep(Duration::from_millis(200));
+    let frames = after();
+    let last_told = frames
+        .iter()
+        .rposition(|f| is(f, "conversation.item.create"));
+    // A few of the old session's frames can come first, so it counts from the new one's.
+    let new = frames.iter().position(|f| is(f, "session.update")).unwrap();
+    let first_heard = heard(&frames[new..]).unwrap() + new;
+    assert!(last_told.unwrap() < first_heard, "{frames:?}");
+    sense.stop();
+}
+
+/// The agent's side can lose its connection while the phone is still being dialed, and ask again
+/// under the key it asked for the call by.
+#[test]
+fn a_call_asked_for_by_key_says_what_became_of_it_when_nobody_answers() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let asked = json!({"to": "+15550142", "purpose": "to book dinner", "opening": OPENING,
+        "follow": true, "key": "k1"});
+    place_call(&host, "place", asked);
+    assert!(wait_until(WAIT, || !placed_calls(&cloud).is_empty()));
+    let ringing = || sense.handler().dialer().is_ringing(FOLLOWED);
+    assert!(wait_until(WAIT, ringing));
+    let still = follow(&host, json!({"key": "k1"}));
+    assert_eq!(
+        (&still["news"], &still["call_id"]),
+        (&json!("none"), &json!(FOLLOWED))
+    );
+    let missed = [("CallSid", FOLLOWED), ("CallStatus", "no-answer")];
+    webhook(sense.local_addr().unwrap(), "/call-status", &missed);
+    let placed = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
+    assert_eq!(placed["result"]["outcome"], "no-answer");
+    for by in [json!({"key": "k1"}), json!({"call_id": FOLLOWED})] {
+        let news = follow(&host, by);
+        assert_eq!(
+            (
+                &news["news"],
+                &news["outcome"],
+                &news["call_id"],
+                &news["key"]
+            ),
+            (
+                &json!("unanswered"),
+                &json!("no-answer"),
+                &json!(FOLLOWED),
+                &json!("k1")
+            )
+        );
+    }
+    assert_eq!(placed_calls(&cloud).len(), 1);
+    sense.stop();
+}
