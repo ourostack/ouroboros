@@ -1,0 +1,32 @@
+name: Compare published handoff destinations
+on:
+  push:
+    branches: [probe/handoff-destination-5276]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install and verify the two published Linux releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for tag in v2-2.0.329 v2-2.0.378; do
+            file="ouro-v2-$tag-x86_64-unknown-linux-gnu.tar.gz"
+            dir="$RUNNER_TEMP/$tag"
+            mkdir -p "$dir/bin"
+            gh release download "$tag" --pattern "$file" --pattern SHA256SUMS.txt --dir "$dir"
+            (
+              cd "$dir"
+              awk -v f="$file" '$2 == f' SHA256SUMS.txt | sha256sum --check --strict -
+              tar xzf "$file" -C bin --strip-components=1
+            )
+          done
+      - name: Compare saved, instructed and delivered destinations
+        run: python3 -u engine/tools/lived-in/probe_handoff_5276.py "$RUNNER_TEMP" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
