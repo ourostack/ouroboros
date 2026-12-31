@@ -262,7 +262,24 @@ impl TelegramHandler {
         let finishing = p.kind == OutboundKind::StreamFinal;
         let mut failed = None;
         let words_by = Instant::now() + times.words * 2;
-        if at.words.len() < parts.len() && !fits(times.words * 2, &p.attachments) {
+        while failed.is_none()
+            && let Some(&i) = at.short.first()
+        {
+            if Instant::now() + times.words > words_by {
+                failed = Some(no_time());
+            } else if let (Some(id), Some(part)) = (at.words.get(i), parts.get(i))
+                && let Err(e) = self.edit(&p.conversation_id, id, part)
+            {
+                failed = Some(e);
+            } else {
+                at.short.remove(0);
+                self.sent.save(key, &at);
+            }
+        }
+        if failed.is_none()
+            && at.words.len() < parts.len()
+            && !fits(times.words * 2, &p.attachments)
+        {
             failed = Some(no_time());
         }
         while at.unanswered.is_none() && failed.is_none() {
@@ -355,11 +372,18 @@ impl TelegramHandler {
             (None, Some(e)) => (e.code, FileEnd::Refused(e.message)),
             (None, None) => (code::TERMINAL, FileEnd::NotTried),
         };
+        let (arrived, next) = match (at.short.first(), next) {
+            (Some(&i), FileEnd::Refused(why)) => {
+                let why = format!("only its first words did ({why})");
+                (i, FileEnd::Refused(why))
+            }
+            (_, next) => (at.words.len(), next),
+        };
         let words = Words {
-            arrived: at.words.len(),
+            arrived,
             of: parts.len(),
             next: next.clone(),
-            next_text: parts.get(at.words.len()).cloned().unwrap_or_default(),
+            next_text: parts.get(arrived).cloned().unwrap_or_default(),
         };
         let in_files = words.arrived >= parts.len();
         let files: Vec<(String, FileEnd)> = (p.attachments.iter().enumerate())
@@ -554,7 +578,7 @@ impl TelegramHandler {
         s.touched_ms = now;
         s.latest = p.text.clone();
         let _ = s.session.finalize(&p.text);
-        let edited = (self.show_first(&mut s)).and_then(|()| self.show_extra(&mut s));
+        let edited = self.show_first(&mut s);
         self.report_flush(&edited, now);
         // The host has it now: it retries, or sends the text whole as a new message, so no later
         // flush (at shutdown) may edit this stream to the full text as well.
@@ -566,6 +590,11 @@ impl TelegramHandler {
         if at.words.is_empty() {
             at.words.push(s.message_id.clone());
             at.words.extend(s.extra.iter().map(|(id, _)| id.clone()));
+            let (parts, _) = self.words_of(p);
+            let shown = s.extra.iter().map(|(_, shown)| shown);
+            at.short = (parts.iter().enumerate().skip(1).zip(shown))
+                .filter_map(|((i, part), shown)| (part != shown).then_some(i))
+                .collect();
             at.unanswered = s.unanswered.clone();
             self.sent.save(&p.idempotency_key, &at);
         }
@@ -612,16 +641,7 @@ impl TelegramHandler {
                 break;
             };
             if part != *shown {
-                self.edit(&s.chat_id, id, &part).map_err(|mut e| {
-                    e.message = format!(
-                        "Part {} of the text shows only its first words: {}",
-                        i + 1,
-                        e.message
-                    );
-                    // The parts before it are there, so the whole text must not go out again.
-                    e.data = Some(json!({"partial": true}));
-                    e
-                })?;
+                self.edit(&s.chat_id, id, &part)?;
                 *shown = part;
             }
         }
@@ -1871,6 +1891,36 @@ mod tests {
             .unwrap();
         assert_eq!(api.count("sendMessage"), 2);
         assert_eq!(api.count("editMessageText"), before + 1);
+    }
+
+    #[test]
+    fn a_short_part_that_could_not_be_finished_is_finished_after_a_restart() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let h = restarted(&api.url, &dir);
+        h.outbound(params(OutboundKind::StreamStart, "s-0", "s", "word"))
+            .unwrap();
+        let so_far = "word ".repeat(10);
+        h.outbound(params(OutboundKind::StreamUpdate, "s-1", "s", &so_far))
+            .unwrap();
+        h.tick(now_ms() + 60_000);
+        assert_eq!(api.count("sendMessage"), 2);
+        let edits = api.count("editMessageText");
+        lock(&api.edit_script).push_back(refused(429, "Too Many Requests"));
+        let p = params(OutboundKind::StreamFinal, "s-f", "s", &"word ".repeat(20));
+        let e = h.outbound(p.clone()).unwrap_err();
+        assert_eq!(e.code, code::RETRYABLE);
+        assert_eq!(e.data, Some(json!({"partial": true})));
+        assert_eq!(
+            e.message,
+            "Only the first 1 of the text's 3 parts arrived. Part 2 of the text, which starts \
+             `word word word word word word word`, didn't arrive: only its first words did \
+             (telegram editMessageText: Too Many Requests). Don't send again what arrived."
+        );
+        assert_eq!(api.count("sendMessage"), 2);
+        let receipt = restarted(&api.url, &dir).outbound(p).unwrap();
+        assert_eq!(receipt.other_message_ids.len(), 2);
+        assert_eq!(api.count("sendMessage"), 3, "only the third part is new");
+        assert_eq!(api.count("editMessageText"), edits + 2);
     }
 
     #[test]

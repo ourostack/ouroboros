@@ -341,11 +341,8 @@ fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so(
     let sense = Scripted::new(|p, _| match p.kind {
         OutboundKind::StreamFinal if p.idempotency_key.contains(":t1:") => {
             // As Telegram says it: part or all of it may be there.
-            Err(refusal(
-                code::UNCONFIRMED,
-                "stopped while sending",
-                "partial",
-            ))
+            let says = "Only the first 1 of 3 parts arrived. Part 2 may have.";
+            Err(refusal(code::UNCONFIRMED, says, "partial"))
         }
         _ => Ok(()),
     });
@@ -362,7 +359,11 @@ fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so(
     assert!(finals >= 1);
     let turns = turns.lock().unwrap();
     assert!(
-        turns[1..].iter().any(|t| t.contains("may not have")),
+        turns[1..].iter().any(|t| {
+            t.contains("may not have fully arrived (Only the first 1 of 3")
+                && t.contains("send only what didn't arrive")
+                && !t.contains("say it again")
+        }),
         "{turns:#?}"
     );
     client.shutdown();
@@ -597,8 +598,12 @@ fn stuck_on(rig: &Rig, transport: &str, key: &str, at_ms: u64) {
 }
 
 fn stuck_sending(rig: &Rig, transport: &str, key: &str, at_ms: u64, supports_idempotency: bool) {
-    use sha2::{Digest, Sha256};
-    let payload = serde_json::to_value(OutboundParams {
+    let params = stuck_params(transport, key);
+    stuck(rig, &params, at_ms, supports_idempotency);
+}
+
+fn stuck_params(transport: &str, key: &str) -> OutboundParams {
+    OutboundParams {
         in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),
@@ -613,8 +618,13 @@ fn stuck_sending(rig: &Rig, transport: &str, key: &str, at_ms: u64, supports_ide
         text: ANSWER.into(),
         composed_ui: None,
         attachments: vec![],
-    })
-    .unwrap();
+    }
+}
+
+fn stuck(rig: &Rig, params: &OutboundParams, at_ms: u64, supports_idempotency: bool) {
+    use sha2::{Digest, Sha256};
+    let key = params.idempotency_key.as_str();
+    let payload = serde_json::to_value(params).unwrap();
     let digest: String = Sha256::digest(canonical_json(&payload).as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -1637,6 +1647,29 @@ fn the_sweep_resends_a_recent_stuck_answer_and_gives_up_a_stale_one_telling_the_
     let text = turns.lock().unwrap()[0].clone();
     assert!(text.contains("too old to resend"), "{text}");
     assert!(text.ends_with("hi"), "{text}");
+    client.shutdown();
+}
+
+/// A failed turn's stream is closed with nothing in it, so there is no reply to say again.
+#[test]
+fn the_agent_hears_nothing_of_an_empty_stream_end_that_never_got_an_answer() {
+    let (rig, turns) = rig_and_turns();
+    let client = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
+    assert!(rig.host.wait_idle(T));
+    let key = "notice:chat:chat-dm:t0:1:1";
+    let end = OutboundParams {
+        kind: OutboundKind::StreamFinal,
+        stream_id: Some("s".into()),
+        text: String::new(),
+        ..stuck_params("chat-dm", key)
+    };
+    stuck(&rig, &end, now_ms() - 3_600_000, true);
+    assert_eq!(rig.host.sweep_stuck_outbound(), 1);
+    let row = rig.store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(row.status, SideEffectStatus::Unknown);
+    client.send_inbound(&dm("t1", "hi")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turns.lock().unwrap()[0], "hi");
     client.shutdown();
 }
 

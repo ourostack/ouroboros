@@ -251,7 +251,7 @@ By hand, and on other systems:
      --offset-file ~/AgentBundles/<agent>.ouro/state/senses/telegram/offset
    ```
 
-   With `--offset-file` it asks Telegram for new messages, so nothing on the internet has to reach this machine. To have Telegram call a webhook instead, pass `--listen <addr:port> --webhook-secret-file <path> --sent-file <path>`. The last is where it records how far each message with files got, so a restart doesn't send a file twice; with `--offset-file` it goes beside that file. One bot token works in one place at a time: stop v1's Telegram sense, or a copy on another machine, first.
+   With `--offset-file` it asks Telegram for new messages, so nothing on the internet has to reach this machine. To have Telegram call a webhook instead, pass `--listen <addr:port> --webhook-secret-file <path> --sent-file <path>`. The last is where it records how far each message got, so a restart doesn't send any of it twice; with `--offset-file` it goes beside that file. One bot token works in one place at a time: stop v1's Telegram sense, or a copy on another machine, first.
 4. Message the bot, then run `ouro doctor --agent <agent>` (`agent-runnable`).
 
 ---

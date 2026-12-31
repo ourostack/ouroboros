@@ -6325,9 +6325,8 @@ impl Host {
             return self.deliver_params(link, &whole, None, false);
         }
         if says_something {
-            // A part whose answer was lost may be there, so nothing is called missing.
-            let known = partial && refusal.code != code::UNCONFIRMED;
-            self.tell_how_far(params, &refusal.message, known);
+            let sure = refusal.code != code::UNCONFIRMED;
+            self.tell_how_far(params, &refusal.message, partial, sure);
         }
         true
     }
@@ -6339,19 +6338,23 @@ impl Host {
     /// words before a tool call: the agent already hears of a send of its own that failed, and a
     /// notice is the host's.
     fn tell_agent(&self, params: &OutboundParams, reason: &str) {
-        self.tell_how_far(params, reason, false);
+        self.tell_how_far(params, reason, false, false);
     }
 
-    /// [`Self::tell_agent`], where a `partial` reason says which parts arrived. Only the note says
-    /// that, so an owed message doesn't replace it.
-    fn tell_how_far(&self, params: &OutboundParams, reason: &str, partial: bool) {
+    /// [`Self::tell_agent`], where a `partial` reason says what became of each part. Only the note
+    /// says that, so an owed message doesn't replace it. Unless it is `sure`, all of it may be
+    /// there: a part's answer was lost.
+    fn tell_how_far(&self, params: &OutboundParams, reason: &str, partial: bool, sure: bool) {
         let key = params.idempotency_key.as_str();
         self.alert("outbound_failed", key, reason);
-        // The host's own streams close with no words in them.
         let wrote = key.starts_with("out:")
             || params.kind == OutboundKind::StreamFinal
             || key.ends_with(":whole");
-        if !wrote {
+        // The host closes a failed turn's stream with nothing in it.
+        let empty = params.text.trim().is_empty()
+            && params.composed_ui.is_none()
+            && params.attachments.is_empty();
+        if !wrote || empty {
             return;
         }
         let words = if params.text.trim().is_empty() {
@@ -6374,8 +6377,10 @@ impl Host {
         } else {
             "If it still matters, say it again."
         };
-        let came = if partial {
+        let came = if partial && sure {
             format!("only partly arrived ({reason}).")
+        } else if partial {
+            format!("may not have fully arrived ({reason}).")
         } else {
             format!("may not have fully arrived ({reason}). They may have seen part of it or none.")
         };
