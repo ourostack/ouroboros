@@ -30,6 +30,9 @@ mod signed_in;
 pub mod synthetic;
 mod waiting;
 
+#[cfg(test)]
+mod chat_attempt_tests;
+
 use hands::{chat_history, outbound_record};
 use heart::hand_off::InTurn;
 use heart::monitors::OwnJobs;
@@ -240,7 +243,11 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
 /// The chats whose turn hands work off, so a person's next message isn't kept waiting by it.
 const HANDS_OFF_IN: [&str; 3] = ["imessage", "teams", "telegram"];
 
-/// Told in those chats.
+/// The senses whose conversations ask a silent model a second time: somebody waits for a message,
+/// and nobody there can see that the model has gone quiet.
+const ASKED_TWICE_IN: [&str; 5] = ["imessage", "teams", "telegram", "mail", "a2a"];
+
+/// Told in the chats that hand work off.
 const HANDS_OFF: &str = "You're the one who talks here, and whatever they write next waits while you're busy. So here you look things up, write things down, answer and hand off. The tools that do the work (shell, files, sub-agents) are in a job's session, also when you used them here before. As soon as you know what they want done, start it with hand_off, tell them you're on it and end the turn: you're woken with the result. When they add or change something, tell the job with hand_off's `id` and `say`; cancel_scheduled_task stops it.";
 
 /// Whether the turn for `req` hands work off. `hand_off` needs a friend, so a turn with less trust
@@ -2407,6 +2414,9 @@ impl<'a> TrimmingExecutor<'a> {
                 sent.thinking = request.thinking.clone();
                 sent.effort = request.effort;
                 sent.fallback = request.fallback.clone();
+                sent.silent_chat = request.silent_chat.clone();
+                sent.ends_turn = request.ends_turn;
+                sent.beside_another = request.beside_another;
                 self.inner.complete(&sent, cancel)?
             }
         };
@@ -6574,6 +6584,7 @@ impl Daemon {
     /// the whole cached prefix of the turns before it.
     fn conversation_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
         let mut cfg = self.lane_turn_config(req, model);
+        cfg.hedge_silent_model = ASKED_TWICE_IN.contains(&turn_sense(req));
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
         if req.reply_to.is_some() {
             cfg.waiting = waiting(req, self.asked_at(req));
@@ -8207,6 +8218,7 @@ impl Daemon {
         if let Some(w) = &mut cfg.waiting {
             w.thread = None;
         }
+        cfg.hedge_silent_model |= ASKED_TWICE_IN.contains(&sense);
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(

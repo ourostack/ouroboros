@@ -20,6 +20,8 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
 const PREFIX: &str = "use:";
+/// What chat requests dropped for another's answer used (`model-use:<day>:<model>:<metric>`).
+const DROPPED_PREFIX: &str = "model-use:";
 /// Days of usage the ledger keeps; older day buckets are deleted as new days arrive.
 pub const RETAIN_DAYS: u64 = 90;
 const DAY_MS: u64 = 86_400_000;
@@ -49,6 +51,35 @@ impl UsageLedger {
             open_failures: Mutex::new(HashMap::new()),
             pruned_through: Mutex::new(String::new()),
         }
+    }
+
+    fn record_discarded_model_usage(&self, event: &TelemetryEvent) -> ouro_arc::Result<()> {
+        let model = event
+            .attrs
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let base = format!(
+            "{DROPPED_PREFIX}{}:{}",
+            day_from_ms(event.ts_ms),
+            counter_word(model)
+        );
+        for metric in [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+        ] {
+            if let Some(by) = event.attrs.get(metric).and_then(Value::as_u64) {
+                self.store
+                    .incr_counter(&format!("{base}:discarded_{metric}"), by)?;
+            }
+        }
+        if event.attrs.get("usage_complete").and_then(Value::as_bool) != Some(true) {
+            self.store
+                .incr_counter(&format!("{base}:incomplete_discarded_usage"), 1)?;
+        }
+        Ok(())
     }
 
     pub fn record(&self, ts_ms: u64, surface: &Surface, session: &str, ok: bool) {
@@ -116,11 +147,11 @@ impl UsageLedger {
             return;
         }
         let oldest = day_from_ms(ts_ms.saturating_sub(RETAIN_DAYS * DAY_MS));
-        if self
-            .store
-            .prune_counters(PREFIX, &format!("{PREFIX}{oldest}"))
-            .is_ok()
-        {
+        if [PREFIX, DROPPED_PREFIX].iter().all(|prefix| {
+            self.store
+                .prune_counters(prefix, &format!("{prefix}{oldest}"))
+                .is_ok()
+        }) {
             *through = day.to_string();
         }
     }
@@ -238,6 +269,52 @@ pub fn usage_from_counters(
         .collect();
     out.sort_by(|a, b| (a.calls, &a.kind, &a.name).cmp(&(b.calls, &b.kind, &b.name)));
     out
+}
+
+/// What one model's dropped chat requests used: each lost to another request for the same
+/// answer, so no turn's own count has it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DroppedUsage {
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// Requests whose provider never said all they used, so the tokens above are too few.
+    pub requests_not_fully_counted: u64,
+}
+
+/// Dropped chat requests over the last `days` days (today included), by model.
+pub fn dropped_usage(
+    store: &ArcStore,
+    now_ms: u64,
+    days: u64,
+) -> ouro_arc::Result<Vec<DroppedUsage>> {
+    let first_day = day_from_ms(now_ms.saturating_sub(days.saturating_sub(1) * DAY_MS));
+    let mut models: BTreeMap<String, DroppedUsage> = BTreeMap::new();
+    for (key, value) in store.counters_with_prefix(DROPPED_PREFIX)? {
+        let mut parts = key[DROPPED_PREFIX.len()..].splitn(3, ':');
+        let (Some(day), Some(model), Some(metric)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if day < first_day.as_str() {
+            continue;
+        }
+        let used = models.entry(model.into()).or_insert_with(|| DroppedUsage {
+            model: model.into(),
+            ..Default::default()
+        });
+        match metric {
+            "discarded_input_tokens" => used.input_tokens += value,
+            "discarded_output_tokens" => used.output_tokens += value,
+            "discarded_cache_read_tokens" => used.cache_read_tokens += value,
+            "discarded_cache_write_tokens" => used.cache_write_tokens += value,
+            "incomplete_discarded_usage" => used.requests_not_fully_counted += value,
+            _ => {}
+        }
+    }
+    Ok(models.into_values().collect())
 }
 
 /// The first UTC day the ledger holds, so a reader can tell "unused for 30 days" from
@@ -389,6 +466,16 @@ impl TelemetrySink for LedgerSink {
         let Some(ledger) = self.ledger.get() else {
             return;
         };
+        if event.name == "silent_chat_discarded_usage"
+            && let Err(error) = ledger.record_discarded_model_usage(&event)
+        {
+            self.write_error.call_once(|| {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "could not record discarded model usage: {error}"
+                );
+            });
+        }
         if let Some((surface, session, ok)) = surface_use(&event) {
             let bytes = event.attrs.get("bytes").and_then(Value::as_u64);
             ledger.record_sized(event.ts_ms, &surface, &session, ok, bytes);

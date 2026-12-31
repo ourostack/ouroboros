@@ -789,6 +789,25 @@ fn turns_wait_out_a_refused_sign_in_and_a_message_sent_twice_is_answered_once() 
     assert_eq!(status["cannot_answer"], Value::Null);
 }
 
+/// A chat's request can be asked a second time, and its refusal still has to reach the wait.
+#[test]
+fn a_chats_turn_waits_out_a_refused_sign_in_too() {
+    let r = Revoked::new();
+    let server = serve(&r.w);
+    let client = server.client();
+    let mut sent = message(MESSAGE);
+    sent["transport"] = json!("teams");
+    std::thread::scope(|s| {
+        let reply = s.spawn(|| client.post_message("desk", &sent));
+        // The habit, the reminder and the message.
+        assert_eq!(waiting(&r.w.daemon, 3)["refused"], true);
+        r.store(WORKS);
+        client.reload_credential("github-copilot").unwrap();
+        let reply: Value = reply.join().unwrap().unwrap();
+        assert_eq!(reply["text"], "Here now.", "{reply}");
+    });
+}
+
 /// The agent of [`Revoked`] with this `agent.json`, after one message was answered or refused:
 /// what status then says of the next. It also holds a `copilot` credential that works.
 fn after_a_message(agent: &Value) -> Value {
