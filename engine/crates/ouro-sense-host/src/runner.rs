@@ -334,6 +334,10 @@ pub trait TurnRunner: Send + Sync {
         Ok(false)
     }
 
+    /// The host committed the refusal. A durable runner can now put independent
+    /// sends back in the chat without relying on the refused turn's guidance.
+    fn refusal_settled(&self, _session: &str) {}
+
     /// `on_delta` receives text as it is produced; a runner that cannot stream just returns
     /// the final text.
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply;
