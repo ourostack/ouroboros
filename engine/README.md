@@ -179,6 +179,7 @@ After `up` reports a sense socket, `status --json` keeps that path in `data.sens
 | `credential_store` | The sign-in can't be read yet, as while the vault is locked after a restart. |
 | `bundle` | The bundle has a mistake that stops every turn. |
 | `not_running` | No daemon runs here. |
+| `test_copy` | It is a test copy, which answers no one. |
 
 The first two also give `provider`, `why`, `for_ms` and `last_ms_ago`. Reading the status asks no model. A pause doesn't change it, since a paused agent still replies.
 
@@ -451,6 +452,8 @@ If the remote refuses the record or can't be reached, `up` says so and why (`dat
 `ouro-v2 doctor` on any machine names each copy with a record that hasn't stopped, unless the copy's notes already show it alive, and how to stop it. After 45 minutes without word it calls the copy silent, and keeps naming it. If that machine is gone for good, run the `ouro-v2 down --confirm-gone <record>` doctor prints. That stops nothing: it leaves a record of its own under `refs/ouro/gone/` saying which machine said so and when, and doctor names the copy again if it is heard from later. A record only informs. No copy waits for one or counts it as cover (`data.copy_starts`). A week of silence takes a copy out of coordination, not out of doctor.
 
 **To stop a copy**, run `ouro-v2 doctor --agent <agent>` as its user on the machine it runs on. `up` records each bundle folder separately in `~/.ouro-cli/copies/` before taking work, even without sync or a key. It keeps only the latest start per folder: machine, build, last contact and any confirmed stop. `doctor --json` shows `data.local_copies` and `data.silent_copies` separately from the notes used to judge cover. A crash or stale heartbeat is not a stop. Run the exact `ouro-v2 down --bundle <path>` it prints to stop that copy or confirm it is gone. When note exchange or bundle sync fails, doctor says since when. Real copies keep answering; they may miss work or answer twice.
+
+**To try startup and shutdown without reaching anyone**, clone the bundle to a new folder and run `ouro-v2 up --test-copy --bundle <that-clone>`. The copy opens no sense socket, runs no turns or scheduled work, and shares neither files nor notes. A mark in its `state/test-copy` survives a stop, so only `status`, `doctor`, `down` and `bundle inspect` work on it, and its next start needs `--test-copy` too. `--synthetic` alone doesn't isolate a copy: it only picks a model that never calls a provider.
 
 **`ouro-v2 doctor`'s `copies` line is green only while two copies are alive on two machines.** It is red when fewer than two are alive, when every live one runs on one machine, or when a copy can't say which machine it runs on. An agent with `sync` off is one copy, so its line is red too: an agent on one machine goes dark with it, and doctor says so every time. Machines are told apart by the operating system's own id for each one (macOS `IOPlatformUUID`, Linux `/etc/machine-id`, Windows `MachineGuid`), never by name, so two copies on one Mac count as one machine however they are named. A copy in a container needs the host's `/etc/machine-id` mounted read-only. Two copies that share a machine id in `~/.ouro-cli/machine.json` share one note and count as one copy.
 

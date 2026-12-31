@@ -369,6 +369,7 @@ impl Default for ControlConfig {
 
 struct ServerState {
     daemon: Arc<Daemon>,
+    test_copy: bool,
     installation: Option<crate::installation::Installation>,
     lanes: LaneExecutorRegistry,
     sense_host: Option<Host>,
@@ -410,7 +411,9 @@ impl ServerState {
         {
             sched.stop();
         }
-        let _ = self.daemon.flush_snapshots_now();
+        if !self.test_copy {
+            let _ = self.daemon.flush_snapshots_now();
+        }
         self.daemon.detach_sense_host();
         self.events.publish(
             "shutdown",
@@ -462,6 +465,34 @@ impl ControlServer {
         sense_host: Option<Host>,
         config: ControlConfig,
     ) -> std::result::Result<Self, DaemonError> {
+        Self::serve(daemon, lanes, sense_host, config, false)
+    }
+
+    /// A test copy exercises startup, inspection and shutdown only. Even a bundle with
+    /// pending work and configured credentials must not resume a turn or deliver a message.
+    pub fn start_test_copy(
+        daemon: Arc<Daemon>,
+        bind_addr: String,
+    ) -> std::result::Result<Self, DaemonError> {
+        Self::serve(
+            daemon,
+            LaneExecutorRegistry::new(Arc::new(crate::SyntheticModel)),
+            None,
+            ControlConfig {
+                bind_addr,
+                ..ControlConfig::default()
+            },
+            true,
+        )
+    }
+
+    fn serve(
+        daemon: Arc<Daemon>,
+        lanes: LaneExecutorRegistry,
+        sense_host: Option<Host>,
+        config: ControlConfig,
+        test_copy: bool,
+    ) -> std::result::Result<Self, DaemonError> {
         let listener =
             bind_loopback(&config.bind_addr).map_err(|e| DaemonError::Address(e.to_string()))?;
         let addr = listener
@@ -478,21 +509,26 @@ impl ControlServer {
             daemon.attach_sense_host(host.clone());
         }
         daemon.set_lane_executors(lanes.clone());
-        let interrupted = daemon.interrupted_turns()?;
+        let interrupted = if test_copy {
+            None
+        } else {
+            Some(daemon.interrupted_turns()?)
+        };
         let started_at_ms = daemon.clock().now_ms();
         let stop = Arc::new(AtomicBool::new(false));
         let events = Arc::new(EventBus::new());
         let sense_socket = config.sense_socket.clone();
         let state = Arc::new(ServerState {
             daemon: Arc::clone(&daemon),
+            test_copy,
             installation: crate::installation::Installation::capture(),
-            lanes: lanes.clone(),
+            lanes,
             sense_host,
             sense_socket: sense_socket.clone(),
             token: token.clone(),
             default_lane: config.default_lane,
             started_at_ms,
-            events: Arc::clone(&events),
+            events,
             stop: Arc::clone(&stop),
             accept: OnceLock::new(),
             bundle_id: folder_id(daemon.bundle().root()),
@@ -529,43 +565,9 @@ impl ControlServer {
             daemon.begin_run(started_at_ms);
         }
 
-        let sched_handle =
-            BackgroundScheduler::with_lanes(Arc::clone(&daemon), lanes, SchedulerConfig::default())
-                .with_events(events)
-                .spawn();
-        *state
-            .scheduler
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(sched_handle);
-
-        resume_turns(&state, interrupted);
-        let swept = Arc::downgrade(&state);
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(turns::SWEEP_EVERY);
-                match swept.upgrade() {
-                    Some(state) if !state.stop.load(Ordering::SeqCst) => turns::sweep(&state),
-                    _ => return,
-                }
-            }
-        });
-        let watched = Arc::downgrade(&state);
-        #[cfg(not(windows))]
-        std::thread::spawn(move || recheck_turns(&watched, RECHECK_TURNS));
-        #[cfg(windows)]
-        std::thread::spawn(move || {
-            loop {
-                recheck_turns(&watched, RECHECK_TURNS);
-                let Some(state) = watched.upgrade() else {
-                    return;
-                };
-                if state.stop.load(Ordering::SeqCst)
-                    || !state.daemon.foreground_exits.wait_for_pending()
-                {
-                    return;
-                }
-            }
-        });
+        if let Some(interrupted) = interrupted {
+            Self::start_work(&state, interrupted);
+        }
 
         let conn_state = Arc::clone(&state);
         let accept = AcceptLoop::start(
@@ -588,6 +590,49 @@ impl ControlServer {
         let _ = state.accept.set(accept);
 
         Ok(Self { addr, token, state })
+    }
+
+    fn start_work(state: &Arc<ServerState>, interrupted: Vec<TurnRequest>) {
+        let sched_handle = BackgroundScheduler::with_lanes(
+            Arc::clone(&state.daemon),
+            state.lanes.clone(),
+            SchedulerConfig::default(),
+        )
+        .with_events(Arc::clone(&state.events))
+        .spawn();
+        *state
+            .scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sched_handle);
+
+        resume_turns(state, interrupted);
+        let swept = Arc::downgrade(state);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(turns::SWEEP_EVERY);
+                match swept.upgrade() {
+                    Some(state) if !state.stop.load(Ordering::SeqCst) => turns::sweep(&state),
+                    _ => return,
+                }
+            }
+        });
+        let watched = Arc::downgrade(state);
+        #[cfg(not(windows))]
+        std::thread::spawn(move || recheck_turns(&watched, RECHECK_TURNS));
+        #[cfg(windows)]
+        std::thread::spawn(move || {
+            loop {
+                recheck_turns(&watched, RECHECK_TURNS);
+                let Some(state) = watched.upgrade() else {
+                    return;
+                };
+                if state.stop.load(Ordering::SeqCst)
+                    || !state.daemon.foreground_exits.wait_for_pending()
+                {
+                    return;
+                }
+            }
+        });
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -914,7 +959,8 @@ fn handle_connection(state: &Arc<ServerState>, stream: Arc<TcpStream>) {
         );
         return;
     }
-    if req.path == "/v1/events"
+    if !state.test_copy
+        && req.path == "/v1/events"
         && req.method == "GET"
         && req
             .header("upgrade")
@@ -943,6 +989,23 @@ fn handle_connection(state: &Arc<ServerState>, stream: Arc<TcpStream>) {
         );
         r.headers.push(("WWW-Authenticate", "Bearer".into()));
         let _ = write_http(&stream, &r);
+        return;
+    }
+    if state.test_copy
+        && !matches!(
+            (req.method.as_str(), req.path.trim_end_matches('/')),
+            ("GET", "/v1/health" | "/v1/status") | ("POST", "/v1/actions/shutdown")
+        )
+    {
+        let _ = write_http(
+            &stream,
+            &HttpResp::err(
+                403,
+                "Forbidden",
+                "test_copy",
+                "test copy: no turns or delivery; use `ouro-v2 status` or `ouro-v2 down`",
+            ),
+        );
         return;
     }
     if req.method == "POST" && req.path.trim_end_matches('/') == "/v1/turns/stream" {
@@ -1102,6 +1165,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                     "stopping": ouro_sandbox::told_to_stop(),
                     "pid": std::process::id(),
                     "uptime_ms": now.saturating_sub(state.started_at_ms),
+                    "test_copy": state.test_copy,
                     "paused": state.daemon.is_paused(),
                     // A minder outside asks whether the timers still move (`ouro-v2 mind`).
                     "scheduler_tick_ms_ago": crate::heart::scheduler::ticked_ms_ago(now),
@@ -1111,6 +1175,14 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
         ("GET", ["v1", "status"]) => match state.daemon.status_with_host(state.sense_host.as_ref())
         {
             Ok(mut data) => {
+                if state.test_copy {
+                    data["test_copy"] = json!(true);
+                    data["ready"] = json!(false);
+                    data["status"] = json!("test_copy");
+                    data["can_answer"] = json!(false);
+                    data["cannot_answer"] = json!({"reason": "test_copy"});
+                    data["message"] = json!("Test copy: no turns or delivery.");
+                }
                 if let Some(installation) = &state.installation {
                     installation.add_status(&mut data);
                 }

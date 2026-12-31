@@ -102,7 +102,17 @@ pub(super) fn report_with(
     ask_models: impl FnOnce(&Daemon) -> Vec<ouro_daemon::providers::LaneProbe>,
     github: crate::doctor_build::Github<'_>,
 ) -> Value {
-    let database = database_lock(daemon.bundle().root());
+    let root = daemon.bundle().root();
+    if matches!(crate::test_copy::is_marked(root), Ok(true)) {
+        let mut data = json!({"agent": agent, "test_copy": true, "ok": true});
+        if crate::test_copy::unconfirmed(root) {
+            data["test_copy_unconfirmed"] = json!(crate::test_copy::unconfirmed_fix(root));
+            data["ok"] = json!(false);
+        }
+        crate::copy_inventory::add(&mut data, daemon, daemon.clock().now_ms());
+        return data;
+    }
+    let database = database_lock(root);
     if let Some((pid, false)) = database {
         let mut data = json!({"ok": false, "database": {"pid": pid, "locked": false}});
         let lost = Diagnostic::new(
@@ -2573,6 +2583,24 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         .collect();
     let mut out = Vec::new();
 
+    if data["test_copy"] == true {
+        out.push(match data["test_copy_unconfirmed"].as_str() {
+            Some(fix) => Line {
+                area: "test copy".into(),
+                says: crate::test_copy::UNCONFIRMED.into(),
+                fix: Some(fix.into()),
+                actor: Some("agent-runnable".into()),
+                problem: Some("test_copy_unconfirmed".into()),
+                ..Line::default()
+            },
+            None => Line::green(
+                "test copy",
+                "runs no senses, turns, scheduled work or sync, and reaches no one",
+            ),
+        });
+        out.extend(crate::copy_inventory::lines(data));
+        return out;
+    }
     // Nothing else was checked but the copies.
     if let Some(lost) = diagnostics.iter().find(|d| d["code"] == DATABASE_LOCK_LOST) {
         out.push(Line::red("database", lost));

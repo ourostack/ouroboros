@@ -3,6 +3,7 @@
 //! outside the folders, not a history and never a source of routing or takeover decisions.
 
 use crate::doctor_report::Line;
+use crate::test_copy;
 use ouro_arc::format_iso8601_utc;
 use ouro_core::ouro_cli::shell_word;
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
@@ -41,6 +42,8 @@ pub(crate) struct Start {
     machine: Option<String>,
     name: String,
     build: String,
+    #[serde(default)]
+    test_copy: bool,
     #[serde(default)]
     copy_id: String,
     #[serde(default)]
@@ -190,6 +193,16 @@ pub(crate) fn unrecorded(why: &io::Error) -> String {
     )
 }
 
+/// The same for a test copy, which has to be known to be one.
+pub(crate) fn unconfirmed(why: &io::Error) -> Box<crate::OutcomeBuilder> {
+    Box::new(crate::failure(
+        "up",
+        "inventory_error",
+        format!("couldn't confirm that a test copy runs here: {why}"),
+        "check `ouro-v2 doctor --bundle <path>` and `~/.ouro-cli/copies`".into(),
+    ))
+}
+
 fn unshared(why: &str) -> String {
     format!(
         "couldn't leave this copy's start record on the bundle's git remote, so doctor on another machine may not show it ({why}). It answers all the same and keeps trying"
@@ -211,12 +224,14 @@ impl Start {
         daemon: &Daemon,
         desc: &DaemonDescriptor,
         client: &ControlClient,
+        test_copy: bool,
     ) -> io::Result<Option<String>> {
         let bundle = daemon.bundle().root().canonicalize()?;
         let asked = Instant::now();
         let registered = loop {
-            let found =
-                previous(&bundle)?.filter(|old| old.pid == desc.pid && old.stopped_ms.is_none());
+            let found = previous(&bundle)?.filter(|old| {
+                old.pid == desc.pid && old.stopped_ms.is_none() && old.test_copy == test_copy
+            });
             if !found.as_ref().is_some_and(|old| old.sharing) {
                 break found;
             }
@@ -225,23 +240,31 @@ impl Start {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        if let Some(old) = registered {
-            return Ok(old.start_warning);
+        if let Some(old) = &registered
+            && !test_copy
+        {
+            return Ok(old.start_warning.clone());
         }
         let health = client
             .clone()
             .with_read_timeout(crate::SOON)
             .health()
             .map_err(io::Error::other)?;
-        if health["agent"] != daemon.bundle().agent.name || !belongs_to(&bundle, desc, &health) {
+        if health["agent"] != daemon.bundle().agent.name
+            || (health["test_copy"] == true) != test_copy
+            || !belongs_to(&bundle, desc, &health)
+        {
             return Err(io::Error::other(
                 "the answering daemon did not confirm the requested copy",
             ));
         }
+        if let Some(old) = registered {
+            return Ok(old.start_warning);
+        }
         let engine = &health["engine"];
         let version = engine["version"].as_str().unwrap_or("unknown");
         let commit = engine["commit"].as_str().unwrap_or("unknown");
-        let mut record = Self::new(daemon, bundle);
+        let mut record = Self::new(daemon, bundle, test_copy);
         record.pid = desc.pid;
         record.process = process_of(desc.pid);
         record.started_ms = desc.started_at_ms;
@@ -254,12 +277,20 @@ impl Start {
         Ok(record.start_warning)
     }
 
-    pub(crate) fn register(daemon: &Daemon) -> io::Result<Running> {
+    /// Whether the last copy that started in this folder was a real one.
+    pub(crate) fn was_real(root: &Path) -> io::Result<bool> {
+        Ok(previous(root)?.is_some_and(|old| !old.test_copy))
+    }
+
+    pub(crate) fn register(daemon: &Daemon, test_copy: bool) -> io::Result<Running> {
         let bundle = daemon.bundle().root().canonicalize()?;
-        // A damaged record is replaced.
+        if test_copy {
+            test_copy::mark(&bundle)?;
+        }
+        // A damaged record is replaced, and one of a test copy that was in this folder before.
         let old = previous(&bundle).ok().flatten();
-        let mut record = Self::new(daemon, bundle);
-        if let Some(old) = old {
+        let mut record = Self::new(daemon, bundle, test_copy);
+        if let Some(old) = old.filter(|old| old.test_copy == test_copy) {
             if !old.copy_id.is_empty() {
                 record.copy_id = old.copy_id;
             }
@@ -283,7 +314,7 @@ impl Start {
         Ok(running)
     }
 
-    fn new(daemon: &Daemon, bundle: PathBuf) -> Self {
+    fn new(daemon: &Daemon, bundle: PathBuf, test_copy: bool) -> Self {
         let now = daemon.clock().now_ms();
         let machine = match local_machine_id() {
             Ok(id) => Some(id),
@@ -303,6 +334,7 @@ impl Start {
             copy_id: ouro_core::random_hex(&ouro_core::OsRng, 16),
             start_warning: None,
             sharing: false,
+            test_copy,
             pid: std::process::id(),
             process: process_of(std::process::id()),
             started_ms: now,
@@ -485,13 +517,13 @@ pub(crate) fn unsaid(warning: Option<&str>) -> String {
 }
 
 /// `down`, and the record of the stop. A daemon that hasn't ended is never recorded as stopped.
-pub(crate) fn down(daemon: &Daemon) -> crate::ExecResult {
+pub(crate) fn down(daemon: &Daemon, test_copy: bool) -> crate::ExecResult {
     let root = daemon.bundle().root();
     let prior = ouro_daemon::read_descriptor(root);
     if let Some(refusal) = prior.as_ref().and_then(|desc| not_to_stop(root, desc)) {
         return refusal;
     }
-    let mut result = crate::run_down(daemon);
+    let mut result = crate::run_down(daemon, test_copy);
     let crate::ExecResult::Outcome { outcome, text } = &mut result else {
         return result;
     };
@@ -687,7 +719,9 @@ fn records(agent: &str, now: u64, all: &mut Vec<Value>) -> io::Result<()> {
                     || !ouro_core::turn::is_os_pid_alive(record.pid))
         );
         if record.stopped_ms.is_none() {
-            if let Some(at) = sync_failed_since(&record.bundle, now) {
+            if !record.test_copy
+                && let Some(at) = sync_failed_since(&record.bundle, now)
+            {
                 row["sync_failed_since_ms"] = json!(at);
             }
             row["running"] = json!(record.may_run());
@@ -722,7 +756,9 @@ pub(crate) fn add(data: &mut Value, daemon: &Daemon, now: u64) {
         );
     }
     data["local_copies"] = Value::Array(local);
-    shared::add(data, daemon.bundle().root(), now);
+    if data["test_copy"] != true {
+        shared::add(data, daemon.bundle().root(), now);
+    }
     if lines(data).iter().any(|line| !line.ok) {
         data["ok"] = json!(false);
     }
@@ -773,7 +809,12 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     for copy in data["local_copies"].as_array().into_iter().flatten() {
         let name = copy["name"].as_str().unwrap_or_default();
         let build = copy["build"].as_str().unwrap_or_default();
-        let mut line = Line::green("local copy", format!("{name}, {build}"));
+        let kind = if copy["test_copy"] == true {
+            " (test copy)"
+        } else {
+            ""
+        };
+        let mut line = Line::green("local copy", format!("{name}{kind}, {build}"));
         if let Some(at) = copy["stopped_ms"].as_u64() {
             let bundle = copy["bundle"].as_str().unwrap_or_default();
             line.says
