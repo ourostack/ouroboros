@@ -5,9 +5,9 @@ name: rust-v2-sim
 # the full 400-seed matrix on pushes to main. Beside it, the lived-in gate
 # (engine/tools/lived-in) runs a synthetic week in an agent's life against the real
 # ouro-v2, sense-imessage, sense-ahp, sense-a2a and sense-teams binaries, strict, on every run.
-# Uses a fast path-detection job (`changes`) and an always-reporting summary gate
-# (`rust-v2-sim`) so the check can be required on main without stalling non-engine
-# PRs or merge-queue builds.
+# A fast path-detection job (`changes`) and a closing job (`rust-v2-sim`) let the check be required on
+# main without stalling non-engine PRs or merge-queue builds. The closing job takes a machine only to
+# report a failure: when everything passed it is skipped, which GitHub counts as a pass.
 
 on:
   pull_request:
