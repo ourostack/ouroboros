@@ -17,7 +17,7 @@ use ouro_core::{
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::{TURN_CONTEXT_CLOSE, turn_context_of};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -3373,7 +3373,8 @@ fn a_message_that_answers_another_says_which() {
             "kind": "message", "thread_id": "main", "in_reply_to": to});
         arc.begin_side_effect_with_payload(&attempt, &payload, None, clock.now_ms())
             .unwrap();
-        let receipt = json!({"external_message_id": key, "other_message_ids": [format!("{key}-photo")]});
+        let receipt =
+            json!({"external_message_id": key, "other_message_ids": [format!("{key}-photo")]});
         arc.record_receipt(key, &receipt, clock.now_ms()).unwrap();
     };
     let in_thread = |key: &str, text: &str, first: &str| {
@@ -3404,7 +3405,10 @@ fn a_message_that_answers_another_says_which() {
         row("gone")["in_thread_of"],
         json!({"id": "before-this-machine", "text": "[its text isn't available here]"})
     );
-    assert_eq!(row("reply")["answers"], json!({"id": "show", "text": "show me"}));
+    assert_eq!(
+        row("reply")["answers"],
+        json!({"id": "show", "text": "show me"})
+    );
     for id in ["plain", "phone"] {
         let row = row(id);
         let answers = row.get("answers").or(row.get("in_thread_of"));
@@ -3420,10 +3424,13 @@ fn a_message_that_answers_another_says_which() {
     }));
     assert_eq!(d.run_turn(&req, &refuses).unwrap().status, "refused");
     let next = Recording(Mutex::default());
-    d.run_turn(&TurnRequest::new(&session, "well?"), &next).unwrap();
+    d.run_turn(&TurnRequest::new(&session, "well?"), &next)
+        .unwrap();
     let told = serde_json::to_string(&next.0.lock().unwrap()[0].messages).unwrap();
     assert!(
-        told.contains("It was in the thread that starts with message wedding: \\\"the wedding page is up"),
+        told.contains(
+            "It was in the thread that starts with message wedding: \\\"the wedding page is up"
+        ),
         "{told}"
     );
     assert_eq!(row("show")["in_thread_of"]["id"], "wedding");
@@ -3432,8 +3439,15 @@ fn a_message_that_answers_another_says_which() {
     let words = "where did the green ladder go last night";
     heard("bad", words, None, Value::Null);
     arc.begin_turn("bad", 1, clock.now_ms()).unwrap();
-    arc.refuse_turn("bad", "safety", None, &[], &Default::default(), clock.now_ms())
-        .unwrap();
+    arc.refuse_turn(
+        "bad",
+        "safety",
+        None,
+        &[],
+        &Default::default(),
+        clock.now_ms(),
+    )
+    .unwrap();
     in_thread("why", "why not?", "bad");
     let quote = |id: &str, text: &str| json!({"message_id": id, "text": text});
     heard("quoting", "this", None, quote("copy", words));
