@@ -103,9 +103,15 @@ def from_a_mac(commit, target):
     lately = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - UPLOAD))
     for check in checks:
         going = check["conclusion"] is None or check["conclusion"] == "success" and check["completed_at"] > lately
-        if going and check["external_id"] and queue.alive({"externalId": check["external_id"]}):
-            return check["external_id"], False
+        if going and alive(check):
+            return check["details_url"], False
     return None
+
+
+def alive(check):
+    """Whether the job that wrote this check is still on its Mac."""
+    job = re.search(r"/job/(\d+)$", check["details_url"] or "")
+    return bool(job) and api(f"actions/jobs/{job[1]}")["status"] != "completed"
 
 
 def on_main(commit):
