@@ -1763,6 +1763,66 @@ fn a_shared_row_is_on_hold_once_no_open_ask_has_a_go_for_it() {
 }
 
 #[test]
+fn a_row_two_steps_share_is_not_on_hold_while_either_has_a_go() {
+    let c = Chat::new();
+    card(&c, "trips/boat", &[("page", "pending")]);
+    let path = "desk/trips/boat/task.md";
+    let file = c.daemon.bundle().root().join(path);
+    let both = json!(["write the page", "put the page up"]);
+    c.nora("go", "Write it and put it up.");
+    let opened = c
+        .track(
+            json!({"action":"open","friend":"Nora","words":"Write it and put it up.",
+            "state":"go","owners":["Nora"],"steps":both,"covers":both}),
+        )
+        .unwrap();
+    let id = &opened["id"];
+    let link = |step: usize| {
+        c.track(json!({"action":"link","id":id,"step_number":step,"kept_by":"trips/boat#page"}))
+            .unwrap()
+    };
+    let linked = link(1);
+    let notice = linked["card_updates"][0]["input"]["body_append"]
+        .as_str()
+        .unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    write(
+        c.daemon.bundle().root(),
+        path,
+        &format!("{text}\n{notice}\n"),
+    );
+    link(2);
+    let decide = |key: &str, words: &str, covers: &Value| {
+        c.nora(key, words);
+        let mut input = json!({"action":"decide","id":id,"state":"stopped","words":words});
+        if !covers.is_null() {
+            input["state"] = json!("go");
+            input["covers"] = covers.clone();
+        }
+        let reply = c.track(input).unwrap();
+        assert_eq!(reply["card_updates"], json!([]), "{reply}");
+        reply["next"].as_str().unwrap().to_string()
+    };
+    let write_only = json!(["write the page"]);
+    let part = "trips/boat#page has a go for step_number 1, and none for step_number 2";
+    let on_hold = "still says a person asked for trips/boat#page";
+
+    let next = decide("narrow", "Just write it for now.", &write_only);
+    assert!(next.contains(part) && !next.contains(on_hold), "{next}");
+    let next = decide("stop", "Stop both.", &Value::Null);
+    assert_eq!(next.matches(on_hold).count(), 1, "{next}");
+    assert!(!next.contains("has a go"), "{next}");
+    let next = decide("write", "Write it after all.", &write_only);
+    assert!(next.contains(part) && !next.contains(on_hold), "{next}");
+    let next = decide("all", "Put it up too.", &both);
+    assert!(next.contains("trips/boat#page has a go."), "{next}");
+    assert!(
+        !next.contains("none for") && !next.contains(on_hold),
+        "{next}"
+    );
+}
+
+#[test]
 fn an_idle_card_is_shown_while_any_agreed_step_uses_it_and_not_for_parked_ones() {
     let idle = "trips/van (last update unknown)";
     let c = Chat::new();
