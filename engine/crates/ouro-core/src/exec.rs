@@ -1934,7 +1934,7 @@ impl ToolContext {
     pub fn private_fix(&self) -> &'static str {
         let beside = self.session_id.ends_with(crate::waiting::BESIDE);
         if self.trust == Trust::Friend && !beside && self.subagent_depth == 0 {
-            "if they want something from there, leave it with `family_request` now: `step` is what to send them, `why` what it's for, `evidence` their exact words. A turn of yours that can open it starts soon, looks up what the owner has agreed to and writes to them itself, so leave that judgement to it. If the receipt says `answer_coming`, tell them in one short line that you're on it: ask them nothing and don't send them to the owner. Leave it once: if you're in a job, say in your result that it's left and they'll be answered, so it isn't left twice. For anything else, answer from this chat and its files"
+            "if they want something from there, leave it with `family_request` now: `step` is what to send them, `why` what it's for, `evidence` their exact words. A turn of yours that can open it starts soon and judges it, so leave that to it, and do what the receipt says. For anything else, answer from this chat and its files"
         } else {
             "answer from this chat and its files, or have the owner ask in their own chat"
         }

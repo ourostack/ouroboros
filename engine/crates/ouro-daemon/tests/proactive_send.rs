@@ -3190,29 +3190,25 @@ impl ModelExecutor for Reviewer {
 }
 
 impl World {
-    /// What `family_request` answers a turn of `session`.
+    /// What `family_request` answers a turn of `session`, whole: a turn's own report cuts a long
+    /// result short.
     fn family_request(&self, session: &str, trust: Trust, input: Value) -> Value {
         let mut req = TurnRequest::new(session, &format!("/tool family_request {input}"));
         req.trust = trust;
         req.inbound_key = Some(self.next_key("turn"));
         let report = self.daemon.run_turn(&req, &SyntheticModel).unwrap();
-        let said = report.text.strip_prefix("synthetic: tool result: ");
-        serde_json::from_str(said.unwrap_or_else(|| panic!("{report:?}"))).unwrap()
-    }
-
-    /// Request `id`, whole: a turn's own report cuts a long result short.
-    fn request_as_family_reads_it(&self, id: &str) -> Value {
-        let ask = format!("/tool family_request {}", json!({"id": id}));
-        let mut read = TurnRequest::new("cli:read", &ask);
-        read.trust = Trust::Family;
-        self.daemon.run_turn(&read, &SyntheticModel).unwrap();
+        assert!(report.text.contains("tool result: "), "{report:?}");
         let arc = self.daemon.arc_store().unwrap();
-        let saved = arc.session_history_blob("cli:read").unwrap().unwrap();
-        let saved: Value = serde_json::from_str(&saved).unwrap();
-        let blocks = saved.as_array().unwrap().iter();
-        let mut blocks = blocks.filter_map(|m| m["content"].as_array()).flatten();
+        let saved = arc.session_history_blob(session).unwrap().unwrap();
+        let saved: Vec<Value> = serde_json::from_str(&saved).unwrap();
+        let blocks = saved.iter().rev().filter_map(|m| m["content"].as_array());
+        let mut blocks = blocks.flatten();
         let shown = blocks.find(|b| b["type"] == "tool_result").unwrap();
         serde_json::from_str(shown["content"].as_str().unwrap()).unwrap()
+    }
+
+    fn request_as_family_reads_it(&self, id: &str) -> Value {
+        self.family_request("cli:read", Trust::Family, json!({"id": id}))
     }
 
     fn state_of_the_request(&self) -> String {
