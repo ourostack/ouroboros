@@ -1423,8 +1423,8 @@ impl SelfHealingScorecard {
 
     /// The scorecard as `ouro.self_healing.v1` JSON: every enabled sense under `senses` with its
     /// `ok` and finding `code` (`ok` null and why in `activity_error` when nothing was found but its
-    /// messages couldn't be read), and sense-imessage's `/health` under `imessage_probe` (`null`
-    /// when off).
+    /// messages couldn't be read, and null too when nobody could read whether it is paused), and
+    /// sense-imessage's `/health` under `imessage_probe` (`null` when off).
     pub fn to_json(&self) -> Value {
         let age = |since: Option<u64>| since.map(|ms| self.checked_at_ms.saturating_sub(ms));
         let runtime = &self.runtime;
@@ -1436,7 +1436,7 @@ impl SelfHealingScorecard {
                 entry["ok"] = json!((!v.ok()).then_some(false));
                 entry["activity_error"] = json!(why);
             }
-            if v.unknown {
+            if v.unknown || v.pause_unread {
                 entry["ok"] = Value::Null;
             }
             senses.insert(v.sense.clone(), entry);
@@ -3047,6 +3047,11 @@ mod tests {
             assert!(why.contains("deadline"), "{mail}");
         }
         assert_eq!(read()["mail"], json!({"ok": true, "code": null}));
+
+        let mut unread = live.clone();
+        unread["senses"]["paused"] = Value::Null;
+        let card = self_healing_scorecard(&daemon, Some(&unread)).to_json();
+        assert!(card["senses"]["mail"]["ok"].is_null(), "{card}");
     }
 
     #[test]
