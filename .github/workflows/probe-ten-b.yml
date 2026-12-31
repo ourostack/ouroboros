@@ -26,7 +26,7 @@ jobs:
         run: bash .github/scripts/fetch-desk.sh
       - run: |
           sudo mount -o remount,strictatime "$(findmnt -no TARGET -T "$PWD")"
-          find engine -exec touch -a -d '2020-01-01' {} +
+          git ls-files -z | xargs -0 touch -a -d '2020-01-01'
           touch -d '2021-01-01' "$RUNNER_TEMP/mark"
       - continue-on-error: true
         run: |
@@ -45,7 +45,6 @@ jobs:
               node tools/ouro-actions/ouro-actions-tools.mts check actions/mailbox.actions.mts actions/generated/mailbox-tools ;;
           esac
       - run: |
-          echo "@@reads ${{ matrix.lane }}"
-          find engine -type f -anewer "$RUNNER_TEMP/mark" -printf '%p\n' | sort > reads.txt; wc -l < reads.txt; head -400 reads.txt
-          echo "@@dirs"; find engine -type d -anewer "$RUNNER_TEMP/mark" | sort | head -100
-          echo "@@end"
+          git ls-files -z | xargs -0 -I{} find {} -maxdepth 0 -type f -anewer "$RUNNER_TEMP/mark" > "reads-${{ matrix.lane }}.txt"; wc -l reads-*.txt
+      - uses: actions/upload-artifact@v7
+        with: { name: "reads-${{ matrix.lane }}", path: "reads-*.txt", retention-days: 7 }
