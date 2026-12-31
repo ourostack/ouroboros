@@ -533,6 +533,18 @@ const SIGN_IN_CHECK: &str = "auth_status";
 /// end. A server that renews its own access tokens doesn't give their ends here.
 const SIGN_IN_ENDS_AT: &str = "signInEndsAt";
 
+/// Which of the tool's calls are kept to Family, in the form a server says it in [`NEEDS_FAMILY`].
+fn kept_to_family(tool: &Tool) -> Value {
+    if tool.name == "browser_run_code_unsafe" {
+        // This runs in the MCP server, outside the Own turn's sandbox (#5043).
+        return Value::Bool(true);
+    }
+    (tool.meta.as_ref())
+        .and_then(|meta| meta.get(NEEDS_FAMILY))
+        .cloned()
+        .unwrap_or_default()
+}
+
 impl ToolContract {
     fn of(tool: &Tool, require_approval: bool) -> Self {
         Self {
@@ -540,17 +552,24 @@ impl ToolContract {
             input_schema: normalize_input_schema(&tool.input_schema),
             repeatable: tool.read_only_hint() || tool.idempotent_hint(),
             needs_approval: classify_tool_effect(tool, require_approval).1,
-            needs_family: if tool.name == "browser_run_code_unsafe" {
-                // This runs in the MCP server, outside the Own turn's sandbox (#5043).
-                Value::Bool(true)
-            } else {
-                tool.meta
-                    .as_ref()
-                    .and_then(|meta| meta.get(NEEDS_FAMILY))
-                    .cloned()
-                    .unwrap_or_default()
-            },
+            needs_family: kept_to_family(tool),
         }
+    }
+
+    /// Says in `listed` which calls [`Self::below_family`] keeps to Family.
+    fn say_needs(&self, listed: ToolDescriptor) -> ToolDescriptor {
+        let names = match &self.needs_family {
+            Value::Null | Value::Bool(false) => return listed,
+            Value::Array(names) => names.iter().map(Value::as_str).collect::<Option<Vec<_>>>(),
+            _ => None,
+        };
+        let Some(names) = names else {
+            return listed.needing(Trust::Family);
+        };
+        names.iter().fold(listed, |listed, name| {
+            let name = name.replace('~', "~0").replace('/', "~1");
+            listed.needing_with(format!("/{name}"), Trust::Family)
+        })
     }
 
     /// Why a turn with `trust` may not make this `call` with `args`, when the server keeps it to
@@ -1676,11 +1695,11 @@ fn own_description(server: &str, tool: &Tool) -> String {
 }
 
 /// Who may call the tool, as [`ToolContext::needs_own`] and [`ToolContract::below_family`] decide it.
-fn trust_needed(tool: &Tool, needs_approval: bool) -> String {
+fn trust_needed(needs_family: &Value, needs_approval: bool) -> String {
     let own = "Needs Own or Family trust";
-    let mut needed = match tool.meta.as_ref().and_then(|meta| meta.get(NEEDS_FAMILY)) {
-        None | Some(Value::Null | Value::Bool(false)) => own.to_string(),
-        Some(Value::Array(names)) if names.iter().all(Value::is_string) => {
+    let mut needed = match needs_family {
+        Value::Null | Value::Bool(false) => own.to_string(),
+        Value::Array(names) if names.iter().all(Value::is_string) => {
             let names: Vec<_> = (names.iter().filter_map(Value::as_str))
                 .map(|name| format!("`{name}`"))
                 .collect();
@@ -1690,7 +1709,7 @@ fn trust_needed(tool: &Tool, needs_approval: bool) -> String {
                 format!("{own}, and Family trust with {}", names.join(" or "))
             }
         }
-        Some(_) => "Needs Family trust".to_string(),
+        _ => "Needs Family trust".to_string(),
     };
     if needs_approval {
         needed.push_str("; a call that waits for approval runs with its approver's trust");
@@ -1708,7 +1727,7 @@ fn tool_description(server: &str, tool: &Tool, needs_approval: bool) -> String {
     format!(
         "{ended} Runs through the configured `{server}` MCP server (`{}`). {}. All returned outputs are scrubbed through SecretRedactor. Prefer this over shell or fetch_url when interacting with capabilities owned by `{server}`.",
         tool.name,
-        trust_needed(tool, needs_approval)
+        trust_needed(&kept_to_family(tool), needs_approval)
     )
 }
 
@@ -3064,7 +3083,8 @@ impl ToolExecutor for McpClientTools {
                 .with_effect(effect, confirm)
                 .refusing_guests();
                 listed.in_chat = tool.only_records();
-                out.push(listed);
+                let contract = ToolContract::of(tool, slot.entry.require_approval);
+                out.push(contract.say_needs(listed));
             }
         }
         out
@@ -3101,7 +3121,13 @@ impl McpClientTools {
         limit: Option<Duration>,
     ) -> ToolOutcome {
         if let Err(why) = ctx.needs_own(&call.name) {
-            return ToolOutcome::error(why);
+            // Own trust would not be enough for a call its server keeps to Family.
+            let guard = self.lock_inner();
+            let kept = guard.routes.get(&call.name).and_then(|route| {
+                let contract = &route.contract;
+                contract.below_family(&call.name, &call.input, ctx.trust)
+            });
+            return ToolOutcome::error(kept.unwrap_or(why));
         }
         self.ensure_connected();
         let found = {
@@ -3488,10 +3514,10 @@ mod tests {
             json!({NEEDS_FAMILY: true}),
             json!({NEEDS_FAMILY: "family"}),
         ] {
-            let contract = ToolContract::of(
-                &tool(json!({"name": "browser_run_code_unsafe", "_meta": meta})),
-                false,
-            );
+            let restricted = tool(json!({"name": "browser_run_code_unsafe", "_meta": meta}));
+            let told = tool_description("browser", &restricted, false);
+            assert!(told.contains(" Needs Family trust. "), "{meta}: {told}");
+            let contract = ToolContract::of(&restricted, false);
             for args in [json!({}), json!({"code": null})] {
                 assert!(
                     contract

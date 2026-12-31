@@ -1363,7 +1363,7 @@ impl ToolExecutor for MemoryTools {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, finish a `step` of it, `link` it to the work that keeps it, `close` it, or `list` every open one with who has each step. If I've since sent them messages about a step, `step` first shows me those and leaves it open; call again to finish it."},
+                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, finish a `step` of it, `link` it to the work that keeps it, `close` it, or, where only Family reads, `list` every open one with who has each step. If I've since sent them messages about a step, `step` first shows me those and leaves it open; call again to finish it."},
                         "friend": {"type": "string", "description": "For `open`: who the promise is to; for `list`: only this person's. As a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence; optional with `words`."},
                         "words": {"type": "string", "description": "For `open`: what the person asked, copied exactly from a message they sent me."},
@@ -1380,6 +1380,8 @@ impl ToolExecutor for MemoryTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Own)
+            .needing_for("`list`", Trust::Family)
             .in_chat(),
         ]
     }
