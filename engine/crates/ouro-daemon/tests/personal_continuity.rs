@@ -101,6 +101,10 @@ impl Harness {
     }
 
     fn call(&self, name: &str, input: Value) -> Result<Value, String> {
+        self.call_in("imessage:chat-jordan", name, input)
+    }
+
+    fn call_in(&self, session: &str, name: &str, input: Value) -> Result<Value, String> {
         self.clock.advance(1_000);
         let outcome = self.tools.execute(
             &ToolCall {
@@ -110,7 +114,7 @@ impl Harness {
             },
             &ToolContext {
                 bundle_id: "continuity-agent".into(),
-                session_id: "imessage:chat-jordan".into(),
+                session_id: session.into(),
                 trust: Trust::Family,
                 approved: false,
                 subagent_depth: 0,
@@ -1002,6 +1006,154 @@ fn friend_context_leaves_promises_to_the_board_and_never_injects_notes() {
     for injected in ["preferences:", "notes:", "Jordan's week", "verbose profile"] {
         assert!(!ctx.contains(injected), "`{injected}` injected:\n{ctx}");
     }
+}
+
+#[test]
+fn only_the_session_that_made_a_promise_reads_its_private_link_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let hidden = "https://plans.example/s/[REDACTED:link-key]";
+    h.promise("Jordan", &format!("Update the plan at {link}"), None);
+    let recall = json!({"friend": "Jordan", "kinds": ["obligations"]});
+
+    let mine = h.ok("recall_memory", recall.clone());
+    assert!(mine.to_string().contains(link), "{mine}");
+    assert!(mine.get("hidden").is_none(), "{mine}");
+
+    let theirs = h.call_in("mcp:worker-3", "recall_memory", recall).unwrap();
+    let text = theirs.to_string();
+    assert!(text.contains(hidden) && !text.contains(link), "{theirs}");
+    let how = theirs["hidden"].as_str().unwrap();
+    assert!(how.contains("sessions --message"), "{how}");
+    assert!(how.contains("`hand_off` has a job run it"), "{how}");
+
+    // A note that quotes the link as it was shown holds no key.
+    let id = h.ok(
+        "track_promise",
+        json!({"action": "open", "friend": "Jordan",
+                                          "promise": format!("Check the budget at {link}")}),
+    )["id"]
+        .clone();
+    let close = json!({"action": "close", "id": id, "outcome": "moot",
+                       "note": format!("The budget is at {hidden}")});
+    h.call_in("mcp:worker-3", "track_promise", close).unwrap();
+    let mine = h.ok("recall_memory", json!({"query": "budget"}));
+    assert!(
+        mine["hits"][0]["title"].to_string().contains(link),
+        "{mine}"
+    );
+
+    // Another session's note is not the maker's to read whole.
+    let opened = json!({"action": "open", "friend": "Jordan", "promise": "Send Jordan the menu"});
+    let id = h.ok("track_promise", opened)["id"].clone();
+    let close = json!({"action": "close", "id": id, "outcome": "moot",
+                       "note": format!("They have the menu at {link}")});
+    h.call_in("mcp:worker-3", "track_promise", close).unwrap();
+    let seen = h.ok("recall_memory", json!({"query": "menu"})).to_string();
+    assert!(seen.contains(hidden) && !seen.contains(link), "{seen}");
+}
+
+#[test]
+fn a_chat_and_its_side_turn_read_each_others_promised_links_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    for (maker, reader, whole) in [
+        ("cli:orchard", "cli:orchard#side", true),
+        ("cli:orchard#side", "cli:orchard", true),
+        ("cli:orchard#side/sub-1", "cli:orchard", true),
+        ("cli:orchard#side", "cli:orchard2", false),
+        ("cli:orchard2", "cli:orchard", false),
+    ] {
+        let open = json!({"action": "open", "friend": "Jordan",
+                          "promise": format!("Update the plan at {link}")});
+        let id = h.call_in(maker, "track_promise", open).unwrap()["id"].clone();
+        let close = json!({"action": "close", "id": id, "outcome": "moot", "note": "over"});
+        let closed = h.call_in(reader, "track_promise", close).unwrap();
+        let shown = closed["promise"].as_str().unwrap();
+        assert_eq!(shown.contains(link), whole, "{maker} {reader}: {closed}");
+    }
+}
+
+#[test]
+fn a_promise_cut_to_length_keeps_no_part_of_a_key_that_would_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    // A promise is saved at up to 2,000 characters, and its title shown at up to 180.
+    let mut cut = 0;
+    for before in (110..185).chain(1_930..2_005).step_by(3) {
+        let lead = format!("plan{before} ");
+        let pad = "x".repeat(before - lead.len() - 1);
+        let promise = format!("{lead}{pad} {link} {}", "and more ".repeat(20));
+        let open = json!({"action": "open", "friend": "Jordan", "promise": promise});
+        let opened = h.ok("track_promise", open);
+        let id = opened["id"].as_str().unwrap();
+        let record = h.store.get_record("obligations", id).unwrap().unwrap();
+        let find = json!({"query": format!("plan{before}")});
+        let mine = h.ok("recall_memory", find.clone());
+        let theirs = h.call_in("mcp:worker-3", "recall_memory", find).unwrap();
+        assert!(mine["hit_count"].as_u64() > Some(0), "{mine}");
+        for kept in [&record.body, &mine["hits"]] {
+            // A long piece is still known for a key, so other sessions never see it.
+            let left = ouro_core::redact::hide_link_keys_in(kept).to_string();
+            assert!(!left.contains("/s/q"), "{before}: {left}");
+            cut += usize::from(left.contains("/s/..."));
+        }
+        assert!(!theirs.to_string().contains("/s/q"), "{before}: {theirs}");
+    }
+    assert!(cut > 0, "nothing was cut inside the link");
+}
+
+#[test]
+fn a_session_finishes_a_step_by_the_name_it_was_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let twin = "https://plans.example/s/m4Kd8WzQ1vRtY6hNcX0sLp3JbGf7UeAi2oBqT9kZ";
+    let payload = json!({"params": {
+        "conversation_id": "chat-jordan", "transport": "imessage",
+        "sender_external_id": "+15551234567",
+        "content_blocks": [{"kind": "text", "text": "fix the plan"}],
+    }});
+    let event = ouro_arc::InboundEvent {
+        transport: "imessage",
+        idempotency_key: "m1",
+        payload: &payload,
+    };
+    h.store.record_inbound(&event, NOW).unwrap();
+    let steps = [
+        format!("update {link}"),
+        format!("read {link}"),
+        format!("read {twin}"),
+    ];
+    let open = json!({"action": "open", "friend": "Jordan", "words": "fix the plan",
+                      "steps": steps});
+    let id = h.ok("track_promise", open)["id"].clone();
+    let step = |name: &str| json!({"action": "step", "id": id, "step": name, "note": "did it"});
+    let other = |name: &str| h.call_in("mcp:worker-3", "track_promise", step(name));
+
+    let refused = other("sing").unwrap_err();
+    let shown = "update https://plans.example/s/[REDACTED:link-key]";
+    assert!(
+        refused.contains(shown) && !refused.contains(link),
+        "{refused}"
+    );
+    assert!(refused.contains("obligations --show"), "{refused}");
+    assert_eq!(other(shown).unwrap()["left"], 2);
+    // Two steps read alike with their keys hidden, so neither is guessed.
+    let alike = "read https://plans.example/s/[REDACTED:link-key]";
+    let unsure = other(alike).unwrap_err();
+    assert!(unsure.contains("step_number"), "{unsure}");
+    let mut third = step(alike);
+    third["step_number"] = json!(3);
+    let last = h.call_in("mcp:worker-3", "track_promise", third).unwrap();
+    assert_eq!(last["left"], 1, "{last}");
 }
 
 #[test]

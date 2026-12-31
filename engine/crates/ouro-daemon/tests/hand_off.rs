@@ -4,7 +4,7 @@
 use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
-use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
+use ouro_arc::{ArcStore, KIND_HAND_OFFS, KIND_OBLIGATIONS, TASK_WATCHING};
 use ouro_core::{
     Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor, ModelRequest, Role, Trust,
 };
@@ -890,6 +890,50 @@ fn a_job_told_more_before_its_result_was_heard_hands_the_result_over_then() {
     let heard = serde_json::to_string(&last.messages).unwrap();
     assert!(heard.contains("until_now"), "{heard}");
     assert_eq!(heard.matches("Tram A it is.").count(), 1, "{heard}");
+}
+
+#[test]
+fn a_result_handed_to_a_chat_that_did_not_ask_shows_no_links_key() {
+    let result = format!("The plan: {LINK}");
+    let says = result.clone();
+    let w = world(model(move |_, _| Ok(say(&says))));
+    let inside = open(&w.root, &w.clock, &w.model);
+    let (clock, arc) = (Arc::clone(&w.clock), w.arc());
+    let chat = ScriptedModel::new(move |step, _| {
+        Ok(match step {
+            0 => call("off", "hand_off", comparison()),
+            1 => {
+                for _ in 0..3 {
+                    clock.advance(1_000);
+                    inside.1.tick();
+                }
+                let tasks = arc.list_scheduled_tasks().unwrap();
+                let job = tasks.iter().find(|t| t.id.starts_with("handoff-")).unwrap();
+                let kept = arc.get_record(KIND_HAND_OFFS, &job.id).unwrap().unwrap();
+                let mut body = kept.body;
+                body["asker"] = json!("cli:other");
+                arc.cas_update(KIND_HAND_OFFS, &job.id, kept.generation, &body)
+                    .unwrap();
+                let more = json!({"id": job.id, "say": "And tram C?"});
+                call("more", "hand_off", more)
+            }
+            _ => say("On it."),
+        })
+    });
+    let mut req = TurnRequest::new("cli", "Which tram?");
+    req.trust = Trust::Family;
+    w.daemon
+        .run_turn_arc(&req, Arc::clone(&chat) as Arc<dyn ModelExecutor>)
+        .unwrap();
+    let last = chat.requests().pop().unwrap();
+    let heard = serde_json::to_string(&last.messages).unwrap();
+    assert!(heard.contains("until_now"), "{heard}");
+    let shown = "The plan: https://plans.example/s/[REDACTED:link-key]";
+    assert!(heard.contains(shown) && !heard.contains(LINK), "{heard}");
+    let tasks = w.arc().list_scheduled_tasks().unwrap();
+    let job = tasks.iter().find(|t| t.id.starts_with("handoff-")).unwrap();
+    let kept = w.wrote(&job.id);
+    assert!(kept[0].as_str().unwrap().ends_with(&result), "{kept}");
 }
 
 #[test]

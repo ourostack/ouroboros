@@ -160,8 +160,9 @@ fn cut(name: &str) -> &str {
 }
 
 /// A name for a new row, made from a part's words. A word that isn't plain ASCII is left out whole,
-/// since half of one can't be read.
+/// since half of one can't be read, and so is a private link's key: anyone may read the card.
 fn name_from(words: &str, number: usize) -> String {
+    let words = ouro_core::redact::hide_link_keys(words).replace(ouro_core::redact::LINK_KEY, "");
     let plain = words.to_lowercase().replace(['\'', '’'], "");
     let mut name = String::new();
     for word in plain.split(|c: char| !c.is_alphanumeric()) {
@@ -511,6 +512,13 @@ impl Cards {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rows_name_holds_no_private_links_key() {
+        // Made up: it opens nothing.
+        let words = "Send https://plans.example/s/q7zt0vbx3nlrk9dywp2mhs5gftcj8uear4inob1xq";
+        assert_eq!(name_from(words, 1), "send-https-plans-example-s");
+    }
 
     #[test]
     fn explicit_links_use_the_live_desks_named_columns_and_never_guess_from_words() {

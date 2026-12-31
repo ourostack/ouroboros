@@ -1273,7 +1273,7 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
         Arc::clone(&clock) as Arc<dyn Clock>,
         Arc::new(ouro_core::redact::SecretRedactor::new()),
     );
-    let track = |input: serde_json::Value| {
+    let track_in = |session: &str, input: serde_json::Value| {
         let call = ouro_core::ToolCall {
             id: "c".into(),
             name: "track_promise".into(),
@@ -1281,7 +1281,7 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
         };
         let ctx = ouro_core::ToolContext {
             bundle_id: "agent".into(),
-            session_id: "imessage:x".into(),
+            session_id: session.into(),
             trust: ouro_core::Trust::Family,
             approved: false,
             subagent_depth: 0,
@@ -1291,6 +1291,7 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
         assert!(!out.is_error, "{}", out.content);
         serde_json::from_str::<serde_json::Value>(&out.content).unwrap()
     };
+    let track = |input: serde_json::Value| track_in("imessage:x", input);
     let model = Recording(Mutex::new(Vec::new()));
     let board = |chat: &str, friend: &str| {
         clock.advance(60_000);
@@ -1379,6 +1380,19 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
     assert!(board(OWNER_CHAT, "friend-owner").contains("not told"));
     close(&id, json!("not needed"));
     assert!(!board(OWNER_CHAT, "friend-owner").contains("not told"));
+
+    // Made up: it opens nothing. Another chat may be reading, so the link's key is hidden.
+    let id = open();
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    send("plan", OWNER_CHAT, link);
+    assert_eq!(
+        close(&id, json!("plan"))["you_sent"],
+        "https://plans.example/s/[REDACTED:link-key]"
+    );
+    // The chat that sent it reads it whole, though another made the promise.
+    let named = json!({"action": "close", "id": id, "outcome": "kept", "told": "plan"});
+    let sender = format!("imessage:{OWNER_CHAT}");
+    assert_eq!(track_in(&sender, named)["told"]["you_sent"], link);
 }
 
 #[test]
@@ -2054,6 +2068,41 @@ fn a_step_they_were_told_about_stays_open_until_that_is_compared() {
     send("all", OWNER_CHAT, told_all);
     assert_eq!(texts(&step(3)), [told_all]);
     assert_eq!(step(3)["status"], "kept");
+}
+
+#[test]
+fn comparing_a_step_shows_each_chat_only_its_own_working_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(bundle(dir.path()))
+        .unwrap()
+        .with_clock(clock.clone());
+    let words = "find a way to share photos";
+    inbound(&d, "ask", OWNER_CHAT, OWNER, None, words);
+    clock.advance(MIN);
+    let track = |session: &str, input| call(&d, session, "track_promise", input);
+    let opened = track(
+        "planner",
+        json!({"action":"open", "friend":"Pat", "words":words, "steps":["share photos"]}),
+    );
+    clock.advance(MIN);
+    // Made up: it opens nothing.
+    let link = "photos: https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    delivered(&d, "album", OWNER_CHAT, link);
+    let step = json!({"action":"step", "id":opened["id"], "step_number":1, "note":"sent"});
+
+    // The session that made the promise didn't send this.
+    let held = track("planner", step.clone());
+    assert_eq!(
+        held["you_told_them"][0]["text"],
+        "photos: https://plans.example/s/[REDACTED:link-key]"
+    );
+    assert!(held["hidden"].is_string(), "{held}");
+    // A side turn, which older versions started, answered in the chat that sent it.
+    for turn in ["", "#side"] {
+        let held = track(&format!("imessage:{OWNER_CHAT}{turn}"), step.clone());
+        assert_eq!(held["you_told_them"][0]["text"], link, "{turn}");
+    }
 }
 
 /// The agent may leave a held step open for good, so that reply has to give the rows too.

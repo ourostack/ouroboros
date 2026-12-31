@@ -516,7 +516,15 @@ fn say(store: &ArcStore, input: &Value, ctx: &ToolContext) -> Result<Value, Stri
             tried: false,
         });
         job.done = false;
-        Ok((next, result.map(|n| n.text)))
+        // Its links are for the chat that asked for it.
+        let result = result.map(|n| match job.asker == chat {
+            true => n.text,
+            false => {
+                job.keep_hidden(&n.text);
+                without_keys(&n.text)
+            }
+        });
+        Ok((next, result))
     })?;
     let mut told = json!({
         "told": id,
@@ -826,7 +834,7 @@ fn without_keys(text: &str) -> String {
 }
 
 const WHOLE_NOTE: &str = "\n(Where a link reads [REDACTED:link-key], its key lets anyone in; \
-    list_scheduled_tasks with the job's `id` shows this whole in `wrote`, read from the machine \
+    list_scheduled_tasks with the job's `id` shows the link whole in `wrote`, read from the machine \
     the job ran on. A guest's chat finds the job only on that machine.)";
 
 /// What job `id` wrote that its asker was shown with a link's key hidden, whole and oldest first.
