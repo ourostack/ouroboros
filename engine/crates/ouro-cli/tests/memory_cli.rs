@@ -1744,7 +1744,11 @@ fn a_link_the_agent_sent_is_listed_without_its_key_and_read_whole_by_its_command
     store.refuse_unconfirmed("send-3", now).unwrap();
     let receipt = json!({"delivered_at": now, "external_message_id": "x1"});
     store.record_receipt("send-1", &receipt, now).unwrap();
+    let answer = format!("I'll look.\n\n{link}");
+    store.list_answer("cli-1", "desk", &answer, now).unwrap();
     drop(store);
+    let steps = ["I'll look.", link].map(Message::assistant_text);
+    save_session(&root, "desk", &steps, JAN_2026);
     let mut turns = vec![Message::user_text("Where?")];
     turns.extend([link, &unsure, &refused].map(Message::assistant_text));
     save_session(&root, "a2a:sam-chat", &turns, JAN_2026);
@@ -1762,6 +1766,12 @@ fn a_link_the_agent_sent_is_listed_without_its_key_and_read_whole_by_its_command
     }
     let out = call(&["sessions", "--message", "send-1", "--bundle", b]);
     assert_eq!(out.stdout, link);
+
+    let (_, v) = call_json(&["sessions", "--show", "desk", "--bundle", b]);
+    let whole = v["data"]["messages"][1]["whole"].to_string();
+    assert!(whole.contains("sessions --message cli-1:answer"), "{v}");
+    let out = call(&["sessions", "--message", "cli-1:answer", "--bundle", b]);
+    assert_eq!(out.stdout, answer);
 }
 
 /// Sam's long message arrives over A2A while its opening is quoted in the turn context, as a

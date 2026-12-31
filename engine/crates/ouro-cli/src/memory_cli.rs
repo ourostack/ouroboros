@@ -1143,7 +1143,7 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
     let sent = store.and_then(|s| s.timeline(&span).ok());
     // The commands that print what a user turn holds: one turn can hold several messages, each on
     // lines of its own. Longest first, so a message that quotes a shorter one is not split.
-    let mut sent: Vec<(String, String, bool)> = sent
+    let mut sent: Vec<(String, String, MomentKind)> = sent
         .unwrap_or_default()
         .into_iter()
         .filter(|m| {
@@ -1154,6 +1154,7 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
                     | MomentKind::Sent
                     | MomentKind::Unconfirmed
                     | MomentKind::NotSent
+                    | MomentKind::Answered
             )
         })
         .map(|m| {
@@ -1163,8 +1164,7 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
                 _ => &m.text,
             };
             let text = redactor.redact_elsewhere(&neutralize_turn_context_tags(said));
-            let theirs = matches!(m.kind, MomentKind::Received | MomentKind::Handed);
-            (format!("\n{text}\n"), m.key, !theirs)
+            (format!("\n{text}\n"), m.key, m.kind)
         })
         .filter(|(text, ..)| !text.trim().is_empty())
         .collect();
@@ -1172,8 +1172,18 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
     let whole = |turn: &str, by_agent: bool| -> Vec<String> {
         let mut left = format!("\n{turn}\n");
         let mut found = Vec::new();
-        for (text, key, _) in sent.iter().filter(|(.., own)| *own == by_agent) {
-            if let Some(at) = left.find(text) {
+        for (text, key, kind) in &sent {
+            if *kind == MomentKind::Answered {
+                // An answer holds everything its turn said, and this is one step of it.
+                if by_agent && text.contains(turn.trim()) {
+                    found.push((left.len(), key));
+                }
+                continue;
+            }
+            let theirs = matches!(kind, MomentKind::Received | MomentKind::Handed);
+            if theirs != by_agent
+                && let Some(at) = left.find(text)
+            {
                 // Same length, so every place found still counts from the start of the turn.
                 left.replace_range(at + 1..at + text.len() - 1, &"\0".repeat(text.len() - 2));
                 found.push((at, key));
