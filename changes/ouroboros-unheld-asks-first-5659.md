@@ -1,0 +1,1 @@
+The now board and `track_promise` with `{"action":"list"}` show asks with a step nobody has first, before the ones that are covered. An ask whose card is gone or can't be read is never only counted, even when its step is just in words.
