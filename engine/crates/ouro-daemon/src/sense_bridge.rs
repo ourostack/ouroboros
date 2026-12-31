@@ -1530,6 +1530,7 @@ mod observation_tests {
             text: "hello".into(),
             at_ms: None,
             confirmed: true,
+            session: None,
         });
         assert!(observe_answer(&req, &report));
         for status in ["cancelled", "awaiting_approval", "timed_out"] {

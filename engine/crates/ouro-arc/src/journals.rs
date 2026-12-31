@@ -90,6 +90,7 @@ pub type ForwardedReminder = (String, String, Option<u64>);
 pub struct ReminderHandoffs {
     pub outcome: Option<ReminderRelay>,
     pub forwarded: Vec<ForwardedReminder>,
+    pub session: Option<String>,
 }
 
 impl ReminderHandoffs {
@@ -585,11 +586,23 @@ impl ArcStore {
         send: &str,
         start_before: Option<u64>,
     ) -> Result<()> {
+        self.forward_reminder_to(run, machine, send, start_before, None)
+    }
+
+    /// Only the receiving machine may know which transport serves this sense.
+    pub fn forward_reminder_to(
+        &self,
+        run: &str,
+        machine: &str,
+        send: &str,
+        start_before: Option<u64>,
+        session: Option<&str>,
+    ) -> Result<()> {
         self.transaction(|tx| {
             bind_relay(
                 tx,
                 run,
-                &json!({"machine":machine, "send":send, "start_before":start_before}),
+                &json!({"machine":machine, "send":send, "start_before":start_before,"session":session}),
             )
         })
     }
@@ -662,7 +675,7 @@ impl ArcStore {
                  AND coalesce(json_extract(j.receipt, '$.confirmed'), 1) != 0 \
                  AND json_extract(j.receipt, '$.attachment_error') IS NULL), \
                  json_extract(r.value, '$.machine'), json_extract(r.value, '$.send'), a.body, \
-                 json_extract(r.value, '$.start_before') \
+                 json_extract(r.value, '$.start_before'), json_extract(r.value, '$.session') \
                  FROM runtime_blobs b, json_each(b.body) r \
                  LEFT JOIN turn_attempts t ON t.inbound_key = json_extract(r.value, '$.relay') \
                  LEFT JOIN control_flags f ON f.name = 'relay-sent:' || json_extract(r.value, '$.relay') \
@@ -676,6 +689,9 @@ impl ArcStore {
             let mut result = ReminderHandoffs::default();
             while let Some(row) = rows.next()? {
                 if let Some(machine) = row.get::<_, Option<String>>(2)? {
+                    if let Some(session) = row.get::<_, Option<String>>(6)? {
+                        result.session = Some(session);
+                    }
                     if let Some(answer) = row.get::<_, Option<String>>(4)? {
                         result.include(serde_json::from_str(&answer)?);
                     } else {

@@ -541,6 +541,7 @@ mod tests {
             text: "on it".into(),
             at_ms: Some(1_798_113_600_123),
             confirmed: true,
+            session: None,
         }
     }
 

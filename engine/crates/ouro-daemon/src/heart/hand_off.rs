@@ -78,6 +78,8 @@ pub(crate) struct HandOff {
     /// How its last turn ended, until the asker has been told.
     #[serde(skip_serializing_if = "Option::is_none")]
     ended: Option<Ended>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    reports: std::collections::BTreeMap<String, u64>,
     /// What the asker hasn't been told yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     news: Option<News>,
@@ -329,8 +331,12 @@ fn update<T>(
             return Ok(Err(missing()));
         };
         let mut job: HandOff = serde_json::from_value(rec.body)?;
+        let was_ended = job.ended.is_some();
         let done = change(&mut job, &serde_json::from_value(task.body)?);
         if done.is_ok() {
+            if !was_ended && job.ended.is_some() {
+                job.reports = super::obligations::carry::finished_reports(tx, &job.job)?;
+            }
             let body = serde_json::to_value(&job)?;
             tx.cas_update(KIND_HAND_OFFS, id, rec.generation, &body)?;
         }
@@ -945,6 +951,7 @@ fn step(
             task.next_run_ms = Some(now_ms.max(after_last));
             (job.began_ms, job.moved_ms) = (now_ms.max(1), now_ms);
             (job.quiet, job.stuck, job.ended) = (false, None, None);
+            job.reports.clear();
         }
         TASK_WATCHING => {}
         _ if job.question.is_some() => {
@@ -1003,7 +1010,7 @@ fn save(arc: &ArcStore, rows: &[&Row], wake: Option<&ScheduledTask>) -> ouro_arc
         if let Some(wake) = wake {
             if is_ending(wake) {
                 for row in rows {
-                    super::obligations::carry::bind_reminder(tx, wake, &row.job.job)?;
+                    super::obligations::carry::bind_reminder(tx, wake, &row.job.reports)?;
                 }
             }
             tx.put_record(KIND_SCHEDULED_TASKS, &wake.id, &serde_json::to_value(wake)?)?;

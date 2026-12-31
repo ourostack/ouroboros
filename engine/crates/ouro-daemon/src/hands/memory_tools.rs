@@ -1055,6 +1055,16 @@ impl MemoryTools {
         };
         let named = named.map_err(|e| e.to_string())?;
         let named = named.into_iter().find(|m| since(m) && theirs(m));
+        if let Some(message) = &named
+            && self
+                .store
+                .get_side_effect(&message.key)
+                .map_err(|e| e.to_string())?
+                .and_then(|row| row.receipt)
+                .is_some_and(|receipt| !crate::Delivered::confirmed_receipt(&receipt))
+        {
+            return Err("This result needs its own receipt. Delivery was not confirmed. Check the chat before recording `told`; do not send the message again.".into());
+        }
         let name = &person.name;
         let read = "read the two together: if it doesn't tell them, tell them now, then `close` \
                     this again with that message as `told`";

@@ -558,6 +558,8 @@ pub struct Delivered {
     pub at_ms: Option<u64>,
     /// An unconfirmed send still prevents a duplicate, but cannot settle a report.
     pub confirmed: bool,
+    /// The destination recorded by the machine that actually sent it.
+    pub session: Option<String>,
 }
 
 impl Delivered {
@@ -592,6 +594,7 @@ impl Delivered {
                 .to_string(),
             at_ms: receipt["delivered_at"].as_u64(),
             confirmed: Self::confirmed_receipt(receipt),
+            session: receipt["session"].as_str().map(str::to_owned),
         })
     }
 

@@ -1540,16 +1540,19 @@ impl Copies {
         up.flat_map(on).collect()
     }
 
-    pub(crate) fn handling(&self, steps: &std::collections::BTreeSet<String>) -> bool {
+    pub(crate) fn handoffs(&self) -> Vec<(String, String)> {
         let now = self.clock.now_ms();
-        lock(&self.state).peers.values().any(|peer| {
-            peer.alive(now)
-                && peer
-                    .note
+        lock(&self.state)
+            .peers
+            .values()
+            .filter(|peer| peer.alive(now))
+            .flat_map(|peer| {
+                peer.note
                     .handoff_steps
                     .iter()
-                    .any(|key| steps.contains(key))
-        })
+                    .map(|key| (peer.note.name.clone(), key.clone()))
+            })
+            .collect()
     }
 
     pub(crate) fn session_running(&self, session: &str) -> bool {
@@ -2611,6 +2614,9 @@ fn a_job_waiting_for_an_answer_is_covered_only_while_its_home_is_live() {
     );
     job.status = ouro_arc::TASK_WATCHING.into();
     peer.store.create_scheduled_task(&job).unwrap();
+    here.store.put_record(ouro_arc::KIND_OBLIGATIONS, "paper", &json!({
+        "status":"asked","words":"Print it","origin":{"friendId":"pat"},"steps":[{"step":"print"}]
+    })).unwrap();
     peer.store
         .put_record(
             ouro_arc::KIND_HAND_OFFS,
@@ -2624,7 +2630,29 @@ fn a_job_waiting_for_an_answer_is_covered_only_while_its_home_is_live() {
         lock(&here.state)
             .peers
             .insert("studio".into(), Peer::new(note, now, None));
-        here.handling(&std::collections::BTreeSet::from(["paper#1".into()]))
+        let steering =
+            crate::proprioception::steering::Steering::new(Default::default(), Default::default());
+        let view = crate::proprioception::now_board::View {
+            arc: &here.store,
+            bundle_root: &here.place.bundle,
+            steering: &steering,
+            session: "cli:reader",
+            friend_id: None,
+            whole: true,
+            copies: Some(&here),
+            hours: 3,
+        };
+        let board = view.board(now, None);
+        let linked = board.asked[0].left[0]
+            .by
+            .iter()
+            .any(|by| by == "job on studio");
+        assert_eq!(
+            linked,
+            here.handoffs()
+                .contains(&("studio".into(), "paper#1".into()))
+        );
+        linked
     };
     assert!(hearing(false));
     assert!(!hearing(true));

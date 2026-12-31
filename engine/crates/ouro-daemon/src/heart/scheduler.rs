@@ -1357,7 +1357,8 @@ impl BackgroundScheduler {
         if !reclaimed && saved.is_none() {
             return Ok(false);
         }
-        let Some(relay) = arc.reminder_handoffs(&run)?.outcome else {
+        let handoffs = arc.reminder_handoffs(&run)?;
+        let Some(relay) = handoffs.outcome else {
             return Ok(false);
         };
         // Recovery can release an old sender after the hand-off receipt was saved.
@@ -1398,7 +1399,9 @@ impl BackgroundScheduler {
             receipt.summary = truncate_summary(&format!("Not delivered: {diagnostic}"));
         }
         {
-            let to = self.report_chat(sense, chat);
+            let to = handoffs
+                .session
+                .unwrap_or_else(|| self.report_chat(sense, chat));
             let _publication = super::obligations::carry::publication_lock()?;
             if !arc.finish_handed_reminder_with(claim, &receipt, |tx| {
                 super::obligations::carry::settle_report(
@@ -1748,9 +1751,19 @@ impl BackgroundScheduler {
         if hand_off::is_ending(&claimed.task)
             && let (
                 Some((sense, conv)),
-                Some(verdict @ (ReminderVerdict::Delivered | ReminderVerdict::Rested(_))),
+                Some(
+                    verdict @ (ReminderVerdict::Delivered
+                    | ReminderVerdict::Rested(_)
+                    | ReminderVerdict::Handed),
+                ),
             ) = (&target, &verdict)
+            && (!handed || delivered.iter().any(|d| there(d) && !d.confirmed))
         {
+            let to = delivered
+                .iter()
+                .filter(|d| there(d))
+                .find_map(|d| d.session.clone())
+                .unwrap_or_else(|| self.report_chat(sense, conv));
             let told = match verdict {
                 ReminderVerdict::Rested(_) => Some("not needed"),
                 _ => delivered.iter().filter(|d| there(d)).try_fold(
@@ -1761,12 +1774,8 @@ impl BackgroundScheduler {
                     },
                 ),
             };
-            if let Err(e) = super::obligations::carry::reminder_told(
-                arc,
-                &claimed.task,
-                &self.report_chat(sense, conv),
-                told,
-            ) {
+            if let Err(e) = super::obligations::carry::reminder_told(arc, &claimed.task, &to, told)
+            {
                 report.errors.push(e.to_string());
             }
         }
