@@ -30,6 +30,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 // 15 min: coordinating session for #2979 12-22, the issue's unnamed N, long enough for a
@@ -40,14 +41,14 @@ pub(crate) const QUIET_MS: u64 = 15 * 60 * 1000;
 pub(crate) const FALLBACK_MS: u64 = 24 * 60 * 60 * 1000;
 // 1 min: coordinating session for #2979 12-22, fine next to the 15-minute window; guess, not
 // measured.
-const LOOK_EVERY: Duration = Duration::from_secs(60);
+pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(60);
 // 60 looks: coordinating session for #2979 12-22, one hour, after which launchd starts the job
 // again, which also updates v1's `ouro` hourly; derived from that hour.
 const LOOKS: u32 = 60;
 // 30 min: butler-sanctuary for #5583 12-31, the longest gap between tries of an install that keeps
 // failing. A release is about 26 MB, so two tries an hour are about 1.3 GB a day; guess, not
 // measured.
-const LONGEST_GAP_MS: u64 = 30 * 60 * 1000;
+pub(crate) const LONGEST_GAP_MS: u64 = 30 * 60 * 1000;
 // 1 h: butler-sanctuary for #5583 12-31, before a release put back because an agent was busy is
 // tried again, as when the job ran hourly; derived from that hour.
 const PUT_BACK_GAP_MS: u64 = 60 * 60 * 1000;
@@ -55,7 +56,7 @@ const PUT_BACK_GAP_MS: u64 = 60 * 60 * 1000;
 // that failed is tried again. A signed-in account has 5,000 points an hour and a query of ten
 // commits took 12 (measured 12-31), so 30 repeats of the one batch that fails are about 360, or
 // twice that when each is asked twice; derived from the issue.
-const ASK_AGAIN_MS: u64 = 2 * 60 * 1000;
+pub(crate) const ASK_AGAIN_MS: u64 = 2 * 60 * 1000;
 // 10 looks: butler-sanctuary for #5583 12-31, a release missing for ten minutes has been withdrawn,
 // and a shorter gap is one wrong answer, which must not start its 24 hours again; guess, not
 // measured.
@@ -1353,6 +1354,7 @@ pub(crate) fn read_state(home: Option<&Path>) -> State {
 }
 
 /// This Mac, with the install the job's own program is in.
+#[derive(Clone)]
 struct Mac {
     dir: PathBuf,
     /// The bundle of the agent whose daemon started the job, which may live outside
@@ -1649,6 +1651,80 @@ fn goes_on(host: &dyn Host, done: &Done, starter: Option<&Path>) -> bool {
         && agents.iter().any(|a| !host.stopped(a))
 }
 
+/// Keeps the job from ending under one of `ouro`'s own update passes, and a pass from starting once
+/// the job ends.
+#[derive(Default)]
+struct Passes {
+    running: bool,
+    ending: bool,
+}
+
+impl Passes {
+    fn begin(&mut self) -> bool {
+        // The first one is running from the moment the job starts it.
+        self.running |= !self.ending;
+        self.running
+    }
+
+    /// Whether the job may end now. No pass starts after this is asked.
+    fn over(&mut self) -> bool {
+        self.ending = true;
+        !self.running
+    }
+}
+
+/// `ouro`'s side of the job, in a thread of its own.
+struct OuroJob<L> {
+    home: PathBuf,
+    mac: Mac,
+    passes: Arc<Mutex<Passes>>,
+    log: L,
+}
+
+impl<L: Fn(&str)> crate::ouro_update::Job for OuroJob<L> {
+    fn now_ms(&self) -> u64 {
+        self.mac.now_ms()
+    }
+
+    fn pause(&self, time: Duration) {
+        self.mac.pause(time);
+    }
+
+    fn begin(&self) -> bool {
+        lock(&self.passes).begin()
+    }
+
+    fn pass(&self, again: bool) -> Option<crate::ouro_update::Kept> {
+        let run = if again {
+            crate::ouro_update::run_again
+        } else {
+            crate::ouro_update::run
+        };
+        let (agents, now) = (self.mac.agents(), self.mac.now_ms());
+        let did = run(&self.home, &agents, &launchd::system, now);
+        if let Some(did) = &did {
+            (self.log)(&format!("ouro: {}", did.says));
+        }
+        lock(&self.passes).running = false;
+        did
+    }
+
+    fn newer(&self) -> Result<(String, Option<updater::OuroRelease>), String> {
+        let installed = crate::ouro_update::installed(&self.home);
+        updater::newer_ouro(&installed.ok_or("no `ouro` version is selected here")?)
+    }
+
+    fn urgent(&self, base: &str, commit: &str) -> Result<bool, String> {
+        self.mac.priority(base, commit).map(|fix| fix.is_some())
+    }
+}
+
+fn lock(passes: &Mutex<Passes>) -> std::sync::MutexGuard<'_, Passes> {
+    passes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Runs the job until `ouro`'s own update pass is over too, so that neither holds up the other and
 /// the job never ends under that pass. After the first hour or install it ends as soon as the pass
 /// does, for launchd to start the build that is installed by then.
@@ -1692,20 +1768,25 @@ fn job(starter: Option<PathBuf>) -> Result<Done, String> {
             let _ = writeln!(stdout, "{now} {text}");
             let _ = stdout.flush();
         };
-        // It needs no lull and can take 45 minutes, in which a release may come out.
-        let (agents, now) = (mac.agents(), mac.now_ms());
+        // A pass needs no lull and can take 45 minutes, in which a release may come out.
+        let passes = Arc::new(Mutex::new(Passes::default()));
         let pass = crate::user_home_dir().map(|home| {
-            std::thread::spawn(move || {
-                let did = crate::ouro_update::run(&home, &agents, &launchd::system, now);
-                if let Some(did) = did {
-                    log(&format!("ouro: {did}"));
-                }
-            })
+            // Before the thread starts, so that the job can't end ahead of the first pass.
+            lock(&passes).running = true;
+            let ouro = OuroJob {
+                home,
+                mac: mac.clone(),
+                passes: Arc::clone(&passes),
+                log,
+            };
+            std::thread::spawn(move || crate::ouro_update::watch(&ouro))
         });
         let again = |done: &Done| goes_on(&mac, done, mac.starter.as_deref());
         let over = || {
-            pass.as_ref()
-                .is_none_or(std::thread::JoinHandle::is_finished)
+            lock(&passes).over()
+                || pass
+                    .as_ref()
+                    .is_none_or(std::thread::JoinHandle::is_finished)
         };
         let done = beside(&mac, &again, &over, &log);
         if !again(&done) {
@@ -1749,6 +1830,18 @@ mod tests {
     const NEWER: &str = "v2-alpha.49";
     const MIN: u64 = 60_000;
     const HOUR: u64 = 60 * MIN;
+
+    #[test]
+    fn the_job_ends_between_ouro_passes_and_never_under_one() {
+        let mut first = Passes {
+            running: true,
+            ending: false,
+        };
+        assert!(!first.over());
+        assert!(first.begin(), "the pass it was started for still runs");
+        first.running = false;
+        assert!(first.over() && !first.begin() && first.over());
+    }
 
     /// `tag` installed, and checked on the one agent.
     fn onto(tag: &str) -> Done {

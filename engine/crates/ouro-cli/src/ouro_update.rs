@@ -6,8 +6,9 @@
 //! ([`line`]) and changes nothing else.
 
 use crate::TOOL_NAME;
-use crate::auto_update::Agent;
+use crate::auto_update::{ASK_AGAIN_MS, Agent, LONGEST_GAP_MS, LOOK_EVERY};
 use crate::doctor_report::Line;
+use crate::updater::OuroRelease;
 use ouro_core::{Clock, SystemClock, ouro_cli};
 use ouro_daemon::heart::launchd;
 use serde::{Deserialize, Serialize};
@@ -196,15 +197,137 @@ fn kept(home: &Path) -> Option<Kept> {
     serde_json::from_str(&text).ok()
 }
 
-/// Runs `ouro`'s update pass when it is ouro-v2's to run, and says what it did, for the job's log.
+/// The version of `ouro` that is installed, by the link its launcher follows.
+pub(crate) fn installed(home: &Path) -> Option<String> {
+    let version = std::fs::read_link(home.join(".ouro-cli/CurrentVersion")).ok()?;
+    Some(version.file_name()?.to_string_lossy().into_owned())
+}
+
+/// What the update job does for `ouro`; tests stand in a fake one.
+pub(crate) trait Job {
+    fn now_ms(&self) -> u64;
+    fn pause(&self, time: Duration);
+    /// Whether another pass may start. The job then lasts until that pass is over.
+    fn begin(&self) -> bool;
+    /// Runs a pass when it is ouro-v2's to run. `again` when this job has run one already.
+    fn pass(&self, again: bool) -> Option<Kept>;
+    /// The commit of the installed `ouro`, and the newest release after it.
+    fn newer(&self) -> Result<(String, Option<OuroRelease>), String>;
+    /// Whether a change after the commit `base`, up to `commit`, is a priority fix.
+    fn urgent(&self, base: &str, commit: &str) -> Result<bool, String>;
+}
+
+/// Whether a release is urgent, asked once for each pair of commits, and again every
+/// [`ASK_AGAIN_MS`] while the check fails.
+#[derive(Default)]
+struct Asked {
+    pair: (String, String),
+    urgent: Option<bool>,
+    again_ms: u64,
+}
+
+impl Asked {
+    fn urgent(&mut self, job: &dyn Job, base: String, commit: &str) -> bool {
+        let pair = (base, commit.to_owned());
+        if self.pair != pair || (self.urgent.is_none() && job.now_ms() >= self.again_ms) {
+            self.urgent = job.urgent(&pair.0, &pair.1).ok();
+            self.pair = pair;
+            self.again_ms = job.now_ms() + ASK_AGAIN_MS;
+        }
+        self.urgent == Some(true)
+    }
+}
+
+/// Runs a pass, then looks every minute for a reason to run another before launchd starts the job
+/// again: an urgent release, or a pass that failed. An ordinary release waits for the next job.
+pub(crate) fn watch(job: &dyn Job) {
+    let first_gap = u64::try_from(LOOK_EVERY.as_millis()).unwrap_or(LONGEST_GAP_MS);
+    let mut asked = Asked::default();
+    // The newest release when a pass refused one. Only a priority fix after it is a reason to hurry.
+    let mut refused: Option<OuroRelease> = None;
+    // The urgent release the last pass was for.
+    let mut wanted: Option<String> = None;
+    let (mut gap, mut again) = (first_gap, false);
+    loop {
+        if !job.begin() {
+            return;
+        }
+        // Read first, so that a release which comes out during the pass is still looked at.
+        let newest = job.newer().ok().and_then(|(_, newest)| newest);
+        let Some(did) = job.pass(again).filter(|did| did.held.is_none()) else {
+            return;
+        };
+        again = true;
+        let refuses = match did.says.split(':').next() {
+            Some("pinned") => true,
+            // The sources can still list only an older release than the urgent one.
+            Some("rejected" | "rolled-back") => {
+                wanted.as_ref().is_none_or(|v| did.says.contains(v))
+            }
+            Some("updated") => {
+                refused = None;
+                false
+            }
+            _ => false,
+        };
+        if refuses {
+            refused = newest.or(refused);
+        }
+        let failed = !refuses && (!did.ok || did.says.starts_with("deferred:"));
+        let next_ms = job.now_ms() + gap;
+        gap = (gap * 2).min(LONGEST_GAP_MS);
+        loop {
+            job.pause(LOOK_EVERY);
+            let due = job.now_ms() >= next_ms;
+            if failed && due {
+                break;
+            }
+            let Ok((installed, Some(newest))) = job.newer() else {
+                continue;
+            };
+            let base = refused.as_ref().map_or(installed, |r| r.commit.clone());
+            if base == newest.commit || !asked.urgent(job, base, &newest.commit) {
+                continue;
+            }
+            if wanted.as_ref() != Some(&newest.version) {
+                wanted = Some(newest.version);
+                gap = first_gap;
+                break;
+            }
+            if due {
+                break;
+            }
+        }
+    }
+}
+
+/// Runs `ouro`'s update pass when it is ouro-v2's to run, and keeps what it did for doctor.
 /// `agents` are those the job's install starts.
 pub(crate) fn run(
     home: &Path,
     agents: &[Agent],
     launchctl: launchd::Runner<'_>,
     now_ms: u64,
-) -> Option<String> {
+) -> Option<Kept> {
     run_within(home, agents, launchctl, now_ms, PASS_ENDS_WITHIN)
+}
+
+/// [`run`] for a job that has run a pass already. Three slow passes in a row are red because they
+/// stand for three hours, so one repeated within the hour isn't counted again.
+pub(crate) fn run_again(
+    home: &Path,
+    agents: &[Agent],
+    launchctl: launchd::Runner<'_>,
+    now_ms: u64,
+) -> Option<Kept> {
+    let last = kept(home).unwrap_or_default();
+    let mut did = run(home, agents, launchctl, now_ms)?;
+    if did.unreachable > 0 || did.check_timeouts > 0 {
+        did.unreachable = did.unreachable.min(last.unreachable.max(1));
+        did.check_timeouts = did.check_timeouts.min(last.check_timeouts.max(1));
+        keep(home, &did);
+    }
+    Some(did)
 }
 
 fn run_within(
@@ -213,7 +336,7 @@ fn run_within(
     launchctl: launchd::Runner<'_>,
     now_ms: u64,
     time: Duration,
-) -> Option<String> {
+) -> Option<Kept> {
     let ouro = match keeper(home, agents, launchctl) {
         Keeper::Us(ouro) => ouro,
         Keeper::Held(agent) => {
@@ -225,7 +348,7 @@ fn run_within(
                 ..Kept::default()
             };
             keep(home, &kept);
-            return Some(kept.says);
+            return Some(kept);
         }
         Keeper::V1 | Keeper::NoOuro => return None,
     };
@@ -262,7 +385,7 @@ fn run_within(
         }
     }
     keep(home, &pass);
-    Some(pass.says)
+    Some(pass)
 }
 
 fn keep(home: &Path, kept: &Kept) {
@@ -390,6 +513,7 @@ fn red(fix: String) -> Line {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::cell::{Cell, RefCell};
     use std::os::unix::fs::PermissionsExt;
 
     /// A home with an `ouro` that runs `script` for `self-update`, and the given bundles.
@@ -435,7 +559,7 @@ mod tests {
             std::fs::read_to_string(self.path().join(".ouro-cli").join(file)).unwrap_or_default()
         }
         fn run(&self) -> Option<String> {
-            run(self.path(), &[], &no_job, 1_000)
+            run(self.path(), &[], &no_job, 1_000).map(|did| did.says)
         }
         fn red(&self) -> bool {
             !says(kept(self.path()).as_ref(), 0, 2_000).ok
@@ -499,7 +623,7 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             auto_update: false,
         };
         assert_eq!(
-            run(home.path(), &[elsewhere], &no_job, 1_000),
+            run(home.path(), &[elsewhere], &no_job, 1_000).map(|did| did.says),
             says_held("boss")
         );
         assert_eq!(home.read("version"), "");
@@ -585,6 +709,189 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         assert!(says(None, 1_000, 2_000).ok);
         let never = says(None, 1_000, 2_000 + STOPPED_AFTER_MS);
         assert!(!never.ok && never.fix.unwrap().contains("update --at-lull"));
+    }
+
+    /// A job on a Mac with `ouro` 1, for an hour. Each look finds what `newest` says at that
+    /// minute, and each pass ends as `ends` says.
+    struct Hour<'a> {
+        now: Cell<u64>,
+        newest: &'a dyn Fn(u64) -> Result<u64, String>,
+        ends: &'a dyn Fn(u64) -> &'static str,
+        /// The releases that add a priority fix.
+        fixes: &'a [u64],
+        installed: Cell<u64>,
+        passes: RefCell<Vec<u64>>,
+        asked: Cell<u32>,
+    }
+
+    impl Hour<'_> {
+        fn minute(&self) -> u64 {
+            self.now.get() / 60_000
+        }
+    }
+
+    impl Job for Hour<'_> {
+        fn now_ms(&self) -> u64 {
+            self.now.get()
+        }
+        fn pause(&self, time: Duration) {
+            self.now
+                .set(self.now.get() + u64::try_from(time.as_millis()).unwrap());
+            assert!(self.minute() < 200, "the job never ended");
+        }
+        fn begin(&self) -> bool {
+            self.minute() < 60
+        }
+        fn pass(&self, again: bool) -> Option<Kept> {
+            assert_eq!(again, !self.passes.borrow().is_empty());
+            self.passes.borrow_mut().push(self.minute());
+            let says = (self.ends)(self.minute());
+            if let Some(version) = says.strip_prefix("updated: v") {
+                self.installed.set(version.parse().unwrap());
+            }
+            let ok = ["updated", "current", "deferred", "pinned"];
+            Some(Kept {
+                ok: ok.iter().any(|kind| says.starts_with(kind)),
+                says: says.into(),
+                ..Kept::default()
+            })
+        }
+        fn newer(&self) -> Result<(String, Option<OuroRelease>), String> {
+            // The hour is over: something urgent ends the wait, so that `begin` can say so.
+            if self.minute() >= 60 {
+                return Ok(("0".into(), Some(release(self.minute() + 1_000))));
+            }
+            let newest = (self.newest)(self.minute())?;
+            let newer = (newest > self.installed.get()).then(|| release(newest));
+            Ok((self.installed.get().to_string(), newer))
+        }
+        fn urgent(&self, base: &str, commit: &str) -> Result<bool, String> {
+            if self.minute() >= 60 {
+                return Ok(true);
+            }
+            self.asked.set(self.asked.get() + 1);
+            let [base, commit] = [base, commit].map(|c| c.parse::<u64>().unwrap());
+            Ok(self
+                .fixes
+                .iter()
+                .any(|fix| (base + 1..=commit).contains(fix)))
+        }
+    }
+
+    fn release(n: u64) -> OuroRelease {
+        OuroRelease {
+            version: format!("v{n}"),
+            commit: n.to_string(),
+        }
+    }
+
+    /// The minutes at which an hour's job runs a pass, and how often it asks about priority.
+    fn hour(
+        newest: &dyn Fn(u64) -> Result<u64, String>,
+        ends: &dyn Fn(u64) -> &'static str,
+        fixes: &[u64],
+    ) -> (Vec<u64>, u32) {
+        let job = Hour {
+            now: Cell::new(0),
+            newest,
+            ends,
+            fixes,
+            installed: Cell::new(1),
+            passes: RefCell::default(),
+            asked: Cell::new(0),
+        };
+        watch(&job);
+        (job.passes.into_inner(), job.asked.get())
+    }
+
+    #[test]
+    fn an_urgent_ouro_release_starts_a_pass_within_a_minute_and_an_ordinary_one_waits() {
+        let out_at_20 = |minute| Ok(if minute < 20 { 1 } else { 2 });
+        let ends = |minute| {
+            if minute < 20 {
+                "current: v1"
+            } else {
+                "updated: v2"
+            }
+        };
+        assert_eq!(hour(&out_at_20, &ends, &[2]), (vec![0, 20], 1));
+        assert_eq!(hour(&out_at_20, &ends, &[]), (vec![0], 1));
+
+        // The tag is there before any source lists the release.
+        let late = |minute| match minute {
+            0..23 => "current: v1",
+            _ => "updated: v2",
+        };
+        assert_eq!(hour(&out_at_20, &late, &[2]).0, [0, 20, 21, 23]);
+    }
+
+    #[test]
+    fn a_failed_ouro_pass_is_repeated_in_minutes() {
+        let offline = |minute| {
+            if minute < 10 {
+                Err("offline".into())
+            } else {
+                Ok(1)
+            }
+        };
+        let ends = |minute| match minute {
+            0..10 => "unreachable: no source answered",
+            _ => "current: v1",
+        };
+        assert_eq!(hour(&offline, &ends, &[]).0, [0, 1, 3, 7, 15]);
+        // One that keeps failing doesn't download a release every minute.
+        let broken = |_| "install-failed: the disk is full";
+        assert_eq!(hour(&|_| Ok(2), &broken, &[]).0, [0, 1, 3, 7, 15, 31]);
+        let not_yet = |minute| match minute {
+            0 => "deferred: v2 is listed but its tarball is not served yet",
+            _ => "updated: v2",
+        };
+        assert_eq!(hour(&|_| Ok(2), &not_yet, &[]).0, [0, 1]);
+    }
+
+    #[test]
+    fn a_refused_ouro_release_waits_for_a_newer_fix() {
+        let refused = |_| "rejected: v2 failed its check";
+        assert_eq!(hour(&|_| Ok(2), &refused, &[2]).0, [0]);
+        // The urgent one is refused, and an ordinary one follows it.
+        let newest = |minute| {
+            Ok(match minute {
+                0..10 => 1,
+                10..30 => 2,
+                30..40 => 3,
+                _ => 4,
+            })
+        };
+        let ends = |minute| match minute {
+            0..10 => "current: v1",
+            10..40 => "rolled-back: v2 did not come up healthy",
+            _ => "updated: v4",
+        };
+        assert_eq!(hour(&newest, &ends, &[2]).0, [0, 10]);
+        assert_eq!(hour(&newest, &ends, &[2, 4]).0, [0, 10, 40]);
+        // The sources still list only an older release that was refused.
+        let behind = |minute| match minute {
+            0..10 => "current: v1",
+            10..12 => "rejected: v0 failed its check",
+            _ => "updated: v2",
+        };
+        assert_eq!(hour(&newest, &behind, &[2]).0[..4], [0, 10, 11, 13]);
+        assert_eq!(hour(&|_| Ok(2), &|_| "pinned: to v1", &[2]).0, [0]);
+    }
+
+    #[test]
+    fn repeats_within_the_hour_do_not_count_towards_the_three_hours() {
+        let offline = "echo 'self-update: unreachable: offline'; exit 1";
+        let home = Home::new(offline, &[v2(json!({}))]);
+        for _ in 0..2 {
+            home.run().unwrap();
+            for _ in 0..4 {
+                run_again(home.path(), &[], &no_job, 1_000).unwrap();
+            }
+            assert!(!home.red());
+        }
+        home.run().unwrap();
+        assert!(home.red());
     }
 
     #[test]

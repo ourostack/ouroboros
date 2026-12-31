@@ -1,0 +1,1 @@
+On a Mac where every agent runs on `ouro-v2`, a priority fix in `ouro` itself starts installing within about a minute of its release, where it could wait up to an hour. An `ouro` update that fails is tried again after a minute, then at growing gaps of up to 30 minutes.

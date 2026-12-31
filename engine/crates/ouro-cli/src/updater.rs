@@ -14,6 +14,7 @@ use ouro_core::{Clock, OsRng, SystemClock, random_hex};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -278,6 +279,18 @@ pub fn validate_repo(repo: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_commit(name: &str) -> bool {
+    name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A release by its `v2-*` tag, or by its commit, as for `ouro`'s own.
+fn validate_release(name: &str) -> Result<(), String> {
+    if is_commit(name) {
+        return Ok(());
+    }
+    validate_tag(name)
+}
+
 pub fn validate_tag(tag: &str) -> Result<(), String> {
     if tag.is_empty()
         || !tag.starts_with("v2-")
@@ -525,10 +538,20 @@ fn tag_list_url(repo: &str) -> String {
     format!("https://github.com/{repo}.git/git-upload-pack")
 }
 
-/// Asks git's protocol version 2 for the refs under `refs/tags/v2-`. The list without that prefix
+/// What `ouro-v2` releases' tags start with. The list without that prefix
 /// has every pull request in it: 606 KB against 12 KB (measured 2026-12-31), too much to read
 /// every minute.
-const LIST_V2_TAGS: &[u8] = b"0014command=ls-refs\n0001001dref-prefix refs/tags/v2-\n0000";
+const V2_TAGS: &str = "refs/tags/v2-";
+
+/// git's request, by protocol version 2, for the refs that start with any of `prefixes`.
+fn list_refs<'a>(prefixes: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
+    let mut request = String::from("0014command=ls-refs\n0001");
+    for prefix in prefixes {
+        let line = format!("ref-prefix {prefix}\n");
+        request += &format!("{:04x}{line}", line.len() + 4);
+    }
+    (request + "0000").into_bytes()
+}
 
 /// Why `gh` gave no answer.
 #[derive(Debug)]
@@ -659,7 +682,7 @@ impl HttpsReleaseTransport {
         let suffix = path.strip_prefix(&format!("/repos/{DEFAULT_REPO}"))?;
         if let Some(range) = suffix.strip_prefix("/compare/") {
             let (from, to) = range.split_once("...")?;
-            if from.len() != 40 || !from.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !is_commit(from) {
                 return None;
             }
             let tag = match to.split_once(PAGE) {
@@ -669,7 +692,7 @@ impl HttpsReleaseTransport {
                 }
                 None => to,
             };
-            validate_tag(tag).ok()?;
+            validate_release(tag).ok()?;
         } else if suffix != "/git/matching-refs/tags/v2-" {
             validate_tag(suffix.strip_prefix("/releases/tags/")?).ok()?;
         }
@@ -868,12 +891,12 @@ impl ReleaseTransport for HttpsReleaseTransport {
     }
 
     fn tag_list(&self, repo: &str) -> Result<Vec<u8>, String> {
-        self.ask_for_tags(&tag_list_url(repo))
+        self.ask_for_tags(&tag_list_url(repo), &list_refs([V2_TAGS]))
     }
 }
 
 impl HttpsReleaseTransport {
-    fn ask_for_tags(&self, url: &str) -> Result<Vec<u8>, String> {
+    fn ask_for_tags(&self, url: &str, request: &[u8]) -> Result<Vec<u8>, String> {
         self.validate_url(url)?;
         let resp = self
             .agent
@@ -882,7 +905,7 @@ impl HttpsReleaseTransport {
             .set("Git-Protocol", "version=2")
             .set("Content-Type", "application/x-git-upload-pack-request")
             .set("Accept", "application/x-git-upload-pack-result")
-            .send_bytes(LIST_V2_TAGS)
+            .send_bytes(request)
             .map_err(|e| format!("could not read the tags at `{url}`: {e}"))?;
         Self::read_capped(resp.into_reader(), MAX_API_BYTES)
     }
@@ -1723,6 +1746,73 @@ fn release_for(
     }
 }
 
+/// git's answer to [`list_refs`]. git ends it with `0000`, so one without that was cut short or is
+/// an error.
+fn whole_list(answer: &[u8]) -> Result<String, String> {
+    let list = String::from_utf8_lossy(answer);
+    if !list.ends_with("0000") {
+        return Err("GitHub's tag list was incomplete".into());
+    }
+    Ok(list.into_owned())
+}
+
+// 50 releases: butler-sanctuary for #5664 12-31, how far past the installed `ouro` a look sees.
+// About 11 came out an hour on 12-30, and a pass at least hourly installs the newest; asking by
+// name keeps the answer to a few KB, where all of its 3,700 tags are about 250; guess, not measured.
+const OURO_RELEASES_AHEAD: u64 = 50;
+
+/// A release of `ouro` itself, by its version and the commit it was built from.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OuroRelease {
+    pub version: String,
+    pub commit: String,
+}
+
+/// The tags of the `ouro` releases from `installed` on.
+fn ouro_tags(installed: &str) -> Result<Vec<String>, String> {
+    let numbered = installed
+        .rsplit_once('.')
+        .and_then(|(line, n)| Some((line, n.parse::<u64>().ok()?)));
+    let (line, n) = numbered.ok_or_else(|| format!("`ouro` {installed} has no release number"))?;
+    let last = n.saturating_add(OURO_RELEASES_AHEAD);
+    Ok((n..=last)
+        .map(|n| format!("refs/tags/v{line}.{n}"))
+        .collect())
+}
+
+/// The commit the `installed` `ouro` was built from, and the newest release after it, from git's
+/// answer about `tags` ([`ouro_tags`]).
+fn newer_ouro_in(answer: &[u8], tags: &[String]) -> Result<(String, Option<OuroRelease>), String> {
+    let list = whole_list(answer)?;
+    let commits: BTreeMap<&str, &str> = list
+        .lines()
+        .filter_map(|line| {
+            let (commit, tag) = line.split_once(' ')?;
+            Some((tag, commit.get(4..)?))
+        })
+        .collect();
+    let installed = tags.first().and_then(|tag| commits.get(tag.as_str()));
+    let installed = installed.ok_or("the installed `ouro` has no release tag")?;
+    let newest = tags.iter().skip(1).rev().find_map(|tag| {
+        Some(OuroRelease {
+            commit: (*commits.get(tag.as_str())?).to_owned(),
+            version: tag.strip_prefix("refs/tags/v")?.to_owned(),
+        })
+    });
+    Ok(((*installed).to_owned(), newest))
+}
+
+/// [`newer_ouro_in`] by the list every `git fetch` reads, so neither npm nor GitHub's API is asked.
+pub(crate) fn newer_ouro(installed: &str) -> Result<(String, Option<OuroRelease>), String> {
+    let tags = ouro_tags(installed)?;
+    let request = list_refs(tags.iter().map(String::as_str));
+    let transport = HttpsReleaseTransport::new(crate::cli_version());
+    newer_ouro_in(
+        &transport.ask_for_tags(&tag_list_url(DEFAULT_REPO), &request)?,
+        &tags,
+    )
+}
+
 /// The newest published `v2-*` release that `wanted` accepts, by the list every `git fetch` reads.
 /// GitHub gives anyone 60 API requests an hour per internet address, shared by every program behind
 /// it; this list and release files are outside that count and need no sign-in.
@@ -1731,12 +1821,7 @@ fn newest_tagged_release(
     repo: &str,
     wanted: impl Fn(&str) -> bool,
 ) -> Result<Option<ReleaseMeta>, String> {
-    let list = transport.tag_list(repo)?;
-    let list = String::from_utf8_lossy(&list);
-    // git ends the list with this, so one without it was cut short or is an error.
-    if !list.ends_with("0000") {
-        return Err("GitHub's tag list was incomplete".into());
-    }
+    let list = whole_list(&transport.tag_list(repo)?)?;
     let mut tags = newest_first(
         list.lines()
             .filter_map(|line| line.split_once(' ').map(|(_, name)| name)),
@@ -2583,34 +2668,43 @@ mod tests {
         for tag in ["v1-9.0.0", "v2-2.0.9", "v2-2.0.10"] {
             git(&["tag", tag]);
         }
+        for n in [9, 10, 12, 60] {
+            git(&["commit", "-q", "--allow-empty", "-m", "b"]);
+            git(&["tag", &format!("v0.1.0-alpha.{n}")]);
+        }
 
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}/git-upload-pack", server.server_addr());
         let served = repo.clone();
         let answers = std::thread::spawn(move || {
-            let mut req = server.recv().unwrap();
-            let protocol = req
-                .headers()
-                .iter()
-                .find(|h| h.field.equiv("Git-Protocol"))
-                .map(|h| h.value.to_string())
-                .unwrap_or_default();
-            let mut child = Command::new("git")
-                .args(["upload-pack", "--stateless-rpc"])
-                .arg(&served)
-                .env("GIT_PROTOCOL", protocol)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            std::io::copy(req.as_reader(), &mut child.stdin.take().unwrap()).unwrap();
-            let out = child.wait_with_output().unwrap();
-            req.respond(tiny_http::Response::from_data(out.stdout))
-                .unwrap();
+            for _ in 0..2 {
+                let mut req = server.recv().unwrap();
+                let protocol = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Git-Protocol"))
+                    .map(|h| h.value.to_string())
+                    .unwrap_or_default();
+                let mut child = Command::new("git")
+                    .args(["upload-pack", "--stateless-rpc"])
+                    .arg(&served)
+                    .env("GIT_PROTOCOL", protocol)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                std::io::copy(req.as_reader(), &mut child.stdin.take().unwrap()).unwrap();
+                let out = child.wait_with_output().unwrap();
+                req.respond(tiny_http::Response::from_data(out.stdout))
+                    .unwrap();
+            }
         });
         let mut transport = HttpsReleaseTransport::new("v2-2.0.9").with_github_token(None);
         transport.allow_http_in_tests = true;
-        let list = transport.ask_for_tags(&url).unwrap();
+        let list = transport.ask_for_tags(&url, &list_refs([V2_TAGS])).unwrap();
+        let tags = ouro_tags("0.1.0-alpha.9").unwrap();
+        let request = list_refs(tags.iter().map(String::as_str));
+        let ouro = transport.ask_for_tags(&url, &request).unwrap();
         answers.join().unwrap();
         assert!(!String::from_utf8_lossy(&list).contains("v1-"));
 
@@ -2623,6 +2717,27 @@ mod tests {
         };
         let found = newer_release(&github, Some("v2-2.0.9"), current_target().unwrap());
         assert_eq!(found, Ok(Some("v2-2.0.10".into())));
+
+        // `ouro`'s own releases, asked for by name: 60 is further ahead than a look sees.
+        let commit = |tag: &str| {
+            let out = Command::new("git")
+                .args(["rev-parse", tag])
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let newest = OuroRelease {
+            version: "0.1.0-alpha.12".into(),
+            commit: commit("v0.1.0-alpha.12"),
+        };
+        assert_eq!(
+            newer_ouro_in(&ouro, &tags),
+            Ok((commit("v0.1.0-alpha.9"), Some(newest)))
+        );
+        let untagged = ouro_tags("0.1.0-alpha.11").unwrap();
+        assert!(newer_ouro_in(&ouro, &untagged).is_err());
+        assert!(newer_ouro_in(&ouro[..90], &tags).is_err());
     }
 
     #[test]
