@@ -513,6 +513,56 @@ impl Cards {
         }
     }
 
+    /// What to correct on the cards after a decision, when their notice says a person asked for a part
+    /// that has no go now, or has one again. Whoever works from the card doesn't see the decision.
+    /// `before` says which parts could be worked on until now.
+    pub(crate) fn changed(
+        &mut self,
+        root: &Path,
+        body: &Value,
+        before: &dyn Fn(&str) -> bool,
+        taken: &HashSet<String>,
+    ) -> Vec<String> {
+        let agreed = agreed(body);
+        let mut notes = Vec::new();
+        for step in self.steps(root, body) {
+            let (was, is) = (before(&step.text), agreed(&step.text));
+            let linked = !body["steps"][step.number - 1]["keptBy"].is_null();
+            let Some(row) = step.row.filter(|_| was != is || (linked && !is)) else {
+                continue;
+            };
+            let Some((card, id)) = row.id.split_once('#') else {
+                continue;
+            };
+            let line = notice(id);
+            let noticed = self
+                .page(root, card)
+                .is_some_and(|p| p.open() && p.text.lines().any(|s| s.trim() == line));
+            if !noticed || matches!(&row.state, RowState::Recorded(state) if finished(state)) {
+                continue;
+            }
+            notes.push(if is {
+                format!(
+                    "{} has a go. If its card says otherwise, correct that through Desk",
+                    row.id
+                )
+            } else if taken.contains(&row.id) {
+                format!(
+                    "This ask has no go for {} now, but another open ask has that row too. Say on \
+                     its card, through Desk, which of them it is for",
+                    row.id
+                )
+            } else {
+                format!(
+                    "The card still says a person asked for {}, and there is no go for it now. Say \
+                     on the card, through Desk, that it is on hold, so nobody working from it goes on",
+                    row.id
+                )
+            });
+        }
+        notes
+    }
+
     /// Suggest only the missing parts, and only agreed ones: a row and its notice say a person asked
     /// for that work. Never overwrite a row's evidence, or copy what the person
     /// said: a new row's name comes from the agent's own words for that part.
