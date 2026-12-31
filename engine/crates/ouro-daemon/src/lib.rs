@@ -243,6 +243,10 @@ const HANDS_OFF_IN: [&str; 3] = ["imessage", "teams", "telegram"];
 /// Told in those chats.
 const HANDS_OFF: &str = "You're the one who talks here, and whatever they write next waits while you're busy. So here you look things up, write things down, answer and hand off. The tools that do the work (shell, files, sub-agents) are in a job's session, also when you used them here before. As soon as you know what they want done, start it with hand_off, tell them you're on it and end the turn: you're woken with the result. When they add or change something, tell the job with hand_off's `id` and `say`; cancel_scheduled_task stops it.";
 
+/// Told after [`HANDS_OFF`] in a Family turn, whose job can write the psyche. [`HANDS_OFF`] speaks
+/// only of what the person wants done, so agents said they couldn't change it there and left it.
+const HANDS_OFF_ITS_OWN: &str = "What you want changed in yourself goes the same way: hand off the edit to your psyche in the turn you see it's due, with the new text in `job` and that it's your own idea, and say it's changed once you're woken with that.";
+
 /// Whether the turn for `req` hands work off. `hand_off` needs a friend, so a turn with less trust
 /// keeps the few tools it has.
 fn hands_off(req: &TurnRequest) -> bool {
@@ -6092,6 +6096,9 @@ impl Daemon {
         }
         if hands_off(req) {
             lines.push(HANDS_OFF.into());
+            if req.trust == Trust::Family {
+                lines.push(HANDS_OFF_ITS_OWN.into());
+            }
         }
         match (
             req.sender_name
