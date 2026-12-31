@@ -996,15 +996,24 @@ impl BackgroundScheduler {
 
     /// The due tasks that let a person's turn get ready first. One that writes to someone keeps to
     /// its time.
-    fn held_back(&self, tasks: &[ScheduledTask], now_ms: u64) -> Vec<String> {
+    fn held_back(&self, arc: &ArcStore, now_ms: u64) -> ouro_arc::Result<Vec<String>> {
         if !self.person_first() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
+        let tasks = arc.list_scheduled_tasks()?;
         let held = tasks.iter().filter(|t| {
             t.enabled
                 && t.status == "active"
                 && reminder_target(t).is_none()
-                && (t.next_run_ms).is_some_and(|due| due <= now_ms && !late_enough(due, now_ms))
+                && t.next_run_ms.is_some_and(|due| {
+                    // A carry uses zero to name the same occurrence on every copy, not as its age.
+                    let since = if super::obligations::carry::is_carry(&t.id) {
+                        t.created_at_ms.unwrap_or(due)
+                    } else {
+                        due
+                    };
+                    due <= now_ms && !late_enough(since, now_ms)
+                })
         });
         let held: Vec<String> = held.map(|t| t.id.clone()).collect();
         if !held.is_empty() && !self.held_back.swap(true, Ordering::SeqCst) {
@@ -1013,7 +1022,7 @@ impl BackgroundScheduler {
                     .attr("tasks", held.len() as u64),
             );
         }
-        held
+        Ok(held)
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
@@ -1260,9 +1269,17 @@ impl BackgroundScheduler {
             }
             // Asked again before each run: the one before may have taken a while.
             let mut skipped_task_ids = seen_task_ids.clone();
-            let held = self.held_back(&tasks, now_ms);
+            let held = match copies
+                .map_or(Ok(()), |c| c.take_in_tasks())
+                .and_then(|()| self.held_back(arc, now_ms))
+            {
+                Ok(ids) => ids,
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    return;
+                }
+            };
             let left = copies.map_or(Ok(Vec::new()), |c| {
-                c.take_in_tasks()?;
                 c.tasks_to_leave_if(&held, |task| {
                     if seen_task_ids.contains(&task.id) {
                         return false;
