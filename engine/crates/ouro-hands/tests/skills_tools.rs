@@ -1,6 +1,6 @@
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
 use ouro_hands::skills::{
-    SkillRegistry, SkillTools, Source, load_bundle_skills_lenient, parse_legacy_skill,
+    Skill, SkillRegistry, SkillTools, Source, load_bundle_skills_lenient, parse_legacy_skill,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -217,4 +217,34 @@ fn parse_legacy_skill_extracts_clean_descriptions_without_markdown_noise_or_midw
             || long_sentence.body.contains(&format!("{before_ellipsis},")),
         "truncated mid-word: {before_ellipsis}"
     );
+}
+
+#[test]
+fn instructions_give_the_first_words_of_when_a_skill_is_for() {
+    let line = |description: &str| {
+        let text = format!("---\nname: s\ndescription: {description}\n---\nDo it.\n");
+        let skill = Skill::parse(&text, Source::Bundle).unwrap();
+        skill.prompt_line()
+    };
+    for (description, want) in [
+        ("Files receipts.", "Files receipts."),
+        (
+            "Use when asked to list, create, edit, remove, or install skills or Agent Plugins.",
+            "list, create, edit, remove, or install…",
+        ),
+        (
+            "Use before sending anything in a person's name, to anyone.",
+            "before sending anything in a person's name…",
+        ),
+        (
+            "Use when a deck is dull or cluttered. Not for documents.",
+            "a deck is dull or cluttered…",
+        ),
+        (
+            "Useful notes on how the orchard's water pumps are kept running.",
+            "Useful notes on how the orchard's water…",
+        ),
+    ] {
+        assert_eq!(line(description), format!("- s: {want}"));
+    }
 }
