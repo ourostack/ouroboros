@@ -2,4 +2,6 @@ Rollbacks and update recovery check the selected engine against the databases th
 
 Concurrent agent starts queue for compatibility checks within the existing database-opening wait budget rather than failing on brief contention. Completed checks explicitly release their lock even when a child inherited a duplicate handle.
 
-Previously released schema-7 engines, through v2-2.0.51, remain eligible for compatible rollback.
+Every release from before this check can still be gone back to.
+
+An update or a step back that meets an agent just opening its database waits up to 15 seconds for it, and if it still can't go on, it says to run the same command again. On Windows, an update still goes through while an agent runs the build from before the last one.

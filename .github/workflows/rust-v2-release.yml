@@ -125,6 +125,8 @@ jobs:
           for b in "${BINS[@]}"; do
             test -x "./target/release/$b"
           done
+          # Without it, no database is safe to open on this build, and nothing would say so (#5030).
+          test "$(LC_ALL=C grep -aoE $'\x1eouro-v2-schema:[0-9]{10}\x1e' "./target/release/ouro-v2" | wc -l)" -eq 1
           ./target/release/ouro-v2 --version | tee "$RUNNER_TEMP/version.txt"
           grep -qx "ouro-v2 v2-dryrun ($(git rev-parse HEAD))" "$RUNNER_TEMP/version.txt"
           ./target/release/ouro-v2 help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
@@ -446,6 +448,8 @@ jobs:
         run: |
           read -ra BINS < crates/ouro-core/release-binaries.txt
           BIN="target/$TARGET/release/ouro-v2${{ matrix.ext }}"
+          # Without it, no database is safe to open on this build, and nothing would say so (#5030).
+          test "$(LC_ALL=C grep -aoE $'\x1eouro-v2-schema:[0-9]{10}\x1e' "$BIN" | wc -l)" -eq 1
           # Only the Intel Mac binary built on Apple Silicon is non-native.
           if [[ "$PUBLISH" == true && "$TARGET:$RUNNER_ARCH" != x86_64-apple-darwin:ARM64 ]]; then
             "./$BIN" --version --json | jq -e \

@@ -3,7 +3,7 @@
 
 use crate::SCHEMA_VERSION;
 use crate::error::{ArcError, Result, io_err};
-use crate::store::{OpenPhase, OpenWait};
+use crate::store::{OpenPhase, OpenWait, SQLITE_BUSY_TIMEOUT};
 use ouro_core::private_files;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -15,9 +15,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-// #5030, 2026-12-30: all releases v2-2.0.0..51 predate tracking and use schema 7.
+// #5030, 2026-12-31: every release before tracking uses schema 7.
 // This is the upper bound for unregistered legacy databases, not a release schema.
 const LEGACY_SCHEMA: u32 = 7;
+/// #5030, Ouroboros, 2026-12-31: three times what an opening may take, so putting a failed build
+/// back outwaits daemons that open their databases meanwhile. A judgment, not a measurement.
+const REPLACE_WAIT: Duration = Duration::from_secs(3 * SQLITE_BUSY_TIMEOUT.as_secs());
 const PREFIX: &[u8] = b"\x1eouro-v2-schema:";
 static INSTALLATION: OnceLock<Installation> = OnceLock::new();
 
@@ -239,8 +242,8 @@ impl Installation {
 
     fn opening_schema(&self, database: &Path, schema: u32) -> Result<Guard> {
         let guard = self.lock()?;
-        let supported = supported_schema(&self.program)?
-            .ok_or_else(|| invalid("the installed engine's schema support is unknown; restart onto a verified compatible release"))?;
+        // The installer lets in an engine without a stamp only as a release of the legacy schema.
+        let supported = supported_schema(&self.program)?.unwrap_or(LEGACY_SCHEMA);
         if supported < schema {
             return Err(invalid(format!(
                 "this running engine would migrate to schema {schema}, but its replacement supports only {supported}; restart onto the installed engine before opening the database"
@@ -271,6 +274,18 @@ impl Installation {
     /// Before any installed or kept binary changes. Missing databases were removed by their
     /// owner; unreadable ones are not treated as missing or compatible.
     pub fn replacing(&self, supported: u32) -> Result<Guard> {
+        self.replacing_within(supported, REPLACE_WAIT)
+    }
+
+    fn replacing_within(&self, supported: u32, budget: Duration) -> Result<Guard> {
+        // Each try lets go of the lock, so a database that stays busy keeps no agent from opening.
+        OpenWait::new(budget).retry(|phase| {
+            *phase = OpenPhase::CompatibilityLock;
+            self.replacing_now(supported)
+        })
+    }
+
+    fn replacing_now(&self, supported: u32) -> Result<Guard> {
         let mut guard = self.lock()?;
         let installed = self
             .program
@@ -307,11 +322,18 @@ impl Installation {
             if !path.try_exists().map_err(|e| io_err(path, e))? {
                 continue;
             }
-            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|e| invalid(format!("cannot check {}: {e}; retry after database access is restored; nothing was replaced", path.display())))?;
-            conn.busy_timeout(Duration::ZERO)?;
-            let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))
-                .map_err(|e| invalid(format!("cannot check {}: {e}; retry after database access is restored; nothing was replaced", path.display())))?;
+            let read = || -> Result<i64> {
+                let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                conn.busy_timeout(Duration::ZERO)?;
+                Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+            };
+            let version = read().map_err(|e| {
+                if e.is_busy() {
+                    // As while its last user closes it.
+                    return ArcError::CompatibilityBusy;
+                }
+                invalid(format!("cannot check {}: {e}; retry after database access is restored; nothing was replaced", path.display()))
+            })?;
             let version = u32::try_from(version).map_err(|_| invalid(format!(
                 "{} has an invalid schema version; nothing was replaced; report this database error without downgrading or repairing its data",
                 path.display()
@@ -451,8 +473,17 @@ mod tests {
         let (dir, installation) = setup();
         let path = dir.path().join("ouro.db");
         let guard = installation.opening(&path).unwrap();
-        assert!(installation.replacing(SCHEMA_VERSION).is_err());
-        drop(guard);
+        assert!(matches!(
+            installation.replacing_within(SCHEMA_VERSION, Duration::ZERO),
+            Err(ArcError::CompatibilityBusy)
+        ));
+        std::thread::scope(|scope| {
+            let replacing = scope.spawn(|| installation.replacing(SCHEMA_VERSION).map(drop));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!replacing.is_finished(), "it waits for the opening to end");
+            drop(guard);
+            replacing.join().unwrap().unwrap();
+        });
         let guard = installation.replacing(SCHEMA_VERSION).unwrap();
         assert!(installation.opening(&path).is_err());
         drop(guard);
@@ -461,6 +492,39 @@ mod tests {
         let why = installation.opening(&path).err().unwrap().to_string();
         assert!(why.contains("restart onto the installed engine"), "{why}");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_replacement_waits_for_a_database_that_is_locked_and_never_calls_it_incompatible() {
+        let (dir, installation) = setup();
+        let path = dir.path().join("ouro.db");
+        drop(installation.opening(&path).unwrap());
+        let user = Connection::open(&path).unwrap();
+        user.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .unwrap();
+        user.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(matches!(
+            installation.replacing_within(SCHEMA_VERSION, Duration::ZERO),
+            Err(ArcError::CompatibilityBusy)
+        ));
+        std::thread::scope(|scope| {
+            let replacing = scope.spawn(|| installation.replacing(SCHEMA_VERSION).map(drop));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!replacing.is_finished(), "it waits for the database");
+            user.execute_batch("COMMIT").unwrap();
+            replacing.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn an_installed_release_without_a_stamp_opens_only_the_legacy_schema() {
+        let (dir, installation) = setup();
+        let path = dir.path().join("ouro.db");
+        std::fs::write(&installation.program, "a release from before the stamp").unwrap();
+        drop(installation.opening_schema(&path, LEGACY_SCHEMA).unwrap());
+        let newer = installation.opening_schema(&path, LEGACY_SCHEMA + 1);
+        let why = newer.err().unwrap().to_string();
+        assert!(why.contains("supports only 7"), "{why}");
     }
 
     #[cfg(unix)]
@@ -476,7 +540,6 @@ mod tests {
 
     #[test]
     fn compatibility_opening_waits_for_contention_without_creating_data_after_its_budget() {
-        use crate::store::SQLITE_BUSY_TIMEOUT;
         use std::sync::mpsc::{RecvTimeoutError, channel};
 
         let (dir, installation) = setup();
