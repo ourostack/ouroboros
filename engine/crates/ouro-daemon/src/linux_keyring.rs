@@ -429,6 +429,33 @@ esac
     }
 
     #[test]
+    fn the_vaults_key_takes_the_place_of_one_the_keyring_did_not_show_only_when_asked() {
+        for away in ["refuse", "locked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let kept = std::sync::Arc::new(keyring(dir.path()));
+            kept.set(SERVICE, ACCOUNT, "sk-newer").unwrap();
+            let away = dir.path().join(away);
+            std::fs::write(&away, "").unwrap();
+            let redactor = std::sync::Arc::new(ouro_core::redact::SecretRedactor::new());
+            let manager = crate::credentials::CredentialManager::new("ada", redactor)
+                .with_keychain(kept.clone())
+                .with_provider_vault(std::sync::Arc::new(|_: &str| {
+                    Ok(Some("sk-vault".to_string().into()))
+                }));
+            let take = |replace| manager.store_from_provider_vault("anthropic", replace);
+
+            let refused = take(false).unwrap_err().to_string();
+            assert!(refused.contains("--replace"), "{refused}");
+            assert!(sealed_files(dir.path()).is_empty());
+
+            take(true).unwrap();
+            std::fs::remove_file(&away).unwrap();
+            let found = kept.get(SERVICE, ACCOUNT, None).unwrap();
+            assert_eq!(found.as_deref(), Some("sk-vault"), "{}", away.display());
+        }
+    }
+
+    #[test]
     fn a_copy_put_back_never_replaces_a_key_the_keyring_did_not_show() {
         for away in ["refuse", "locked"] {
             let dir = tempfile::tempdir().unwrap();

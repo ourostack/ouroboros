@@ -284,10 +284,13 @@ describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
     expect(fs.existsSync(root)).toBe(true)
   })
 
-  it("doesn't ask for a Copilot key that its new vault can give", async () => {
+  it.each([
+    ["github-copilot", { githubToken: "gho_1", baseUrl: "b" }],
+    ["anthropic", ANSWERS.credentials],
+  ])("doesn't ask whether ouro-v2 can keep a %s key that its new vault can give", async (provider, credentials) => {
     const secret = path.join(home, "secret")
     fs.writeFileSync(secret, "Correct-horse-9\n")
-    const { done, deps } = run(["hatch", "--answers", answersFile({ ...ANSWERS, provider: "github-copilot", credentials: { githubToken: "gho_1", baseUrl: "b" } }), "--secret-file", secret, "--no-chat"], { platform: "linux", storeAuthCredentials: async () => undefined })
+    const { done, deps } = run(["hatch", "--answers", answersFile({ ...ANSWERS, provider, credentials }), "--secret-file", secret, "--no-chat"], { platform: "linux", storeAuthCredentials: async () => undefined })
     await done
     expect(deps.captureV2Command).not.toHaveBeenCalledWith(expect.arrayContaining(["--can-keep"]))
   })

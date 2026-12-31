@@ -1988,20 +1988,32 @@ impl CredentialManager {
             });
         };
         if !replace && ouro_vault::takes_api_key(provider) {
+            let (service, item) = (self.service_name(), Self::item_path(provider));
+            let unread = |detail: String| CredentialError::Backend {
+                backend: self.keychain.backend_name(),
+                detail: format!(
+                    "the key kept here can't be compared with the vault's (`--replace` takes the vault's without comparing): {detail}"
+                ),
+            };
             let here = self
                 .keychain
-                .get(&self.service_name(), &Self::item_path(provider))
-                .map_err(|detail| CredentialError::Backend {
-                    backend: self.keychain.backend_name(),
-                    detail: format!(
-                        "the key kept here can't be compared with the vault's (`--replace` takes the vault's without comparing): {detail}"
-                    ),
-                })?
-                .map(Zeroizing::new);
-            if here.is_some_and(|here| !here.trim().is_empty() && here.trim() != secret.trim()) {
-                return Err(CredentialError::Differs {
-                    provider: provider.into(),
-                });
+                .get(&service, &item)
+                .map_err(unread)?
+                .map(Zeroizing::new)
+                .filter(|here| !here.trim().is_empty());
+            match here {
+                Some(here) if here.trim() != secret.trim() => {
+                    return Err(CredentialError::Differs {
+                        provider: provider.into(),
+                    });
+                }
+                // A locked Linux keyring shows nothing, and may hold a newer key.
+                None if !self.keychain.surely_holds_none(&service, &item) => {
+                    return Err(unread(
+                        "the keyring is locked or didn't answer, so it may hold one".into(),
+                    ));
+                }
+                _ => {}
             }
         }
         let secret = self.with_kept_integration(provider, secret);

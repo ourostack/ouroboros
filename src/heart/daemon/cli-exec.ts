@@ -2788,8 +2788,8 @@ async function bringUpOnV2(agent: string, provider: AgentProvider, credentialKep
 async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, deps: OuroCliDeps): Promise<string> {
   const input = await resolveHatchOnV2(command, deps)
   const { agentName, provider } = input
-  // Copilot's key can be read from the agent's vault instead.
-  if (!input.vaultUnlockSecret || provider !== "github-copilot") {
+  // The key can be read from the agent's vault instead.
+  if (!input.vaultUnlockSecret) {
     const { refuseIfV2CannotKeepAKey } = await import("./v2-lifecycle")
     await refuseIfV2CannotKeepAKey(provider, deps)
   }
@@ -2812,7 +2812,7 @@ async function hatchWithGuide(deps: OuroCliDeps): Promise<string> {
   if (onV2 && !canAskPerson(deps)) {
     throw needsTerminal(`Hatching an agent asks questions, and there is no terminal to ask them in. Nothing was changed. Run ${ouroCommand(deps)} hatch in a terminal, or answer in a file: ${hatchAnswersHelp(deps)}`)
   }
-  // Where the person chose a plaintext unlock, Copilot's key can come from the vault though no other key can be kept.
+  // Where the person chose a plaintext unlock, the key can come from the vault though this machine can't keep one.
   if (onV2 && process.env.OURO_VAULT_UNLOCK_STORE?.trim() !== "plaintext-file") {
     const { refuseIfV2CannotKeepAKey } = await import("./v2-lifecycle")
     await refuseIfV2CannotKeepAKey("anthropic", deps)

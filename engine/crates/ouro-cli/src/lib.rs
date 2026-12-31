@@ -3931,7 +3931,7 @@ fn run_auth(
             let told = ToldDaemon::tell(root, provider);
             return auth_refused(
                 format!(
-                    "the credential for `{named}` may still be on this machine: {e}.{}",
+                    "the credential for `{named}` may still be on this machine: {e}.{unchecked}{}",
                     told.said
                 ),
                 "fix what that says and run this again, unless it says nothing is left".into(),
@@ -8166,6 +8166,17 @@ pub(crate) mod tests {
         assert!(
             problem.contains("`github-copilot --second` may still be on this machine")
                 && problem.contains("the keyring didn't answer"),
+            "{problem}"
+        );
+
+        let creds = keychain_only()
+            .with_keychain(Arc::new(WontDelete(ouro_daemon::MemoryKeychain::new())))
+            .with_provider_vault(Arc::new(|_: &str| Err("fixture refusal".into())));
+        let out = auth(&creds, dir.path(), &["anthropic", "--delete"], "");
+        let problem = out["error"]["problem"].as_str().unwrap();
+        assert!(problem.contains("the keyring didn't answer"), "{problem}");
+        assert!(
+            problem.contains("Couldn't check the agent's vault"),
             "{problem}"
         );
     }
