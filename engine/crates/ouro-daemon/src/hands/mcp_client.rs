@@ -573,14 +573,17 @@ impl ToolContract {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
+        let choices = restricted
+            .iter()
+            .map(|name| RestrictedArgument {
+                name,
+                omit: true,
+                null: true,
+            })
+            .collect();
         let schema = &self.input_schema;
-        let mut validator = SchemaValidator::new(schema);
-        for name in &restricted {
-            if !validator.permits_argument(schema, name, false, 0)
-                && !validator.permits_argument(schema, name, true, 0)
-            {
-                return FamilyRequirement::Always;
-            }
+        if !SchemaValidator::new(schema).permits_without_family(schema, choices, 0) {
+            return FamilyRequirement::Always;
         }
         FamilyRequirement::Arguments(restricted)
     }
@@ -1244,6 +1247,14 @@ fn validate_type(declared: &Value, value: &Value, path: &str, problems: &mut Vec
     }
 }
 
+/// An Own turn can omit a restricted argument or pass null, if allowed.
+#[derive(Clone, Copy)]
+struct RestrictedArgument<'a> {
+    name: &'a str,
+    omit: bool,
+    null: bool,
+}
+
 struct SchemaValidator<'a> {
     root: &'a Value,
     steps: usize,
@@ -1282,87 +1293,87 @@ impl<'a> SchemaValidator<'a> {
         );
     }
 
-    /// Can this object omit `name` (or supply null)? Check the same choice in
-    /// every conjunct: one can require the field and another can forbid null.
-    /// Other arguments are unknown, so a possible alternative is not a refusal.
-    fn permits_argument(
+    /// Carry the constraints shared by every alternative into each branch.
+    /// One branch must allow *all* restricted arguments to be omitted or null.
+    fn permits_without_family(
         &mut self,
-        schema: &Value,
-        name: &str,
-        present: bool,
+        schema: &'a Value,
+        mut choices: Vec<RestrictedArgument<'_>>,
         depth: usize,
     ) -> bool {
-        if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
-            return false;
-        }
-        self.steps += 1;
-        let Some(map) = schema.as_object() else {
-            return !matches!(schema, Value::Bool(false));
-        };
-        let fits = |object: &Value| {
-            object.is_object()
-                && if present {
-                    object.get(name).is_some_and(Value::is_null)
-                } else {
-                    object.get(name).is_none()
-                }
-        };
-        if map.get("const").is_some_and(|object| !fits(object))
-            || map
-                .get("enum")
-                .and_then(Value::as_array)
-                .is_some_and(|choices| !choices.iter().any(fits))
-        {
-            return false;
-        }
-        if let Some(reference) = map.get("$ref") {
-            let Some(target) = reference
-                .as_str()
-                .and_then(|r| resolve_local_ref(self.root, r))
-            else {
-                return false;
-            };
-            if !self.permits_argument(target, name, present, depth + 1) {
+        let mut pending = vec![(schema, depth)];
+        let mut alternatives = Vec::new();
+        let mut literals = Vec::new();
+        while let Some((rule, depth)) = pending.pop() {
+            if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
                 return false;
             }
-        }
-        if present {
-            if let Some(property) = map
-                .get("properties")
-                .and_then(|p| p.get(name))
-                .or_else(|| map.get("additionalProperties"))
-            {
-                let mut problems = Vec::new();
-                self.validate(property, &Value::Null, "$", depth + 1, &mut problems);
-                if !problems.is_empty() || self.aborted.is_some() {
+            self.steps += 1;
+            if matches!(rule, Value::Bool(false)) {
+                return false;
+            }
+            if let Some(reference) = rule.get("$ref") {
+                let Some(target) = reference
+                    .as_str()
+                    .and_then(|r| resolve_local_ref(self.root, r))
+                else {
+                    return false;
+                };
+                pending.push((target, depth + 1));
+            }
+            if let Some(all) = rule["allOf"].as_array() {
+                if all.len() + pending.len() > MAX_VALIDATION_STEPS - self.steps {
+                    return false;
+                }
+                pending.extend(all.iter().map(|part| (part, depth + 1)));
+            }
+            for either in ["anyOf", "oneOf"] {
+                if let Some(branches) = rule[either].as_array().filter(|a| !a.is_empty()) {
+                    alternatives.push((branches, depth + 1));
+                }
+            }
+            if let Some(value) = rule.get("const") {
+                literals.push(std::slice::from_ref(value));
+            }
+            if let Some(values) = rule["enum"].as_array() {
+                literals.push(values.as_slice());
+            }
+            for arg in &mut choices {
+                if rule["required"]
+                    .as_array()
+                    .is_some_and(|keys| keys.iter().any(|key| key == arg.name))
+                {
+                    arg.omit = false;
+                }
+                if arg.null
+                    && let Some(property) = rule["properties"]
+                        .get(arg.name)
+                        .or_else(|| rule.get("additionalProperties"))
+                {
+                    let mut problems = Vec::new();
+                    self.validate(property, &Value::Null, "$", depth + 1, &mut problems);
+                    // A failed null probe does not rule out omitting this argument.
+                    arg.null = self.aborted.take().is_none() && problems.is_empty();
+                }
+                if !arg.omit && !arg.null {
                     return false;
                 }
             }
-        } else if map
-            .get("required")
-            .and_then(Value::as_array)
-            .is_some_and(|keys| keys.iter().any(|key| key == name))
-        {
-            return false;
         }
-        if let Some(all) = map.get("allOf").and_then(Value::as_array)
-            && !all
-                .iter()
-                .all(|rule| self.permits_argument(rule, name, present, depth + 1))
-        {
-            return false;
-        }
-        for either in ["anyOf", "oneOf"] {
-            if let Some(branches) = map.get(either).and_then(Value::as_array)
-                && !branches.is_empty()
-                && !branches
+        let fits = |object: &Value| {
+            object.is_object()
+                && choices.iter().all(|arg| {
+                    object
+                        .get(arg.name)
+                        .map_or(arg.omit, |v| arg.null && v.is_null())
+                })
+        };
+        literals.into_iter().all(|values| values.iter().any(fits))
+            && alternatives.into_iter().all(|(branches, depth)| {
+                branches
                     .iter()
-                    .any(|rule| self.permits_argument(rule, name, present, depth + 1))
-            {
-                return false;
-            }
-        }
-        true
+                    .any(|branch| self.permits_without_family(branch, choices.clone(), depth))
+            })
     }
 
     fn validate(

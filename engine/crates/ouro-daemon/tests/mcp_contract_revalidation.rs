@@ -129,7 +129,16 @@ fn v2_tools(change: &str) -> Vec<Value> {
     if matches!(change, NEEDS_FAMILY | UNRESTRICTED_TWIN) {
         let by_id =
             json!({"type":"object","required":["id"],"properties":{"id":{"type":"string"}}});
+        let lookup = |keys: &[&str]| {
+            json!({
+                "type":"object",
+                "properties":{"id":{"type":"string"},"email":{"type":"string"},"alias":{"type":"string"}},
+                "anyOf":keys.iter().map(|key| json!({"required":[key]})).collect::<Vec<_>>()
+            })
+        };
         for (name, schema) in [
+            ("lookup", lookup(&["id", "email"])),
+            ("directory", lookup(&["id", "email", "alias"])),
             ("tickets", by_id.clone()),
             (
                 "bookings",
@@ -154,7 +163,12 @@ fn v2_tools(change: &str) -> Vec<Value> {
                 "annotations":{"readOnlyHint":true}
             });
             if change == NEEDS_FAMILY {
-                tool["_meta"] = json!({"ouro.bot/needs-family":["id"]});
+                let restricted = if matches!(name, "lookup" | "directory") {
+                    json!(["id", "email"])
+                } else {
+                    json!(["id"])
+                };
+                tool["_meta"] = json!({"ouro.bot/needs-family":restricted});
             }
             tools.push(tool);
         }
@@ -1125,7 +1139,7 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
         .find(|t| t.name == "find_tools")
         .unwrap()
         .description;
-    for name in ["tickets", "bookings", "rentals"] {
+    for name in ["tickets", "bookings", "rentals", "lookup"] {
         let names = ["a", "b"].map(|server| format!("mcp__{server}__{name}"));
         let [a, b] = &names;
         assert!(!listing.contains(a) && listing.contains(b));
@@ -1141,6 +1155,32 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
         assert!(!call_as(Trust::Own, &catalog, b, args.clone(), false).is_error);
         assert!(!call_as(Trust::Family, &catalog, a, args, false).is_error);
     }
+    let email = json!({"email":"sample@example.test"});
+    let unavailable = call_as(
+        Trust::Own,
+        &catalog,
+        "find_tools",
+        json!({"names":["mcp__a__lookup"]}),
+        false,
+    );
+    assert!(unavailable.is_error && unavailable.media.is_empty());
+    assert!(call_as(Trust::Own, &catalog, "mcp__a__lookup", email.clone(), false).is_error);
+    assert!(!call_as(Trust::Own, &catalog, "mcp__b__lookup", email.clone(), false).is_error);
+    assert!(!call_as(Trust::Family, &catalog, "mcp__a__lookup", email, false).is_error);
+    let directory = ["mcp__a__directory", "mcp__b__directory"];
+    assert!(directory.iter().all(|name| listing.contains(*name)));
+    assert_eq!(find(Trust::Own, json!({"need":"directory"})), directory);
+    assert_eq!(find(Trust::Own, json!({"names":directory})), directory);
+    assert!(
+        !call_as(
+            Trust::Own,
+            &catalog,
+            directory[0],
+            json!({"alias":"sample"}),
+            false
+        )
+        .is_error
+    );
     let invoices = ["mcp__a__invoices", "mcp__b__invoices"];
     assert_eq!(find(Trust::Own, json!({"need":"invoices"})), invoices);
     assert!(!call_as(Trust::Own, &catalog, invoices[0], json!({}), false).is_error);
