@@ -2021,6 +2021,17 @@ fn a_card_whose_job_waits_for_an_answer_is_not_called_idle() {
     let seen = texts.join("\n");
     // The boat's card alone.
     assert!(seen.contains("1 idle cards ("), "{seen}");
+    // It isn't a watch, so neither the board nor the list says when it last looked.
+    assert!(!seen.contains("watch state unknown"), "{seen}");
+    for input in [json!({}), json!({"id": id})] {
+        let (text, is_error) = w.tool(Trust::Family, "list_scheduled_tasks", &input);
+        assert!(!is_error, "{text}");
+        let list: Value = serde_json::from_str(&text).unwrap();
+        let task = &list["scheduled_tasks"][0];
+        assert_eq!(task["status"], TASK_WATCHING, "{text}");
+        assert_eq!(task["asks"], "Which year?", "{text}");
+        assert!(task.get("observation").is_none(), "{text}");
+    }
 }
 
 #[test]

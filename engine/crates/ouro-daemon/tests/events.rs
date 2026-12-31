@@ -925,6 +925,28 @@ fn a_late_event_wakes_only_monitors_set_before_the_relay_got_it() {
 
 #[test]
 fn a_monitor_that_expired_while_the_machine_slept_still_hears_its_event() {
+    use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Role};
+
+    #[derive(Default)]
+    struct Board(Mutex<String>);
+    impl ModelExecutor for Board {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            *self.0.lock().unwrap() = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::User)
+                .and_then(ouro_mind::prompt::turn_context_of)
+                .unwrap_or_default()
+                .to_string();
+            SyntheticModel.complete(req, cancel)
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let token = dir.path().join("events-token");
     std::fs::write(&token, "t").unwrap();
@@ -938,27 +960,86 @@ fn a_monitor_that_expired_while_the_machine_slept_still_hears_its_event() {
     let w = world(Some(
         json!({"enabled": true, "relay": url, "tokenFile": token}),
     ));
-    let watch = |pattern: &str| {
-        let input =
-            json!({"title": "t", "prompt": "p", "on_event": pattern, "expires_in_minutes": 60});
+    w.daemon
+        .arc_store()
+        .unwrap()
+        .set_machine("relay-machine")
+        .unwrap();
+    for name in ["match", "expire"] {
+        let card = w.daemon.bundle().root().join("desk/relay").join(name);
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::write(card.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+    }
+    let watch = |pattern: &str, card: &str| {
+        let input = json!({"title": "t",
+            "prompt": format!("Check relay/{card}."),
+            "on_event": pattern, "expires_in_minutes": 60});
         w.call("schedule_task", input).0["watch_id"]
             .as_str()
             .unwrap()
             .to_string()
     };
-    let (heard, unheard) = (watch("ping"), watch("push"));
+    let (heard, unheard) = (watch("ping", "match"), watch("push", "expire"));
+    let check = |expected: [(&str, bool); 2]| {
+        let before = [w.record(&heard), w.record(&unheard)];
+        let (brief, failed) = w.call("list_scheduled_tasks", json!({"include_completed":true}));
+        assert!(!failed, "{brief}");
+        let model = Board::default();
+        let mut req = TurnRequest::new("cli:reader", "What is watching?");
+        req.trust = Trust::Family;
+        w.daemon.run_turn(&req, &model).unwrap();
+        let board = model.0.into_inner().unwrap();
+        let idle = expected.iter().filter(|(_, covered)| !covered).count();
+        if idle == 0 {
+            assert!(!board.contains("idle cards ("), "{board}");
+        } else {
+            assert!(board.contains(&format!("{idle} idle cards (")), "{board}");
+        }
+        assert!(!board.contains("work on open cards is unknown"), "{board}");
+        for (i, id) in [&heard, &unheard].into_iter().enumerate() {
+            let (detail, failed) = w.call("list_scheduled_tasks", json!({"id":id}));
+            assert!(!failed, "{detail}");
+            let row = brief["scheduled_tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == *id)
+                .unwrap();
+            assert_eq!(
+                (
+                    row["status"].as_str().unwrap(),
+                    detail["scheduled_tasks"][0]["status"].as_str().unwrap(),
+                ),
+                (expected[i].0, expected[i].0),
+                "brief: {brief}\ndetail: {detail}\nboard: {board}",
+            );
+            assert_eq!(w.record(id), before[i]);
+        }
+    };
     let scan = || scan(&w.daemon, w.daemon.clock().now_ms()).fired;
+    check([("watching", true), ("watching", true)]);
     // It wakes two hours later, and scans before its first pull is back.
     w.clock.advance(2 * 60 * 60_000);
     assert!(scan().is_empty());
+    check([("watching", true), ("watching", true)]);
     let relay = Relay::of(&w.daemon).unwrap();
     pull(&w.daemon, &relay, 0).unwrap();
     assert_eq!(scan(), std::slice::from_ref(&heard));
     assert_eq!(w.record(&heard).wake.unwrap().reason, "matched");
+    check([("active", true), ("watching", true)]);
     // Once nothing more is waiting, the other one expires.
     pull(&w.daemon, &relay, 0).unwrap();
     assert_eq!(scan(), std::slice::from_ref(&unheard));
     assert_eq!(w.record(&unheard).wake.unwrap().reason, "expired");
+    check([("active", true), ("active", false)]);
+    let ran = BackgroundScheduler::new(
+        Arc::clone(&w.daemon),
+        Arc::new(SyntheticModel),
+        SchedulerConfig::default(),
+    )
+    .tick();
+    assert_eq!(ran.tasks_ran.len(), 2);
+    check([("completed", false), ("completed", false)]);
 }
 
 #[test]

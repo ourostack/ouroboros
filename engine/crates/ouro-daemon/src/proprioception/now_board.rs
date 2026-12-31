@@ -29,7 +29,7 @@ use ouro_arc::{
 use ouro_core::{Message, Role, Trust};
 use ouro_mind::now::{
     Elsewhere, FamilyAsk, Named, NowBoard, Problems, Rested, RestedThere, Sent, Silence, Since,
-    Working, gist,
+    WatchLine, Working, gist,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::host::Host;
@@ -577,15 +577,50 @@ impl View<'_> {
                     .paused_watches
                     .push((w.id.clone(), place(on, &w.what)));
             }
-            !w.paused && !w.held && w.expires_at_ms.is_none_or(|at| now_ms < at)
+            let unexpired = w.expires_at_ms.is_none_or(|at| now_ms < at);
+            if unexpired {
+                let held = if w.held && !w.paused { "held; " } else { "" };
+                board.watches.push(WatchLine {
+                    id: format!("{} on {on}", w.id),
+                    what: w.what.clone(),
+                    observation: format!("{held}{}", w.observation.words()),
+                });
+            }
+            !w.paused && !w.held && unexpired && !w.observation.stopped()
         });
-        if open.ids.is_empty() && !tasks.iter().any(|t| t.status == TASK_PAUSED) {
-            return Ok(BTreeSet::new());
-        }
         // A malformed row must not silently disappear and make a card look idle.
         let mut watches = HashMap::new();
         for r in self.arc.list(KIND_JOB_MONITORS)? {
             watches.insert(r.id, serde_json::from_value::<JobMonitor>(r.body)?);
+        }
+        let groups = ouro_hands::jobs::JobGroups::default();
+        let mut observations = HashMap::new();
+        for task in &mut tasks {
+            let Some(watch) = watches.get_mut(&task.id) else {
+                continue;
+            };
+            if monitors::kept_by(self.arc, task, watch).is_some() {
+                continue;
+            }
+            monitors::after_turn(task, watch, now_ms);
+            if watch.done || task.status == "cancelled" || !self.shown.task(self.arc, &task.id) {
+                continue;
+            }
+            let obs = monitors::Observation::here(self.arc, &groups, &task.id, watch, now_ms);
+            let prefix = match task.status.as_str() {
+                TASK_PAUSED => "",
+                "running" if watch.wake.is_some() => "wake running; ",
+                "active" if watch.wake.is_some() => "wake queued; ",
+                _ if paused => "held; ",
+                _ if obs.wake_due() => "wake due; ",
+                _ => "",
+            };
+            board.watches.push(WatchLine {
+                id: task.id.clone(),
+                what: task.prompt.clone(),
+                observation: format!("{prefix}{}", obs.words()),
+            });
+            observations.insert(task.id.clone(), obs);
         }
         tasks.retain(|t| {
             let ours = |m: &JobMonitor| !m.done && monitors::kept_by(self.arc, t, m).is_none();
@@ -596,8 +631,12 @@ impl View<'_> {
             {
                 board.paused_watches.push((t.id.clone(), t.prompt.clone()));
             }
-            let over =
-                |m: &JobMonitor| !ours(m) || monitors::deadline(m).is_some_and(|at| now_ms >= at);
+            let over = |m: &JobMonitor| {
+                let obs = observations.get(&t.id).copied().unwrap_or_default();
+                !ours(m)
+                    || obs.stopped()
+                    || monitors::deadline(m, obs).is_some_and(|at| now_ms >= at)
+            };
             monitors::live_on_board(t, watch, paused) && !watch.is_some_and(over) && !besides(t)
         });
         if open.ids.is_empty() {
