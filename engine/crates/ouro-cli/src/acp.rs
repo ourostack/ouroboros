@@ -693,8 +693,9 @@ mod tests {
     }
 
     /// Replies "Hel", "lo ", "there." in pieces. Told to `wait`, it writes "Working on it" and
-    /// then waits until the turn is cancelled, for longer than the editor would. Told to `fail`, it rejects the request. Told to
-    /// `look`, it says so and calls `read_balance`, then finds the provider down.
+    /// then waits until the turn is cancelled, for longer than the editor would. Told to `fail`,
+    /// it rejects the request. Told to `look`, it says so and calls `read_balance`, then finds
+    /// the provider down.
     struct Pieces;
 
     impl ModelExecutor for Pieces {
