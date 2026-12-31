@@ -32,6 +32,53 @@ const KEY_PREFIX: &str = "relay:";
 /// What a turn reads first of a handed message.
 pub const HEAD: &str = "[from your session ";
 
+/// What a turn reads first of what another session has for its chat ([`crate::host::Host::put_in_chat`]).
+pub const BROUGHT: &str = "[brought here by your session ";
+
+/// `text` from the session `from`, as the chat's turn reads it. The line is part of the message, so
+/// its words are never taken for a command or for a yes to an approval.
+pub(crate) fn brought(from: &str, text: &str) -> String {
+    format!(
+        "{BROUGHT}{from}, for this chat; the person here didn't write it and hasn't seen it. \
+         Decide here what to say to them, if anything.]\n{text}"
+    )
+}
+
+/// Whether `text` opens with what another session brought, below any heading of its own.
+pub fn is_brought(text: &str) -> bool {
+    let line = text
+        .lines()
+        .find(|line| !line.starts_with('[') || line.starts_with(BROUGHT));
+    line.is_some_and(|line| line.starts_with(BROUGHT))
+}
+
+/// Who asked for something and where, as `p` says it: its sender, chat and thread, without what
+/// they wrote.
+pub fn asked(p: &InboundParams) -> InboundParams {
+    const KEPT: [&str; 11] = [
+        "tenant_id",
+        "tenantId",
+        "is_group",
+        "participants",
+        "chat_name",
+        "peer",
+        "admitted",
+        "conversation_type",
+        "chat_type",
+        "member_id",
+        "reply_to",
+    ];
+    let kept = KEPT
+        .iter()
+        .filter_map(|k| Some((k.to_string(), p.transport_meta.get(k)?.clone())));
+    InboundParams {
+        content_blocks: Vec::new(),
+        attachments: Vec::new(),
+        transport_meta: Value::Object(kept.collect()),
+        ..p.clone()
+    }
+}
+
 /// How the id of a task starts that wakes the agent about a message it may have said already: one
 /// held by a reply that may not have arrived, or left out after that. What its session hands to
 /// a chat wakes nobody when it ends in doubt again, or every lost reply could bring another copy.

@@ -216,8 +216,10 @@ chat AS NOT MATERIALIZED (
   -- The stop belongs to this inbound, not to every message sharing its answerer.
   AND NOT EXISTS (SELECT 1 FROM side_effect_payloads p
                   WHERE p.idempotency_key = 'decisions:refusal_stop:' || i.idempotency_key)
-  -- What another of the agent's sessions handed the chat is neither owed nor an answer.
-  AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL
+  -- What another of the agent's sessions handed a turn to say as written, as older versions did,
+  -- is neither owed nor an answer. What one brought to the chat is owed like anything else there.
+  AND (json_type(i.payload, '$.params.transport_meta.relay') IS NULL
+       OR coalesce(json_extract(i.payload, '$.params.idempotency_key'), 'relay:') NOT LIKE 'relay:%')
 ),
 owed AS MATERIALIZED (
   SELECT c.seq, c.k, c.tr, c.conv, c.at, c.lost, c.last_error, c.machine_id
@@ -1082,8 +1084,10 @@ chat AS (
   -- The stop belongs to this inbound, not to every message sharing its answerer.
   AND NOT EXISTS (SELECT 1 FROM side_effect_payloads p
                   WHERE p.idempotency_key = 'decisions:refusal_stop:' || i.idempotency_key)
-  -- What another of the agent's sessions handed the chat is neither owed nor an answer.
-  AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL
+  -- What another of the agent's sessions handed a turn to say as written, as older versions did,
+  -- is neither owed nor an answer. What one brought to the chat is owed like anything else there.
+  AND (json_type(i.payload, '$.params.transport_meta.relay') IS NULL
+       OR coalesce(json_extract(i.payload, '$.params.idempotency_key'), 'relay:') NOT LIKE 'relay:%')
 ),
 answered AS (
   SELECT tr, conv, answerer, CASE WHEN substr(k, 1, 5) = 'owed:' THEN (

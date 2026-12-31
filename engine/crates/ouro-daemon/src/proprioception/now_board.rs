@@ -199,11 +199,6 @@ impl View<'_> {
                     asks: job.asks,
                     stopped: job.stopped,
                     refused: job.refused,
-                    told: match job.plain {
-                        crate::heart::hand_off::Plain::Owed => Some(false),
-                        crate::heart::hand_off::Plain::Sent => Some(true),
-                        crate::heart::hand_off::Plain::Unsure => None,
-                    },
                 })
                 .collect();
             let cards;

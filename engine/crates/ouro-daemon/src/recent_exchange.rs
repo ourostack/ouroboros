@@ -406,6 +406,7 @@ fn harness_wrote(text: &str) -> bool {
     .chain(&ouro_sense_host::host::CARRY_ON)
     .any(|start| text.starts_with(start))
         || ouro_sense_host::relay::holds_handed(text)
+        || ouro_sense_host::relay::is_brought(text)
         || ouro_core::waiting::is_line(text)
 }
 

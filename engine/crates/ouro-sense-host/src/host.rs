@@ -289,9 +289,15 @@ fn unread_files(p: &InboundParams) -> Vec<Arc<OnceLock<FileRead>>> {
 }
 
 impl Job {
-    /// Whether another of the agent's sessions handed it over (see [`relay`]).
+    /// Whether another of the agent's sessions handed it to a turn to say as written (see
+    /// [`relay`]).
     fn is_handed(&self) -> bool {
-        relay::is_relay(&self.params.transport_meta)
+        Handed::of(&self.params).is_some()
+    }
+
+    /// Whether another of the agent's sessions put it in this chat ([`Host::put_in_chat`]).
+    fn is_news(&self) -> bool {
+        relay::is_relay(&self.params.transport_meta) && !self.is_handed()
     }
 
     /// Whether it only brings what is in a file sent before (see [`Host::later`]).
@@ -328,7 +334,7 @@ impl Job {
     /// What its sender said: its words and the lines about its files. `None` when it is no
     /// message of theirs, or says nothing.
     fn said(&self) -> Option<Said> {
-        if self.is_handed() || owed::is_owed_replay(&self.key) {
+        if relay::is_relay(&self.params.transport_meta) || owed::is_owed_replay(&self.key) {
             return None;
         }
         let words = self.params.content_blocks.iter().filter_map(|b| match b {
@@ -565,6 +571,9 @@ struct Turn {
     /// The sender the turn answers, by external id.
     sender: String,
     session_id: String,
+    /// The trust its sender has here, and what it runs at: less when it opened with news from a
+    /// session trusted less. `None` until its sender is looked up.
+    trust: Option<(Trust, Trust)>,
     attempt: Option<u32>,
     started_ms: u64,
     /// Open while the turn's model loop runs.
@@ -676,6 +685,7 @@ impl Turn {
             conversation_id: p.conversation_id.clone(),
             sender: p.sender_external_id.clone(),
             session_id: session_of(ck, p),
+            trust: None,
             attempt: None,
             started_ms: now_ms,
             mailbox: None,
@@ -732,9 +742,12 @@ impl Turn {
     }
 
     /// Whether `job` comes from the person this turn answers, through the same sense, in the
-    /// same session. A handed message the turn may not read is no one's: it holds nothing up.
+    /// same session. A handed message the turn may not read is no one's: it holds nothing up. News
+    /// joins only a turn that runs at the trust it would get in one of its own.
     fn same_voice(&self, job: &Job, ck: &str) -> bool {
-        (job.steer.is_some() || !job.is_handed())
+        let trust = |(bound, effective)| Handed::trust_of(&job.params).min(bound) == effective;
+        (!job.is_news() || self.trust.is_none_or(trust))
+            && (job.steer.is_some() || !job.is_handed())
             && job.sense_id == self.sense_id
             && job.params.sender_external_id == self.sender
             && session_of(ck, &job.params) == self.session_id
@@ -854,7 +867,10 @@ impl Conv {
         let (mut rest, mut more) = (VecDeque::new(), Vec::new());
         let mut over = false;
         for job in &self.queue {
-            let theirs = self.turn.same_voice(job, ck) && !job.is_handed();
+            // News is part of a burst only when a turn that is run again had read it.
+            let theirs = self.turn.same_voice(job, ck)
+                && !job.is_handed()
+                && (!job.is_news() || job.burst == first.burst);
             over |= theirs && job.burst != first.burst;
             if theirs && !over {
                 more.push(Job {
@@ -882,7 +898,13 @@ impl Conv {
     /// when it can join it. Returns how many joined.
     fn admit(&mut self, job: Job, ck: &str) -> usize {
         self.queue.push_back(job);
+        self.people_first();
         self.join(ck)
+    }
+
+    /// What a person wrote never waits behind what another of the agent's sessions brought.
+    fn people_first(&mut self) {
+        self.queue.make_contiguous().sort_by_key(Job::is_news);
     }
 
     /// Puts the person's waiting messages into the running turn as guidance, in order, up to
@@ -953,6 +975,7 @@ impl Conv {
                 None => unseen.dropped += 1,
             }
         }
+        self.people_first();
         unseen
     }
 
@@ -973,6 +996,7 @@ impl Conv {
                 self.queue.push_front(job);
             }
         }
+        self.people_first();
     }
 
     /// Puts the turn, which died, back at the front of the queue with all it took in behind it,
@@ -1926,7 +1950,7 @@ impl Host {
             };
             getting_ready
                 && turn.transport != "a2a"
-                && !turn.opening.is_handed()
+                && !relay::is_relay(&turn.opening.params.transport_meta)
                 && !turn.opening.is_control()
                 && now.saturating_sub(turn.started_ms) < within_ms
         })
@@ -1998,6 +2022,138 @@ impl Host {
     fn handing_off(&self, sense_id: &str, params: &OutboundParams) -> bool {
         let key = relay::turn_key(sense_id, &params.transport, &params.idempotency_key);
         lock(&self.inner.active_keys).contains(&key)
+    }
+
+    /// Whose chat `session` is: who its running turn answers, or who last wrote in it, with the
+    /// sense they wrote through and [`relay::asked`]. For a session that is no chat, the last to
+    /// write in the chat `named` by its sense and conversation. `None` when nobody has, when they
+    /// are trusted less than `at` and so may not hear what is trusted at that, and for a call or an
+    /// editor, where a message can't wait.
+    pub fn asked_by(
+        &self,
+        session: &str,
+        named: Option<(&str, &str)>,
+        at: Trust,
+    ) -> Option<(String, InboundParams)> {
+        let running = || {
+            let convs = lock(&self.inner.convs);
+            let turn = &convs
+                .running
+                .values()
+                .find(|c| c.turn.session_id == session)?
+                .turn;
+            Some((turn.sense_id.clone(), turn.opening.params.clone()))
+        };
+        let wrote = || {
+            // A side turn speaks in the chat it runs beside.
+            let beside = session.strip_suffix(ouro_core::waiting::BESIDE);
+            let (transport, chat) = beside.unwrap_or(session).split_once(':')?;
+            let in_thread = || {
+                let (chat, thread) = chat.rsplit_once('#')?;
+                self.last_written(transport, chat, Some(thread))
+            };
+            self.last_written(transport, chat, None).or_else(in_thread)
+        };
+        let there = || {
+            let (sense, chat) = named?;
+            let person = self.last_in(sense, chat)?;
+            Some((sense.to_string(), person))
+        };
+        let (sense, params) = running().or_else(wrote).or_else(there)?;
+        self.may_hear(&sense, &params, at)
+            .then(|| (sense, relay::asked(&params)))
+    }
+
+    /// Whether what is trusted at `at` can wait in a chat of `sense` for `person` to be told.
+    fn may_hear(&self, sense: &str, person: &InboundParams, at: Trust) -> bool {
+        let Some(binding) = self.inner.config.binding(sense) else {
+            return false;
+        };
+        let vouched = || self.sense_vouches(sense, person).unwrap_or(false);
+        !["voice", "ahp", "cli", "mcp"].contains(&sense)
+            && identity::bind_inbound(binding, &self.inner.friends, person, vouched)
+                .is_ok_and(|bound| bound.effective >= at)
+    }
+
+    /// Whether `sense` is set up here, connected or not.
+    pub fn has_sense(&self, sense: &str) -> bool {
+        self.inner.config.binding(sense).is_some()
+    }
+
+    fn last_in(&self, sense: &str, chat: &str) -> Option<InboundParams> {
+        let transport = self.unprompted_transport(sense);
+        self.chat_person(&transport, &self.address_now(&transport, chat))
+    }
+
+    /// The last to write in a chat of `sense`, when the agent knows them, as [`relay::asked`] has
+    /// them.
+    pub fn person_in(&self, sense: &str, chat: &str) -> Option<InboundParams> {
+        let person = self.last_in(sense, chat)?;
+        (self.may_hear(sense, &person, Trust::Acquaintance)).then(|| relay::asked(&person))
+    }
+
+    /// Puts what another of the agent's sessions has for a chat into it, as a message to whoever
+    /// `asked` there and where they asked. It is journaled, joins the turn running there or gets
+    /// one of its own, waits for its sense and is owed like anything a person writes; only that
+    /// turn decides what to say. `from` is the session it comes from, trusted at `trust`. The same
+    /// `key` again brings nothing new.
+    pub fn put_in_chat(
+        &self,
+        sense_id: &str,
+        asked: &InboundParams,
+        from: &str,
+        trust: Trust,
+        key: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        if !self.has_sense(sense_id) {
+            return Err(format!("no sense `{sense_id}` is set up here"));
+        }
+        let mut params = relay::asked(asked);
+        params.idempotency_key = key.into();
+        params.conversation_id = self.address_now(&params.transport, &params.conversation_id);
+        params.sent_at = self.now();
+        params.transport_meta[relay::RELAY_META] = json!({"from": from, "trust": trust.as_str()});
+        params.content_blocks = vec![ContentBlock::Text {
+            text: relay::brought(from, text),
+        }];
+        let key = inbound_key(sense_id, &params);
+        let payload = json!({
+            "sense_id": sense_id,
+            "key": key,
+            "params": params,
+            "bound_approval": Option::<InboundApprovalBinding>::None,
+        });
+        let event = InboundEvent {
+            transport: &params.transport,
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        let recorded = self.inner.store.record_inbound(&event, self.now());
+        let fresh = matches!(
+            recorded.map_err(|e| e.to_string())?,
+            InboundOutcome::Fresh { .. }
+        );
+        if fresh && !self.held_by_pause(&key, sense_id) {
+            self.start(Job {
+                sense_id: sense_id.to_string(),
+                key,
+                steer: self.steer_guidance(sense_id, &params),
+                waited: None,
+                saved: false,
+                told: false,
+                files: unread_files(&params),
+                burst: None,
+                at: Instant::now(),
+                params,
+                bound_approval: IngressApprovalContext::NoneOpen,
+                ask: None,
+                came_from: None,
+                ask_again: false,
+                unknown: false,
+            });
+        }
+        Ok(())
     }
 
     /// Hands a message to the turn running in a chat instead of sending it past that turn (see
@@ -2476,15 +2632,28 @@ impl Host {
     /// The last message someone wrote in a chat (not one the agent relayed into it): its
     /// sender is who the chat's turns answer.
     fn chat_person(&self, transport: &str, conversation_id: &str) -> Option<InboundParams> {
+        Some(self.last_written(transport, conversation_id, None)?.1)
+    }
+
+    /// The last message someone wrote in a chat, or in one `thread` of it, and its sense.
+    fn last_written(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        thread: Option<&str>,
+    ) -> Option<(String, InboundParams)> {
         let sql = format!(
             "SELECT payload FROM inbound_journal WHERE transport = ?1 \
              AND json_extract(payload, '$.params.conversation_id') = ?2 \
              AND json_extract(payload, '$.params.transport_meta.{meta}') IS NULL \
+             AND (?3 = '' OR json_extract(payload, '$.params.thread_id') = ?3) \
              ORDER BY seq DESC LIMIT 1",
             meta = relay::RELAY_META,
         );
-        let payload = self.recall_payload(&sql, &[transport, conversation_id])?;
-        serde_json::from_value(payload.get("params")?.clone()).ok()
+        let bind = [transport, conversation_id, thread.unwrap_or_default()];
+        let payload = self.recall_payload(&sql, &bind)?;
+        let params = serde_json::from_value(payload.get("params")?.clone()).ok()?;
+        Some((payload["sense_id"].as_str()?.to_string(), params))
     }
 
     /// Stops the host's own replay thread for good and closes every sense connection.
@@ -3374,6 +3543,11 @@ impl Host {
                 (None, conv.admit(job, &ck), true)
             } else if let Some(conv) = waiting.get_mut(&ck) {
                 self.let_go([&mut job]);
+                if conv.turn.opening.is_news() && !job.is_news() && !conv.turn.carries_on {
+                    let turn = Turn::new(&job, &ck, now);
+                    let news = std::mem::replace(&mut conv.turn, turn).opening;
+                    job = news;
+                }
                 (None, conv.admit(job, &ck), true)
             } else {
                 if convs.full(self.inner.config.max_queued_turns) {
@@ -3833,9 +4007,14 @@ impl Host {
             let others = others.unwrap_or_default();
             unread = friends.look_up(&p.sender_external_id, &others, self.now());
         }
-        let Ok(sender) = identity::bind_inbound(binding, friends, p, vouched) else {
+        let Ok(mut sender) = identity::bind_inbound(binding, friends, p, vouched) else {
             return self.inner.store.complete_turn(&job.key).is_ok();
         };
+        let bound = sender.effective;
+        if job.is_news() {
+            sender.effective = bound.min(Handed::trust_of(p));
+        }
+        self.on_conv(ck, |conv| conv.turn.trust = Some((bound, sender.effective)));
         // A message another of the agent's sessions left for this chat is the agent's own words.
         if sender.friend_trust == Trust::Stranger && !job.is_handed() {
             let replay = owed::is_owed_replay(&job.key);
@@ -3869,6 +4048,10 @@ impl Host {
                     }
                 }
                 return false;
+            }
+            if job.is_news() {
+                self.alert("news_for_a_stranger", &job.key, "nobody known asked for it");
+                return self.inner.store.complete_turn(&job.key).is_ok();
             }
             return self.hold_stranger(job, ck, unchecked.map(|e| e.message));
         }
@@ -4554,8 +4737,10 @@ impl Host {
             .find_map(|key| p.transport_meta.get(*key).and_then(id_text));
         let threaded = p.transport_meta[APART_META] != true && reply_target(p).is_some();
         // A text another machine brought isn't in this one's Messages, so what it answers is all
-        // its answer can go under.
-        let brought = p.transport_meta.get("brought_by").and(reply_target(p));
+        // its answer can go under. What another session brought has no message of its own.
+        let meta = &p.transport_meta;
+        let brought = meta.get("brought_by").or(meta.get(relay::RELAY_META));
+        let brought = brought.and(reply_target(p));
         let under = message_id.clone().or(brought);
         (session_id == sent_to).then(|| ReplyTo {
             sense: sense.into(),
@@ -6310,7 +6495,7 @@ impl Host {
     /// which its own turn reads.
     fn steer_guidance(&self, sense: &str, p: &InboundParams) -> Option<String> {
         let words = steer::guidance(p)?;
-        if relay::is_relay(&p.transport_meta) {
+        if Handed::of(p).is_some() {
             return Some(words);
         }
         let ck = conv_key(&p.transport, &p.conversation_id);
@@ -6356,6 +6541,7 @@ impl Host {
         let heard = !cancel.is_cancelled();
         let answers = heard && matches!(reply, TurnReply::Text(_));
         let asks = matches!(reply, TurnReply::NeedsApproval(_));
+        let refused = matches!(reply, TurnReply::Refused { .. });
         let unconfirmed = matches!(reply, TurnReply::RefusalUnconfirmed | TurnReply::Deferred);
         let closed = lock(&self.inner.convs).running.get_mut(ck).map(|conv| {
             let written = conv.turn.written_through;
@@ -6374,6 +6560,8 @@ impl Host {
             let burst = Some(conv.turn.key.clone());
             conv.give_back(|at, job| match unconfirmed {
                 _ if job.is_handed() => false,
+                // The refusal is of what somebody else said, so the news is still to be told.
+                _ if refused && job.is_news() => at < written,
                 // A replay can have gathered the winner's messages before this
                 // attempt saved any steps. Its original group still belongs to it.
                 true => {
@@ -6502,7 +6690,10 @@ impl Host {
     /// not be: with the `send_message` arguments that answer it, since the turn's own `reply_to`
     /// leads to where the turn opened.
     fn heading_with_address(&self, sense: &str, p: &InboundParams) -> Option<String> {
-        let heading = self.heading(p, true)?;
+        // News for the main chat has no message to name.
+        let unnamed =
+            || relay::is_relay(&p.transport_meta).then(|| "[replying to no message]".to_string());
+        let heading = self.heading(p, true).or_else(unnamed)?;
         let ck = conv_key(&p.transport, &p.conversation_id);
         let Some(to) = self.address(sense, p, &session_of(&ck, p)) else {
             return Some(heading);
@@ -8780,7 +8971,8 @@ impl Host {
         }
         for job in replays {
             let key = job.key.clone();
-            if !owed::is_owed_replay(&key) || !self.held_by_pause(&key, &job.sense_id) {
+            let unasked = owed::is_owed_replay(&key) || job.is_news();
+            if !unasked || !self.held_by_pause(&key, &job.sense_id) {
                 self.replay(job);
             }
             lock(&self.inner.returning).settled(&key);
@@ -8806,12 +8998,12 @@ impl Host {
                 Err(_) => IngressApprovalContext::NoneOpen,
             },
         };
+        let handed = Handed::of(&params).is_some();
         let joins = t.attempts == 0
-            && !relay::is_relay(&params.transport_meta)
+            && !handed
             && matches!(bound_approval, IngressApprovalContext::NoneOpen);
         let (sent, now) = (params.sent_at, self.now());
-        let waited = (sent > 0 && !relay::is_relay(&params.transport_meta))
-            .then(|| format!("[Sent {}]", owed::ago(now, sent)));
+        let waited = (sent > 0 && !handed).then(|| format!("[Sent {}]", owed::ago(now, sent)));
         let back = t.payload["side_turn"].as_str();
         let back = back.map(|side| self.handed_back(&params, side));
         let waited = match (back, waited) {
