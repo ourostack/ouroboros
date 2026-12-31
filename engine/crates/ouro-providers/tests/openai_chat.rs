@@ -171,6 +171,80 @@ fn in_stream_error_object_maps() {
 }
 
 #[test]
+fn only_the_front_tools_are_sent_in_full() {
+    let t = Arc::new(FakeTransport::new());
+    let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"q\",\"function\":{\"name\":\"use_tool\",\"arguments\":\"{\\\"name\\\":\\\"queue\\\",\\\"input\\\":{\\\"record\\\":42}}\"}}]}}]}\n\n\
+        data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+        data: [DONE]\n\n";
+    t.push(FakeResponse::sse(sse));
+    let mut r = req("m");
+    r.tools = vec![
+        ToolDescriptor::new("find_tools", "Search", json!({"type":"object"})),
+        ToolDescriptor::new("queue", "Progress", json!({"required":["record"]})).deferred(),
+        ToolDescriptor::new("other", "Unrelated", json!({})).deferred(),
+    ];
+    r.messages = vec![
+        Message::assistant(vec![ContentBlock::tool_use(
+            "f",
+            "find_tools",
+            json!({"need":"progress"}),
+        )]),
+        Message::user(vec![ContentBlock::tool_result_with_media(
+            "f",
+            "found",
+            false,
+            vec![ContentBlock::ToolReference {
+                tool_name: "queue".into(),
+            }],
+        )]),
+    ];
+    let decoded = events(&provider(&t), &r);
+    let b = body(&t, 0);
+    assert_eq!(b["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(b["tools"][1]["function"]["name"], "use_tool");
+    let result = b["messages"][1]["content"].as_str().unwrap();
+    assert!(result.contains("record") && !result.contains("Unrelated"));
+    assert!(decoded.contains(&ModelEvent::Block(ContentBlock::tool_use(
+        "q",
+        "queue",
+        json!({"record":42})
+    ))));
+}
+
+#[test]
+fn use_tool_restores_front_targets_and_reports_bad_arguments_before_dispatch() {
+    let mut r = req("m");
+    r.tools = vec![
+        ToolDescriptor::new("find_tools", "Find", json!({})),
+        ToolDescriptor::new("read_file", "Read", json!({})),
+        ToolDescriptor::new("queue", "Progress", json!({})).deferred(),
+    ];
+    let sent = |args: serde_json::Value| {
+        let t = Arc::new(FakeTransport::new());
+        let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":0, "id":"t", "function":{"name":"use_tool", "arguments":args.to_string()}}]}}]});
+        t.push(FakeResponse::sse(&format!("data: {chunk}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n")));
+        provider(&t)
+    };
+    let visible = sent(json!({"name":"read_file","input":{"path":"a"}}));
+    assert!(
+        events(&visible, &r).contains(&ModelEvent::Block(ContentBlock::tool_use(
+            "t",
+            "read_file",
+            json!({"path":"a"})
+        )))
+    );
+    for bad in [
+        json!({"name":"  ","input":{}}),
+        json!({"name":"queue","input":42}),
+        json!({"input":{}}),
+    ] {
+        assert!(
+            matches!(fail(&sent(bad), &r),ModelError::Invalid(reason) if reason.contains("find_tools"))
+        );
+    }
+}
+
+#[test]
 fn request_body_streams_with_more_than_eight_tools() {
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::sse(STREAM));

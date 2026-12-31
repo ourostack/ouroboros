@@ -499,11 +499,12 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::open(synthetic_bundle(dir.path())).unwrap();
     let (_gate, model) = gated_model();
-    let mut read_only: Vec<String> = daemon
-        .tool_descriptors()
-        .unwrap()
+    let catalog = daemon.tool_descriptors().unwrap();
+    assert!(catalog.iter().any(|d| d.name == "look_up"));
+    // The child inherits the Friend turn's reads, not every read the daemon knows.
+    let mut read_only: Vec<String> = catalog
         .into_iter()
-        .filter(|d| d.effect == Effect::Read)
+        .filter(|d| d.effect == Effect::Read && !d.refuses_guests)
         .map(|d| d.name)
         .collect();
     // Each turn adds this one, for its own model.
@@ -511,6 +512,9 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
     read_only.sort();
     read_only.dedup();
     assert!(read_only.iter().any(|name| name == "sense_status"));
+    for private in ["look_up", "arc_query", "desk_search"] {
+        assert!(!read_only.iter().any(|name| name == private));
+    }
     assert!(!read_only.iter().any(|name| name == "desk_record_write"));
 
     let spawned = call(

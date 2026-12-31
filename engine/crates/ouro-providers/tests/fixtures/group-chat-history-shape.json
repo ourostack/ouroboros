@@ -276,7 +276,7 @@
 {"role":"user","content":[{"type":"text","text":"user text 301"},{"type":"text","text":"user text 302"}]},
 {"role":"assistant","content":[{"type":"text","text":"\n"}],"id":"step_275"},
 {"role":"user","content":[{"type":"text","text":"user text 303"},{"type":"text","text":"user text 304"}]},
-{"role":"assistant","content":[{"type":"tool_use","id":"toolu_24","name":"desk_search","input":{}},{"type":"tool_use","id":"toolu_25","name":"recall_memory","input":{}}],"id":"step_277"},
+{"role":"assistant","content":[{"type":"tool_use","id":"toolu_24","name":"desk_search","input":{}},{"type":"tool_use","id":"toolu_25","name":"look_up","input":{}}],"id":"step_277"},
 {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_24","content":"tool output 305","is_error":false,"media":[]},{"type":"tool_result","tool_use_id":"toolu_25","content":"tool output 306","is_error":false,"media":[]}]},
 {"role":"assistant","content":[{"type":"tool_use","id":"toolu_26","name":"fetch_url","input":{}},{"type":"tool_use","id":"toolu_27","name":"fetch_url","input":{}}],"id":"step_279"},
 {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_26","content":"tool output 307","is_error":false,"media":[]},{"type":"tool_result","tool_use_id":"toolu_27","content":"tool output 308","is_error":false,"media":[]}]},

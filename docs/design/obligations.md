@@ -54,6 +54,6 @@ The 14, 2 and 30 day numbers are judgement. Viva also uses a 14-day window. Chan
 
 ## Left out
 
-- No tool writes episodes any more (`record_episode` is gone). Existing ones stay readable through `recall_memory` and `arc_query`.
+- No tool writes episodes any more (`record_episode` is gone). Existing ones stay readable through `look_up` and `arc_query`.
 - Cares are no longer records. What an agent cares about is its own page, `cares.md`, and the sweep adds each old care record to that page as a line, then closes the record (`heart/cares.rs`). The closed records stay: importing the v1 files again would otherwise bring back what the agent has cut, and the previous build still reads the table after a rollback.
 - A check before sending ("you said 'I'll ...', track it?") would catch promises the agent forgets to track. Add it only if forgotten promises show up in practice.

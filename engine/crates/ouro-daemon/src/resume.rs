@@ -329,7 +329,7 @@ pub(crate) fn find(
     let mut added = None;
     let last = history[..end].iter().rposition(|m| !m.proactive_outbound);
     if let Some(at) = last.filter(|at| *at > latest && history[*at].has_tool_use()) {
-        let calls = history[at].tool_uses();
+        let calls = history[at].tool_uses_in_execution_order();
         let waiting = store.list_approvals(None)?.into_iter().find(|cp| {
             cp.session_id == req.session && calls.iter().any(|(id, ..)| *id == cp.tool_call.id)
         });

@@ -116,10 +116,9 @@ pub(crate) fn run(
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
     let resp = send_to_model(transport, HttpRequest::post_json(url, h, &body), cancel)?;
-    Ok(DecodedStream::boxed(
-        resp.body,
-        ResponsesDecoder::default(),
-        cancel.clone(),
+    Ok(crate::discovery::restore(
+        request,
+        DecodedStream::boxed(resp.body, ResponsesDecoder::default(), cancel.clone()),
     ))
 }
 
@@ -132,7 +131,7 @@ pub(crate) fn build_body_with_limit(
     effort: Option<&str>,
     max_output_tokens_limit: Option<u32>,
 ) -> Result<Value, ModelError> {
-    let req = &req.sendable();
+    let req = &crate::discovery::portable(req);
     let mut input = Vec::new();
     for m in &req.messages {
         match m.role {
