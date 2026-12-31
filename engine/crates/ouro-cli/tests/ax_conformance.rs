@@ -377,6 +377,16 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
         ] {
             store.incr_counter(&format!("{base}:{metric}"), by).unwrap();
         }
+        let base = format!("step-time:{}:turn:step", ouro_arc::day_from_ms(now));
+        for (metric, by) in [
+            ("count", 2),
+            ("total_ms", 4_000_000),
+            ("longest_ms", 3_700_000),
+            ("over_10_min", 1),
+            ("over_1_h", 1),
+        ] {
+            store.incr_counter(&format!("{base}:{metric}"), by).unwrap();
+        }
     }
     let plain = call(&["ax", "usage", "--bundle", b]);
     assert_eq!(
@@ -385,12 +395,21 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
             "dropped requests to synthetic-1: 11 input, 7 output, 0 cache read and 0 cache write tokens; 1 not fully counted"
         )
     );
+    assert_eq!(
+        plain.stdout.lines().nth(2),
+        Some(
+            "turn steps: 2, 2000 s on average, 3700 s the longest; 1 of 10 minutes or more, 1 of an hour or more"
+        )
+    );
+    assert!(plain.stdout.contains("don't add the two together"));
     let usage = call(&["ax", "usage", "--bundle", b, "--days", "7", "--json"]);
     assert_eq!(usage.exit, EXIT_DONE);
     let v = assert_valid_ax_outcome(&usage);
     assert_eq!(v["action"], "ax usage");
     assert_eq!(v["data"]["days"], 7);
     assert!(v["data"]["since"].is_string(), "the first day counted: {v}");
+    assert_eq!(v["data"]["step_times"][0]["longest_ms"], 3_700_000);
+    assert!(v["data"]["step_times_since"].is_string() && v["data"]["step_times_note"].is_string());
     let surfaces = v["data"]["surfaces"].as_array().unwrap();
     let shell = surfaces.iter().find(|s| s["name"] == "shell").unwrap();
     assert_eq!(

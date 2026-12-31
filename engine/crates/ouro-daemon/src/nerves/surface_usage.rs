@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 const PREFIX: &str = "use:";
 /// What chat requests dropped for another's answer used (`model-use:<day>:<model>:<metric>`).
 const DROPPED_PREFIX: &str = "model-use:";
+/// How long steps took (`step-time:<day>:<who>:<part>:<metric>`).
+const STEP_PREFIX: &str = "step-time:";
 /// Days of usage the ledger keeps; older day buckets are deleted as new days arrive.
 pub const RETAIN_DAYS: u64 = 90;
 const DAY_MS: u64 = 86_400_000;
@@ -80,6 +82,30 @@ impl UsageLedger {
                 .incr_counter(&format!("{base}:incomplete_discarded_usage"), 1)?;
         }
         Ok(())
+    }
+
+    /// Adds one step's times to its day: the whole step, the model's reply and the calls.
+    fn record_step(&self, event: &TelemetryEvent) -> ouro_arc::Result<()> {
+        let number = |k: &str| event.attrs.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let (model, calls) = (number("model_ms"), number("calls_ms"));
+        let subagent = event.attrs.get("subagent") == Some(&Value::Bool(true));
+        let who = if subagent { "sub-agent" } else { "turn" };
+        let day = day_from_ms(event.ts_ms);
+        self.prune_before(&day, event.ts_ms);
+        let (mut adds, mut raises) = (Vec::new(), Vec::new());
+        let mut parts = vec![("step", model.saturating_add(calls))];
+        // An approved call goes on without the model.
+        parts.extend((model > 0).then_some(("model", model)));
+        parts.extend((number("calls") > 0).then_some(("calls", calls)));
+        for (part, ms) in parts {
+            let base = format!("{STEP_PREFIX}{day}:{who}:{part}");
+            adds.push((format!("{base}:count"), 1));
+            adds.push((format!("{base}:total_ms"), ms));
+            adds.extend((ms >= TEN_MINUTES_MS).then(|| (format!("{base}:over_10_min"), 1)));
+            adds.extend((ms >= HOUR_MS).then(|| (format!("{base}:over_1_h"), 1)));
+            raises.push((format!("{base}:longest_ms"), ms));
+        }
+        self.store.tally(&adds, &raises)
     }
 
     pub fn record(&self, ts_ms: u64, surface: &Surface, session: &str, ok: bool) {
@@ -147,7 +173,7 @@ impl UsageLedger {
             return;
         }
         let oldest = day_from_ms(ts_ms.saturating_sub(RETAIN_DAYS * DAY_MS));
-        if [PREFIX, DROPPED_PREFIX].iter().all(|prefix| {
+        if [PREFIX, DROPPED_PREFIX, STEP_PREFIX].iter().all(|prefix| {
             self.store
                 .prune_counters(prefix, &format!("{prefix}{oldest}"))
                 .is_ok()
@@ -317,6 +343,62 @@ pub fn dropped_usage(
     Ok(models.into_values().collect())
 }
 
+// What the step counts are split at; neither stops anything. 10 min is as long as one shell command
+// may run, and 1 h is where ourostack/ouroboros#5945 has to think again; derived, 2026-12-31.
+const TEN_MINUTES_MS: u64 = 600_000;
+const HOUR_MS: u64 = 3_600_000;
+
+/// How long steps took: `who` is a `turn` or a `sub-agent`, `part` the whole `step`, the `model`'s
+/// reply or the `calls` it asked for. The calls include waiting for sub-agents, whose own steps are
+/// here too. A step still running, or cut off by a restart, isn't.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StepTimes {
+    pub who: String,
+    pub part: String,
+    pub count: u64,
+    pub mean_ms: u64,
+    pub longest_ms: u64,
+    pub over_10_min: u64,
+    pub over_1_h: u64,
+}
+
+/// The first UTC day step times were kept.
+pub fn step_times_since(store: &ArcStore) -> ouro_arc::Result<Option<String>> {
+    let first = store.counters_with_prefix(STEP_PREFIX)?.into_iter().next();
+    Ok(first.and_then(|(name, _)| Some(name[STEP_PREFIX.len()..].split(':').next()?.to_string())))
+}
+
+/// Step times over the last `days` days (today included).
+pub fn step_times(store: &ArcStore, now_ms: u64, days: u64) -> ouro_arc::Result<Vec<StepTimes>> {
+    let first_day = day_from_ms(now_ms.saturating_sub(days.saturating_sub(1) * DAY_MS));
+    let mut all: BTreeMap<(String, String), (StepTimes, u64)> = BTreeMap::new();
+    for (key, value) in store.counters_with_prefix(STEP_PREFIX)? {
+        let parts: Vec<&str> = key[STEP_PREFIX.len()..].split(':').collect();
+        let [day, who, part, metric] = parts[..] else {
+            continue;
+        };
+        if day < first_day.as_str() {
+            continue;
+        }
+        let (times, total) = all.entry((who.into(), part.into())).or_default();
+        match metric {
+            "count" => times.count += value,
+            "total_ms" => *total = total.saturating_add(value),
+            "longest_ms" => times.longest_ms = times.longest_ms.max(value),
+            "over_10_min" => times.over_10_min += value,
+            "over_1_h" => times.over_1_h += value,
+            _ => {}
+        }
+    }
+    let told = |((who, part), (times, total)): (_, (StepTimes, u64))| StepTimes {
+        who,
+        part,
+        mean_ms: total / times.count.max(1),
+        ..times
+    };
+    Ok(all.into_iter().map(told).collect())
+}
+
 /// The first UTC day the ledger holds, so a reader can tell "unused for 30 days" from
 /// "counted for less than 30 days". `None` when nothing was counted yet.
 pub fn ledger_since(store: &ArcStore) -> ouro_arc::Result<Option<String>> {
@@ -480,6 +562,10 @@ impl TelemetrySink for LedgerSink {
                     "could not record discarded model usage: {error}"
                 );
             });
+        }
+        // Like a use, one that can't be written is dropped.
+        if event.component == "engine" && event.name == "step_timed" {
+            let _ = ledger.record_step(&event);
         }
         if let Some((surface, session, ok)) = surface_use(&event) {
             let bytes = event.attrs.get("bytes").and_then(Value::as_u64);

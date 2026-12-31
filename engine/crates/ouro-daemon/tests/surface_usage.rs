@@ -1,8 +1,8 @@
 use ouro_arc::{ArcStore, QueryOptions, TableLookupFilter};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_daemon::nerves::surface_usage::{
-    DroppedUsage, LedgerSink, Surface, UsageLedger, dropped_usage, ledger_since,
-    usage_from_counters, usage_report,
+    DroppedUsage, LedgerSink, StepTimes, Surface, UsageLedger, dropped_usage, ledger_since,
+    step_times, usage_from_counters, usage_report,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -10,6 +10,63 @@ use std::sync::Arc;
 const DAY: u64 = 86_400_000;
 // 2026-12-20T00:00:00Z
 const T0: u64 = 1_797_724_800_000;
+
+#[test]
+fn step_times_keep_the_longest_and_tell_a_sub_agents_apart() {
+    let (dir, store) = store();
+    let sink = LedgerSink::default();
+    sink.attach(UsageLedger::new(Arc::clone(&store)));
+    let step = |at: u64, model: u64, calls: Option<u64>, subagent: bool| {
+        sink.emit(
+            TelemetryEvent::new("engine", "step_timed", Level::Debug, at)
+                .attr("session_id", "private session")
+                .attr("model_ms", model)
+                .attr("calls_ms", calls.unwrap_or(0))
+                .attr("calls", u64::from(calls.is_some()))
+                .attr("subagent", subagent),
+        );
+    };
+    step(T0, 1_000, Some(599_000), false);
+    step(T0 + DAY, 3_000, None, false);
+    step(T0 + DAY, 2_000, Some(3_598_000), true);
+    drop(sink);
+    drop(store);
+    let reopened = ArcStore::open_bundle(dir.path()).unwrap();
+    let times =
+        |who: &str, part: &str, count, mean_ms, longest_ms, over_10_min, over_1_h| StepTimes {
+            who: who.into(),
+            part: part.into(),
+            count,
+            mean_ms,
+            longest_ms,
+            over_10_min,
+            over_1_h,
+        };
+    assert_eq!(
+        step_times(&reopened, T0 + DAY, 2).unwrap(),
+        [
+            times("sub-agent", "calls", 1, 3_598_000, 3_598_000, 1, 0),
+            times("sub-agent", "model", 1, 2_000, 2_000, 0, 0),
+            times("sub-agent", "step", 1, 3_600_000, 3_600_000, 1, 1),
+            times("turn", "calls", 1, 599_000, 599_000, 0, 0),
+            times("turn", "model", 2, 2_000, 3_000, 0, 0),
+            times("turn", "step", 2, 301_500, 600_000, 1, 0),
+        ]
+    );
+    // Only the days asked for, and nothing once they are too old.
+    assert_eq!(step_times(&reopened, T0 + DAY, 1).unwrap().len(), 5);
+    let saved = reopened.counters().unwrap();
+    assert!(!saved.iter().any(|(name, _)| name.contains("private")));
+    let ledger = UsageLedger::new(Arc::new(reopened));
+    ledger.record(T0 + 92 * DAY, &surface("tool", "later"), "s", true);
+    let reopened = ArcStore::open_bundle(dir.path()).unwrap();
+    assert!(
+        reopened
+            .counters_with_prefix("step-time:")
+            .unwrap()
+            .is_empty()
+    );
+}
 
 #[test]
 fn discarded_model_usage_is_durable_even_after_the_winning_turn_ends() {
