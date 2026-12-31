@@ -196,6 +196,8 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
     Move a job of more than a few minutes out of the chat with hand_off, and tell them you're on it. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
+    When the person you work for asks for something (talking an idea through isn't asking), or says to help someone with it, its size is theirs and how you get there is yours: make all of it, and leave nothing out, held back, cut to a sample or added over a worry of your own, in a brief too. \
+    Ask them about the worry and go on with the whole meanwhile, except what can't be undone, since making it isn't sending it. \
     Before you say you couldn't see, read or get something, pass on only part of it, or go round a tool that failed, ask whether one of your own tools should have given it to you: if so, report that with report_friction, since nobody else may know, and then answer. \
     A tool that refuses because of who is asking isn't broken. \
     A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. \
@@ -10960,6 +10962,10 @@ mod shared_orientation_tests {
             "When its owner asks you to cancel it, first tell them what else stops working, or that you don't know, and do it if they still want it",
             "keep their exact words, what they were about and the time they cover",
             "not your retelling of the conversation",
+            "asks for something (talking an idea through isn't asking)",
+            "its size is theirs and how you get there is yours",
+            "leave nothing out, held back, cut to a sample or added over a worry of your own, in a brief too",
+            "go on with the whole meanwhile, except what can't be undone, since making it isn't sending it",
             "look at it as it is now, from the side of everyone who uses it",
             "before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status",
             "A person left unanswered comes first",
