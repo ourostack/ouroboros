@@ -323,6 +323,14 @@ pub(crate) fn record(
 }
 
 fn open_offer(root: &Path, recorded: &Value) -> Result<(String, Value), String> {
+    let (name, entry) = same_offer(root, recorded)?;
+    if !is_open(&entry) {
+        return Err("the offer closed or changed during filing".into());
+    }
+    Ok((name, entry))
+}
+
+fn same_offer(root: &Path, recorded: &Value) -> Result<(String, Value), String> {
     let fp = recorded["fingerprint"]
         .as_str()
         .ok_or("missing fingerprint")?;
@@ -331,7 +339,7 @@ fn open_offer(root: &Path, recorded: &Value) -> Result<(String, Value), String> 
     let name = format!("{fp}.json");
     let bytes = std::fs::read(dir.join(&name)).map_err(|e| e.to_string())?;
     let entry: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if !is_open(&entry) || offer_id(&entry) != Some(id) {
+    if offer_id(&entry) != Some(id) {
         return Err("the offer closed or changed during filing".into());
     }
     Ok((name, entry))
@@ -354,11 +362,71 @@ pub(crate) fn filing(
     Ok((filer, link))
 }
 
-/// A worker may have accepted or closed it while Desk was talking to the repository.
-pub(crate) fn link_issue(root: &Path, recorded: &Value, url: &str) -> Result<(), String> {
+/// The public words a repository hasn't taken yet, with when to try again. They go with the
+/// offer, so closing or reopening the report ends them. An issue linked earlier can stay beside
+/// them until it is known to be closed.
+pub(crate) fn kept_filing(root: &Path, recorded: &Value) -> Option<Value> {
+    let (_, entry) = open_offer(root, recorded).ok()?;
+    let filing = &entry["offer"]["filing"];
+    filing.is_object().then(|| filing.clone())
+}
+
+/// Keeps `filing` with its offer, or drops what the offer kept.
+pub(crate) fn keep_filing(
+    root: &Path,
+    recorded: &Value,
+    filing: Option<&Value>,
+) -> Result<(), String> {
     let _writer = writer(root)?;
     let (name, mut entry) = open_offer(root, recorded)?;
+    let offer = entry["offer"].as_object_mut().ok_or("missing offer")?;
+    match filing {
+        Some(filing) => offer.insert("filing".into(), filing.clone()),
+        None => offer.remove("filing"),
+    };
+    write_entry(&friction_dir(root), &name, &entry)
+}
+
+/// The open reports offered on `machine` whose filing is due, as [`filing`] takes them. Only the
+/// machine that offered one files it, so two copies of the agent never both do.
+pub(crate) fn filings_due(root: &Path, machine: &str, now_ms: u64) -> Vec<Value> {
+    let due = |e: &&Value| {
+        let next = e["offer"]["filing"]["next_ms"].as_u64();
+        e["offer"]["machine"] == machine && next.is_some_and(|at| at <= now_ms)
+    };
+    let open = Backlog::scan(root).open;
+    let due = open.iter().filter(due);
+    due.filter_map(|e| Some(json!({"fingerprint":e["fingerprint"], "offer":offer_id(e)?})))
+        .collect()
+}
+
+/// No filing kept on the machine that offered `recorded` goes out before `until_ms`. One that can't be put off is only tried early.
+pub(crate) fn hold_filings(root: &Path, recorded: &Value, until_ms: u64) {
+    let Ok(_writer) = writer(root) else { return };
+    let Ok((_, held)) = open_offer(root, recorded) else {
+        return;
+    };
+    for mut entry in Backlog::scan(root).open {
+        let next = entry["offer"]["filing"]["next_ms"].as_u64();
+        if let Some(fp) = entry["fingerprint"].as_str()
+            && offer_id(&entry).is_some()
+            && entry["offer"]["machine"] == held["offer"]["machine"]
+            && next.is_some_and(|at| at < until_ms)
+        {
+            let name = format!("{fp}.json");
+            entry["offer"]["filing"]["next_ms"] = json!(until_ms);
+            let _ = write_entry(&friction_dir(root), &name, &entry);
+        }
+    }
+}
+
+/// A worker may have accepted or closed it while Desk was talking to the repository. A closed one
+/// takes the link too, so a problem that comes back finds its issue.
+pub(crate) fn link_issue(root: &Path, recorded: &Value, url: &str) -> Result<(), String> {
+    let _writer = writer(root)?;
+    let (name, mut entry) = same_offer(root, recorded)?;
     entry["offer"]["issue_url"] = json!(url);
+    entry["offer"].as_object_mut().map(|o| o.remove("filing"));
     entry.as_object_mut().map(|e| e.remove("linked_issue"));
     write_entry(&friction_dir(root), &name, &entry)
 }

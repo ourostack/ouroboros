@@ -7,7 +7,28 @@ import { fileToolIssue, ownedToolFor, OWNED_TOOLS, toolIssueFingerprint } from "
 
 const gh = ghRunner()
 let token
-const runner = (args, options) => args[0] === "api" ? gh([...args, "--hostname", "github.com"], { token, ...options }) : gh(args, options)
+// What the last call GitHub didn't take said: whether it refused this text for good, or a limit
+// on the account, and how long it asked to be left alone.
+let failed = {}
+async function runner(args, options) {
+  if (args[0] !== "api") return gh(args, options)
+  // Only its headers say how long a refused post should wait. Desk gets the answer without them.
+  const posting = args.includes("POST")
+  const answer = await gh([...args, ...(posting ? ["--include"] : []), "--hostname", "github.com"], { token, ...options })
+  const [, headers, stdout] = (posting && /^(HTTP\/.*?)\r?\n\r?\n(.*)$/su.exec(answer.stdout ?? "")) || [null, "", answer.stdout]
+  if (answer.code !== 0) failed = failure(posting, headers, answer.stderr ?? "")
+  return { ...answer, stdout }
+}
+
+function failure(posting, headers, stderr) {
+  const status = Number(/\(HTTP (\d{3})\)/u.exec(stderr)?.[1])
+  // The repository takes no issues. A 422 can mean too many posts, and Desk has checked the text.
+  if (posting && status === 410) return { final: true }
+  if (status !== 429 && !(status === 403 && (/rate limit/iu.test(stderr) || /^retry-after:/imu.test(headers)))) return {}
+  const header = name => Number(new RegExp(`^${name}: *(\\d+)`, "imu").exec(headers)?.[1] ?? NaN)
+  const wait = header("retry-after") * 1000 || (header("x-ratelimit-remaining") === 0 ? header("x-ratelimit-reset") * 1000 - Date.now() : 0)
+  return { limited: true, ...(wait > 0 ? { wait_ms: Math.ceil(wait) } : {}) }
+}
 
 // gh's active account may be signed out while another one works. Without one, gh's own stays in use.
 async function signIn(repo) {
@@ -16,7 +37,8 @@ async function signIn(repo) {
   const auth = await runner(["auth", "token", "--user", chosen.account])
   if (auth.code === 0) token = auth.stdout.trim() || undefined
 }
-const local = note => ({ result: "not_filed", note: `Nothing filed publicly. ${note}` })
+// Trying the same report again can't change this. Any other answer without a link is tried again.
+const local = note => ({ result: "not_filed", final: true, note: `Nothing filed publicly. ${note}` })
 const unknown = { claim: "unknown", claim_note: "Could not verify the claim. Check the issue before taking it." }
 
 function target(url) {
@@ -94,17 +116,27 @@ const PLACES = [
 const holdsPrivate = text => !isGeneric(text) || rewritePrivate(text).text !== text || PLACES.some(place => place.test(text))
 
 // Desk's own look finds only issues it labelled, and GitHub drops the label when the account
-// can't push to the repository. A person's issue never had one.
-async function openWithTitle(repo, tool, title) {
+// can't push to the repository. A person's issue never had one. `desks` is the one Desk finds
+// itself and adds the new evidence to; a later try has no link to add it for, so takes it as open.
+async function openWithTitle(repo, tool, title, since, previous) {
   const marker = `<!-- desk-tool-issue: ${toolIssueFingerprint(tool, title)} -->`
-  const fields = `.[] | select(.pull_request | not) | {number, title, url: .html_url, marked: ((.body // "") | contains("${marker}")), labelled: any(.labels[]; .name == "tool-friction")}`
-  const response = await runner(["api", `repos/${repo}/issues?state=open&per_page=100`, "--paginate", "--jq", fields])
-  if (response.code !== 0) throw new Error("GitHub read failed")
-  const same = response.stdout.split("\n").filter(Boolean).map(line => JSON.parse(line))
+  const fields = `.[] | select(.pull_request | not) | {number, title, url: .html_url, created_at, marked: ((.body // "") | contains("${marker}")), labelled: any(.labels[]; .name == "tool-friction")}`
+  const list = async which => {
+    const response = await runner(["api", `repos/${repo}/issues?${which}&per_page=100`, "--paginate", "--jq", fields])
+    if (response.code !== 0) throw new Error("GitHub read failed")
+    return response.stdout.split("\n").filter(Boolean).map(line => JSON.parse(line))
+  }
+  if (since !== undefined) {
+    // An earlier try may have landed though its answer was lost, and somebody may have fixed it since.
+    const sent = (await list(`state=all&since=${new Date(since).toISOString()}`))
+      .find(issue => issue.marked && issue.url !== previous && Date.parse(issue.created_at) >= since)
+    if (sent) return { open: sent.url }
+  }
+  const same = (await list("state=open"))
     .filter(issue => issue.marked || normalizeTitle(issue.title) === normalizeTitle(title))
-  // Desk finds this one itself and adds the new evidence to it.
-  if (same.some(issue => issue.marked && issue.labelled)) return undefined
-  return same.sort((a, b) => a.number - b.number)[0]?.url
+    .sort((a, b) => a.number - b.number)
+  const desks = same.find(issue => issue.marked && issue.labelled)?.url
+  return since === undefined && desks ? { desks } : { open: same[0]?.url }
 }
 
 // The open issue that a closed duplicate points to.
@@ -128,7 +160,7 @@ async function checked(url) {
   return { url, ...found }
 }
 
-async function report({ check, returned, product, title, body, previous }) {
+async function report({ check, returned, product, title, body, previous, since }) {
   if (check !== undefined) return checked(check)
   if (returned !== undefined) {
     const issue = await checked(returned)
@@ -152,18 +184,20 @@ async function report({ check, returned, product, title, body, previous }) {
     if (issue?.state === "open") {
       return { result: "known", url: previous, note: "Already linked. No new text sent." }
     }
-    if (issue?.state !== "closed") return { result: "unknown", url: previous, ...unknown, note: "Could not check the linked issue. No new text sent." }
+    if (issue?.state !== "closed") return { result: "unknown", url: previous, ...unknown, ...failed, note: "Could not check the linked issue. No new text sent." }
   }
-  let open
+  // Its link covers nothing any more, whatever comes of this try.
+  const ended = prior ? { prior_closed: true } : {}
+  let open, desks
   try {
     open = prior && await covering(prior)
     if (open && !target(open)) return local(`The linked issue was closed as a duplicate of ${open}. Read it, and comment there if yours adds something.`)
-    open ??= await openWithTitle(repo, tool, title)
+    if (!open) ({ open, desks } = await openWithTitle(repo, tool, title, since, previous))
   } catch {
-    return local(`Could not read the open issues in ${repo}. Check that gh is signed in, then try again.`)
+    return { result: "not_filed", ...failed, ...ended, note: `Could not read the open issues in ${repo}. Check that gh is signed in.` }
   }
   if (open) {
-    return { result: "known", url: open, note: "This issue is already open. No new text sent. Read it, and comment there if yours adds something." }
+    return { result: "known", url: open, note: "The issue for this was already there. No new text sent. Read it, and comment there if yours adds something." }
   }
   // Desk can follow a closed duplicate to another repository. Keep the public text
   // in the queue selected for this component, before a comment can be posted.
@@ -177,9 +211,10 @@ async function report({ check, returned, product, title, body, previous }) {
   const filed = await fileToolIssue(process.env, { tool, title, body, runner: sameQueue })
   if (filed.result === "not_filed") {
     if (filed.reason === "different_queue") return local("The previous issue points to a different repository. Check which team owns the problem.")
-    if (filed.reason === "no_suitable_account") return local("Check that gh is signed in with access to the tool's repository.")
     if (["invalid_title", "invalid_body", "not_generic"].includes(filed.reason)) return local(`Revise the public text (${filed.reason}).`)
-    return { result: "unknown", note: `Desk could not confirm filing (${filed.reason}). Check ${repo} before retrying.` }
+    if (desks) return { result: "known", url: desks, note: "This issue is already open, but could not be commented on just now. Read it, and comment there if yours adds something." }
+    if (filed.reason === "no_suitable_account") return { result: "not_filed", ...ended, note: "Check that gh is signed in with access to the tool's repository." }
+    return { result: "unknown", ...failed, ...ended, note: `Desk could not confirm filing (${filed.reason}).${failed.final ? ` Check ${repo} before retrying.` : ""}` }
   }
   const issue = target(filed.url)
   if (issue?.repo !== repo || !["filed", "known"].includes(filed.result)) throw new Error("Invalid filing receipt")

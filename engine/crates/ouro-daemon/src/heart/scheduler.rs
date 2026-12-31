@@ -2559,6 +2559,7 @@ impl BackgroundScheduler {
         crate::senses::events::spawn_relay(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
         crate::senses::events::spawn_tailscale(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
         crate::senses::peers::spawn(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
+        crate::hands::friction_issue::spawn(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
         let interval = self.config.tick_interval.max(Duration::from_millis(1));
         self.daemon.scheduler_tick_ms.store(
             u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
