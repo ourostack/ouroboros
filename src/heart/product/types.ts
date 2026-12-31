@@ -385,8 +385,9 @@ export interface ProductTools {
    * note to the agent after the result, and to nobody else: whatever reads the result, a person included, gets it without the
    * note. Answer fast, and not with a promise, in at most 1,000 characters: the rest is cut. A throw is only logged, and the call
    * goes on without a note. The note is about this call alone, so say nothing in it about a change you missed earlier. Three
-   * kinds of change go without one: by a command still running in the background when its call ends, by a call that waited for
-   * somebody's approval, and by the tools the engine answers itself, such as `settle` and `speak`, which never ask.
+   * kinds of change go without one: whatever happens after the call has ended, such as by a background command or a coding session
+   * it started; by a call that waited for somebody's approval; and by the tools the engine answers itself, such as `settle` and
+   * `speak`, which never ask.
    */
   resultNote?(call: ProductToolCall): (() => string | undefined) | undefined
 }

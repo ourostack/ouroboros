@@ -20,6 +20,15 @@ describe("notes on a tool's result", () => {
     expect(notes.after("ok")).toBe(`ok\n\n[about this call] ${"n".repeat(1_000)}…`)
   })
 
+  it("are never cut through the middle of an emoji", () => {
+    const notes = collectResultNotes()
+    notes.attach(`${"n".repeat(999)}🎬 and more`)
+    expect(notes.after("ok")).toBe(`ok\n\n[about this call] ${"n".repeat(999)}…`)
+    const whole = collectResultNotes()
+    whole.attach(`${"n".repeat(998)}🎬`)
+    expect(whole.after("ok")).toBe(`ok\n\n[about this call] ${"n".repeat(998)}🎬`)
+  })
+
   it("can be told apart from the result again, unless what follows is too long to be notes", () => {
     const notes = collectResultNotes()
     notes.attach("The release owns it.")

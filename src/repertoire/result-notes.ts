@@ -1,6 +1,8 @@
 /** Starts the notes in a tool message, so that shortening the result can leave them whole. */
 const NOTES_START = "\n\n[about this call] "
 const LONGEST_NOTE = 1_000
+/** What a cut through an emoji leaves at the end, which isn't valid text and would be sent again with every later request. */
+const HALF_A_CHARACTER = /[\uD800-\uDBFF]$/
 /** Room for a note and the engine's own line about the step budget after it. */
 const LONGEST_NOTES = 2_000
 
@@ -26,7 +28,7 @@ export interface ResultNotes {
 export function collectResultNotes(): ResultNotes {
   const notes: string[] = []
   return {
-    attach: (note) => { notes.push(note.length > LONGEST_NOTE ? `${note.slice(0, LONGEST_NOTE)}…` : note) },
+    attach: (note) => { notes.push(note.length > LONGEST_NOTE ? `${note.slice(0, LONGEST_NOTE).replace(HALF_A_CHARACTER, "")}…` : note) },
     after: (result) => notes.length === 0 ? result : `${result.trim() ? result : "(no output)"}${NOTES_START}${notes.join("\n\n")}`,
   }
 }

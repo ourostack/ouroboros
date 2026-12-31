@@ -1052,6 +1052,16 @@ describe("runAgent tool loop guard", () => {
       expect(toolContents(messages)).toEqual([`(delivered; check-back ${(args as any).name} filed for 2026-11-23T15:00:00Z)`])
     })
 
+    it("reads await_condition's receipt when the product has a note for every call", async () => {
+      mockCreate.mockImplementation(() => settleCall({ answer: "I'll check at 3", check_back_at: "2026-11-23T15:00:00Z", condition: "the plumber has confirmed" }))
+      const { messages, result } = await run(vi.fn(async (_name: string, args: any, ctx: any) => {
+        ctx?.attachResultNote?.("The release owns it.")
+        return JSON.stringify({ filed: args.name })
+      }))
+      expect(result.outcome).toBe("settled")
+      expect(toolContents(messages)).toEqual([expect.stringMatching(/^\(delivered; check-back check-back-[0-9a-z]+ filed for 2026-11-23T15:00:00Z\)$/)])
+    })
+
     it.each([
       ["only a time", { check_back_at: "2026-11-23T15:00:00Z" }],
       ["only a condition", { condition: "the plumber has confirmed" }],
@@ -2444,19 +2454,25 @@ describe("runAgent tool loop guard", () => {
       ["coded", (n: number) => `no booking ${n} (code: not-found)`],
       ["plain", (n: number) => `error: no folder at /missing/${n}`],
       ["structured", (n: number) => JSON.stringify({ error: `no booking ${n}`, ok: false }, null, 2)],
-    ])("stops a turn whose calls only ever answer that they failed, each in new words (%s)", async (_kind, answer) => {
+    ])("stops a turn whose calls only ever answer that they failed, each in new words (%s), with or without a note", async (_kind, answer) => {
       const { NOTHING_NEW_LIMIT } = await import("../../heart/tool-loop")
-      let step = 0
-      mockCreate.mockImplementation((request: any) => {
-        const names = (request.tools ?? []).map((tool: any) => tool.function?.name)
-        return names.includes("probe") && step < NOTHING_NEW_LIMIT * 2 ? probeCall(`call_${++step}`, `v${step}`) : settleCall("nothing was there")
-      })
-      let calls = 0
-      const execTool = vi.fn(async () => answer(++calls))
-      const result = await run(execTool)
-      expect(result.outcome).toBe("settled")
-      expect(calls).toBeGreaterThanOrEqual(NOTHING_NEW_LIMIT)
-      expect(calls).toBeLessThan(NOTHING_NEW_LIMIT + 10)
+      for (const note of [undefined, "The release owns it."]) {
+        mockCreate.mockReset()
+        let step = 0
+        mockCreate.mockImplementation((request: any) => {
+          const names = (request.tools ?? []).map((tool: any) => tool.function?.name)
+          return names.includes("probe") && step < NOTHING_NEW_LIMIT * 2 ? probeCall(`call_${++step}`, `v${step}`) : settleCall("nothing was there")
+        })
+        let calls = 0
+        const execTool = vi.fn(async (_name: string, _args: unknown, ctx: any) => {
+          if (note) ctx.attachResultNote(note)
+          return answer(++calls)
+        })
+        const result = await run(execTool)
+        expect(result.outcome).toBe("settled")
+        expect(calls).toBeGreaterThanOrEqual(NOTHING_NEW_LIMIT)
+        expect(calls).toBeLessThan(NOTHING_NEW_LIMIT + 10)
+      }
     })
 
     it.each([
