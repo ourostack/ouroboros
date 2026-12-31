@@ -77,6 +77,21 @@ const DOCUMENTS: &[&str] = &["body", "payload", "receipt"];
 const SESSION: &str = "coalesce(payload->>'$.session', transport || ':' || \
      (payload->>'$.params.conversation_id') || CASE WHEN transport = 'imessage' \
      THEN '' ELSE coalesce('#' || (payload->>'$.params.thread_id'), '') END)";
+/// What the agent answered a message with, where no sense sent it (`ArcStore::list_answer`). One
+/// turn can answer several messages, and its words stand under the one it began with. A row with
+/// nothing recorded is null, so that `IS NULL` and `count` work on it, and [`ANSWER_NOTE`] says so.
+const ANSWER: &str = "(SELECT given.body->>'$.text' FROM main.runtime_blobs AS given \
+     WHERE given.key = 'answer:' || coalesce((\
+     SELECT substr(flag.name, length(idempotency_key) + 9) FROM main.control_flags AS flag \
+     WHERE (flag.name > 'waited:' || idempotency_key || char(10) \
+     AND flag.name < 'waited:' || idempotency_key || char(11)) \
+     OR (flag.name > 'joined:' || idempotency_key || char(10) \
+     AND flag.name < 'joined:' || idempotency_key || char(11)) LIMIT 1), idempotency_key) \
+     AND NOT EXISTS (SELECT 1 FROM main.control_flags AS flag \
+     WHERE flag.name = 'turn-refused:' || substr(given.key, 8) AND flag.value = 1))";
+/// What `read_as` says of [`ANSWER`], where a null could be taken for "I never replied".
+const ANSWER_NOTE: &str = "the answer recorded for this message; null means none was recorded, \
+     not that you never replied. What you sent is in side_effect_journal";
 /// Where a `turn_attempts` row's message is.
 const MESSAGE: &str = "main.inbound_journal WHERE idempotency_key = inbound_key";
 /// Where what a `side_effect_journal` row sent is.
@@ -101,6 +116,7 @@ const OTHER_NAMES: &[(&str, &[&str], &str, &str)] = &[
     ("inbound_journal", &["text"], "coalesce(payload->>'$.message', \
         (SELECT group_concat(value->>'$.text', char(10)) \
          FROM json_each(payload, '$.params.content_blocks')))", ""),
+    ("inbound_journal", &["answer"], ANSWER, ""),
     ("turn_attempts", &["id", "key", "idempotency_key"], "inbound_key", ""),
     ("turn_attempts", &["error"], "last_error", ""),
     ("turn_attempts", &["started_at_ms"], "last_started_ms", ""),
@@ -192,7 +208,7 @@ pub struct ReadOnlyQueryResult {
     pub row_count: usize,
     pub truncated: bool,
     pub truncation_reason: Option<String>,
-    /// The SQL behind each name the query used that its table doesn't have.
+    /// The SQL behind each name the query used that its table doesn't have, or what it means.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub read_as: BTreeMap<String, String>,
 }
@@ -700,7 +716,11 @@ struct Found {
 
 impl std::fmt::Display for Found {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.sql)?;
+        f.write_str(if self.sql == ANSWER {
+            ANSWER_NOTE
+        } else {
+            &self.sql
+        })?;
         match self.in_rows {
             Some((some, all)) if some < all => {
                 write!(f, " ({some} of {all} rows have it; the rest are null)")
