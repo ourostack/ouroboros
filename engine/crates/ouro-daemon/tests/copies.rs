@@ -5489,6 +5489,24 @@ mod one_of_them_was_away {
     }
 
     #[test]
+    fn a_copy_made_before_this_machine_gave_up_on_its_answer_does_not_stop_the_next_try() {
+        let w = World::new();
+        let first = w.start("mini");
+        let teams = w.teams_that(&first, true);
+        w.pass(MINUTE, &[&first]);
+        let zero = also_in_teams(&w, "zero");
+        assert!(teams.sense.send_inbound(&zero).unwrap().accepted);
+        assert!(first.host.wait_idle(Duration::from_secs(30)));
+        // The copy holds the answer as given: nothing has given up hearing that it arrived.
+        w.copy_database();
+        let second = w.start("studio");
+        w.pass_for_chats(8 * MINUTE, &[&first, &second]);
+        let key = format!("teams:teams:{}", zero.idempotency_key);
+        assert!(!first.store.settled_elsewhere(&key).unwrap());
+        assert!(first.asked("question zero") > 1, "it was tried again");
+    }
+
+    #[test]
     fn a_question_settled_by_this_machines_own_unconfirmed_answer_stays_owed_here() {
         let w = World::new();
         let first = w.start("mini");

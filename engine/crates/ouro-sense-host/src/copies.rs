@@ -333,7 +333,13 @@ impl Host {
     }
 
     fn may_take(&self, copies: &dyn Copies, job: &Job, chat: &str) -> Say {
-        if self.owed_elsewhere(copies, job) || copies.done(&job.key, &job.sense_id) {
+        // What is owed here isn't settled by this copy's own answer, which a copied database has too.
+        let over = if owed::is_owed_replay(&job.key) {
+            copies.answered_there(&job.key, &job.sense_id)
+        } else {
+            copies.done(&job.key, &job.sense_id)
+        };
+        if self.owed_elsewhere(copies, job) || over {
             return Say::Done;
         }
         if job.came_from.is_none() && copies.alone_for(&job.sense_id) {
