@@ -447,6 +447,19 @@ pub(super) fn start_afresh(
     watch: &mut JobMonitor,
     now_ms: u64,
 ) -> Result<(), String> {
+    // One started since and never saved is the old copy.
+    let mut unsaved = None;
+    let mut next = id_after(id, &watch.job_id);
+    while jobs
+        .store()
+        .get_job(&next)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        let after = id_after(id, &next);
+        unsaved = Some(std::mem::replace(&mut next, after));
+    }
+    let old = unsaved.as_ref().unwrap_or(&watch.job_id);
     // A command that ended makes its wake the last, whatever wakes are left.
     let last = watch.wake.as_ref().is_some_and(|w| w.last);
     // `exit` waits for the end itself, so that is still told. For `line` it's no news any more.
@@ -455,7 +468,7 @@ pub(super) fn start_afresh(
         && match &watch.ended {
             Some(end) => end.reason != "stopped",
             None => jobs
-                .status(&watch.job_id)
+                .status(old)
                 .is_ok_and(|j| j.status == JobStatus::Exited && !jobs.ended_by_restart(&j)),
         };
     let why = if watch.wake_on == WakeOn::Event {
@@ -471,17 +484,10 @@ pub(super) fn start_afresh(
         if let Some(wake) = watch.wake.as_mut() {
             wake.last = false;
         }
-        // One started since and never saved is the old copy, and what it printed is still to read.
-        let mut next = id_after(id, &watch.job_id);
-        while jobs
-            .store()
-            .get_job(&next)
-            .map_err(|e| e.to_string())?
-            .is_some()
-        {
-            watch.job_id = next;
+        if let Some(unsaved) = unsaved {
+            // What it printed is still to read.
+            watch.job_id = unsaved;
             watch.offset = 0;
-            next = id_after(id, &watch.job_id);
         }
         // The old script's losses say nothing about the new one.
         watch.relaunches = 0;
