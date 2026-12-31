@@ -5501,27 +5501,27 @@ mod one_of_them_was_away {
         // The copy holds the answer as given: nothing has given up hearing that it arrived.
         w.copy_database();
         let second = w.start("studio");
-        w.pass_for_chats(8 * MINUTE, &[&first, &second]);
+        // Another chat has the only place by the time this machine gives up, so the next try waits.
+        let hangs = w.hang_next_in_chat();
+        let two = InboundParams {
+            conversation_id: "a:other".into(),
+            ..also_in_teams(&w, "two")
+        };
+        assert!(teams.sense.send_inbound(&two).unwrap().accepted);
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while first.asked("question two") == 0 {
+            assert!(std::time::Instant::now() < until, "the turn never began");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
         let key = format!("teams:teams:{}", zero.idempotency_key);
-        let owed = first.store.owed_inbound(0).unwrap();
-        assert_eq!(owed[0].messages[0].inbound_key, key);
         let copied = second.store.recent_turns(0, 100).unwrap();
         assert!(ouro_arc::answered_in(&copied, &key), "{copied:?}");
-
-        // Another chat has the only place when Teams is back, so the next try waits for it.
-        let hangs = w.hang_next_in_chat();
-        first.hear(w.message("two"));
-        w.pass_for_chats_while_busy(2 * MINUTE, &[&first, &second]);
-        assert_eq!(first.asked("question two"), 1);
-        teams.sense.shutdown();
-        until_teams_is_gone(&first);
-        let back = w.teams_on(&first);
-        w.pass_for_chats_while_busy(3 * MINUTE, &[&first, &second]);
-        assert_eq!(sent_by(&back), 0, "the only place is still taken");
+        assert_eq!(first.asked("question zero"), 1, "the place is still taken");
         hangs.store(false, SeqCst);
         w.pass_for_chats(3 * MINUTE, &[&first, &second]);
-        assert_eq!(sent_by(&back), 1);
         assert!(!first.store.settled_elsewhere(&key).unwrap());
+        assert!(first.asked("question zero") > 1, "it was tried again");
     }
 
     #[test]
