@@ -14,6 +14,7 @@ jobs:
           - { name: base, git: false, disk: false, threads: 8 }
           - { name: git, git: true, disk: false, threads: 8 }
           - { name: disk, git: false, disk: true, threads: 8 }
+          - { name: d-drive, git: false, disk: false, tempd: true, threads: 8 }
           - { name: both, git: true, disk: true, threads: 8 }
           - { name: both16, git: true, disk: true, threads: 16 }
           - { name: both32, git: true, disk: true, threads: 32 }
@@ -30,11 +31,15 @@ jobs:
           Get-Volume | Format-Table DriveLetter,FileSystemType,SizeRemaining,Size | Out-String
           Get-MpComputerStatus -ErrorAction SilentlyContinue | Format-List RealTimeProtectionEnabled,AntivirusEnabled,AMRunningMode | Out-String
           (Get-Command git -All).Source
-          Get-ChildItem "C:\Program Files\Git\mingw64\bin\git.exe","C:\Program Files\Git\cmd\git.exe" | Format-Table FullName,Length | Out-String
-          foreach ($g in "C:\Program Files\Git\cmd\git.exe","C:\Program Files\Git\mingw64\bin\git.exe") { $t = Measure-Command { 1..100 | % { & $g rev-parse HEAD | Out-Null } }; "100 x $g $($t.TotalSeconds)s" }
+          foreach ($g in "C:\Program Files\Git\bin\git.exe","C:\Program Files\Git\cmd\git.exe","C:\Program Files\Git\ucrt64\bin\git.exe") { $t = Measure-Command { 1..100 | % { & $g rev-parse HEAD | Out-Null } }; "100 x $g $($t.TotalSeconds)s" }
       - if: matrix.git
         shell: pwsh
-        run: Add-Content $env:GITHUB_PATH "C:\Program Files\Git\mingw64\bin"
+        run: Add-Content $env:GITHUB_PATH "C:\Program Files\Git\ucrt64\bin"
+      - if: matrix.tempd
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory D:\t | Out-Null
+          Add-Content $env:GITHUB_ENV "TEMP=D:\t"; Add-Content $env:GITHUB_ENV "TMP=D:\t"
       - if: matrix.disk
         shell: pwsh
         run: |
