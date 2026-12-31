@@ -165,6 +165,18 @@ impl Remote {
         })
     }
 
+    fn shared_by(&self, callers: usize) {
+        let began = Instant::now();
+        while self.readers() < callers {
+            assert!(
+                began.elapsed() < HELD_LIMIT,
+                "{} of {callers} callers share the read",
+                self.readers()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn started(&self, kind: &str) {
         let began = Instant::now();
         while !self.dir.path().join(kind).exists() {
@@ -356,10 +368,10 @@ fn cancelling_either_reader_does_not_cancel_the_other_readers_answer() {
         let remote = Remote::new();
         let call = remote.call(0);
         remote.answer(&call, "synthetic");
-        remote.slow();
         let first = CancelToken::new();
         let second = CancelToken::new();
         std::thread::scope(|scope| {
+            let held = remote.hold_fetches();
             let one = scope.spawn(|| remote.copy.answer_to_until(&call, &first));
             remote.fetching();
             let (sent, received) = std::sync::mpsc::channel();
@@ -370,9 +382,10 @@ fn cancelling_either_reader_does_not_cancel_the_other_readers_answer() {
                 sent.send(copy.answer_to_until(borrowed_call, &other))
                     .unwrap();
             });
-            std::thread::sleep(Duration::from_millis(100));
+            remote.shared_by(2);
             if cancel_first {
                 first.cancel();
+                drop(held);
                 assert_eq!(one.join().unwrap(), Some(Ok("synthetic".into())));
                 assert_eq!(
                     received.recv_timeout(GIT_LIMIT).unwrap(),
@@ -380,18 +393,18 @@ fn cancelling_either_reader_does_not_cancel_the_other_readers_answer() {
                 );
             } else {
                 second.cancel();
+                assert_eq!(received.recv_timeout(HELD_LIMIT).unwrap(), None);
                 assert_eq!(
-                    received
-                        .recv_timeout(LOOK_FOR_ANSWER + Duration::from_millis(500))
-                        .unwrap(),
-                    None
+                    remote.readers(),
+                    1,
+                    "the cancelled caller waited for the read, or ended it"
                 );
+                drop(held);
                 assert_eq!(one.join().unwrap(), Some(Ok("synthetic".into())));
             }
             two.join().unwrap();
         });
-        let fetches = std::fs::read_to_string(remote.dir.path().join("fetches")).unwrap();
-        assert_eq!(fetches.lines().count(), 1);
+        assert_eq!(remote.at_the_remote("fetches"), 1);
     }
 }
 
@@ -428,16 +441,7 @@ fn eight_waiting_calls_share_one_read_and_do_not_hold_up_writes() {
             readers.iter().all(|reader| !reader.is_finished()),
             "leaving a call and reply waited for the fetch"
         );
-        let began = Instant::now();
-        while remote.readers() < readers.len() {
-            assert!(
-                began.elapsed() < HELD_LIMIT,
-                "{} of {} callers share the read",
-                remote.readers(),
-                readers.len()
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        remote.shared_by(readers.len());
         drop(held);
     });
     assert_eq!(
