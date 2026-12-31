@@ -1155,7 +1155,9 @@ for line in sys.stdin:
                 std::thread::sleep(Duration::from_millis(200));
                 std::fs::remove_file(root.join("hold")).unwrap();
                 assert_eq!(shown["start_limit_secs"], 600, "{shown}");
-                assert_eq!(call.join().unwrap(), runs);
+                // After the release comes the note that the server was restarted.
+                let said = call.join().unwrap();
+                assert_eq!(said.as_str().unwrap().lines().next(), Some(runs));
             });
         }
     }
