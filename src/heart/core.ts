@@ -16,10 +16,10 @@ import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelecti
 import { withCode } from "../repertoire/tools-base";
 import { FLOW_TOOL_REFUSALS, SETTLE_CHECK_BACK_CADENCE } from "../repertoire/tools-flow";
 import { createKeepInTouch, offersMidTurnSpeech, type KeepInTouch } from "./keep-in-touch";
-import { buildToolImagesMessage, canModelSeeToolImages, toolImagesNote, type ToolCallImages } from "./tool-images";
+import { buildToolImagesMessage, canModelSeeToolImages, TOOL_IMAGES_INTRO, toolImagesNote, type ToolCallImages } from "./tool-images";
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments";
 import type { ApprovalContinuationClaim, ApprovalRecord, JsonObject } from "./approval-store";
-import { APPROVAL_TERMINAL_TEXT, DIRECT_REPLY_DELIVERED, materializeApprovalTerminal } from "./session-events";
+import { APPROVAL_TERMINAL_TEXT, DIRECT_REPLY_DELIVERED, materializeApprovalTerminal, STEP_LIMIT_AUTO_CONTINUE_PROMPT } from "./session-events";
 import { digestApprovalToolDefinition } from "./tool-approval";
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval";
 import { getChannelCapabilities, channelToFacing, type Facing } from "@ouro.bot/friends"
@@ -1175,7 +1175,8 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
     const message = messages[index]
     if (message?.role !== "user") continue
     const text = messageContentText(message.content).replace(/\s+/g, " ").trim()
-    if (!text) continue
+    // The harness saved these two in the middle of a request's work; what fails after them is still that request's.
+    if (!text || text === STEP_LIMIT_AUTO_CONTINUE_PROMPT || text.startsWith(TOOL_IMAGES_INTRO)) continue
     userRequests.push({ index, text })
   }
   const current = userRequests.at(-1)
@@ -1205,6 +1206,9 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
     // Older turns saved the guard's coded reason or the standing permission's JSON, sometimes with a budget note.
     if (/ \(code: guardrail-blocked\)(?:$|\n\n\[step budget\])/.test(content)
       || content.startsWith('{"ok":false,"error":{"code":"routine_action_denied",')) continue
+    // Another request's failure is not owed here: saving a card must not be held up by a bell that broke in between.
+    const askedFor = userRequests.findLast((request) => request.index < index)!.text
+    if (askedFor !== current.text && toolResultIndicatesFailure(content)) continue
     if (toolResultIndicatesFailure(content)) {
       if (index < current.index) failedEffects.set(effect.fingerprint, effect)
     } else if (!LAPSED_APPROVAL_RESULTS.has(content)) {
