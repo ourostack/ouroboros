@@ -9,6 +9,7 @@ use crate::query::open_readonly_connection;
 use crate::schema;
 use crate::util::{from_i64, to_i64, validate_id};
 use ouro_core::private_files;
+use ouro_core::redact::SecretRedactor;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde::Serialize;
@@ -17,7 +18,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 /// How long every SQLite connection waits on lock contention before giving up.
@@ -168,6 +169,7 @@ pub struct Tx<'a> {
     conn: &'a Connection,
     /// Written beside the database once this transaction commits.
     pub(crate) custody: std::cell::Cell<Option<crate::retention::Custody>>,
+    pub(crate) redactor: Option<Arc<SecretRedactor>>,
 }
 
 impl<'a> Tx<'a> {
@@ -472,6 +474,8 @@ pub struct ArcStore {
     snapshot_read_failures: Arc<AtomicUsize>,
     pub(crate) receipt_gate: Arc<Mutex<crate::receipts::ReceiptState>>,
     pub(crate) direct_approval: Option<Arc<crate::runtime::DirectApproval>>,
+    /// What memory searches hide.
+    pub(crate) redactor: Arc<RwLock<Option<Arc<SecretRedactor>>>>,
 }
 
 impl Clone for ArcStore {
@@ -483,6 +487,7 @@ impl Clone for ArcStore {
             snapshot_read_failures: Arc::clone(&self.snapshot_read_failures),
             receipt_gate: Arc::clone(&self.receipt_gate),
             direct_approval: self.direct_approval.clone(),
+            redactor: Arc::clone(&self.redactor),
         }
     }
 }
@@ -772,6 +777,7 @@ impl ArcStore {
             snapshot_read_failures: Arc::new(AtomicUsize::new(0)),
             receipt_gate: crate::receipts::shared_receipts(path),
             direct_approval: None,
+            redactor: Arc::default(),
         }
     }
 
@@ -823,6 +829,7 @@ impl ArcStore {
         let inner = Tx {
             conn: &tx,
             custody: Default::default(),
+            redactor: self.redactor(),
         };
         let out = f(&inner)?;
         let custody = inner.custody.take();
@@ -849,6 +856,7 @@ impl ArcStore {
         let out = f(&Tx {
             conn: &tx,
             custody: Default::default(),
+            redactor: self.redactor(),
         })?;
         tx.commit()?;
         self.readers().push(conn);

@@ -234,6 +234,7 @@ impl MemoryTools {
         clock: Arc<dyn Clock>,
         redactor: Arc<SecretRedactor>,
     ) -> Self {
+        store.hide_in_memory(Arc::clone(&redactor));
         Self {
             bundle_root,
             store,

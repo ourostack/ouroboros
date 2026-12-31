@@ -635,3 +635,30 @@ fn a_friend_two_copies_changed_is_found_by_what_either_noted() {
         assert_eq!(hits[0].id, "pat");
     }
 }
+
+#[test]
+fn a_secret_learned_later_leaves_the_index_and_dates_nothing_anew() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let body = json!({"content": "The door opens to copper violin meadow"});
+    store.put_record(KIND_EPISODES, "door", &body).unwrap();
+    let first_ms = 1_781_006_400_000; // 2026-06-09T12:00:00Z
+    store.sync_memory_index(None, first_ms).unwrap();
+
+    let redactor = std::sync::Arc::new(ouro_core::redact::SecretRedactor::new());
+    store.hide_in_memory(std::sync::Arc::clone(&redactor));
+    redactor.add_vault_value("copper violin meadow");
+    let now_ms = first_ms + 86_400_000;
+    assert_eq!(store.sync_memory_index(None, now_ms).unwrap().updated, 1);
+    assert_eq!(store.sync_memory_index(None, now_ms).unwrap().unchanged, 1);
+
+    let options = MemorySearchOptions {
+        kinds: Vec::new(),
+        limit: 5,
+        now_ms,
+    };
+    assert!(store.search_memory("violin", &options).unwrap().is_empty());
+    let found = store.search_memory("door", &options).unwrap();
+    assert_eq!(found[0].title, "The door opens to [REDACTED:vault]");
+    assert_eq!(found[0].updated_at_ms, first_ms);
+}

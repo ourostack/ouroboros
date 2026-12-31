@@ -1,7 +1,7 @@
 //! Personal continuity while awake: exact friend resolution, promise tracking and episodic
 //! recall, end to end through the memory tools, the friend context and daemon turns.
 
-use ouro_arc::{ArcStore, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
+use ouro_arc::{ArcStore, KIND_EPISODES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream,
@@ -78,6 +78,7 @@ struct Harness {
     root: PathBuf,
     store: Arc<ArcStore>,
     clock: Arc<ManualClock>,
+    redactor: Arc<SecretRedactor>,
     tools: MemoryTools,
 }
 
@@ -86,16 +87,18 @@ impl Harness {
         let root = bundle(dir);
         let store = Arc::new(ArcStore::open_bundle(&root).unwrap());
         let clock = Arc::new(ManualClock::new(NOW));
+        let redactor = Arc::new(SecretRedactor::new());
         let tools = MemoryTools::new(
             root.clone(),
             Arc::clone(&store),
             Arc::clone(&clock) as Arc<dyn Clock>,
-            Arc::new(SecretRedactor::new()),
+            Arc::clone(&redactor),
         );
         Self {
             root,
             store,
             clock,
+            redactor,
             tools,
         }
     }
@@ -1712,6 +1715,111 @@ fn a_model_reads_past_the_first_hits_and_puts_what_matters_first() {
         asked[0]
     );
     assert!(!asked[0].contains("sk-ant-api03-a1B2"), "{}", asked[0]);
+}
+
+/// Whether a text gives away part of a secret: two of a phrase's words in a row, or eight of a
+/// token's characters.
+fn gives_away(text: &str, secret: &str) -> bool {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words: Vec<&str> = secret.split_whitespace().collect();
+    if words.len() > 1 {
+        return words.windows(2).any(|pair| text.contains(&pair.join(" ")));
+    }
+    (0..=secret.len() - 8).any(|at| text.contains(&secret[at..at + 8]))
+}
+
+/// A snippet can start or end anywhere, so each secret is put at every distance from the word
+/// asked about, and in every place a memory's words are cut to length.
+#[test]
+fn no_part_of_a_secret_is_read_or_shown_wherever_a_memory_is_cut() {
+    let filler = |n: usize| "and then on ".chars().cycle().take(n).collect::<String>();
+    for (label, secret) in [
+        (
+            "Authorization: Bearer",
+            "q7ZtR2mXv9KcB4nLwP8sYd3HfG6jTa1EuQ5oViMx",
+        ),
+        (
+            "aws_secret_access_key =",
+            "Wj4RkT9bNz2QhXc7VmL5pFs8YdG3aKe6UoB1iZqE",
+        ),
+        ("The door opens to", "copper violin meadow lantern"),
+        ("The safe opens to", "quartz  ribbon saddle  plum"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, model) = reading(dir.path(), Some("thermostat"));
+        if secret.contains(' ') {
+            h.redactor.add_vault_value(secret);
+        }
+        let hidden = format!("{label} {secret}");
+        let start = (0..100).map(|n| {
+            let (far, near) = (filler(170), filler(n));
+            format!("- {far} {hidden} {near} thermostat {n} broke")
+        });
+        let end =
+            (230..330).map(|n| format!("- thermostat {n} broke {} {hidden} again", filler(n)));
+        let diary: Vec<String> = start.chain(end).collect();
+        write(
+            &h.root,
+            "desk/_record/diary/2026-11-03.md",
+            &diary.join("\n"),
+        );
+        let above = (40..120).map(|n| {
+            let far = filler(n);
+            format!("- {far} {hidden} Cedric rang\n- She says the thermostat 1{n:03} broke")
+        });
+        let above: Vec<String> = above.collect();
+        write(
+            &h.root,
+            "desk/_record/diary/2026-11-04.md",
+            &above.join("\n"),
+        );
+        for n in 60..180 {
+            let record = json!({
+                "text": format!("{} {hidden} thermostat {n} broke", filler(n)),
+                "status": format!("{} {hidden}", filler(n - 60)),
+                "dueAt": format!("{} {hidden}", filler(n - 60)),
+            });
+            h.store
+                .put_record(KIND_EPISODES, &format!("e{n}"), &record)
+                .unwrap();
+        }
+
+        let lines = json!({"query": "Cedric thermostat", "also": ["heating"], "kinds": ["diary"], "limit": 30});
+        let records = json!({"query": "thermostat", "also": ["heating"], "kinds": [KIND_EPISODES], "limit": 30});
+        let mut replies = vec![
+            h.ok("recall_memory", lines.clone()),
+            h.ok("recall_memory", records.clone()),
+        ];
+        h.tools = h.tools.with_reader(None);
+        replies.push(h.ok("recall_memory", lines));
+        replies.push(h.ok("recall_memory", records));
+        replies.push(h.ok(
+            "recall_memory",
+            json!({"kinds": [KIND_EPISODES], "limit": 30}),
+        ));
+        for reply in &replies {
+            assert!(!gives_away(&reply.to_string(), secret), "{label}: {reply}");
+        }
+
+        let asked = model.asked.lock().unwrap();
+        assert_eq!(asked.len(), 2, "{label}");
+        for asked in asked.iter() {
+            let leak = asked.lines().find(|line| gives_away(line, secret));
+            assert_eq!(leak, None, "{label}");
+        }
+        // The word asked about stays in view, and so does what is around a secret.
+        let above = (40..120).map(|n| 1000 + n);
+        for n in (0..100).chain(230..330).chain(above) {
+            let said = format!("thermostat {n} broke");
+            assert!(asked[0].contains(&said), "{label}: {said}");
+        }
+        for n in 60..180 {
+            let said = format!("thermostat {n} broke");
+            assert!(asked[1].contains(&said), "{label}: {said}");
+        }
+        let above = |line: &str| line.contains("[REDACTED") && line.contains(" / - She says");
+        assert!(asked[0].lines().any(above), "{label}");
+    }
 }
 
 #[test]

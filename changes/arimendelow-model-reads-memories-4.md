@@ -1,0 +1,1 @@
+- **A memory search never shows part of a secret.** `recall_memory` and `ouro-v2 memory search` shortened a memory before they hid the secrets in it, so a snippet that began or ended inside a key or a saved passphrase could show the rest of it. Secrets are now hidden in the whole memory first, and are no longer kept in the search index.

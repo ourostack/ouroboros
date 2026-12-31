@@ -27,12 +27,14 @@ use crate::store::{
 };
 use crate::util::{day_from_ms, sha256_hex, to_i64};
 use ouro_core::friend_files::read_friends;
+use ouro_core::redact::SecretRedactor;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, PoisonError};
 use std::time::UNIX_EPOCH;
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 10;
@@ -290,27 +292,57 @@ struct PendingDoc {
 }
 
 impl PendingDoc {
-    fn new(kind: &str, id: &str, title: String, body: String, explicit_ts_ms: Option<u64>) -> Self {
-        let clean_title = whole_words(&title, MAX_TITLE_CHARS - 3);
+    fn new(kind: &str, id: &str, title: &str, body: &str, explicit_ts_ms: Option<u64>) -> Self {
+        let title = whole_words(title, MAX_TITLE_CHARS - 3);
         let body = body.trim().to_string();
-        let doc_id = format!("{kind}:{id}");
-        let mut digest_input =
-            String::with_capacity(kind.len() + clean_title.len() + body.len() + 4);
-        digest_input.push_str(kind);
-        digest_input.push('\0');
-        digest_input.push_str(&clean_title);
-        digest_input.push('\0');
-        digest_input.push_str(&body);
-        let content_sha256 = sha256_hex(digest_input.as_bytes());
         Self {
-            doc_id,
+            doc_id: format!("{kind}:{id}"),
             kind: kind.to_string(),
-            title: clean_title,
+            content_sha256: content_sha256(kind, &title, &body),
+            title,
             body,
             explicit_ts_ms,
-            content_sha256,
         }
     }
+
+    /// The same document as the index keeps it, with its secrets hidden. Its hash is then two, of
+    /// what was written and of what is kept, so a secret learned later is hidden at the next sync.
+    fn kept_as(mut self, title: &str, body: &str) -> Self {
+        let title = whole_words(title, MAX_TITLE_CHARS - 3);
+        let body = body.trim().to_string();
+        if title != self.title || body != self.body {
+            let kept = content_sha256(&self.kind, &title, &body);
+            self.content_sha256 = format!("{}:{kept}", self.content_sha256);
+            (self.title, self.body) = (title, body);
+        }
+        self
+    }
+}
+
+fn content_sha256(kind: &str, title: &str, body: &str) -> String {
+    sha256_hex(format!("{kind}\0{title}\0{body}").as_bytes())
+}
+
+/// Whether two [`PendingDoc`] hashes are of the same words, whatever was hidden in them.
+fn same_words(a: &str, b: &str) -> bool {
+    a.split(':').next() == b.split(':').next()
+}
+
+/// A text with its secrets hidden. A snippet or title is cut only from a text that has been through
+/// here: once cut, a key without its label, or half a passphrase, is one no redactor recognises.
+fn hide(redactor: Option<&SecretRedactor>, text: &str) -> String {
+    redactor.map_or_else(|| text.to_string(), |r| r.redact(text))
+}
+
+/// A record with the secrets in each of its strings hidden, before any is trimmed.
+fn hide_value(redactor: Option<&SecretRedactor>, value: &Value) -> Value {
+    redactor.map_or_else(|| value.clone(), |r| r.redact_value(value))
+}
+
+/// A record's text as it may be shown. It is redacted again once flat, for a secret known only by
+/// the key it is under.
+fn shown_text(redactor: Option<&SecretRedactor>, body: &Value) -> String {
+    hide(redactor, &flatten_json_text(&hide_value(redactor, body)))
 }
 
 fn is_bundle_kind(kind: &str) -> bool {
@@ -746,7 +778,7 @@ fn friend_world(friends_dir: &Path, id: &str) -> String {
     lines.collect()
 }
 
-fn collect_bundle_docs(bundle_root: &Path) -> Vec<PendingDoc> {
+fn collect_bundle_docs(bundle_root: &Path, redactor: Option<&SecretRedactor>) -> Vec<PendingDoc> {
     let mut docs = Vec::new();
 
     // 1. desk/_record/diary/*.md
@@ -759,7 +791,10 @@ fn collect_bundle_docs(bundle_root: &Path) -> Vec<PendingDoc> {
         {
             let title = extract_markdown_title(&text, &rel);
             let ts = record_file_ms(&rel, &path);
-            docs.push(PendingDoc::new(KIND_DIARY, &rel, title, text, ts));
+            let kept = hide(redactor, &text);
+            let kept_title = hide(redactor, &extract_markdown_title(&kept, &rel));
+            let doc = PendingDoc::new(KIND_DIARY, &rel, &title, &text, ts);
+            docs.push(doc.kept_as(&kept_title, &kept));
         }
     }
 
@@ -773,7 +808,10 @@ fn collect_bundle_docs(bundle_root: &Path) -> Vec<PendingDoc> {
         {
             let title = extract_markdown_title(&text, &rel);
             let ts = file_mtime_ms(&path);
-            docs.push(PendingDoc::new(KIND_NOTES, &rel, title, text, ts));
+            let kept = hide(redactor, &text);
+            let kept_title = hide(redactor, &extract_markdown_title(&kept, &rel));
+            let doc = PendingDoc::new(KIND_NOTES, &rel, &title, &text, ts);
+            docs.push(doc.kept_as(&kept_title, &kept));
         }
     }
 
@@ -795,21 +833,23 @@ fn collect_bundle_docs(bundle_root: &Path) -> Vec<PendingDoc> {
             .filter(|s| !s.is_empty())
             .unwrap_or(&stem)
             .to_string();
-        let title = val
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&id)
-            .to_string();
         let world = friend_world(&friends_dir, &id);
-        let body = format!("{}\n{world}", format_friend_body(&val));
-        let body = body.trim().to_string();
-        if body.is_empty() && title.is_empty() {
+        let text_of = |val: &Value| {
+            let title = val
+                .as_object()
+                .and_then(|obj| non_empty_str(obj, "name"))
+                .unwrap_or(&id)
+                .to_string();
+            (title, format!("{}\n{world}", format_friend_body(val)))
+        };
+        let (title, body) = text_of(&val);
+        if body.trim().is_empty() && title.is_empty() {
             continue;
         }
+        let (kept_title, kept) = text_of(&hide_value(redactor, &val));
         let ts = extract_timestamp_ms(&val).or_else(|| file_mtime_ms(&path));
-        docs.push(PendingDoc::new(KIND_FRIENDS, &id, title, body, ts));
+        let doc = PendingDoc::new(KIND_FRIENDS, &id, &title, &body, ts);
+        docs.push(doc.kept_as(&hide(redactor, &kept_title), &hide(redactor, &kept)));
     }
 
     docs
@@ -1161,20 +1201,22 @@ fn note_person(rel_path: &str) -> Option<String> {
 }
 
 /// A hit for a continuity record, with provenance read from its canonical body.
-fn record_hit(kind: &str, id: &str, body: &Value, fallback_ms: u64) -> MemoryHit {
-    let title = whole_words(&extract_json_title(body, id), MAX_TITLE_CHARS - 3);
-    let (due, due_at_ms) = extract_due(body);
+fn record_hit(tx: &Tx<'_>, kind: &str, id: &str, body: &Value, fallback_ms: u64) -> MemoryHit {
+    let redactor = tx.redactor.as_deref();
+    let shown = hide_value(redactor, body);
+    let title = hide(redactor, &extract_json_title(&shown, id));
+    let (_, due_at_ms) = extract_due(body);
     let (friend_ids, people) = extract_links(body);
     MemoryHit {
         kind: kind.to_string(),
         id: id.to_string(),
-        title,
+        title: whole_words(&title, MAX_TITLE_CHARS - 3),
         snippet: String::new(),
         updated_at_ms: extract_timestamp_ms(body).unwrap_or(fallback_ms),
         score: 0.0,
-        status: extract_status(body),
+        status: extract_status(&shown),
         open: lifecycle_open(kind, body),
-        due,
+        due: extract_due(&shown).0,
         due_at_ms,
         friend_ids,
         people,
@@ -1629,7 +1671,7 @@ fn worded_recall(
             bundle_hit(&text.kind, &text.id, &text.title, line.at_ms)
         } else {
             match canonical_body(tx, &text.kind, &text.id)? {
-                Some(body) => record_hit(&text.kind, &text.id, &body, text.at_ms),
+                Some(body) => record_hit(tx, &text.kind, &text.id, &body, text.at_ms),
                 None => return Ok(None),
             }
         };
@@ -1757,7 +1799,7 @@ fn every_word_recall(
                 bundle_hit(&row.kind, &row.id, &row.title, row.indexed_ms)
             } else {
                 match canonical_body(tx, &row.kind, &row.id)? {
-                    Some(body) => record_hit(&row.kind, &row.id, &body, row.indexed_ms),
+                    Some(body) => record_hit(tx, &row.kind, &row.id, &body, row.indexed_ms),
                     // The index is ahead of a deletion; never cite a record that is gone.
                     None => continue,
                 }
@@ -1855,7 +1897,7 @@ fn listed_recall(
                     .get(&format!("{kind}:{}", rec.id))
                     .copied()
                     .unwrap_or(0);
-                let hit = record_hit(kind, &rec.id, &rec.body, seen);
+                let hit = record_hit(tx, kind, &rec.id, &rec.body, seen);
                 if keep(&hit) {
                     listed.push((hit, ListedSource::Record(rec.body)));
                 }
@@ -1882,7 +1924,7 @@ fn listed_recall(
                 )
                 .optional()?
                 .unwrap_or_default(),
-            ListedSource::Record(body) => flatten_json_text(&body),
+            ListedSource::Record(body) => shown_text(tx.redactor.as_deref(), &body),
         };
         hit.snippet = clean_snippet("", &body, &hit.title);
         hits.push(hit);
@@ -1891,6 +1933,21 @@ fn listed_recall(
 }
 
 impl ArcStore {
+    /// Has memory searches hide what `redactor` knows, in the index and in every hit. It keeps
+    /// learning: a secret it is told of later is out of the index at the next
+    /// [`ArcStore::sync_memory_index`].
+    pub fn hide_in_memory(&self, redactor: Arc<SecretRedactor>) {
+        *self
+            .redactor
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(redactor);
+    }
+
+    pub(crate) fn redactor(&self) -> Option<Arc<SecretRedactor>> {
+        let redactor = self.redactor.read();
+        redactor.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Returns `true` when bundled SQLite has FTS5 enabled and `memory_fts` is present.
     pub fn fts5_available(&self) -> Result<bool> {
         let conn = self.lock_conn();
@@ -1915,7 +1972,10 @@ impl ArcStore {
         now_ms: u64,
     ) -> Result<MemorySyncReceipt> {
         // Perform filesystem reads before acquiring the SQLite write lock.
-        let bundle_docs = bundle_root.map(collect_bundle_docs).unwrap_or_default();
+        let redactor = self.redactor();
+        let bundle_docs = bundle_root
+            .map(|root| collect_bundle_docs(root, redactor.as_deref()))
+            .unwrap_or_default();
         let sync_bundle = bundle_root.is_some();
 
         self.transaction(|tx| {
@@ -1928,7 +1988,13 @@ impl ArcStore {
                     let title = extract_json_title(&rec.body, &rec.id);
                     let body = flatten_json_text(&rec.body);
                     let explicit_ts = extract_timestamp_ms(&rec.body);
-                    docs.push(PendingDoc::new(kind, &rec.id, title, body, explicit_ts));
+                    let shown = hide_value(redactor.as_deref(), &rec.body);
+                    let kept_title = extract_json_title(&shown, &rec.id);
+                    let doc = PendingDoc::new(kind, &rec.id, &title, &body, explicit_ts);
+                    docs.push(doc.kept_as(
+                        &hide(redactor.as_deref(), &kept_title),
+                        &hide(redactor.as_deref(), &flatten_json_text(&shown)),
+                    ));
                 }
             }
             docs.extend(bundle_docs);
@@ -1972,7 +2038,10 @@ impl ArcStore {
                         receipt.unchanged += 1;
                         continue;
                     }
-                    let new_ts = doc.explicit_ts_ms.unwrap_or(now_ms);
+                    // Hiding a secret in it is no news about an undated record.
+                    let same = same_words(old_sha, &doc.content_sha256);
+                    let seen_ms = if same { *old_ts } else { now_ms };
+                    let new_ts = doc.explicit_ts_ms.unwrap_or(seen_ms);
                     let ts_i64 = to_i64(new_ts, "updated_at_ms")?;
                     conn.execute(
                         "DELETE FROM memory_fts WHERE rowid = ?1",
