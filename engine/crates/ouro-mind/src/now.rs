@@ -187,6 +187,12 @@ impl Step {
             Some(row) if !row.id.ends_with(&format!("#{}", self.text)) => {
                 format!("#{} {text} (no row {})", self.number, clean(&row.id))
             }
+            None if self.lost => {
+                format!(
+                    "#{} {text} (can't read its card's Steps table)",
+                    self.number
+                )
+            }
             _ => format!("#{} {text}", self.number),
         }
     }
