@@ -3,12 +3,13 @@
 //! An agent plans the steps left before people have something in the order it wrote them down,
 //! and while nothing is late it seldom asks whether one could start now. Told that beforehand, or
 //! asked beside the call that puts the work off, it went on as before. Asked once it had nothing
-//! else to do, it found and cut such waits (docs/testing-guide.md has the counts). So the first
-//! `rest` of such a turn is handed back with the question. The next one ends the turn, whatever
-//! the agent makes of it: nothing is held or refused.
+//! else to do, it found and cut such waits ("A question before a turn rests" in
+//! docs/testing-guide.md has the counts). So the first `rest` of such a turn is handed back once,
+//! with the question. It can rest again straight away, whatever it makes of it.
 
+use crate::effort::TURN_MARK;
 use crate::exec::ToolCall;
-use crate::message::{ContentBlock, Message, Role};
+use crate::message::{ContentBlock, Message, Role, ToolDescriptor};
 use serde_json::Value;
 
 /// How the question starts, so a turn that has been asked, also before a restart, isn't again.
@@ -21,11 +22,23 @@ Is the line working as fast as it can on that, or can it go faster? Follow it fr
 Skip no test or read, send or switch on nothing early, and keep to any order a person set. Do what you find in this turn. If there is nothing, just end the turn again.";
 
 /// Why the first `rest` of such a turn didn't end it.
-pub const NOT_YET: &str = "one look first, asked below. The next rest ends the turn";
+pub const NOT_YET: &str = "one look first, asked below. Call rest again to end the turn";
 
 /// The most of the turn's calls the question names, its newest, and how much it says of each.
 const NAMED: usize = 8;
 const SHOWN: usize = 260;
+
+/// Where the turn that starts at `turn_start` really began: after a restart it goes on under the
+/// same mark, further down.
+fn own_start(history: &[Message], turn_start: usize) -> usize {
+    let turn_start = turn_start.min(history.len());
+    history
+        .get(turn_start)
+        .and_then(|m| m.id.as_deref())
+        .filter(|id| id.starts_with(TURN_MARK))
+        .and_then(|id| history.iter().position(|m| m.id.as_deref() == Some(id)))
+        .map_or(turn_start, |first| first.min(turn_start))
+}
 
 /// What `call` leaves waiting, or passes to another session or a later turn.
 fn leaves(name: &str, input: &Value) -> Option<String> {
@@ -48,21 +61,31 @@ fn leaves(name: &str, input: &Value) -> Option<String> {
     Some(format!("- {name}: {}", &what[..end]))
 }
 
-/// The question for a turn about to rest: `turn` is what it added to history before `calls`, the
-/// step that rests. `None` when it leaves nothing waiting, was asked already, or ends a phone call.
-pub(crate) fn question(turn: &[Message], calls: &[ToolCall]) -> Option<String> {
-    let hangs_up = |c: &ToolCall| {
-        c.name == "rest"
-            && (c.input["hang_up_silently"] == true
-                || c.input["hang_up"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty()))
-    };
+/// The question for a turn about to rest. `history` ends just before `calls`, the step that rests,
+/// and the turn's own part starts at `turn_start`. `None` when it leaves nothing waiting or was
+/// asked already, when the `rest` also puts a tapback on a message, and on a phone call, where
+/// `rest` is how the agent listens.
+pub(crate) fn question(
+    history: &[Message],
+    turn_start: usize,
+    calls: &[ToolCall],
+    tools: &[ToolDescriptor],
+) -> Option<String> {
+    let rest = calls.iter().find(|c| c.name == "rest")?;
+    let on_a_call = tools
+        .iter()
+        .any(|t| t.name == "rest" && t.input_schema["properties"].get("hang_up").is_some());
+    let reacts = rest.input["react"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty());
+    if on_a_call || reacts {
+        return None;
+    }
+    let turn = &history[own_start(history, turn_start)..];
     let asked = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(LEAVES_WAITING));
-    if calls.iter().any(hangs_up)
-        || turn
-            .iter()
-            .any(|m| m.role == Role::User && m.content.iter().any(asked))
+    if turn
+        .iter()
+        .any(|m| m.role == Role::User && m.content.iter().any(asked))
     {
         return None;
     }
@@ -113,6 +136,18 @@ mod tests {
         vec![call("rest", json!({"reason": "done"}))]
     }
 
+    fn tools(on_a_call: bool) -> Vec<ToolDescriptor> {
+        let mut args = json!({"type": "object", "properties": {"reason": {"type": "string"}}});
+        if on_a_call {
+            args["properties"]["hang_up"] = json!({"type": "string"});
+        }
+        vec![ToolDescriptor::new("rest", "end the turn", args)]
+    }
+
+    fn asks(turn: &[Message], calls: &[ToolCall]) -> Option<String> {
+        question(turn, 0, calls, &tools(false))
+    }
+
     #[test]
     fn names_what_the_turn_leaves_waiting() {
         for (name, input, named) in [
@@ -140,39 +175,55 @@ mod tests {
             ),
         ] {
             let line = format!("- {name}: {named}\n]\n");
-            let earlier = question(&made(name, input.clone(), false), &rest()).unwrap();
+            let earlier = asks(&made(name, input.clone(), false), &rest()).unwrap();
             assert!(earlier.contains(&line), "{earlier}");
             let mut beside = rest();
             beside.insert(0, call(name, input));
-            assert_eq!(question(&[], &beside), Some(earlier));
+            assert_eq!(asks(&[], &beside), Some(earlier));
         }
     }
 
     #[test]
     fn asks_nothing_when_nothing_is_left_waiting_or_it_was_asked_before() {
         let steer = json!({"guidance": "Merge it."});
-        assert_eq!(question(&[], &rest()), None);
+        assert_eq!(asks(&[], &rest()), None);
         let ran = made("shell", json!({"command": "ls"}), false);
-        assert_eq!(question(&ran, &rest()), None);
+        assert_eq!(asks(&ran, &rest()), None);
         let failed = made("steer_session", steer.clone(), true);
-        assert_eq!(question(&failed, &rest()), None);
+        assert_eq!(asks(&failed, &rest()), None);
 
         let mut turn = made("steer_session", steer, false).to_vec();
-        let asked = question(&turn, &rest()).unwrap();
+        let asked = asks(&turn, &rest()).unwrap();
         turn.push(Message::user_text(asked));
-        assert_eq!(question(&turn, &rest()), None);
+        assert_eq!(asks(&turn, &rest()), None);
     }
 
     #[test]
-    fn a_goodbye_on_the_phone_is_not_kept_waiting() {
+    fn a_turn_that_goes_on_after_a_restart_keeps_what_it_left_and_whether_it_was_asked() {
+        let steer = json!({"guidance": "Merge it."});
+        let opening = |text: &str, id: &str| Message::user_text(text).with_id(id);
+        let mut history = made("hand_off", json!({"job": "An older turn's."}), false).to_vec();
+        history.push(opening("Is it out?", "turn:b"));
+        history.extend(made("steer_session", steer, false));
+        history.push(opening(crate::turn::GO_ON, "turn:b"));
+        let start = history.len() - 1;
+        let asked = question(&history, start, &rest(), &tools(false)).unwrap();
+        assert!(
+            asked.contains("Merge it.") && !asked.contains("An older turn's."),
+            "{asked}"
+        );
+
+        history.insert(start, Message::user_text(asked));
+        assert_eq!(question(&history, start + 1, &rest(), &tools(false)), None);
+    }
+
+    #[test]
+    fn a_phone_call_and_a_tapback_are_not_kept_waiting() {
         let turn = made("hand_off", json!({"job": "Book it."}), false);
-        for bye in [
-            json!({"hang_up": "Bye!"}),
-            json!({"hang_up_silently": true}),
-        ] {
-            assert_eq!(question(&turn, &[call("rest", bye)]), None);
-        }
-        let blank = json!({"hang_up": "", "hang_up_silently": false});
-        assert!(question(&turn, &[call("rest", blank)]).is_some());
+        assert_eq!(question(&turn, 0, &rest(), &tools(true)), None);
+        let taps = [call("rest", json!({"react": "heart"}))];
+        assert_eq!(asks(&turn, &taps), None);
+        // Some models fill every field.
+        assert!(asks(&turn, &[call("rest", json!({"react": ""}))]).is_some());
     }
 }

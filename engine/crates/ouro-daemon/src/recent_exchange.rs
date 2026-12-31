@@ -346,6 +346,7 @@ fn harness_wrote(text: &str) -> bool {
         THOUGHT_ONLY_PROMPT,
         CUT_CALL_PROMPT,
         GO_ON,
+        ouro_core::look_ahead::LEAVES_WAITING,
         ouro_mind::now::NEWS_PREFIX,
         crate::outbound_record::NOTE_PREFIX,
         crate::outbound_record::UNSAVED_PREFIX,
@@ -1077,6 +1078,10 @@ mod tests {
             ]
             .map(ContentBlock::text),
         );
+        results.push(ContentBlock::text(format!(
+            "{}\n- hand_off: LEFT",
+            ouro_core::look_ahead::LEAVES_WAITING
+        )));
         let (calls, results) = (Message::assistant(calls), Message::user(results));
         vec![
             opening,
@@ -1130,6 +1135,7 @@ mod tests {
                 "HANDED",
                 "BRIEF",
                 "WAITED",
+                "LEFT",
             ] {
                 assert!(!sent.contains(unsaid), "{unsaid}: {sent}");
             }

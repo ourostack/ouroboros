@@ -6332,8 +6332,10 @@ fn drive(
             predecessor_disposition: dctx.predecessor_disposition,
             ownership_fence: dctx.ownership_fence,
             look_ahead: look_ahead::question(
-                &history[dctx.turn_start.min(assistant_message_index)..assistant_message_index],
+                &history[..assistant_message_index],
+                dctx.turn_start,
                 &calls,
+                &request.tools,
             )
             .filter(|_| steps_left),
         };
