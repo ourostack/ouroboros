@@ -216,7 +216,7 @@ impl SenseHandler for MailHandler {
             });
         }
         if self.paused.load(Ordering::SeqCst) {
-            return Err(RpcError::new(code::RETRYABLE, "mail sense is paused"));
+            return Err(RpcError::paused("mail sense is paused"));
         }
         if !matches!(p.kind, OutboundKind::Message | OutboundKind::StreamFinal) {
             return Ok(DeliveryReceipt {

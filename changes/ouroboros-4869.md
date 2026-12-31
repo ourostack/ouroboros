@@ -1,0 +1,1 @@
+- A reply still owed from before a pause, and stopped by a second pause of all sending as it went out, is now sent once at the next resume. Before, it was never sent.

@@ -18,11 +18,12 @@ use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
     Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, NullSink,
-    OutboundParams, RpcError, SenseClient, SenseHandler,
+    OutboundParams, RpcError, SenseClient, SenseHandler, code,
 };
 use serde_json::{Value, json};
 use sha2::Digest;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -141,10 +142,19 @@ impl ModelExecutor for Provider {
 #[derive(Default)]
 struct Outbox {
     sent: Mutex<Vec<(String, String)>>,
+    /// Runs before the next send, which is then refused as by a paused sense.
+    pauses: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    refused: AtomicUsize,
 }
 
 impl SenseHandler for Outbox {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let pauses = self.pauses.lock().unwrap().take();
+        if let Some(pauses) = pauses {
+            pauses();
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return Err(RpcError::paused("sense is paused"));
+        }
         let mut sent = self.sent.lock().unwrap();
         sent.push((p.conversation_id, p.text));
         Ok(DeliveryReceipt {
@@ -152,6 +162,14 @@ impl SenseHandler for Outbox {
             delivered_at: 1_000,
             other_message_ids: vec![],
         })
+    }
+
+    /// As the iMessage sense answers for a send it refused while paused: it kept no record of it.
+    fn recover_outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(RpcError::new(
+            code::UNCONFIRMED,
+            "no local record of the interrupted send",
+        ))
     }
 }
 
@@ -388,4 +406,56 @@ fn resuming_one_sense_answers_the_messages_its_pause_held() {
     assert!(d.host.wait_idle(WAIT));
     assert_eq!(d.outbox.to(GROUP), [ANSWER]);
     d.stop();
+}
+
+#[test]
+fn a_reply_a_second_pause_refused_goes_out_once() {
+    // The second pause lasts, or the sense only heard of the resume after the host did.
+    for pauses_again in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let d = start(&root, "broken", false, T15);
+        d.writes(GROUP, JUNO, "e1", "Slugger?");
+        d.daemon.set_sense_paused("imessage", true).unwrap();
+        d.stop();
+
+        let d = start(&root, "fixed", true, T15 + HOUR);
+        assert!(d.host.wait_idle(WAIT));
+        let daemon = Arc::downgrade(&d.daemon);
+        *d.outbox.pauses.lock().unwrap() = Some(Box::new(move || {
+            if pauses_again {
+                let daemon = daemon.upgrade().unwrap();
+                daemon.set_sense_paused("imessage", true).unwrap();
+            }
+        }));
+        let resume = || {
+            let resume = json!({"senseId": "imessage", "paused": false});
+            let (host, model) = (Some(&d.host), d.provider.as_ref());
+            d.daemon
+                .execute_action("set_sense_paused", &resume, host, model, LaneName::Outward)
+                .unwrap();
+        };
+        resume();
+        wait_for("the refusal", || {
+            d.outbox.refused.load(Ordering::SeqCst) == 1
+        });
+        assert!(d.host.wait_idle(WAIT));
+        if pauses_again {
+            assert!(d.outbox.to(GROUP).is_empty(), "held by the second pause");
+            resume();
+            // What the host's own thread does at its next tick, which `start` turns off.
+            assert_eq!(d.host.poll_outage_replays(), 1);
+        }
+        wait_for("the group answered", || !d.outbox.to(GROUP).is_empty());
+        assert!(d.host.wait_idle(WAIT));
+        resume();
+        assert!(d.host.wait_idle(WAIT));
+        assert_eq!(d.outbox.to(GROUP), [ANSWER]);
+        let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+        assert!(store.owed_inbound(0).unwrap().is_empty());
+        let wrote = d.requests();
+        let wrote = wrote.iter().filter(|r| r.contains("[harness: owed]"));
+        assert_eq!(wrote.count(), 1, "the reply was written once");
+        d.stop();
+    }
 }

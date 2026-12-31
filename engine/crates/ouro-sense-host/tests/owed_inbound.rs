@@ -539,6 +539,147 @@ fn a_pause_holds_the_owed_turn_until_resume() {
     stop(d, client);
 }
 
+/// A chat that owes an answer, held by a pause, on a host whose sends are retried at once.
+fn held_by_a_pause() -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
+    held_by_a_pause_on(fixed_build())
+}
+
+fn held_by_a_pause_on(
+    (next_build, seen): (Arc<FnRunner>, Seen),
+) -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
+    let (runner, _) = poisoned_build();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Still there?"));
+    d.rig.store.set_flag("paused", true, T15).unwrap();
+    let dir = stop(d, client);
+
+    let d = start_with(Some(dir), "v2", next_build, T15 + HOUR, |cfg| {
+        cfg.outbound_retry_ms = vec![0, 0];
+    });
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert!(owed_turns(&seen).is_empty(), "held while paused");
+    (d, client, rec, seen)
+}
+
+/// Sets `flag` while the next message is on its way, and has the sense refuse that message.
+fn paused_during_the_next_send(d: &Daemon, rec: &Arc<Recorder>, flag: &str, error: RpcError) {
+    let (store, sense, flag) = (d.rig.store.clone(), Arc::downgrade(rec), flag.to_string());
+    *rec.during.lock().unwrap() = Some(Box::new(move || {
+        store.set_flag(&flag, true, T15 + HOUR + 1).unwrap();
+        *sense.upgrade().unwrap().refusal.lock().unwrap() = Some(error);
+    }));
+}
+
+fn resume(d: &Daemon, rec: &Recorder, flag: &str) {
+    *rec.refusal.lock().unwrap() = None;
+    d.rig.store.set_flag(flag, false, T15 + HOUR + 2).unwrap();
+    d.rig.host.notify_pause(false);
+    d.rig.host.poll_outage_replays();
+    assert!(d.rig.host.wait_idle(T));
+}
+
+#[test]
+fn a_reply_held_by_a_second_pause_goes_out_once_at_the_next_resume() {
+    for flag in ["paused", "paused:chat"] {
+        let (d, client, rec, _) = held_by_a_pause();
+        paused_during_the_next_send(&d, &rec, flag, RpcError::paused("sense is paused"));
+        resume(&d, &rec, "paused");
+        assert_eq!(sent_to(&rec, GROUP).len(), 1, "{flag}: tried once");
+        assert_eq!(owed(&d).len(), 1, "{flag}: still owed");
+        assert_eq!(d.rig.host.poll_outage_replays(), 0, "{flag}: held");
+
+        rec.outbound.lock().unwrap().clear();
+        resume(&d, &rec, flag);
+        assert_eq!(sent_to(&rec, GROUP).len(), 1, "{flag}: answered");
+        assert!(owed(&d).is_empty());
+        resume(&d, &rec, flag);
+        assert_eq!(sent_to(&rec, GROUP).len(), 1, "{flag}: answered once");
+        stop(d, client);
+    }
+}
+
+#[test]
+fn a_reply_held_by_a_second_pause_outlives_a_restart_during_it() {
+    // A restart soon after, and one so long after that the turn itself is too old to go on.
+    for later in [1, 2 * HOUR] {
+        let (d, client, rec, _) = held_by_a_pause();
+        paused_during_the_next_send(&d, &rec, "paused", RpcError::paused("sense is paused"));
+        resume(&d, &rec, "paused");
+        let dir = stop(d, client);
+
+        let (runner, seen) = fixed_build();
+        let d = start(Some(dir), "v2", runner, T15 + HOUR + later);
+        let (client, rec) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        assert!(owed_turns(&seen).is_empty(), "held after a restart");
+        resume(&d, &rec, "paused");
+        assert_eq!(sent_to(&rec, GROUP).len(), 1, "answered {later} ms later");
+        assert!(owed(&d).is_empty());
+        stop(d, client);
+    }
+}
+
+#[test]
+fn a_recovery_turns_reply_held_by_a_second_pause_goes_out_once_at_the_next_resume() {
+    let (d, client, rec, _) = held_by_a_pause_on(model(|req| {
+        if !req.clean_context {
+            return TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            };
+        }
+        TurnReply::Text("Sorry, something broke on my side.".into())
+    }));
+    paused_during_the_next_send(&d, &rec, "paused", RpcError::paused("sense is paused"));
+    resume(&d, &rec, "paused");
+    assert_eq!(sent_to(&rec, GROUP).len(), 1, "tried once");
+    rec.outbound.lock().unwrap().clear();
+    resume(&d, &rec, "paused");
+    resume(&d, &rec, "paused");
+    assert_eq!(sent_to(&rec, GROUP), ["Sorry, something broke on my side."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn a_refusal_a_second_pause_held_is_kept_as_undelivered() {
+    let (d, client, rec, seen) = held_by_a_pause_on(model(|_| TurnReply::Refused {
+        reason: "declined".into(),
+        already_sent: false,
+    }));
+    paused_during_the_next_send(&d, &rec, "paused", RpcError::paused("sense is paused"));
+    resume(&d, &rec, "paused");
+    let turn = seen.lock().unwrap()[0].inbound_key.clone().unwrap();
+    let sent = d
+        .rig
+        .store
+        .get_side_effect(&format!("out:{turn}:1"))
+        .unwrap();
+    assert!(sent.is_some_and(|sent| sent.receipt.is_none()));
+    resume(&d, &rec, "paused");
+    assert_eq!(seen.lock().unwrap().len(), 1, "the refused turn is over");
+    stop(d, client);
+}
+
+#[test]
+fn a_reply_that_more_than_a_pause_refused_is_not_sent_again() {
+    for error in [
+        RpcError::new(code::RETRYABLE, "the service is busy"),
+        RpcError::new(code::UNCONFIRMED, "it may have arrived"),
+    ] {
+        let (d, client, rec, _) = held_by_a_pause();
+        paused_during_the_next_send(&d, &rec, "paused", error.clone());
+        resume(&d, &rec, "paused");
+        rec.outbound.lock().unwrap().clear();
+        resume(&d, &rec, "paused");
+        assert!(sent_to(&rec, GROUP).is_empty(), "{error}");
+        stop(d, client);
+    }
+}
+
 /// The daemon froze while it wrote, and was paused before it woke.
 #[test]
 fn a_pause_during_the_write_before_an_owed_turn_holds_it_through_a_restart_until_resume() {
