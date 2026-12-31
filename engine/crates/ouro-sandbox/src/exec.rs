@@ -287,12 +287,10 @@ pub fn run(
         let mut stopped = cancel.is_cancelled() || cancel.command_stops() != stops;
         let pause = cancel.is_paused();
         let now = Instant::now();
-        if !pause && let Some(since) = still_since.take() {
-            stood_still += since.elapsed();
-        }
         if !stopped && pause != frozen && now >= try_again {
             if foreground.freeze(pause) {
                 frozen = pause;
+                stood_still += still_since.take().map_or(Duration::ZERO, |s| s.elapsed());
                 still_since = pause.then(Instant::now);
             } else {
                 try_again = now + second;

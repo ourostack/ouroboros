@@ -6207,15 +6207,9 @@ fn drive(
         }
         let calls = message_tool_calls(&message).unwrap_or_default();
         if calls.is_empty() {
-            if deps.cancel.is_paused() {
-                deps.cancel.wait_while_paused();
-                // It wrote this before it read what they said since, so it writes it again.
-                if deps.cancel.is_paused()
-                    || deps.cancel.is_cancelled()
-                    || deps.cancel.has_words_to_read()
-                {
-                    continue;
-                }
+            // Otherwise it wrote this before it read what they said since, so it writes it again.
+            if !deps.cancel.reply_stands() {
+                continue;
             }
             // Explicit refusals have already ended the turn in the stream collector.
             let blank =
