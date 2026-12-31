@@ -1164,6 +1164,7 @@ impl Copies {
             &self.place.bundle,
             &tasks,
             store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
+            now,
         );
         // A watch or a handed-off job is told of only by its own machine.
         tasks.retain(|t| !paused_here(t) && !crate::heart::hand_off::stays(store, &t.id));
@@ -2539,6 +2540,200 @@ pub fn health(copies: &Value) -> Health {
 }
 
 #[test]
+fn a_daemon_paused_watch_is_held_in_both_remote_lists_until_it_resumes() {
+    use crate::heart::schedule_tools::ScheduleTools;
+    use crate::proprioception::{now_board::View, steering::Steering};
+    use ouro_core::{ManualClock, ToolCall, ToolContext, ToolExecutor, Trust};
+    use std::sync::OnceLock;
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_800_000_000_000;
+    let clock = Arc::new(ManualClock::new(now));
+    let copy = |name: &str| {
+        let bundle = dir.path().join(name);
+        let store = ArcStore::open_bundle(&bundle).unwrap();
+        store.set_machine(name).unwrap();
+        std::fs::write(
+            bundle.join("agent.json"),
+            json!({
+                "name":"watcher",
+                "outward":{"provider":"synthetic", "model":"synthetic-outward"},
+                "inner":{"provider":"synthetic", "model":"synthetic-inner"},
+                "senses":{"cli":{"enabled":true}},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Arc::new(Copies::new(
+            Place {
+                bundle,
+                machine: name.into(),
+                name: name.into(),
+                host: name.into(),
+                remote: String::new(),
+                vault: None,
+            },
+            store,
+            clock.clone(),
+            Box::new(Here::default),
+            Arc::new(ouro_core::telemetry::NullSink),
+        ))
+    };
+    let (peer, here, restored) = (copy("studio"), copy("here"), copy("restored"));
+    let daemon = Arc::new(
+        Daemon::open(&peer.place.bundle)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_machine("studio"),
+    );
+    peer.make_calls_with(&daemon);
+    let tools = |copy: &Arc<Copies>| {
+        let slot = Arc::new(OnceLock::new());
+        assert!(slot.set(copy.clone()).is_ok());
+        ScheduleTools::new(Arc::new(copy.store.clone()), clock.clone())
+            .with_bundle_root(copy.place.bundle.clone())
+            .with_copies(slot)
+            .with_jobs(Arc::new(ouro_hands::JobManager::new(
+                Arc::new(copy.store.clone()),
+                Arc::new(ouro_sandbox::Sandbox::detect()),
+                copy.place.bundle.join("state/jobs"),
+            )))
+    };
+    let call = |tools: &ScheduleTools, name: &str, input: Value| {
+        let result = tools.execute(
+            &ToolCall {
+                id: "test".into(),
+                name: name.into(),
+                input,
+            },
+            &ToolContext {
+                bundle_id: "watcher".into(),
+                session_id: "cli".into(),
+                trust: Trust::Family,
+                approved: false,
+                subagent_depth: 0,
+                action_key: None,
+            },
+        );
+        assert!(!result.is_error, "{}", result.content);
+        serde_json::from_str::<Value>(&result.content).unwrap()
+    };
+    let owner = tools(&peer);
+    let made = call(
+        &owner,
+        "schedule_task",
+        json!({
+            "title":"Wait for the build", "prompt":"Promise-Step: build-proof#1", "on_event":"ping"
+        }),
+    );
+    let id = made["watch_id"].as_str().unwrap();
+    for observer in [&here, &restored] {
+        observer
+            .store
+            .put_record(
+                ouro_arc::KIND_OBLIGATIONS,
+                "build-proof",
+                &json!({"status":"asked", "words":"Check the build", "origin":{"friendId":"pat"},
+                "steps":[{"step":"await the build"}]}),
+            )
+            .unwrap();
+    }
+    let task = peer.store.get_scheduled_task(id).unwrap().unwrap().body;
+    restored
+        .store
+        .put_record(KIND_SCHEDULED_TASKS, id, &json!(task))
+        .unwrap();
+    let monitor = peer
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, id)
+        .unwrap()
+        .unwrap();
+    restored
+        .store
+        .put_record(ouro_arc::KIND_JOB_MONITORS, id, &monitor.body)
+        .unwrap();
+    let steering = Steering::new(Default::default(), Default::default());
+    for (daemon_paused, watch_paused, status) in [
+        (false, false, "watching"),
+        (true, false, "held"),
+        (true, true, "paused"),
+        (false, true, "paused"),
+        (false, false, "watching"),
+    ] {
+        peer.store
+            .set_flag(crate::PAUSE_CONTROL_FLAG, daemon_paused, now)
+            .unwrap();
+        call(
+            &owner,
+            "tune_watch",
+            json!({
+                "id":id, "status":if watch_paused { "paused" } else { "watching" }
+            }),
+        );
+        let before = peer
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, id)
+            .unwrap()
+            .unwrap();
+        for input in [json!({}), json!({"id":id})] {
+            let list = call(&owner, "list_scheduled_tasks", input);
+            assert_eq!(list["scheduled_tasks"][0]["status"], status, "{list}");
+        }
+        for observer in [&here, &restored] {
+            let note = serde_json::from_value(json!(peer.note(now, false).unwrap())).unwrap();
+            let mut state = lock(&observer.state);
+            state.settle_until = now;
+            state.read_ms = now;
+            state
+                .peers
+                .insert("studio".into(), Peer::new(note, now, None));
+            drop(state);
+            let tools = tools(observer);
+            let list = call(&tools, "list_scheduled_tasks", json!({}));
+            let row = list["scheduled_tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap();
+            assert_eq!(row["status"], status, "{list}");
+            if Arc::ptr_eq(observer, &restored) {
+                let detail = call(&tools, "list_scheduled_tasks", json!({"id":id}));
+                assert_eq!(detail["scheduled_tasks"][0]["status"], status, "{detail}");
+            }
+            let board = View {
+                arc: &observer.store,
+                bundle_root: &observer.place.bundle,
+                steering: &steering,
+                session: "cli:reader",
+                friend_id: None,
+                whole: true,
+                copies: Some(observer),
+                hours: 3,
+            }
+            .board(now, None)
+            .render()
+            .unwrap();
+            assert_eq!(
+                board.contains(&format!("watch {id} on studio: #1 await the build")),
+                status == "watching",
+                "{board}",
+            );
+            assert!(!observer.store.flag(crate::PAUSE_CONTROL_FLAG).unwrap());
+        }
+        let after = peer
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (after.generation, after.body),
+            (before.generation, before.body)
+        );
+    }
+}
+
+#[test]
 fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_steps() {
     use crate::proprioception::{now_board::View, steering::Steering};
 
@@ -2607,9 +2802,31 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     let board = |at| view.board(at, None).render().unwrap();
     let mut note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
     hear(note.clone());
+    // Its job has no record, so the next scan starts it again.
     let seen = board(now);
     assert!(
         seen.contains("nobody linked: #1 front; watch print on studio: #2 back"),
+        "{seen}"
+    );
+    // Stopped by hand, nothing will wake the agent for the step.
+    let job = ouro_arc::NewJob {
+        job_id: "j".into(),
+        pid: 1,
+        pgid: None,
+        start_time_ns: 1,
+        command: "wait".into(),
+        sandbox_profile: String::new(),
+        log_path: String::new(),
+    };
+    peer.store.register_job(&job).unwrap();
+    peer.store
+        .set_job_status("j", 1, ouro_arc::JobStatus::Killed, None)
+        .unwrap();
+    note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
+    hear(note.clone());
+    let seen = board(now);
+    assert!(
+        seen.contains("nobody linked: #1 front; watch print on studio (not looking): #2 back"),
         "{seen}"
     );
     assert!(board(now + 1).contains("nobody linked: #1 front; #2 back"));
@@ -2622,9 +2839,14 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
         let mut note = note.clone();
         note["watching"] = json!([watch]);
         hear(note);
-        let seen = board(now);
+        let state = view.board(now, None);
+        let seen = state.render().unwrap();
         let offered = seen.contains("name no card and may cover some");
-        assert_eq!(offered, seen.contains("trips/boat"), "{seen}");
+        let uncovered = state
+            .work
+            .iter()
+            .any(|work| work.id == "trips/boat" && work.idle());
+        assert_eq!(offered, uncovered, "{seen}");
         !offered
     };
     for (title, prompt, command, names_one) in [
@@ -2662,11 +2884,47 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     note["watching"] = json!([{"what":"Promise-Step: proof#2", "cards":[], "standing":true}]);
     hear(note);
     assert!(board(now).contains("nobody linked: #1 front; #2 back"));
+    // A line it matched will wake the agent, whatever became of its job.
+    let kind = ouro_arc::KIND_JOB_MONITORS;
+    let mut row = peer.store.get_record(kind, "print").unwrap().unwrap();
+    row.body["matched"] = json!(["the proof is ready"]);
+    peer.store
+        .cas_update(kind, "print", row.generation, &row.body)
+        .unwrap();
+    hear(serde_json::to_value(peer.note(now, false).unwrap()).unwrap());
+    assert!(board(now).contains("watch print on studio: #2 back"));
+    // A line an earlier run had printed is only told before the expiry, unless somebody stopped
+    // the job. This machine can't look again, so the note has to say until when it counts.
+    for (waiting, resumed, outlives) in [
+        ("repeats", true, false),
+        ("repeats", false, true),
+        ("matched", true, true),
+    ] {
+        let mut row = peer.store.get_record(kind, "print").unwrap().unwrap();
+        row.body["matched"] = json!([]);
+        row.body["repeats"] = json!([]);
+        row.body[waiting] = json!(["the proof is ready"]);
+        row.body["resume_job"] = json!(resumed);
+        peer.store
+            .cas_update(kind, "print", row.generation, &row.body)
+            .unwrap();
+        hear(serde_json::to_value(peer.note(now, false).unwrap()).unwrap());
+        for (at, covers) in [(now, true), (now + 1, outlives)] {
+            let seen = board(at);
+            assert_eq!(
+                seen.contains("watch print on studio: #2 back"),
+                covers,
+                "{waiting}, resumed {resumed}: {seen}"
+            );
+        }
+    }
     // The last wake can still be waiting for its starter to finish. A match
     // outlives the deadline for new matches, but an expiry notice isn't work.
     for reason in ["expired", "matched"] {
         let kind = ouro_arc::KIND_JOB_MONITORS;
         let mut row = peer.store.get_record(kind, "print").unwrap().unwrap();
+        row.body["matched"] = json!([]);
+        row.body["resume_job"] = json!(false);
         row.body["wakes"] = json!(1);
         row.body["wake"] = json!({"reason":reason,"at_ms":now,"last":true});
         peer.store
@@ -2691,6 +2949,36 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     assert!(note.watching.iter().all(|w| w.held && w.id == "print"));
     hear(serde_json::to_value(note).unwrap());
     assert!(board(now).contains("nobody linked: #1 front; #2 back"));
+    // One resumed after its expiry has no wake to work on, even before a scan has dealt with it.
+    // That is so whatever became of its job, and lines printed before are no news.
+    peer.store
+        .register_job(&ouro_arc::NewJob {
+            job_id: "vanished".into(),
+            ..job
+        })
+        .unwrap();
+    peer.store
+        .set_job_status("vanished", 1, ouro_arc::JobStatus::Dead, None)
+        .unwrap();
+    for (job, repeats) in [
+        ("j", json!([])),
+        ("j", json!(["old"])),
+        ("no record", json!([])),
+        ("vanished", json!([])),
+    ] {
+        let mut row = peer.store.get_record(kind, "print").unwrap().unwrap();
+        row.body["wake"] = Value::Null;
+        row.body["ended"] = json!({"reason":"expired"});
+        row.body["job_id"] = json!(job);
+        row.body["repeats"] = repeats;
+        peer.store
+            .cas_update(kind, "print", row.generation, &row.body)
+            .unwrap();
+        hear(serde_json::to_value(peer.note(now, false).unwrap()).unwrap());
+        let watch = here.watch("studio", "print", None);
+        assert_eq!(watch.expires_at_ms, Some(now + 1));
+        assert!(!watch.waking, "{job}");
+    }
 }
 
 #[test]

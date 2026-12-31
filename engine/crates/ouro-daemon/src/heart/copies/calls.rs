@@ -202,6 +202,8 @@ pub struct Watch {
     /// Whether it is still kept there, including a paused watch.
     pub runs: Option<bool>,
     pub paused: bool,
+    /// Its machine still keeps it, but its note says it is doing no work now.
+    pub held: bool,
     /// It was cancelled while its machine couldn't be heard, and nothing says it has stopped.
     pub cancelled: bool,
     pub expires_at_ms: Option<u64>,
@@ -211,6 +213,7 @@ pub struct Watch {
     home: String,
     /// That machine's build is known to read a cancel left in the notes.
     reads_cancels: bool,
+    pub(crate) observation: monitors::Observation,
     /// Whether the watch is known to be that machine's.
     known: bool,
     /// It is up, but its build takes no call to end a watch.
@@ -238,11 +241,16 @@ impl Watch {
             on: peer.note.name.clone(),
             runs,
             paused: up && watched.is_some_and(|w| w.paused),
+            held: up && watched.is_some_and(|w| w.held),
             cancelled: cancelled.contains(id) && !goes_on && runs != Some(false),
             expires_at_ms: watched.and_then(|w| w.ends_at_ms.or(w.expires_at_ms)),
             waking: up && watched.is_none_or(|w| w.expires_at_ms.is_none()),
             home: peer.note.machine.clone(),
             reads_cancels: peer.note.takes_cancels,
+            observation: watched
+                .filter(|_| up)
+                .map(|w| w.observation)
+                .unwrap_or_default(),
             known: true,
             too_old: up && !takes,
             machine: (up && takes).then(|| peer.note.machine.clone()),
@@ -972,11 +980,13 @@ impl Copies {
                 on: machine.into(),
                 runs: None,
                 paused: false,
+                held: false,
                 cancelled: cancelled.contains(id),
                 expires_at_ms: None,
                 waking: false,
                 home: machine.into(),
                 reads_cancels: false,
+                observation: Default::default(),
                 known: true,
                 too_old: false,
                 machine: None,

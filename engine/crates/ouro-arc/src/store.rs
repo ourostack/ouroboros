@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, param
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -471,6 +471,8 @@ pub struct ArcStore {
     path: PathBuf,
     snapshot_read_failures: Arc<AtomicUsize>,
     pub(crate) receipt_gate: Arc<Mutex<crate::receipts::ReceiptState>>,
+    // A quiet scan every second must not rewrite every watch in the WAL.
+    monitor_scans: Arc<Mutex<HashMap<String, u64>>>,
     pub(crate) direct_approval: Option<Arc<crate::runtime::DirectApproval>>,
 }
 
@@ -482,6 +484,7 @@ impl Clone for ArcStore {
             path: self.path.clone(),
             snapshot_read_failures: Arc::clone(&self.snapshot_read_failures),
             receipt_gate: Arc::clone(&self.receipt_gate),
+            monitor_scans: Arc::clone(&self.monitor_scans),
             direct_approval: self.direct_approval.clone(),
         }
     }
@@ -771,6 +774,7 @@ impl ArcStore {
             path: path.to_path_buf(),
             snapshot_read_failures: Arc::new(AtomicUsize::new(0)),
             receipt_gate: crate::receipts::shared_receipts(path),
+            monitor_scans: Arc::default(),
             direct_approval: None,
         }
     }
@@ -778,6 +782,22 @@ impl ArcStore {
     #[doc(hidden)]
     pub fn fail_next_approval_snapshot_reads(&self, count: usize) {
         self.snapshot_read_failures.store(count, Ordering::SeqCst);
+    }
+
+    /// The latest successful scans in this daemon, including quiet watches.
+    pub fn replace_monitor_scans(&self, scans: HashMap<String, u64>) {
+        *self
+            .monitor_scans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = scans;
+    }
+
+    pub fn last_monitor_scan(&self, id: &str) -> Option<u64> {
+        self.monitor_scans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .copied()
     }
 
     pub(crate) fn consume_snapshot_read_failure(&self) -> bool {

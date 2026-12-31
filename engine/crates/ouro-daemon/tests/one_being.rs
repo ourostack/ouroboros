@@ -1164,6 +1164,27 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
     );
     assert!(!seen.contains("- on trips/boat"), "{seen}");
 
+    // Once somebody stops its job, the row says that its watch isn't looking.
+    let job = ouro_arc::NewJob {
+        job_id: "crew-job".into(),
+        pid: 1,
+        pgid: None,
+        start_time_ns: 1,
+        command: "wait".into(),
+        sandbox_profile: String::new(),
+        log_path: String::new(),
+    };
+    arc.register_job(&job).unwrap();
+    arc.set_job_status("crew-job", 1, ouro_arc::JobStatus::Killed, None)
+        .unwrap();
+    let seen = board();
+    assert!(
+        seen.lines()
+            .any(|line| line.contains("trips/boat#tell: pending")
+                && line.contains("watch crew (not looking)")),
+        "{seen}"
+    );
+
     // A step on another card goes by that card, whichever of the two is paused.
     let table = "## Steps\n| Step | Depends on | Repo | State | Evidence |\n\
                  |---|---|---|---|---|\n| hire | - | - | pending | - |\n";
@@ -1266,8 +1287,8 @@ fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
             "{prompt}: {seen}"
         );
         assert_eq!(
-            seen.contains("trips/open"),
-            !(names_one && prompt.contains("open")),
+            seen.contains("- watch \"Call Sam"),
+            names_one && prompt.starts_with("Call Sam"),
             "{prompt}: {seen}"
         );
     }
@@ -1789,7 +1810,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
     );
     assert!(seen.contains(&line), "{seen}");
 
-    // The script is watched, and the pictures still wait on nobody.
+    // The next scan starts the script's lost job again. The pictures still wait on nobody.
     watch(
         "w-1",
         "The script session ended. Read card site/film.",
@@ -1804,7 +1825,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
     );
     let seen = board(Trust::Family);
     for line in [
-        "- on site/film (\"The script session ended. Read card site/film.\" wakes me; ended, and no watch or task names them: look 2h ago, without a word)",
+        "- on site/film (\"The script session ended. Read card site/film.\": not looking: job gone, which the next scan deals with; no scan recorded; ended, and no watch or task names them: look 2h ago, without a word)",
         "- on site/launch (\"Ring the venue\" wakes me in 3h; ended, and no watch or task names them: posters 2h ago, without a word)",
     ] {
         assert!(seen.contains(line), "{seen}");
@@ -1950,7 +1971,7 @@ fn the_first_turn_names_the_step_nobody_has_even_on_a_busy_card() {
         "enabled": true, "one_shot": true, "status": ouro_arc::TASK_WATCHING});
     arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "back", &watch)
         .unwrap();
-    let monitor = json!({"job_id": "print", "command": "wait", "cwd": "/", "wake_on": "exit",
+    let monitor = json!({"job_id": "", "command": "", "cwd": "/", "wake_on": "event",
         "expires_at_ms": T1430 + MIN, "max_wakes": 1});
     arc.put_record(ouro_arc::KIND_JOB_MONITORS, "back", &monitor)
         .unwrap();
@@ -1973,6 +1994,14 @@ fn the_first_turn_names_the_step_nobody_has_even_on_a_busy_card() {
     let first = board("cli:reader");
     let direct = restricted();
     clock.advance(MIN);
+    let waiting = board("cli:waiting");
+    assert!(
+        waiting.contains("nobody linked: #1 check proof; watch back: #2 check proof"),
+        "{waiting}"
+    );
+    let scan = ouro_daemon::heart::monitors::scan(&d, clock.now_ms());
+    assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+    assert_eq!(scan.fired, ["back"]);
     let expired = board("cli:later");
     println!("FIRST\n{first}\nDIRECT\n{direct}\nEXPIRED\n{expired}");
     let finish = |fields: serde_json::Value| {

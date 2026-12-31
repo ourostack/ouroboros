@@ -365,6 +365,16 @@ pub struct JobMonitor {
     /// How far into the job's log lines have been read.
     #[serde(default)]
     pub offset: u64,
+    /// Last successful check of the exit condition or log, saved with the next change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scan_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seen_stopped_ms: Option<u64>,
+    /// When the watch read a complete event, whether or not it matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_seen_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scan_failed: bool,
     /// Matching lines not yet woken for, the latest kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched: Vec<String>,

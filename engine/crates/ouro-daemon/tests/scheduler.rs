@@ -2140,7 +2140,7 @@ fn ninety_unfinished_tasks_are_all_listed_in_brief_and_each_is_whole_by_its_id()
             &watch["watch"]["pattern"],
             &watch["watch"]["wakes_left"]
         ),
-        (&json!("watching"), &json!("^hot"), &json!(3))
+        (&json!("missing"), &json!("^hot"), &json!(3))
     );
     assert_eq!(
         watch["watch"]["expires_utc"],

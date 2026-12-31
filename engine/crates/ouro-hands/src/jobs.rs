@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
@@ -125,6 +125,103 @@ fn container_of(job: &JobRecord) -> Option<ContainerHandle> {
         runtime,
         name: format!("ouro-{}", job.job_id),
     })
+}
+
+/// A read-only observation of a local job. A live group says nothing about what the script did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobProcess {
+    Running,
+    Frozen,
+    Missing,
+    Unknown,
+}
+
+/// One process table per scan or report, not one `ps` per watch. The registered shell waits
+/// for the command and writes its exit code, so its state alone cannot tell us about the job.
+#[derive(Default)]
+pub struct JobGroups(OnceLock<Option<HashMap<u32, Group>>>);
+
+#[derive(Default)]
+struct Group {
+    leader: bool,
+    stopped: bool,
+    other: bool,
+}
+
+impl JobGroups {
+    fn read() -> Option<HashMap<u32, Group>> {
+        let output = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=,pgid=,stat="])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Self::groups(std::str::from_utf8(&output.stdout).ok()?)
+    }
+
+    fn groups(table: &str) -> Option<HashMap<u32, Group>> {
+        let mut groups = HashMap::<u32, Group>::new();
+        for line in table.lines() {
+            let mut columns = line.split_whitespace();
+            let pid: u32 = columns.next()?.parse().ok()?;
+            let pgid: u32 = columns.next()?.parse().ok()?;
+            let state = columns.next()?.chars().next()?;
+            if state != 'Z' {
+                let group = groups.entry(pgid).or_default();
+                group.leader |= pid == pgid;
+                group.stopped |= matches!(state, 'T' | 't');
+                group.other |= !matches!(state, 'T' | 't');
+            }
+        }
+        Some(groups)
+    }
+
+    /// For a job just checked by `JobManager::status` during the scheduler's scan.
+    pub fn group(&self, job: &JobRecord) -> JobProcess {
+        if job.status != JobStatus::Running {
+            return JobProcess::Missing;
+        }
+        if !cfg!(unix)
+            || job.start_time_ns == 0
+            || job.pgid != Some(job.pid)
+            || container_of(job).is_some()
+        {
+            return JobProcess::Unknown;
+        }
+        match self
+            .0
+            .get_or_init(Self::read)
+            .as_ref()
+            .and_then(|g| g.get(&job.pid))
+        {
+            Some(group) if group.leader && !group.other => JobProcess::Frozen,
+            Some(group) if group.leader && !group.stopped => JobProcess::Running,
+            _ => JobProcess::Unknown,
+        }
+    }
+
+    /// Unlike `status`, displaying a watch must never reconcile jobs or update the registry.
+    pub fn observe(&self, job: &JobRecord) -> JobProcess {
+        self.observe_with(job, inspect_process)
+    }
+
+    fn observe_with(&self, job: &JobRecord, inspect: impl Fn(u32) -> Look) -> JobProcess {
+        if job.status != JobStatus::Running {
+            return JobProcess::Missing;
+        }
+        match inspect(job.pid) {
+            Err(_) => JobProcess::Unknown,
+            Ok(None) => JobProcess::Missing,
+            Ok(Some(p))
+                if p.zombie
+                    || (job.start_time_ns != 0 && token(p.start_token) != job.start_time_ns) =>
+            {
+                JobProcess::Missing
+            }
+            Ok(Some(_)) => self.group(job),
+        }
+    }
 }
 
 impl JobManager {
@@ -568,7 +665,7 @@ mod tests {
                 zombie,
             }))
         };
-        let failed = |_| Err(std::io::ErrorKind::WouldBlock.into());
+        let failed: fn(u32) -> Look = |_| Err(std::io::ErrorKind::WouldBlock.into());
         register("job-kept", 42);
         assert!(jobs.reconcile_with(failed).unwrap().is_empty());
         assert_eq!(
@@ -581,7 +678,11 @@ mod tests {
         let stopped = jobs.kill_with("job-kept", failed, no_signal);
         assert!(matches!(stopped, Err(JobError::Unchecked(..))));
         let seen = jobs.status_with("job-kept", |_| process(42, false));
-        assert_eq!(seen.unwrap().status, JobStatus::Running);
+        let job = seen.unwrap();
+        assert_eq!(job.status, JobStatus::Running);
+        let watched = |look: fn(u32) -> Look| JobGroups::default().observe_with(&job, look);
+        assert_eq!(watched(failed), JobProcess::Unknown);
+        assert_eq!(watched(|_| Ok(None)), JobProcess::Missing);
         let refused = jobs.kill_with(
             "job-kept",
             |_| process(42, false),

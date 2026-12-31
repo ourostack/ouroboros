@@ -277,9 +277,25 @@ pub struct Work {
     pub running: Vec<String>,
     /// What will wake the agent for it, and in how long, where that has a time.
     pub wakes: Vec<(String, Option<u64>)>,
+    pub watches: Vec<WatchLine>,
     /// The sessions that worked on it and ended with nothing set to wake them, and how long ago
     /// each last started a turn.
     pub ended: Vec<Ended>,
+}
+
+/// Keep the observation outside the prompt preview so a long prompt can't hide it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchLine {
+    pub what: String,
+    pub observation: String,
+    pub stopped: bool,
+    pub may_cover_others: bool,
+}
+
+impl WatchLine {
+    fn line(&self) -> String {
+        format!("\"{}\": {}", gist(&self.what), clean(&self.observation))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,10 +474,10 @@ pub struct NowBoard {
     pub cards_unknown: bool,
     pub work_unknown: bool,
     pub remote_unknown: bool,
-    /// The standing watches that name no card, so may cover any in `work`.
-    pub unnamed: Vec<String>,
     /// These explain a deliberate gap in coverage, even without an open card.
     pub paused_watches: Vec<(String, String)>,
+    /// Watches not already shown with a card.
+    pub unnamed: Vec<WatchLine>,
     pub due: Vec<Due>,
     pub waiting: Vec<Waiting>,
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
@@ -495,6 +511,7 @@ impl NowBoard {
                     && self.paused_watches.is_empty()
                     && self.family_requests.is_empty()
                     && !self.family_requests_unknown
+                    && self.unnamed.is_empty()
                     && !self.cards_unknown
                     && !self.work_unknown
                     && self.problems == Problems::default()))
@@ -781,6 +798,13 @@ impl NowBoard {
             }
             format!("- on {}", w.line(later))
         }));
+        for watch in self
+            .unnamed
+            .iter()
+            .filter(|w| !w.may_cover_others || idle.is_empty())
+        {
+            out.push(format!("- watch {}", watch.line()));
+        }
         if self.remote_unknown
             && (!idle.is_empty() || self.asked.iter().any(|a| !a.left.is_empty()))
         {
@@ -811,7 +835,7 @@ impl NowBoard {
         let mut shown = Vec::new();
         let mut extra = 0;
         for w in idle {
-            if !asked.contains(w.id.as_str()) {
+            if !asked.contains(w.id.as_str()) && w.watches.is_empty() {
                 extra += 1;
                 if extra > SHOWN {
                     continue;
@@ -826,7 +850,8 @@ impl NowBoard {
         let watches: Vec<String> = self
             .unnamed
             .iter()
-            .map(|w| format!("\"{}\"", gist(w)))
+            .filter(|w| w.may_cover_others)
+            .map(WatchLine::line)
             .collect();
         out.push(match watches.is_empty() {
             true => format!("{IDLE}{idle}"),
@@ -941,7 +966,7 @@ impl NowBoard {
 
 impl Work {
     pub fn idle(&self) -> bool {
-        self.running.is_empty() && self.wakes.is_empty()
+        self.running.is_empty() && self.wakes.is_empty() && self.watches.iter().all(|w| w.stopped)
     }
 
     /// The card with what is live on it, the last `later` of its wakes only counted.
@@ -974,9 +999,11 @@ impl Work {
             )
         });
         let later = (later > 0).then(|| format!("{later} more set to wake me"));
+        let watches = self.watches.iter().map(WatchLine::line);
         let parts: Vec<String> = running
             .chain(wakes)
             .chain(later)
+            .chain(watches)
             .chain(updated)
             .chain(ended)
             .collect();
@@ -1401,6 +1428,23 @@ mod tests {
         );
         let all = board.render_promises();
         assert!(all.contains("\"Look 6\" wakes me in 6h)"), "{all}");
+        board.work[0].watches.push(WatchLine {
+            what: "Watch the hull".into(),
+            observation: "not looking: job frozen; output checked 2026-12-20T14:30:00Z".into(),
+            stopped: true,
+            may_cover_others: false,
+        });
+        let text = board.render().unwrap();
+        assert!(
+            text.contains("\"Look 4\" wakes me in 4h; 2 more set to wake me; \"Watch the hull\": not looking: job frozen; output checked 2026-12-20T14:30:00Z)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Not shown in full: 2 more things set to wake me.")
+                && !text.contains("Look 5"),
+            "{text}"
+        );
+        assert_eq!(text.matches("\"Watch the hull\"").count(), 1, "{text}");
     }
 
     #[test]
@@ -1502,13 +1546,25 @@ mod tests {
             ]
         );
         let board = NowBoard {
-            unnamed: vec!["on mini: a lane needs a move".into()],
+            unnamed: vec![WatchLine {
+                what: "on mini: a lane needs a move".into(),
+                observation: "no scan recorded".into(),
+                stopped: false,
+                may_cover_others: true,
+            }],
             ..board
         };
         let text = board.render().unwrap();
         assert!(text.ends_with(&format!(
-            "{UNSURE}\"on mini: a lane needs a move\". Look before starting one: trips/boat (last update unknown; ended, and no watch or task names them: looks 3h ago, without a word); site/launch (last update unknown)"
+            "{UNSURE}\"on mini: a lane needs a move\": no scan recorded. Look before starting one: trips/boat (last update unknown; ended, and no watch or task names them: looks 3h ago, without a word); site/launch (last update unknown)"
         )), "{text}");
+        let mut one_shot = board;
+        one_shot.unnamed[0].may_cover_others = false;
+        let text = one_shot.render().unwrap();
+        assert!(
+            text.contains("no scan recorded") && text.contains(IDLE) && !text.contains(UNSURE),
+            "{text}"
+        );
     }
 
     #[test]
