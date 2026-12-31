@@ -350,7 +350,7 @@ impl AcpDriver {
     /// Why this server can't go on with a chat that has had a turn of higher trust, since a
     /// server started with that trust can load the same chat.
     fn outranked(&self, daemon: &Daemon, session_id: &str) -> ouro_daemon::Result<Option<String>> {
-        let held = daemon.saved_turn_trust(&Self::session(session_id))?;
+        let held = daemon.recorded_trust(&Self::session(session_id))?;
         Ok(held.filter(|held| *held > self.trust).map(|held| {
             let (held, here) = (held.as_str(), self.trust.as_str());
             format!(
@@ -703,6 +703,7 @@ pub fn serve(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use ouro_core::policy::ApprovalStage;
     use ouro_core::{
         ContentBlock, Effect, ModelError, ModelEvent, ModelRequest, ModelStream, StopReason,
         ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Usage,
@@ -1150,6 +1151,42 @@ mod tests {
         });
         assert_eq!(left(), 0);
         assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_loaded_chat_leaves_a_call_that_was_already_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let driver = wired_in(dir.path(), Strict, &ran);
+        let session = with_editor(&driver, |editor| {
+            editor.prompt(r#"/tool wire_money {"amount":5}"#);
+            while editor.recv()["method"] != "session/request_permission" {}
+            editor.session.clone()
+        });
+        let waiting = || {
+            let saved = driver
+                .daemon
+                .saved_chat(&AcpDriver::session(&session), driver.trust);
+            saved.unwrap().unwrap().waiting.len()
+        };
+        assert_eq!(waiting(), 1);
+        let store = driver.daemon.arc_store().unwrap();
+        let id = store.list_approvals(None).unwrap()[0].id.clone();
+        let mut stored = store.get_approval_with_generation(&id).unwrap().unwrap();
+        stored.checkpoint.stage = ApprovalStage::Executing {
+            approved: true,
+            owner_pid: 0,
+            owner_host: String::new(),
+            claim_id: String::new(),
+            lease_expires_at_ms: 0,
+        };
+        let update = [(stored.generation, &stored.checkpoint)];
+        assert!(
+            store
+                .retire_and_update_approvals_atomic(&[], &update)
+                .unwrap()
+        );
+        assert_eq!(waiting(), 0);
     }
 
     #[test]

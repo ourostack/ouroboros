@@ -381,10 +381,12 @@ pub(crate) fn highest_trust(history: &[Message]) -> Trust {
         .fold(turns, Trust::max)
 }
 
-/// The highest trust on record for a turn in `history`.
-pub(crate) fn highest_turn_trust(history: &[Message]) -> Option<Trust> {
+/// The highest trust on record for a turn in `history`, or for a note left there.
+pub(crate) fn recorded_trust(history: &[Message]) -> Option<Trust> {
     let turns = history.iter().filter_map(turn_context_of);
-    turns.filter_map(trust_of).max()
+    let notes = history.iter().filter_map(|m| m.id.as_deref());
+    let notes = notes.filter_map(crate::outbound_record::note_trust);
+    turns.filter_map(trust_of).chain(notes.flatten()).max()
 }
 
 /// Whether the harness, not a person, put `text` on the user side.
@@ -1335,6 +1337,20 @@ mod tests {
             "{sent}"
         );
         assert_eq!(kept.iter().filter(|m| m.removed.is_some()).count(), 2);
+    }
+
+    #[test]
+    fn a_chats_recorded_trust_counts_the_notes_left_in_it() {
+        let mut history = turn("Friend (saved)", "Apples?", None);
+        assert_eq!(recorded_trust(&history), Some(Trust::Friend));
+        for (id, held) in [
+            ("note:helper:1", Trust::Friend),
+            ("unsaved:1", Trust::Friend),
+            ("unsaved:family:1", Trust::Family),
+        ] {
+            history.push(Message::user_text("a note").with_id(id));
+            assert_eq!(recorded_trust(&history), Some(held), "{id}");
+        }
     }
 
     #[test]

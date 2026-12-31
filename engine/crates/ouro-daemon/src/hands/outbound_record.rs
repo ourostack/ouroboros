@@ -731,6 +731,15 @@ pub(crate) fn has_pending_records(bundle_root: &Path, session: &str) -> Result<b
     Ok(false)
 }
 
+/// The highest trust on record for a note that waits to join `session`.
+pub(crate) fn waiting_trust(bundle_root: &Path, session: &str) -> Result<Option<Trust>, String> {
+    let pending = load_pending(bundle_root, session)?;
+    let trusts = pending
+        .iter()
+        .filter_map(|(_, r)| note_trust(&r.delivery_id));
+    Ok(trusts.flatten().max())
+}
+
 /// The records waiting for `session`, oldest first. A file that can't be read is set aside as
 /// `.unreadable`.
 fn load_pending(

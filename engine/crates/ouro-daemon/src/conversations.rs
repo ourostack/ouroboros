@@ -6,6 +6,7 @@ use super::{
     spoken_text,
 };
 use ouro_arc::{ArcError, ArcStore, bundle_db_path};
+use ouro_core::policy::ApprovalStage;
 use ouro_core::{Message, Role, Trust};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
@@ -36,7 +37,8 @@ pub struct SavedChat {
     pub held_at: Trust,
     /// What was said in it, oldest first and redacted; empty for a viewer below `held_at`.
     pub said: Vec<(Role, String)>,
-    /// The approvals it still waits for, expired ones too: checkpoint id and digest.
+    /// The approvals nobody answered, expired ones too: checkpoint id and digest. A call that was
+    /// approved keeps that answer, so it isn't one of them.
     pub waiting: Vec<(String, String)>,
 }
 
@@ -68,6 +70,7 @@ impl Daemon {
             return Ok(None);
         }
         let held_at = crate::recent_exchange::highest_trust(&history);
+        let held_at = held_at.max(self.waiting_trust(session)?.unwrap_or(held_at));
         let mut said = Vec::new();
         if viewer >= held_at {
             said = crate::recent_exchange::as_said(viewer, &history);
@@ -78,7 +81,7 @@ impl Daemon {
         let mut waiting = Vec::new();
         if let Some(store) = self.report_store()? {
             for approval in store.list_approvals(None)? {
-                if approval.session_id == session {
+                if approval.session_id == session && approval.stage == ApprovalStage::Pending {
                     waiting.push((approval.id, approval.digest));
                 }
             }
@@ -90,10 +93,21 @@ impl Daemon {
         }))
     }
 
-    /// The highest trust on record for a turn saved in `session`.
-    pub fn saved_turn_trust(&self, session: &str) -> Result<Option<Trust>> {
+    /// The highest trust on record for what the next turn in `session` would read: its saved
+    /// turns, and the notes of turns that could not be saved.
+    pub fn recorded_trust(&self, session: &str) -> Result<Option<Trust>> {
         let history = self.inspect_conversation(session)?;
-        Ok(crate::recent_exchange::highest_turn_trust(&history))
+        let saved = crate::recent_exchange::recorded_trust(&history);
+        Ok(saved.max(self.waiting_trust(session)?))
+    }
+
+    fn waiting_trust(&self, session: &str) -> Result<Option<Trust>> {
+        crate::outbound_record::waiting_trust(self.bundle().root(), session).map_err(|detail| {
+            DaemonError::History {
+                path: self.history_path(session),
+                detail,
+            }
+        })
     }
 
     /// The store for a report, which never sets it up or writes to it; `None` when there is none.
