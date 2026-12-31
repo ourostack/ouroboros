@@ -131,7 +131,7 @@ export class TuiStore {
     this.notify()
   }
 
-  /** A passing error, such as a retry notice, goes when the turn ends. Any other stays until the next message or model step. */
+  /** A passing error, such as a retry notice, goes when the turn ends. Any other is kept in the chat then. */
   setError(msg: string, passing = false): void {
     this._errorIsPassing = passing
     this._live = { ...this._live, loading: false, errorMessage: msg }
@@ -175,14 +175,17 @@ export class TuiStore {
     this._live = { ...this._live, streamingText: "" }
   }
 
-  /** Commit current streaming text as a completed assistant message */
+  /** Ends the turn: its streamed text, and the error it ended with, become completed messages. */
   commitAssistantMessage(): void {
     this.keepStreamedText()
+    if (this._live.errorMessage && !this._errorIsPassing) {
+      this._completed = [...this._completed, { id: `error-${this._turnId}-${Date.now()}`, role: "error", content: this._live.errorMessage }]
+    }
     this._live = {
       ...this._live,
       loading: false,
       activeTool: null,
-      errorMessage: this._errorIsPassing ? null : this._live.errorMessage,
+      errorMessage: null,
       kickMessage: null,
     }
     this.notify()
@@ -198,7 +201,6 @@ export class TuiStore {
       role: "user",
       content: text,
     }]
-    this._live = { ...this._live, errorMessage: null }
     this._inputHistory.push(text)
     this.notify()
   }

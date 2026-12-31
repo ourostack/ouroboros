@@ -1041,13 +1041,11 @@ describe("agent.ts main() - onKick and toolChoiceRequired", () => {
     const callbacks = createTuiCallbacks(store)
     showTurnEnding(callbacks, { error: new Error("it broke") })
     callbacks.flushMarkdown()
-    expect(store.live.errorMessage).toContain("it broke")
-
     showTurnEnding(callbacks, { failoverMessage: "Switch to another provider?", error: new Error("it broke") })
     callbacks.flushMarkdown()
     showTurnEnding(callbacks, { error: null, autoReply: "I don't know you yet." })
     callbacks.flushMarkdown()
-    expect(store.completedMessages.map(m => m.content)).toEqual(["Switch to another provider?", "I don't know you yet."])
+    expect(store.completedMessages.map(m => m.content)).toEqual(["Error: it broke", "Switch to another provider?", "I don't know you yet."])
     expect([...stdoutChunks, ...stderrChunks].join("")).not.toMatch(/it broke|another provider|know you yet/)
   })
 
