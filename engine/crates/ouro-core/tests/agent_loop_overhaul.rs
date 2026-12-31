@@ -1370,12 +1370,9 @@ fn a_blocked_turn_goes_once_and_unchanged_to_the_older_model_which_says_so() {
         [false, false, true, true],
         "the rest of the turn stays with it"
     );
-    let (first, again) = (&seen[1], &seen[2]);
-    assert_eq!(
-        again.messages, first.messages,
-        "nothing reworded or left out"
-    );
-    assert_eq!((&again.system, &again.tools), (&first.system, &first.tools));
+    let mut again = seen[2].clone();
+    assert_eq!(again.fallback.take().unwrap().to, "claude-opus-5");
+    assert_eq!(again, seen[1], "nothing reworded, added or left out");
     assert_eq!(rig.events("refusal_fallback").len(), 1);
 
     // The next message goes to the agent's own model again.
@@ -1397,6 +1394,7 @@ fn a_second_block_stops_the_turn_and_no_third_model_is_asked() {
         (Err(ModelError::Refused("bio".into())), "bio"),
         // It can't be asked after all.
         (Err(ModelError::UnsupportedModel("gone".into())), "cyber"),
+        (Err(ModelError::InvalidRequest("no".into())), "cyber"),
     ] {
         let rig = Rig::new(Scripted::with_replies(vec![
             blocked(),
@@ -1404,10 +1402,65 @@ fn a_second_block_stops_the_turn_and_no_third_model_is_asked() {
             Ok(say("must not run")),
         ]));
         let user = Message::user_text("go");
-        let error = run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user).unwrap_err();
+        // Also on the last step it may take.
+        let mut cfg = cfg();
+        cfg.step_budget = Some(1);
+        let error = run_turn(&rig.deps(), &cfg, &mut Vec::new(), user).unwrap_err();
         let refused = matches!(&error, TurnError::Model(ModelError::Refused(c)) if c == stands);
         assert!(refused, "{error:?}");
         assert_eq!(rig.model.requests().len(), 2);
+    }
+}
+
+/// Some chats show words before a tool call as a message of their own, and others drop them, so both
+/// those and the last words say who wrote them.
+#[test]
+fn words_before_a_tool_call_and_an_empty_ending_are_labelled_too() {
+    let mut step = calls(&[("t1", "read", json!({"tag": "a"}))]);
+    step.insert(0, ModelEvent::TextDelta("Looking.".into()));
+    let rig = Rig::new(Scripted::with_replies(vec![
+        blocked(),
+        Ok(step),
+        Ok(cut("Half an answer")),
+        Ok(vec![ModelEvent::Stop(StopReason::EndTurn)]),
+    ]));
+    let mut streamed = String::new();
+    let mut on_delta = |d: &str| streamed.push_str(d);
+    let observer = TurnObserver {
+        on_delta: Some(&mut on_delta),
+        ..TurnObserver::default()
+    };
+    let mut history = Vec::new();
+    let user = Message::user_text("go");
+    let out = run_turn_observed(&rig.deps(), &cfg(), &mut history, user, observer).unwrap();
+    let whole = format!("Half an answer\n\n{LABEL}");
+    assert!(
+        matches!(&out, TurnOutcome::Completed { text, .. } if *text == whole),
+        "{out:?}"
+    );
+    let first = format!("Looking.\n\n{LABEL}");
+    assert!(streamed.starts_with(&first), "{streamed}");
+    assert!(streamed.ends_with(&whole), "{streamed}");
+    let saved = ouro_core::turn::finished_reply(&history);
+    assert_eq!(saved.as_deref(), Some(whole.as_str()));
+}
+
+/// Sends messages, except those that say "fail".
+struct Post;
+
+impl ToolExecutor for Post {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new("send_message", "send", json!({}))
+                .with_effect(Effect::Write, false),
+        ]
+    }
+
+    fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        match call.input["text"].as_str().unwrap().starts_with("Fail") {
+            true => ToolOutcome::error("not sent"),
+            false => ToolOutcome::ok("sent"),
+        }
     }
 }
 
@@ -1415,27 +1468,40 @@ fn a_second_block_stops_the_turn_and_no_third_model_is_asked() {
 fn a_message_the_older_model_sends_is_labelled_and_silence_stays_silent() {
     let send = |id: &str, chat: &str, text: &str| {
         let to = json!({"sense": "teams", "conversation_id": chat, "text": text});
-        calls(&[(id, "send_message", to)])
+        Ok(calls(&[(id, "send_message", to)]))
     };
     let rig = Rig::new(Scripted::with_replies(vec![
         blocked(),
-        Ok(send("s1", "chat-1", "One.")),
-        Ok(send("s2", "chat-1", "Two.")),
-        Ok(send("s3", "chat-2", "Three.")),
+        send("s0", "chat-1", "Fail."),
+        send("s1", "chat-1", "One."),
+        send("s2", "chat-1", "Two."),
+        send("s3", "chat-2", "Three."),
         Ok(say(ouro_core::SILENT_REPLY)),
     ]));
+    let deps = TurnDeps {
+        tools: &Post,
+        ..rig.deps()
+    };
     let mut history = Vec::new();
-    let out = run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("go")).unwrap();
+    let out = run_turn(&deps, &cfg(), &mut history, Message::user_text("go")).unwrap();
     assert!(
         !format!("{:?}", history.last()).contains("Answered by"),
         "{out:?}"
     );
     let sent: Vec<_> = (history.iter())
         .flat_map(Message::tool_uses)
+        .filter(|(_, name, _)| *name == "send_message")
         .map(|(_, _, input)| input["text"].as_str().unwrap().to_string())
         .collect();
-    let (one, three) = (format!("One.\n\n{LABEL}"), format!("Three.\n\n{LABEL}"));
-    assert_eq!(sent, [one.as_str(), "Two.", three.as_str()]);
+    let labelled = |text: &str| format!("{text}\n\n{LABEL}");
+    // One that didn't go out hasn't told them yet.
+    let expect = [
+        labelled("Fail."),
+        labelled("One."),
+        "Two.".into(),
+        labelled("Three."),
+    ];
+    assert_eq!(sent, expect);
 }
 
 #[test]

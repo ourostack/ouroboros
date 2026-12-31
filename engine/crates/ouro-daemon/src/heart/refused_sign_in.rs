@@ -473,6 +473,7 @@ where
             }
             let mut request = request.clone();
             if request.model == self.named {
+                request.may_ask(&name)?;
                 request.model = name;
             }
             model.complete(&request, cancel)

@@ -1117,16 +1117,28 @@ fn model_name(id: &str) -> String {
 }
 
 impl ModelRequest {
-    /// The same request, for the model that is to answer it. A lane's other provider, with another
-    /// model of its own, is asked for that one.
-    pub fn for_its_fallback(&self) -> std::borrow::Cow<'_, Self> {
+    /// Whether a lane may ask its model `model` for this. Once a turn has a fallback, only the
+    /// provider that blocked it may, or the answer would carry another model's name.
+    pub fn may_ask(&self, model: &str) -> Result<(), ModelError> {
         match &self.fallback {
-            Some(f) if f.from == self.model => std::borrow::Cow::Owned(Self {
+            Some(f) if f.from != model => Err(ModelError::UnsupportedModel(format!(
+                "`{model}` isn't who takes over from `{}`",
+                f.from
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// The same request, for the model that is to answer it.
+    pub fn for_its_fallback(&self) -> Result<std::borrow::Cow<'_, Self>, ModelError> {
+        self.may_ask(&self.model)?;
+        Ok(match &self.fallback {
+            Some(f) => std::borrow::Cow::Owned(Self {
                 model: f.to.clone(),
                 ..self.clone()
             }),
-            _ => std::borrow::Cow::Borrowed(self),
-        }
+            None => std::borrow::Cow::Borrowed(self),
+        })
     }
 
     pub fn new(lane: &str, model: &str, messages: Vec<Message>) -> Self {

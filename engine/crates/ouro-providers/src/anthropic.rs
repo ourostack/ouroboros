@@ -109,7 +109,7 @@ impl ModelExecutor for AnthropicProvider {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        let request = &*request.for_its_fallback();
+        let request = &*request.for_its_fallback()?;
         let answer = run(
             self.transport.as_ref(),
             &join_url(&self.config.base_url, "/v1/messages", &[]),
