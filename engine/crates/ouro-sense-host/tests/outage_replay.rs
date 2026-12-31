@@ -76,7 +76,7 @@ impl Gate {
         self.cv.notify_all();
         let (_state, wait) = self
             .cv
-            .wait_timeout_while(state, T, |s| s.1 < arrival)
+            .wait_timeout_while(state, PARKED, |s| s.1 < arrival)
             .unwrap();
         assert!(!wait.timed_out(), "the turn was never let go");
     }
@@ -214,6 +214,36 @@ fn a_sense_that_stays_connected_gets_the_answer_once_the_model_is_back() {
     assert_eq!(replayed.len(), 1);
     assert_eq!(replayed[0].attrs["key"], json!(KEY));
     assert!(rig.host.take_alerts().is_empty());
+    client.shutdown();
+}
+
+/// A replay that comes due while the store can't be read waits another minute, and then runs.
+#[test]
+fn a_replay_the_store_could_not_claim_is_tried_again() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    provider.set_down(false);
+    clock.advance(15_000);
+
+    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
+    db.execute_batch("ALTER TABLE turn_attempts RENAME TO unreadable")
+        .unwrap();
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    db.execute_batch("ALTER TABLE unreadable RENAME TO turn_attempts")
+        .unwrap();
+    let alerts = rig.host.take_alerts();
+    assert!(alerts.iter().any(|a| a.kind == "outage_replay_failed"));
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+
+    clock.advance(59_999);
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    clock.advance(1);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Completed, 2));
+    assert_eq!(rec.texts()[1..], ["answer: are you there?"]);
     client.shutdown();
 }
 

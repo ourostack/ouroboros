@@ -22,6 +22,10 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 say() { printf 'cargo-off-host: %s\n' "$*" >&2; }
+private_notice() {
+  say "Public runs on standard GitHub-hosted runners are free. Private runs use the plan's included compute, then charges go to the account owner."
+  say "Use --private only for code that must not be public yet, such as an unpublished security fix."
+}
 stop() {
   say "$*"
   [ -n "$remote_only" ] || say "To run it on this Mac instead: cargo on-host $quoted_args"
@@ -243,8 +247,10 @@ if [ -n "$private" ]; then
   target_git+=(-c "remote.$target.url=$destination" -c "remote.$target.pushurl=$destination" -c http.followRedirects=false)
   same_target || stop "Git redirects the URL for $repo. Check your Git URL rewrites. Nothing sent."
   say "Sending your worktree, including uncommitted changes, to the private repository $repo."
+  private_notice
 elif [ "$(tr '[:upper:]' '[:lower:]' <<< "$repo")" = ourostack/ouroboros ]; then
   say "Sending your worktree, including uncommitted changes, to the public repository $repo. Anyone can still read the commit after we delete the temporary ref."
+  private_notice
   say "For a private run next time: cargo --private ${remote_only:+--remote-only }${selector:+$selector }$quoted_args"
 else
   say "Sending your worktree, including uncommitted changes, to $repo. If it's public, anyone can still read the commit after we delete the temporary ref."

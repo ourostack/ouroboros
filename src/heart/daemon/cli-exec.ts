@@ -4588,28 +4588,42 @@ async function executeVaultItemGet(
   if (refusal) throw Object.assign(new Error(`Nothing was read: ${refusal}`), { code: "vault-item-denied" })
 
   // Neither a vault exception nor a JSON parser's excerpt can safely go to stderr or the event log.
-  let record: unknown
+  let raw: string | undefined
   try {
     const store = getCredentialStore(agent)
     const meta = await store.get(item)
-    if (meta?.domain === item) record = JSON.parse(await store.getRawSecret(item, "password"))
+    if (meta?.domain === item) raw = await store.getRawSecret(item, "password")
   } catch {
     throw Object.assign(new Error(`Couldn't read the ordinary item. Check access with ouro vault status --agent ${shellArg(agent)}.`), { code: "vault-read-failed" })
   }
-  if (record === undefined) {
+  if (raw === undefined) {
     throw Object.assign(new Error(`Item not found. Check the path with ouro vault item list --agent ${shellArg(agent)}.`), { code: "vault-item-missing" })
   }
-  if (!isPlainRecord(record) || record.schemaVersion !== 1 || !isPlainRecord(record.secretFields)) {
-    throw Object.assign(new Error("Not an ordinary item saved by ouro vault item set. Check its path with ouro vault item list."), { code: "vault-read-failed" })
+  let record: unknown
+  try {
+    record = JSON.parse(raw)
+  } catch {
+    record = raw
   }
-  const fields = Object.entries(record.secretFields)
-  const selected = secretField ? fields.find(([name]) => name === secretField) : fields.length === 1 ? fields[0] : undefined
-  if (!selected) {
-    throw Object.assign(new Error("Choose one saved secret field with --secret-field <name>. See ouro vault item get --help."), { code: "vault-item-field" })
-  }
-  const value = selected[1]
-  if (typeof value !== "string" || !value.trim()) {
-    throw Object.assign(new Error("Invalid secret field. Check the item saved with ouro vault item set."), { code: "vault-read-failed" })
+  let value: string
+  if (record === null || typeof record !== "object") {
+    if (secretField && secretField !== "password") {
+      throw Object.assign(new Error("Choose one saved secret field with --secret-field <name>. See ouro vault item get --help."), { code: "vault-item-field" })
+    }
+    value = raw
+  } else {
+    if (!isPlainRecord(record) || record.schemaVersion !== 1 || !isPlainRecord(record.secretFields)) {
+      throw Object.assign(new Error("Unsupported ordinary item format. Check the item with its vault client."), { code: "vault-item-format" })
+    }
+    const fields = Object.entries(record.secretFields)
+    const selected = secretField ? fields.find(([name]) => name === secretField) : fields.length === 1 ? fields[0] : undefined
+    if (!selected) {
+      throw Object.assign(new Error("Choose one saved secret field with --secret-field <name>. See ouro vault item get --help."), { code: "vault-item-field" })
+    }
+    if (typeof selected[1] !== "string" || !selected[1].trim()) {
+      throw Object.assign(new Error("Unsupported ordinary item format. Check the item with its vault client."), { code: "vault-item-format" })
+    }
+    value = selected[1]
   }
   try {
     await deps.writePipe(value)
@@ -4641,7 +4655,7 @@ async function executeVaultItemStatus(
   if (meta?.notes) lines.push("notes: present")
   lines.push("secret values were not printed")
   if (meta && !command.compatibilityAlias && ordinaryItemPath(command.item)) {
-    lines.push(`To pipe one value: ${vaultItemPipeline(command)}`, "For multiple fields, add --secret-field <name> before the pipe.")
+    lines.push(`For a supported item, to pipe one value: ${vaultItemPipeline(command)}`, "Plain passwords cannot be JSON objects or arrays; those are read as structured records.", "For multiple fields, add --secret-field <name> before the pipe.")
   }
   const message = lines.join("\n")
   deps.writeStdout(message)
@@ -10198,6 +10212,11 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   // ── mcp subcommands and desk for an agent on ouro-v2 ──
   if (command.kind === "mcp.list" || command.kind === "mcp.call" || command.kind === "desk") {
+    // Orca takes no environment for an agent it launches, so a coding session there finds its turn by its pane.
+    if (process.env.OURO_TURN === undefined && command.kind !== "mcp.list") {
+      const turn = (await import("../../repertoire/coding/orca-turn")).orcaPaneTurn(deps.bundlesRoot ?? getAgentBundlesRoot())
+      if (turn !== undefined) process.env.OURO_TURN = turn
+    }
     const agent = await v2AgentForMcp(command, deps)
     if (agent) return mcpFromV2(agent, command, deps)
   }

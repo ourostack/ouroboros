@@ -1868,6 +1868,55 @@ fn rest_beside_a_call_that_waited_for_approval_lets_the_agent_read_what_came_of_
     assert!(answer(&history, "r").0.contains("waited for an approval"));
 }
 
+/// The approval may be answered much later, with nothing left of what the chat was shown live.
+#[test]
+fn words_beside_a_rest_that_waited_for_an_approval_are_handed_back() {
+    for shown in [false, true] {
+        let mut step = calls(&[
+            ("s", "send_money", json!({"amount": 1})),
+            ("r", "rest", json!({})),
+        ]);
+        step.insert(0, ModelEvent::TextDelta("It costs 1.".into()));
+        let rig = Rig::new(Scripted::new(vec![
+            step,
+            calls(&[("done", "rest", json!({}))]),
+        ]));
+        let mut config = cfg();
+        config.rest_enabled = true;
+        config.waiting = Some(ouro_core::waiting::Waiting {
+            who: None,
+            wait: ouro_core::waiting::Wait::since(0),
+            sense: "teams".into(),
+            conversation_id: "c1".into(),
+            thread: None,
+            streams: true,
+            wrote: false,
+        });
+        let mut history = Vec::new();
+        let mut on_delta = |_: &str| {};
+        let observer = TurnObserver {
+            on_delta: shown.then_some(&mut on_delta as _),
+            ..TurnObserver::default()
+        };
+        let user = Message::user_text("go");
+        let out = run_turn_observed(&rig.deps(), &config, &mut history, user, observer).unwrap();
+        let TurnOutcome::AwaitingApproval(cp) = out else {
+            panic!("expected approval");
+        };
+        let yes = ApprovalAnswer {
+            checkpoint_id: cp.id.clone(),
+            digest: cp.digest.clone(),
+            approved: true,
+            actor_trust: Trust::Friend,
+        };
+        let observer = TurnObserver::default();
+        resume_turn_observed(&rig.deps(), &config, &mut history, &yes, observer).unwrap();
+        let (why, _) = answer(&history, "r");
+        assert_eq!(why.contains("reached nobody"), !shown, "{why}");
+        assert!(rig.tools.started("done"));
+    }
+}
+
 #[test]
 fn a_cut_call_never_runs_and_the_agent_is_told_why_and_goes_on() {
     // On its own, after a whole call, beside `rest`, and for a tool that needs approval.

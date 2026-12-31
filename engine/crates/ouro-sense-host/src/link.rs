@@ -21,6 +21,8 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum LinkError {
+    #[error("sense connection closed before the request was written")]
+    BeforeWrite,
     #[error("sense connection is closed")]
     Disconnected,
     #[error("sense did not answer in time")]
@@ -32,7 +34,15 @@ pub enum LinkError {
 impl LinkError {
     pub(crate) fn imessage_refused(&self) -> bool {
         // `not_sent` on older senses describes just the last post, not the batch.
-        matches!(self, Self::Rejected(r) if r.data.as_ref().is_some_and(|d| d["nothing_sent"] == true))
+        matches!(self, Self::Rejected(r) if r.code != code::UNCONFIRMED
+            && r.data.as_ref().is_some_and(|d| d["nothing_sent"] == true && d["partial"] != true))
+    }
+
+    /// Nothing was sent, only because the message it is for couldn't be looked up just then.
+    pub(crate) fn target_not_looked_up(&self) -> bool {
+        self.imessage_refused()
+            && matches!(self, Self::Rejected(r) if r.code == code::RETRYABLE
+                && r.data.as_ref().is_some_and(|d| d["target_not_looked_up"] == true))
     }
 
     pub(crate) fn partial(&self) -> Option<&str> {
@@ -192,7 +202,7 @@ impl SenseLink {
     ) -> Result<(), LinkError> {
         let mut w = lock(&self.writer);
         if !self.is_open() {
-            return Err(LinkError::Disconnected);
+            return Err(LinkError::BeforeWrite);
         }
         let mut params = params;
         if let Value::Object(map) = &mut params {
@@ -287,8 +297,10 @@ impl SenseLink {
         }
         match (original, checked) {
             (Ok(v), _) | (_, Ok(v)) => Ok(v),
-            (Err(_), Err(check)) if check.imessage_refused() => Err(check),
-            (Err(first), Err(check)) if first.partial().is_none() && check.partial().is_some() => {
+            (Err(first), Err(check))
+                if first.partial().is_none()
+                    && (check.imessage_refused() || check.partial().is_some()) =>
+            {
                 Err(check)
             }
             (Err(first), _) => Err(first),
@@ -343,7 +355,7 @@ impl SenseLink {
                 // queue and make a one-shot refusal outlive the receipt waiter.
                 let mut pending = lock(&self.pending);
                 if !self.is_open() {
-                    return Err(LinkError::Disconnected);
+                    return Err(LinkError::BeforeWrite);
                 }
                 if method == method::OUTBOUND_RECEIPT
                     && pending.keys().any(|id| Some(*id) != original)

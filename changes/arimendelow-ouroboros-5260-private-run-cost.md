@@ -1,0 +1,1 @@
+The off-host Cargo launcher and engine README now explain that standard public GitHub-hosted runners are free, while private runs use plan-included compute and then charge the account owner. Both existing notices reserve `--private` for code that must not be public yet, such as an unpublished security fix. The choice and launch behavior are unchanged.

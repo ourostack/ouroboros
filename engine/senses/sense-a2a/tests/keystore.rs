@@ -638,6 +638,47 @@ fn mac(fake: &Arc<FakeKeychain>) -> OsKeychainKeyStore {
     OsKeychainKeyStore::with_tool(SERVICE, KeychainKind::MacOs, fake.clone())
 }
 
+#[test]
+fn mac_reads_take_the_bounded_route_and_keep_unlock_guidance() {
+    struct BoundedRead(std::io::ErrorKind);
+    impl KeychainTool for BoundedRead {
+        fn run(&self, _: &str, _: &[&str], _: Option<&[u8]>) -> std::io::Result<ToolOutput> {
+            panic!("a macOS read must not take the unbounded tool route");
+        }
+
+        fn mac_read(&self, args: &[&str]) -> std::io::Result<ToolOutput> {
+            assert_eq!(
+                args,
+                ["find-generic-password", "-s", SERVICE, "-a", "alice", "-w"]
+            );
+            Err(std::io::Error::new(
+                self.0,
+                format!(
+                    "{}. {}",
+                    ouro_core::macos_keychain::LOCKED,
+                    ouro_core::macos_keychain::UNLOCK
+                ),
+            ))
+        }
+    }
+    for kind in [std::io::ErrorKind::TimedOut, std::io::ErrorKind::NotFound] {
+        let store = OsKeychainKeyStore::with_tool(
+            SERVICE,
+            KeychainKind::MacOs,
+            Arc::new(BoundedRead(kind)),
+        );
+        let error = store.load_seed("alice").err().unwrap();
+        assert!(
+            matches!(error, KeyStoreError::Backend(_)),
+            "a failed lock probe must not authorize a fallback: {error}"
+        );
+        let error = error.to_string();
+        assert!(error.contains("locked"), "{error}");
+        assert!(error.contains("security unlock-keychain"), "{error}");
+        assert_no_key(&error, &SEED);
+    }
+}
+
 fn secret_service(fake: &Arc<FakeKeychain>) -> OsKeychainKeyStore {
     OsKeychainKeyStore::with_tool(SERVICE, KeychainKind::SecretService, fake.clone())
 }

@@ -58,14 +58,18 @@ The [continuity store](crates/ouro-arc/src/places.rs) keeps the original place b
 | Plugin | Transport | Highlights |
 |---|---|---|
 | `sense-ahp` | Agent Host Protocol `1.0.0` (loopback `ws://`) | Persistent `"Ouroboros"` peer session + task sessions, `dispatchAction` turns, `_meta["copilot.modelText"]` peer envelopes, `activeClient.tools` outbound calls, streaming replies, digest-bound `chat/inputRequested` |
-| `sense-teams` | Microsoft Teams Bot Framework | RS256 JWT + tenant verification, native emoji, Adaptive Cards with plain-text fallback, streaming edits, attachment staging |
+| `sense-teams` | Microsoft Teams Bot Framework | RS256 JWT + tenant verification, native emoji, Adaptive Cards with plain-text fallback, streaming edits, attachment staging, pictures sent in the chat |
 | `sense-imessage` | BlueBubbles REST + Webhook | Constant-time webhook verification, single trunk + lane metadata, tapback reactions, typing keepalives |
 | `sense-telegram` | Telegram Bot API | Webhook/long-polling, tokenized digest-bound inline approval cards (`<= 64` bytes), streaming edits, pictures and files sent after the words |
 | `sense-mail` | Hosted `ouro-work-substrate` / IMAP / HEY | Canonical `RSA_PKCS1_OAEP_PADDING` (SHA-256) + AES-256-GCM, fail-closed auth quarantine; **embedded cleartext SMTP removed** |
-| `sense-voice` | Twilio Media Streams bridged to OpenAI Realtime | Places calls (`voice_place_call`) onto the same media path as incoming ones; typed `voice_pass`, `voice_send_dtmf`, `voice_end_call`, `response.cancel`, single-use call admission tokens, PSTN trust ceiling |
+| `sense-voice` | Twilio Media Streams bridged to OpenAI Realtime | Places calls (`voice_place_call`) onto the same media path as incoming ones, and with `--talks` lets the Realtime model hold them by itself (`voice_follow`); typed `voice_pass`, `voice_send_dtmf`, `voice_end_call`, `response.cancel`, single-use call admission tokens, PSTN trust ceiling |
 | `sense-a2a` | Signed Ed25519 / X25519 A2A, direct or through a [relay](../docs/a2a-relay.md) | `did:key` + RFC 8785 JCS + XChaCha20-Poly1305 sealing, restart-safe replay seen-ledger, keys in the OS keychain or a file encrypted to the machine |
 
 **Writing in Teams.** The agent sees the [Teams writing tips](senses/sense-teams/writing.txt) in its turn context. Type ordinary emoji. On sends and edits the sense uses [Microsoft's Teams picker](https://statics.teams.cdn.office.net/evergreen-assets/personal-expressions/v1/metadata/ec4576179210cde40ce5494513213583/en-us.json) and [skin tone IDs](https://learn.microsoft.com/en-us/microsoftteams/platform/agents-in-teams/teams-reactions-reference#skin-tones) to send native emoji with the original characters as alternative text. Unknown sequences, emoji in code and links, and card contents stay as written. History keeps the text, so searching for the original still works. To refresh the offline list, review the manifest URL and digest in [the generator](senses/sense-teams/emoji-catalogue.mjs) and run `node senses/sense-teams/emoji-catalogue.mjs` from `engine/`.
+
+**Calls the voice holds by itself.** A turn takes seconds to write a reply, and people on a phone expect one in about a second. So a voice sense started with `--talks` lets its Realtime model answer once the opening of a call the agent made is over. The model knows only what `voice_call` was given (`purpose` is its whole brief: what to find out, the facts it may give, what it may agree to). It can hang up, press keys and stay quiet, and it asks the agent for anything it lacks. `voice_call` stays with the call and comes back with `asks` (a question, and what was said since the last one), which `voice_call {call_id, answer}` answers, or with `over` and everything both sides said. It can also tell the voice something it didn't ask, with `call_id` and `answer`. A call asked for again after the daemon restarted goes on where it was, and rings nobody a second time. The agent gets the words themselves, never the model's own account of them. If they hang up mid-sentence, the end waits up to 1.5 seconds for what they said last; sound that had not reached the model by then is lost. Calls to the agent, calls made through another machine, and a sense without `--talks` work turn by turn.
+
+The model has to be good enough to hold a conversation, such as `gpt-realtime-2.1`. On Azure, give `--azure-endpoint https://<name>.services.ai.azure.com` to use [Voice Live](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/voice-live), which runs `--realtime-model` and `--transcription-model mai-transcribe-2` without a deployment. (`gpt-transcribe` there shares a small quota, and on trial calls it often refused to write down what was said.) `--speech-model` still names a deployment, and says the opening.
 
 ## Quickstart (`ouro-v2`)
 
@@ -86,7 +90,7 @@ On a computer without Rust, download one release and let it install the newest i
 
 ```bash
 TARGET=aarch64-apple-darwin
-TAG=v2-2.0.33
+TAG=v2-2.0.53
 DIR=$(mktemp -d) &&
   curl -fsSL -o "$DIR/release.tar.gz" "https://github.com/ourostack/ouroboros/releases/download/$TAG/ouro-v2-$TAG-$TARGET.tar.gz" &&
   tar -xz --strip-components=1 -C "$DIR" -f "$DIR/release.tar.gz" &&
@@ -94,26 +98,24 @@ DIR=$(mktemp -d) &&
   rm -rf "$DIR"
 ```
 
-`TAG` is only the copy that does the installing, so it doesn't need to be the newest.
+`TAG` is only the copy that does the installing, so it doesn't need to be the newest. If GitHub won't say which release is newest, that copy is what a first install gets, and an install you already have stays as it is.
 
 If your shell doesn't find `ouro-v2` after that, use `~/.local/bin/ouro-v2`.
 
-On Windows, run this in PowerShell instead, and use `~\.local\bin\ouro-v2.exe` if the shell doesn't find `ouro-v2`:
+On Windows, run this in PowerShell instead, and use `~\.local\bin\ouro-v2.exe` if the shell doesn't find `ouro-v2`. As above, `$tag` is only the copy that does the installing:
 
 ```powershell
-$ErrorActionPreference = "Stop"
-$releases = Invoke-RestMethod "https://api.github.com/repos/ourostack/ouroboros/releases?per_page=100"
-$url = $releases.assets.browser_download_url |
-  Where-Object { $_ -like "*/ouro-v2-v2-*-x86_64-pc-windows-msvc.zip" } | Select-Object -First 1
-$zip = "$env:TEMP\ouro-v2.zip"
-$unpacked = "$env:TEMP\ouro-v2-unpacked"
-$bin = "$HOME\.local\bin"
-Invoke-WebRequest $url -OutFile $zip
-if (Test-Path $unpacked) { Remove-Item $unpacked -Recurse -Force }
-Expand-Archive $zip $unpacked
-New-Item -ItemType Directory -Force $bin | Out-Null
-Get-ChildItem $unpacked -Recurse -Filter *.exe | Copy-Item -Destination $bin -Force
-& "$bin\ouro-v2.exe" --version
+& {
+  $ErrorActionPreference = "Stop"
+  $tag = "v2-2.0.53"
+  $dir = Join-Path $env:TEMP "ouro-v2-$([guid]::NewGuid())"
+  New-Item -ItemType Directory $dir | Out-Null
+  Invoke-WebRequest "https://github.com/ourostack/ouroboros/releases/download/$tag/ouro-v2-$tag-x86_64-pc-windows-msvc.zip" -OutFile "$dir\release.zip"
+  Expand-Archive "$dir\release.zip" $dir
+  & (Get-ChildItem $dir -Recurse -Filter ouro-v2.exe).FullName update --install-dir "$HOME\.local\bin"
+  if ($LASTEXITCODE -ne 0) { throw "ouro-v2 update failed. The reason is above." }
+  Remove-Item $dir -Recurse -Force
+}
 ```
 
 ### Install a shared binary
@@ -155,11 +157,11 @@ On a Mac with [our two BlueBubbles fixes](https://github.com/ourostack/bluebubbl
 
 While the daemon opens the store, `ouro-v2 status --json` reports `data.status: "starting"` and `data.ready: false`. Check again for live counts. A database lock alone means the store is busy. Retry `status` when the lock clears.
 
-After `up` reports a sense socket, `status --json` keeps that path in `data.sense_socket` while the daemon runs. `data.daemon_addr` means the daemon answered. If it stops answering, the CLI reports local counts with `data.status: "not_answering"`, `data.ready: false` and `data.daemon_silent`. The socket path alone does not mean the daemon is ready.
+After `up` reports a sense socket, `status --json` keeps that path in `data.sense_socket` while the daemon runs. `data.daemon_addr` means the daemon answered. If it stops answering, the CLI reports local counts with `data.status: "not_answering"`, `data.ready: false` and `data.daemon_silent`. The socket path alone does not mean the daemon is ready. With no daemon running, `data.status` is `"stopped"` and `data.ready` says whether the bundle can start. For an agent on v1 it is `"on_v1"`: don't start that one here, even when `data.ready` is `true`.
 
 `ouro-v2 status` shows the last unexpected stop (`data.last_interruption` in JSON). On restart the agent gets one private notice of each. Reading the status doesn't dismiss it. A fatal panic records its time and source line; its message goes only to the daemon's log. When `ouro-v2 mind` restarts a frozen daemon, the notice says it froze, why the minder thinks so and when it first saw that. Any other kill or a power cut leaves no reason, and the notice says so, with when the daemon was last seen running (noted every 10 seconds) and the longest it can have been down. A clean stop, restart or update sends no notice and leaves the previous interruption in place.
 
-`doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
+`doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. When the daemon runs but is too slow to give its status, the line is `unproven` and names no fix, unless it or a connected sense did name a build that is off main. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
 
 `data.on_main` in `--version --json` reports ancestry at build time. It is `null` when Git history cannot answer. Use `ouro-v2 doctor --probe` to compare with main today.
 
@@ -171,7 +173,7 @@ After `up` reports a sense socket, `status --json` keeps that path in `data.sens
 | --- | --- |
 | `true` | A model answered the last call that says anything about the next one, the lane's own or a `providerFallback` one. |
 | `false` | It can't, and `data.cannot_answer.reason` says why. |
-| `null` | Not known: nothing was asked since the daemon started or the lane or its credential changed, the last call failed for another reason such as an outage, or the daemon is starting or isn't answering. |
+| `null` | Not known: nothing was asked since the daemon started or the lane or its credential changed, the last call failed for another reason such as an outage, the daemon is starting or isn't answering, or the agent is on v1. |
 
 | `cannot_answer.reason` | Meaning |
 | --- | --- |
@@ -183,6 +185,12 @@ After `up` reports a sense socket, `status --json` keeps that path in `data.sens
 The first two also give `provider`, `why`, `for_ms` and `last_ms_ago`. Reading the status asks no model. A pause doesn't change it, since a paused agent still replies.
 
 `data.detached_turns` lists the turns whose client has gone. Each has a `state`: `running`, `queued` behind the turn that has its session (`waits_for_session`), or `waiting` to start. The last two give `waiting_ms` in place of `running_ms`. `since_progress_ms` is there only once a turn has made a model step.
+
+### iPhone photos on Linux
+
+With a sense enabled, the daemon looks for `ffmpeg` and `ffprobe` 7.1 or later together on its search path. On x86-64 and ARM64 Linux with glibc, if either program is missing or too old, it uses `curl`, `tar` and `xz` to get a [pinned FFmpeg build](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45) under `~/.ouro-cli/tools`. It checks the archive's SHA-256 and runs both programs before using them. The system installation stays in place and can still open videos.
+
+If a photo arrives during setup, its message goes ahead and the photo follows when the decoder is ready. `ouro-v2 doctor` shows progress or the last error under `tools`. It uses the daemon's last check when available, since a shell can have different programs on its `PATH`. The running daemon retries every minute. If unpacking or checking the programs fails, it keeps the archive and verifies it again on retry instead of downloading it again. On other Linux targets, put both programs together on the daemon's `PATH`.
 
 ### Updates at a lull
 
@@ -372,7 +380,7 @@ A copy that can't reach the bundle's git remote, or can't read a note because it
 
 A background job and its watch stay on the machine that started them. Another copy never acts on a copied process id: `job_kill` there says which machine it runs on.
 
-**After a restore**, `ouro-v2 doctor` names watches and cut-off turns waiting for a machine it can't hear. A watch's turn is listed with it. Work whose origin the backup can't identify is grouped under `machine unknown`. Silence never ends it. If the machine is permanently lost, a Family member can say so to the agent, or the agent can decide in a Family turn. Use `declare_machine_lost` with `machine` set to the id from Doctor, the machine's name or `machine unknown`. The answer gives the last contact and what to check and start again. Nothing restarts automatically. Habits, ordinary tasks and messages still follow the rules below.
+**After a restore**, `ouro-v2 doctor` names watches and cut-off turns waiting for a machine it can't hear. A watch's turn is listed with it. A watch past its expiry is named only if it has a cut-off turn. If a watch is no longer wanted, cancel it with `cancel_scheduled_task`; its machine stops it when it is back. Work whose origin the backup can't identify is grouped under `machine unknown`. Silence never ends it. If the machine is permanently lost, a Family member can say so to the agent, or the agent can decide in a Family turn. Use `declare_machine_lost` with `machine` set to the id from Doctor, the machine's name or `machine unknown`. The answer gives the last contact and what to check and start again. Nothing restarts automatically. Habits, ordinary tasks and messages still follow the rules below.
 
 The declaration covers work made before it, not a permanent ban on the machine. Repeating it after the machine returns and takes new watches ends those too. Copies share the declaration in their encrypted Git notes. A returning copy reads them before resuming old work. If it is running but cut off, its old watches carry on until it reconnects, so one you restart can act twice. Without a shared remote the old machine won't know.
 
@@ -384,9 +392,11 @@ Set `status` to `watching` with the same id to resume. The watch keeps its unrea
 
 When `schedule_task` or `shell` with `wake_on` sets an alarm, `related_alarms` lists the other alarms that name the same work, the one that rested most often first. The same work is a card on one of the agent's desks (`track/slug`), or a GitHub issue or pull request as a link, `owner/repo#123`, `PR 123 on owner/repo` or `gh pr view 123 -R owner/repo`. `fired_24h` counts the turns the alarm started in the last 24 hours. A run started again under the same time counts once, and a match delivered inside a running turn doesn't count. `rested_24h` counts those that ended in `rest`, except after a wait for approval. The turns of an alarm made on another machine are recorded there, so its entry says the counts aren't known. Habits, paused watches, and watches another machine keeps, aren't listed. A guest sees only alarms from the same chat, and only by GitHub item. Nothing is cancelled automatically: pass an alarm's `id` to `cancel_scheduled_task` to stop it.
 
+**Cancel a watch without losing what it found.** `cancel_scheduled_task` stops the watch's job and reads its output one last time. If lines matched that no turn has had, the answer has the latest 1,000 of them, or 100 KB, in `unsent_lines`, and nothing wakes the agent for them later. Lines that a command started again had already printed in an earlier run may be old news, so they come apart from the others, in `unsent_repeats`, with limits of their own. A guest's turn with less trust than the watch gets only how many there are, and why. Lines a turn is still working on when you cancel aren't among them, even if that turn then fails. A watch another machine runs answers the same way. If that machine can't be heard, the cancel is saved for it, and cancelling the watch again once it has stopped gives the lines. The lines stay saved, so if the answer is lost, cancelling the same watch again gives them again.
+
 Commands started by `shell` get `OURO_SESSION_ID` so shared tools can group log entries by session without recording a chat ID or contact details. Foreground commands, background jobs and `wake_on` watches from the same session share one opaque value. It stays the same across restarts and agent renames as long as the agent keeps its local database. A relaunched watch keeps its starter's ID even if it wakes a different chat. Any command can change its environment, so never use this value to grant access.
 
-They also get `OURO_TURN`, which says how far their turn is trusted, so `ouro mcp call` and `ouro-v2 mcp call` from an agent's shell do no more than a tool call in that turn could. Details that are broken, or that outlived the command's time limit, count as a friend's; with none, a person at a terminal is asking. This prevents mistakes and isn't a security wall, since a command can change its environment.
+They also get `OURO_TURN`, which says how far their turn is trusted, so `ouro mcp call` and `ouro-v2 mcp call` from an agent's shell do no more than a tool call in that turn could. Details that are broken, or that outlived the command's time limit, count as a friend's; with none, a person at a terminal is asking. This prevents mistakes and isn't a security wall, since a command can change its environment. A coding session `coding_spawn` starts keeps its turn's trust the same way; one in Orca, which passes no environment on, is found by its pane when it runs `ouro mcp call`.
 
 On Unix, foreground commands, background jobs and `wake_on` watches start with `umask 022`. New files normally get `0644` and directories `0755`. A command can set a stricter mask, such as `umask 077` for private output. `write_file`, `append_file` and `apply_patch` give new files and folders the same `0644` and `0755`, except among an agent's own files, where the daemon's umask decides. Those are any agent's bundle and what this agent's bundle links to from its top folder. A git checkout inside a bundle or a linked folder still gets the usual modes, except under `state/`; the bundle's own repository doesn't count. So does a linked folder that is in a checkout, unless this agent's bundle is in that checkout too. A bundle that a project ships in its checkout is the project's. A repository of the whole home folder, or of `~/AgentBundles`, doesn't count as a checkout. A file that is written over keeps its mode, and one that a patch moves brings its mode with it, closed to other accounts when it comes from elsewhere into an agent's own files. MCP servers keep the daemon's umask.
 
@@ -411,9 +421,11 @@ A task switched off (`enabled: false`) on one copy is off on that copy only. Can
 
 `send_message` and the Control API's send work on every copy, wherever the sense is connected. When it isn't connected here, this copy leaves the message for a machine that has it, sealed on the bundle's git remote under `refs/ouro/calls/`, and waits for the receipt, which comes back under `refs/ouro/answers/` with `via` naming that machine. It usually takes 10 to 20 seconds, because each machine looks for messages every 10 seconds. `sense_status` shows where each sense is connected. Files go up first, sealed too, under `refs/ouro/files/`, and may take 3 minutes more. Every ref is removed once the message has its receipt.
 
-The answer says "Nothing was sent" only when that is certain. If the other machine hasn't answered after 3 and a half minutes, the message is taken back and the answer says it may have gone out. The same message from the same session within 20 hours, with the same files if it had any, asks about that one again, and brings its receipt or sends it once; anything else is a new message. A machine refuses a message left more than 3 minutes ago, so one that wakes up hours later sends nothing old. This needs the machines' clocks to agree to within a minute or so.
+The answer says "Nothing was sent" only when that is certain. If the other machine hasn't answered after 3 and a half minutes, the message is taken back and the answer says it may have gone out. Until the call is settled, `refs/ouro/unconfirmed/` keeps the destination machine and call ID without the message, so a copy taking over knows which machine to ask. The same message from the same session within 20 hours, with the same files if it had any, asks about that one again, and brings its receipt or sends it once; anything else is a new message. A machine refuses a message left more than 3 minutes ago, so one that wakes up hours later sends nothing old. This needs the machines' clocks to agree to within a minute or so.
 
 When a turn changes machines, the copy checks both the original send and the key it would have used to send for the other machine. An outstanding call is not permission to try a message already attempted here. If the records disagree, the key was used for a different message, or an earlier attempt has no receipt, check the chat with `peek_session` before sending again. The 20-hour window is for new calls with the same words; it does not settle the original call.
+
+When a connection closes before the first write, or iMessage confirms that nothing went out, the flight log records `side_effect.failed` with the reason. A journaled send is `cleared` with its `refused:` flag, so its key cannot send again. If the sense was already offline, the failure does not reserve the key. A lost answer, a partial send or an HTTP 500 alone leaves delivery unconfirmed. A later iMessage lookup that finds a message ID without a delivery time leaves that warning in place. When the agent wakes to check unconfirmed sends, each entry names the chat and reason if known. Check the chat before sending again.
 
 `voice_call` goes the same way: the machine with the voice sense phones, and the call's session is there. It writes each call down before it dials, so a repeat of one brings its result and never rings twice, even after a restart. The answer says "Nobody was called" only when that is certain. A pause stops messages, not phone calls, on every machine.
 
@@ -523,7 +535,7 @@ When `rustsec advisories` fails, the pull request, or in the merge queue one ahe
 
 On a Mac that agents share, install [`tools/cargo`](tools/cargo) as `cargo` (its first lines say how). **Off-host runs send your code to `origin` by default.** In this public repository, anyone can still read the commit after the launcher deletes its temporary ref. It includes your uncommitted changes to tracked files and new files under `engine/`.
 
-For work that shouldn't be public, use `cargo --private test` or `cargo --remote-only --private on-macos check`. Put `--private` before the runner and Cargo command. It sends the same snapshot and runs the workflow in `ourostack/ouroboros-private-builds` without changing `origin`. You need access to that repository through `gh` and Git over HTTPS. If the launcher can't verify the private destination, it stops without uploading. `--private` chooses where an off-host run goes; add `--remote-only` to rule out a local build.
+Public runs on standard GitHub-hosted runners are free. Private runs use the plan's included compute, then charges go to the account owner. Use `--private` only for code that must not be public yet, such as an unpublished security fix: `cargo --private test` or `cargo --remote-only --private on-macos check`. Put `--private` before the runner and Cargo command. It sends the same snapshot and runs the workflow in `ourostack/ouroboros-private-builds` without changing `origin`. You need access to that repository through `gh` and Git over HTTPS. If the launcher can't verify the private destination, it stops without uploading. `--private` chooses where an off-host run goes; add `--remote-only` to rule out a local build.
 
 `cargo test`, `check` and `clippy` run on a GitHub runner and print the result here, usually within a minute. `cargo on-macos test …` picks a macOS runner, for code Linux doesn't compile, and `cargo on-host test …` stays on the Mac. Setting `RUSTFLAGS` or another toolchain variable keeps the run on the Mac.
 

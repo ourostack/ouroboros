@@ -423,6 +423,25 @@ impl ArcStore {
         })
     }
 
+    /// The later sends of the side turn `side_turn`, by key: each has its own time after an `@`.
+    pub fn side_follow_ups(&self, side_turn: &str) -> Result<Vec<String>> {
+        // 'A' is the character after '@'.
+        let (from, end) = (format!("{side_turn}@"), format!("{side_turn}A"));
+        let mut keys: Vec<String> = self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT idempotency_key FROM side_effect_journal \
+                 WHERE idempotency_key >= ?1 AND idempotency_key < ?2 ORDER BY idempotency_key",
+            )?;
+            let keys = stmt.query_map([&from, &end], |r| r.get(0))?;
+            Ok(keys.collect::<std::result::Result<_, _>>()?)
+        })?;
+        keys.retain(|key| {
+            let at = &key[from.len()..];
+            !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit())
+        });
+        Ok(keys)
+    }
+
     /// Takes back [`Self::join_turn`]: the turn ended without an answer for it.
     pub fn leave_turn(&self, turn_key: &str, inbound_key: &str) -> Result<()> {
         self.transaction(|tx| {

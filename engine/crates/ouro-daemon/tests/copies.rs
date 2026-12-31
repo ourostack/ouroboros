@@ -3151,6 +3151,77 @@ mod machine_loss {
         assert!(old.store.machine_losses().unwrap().is_empty());
     }
 
+    /// Doctor's findings about machines it waits for, as `(message, repair)`.
+    fn waited_for(copy: &Copy) -> Vec<(String, String)> {
+        let doctor = copy.daemon.doctor();
+        let found = doctor["diagnostics"].as_array().unwrap().iter();
+        found
+            .filter(|d| d["code"] == "waiting_for_machine")
+            .map(|d| {
+                let text = |key: &str| d[key].as_str().unwrap().to_string();
+                (text("message"), text("repair"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_expired_watch_on_a_silent_machine_is_named_only_for_its_cut_off_turn() {
+        // Known from the copied database, and from the other machine's note alone.
+        for copied in [true, false] {
+            let w = World::new();
+            let old = w.start("mini");
+            if !copied {
+                w.copy_database();
+            }
+            watch(&old, "expired", T0);
+            watch(&old, "cut-off", T0);
+            watch(&old, "live", T0 + 30 * MINUTE);
+            old.copies.beat();
+            w.clock.advance(35 * MINUTE);
+            cut_off_in(
+                &old.store,
+                "scheduled:cut-off",
+                "scheduled:cut-off:1",
+                w.clock.now_ms(),
+            );
+            old.copies.beat();
+            if copied {
+                w.copy_database();
+            }
+            let new = w.start("studio");
+            w.clock.advance(20 * MINUTE);
+            new.copies.beat();
+            let before = waited_for(&new);
+            assert_eq!(before.len(), 1, "{before:?}");
+            assert!(before[0].0.contains("`expired`"), "{before:?}");
+
+            w.clock.advance(10 * MINUTE);
+            new.copies.beat();
+            let after = waited_for(&new);
+            assert_eq!(after.len(), 1, "{after:?}");
+            let (message, repair) = &after[0];
+            assert!(!message.contains("`expired`"), "{message}");
+            assert!(message.contains("watch `live`"), "{message}");
+            if copied {
+                assert!(message.contains("turn `scheduled:cut-off:1`"), "{message}");
+            }
+            assert!(repair.contains("`cancel_scheduled_task`"), "{repair}");
+            assert!(repair.contains("`declare_machine_lost`"), "{repair}");
+
+            // Once the last has expired too, only the turn is left to name.
+            w.clock.advance(30 * MINUTE);
+            new.copies.beat();
+            let last = waited_for(&new);
+            assert!(!format!("{last:?}").contains("`live`"), "{last:?}");
+            if copied {
+                assert!(last[0].0.contains("scheduled:cut-off:1"), "{last:?}");
+            }
+
+            let ended = declare(&new, "mini", Trust::Family).unwrap();
+            assert_eq!(ended["ended_watches"]["live"]["what"], "report live");
+        }
+    }
+
     #[test]
     fn only_family_can_end_earlier_watches_and_a_second_loss_covers_new_work() {
         let w = World::new();
@@ -5221,6 +5292,63 @@ fn a_handed_reminder_withdrawn_before_dispatch_reports_loss_even_after_a_crash()
 }
 
 #[test]
+fn a_refusal_before_handoff_on_another_copy_releases_the_words_only_when_nothing_went() {
+    struct RefuseOnce(AtomicBool);
+    impl SenseHandler for RefuseOnce {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            if self.0.swap(false, SeqCst) {
+                let mut error = RpcError::new(code::RETRYABLE, "helper offline");
+                error.data = Some(json!({"nothing_sent":true}));
+                return Err(error);
+            }
+            Ok(DeliveryReceipt {
+                external_message_id: "accepted".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let w = World::new();
+    let (mut first, mut second) = (w.start("mini"), w.start("studio"));
+    w.takes_teams_for_imessage(&mut first);
+    w.takes_teams_for_imessage(&mut second);
+    first.sense = w.connect_as(
+        "imessage",
+        &first,
+        Capabilities::default(),
+        Arc::new(RefuseOnce(true.into())),
+    );
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let send = |key: &'static str| {
+        let copies = second.copies.clone();
+        until_sent(
+            &w,
+            &up,
+            std::thread::spawn(move || {
+                copies.send_through_another(
+                    For::SendMessage,
+                    "cli:here",
+                    Trust::Family,
+                    key,
+                    &json!({"sense":"imessage","conversation_id":"room","text":"ready"}),
+                    &[],
+                    &CancelToken::new(),
+                )
+            }),
+        )
+    };
+    let failed = send("first").unwrap_err();
+    assert!(
+        failed.never_sent && failed.why.contains("helper offline"),
+        "{failed:?}"
+    );
+    assert!(!failed.why.contains("may have gone out"), "{failed:?}");
+    let receipt: Value = serde_json::from_str(&send("second").unwrap()).unwrap();
+    assert_eq!(receipt["delivered"], true);
+}
+
+#[test]
 fn a_message_goes_out_once_through_the_copy_that_has_the_sense() {
     let (w, first, second, teams) = teams_on_the_first();
     let on = second.copies.senses_elsewhere();
@@ -5369,10 +5497,11 @@ fn refusing(w: &World, what: &str) -> PathBuf {
 
 #[test]
 fn a_message_that_cannot_be_handed_over_is_tried_until_it_is_too_old_and_then_is_unsent() {
-    for comes_back in [true, false] {
+    // Rejecting just the route must also keep the message out of the other copy's inbox.
+    for (refused, comes_back) in [("calls", true), ("calls", false), ("unconfirmed", false)] {
         let (w, first, second, teams) = teams_on_the_first();
         let up = [&first, &second];
-        let hook = refusing(&w, "calls");
+        let hook = refusing(&w, refused);
         let send = sending(&second, "ready", "call-1");
         std::thread::sleep(Duration::from_secs(3));
         w.pass(MINUTE, &up);
@@ -5388,6 +5517,58 @@ fn a_message_that_cannot_be_handed_over_is_tried_until_it_is_too_old_and_then_is
         }
         assert_eq!(sent_by(&teams), usize::from(comes_back));
     }
+}
+
+#[test]
+fn a_saved_receipt_without_its_row_blocks_both_refusal_and_handoff() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let store = &second.store;
+    let now = w.clock.now_ms();
+    let key = "call-1";
+    store
+        .begin_side_effect(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: ouro_sense_sdk::method::OUTBOUND,
+                digest: "synthetic",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            now,
+        )
+        .unwrap();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_receipt BEFORE UPDATE ON side_effect_journal
+         WHEN NEW.status = 'receipt' BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;",
+    )
+    .unwrap();
+    assert!(
+        store
+            .record_receipt(key, &json!({"external_message_id":"sent"}), now)
+            .is_err()
+    );
+    db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+    db.execute(
+        "DELETE FROM side_effect_journal WHERE idempotency_key = ?1",
+        [key],
+    )
+    .unwrap();
+    assert!(store.has_saved_receipt(key).unwrap());
+
+    for paused in [true, false] {
+        store.set_flag("paused", paused, now).unwrap();
+        let error = until_sent(&w, &[&first, &second], sending(&second, "ready", key)).unwrap_err();
+        assert!(!error.never_sent, "{error:?}");
+        assert_eq!(sent_by(&teams), 0);
+    }
+    assert!(
+        store
+            .flight_events(&ouro_arc::day_from_ms(now))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed" || e["idempotency_key"] != key)
+    );
 }
 
 #[test]
@@ -5483,6 +5664,14 @@ fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
     let again = sending_to(&second, "a:chat", "ready", "call-2");
     let said = until_sent(&w, &up, again).unwrap_err();
     assert!(!said.never_sent && said.why.contains("paused"), "{said:?}");
+    assert!(
+        first
+            .store
+            .flight_events(&ouro_arc::day_from_ms(w.clock.now_ms()))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed")
+    );
     hangs.store(false, SeqCst);
 }
 
@@ -5644,6 +5833,15 @@ fn a_message_that_waits_for_another_copy_is_taken_back_when_its_sender_is_paused
 /// the sense has moved on.
 #[test]
 fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
+    takeover_after_lost_answer(true);
+}
+
+#[test]
+fn a_withdrawn_call_with_a_lost_answer_is_not_a_fresh_send_on_takeover() {
+    takeover_after_lost_answer(false);
+}
+
+fn takeover_after_lost_answer(crashed_before_withdrawal: bool) {
     let (w, first, second, teams) = teams_on_the_first();
     let hook = refusing(&w, "answers");
     let send = sending(&second, "ready", "call-1");
@@ -5656,14 +5854,17 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     until_sent(&w, &[&second], send).unwrap_err();
     drop(second);
     std::fs::remove_file(&hook).unwrap();
-    // It never got to take its call back.
-    let (commit, at) = left.split_once(' ').unwrap();
-    let put_back = Command::new("git")
-        .arg("--git-dir")
-        .arg(w.dir.path().join("remote.git"))
-        .args(["update-ref", at, commit])
-        .status();
-    assert!(put_back.unwrap().success());
+    if crashed_before_withdrawal {
+        let (commit, at) = left.split_once(' ').unwrap();
+        let put_back = Command::new("git")
+            .arg("--git-dir")
+            .arg(w.dir.path().join("remote.git"))
+            .args(["update-ref", at, commit])
+            .status();
+        assert!(put_back.unwrap().success());
+    } else {
+        assert_eq!(calls_left(&w), "");
+    }
     teams.sense.shutdown();
     until_teams_is_gone(&first);
     for machine in ["air", "pro"] {
@@ -5674,6 +5875,25 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     let up = [&first, &third, &fourth];
     w.pass(MINUTE, &up);
     assert_eq!(third.copies.senses_elsewhere()["teams"], ["pro"]);
+    let now = w.clock.now_ms();
+    third.store.set_flag("paused", true, now).unwrap();
+    let paused = sending(&third, "ready", "call-1")
+        .join()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        !paused.never_sent && paused.why.contains("paused"),
+        "{paused:?}"
+    );
+    assert!(
+        third
+            .store
+            .flight_events(&ouro_arc::day_from_ms(now))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed")
+    );
+    third.store.set_flag("paused", false, now).unwrap();
     // While it can't see what was left, it neither sends this nor says that nobody did.
     let (remote, away) = (
         w.dir.path().join("remote.git"),
@@ -5699,6 +5919,14 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
         (&json!(true), &json!("mini"))
     );
     assert_eq!(sent_by(&there), 0);
+    assert_eq!(teams.sent.lock().unwrap().as_slice(), ["ready"]);
+    let routes = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
+        .args(["for-each-ref", "refs/ouro/unconfirmed"])
+        .output()
+        .unwrap();
+    assert!(routes.status.success() && routes.stdout.is_empty());
 }
 
 /// The text goes out, and word of it can't get back before that machine goes quiet.
@@ -5776,7 +6004,7 @@ fn a_message_no_copy_can_send_is_said_to_be_unsent_and_why() {
     w.pass(6 * MINUTE, &[&second]);
     let said = sending(&second, "ready", "c").join().unwrap().unwrap_err();
     assert!(
-        said.never_sent && said.why.contains("can't be told"),
+        !said.never_sent && said.why.contains("can't be told"),
         "{said:?}"
     );
     assert_eq!(sent_by(&teams), 0);
@@ -5906,7 +6134,12 @@ fn a_task_held_back_here_lets_the_next_one_run() {
 /// The result of `tool` called on `daemon` from a Family turn.
 #[cfg(unix)]
 fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
-    let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+    tool_in("cli", daemon, tool, input)
+}
+
+#[cfg(unix)]
+fn tool_in(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
+    let mut req = TurnRequest::new(chat, &format!("/tool {tool} {input}"));
     req.trust = Trust::Family;
     // Named here, for Windows builds none of this.
     use std::sync::atomic::AtomicUsize;
@@ -5914,7 +6147,7 @@ fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, Str
     req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, SeqCst)));
     daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
     let store = daemon.arc_store().unwrap();
-    let session = daemon.canonical_session("cli");
+    let session = daemon.canonical_session(chat);
     let history = store.session_history_blob(&session).unwrap().unwrap();
     let history: Vec<Value> = serde_json::from_str(&history).unwrap();
     let blocks = history.iter().rev().filter_map(|m| m["content"].as_array());
@@ -5927,6 +6160,34 @@ fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, Str
         return Err(text.into());
     }
     Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()))
+}
+
+#[cfg(unix)]
+#[test]
+fn send_message_records_one_failure_before_handoff_when_paused_or_offline_everywhere() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(MINUTE, &[&first, &second]);
+    let now = w.clock.now_ms();
+    let store = &second.store;
+    store.set_flag("paused:imessage", true, now).unwrap();
+    for (sense, why) in [("imessage", "paused"), ("teams", "isn't connected")] {
+        let input = json!({"sense":sense, "conversation_id":"room", "text":"ready"});
+        let error = tool_on(&second, "send_message", input).unwrap_err();
+        assert!(error.contains(why), "{error}");
+        let events = store.flight_events(&ouro_arc::day_from_ms(now)).unwrap();
+        let mut failed = events.iter().filter(|e| {
+            e["event"] == "side_effect.failed"
+                && e["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains(why))
+        });
+        let key = failed.next().expect("missing refusal")["idempotency_key"]
+            .as_str()
+            .unwrap();
+        assert!(failed.next().is_none());
+        assert!(store.get_side_effect(key).unwrap().is_none());
+    }
 }
 
 #[cfg(unix)]
@@ -5955,6 +6216,26 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let (here, here_job) = watch("sleep 601");
     let (older, older_job) = watch("sleep 602");
     let (early, early_job) = watch("sleep 603");
+    let lines = |command: &str| {
+        let input = json!({"command": command, "wake_on": "line", "match": "^READY",
+                           "debounce_seconds": 3600});
+        let made = tool_on(&first, "shell", input).unwrap();
+        let printed = || {
+            let job = tool_on(&first, "job_status", json!({"job_id": made["job_id"]})).unwrap();
+            job["log_tail"].as_str().unwrap().contains("READY")
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !printed() {
+            assert!(std::time::Instant::now() < until, "it never printed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        made["watch_id"].as_str().unwrap().to_string()
+    };
+    let unsent = lines("echo READY copied; sleep 605");
+    let left = lines("echo READY left; sleep 606");
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let linked = lines(&format!("echo READY {link}; sleep 607"));
     let to = w.root("studio").join("state/ouro.db");
     let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini"))).unwrap();
     db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
@@ -5999,6 +6280,9 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     assert!(done["job"].as_str().unwrap().contains("not confirmed"));
     assert_eq!(listed(&second, &early).0, "cancelled");
     assert!(runs(&early_job));
+    let done = tool_on(&second, "cancel_scheduled_task", json!({"id": left})).unwrap();
+    let job = done["job"].as_str().unwrap();
+    assert!(job.contains("cancel it again after that"), "{job}");
 
     w.pass(MINUTE, &up);
     assert!(!runs(&early_job));
@@ -6025,6 +6309,49 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     };
     let done = until_sent(&w, &up, cancel(&second, &kept)).unwrap();
     assert_eq!(done["job"], "stopped on mini");
+    assert!(done.get("unsent_lines").is_none(), "{done}");
+    // Its matched lines come back too, whether or not this machine has a record of it.
+    let unknown = lines("echo READY unknown; sleep 604");
+    // So do those an earlier run of its command had printed too.
+    let mut monitor = first.store.get_record("job_monitors", &unsent).unwrap();
+    let monitor = monitor.as_mut().unwrap();
+    monitor.body["repeats"] = json!(["READY before"]);
+    first
+        .store
+        .cas_update("job_monitors", &unsent, monitor.generation, &monitor.body)
+        .unwrap();
+    for (id, line) in [(&unsent, "READY copied"), (&unknown, "READY unknown")] {
+        let done = until_sent(&w, &up, cancel(&second, id)).unwrap();
+        assert_eq!(done["job"], "stopped on mini");
+        assert_eq!(done["unsent_lines"], json!([line]), "{done}");
+        assert_eq!(
+            done.get("unsent_repeats").is_some(),
+            id == &unsent,
+            "{done}"
+        );
+    }
+    // One whose cancel was left for that machine has them once it is cancelled again.
+    let after = until_sent(&w, &up, cancel(&second, &left)).unwrap();
+    assert_eq!(after["job"], "had already ended on mini");
+    assert_eq!(after["unsent_lines"], json!(["READY left"]), "{after}");
+    // The answer may have been lost, so asking again gives them again.
+    let again = until_sent(&w, &up, cancel(&second, &unsent)).unwrap();
+    assert_eq!(again["unsent_lines"], json!(["READY copied"]), "{again}");
+    assert_eq!(again["unsent_repeats"], json!(["READY before"]), "{again}");
+    // A private link's key goes to the chat that set the watch, and to no other.
+    let (daemon, input) = (Arc::clone(&second.daemon), json!({"id": linked}));
+    let other =
+        std::thread::spawn(move || tool_in("other", &daemon, "cancel_scheduled_task", &input));
+    let other = until_sent(&w, &up, other).unwrap();
+    let hidden = "READY https://plans.example/s/[REDACTED:link-key]";
+    assert_eq!(other["unsent_lines"], json!([hidden]), "{other}");
+    assert_eq!(other["task"]["created_by_session"], "cli", "{other}");
+    let how = other["hidden"].as_str().unwrap();
+    assert!(how.contains("cancelling this again from the chat"), "{how}");
+    let own = until_sent(&w, &up, cancel(&second, &linked)).unwrap();
+    let whole = json!([format!("READY {link}")]);
+    assert_eq!(own["unsent_lines"], whole, "{own}");
+    assert!(own.get("hidden").is_none(), "{own}");
     w.pass(15 * SECOND, &up);
     assert!(!runs(&kept_job));
     assert_eq!(listed(&second, &kept).0, "cancelled");
@@ -6059,7 +6386,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
         listed(&second, &ends),
         (json!("ended"), mini.clone(), json!(true))
     );
-    let over = tool_on(&second, "cancel_scheduled_task", json!({"id": ends})).unwrap();
+    let over = until_sent(&w, &up, cancel(&second, &ends)).unwrap();
     assert_eq!(over["job"], "had already ended on mini");
 
     // Its machine doesn't get the call, but reads the note.
@@ -6067,6 +6394,18 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let done = until_sent(&w, &up, cancel(&second, &here)).unwrap();
     let job = done["job"].as_str().unwrap();
     assert!(job.starts_with("not confirmed stopped: mini"), "{job}");
+    // One known to be over there says so, and that its lines are still to be had.
+    let over = until_sent(&w, &up, cancel(&second, &ends)).unwrap();
+    let said = over["job"].as_str().unwrap();
+    assert!(
+        said.starts_with("had already ended on mini. ")
+            && said.contains("lines you hadn't had are still there")
+            && !said.contains("Not cancelled"),
+        "{said}"
+    );
+    // An id only that machine could know may still be there.
+    let said = until_sent(&w, &up, cancel(&second, "watch-unheard")).unwrap_err();
+    assert!(said.contains("so it may be there"), "{said}");
     std::fs::remove_file(&hook).unwrap();
     w.pass(MINUTE, &up);
     assert!(!runs(&here_job));
@@ -6168,6 +6507,73 @@ fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
         (&done["status"], &done["job"]),
         (&json!("cancelled"), &Value::Null)
     );
+}
+
+/// A cancel that waited for its machine gives the lines of a wake that a restart there cut off,
+/// unless its turn had finished a step: that one goes on with them.
+#[cfg(unix)]
+#[test]
+fn a_cancel_left_for_a_machine_keeps_the_lines_of_a_wake_it_was_cut_off_from() {
+    for stepped in [false, true] {
+        assert_eq!(lines_of_a_wake_cut_off(stepped).is_null(), stepped);
+    }
+}
+
+/// What asking again gives of a wake's one line, when a restart cut its turn off.
+#[cfg(unix)]
+fn lines_of_a_wake_cut_off(stepped: bool) -> Value {
+    let w = World::new();
+    let gone = w.start("mini");
+    w.pass(MINUTE, &[&gone]);
+    let input = json!({"command": "sleep 600", "wake_on": "line", "match": "^READY",
+        "expires_in_minutes": 600});
+    let made = tool_on(&gone, "shell", input).unwrap();
+    let id = made["watch_id"].as_str().unwrap();
+    w.copy_database();
+    let copied = w.start("studio");
+    w.pass(2 * MINUTE, &[&gone, &copied]);
+    let change = |kind: &str, fields: Value| {
+        let mut row = gone.store.get_record(kind, id).unwrap().unwrap();
+        for (key, value) in fields.as_object().unwrap() {
+            row.body[key] = value.clone();
+        }
+        let done = gone.store.cas_update(kind, id, row.generation, &row.body);
+        done.unwrap();
+    };
+    let now = w.clock.now_ms();
+    let wake =
+        json!({"reason": "matched", "at_ms": now, "last": false, "lines": ["READY cut off"]});
+    change("job_monitors", json!({"wake": wake}));
+    change(
+        "scheduled_tasks",
+        json!({"status": "running", "claimed_at_ms": now, "next_run_ms": now}),
+    );
+    let run = format!("scheduled:{id}:{now}");
+    cut_off_in(&gone.store, &format!("scheduled:{id}"), &run, now);
+    if stepped {
+        gone.store.note_turn_step(&run).unwrap();
+    }
+    drop(gone);
+
+    w.pass(5 * MINUTE, &[&copied]);
+    let done = tool_on(&copied, "cancel_scheduled_task", json!({"id": id})).unwrap();
+    let job = done["job"].as_str().unwrap();
+    assert!(job.starts_with("not confirmed stopped: mini"), "{job}");
+    w.pass(MINUTE, &[&copied]);
+
+    let back = w.start("mini");
+    let up = [&back, &copied];
+    w.pass(2 * MINUTE, &up);
+    let (daemon, input) = (Arc::clone(&copied.daemon), json!({"id": id}));
+    let again = std::thread::spawn(move || tool_by(&daemon, "cancel_scheduled_task", &input));
+    let done = until_sent(&w, &up, again).unwrap();
+    assert_eq!(done["job"], "had already ended on mini");
+    let lines = done["unsent_lines"].clone();
+    assert!(
+        lines.is_null() || lines == json!(["READY cut off"]),
+        "{done}"
+    );
+    lines
 }
 
 /// Work on a wake goes on past the watch's expiry, for as long as its machine can be heard.
@@ -6592,6 +6998,10 @@ mod phone {
     }
 
     fn phone_on(w: &World, copy: &Copy) -> Phoning {
+        phone_that(w, copy, &[ActionName::VoicePlaceCall])
+    }
+
+    fn phone_that(w: &World, copy: &Copy, can: &[ActionName]) -> Phoning {
         let answered = json!({"call_id": "CA1", "to": "+15550142", "outcome": "answered"});
         let (rung, ends) = (Arc::default(), Arc::new(Mutex::new(Ok(answered))));
         let rings = Arc::new(AtomicBool::new(false));
@@ -6602,7 +7012,7 @@ mod phone {
         };
         let capabilities = Capabilities {
             voice_realtime: true,
-            actions: vec![ActionName::VoicePlaceCall.as_str().into()],
+            actions: can.iter().map(|a| a.as_str().into()).collect(),
             ..Capabilities::default()
         };
         let sense = w.connect_as("voice", copy, capabilities, Arc::new(line));
@@ -6642,6 +7052,22 @@ mod phone {
         assert_eq!(rung[0]["purpose"], "to say it's ready");
         assert_eq!(rung[0]["opening"], "Hi!");
         assert_eq!(calls_left(&w), "");
+    }
+
+    /// The turn that asked for it is on the other machine, so nobody could answer the voice there.
+    #[test]
+    fn a_phone_call_for_another_copy_is_not_the_voices_to_hold() {
+        let w = World::new();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let can = [ActionName::VoicePlaceCall, ActionName::VoiceFollow];
+        let phone = phone_that(&w, &first, &can);
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+        let receipt = until_sent(&w, &up, phoning(&second)).unwrap();
+        assert_eq!(receipt["outcome"], "answered");
+        let rung = phone.rung.lock().unwrap().clone();
+        assert_eq!(rung.len(), 1, "{rung:?}");
+        assert_eq!(rung[0].get("follow"), None);
     }
 
     #[test]

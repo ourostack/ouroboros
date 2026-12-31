@@ -97,6 +97,58 @@ fn help_json_describes_every_command_with_flags_effects_and_refusals() {
 }
 
 #[test]
+fn help_for_one_command_shows_what_it_takes() {
+    let up = call(&["up", "--help"]);
+    assert_eq!(up.exit, EXIT_DONE);
+    assert!(up.stdout.contains("Usage: ouro-v2 up "), "{}", up.stdout);
+    assert!(
+        up.stdout
+            .contains("  --synthetic\n      Use the offline synthetic model"),
+        "{}",
+        up.stdout
+    );
+    assert!(!up.stdout.contains("migrate-arc"), "{}", up.stdout);
+    for same in [["help", "up"], ["-h", "up"]] {
+        assert_eq!(call(&same).stdout, up.stdout);
+    }
+    // Flags already typed don't get in the way, and nothing runs.
+    let typed = call(&["up", "--bundle", "/nowhere.ouro", "--help"]);
+    assert_eq!(typed.stdout, up.stdout);
+    assert_eq!(json_of(&call(&["up", "--help", "--json"]))["name"], "up");
+
+    // A word that only begins commands lists those.
+    let bundle = call(&["bundle", "--help"]).stdout;
+    assert!(bundle.contains("bundle inspect"), "{bundle}");
+    assert!(!bundle.contains("migrate-arc"), "{bundle}");
+
+    let wrong = call(&["stauts", "--help", "--json"]);
+    assert_eq!(wrong.exit, EXIT_USAGE);
+    let fix = json_of(&wrong)["error"]["fix"].to_string();
+    assert!(fix.contains("ouro-v2 status"), "{fix}");
+}
+
+#[test]
+fn status_waits_for_a_stopped_daemon_to_let_go_of_its_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let b = root.to_str().unwrap();
+    assert_eq!(call(&["migrate-arc", "--bundle", b]).exit, EXIT_DONE);
+    let closing = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    closing
+        .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM cares;")
+        .unwrap();
+    let locked = call(&["status", "--bundle", b]);
+    assert!(locked.stderr.contains("locked"), "{}", locked.stderr);
+    let letting_go = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(closing);
+    });
+    let status = call(&["status", "--bundle", b]);
+    letting_go.join().unwrap();
+    assert_eq!(status.exit, EXIT_DONE, "{}", status.stderr);
+}
+
+#[test]
 fn usage_errors_name_the_valid_choices_and_exit_2() {
     let out = call(&["frobnicate", "--json"]);
     assert_eq!(out.exit, EXIT_USAGE);
@@ -185,7 +237,24 @@ fn status_doctor_inspect_and_migrate_work_against_a_synthetic_bundle() {
     assert_eq!(after["data"]["state"]["records"]["obligations"], 1);
 
     let text = call(&["status", "--bundle", b]);
-    assert!(text.stdout.starts_with("agent synthetic: ready"));
+    let mut lines = text.stdout.lines();
+    assert_eq!(lines.next(), Some("agent synthetic: stopped"));
+    let start = lines.next().unwrap();
+    assert!(
+        start.starts_with("  start it: `ouro-v2 up --bundle "),
+        "{start}"
+    );
+    assert_eq!(after["data"]["status"], "stopped");
+    let next: Vec<&str> = after["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["command"].as_str().unwrap())
+        .collect();
+    assert!(
+        next.iter().any(|c| c.starts_with("ouro-v2 up ")),
+        "{next:?}"
+    );
 }
 
 pub(super) fn status_process(root: &Path, json: bool) -> (i32, String) {
@@ -2464,8 +2533,13 @@ mod first_up {
                 r#"case "$2" in
               daemon-reload) echo reload >> "$HOME/changes";;
               is-enabled) test -f "$HOME/$3.enabled";;
-              is-active) test ! -f "$HOME/no-manager"; test -f "$HOME/$3.active";;
-              show) if [ "$3" = --property=LoadState ]; then echo not-found; exit; fi
+              is-active) test ! -f "$HOME/no-manager"; test -f "$HOME/$3.active"
+                test ! -f "$HOME/state" || /usr/bin/grep -qx active "$HOME/state";;
+              show) test ! -f "$HOME/no-manager" || exit 1
+                if [ "$3" = --property=LoadState ]; then echo not-found; exit; fi
+                if [ "$3" = --property=ActiveState ]; then
+                  if [ -f "$HOME/state" ]; then /bin/cat "$HOME/state"
+                  elif [ -f "$HOME/$5.active" ]; then echo active; else echo inactive; fi; exit; fi
                 unit="$HOME/.config/systemd/user/$5"; test -f "$unit"; echo "$unit";;
               enable) name=${4:-$3}; echo "$name" >> "$HOME/changes"; : > "$HOME/$name.enabled"
                 if [ "$3" = --now ]; then : > "$HOME/$name.active"; fi;;
@@ -2662,6 +2736,59 @@ mod first_up {
         std::fs::rename(m.root.join("state/daemon.json"), h.join("old")).unwrap();
         assert!(m.cli("down")["data"]["systemd_unit"].is_null());
         assert!(!h.join("stopped").exists());
+    }
+
+    /// #5059: after a failure systemd waits before it starts the service again, and `down` left that
+    /// wait alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn down_ends_a_service_that_systemd_is_about_to_start_again() {
+        let m = Machine::new();
+        let h = m.home.path();
+        write(h, "offline", "");
+        m.cli("up");
+        std::fs::rename(m.root.join("state/daemon.json"), h.join("old")).unwrap();
+        for (state, ended) in [
+            ("activating", true),
+            ("deactivating", true),
+            ("failed", false),
+            ("inactive", false),
+        ] {
+            write(h, "state", state);
+            write(h, "stopped", "");
+            let down = m.cli("down");
+            let unit = &down["data"]["systemd_unit"];
+            assert_eq!(
+                unit == "ouro-v2-daemon-Ada.service",
+                ended,
+                "{state}: {down}"
+            );
+            let stopped = std::fs::read_to_string(h.join("stopped")).unwrap();
+            assert_eq!(stopped.trim(), "ouro-v2-daemon-Ada.service", "{state}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn down_knows_its_service_by_another_path_to_the_same_bundle() {
+        let m = Machine::new();
+        let h = m.home.path();
+        write(h, "offline", "");
+        m.cli("up");
+        std::fs::rename(m.root.join("state/daemon.json"), h.join("old")).unwrap();
+        std::os::unix::fs::symlink(&m.root, h.join("100% $mine")).unwrap();
+        let escaped = h.join("100%% $$mine");
+        let unit = h.join(".config/systemd/user/ouro-v2-daemon-Ada.service");
+        let text = std::fs::read_to_string(&unit).unwrap();
+        let (_, end) = text.split_once("\" --lane").unwrap();
+        let start = "[Service]\nExecStart=\"/opt/older/ouro-v2\" up --foreground --bundle";
+        std::fs::write(
+            &unit,
+            format!("{start} \"{}\" --lane{end}", escaped.display()),
+        )
+        .unwrap();
+        let down = m.cli("down");
+        assert_eq!(down["data"]["systemd_unit"], "ouro-v2-daemon-Ada.service");
     }
 
     #[cfg(target_os = "macos")]

@@ -225,6 +225,7 @@ describe("coding evolution binding", () => {
     })
 
     expect(mockRuntime.manager.spawnSession).toHaveBeenCalledWith({
+      turn: expect.any(String),
       runner: "codex",
       workdir: "/Users/test/AgentWorkspaces/ouroboros",
       prompt: "execute",

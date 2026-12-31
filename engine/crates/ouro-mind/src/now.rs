@@ -122,6 +122,8 @@ pub struct Step {
     /// work now. Family only.
     pub by: Vec<String>,
     pub row: Option<CardRow>,
+    /// It is only in words, and the card it is on is gone, cancelled or can't be read.
+    pub lost: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +165,7 @@ impl Step {
     /// work judges a wait that is only in words.
     fn held(&self) -> bool {
         !self.by.is_empty()
+            && !self.lost
             && self.row.as_ref().is_none_or(|row| {
                 let done = |state: &str| matches!(state, "delivered" | "dropped");
                 match &row.state {
@@ -183,6 +186,12 @@ impl Step {
         match &self.row {
             Some(row) if !row.id.ends_with(&format!("#{}", self.text)) => {
                 format!("#{} {text} (no row {})", self.number, clean(&row.id))
+            }
+            None if self.lost => {
+                format!(
+                    "#{} {text} (can't check its card's Steps table)",
+                    self.number
+                )
             }
             _ => format!("#{} {text}", self.number),
         }
@@ -612,7 +621,12 @@ impl NowBoard {
         };
         // Someone below Family has no way to list the rest.
         let mut left = left.filter(|_| self.all_family && asked().count() > ASKS_IN_FULL);
-        for a in asked() {
+        // The ones nobody has, or that need the agent, come first; each group stays in its order.
+        let mut asks: Vec<&Asked> = asked().collect();
+        if self.all_family {
+            asks.sort_by_key(|a| self.held(a));
+        }
+        for a in asks {
             let held = left.is_some() && self.held(a);
             if let Some(left) = left.as_deref_mut().filter(|_| held && !a.here) {
                 *left.asks.entry(clean(&a.who)).or_default() += 1;
@@ -1084,6 +1098,7 @@ mod tests {
                 paused: false,
                 wait: Some(RowWait::Over("a/tool#3 closed 1h ago".into())),
             }),
+            lost: false,
         };
         assert_eq!(
             step.detail(false).unwrap().trim(),
@@ -1206,6 +1221,7 @@ mod tests {
             text: "call".into(),
             by: vec!["task call".into()],
             row: None,
+            lost: false,
         };
         let ask = |n: usize| Asked {
             id: format!("a{n}"),
@@ -1296,6 +1312,7 @@ mod tests {
                     Vec::new()
                 },
                 row,
+                lost: false,
             };
             let case = format!("{step:?}");
             let text = nine(step.clone(), false, false, on()).render().unwrap();
@@ -1347,12 +1364,43 @@ mod tests {
     }
 
     #[test]
+    fn an_ask_nobody_has_comes_before_the_covered_ones_on_the_board_and_in_the_list() {
+        let step = Step {
+            number: 1,
+            text: "pay".into(),
+            by: Vec::new(),
+            row: None,
+            lost: false,
+        };
+        let mut board = nine(step.clone(), false, false, Ok("trips/boat".into()));
+        for ask in &mut board.asked {
+            ask.here = true;
+        }
+        board.asked.rotate_left(1);
+        board.asked[4].left = vec![step];
+        let order = |text: &str| -> Vec<String> {
+            let asks = text.lines().filter(|l| l.contains(" asked: "));
+            asks.map(|l| l.split('"').nth(1).unwrap().replace("ring room ", ""))
+                .collect()
+        };
+        let want = ["5", "0", "1", "2", "3", "4", "6", "7", "8"];
+        assert_eq!(order(&board.render().unwrap()), want);
+        assert_eq!(order(&board.render_promises()), want);
+        // Below Family the board stays in the order they asked.
+        board.all_family = false;
+        board.direct_friend = Some("pat".into());
+        let asked = ["1", "2", "3", "4", "5", "6", "7", "8", "0"];
+        assert_eq!(order(&board.render().unwrap()), asked);
+    }
+
+    #[test]
     fn work_on_its_card_does_not_hide_an_ask_with_no_steps() {
         let step = Step {
             number: 1,
             text: "pay".into(),
             by: Vec::new(),
             row: None,
+            lost: false,
         };
         let mut board = nine(step, false, false, Ok("trips/boat".into()));
         board.asked[0].left.clear();
@@ -1376,6 +1424,7 @@ mod tests {
                 text: "pay".into(),
                 by: Vec::new(),
                 row: None,
+                lost: false,
             },
             false,
             false,
@@ -1558,6 +1607,7 @@ mod tests {
                     text: "private step".into(),
                     by: vec!["watch private-watch".into()],
                     row: None,
+                    lost: false,
                 }],
                 paused: false,
                 done: 0,

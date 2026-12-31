@@ -15,6 +15,9 @@ import { emitNervesEvent } from "../nerves/runtime"
 import type { ToolDefinition, ToolExecutionOutcome } from "../repertoire/tools-base"
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments"
 
+/** Starts the saved result of an approved change that was rejected before its handler ran. */
+export const NO_ACTION_TAKEN = "no action was taken:"
+
 export interface ApprovalSuspensionCheckpoint {
   approvalId: string
   checkpointDigest: string
@@ -509,7 +512,7 @@ export async function executeApprovalDecision(options: ExecuteApprovalDecisionOp
     ownerId: attempted.ownerId!,
     epoch: attempted.epoch,
     state,
-    result: result.kind === "rejected_before_handler" ? `no action was taken: ${text}` : text,
+    result: result.kind === "rejected_before_handler" ? `${NO_ACTION_TAKEN} ${text}` : text,
   })
 }
 

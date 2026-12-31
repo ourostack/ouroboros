@@ -59,7 +59,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 // The host's own store of approvals and the decisions turns made on them.
@@ -108,8 +108,10 @@ fn receipt_timeout(transport: &str, attachments: &[AttachmentRef]) -> Duration {
     }
     // #4015, 2026-12-27: allow a second send for the caption if an older peer
     // declines files. One window can expire after a card lookup and two routes.
+    // Teams gets the words, then makes each picture fit and posts it.
     let sends = match transport {
         "a2a" if files > 0 => files.max(2),
+        "teams" => 1 + files * 2,
         _ => files.max(1),
     };
     SEND_TIMEOUT * u32::try_from(sends).unwrap_or(u32::MAX)
@@ -229,6 +231,17 @@ fn spoken(mime: &str) -> Option<&'static str> {
         Some("video") => Some("video's sound"),
         _ => None,
     }
+}
+
+fn needs_ffmpeg(m: &StagedMedia) -> bool {
+    m.mime.starts_with("video/")
+        || (!cfg!(target_os = "macos") && !m.vlm_safe && m.mime.starts_with("image/"))
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PhotoSetup {
+    pub missing: Option<String>,
+    pub failure: Option<String>,
 }
 
 /// The thread that runs one chat's turns, one after the other.
@@ -939,6 +952,8 @@ struct PendingApproval {
 
 struct ActionEntry {
     sense_id: String,
+    /// The connection it went out on.
+    link: Weak<SenseLink>,
     request: ActionRequest,
     result: Option<ActionResult>,
 }
@@ -976,8 +991,12 @@ struct Inner {
     held: Mutex<Vec<Job>>,
     /// Late files being opened, by key.
     unheard: Mutex<HashSet<String>>,
+    /// Owed answers taken back from a paused sense, until their turns are put back.
+    taken_back: Mutex<HashSet<String>>,
     /// Why the last try to get what opening files needs failed.
     cannot_open: Mutex<String>,
+    /// Doctor may be running with a different PATH. None until the daemon has checked.
+    photo_setup: Mutex<Option<PhotoSetup>>,
     closed: AtomicBool,
     recovering: AtomicUsize,
     returning: Mutex<Returning>,
@@ -1299,7 +1318,9 @@ impl Host {
                 copies: OnceLock::new(),
                 held: Mutex::new(Vec::new()),
                 unheard: Mutex::new(HashSet::new()),
+                taken_back: Mutex::new(HashSet::new()),
                 cannot_open: Mutex::new(String::new()),
+                photo_setup: Mutex::new(None),
                 closed: AtomicBool::new(false),
                 recovering: AtomicUsize::new(0),
                 returning: Mutex::default(),
@@ -1864,16 +1885,23 @@ impl Host {
         handed: &Handed<'_>,
         trust: Trust,
     ) -> Result<Relayed, String> {
-        self.check_unprompted(sense_id)?;
+        let unread = |e| format!("could not read the hand-off journal: {e}");
+        let handed_before = self.was_handed(sense_id, handed.key).map_err(unread)?;
+        self.check_unprompted(sense_id).map_err(|why| {
+            if handed_before {
+                why
+            } else {
+                self.refused_before_attempt(handed.key, &why)
+            }
+        })?;
+        if handed_before {
+            return Ok(Relayed::AlreadyHanded);
+        }
         let transport = self.unprompted_transport(sense_id);
         let conversation_id = &self.address_now(&transport, conversation_id);
         let ck = conv_key(&transport, conversation_id);
         let key = relay::turn_key(sense_id, &transport, handed.key);
-        let unread = |e| format!("could not read the hand-off journal: {e}");
         let store = &self.inner.store;
-        if self.was_handed(sense_id, handed.key).map_err(unread)? {
-            return Ok(Relayed::AlreadyHanded);
-        }
         // Sent before a turn started here: the caller's send says so.
         if store.get_side_effect(handed.key).map_err(unread)?.is_some()
             || !lock(&self.inner.convs).running.contains_key(&ck)
@@ -2370,17 +2398,26 @@ impl Host {
             }
         };
         let mut notes = vec![m.describe()];
-        let later = self.later(job, att, &m);
-        let (follows, cannot_see) = (later.is_some(), self.no_ffmpeg_yet(&m));
+        let policy = &self.inner.config.media;
+        let decoder = needs_ffmpeg(&m).then(|| policy.decoder(&m.mime));
+        if let Some(result) = &decoder
+            && media::needs_photo_decoder(&m.mime)
+        {
+            self.checked_photos(result.as_ref().err().cloned());
+        }
+        let cannot_see =
+            policy.get_ffmpeg.is_some() && decoder.as_ref().is_some_and(Result::is_err);
+        let later = self.later(job, att, &m, cannot_see);
+        let follows = later.is_some();
         // What can be opened now is: a video is heard while ffmpeg is still coming.
         if !follows || (cannot_see && !self.no_ear_yet(&m)) {
             notes.extend(self.hear(&m));
         }
         notes.extend(later);
-        let picture = if follows && cannot_see {
+        let picture = if follows && (cannot_see || m.mime.starts_with("image/")) {
             Ok(None)
         } else {
-            self.look(&m).and_then(|picture| {
+            self.look(&m, decoder).and_then(|picture| {
                 let Some(picture) = picture else {
                     return Ok(None);
                 };
@@ -2411,11 +2448,29 @@ impl Host {
         format!("[{what}: no picture of it, {why}]")
     }
 
-    /// Whether seeing `m` takes an ffmpeg this computer is still getting.
+    /// The daemon's last check, without starting any programs on the status path.
+    pub fn photo_setup(&self) -> Option<PhotoSetup> {
+        lock(&self.inner.photo_setup).clone()
+    }
+
+    fn checked_photos(&self, missing: Option<String>) {
+        *lock(&self.inner.photo_setup) = Some(PhotoSetup {
+            missing,
+            failure: None,
+        });
+    }
+
+    /// Only startup and a photo need the newer pair. An actual video can still use
+    /// an older installation, even if it waited for a transcript.
     fn no_ffmpeg_yet(&self, m: &StagedMedia) -> bool {
         let media = &self.inner.config.media;
-        // Only a Mac gets one, and it makes pictures of images without.
-        m.mime.starts_with("video/") && media.get_ffmpeg.is_some() && (media.ffmpeg)().is_err()
+        if cfg!(target_os = "linux") && media::needs_photo_decoder(&m.mime) {
+            let missing = (media.ffmpeg)().err();
+            let waiting = missing.is_some() && media.get_ffmpeg.is_some();
+            self.checked_photos(missing);
+            return waiting;
+        }
+        media.get_ffmpeg.is_some() && needs_ffmpeg(m) && media.decoder(&m.mime).is_err()
     }
 
     /// Whether hearing `m` takes something this computer is still getting.
@@ -2424,15 +2479,29 @@ impl Host {
         spoken(&m.mime).is_some() && transcriber.is_some_and(|t| !t.ready())
     }
 
-    /// Old AHP follow-ups kept the chat, item and mode, but not the original key. A
-    /// steering message can read its file ahead of a turn. Ties go in journal order.
-    fn legacy_ahp_follow_up(&self, job: &Job, att: &AttachmentRef) -> ouro_arc::Result<bool> {
+    /// Old follow-ups kept the sender and transport metadata but not the original key.
+    fn legacy_follow_up(&self, job: &Job, att: &AttachmentRef) -> ouro_arc::Result<bool> {
         let p = &job.params;
+        let prefix = format!("{}:{}", job.sense_id, p.transport);
+        let key = format!("{prefix}:heard:{}", att.handle);
+        if p.transport == "a2a" {
+            let Some(id) = p.transport_meta["binding_id"].as_str() else {
+                return Ok(false);
+            };
+            let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1 \
+                       AND json_extract(payload, '$.params.sender_external_id') = ?2 \
+                       AND json_extract(payload, '$.params.transport_meta.binding_id') = ?3";
+            return Ok(self
+                .inner
+                .store
+                .find_payload(sql, &[&key, &p.sender_external_id, id])?
+                .is_some());
+        }
+        // AHP steering can read its file ahead of a turn. Ties go in journal order.
         let Some(item) = p.transport_meta["ahp"]["item_id"].as_str() else {
             return Ok(false);
         };
         let chat = &p.conversation_id;
-        let prefix = format!("{}:{}", job.sense_id, p.transport);
         let sql = "SELECT json_quote(original.idempotency_key) FROM inbound_journal AS late \
              JOIN inbound_journal AS original ON original.seq < late.seq \
              WHERE late.idempotency_key = ?1 \
@@ -2447,7 +2516,7 @@ impl Host {
         let original = self.inner.store.find_payload(
             sql,
             &[
-                &format!("{prefix}:heard:{}", att.handle),
+                &key,
                 chat,
                 item,
                 &format!("{prefix}:ahp:{chat}:{item}"),
@@ -2461,18 +2530,29 @@ impl Host {
     /// While what opens a file is still being set up, its message goes ahead without what is in
     /// it. That follows as an inbound of its own, journaled so that a restart loses nothing.
     /// The line that says so.
-    fn later(&self, job: &Job, att: &AttachmentRef, m: &StagedMedia) -> Option<String> {
+    fn later(
+        &self,
+        job: &Job,
+        att: &AttachmentRef,
+        m: &StagedMedia,
+        cannot_see: bool,
+    ) -> Option<String> {
         if job.is_late_file() {
             return None;
         }
-        let video = m.mime.starts_with("video/");
-        let what = if video { "video" } else { "voice note" };
-        let mut key = format!("heard:{}", att.handle);
-        if job.params.transport == "ahp" && spoken(&m.mime).is_some() {
-            // AHP reuses the same handle for identical bytes in different messages.
-            match self.legacy_ahp_follow_up(job, att) {
-                Ok(true) => {}
-                Ok(false) => key = format!("heard:{}:{}", job.params.idempotency_key, att.handle),
+        let what = match m.mime.split_once('/') {
+            Some(("video", _)) => "video",
+            Some(("image", _)) => "image",
+            _ => "voice note",
+        };
+        // AHP and A2A reuse handles for identical bytes. Only sound has legacy
+        // follow-ups from before photos could wait for the decoder.
+        let mut per_message = m.mime.starts_with("image/");
+        if (job.params.transport == "ahp" && spoken(&m.mime).is_some())
+            || (job.params.transport == "a2a" && m.mime.starts_with("video/"))
+        {
+            match self.legacy_follow_up(job, att) {
+                Ok(legacy) => per_message = !legacy,
                 Err(e) => {
                     self.emit(
                         "media_follow_up_failed",
@@ -2485,12 +2565,17 @@ impl Host {
                 }
             }
         }
+        let key = if per_message {
+            format!("heard:{}:{}", job.params.idempotency_key, att.handle)
+        } else {
+            format!("heard:{}", att.handle)
+        };
         let follows = || {
             let row = format!("{}:{}:{key}", job.sense_id, job.params.transport);
             let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
             self.recall_payload(sql, &[&row]).is_some()
         };
-        if !self.no_ffmpeg_yet(m) && !self.no_ear_yet(m) && !follows() {
+        if !cannot_see && !self.no_ear_yet(m) && !follows() {
             return None;
         }
         let mut p = job.params.clone();
@@ -2545,7 +2630,7 @@ impl Host {
     /// it waits for the first voice note or video, unless an earlier download is still to finish.
     pub fn get_ready_for_files(&self) {
         // A video takes all of it: something to hear with and something to see with.
-        const ALL: &str = "video/quicktime";
+        const ALL: &str = media::ALL_PREVIEWS;
         let all = StagedMedia::of_type(ALL);
         let ear = self.inner.config.media.transcriber.as_ref();
         let hear = ear.is_some_and(|t| t.begun()) && self.no_ear_yet(&all);
@@ -2578,6 +2663,17 @@ impl Host {
             }
             // ffmpeg first: it comes in seconds, the model that hears in minutes.
             let sees = media.get_ffmpeg.filter(|_| see).map_or(Ok(()), |get| get());
+            if media::needs_photo_decoder(mime)
+                && see
+                && let Some(setup) = lock(&self.inner.photo_setup).as_mut()
+            {
+                if let Err(why) = &sees {
+                    setup.failure = Some(why.clone());
+                } else {
+                    setup.missing = None;
+                    setup.failure = None;
+                }
+            }
             let ear = media.transcriber.as_ref().filter(|_| hear);
             let hears = ear.map_or(Ok(()), |ear| ear.set_up());
             let why = sees.and(hears).err().unwrap_or_default();
@@ -2596,7 +2692,11 @@ impl Host {
     /// The picture the model sees for an attachment: an image as it is when a vision model takes
     /// it, else a JPEG of it, or for a video a contact sheet of its frames. `Err` is the line
     /// saying why there is none.
-    fn look(&self, m: &StagedMedia) -> Result<Option<StagedMedia>, String> {
+    fn look(
+        &self,
+        m: &StagedMedia,
+        decoder: Option<Result<crate::preview::Ffmpeg, String>>,
+    ) -> Result<Option<StagedMedia>, String> {
         if m.vlm_safe {
             return Ok(Some(m.clone()));
         }
@@ -2607,7 +2707,11 @@ impl Host {
         let policy = &self.inner.config.media;
         let what = if video { "video" } else { "image" };
         let no_picture = |why: String| self.no_picture(what, &why);
-        let ffmpeg = || (policy.ffmpeg)().map_err(no_picture);
+        let ffmpeg = || {
+            decoder
+                .ok_or_else(|| no_picture("no decoder".into()))?
+                .map_err(no_picture)
+        };
         let (name, made) = if video {
             let ffmpeg = ffmpeg()?;
             let seconds = ffmpeg.seconds(&m.original).map_err(no_picture)?;
@@ -3640,6 +3744,7 @@ impl Host {
             stalled: false,
             again: self.tried_again(&job.key),
             preface: None,
+            put_back: false,
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -4644,7 +4749,7 @@ impl Host {
             // Settled without an answer: a recovery turn decides what to do about it, in the
             // agent's own words. If it fails too, `on_failure` runs again with `recovering`.
             self.recover(ctx, &detail, streak);
-            return finished;
+            return !ctx.put_back;
         }
         // Told at its first try that it will be tried again, they know: it still will be.
         if ctx.wrote {
@@ -6167,7 +6272,7 @@ impl Host {
     }
 
     /// The payload a one-row lookup in the journals finds.
-    fn recall_payload(&self, sql: &str, bind: &[&str]) -> Option<Value> {
+    pub(crate) fn recall_payload(&self, sql: &str, bind: &[&str]) -> Option<Value> {
         (self.inner.store.find_payload(sql, bind)).unwrap_or_else(|e| {
             self.emit(
                 "reply_context_unavailable",
@@ -6267,7 +6372,50 @@ impl Host {
         if let Some(p) = type_in {
             self.typing(ctx.link, p, TypingState::Stop);
         }
-        delivered || self.plain_answer(&key)
+        delivered || self.plain_answer(&key) || self.waits_for_resume(ctx, &key)
+    }
+
+    /// Puts an owed replay back to run again at the next resume, when a pause kept its answer
+    /// from going out ([`Self::take_back_paused`]). Always false: the turn isn't over.
+    fn waits_for_resume(&self, ctx: &mut Ctx<'_>, key: &str) -> bool {
+        if lock(&self.inner.taken_back).remove(key) {
+            let store = &self.inner.store;
+            if let Err(e) = store.defer_waiting_turn(&ctx.job.key, ctx.attempt) {
+                self.alert("held_reply_not_kept", &ctx.job.key, &e.to_string());
+                return false;
+            }
+            ctx.put_back = true;
+            // It may have been resumed since, so it is due now rather than held by the pause.
+            let replays = &self.inner.replays;
+            replays.book(&ctx.job.key, &ctx.job.sense_id, self.now());
+            self.start_replay_thread();
+        }
+        false
+    }
+
+    /// Takes back an owed replay's answer that only a pause refused, so that its turn can send it
+    /// after the resume: left as unconfirmed, it would be owed for good and never tried again.
+    /// Nothing asks for a replay twice, unlike a message somebody is there to write again.
+    fn take_back_paused(&self, link: &SenseLink, key: &str, turn: &str) -> bool {
+        let store = &self.inner.store;
+        // One already over, as when the model refused it, can't send this again.
+        let open =
+            matches!(store.turn_attempt(turn), Ok(Some(t)) if t.status == TurnStatus::Running);
+        if !open || !self.holds_replays(&link.sense_id) {
+            // Not paused means just resumed: the next retry goes through.
+            return false;
+        }
+        match store.withdraw_unsent(key, self.now()) {
+            Ok(()) => {
+                lock(&self.inner.taken_back).insert(key.to_string());
+                self.emit("outbound_held", Level::Info, &[("key", json!(key))]);
+                true
+            }
+            Err(e) => {
+                self.alert("held_send_not_withdrawn", key, &e.to_string());
+                false
+            }
+        }
     }
 
     /// What the call waiting on `p` would run with, read from the stored request its digest binds,
@@ -6529,25 +6677,33 @@ impl Host {
             self.inner.config.outbound_retry_ms.as_slice()
         };
         let mut waits = waits.iter();
+        let turn = key
+            .strip_prefix("out:")
+            .and_then(|s| s.rsplit_once(':'))
+            .filter(|(k, n)| {
+                (k.starts_with("voice:") || owed::is_owed_replay(k)) && n.parse::<u32>().is_ok()
+            })
+            .map(|(k, _)| k);
+        // Whether this is an owed replay's answer that nothing but a pause has refused. An attempt
+        // from before this call may have gone out.
+        let mut only_paused =
+            retry.is_none() && turn.is_some_and(owed::is_owed_replay) && self.plain_answer(key);
         loop {
             let error = match self.send_journaled(link, key, params, approval.clone(), retry) {
                 Ok(()) => return true,
                 Err(e) => e,
             };
-            let turn = key
-                .strip_prefix("out:")
-                .and_then(|s| s.rsplit_once(':'))
-                .filter(|(k, n)| {
-                    (k.starts_with("voice:") || owed::is_owed_replay(k)) && n.parse::<u32>().is_ok()
-                })
-                .map(|(k, _)| k);
             if self.settle_ended_call(link, key, turn, &error, approval.is_some()) {
                 // Only a receipt can make a spoken approval eligible for an answer.
                 return approval.is_none();
             }
+            only_paused &= matches!(&error, LinkError::Rejected(e) if e.is_paused());
+            if only_paused && turn.is_some_and(|turn| self.take_back_paused(link, key, turn)) {
+                return false;
+            }
             let refused = match &error {
                 LinkError::Rejected(e) => Some(e),
-                LinkError::Disconnected | LinkError::Timeout => None,
+                LinkError::BeforeWrite | LinkError::Disconnected | LinkError::Timeout => None,
             };
             let retryable =
                 refused.is_some_and(|e| matches!(e.code, code::RETRYABLE | code::BACKPRESSURE));
@@ -6608,7 +6764,8 @@ impl Host {
                 std::thread::sleep(Duration::from_millis(wait_ms));
                 let store = &self.inner.store;
                 if let Ok(attempt) = store.retry_with_same_key(key, self.now()) {
-                    retry = Some(attempt);
+                    // The sense has no record of a send it refused for a pause, so it is new to it.
+                    retry = (!only_paused).then_some(attempt);
                     continue;
                 }
                 // A reconnect's recovery settled it during the wait, so there is nothing to tell.
@@ -6634,14 +6791,18 @@ impl Host {
                         && approval.is_none()
                         && self.plain_answer(key) =>
                 {
+                    let detail = failure_detail(&self.inner.config.redactor, &e.message);
+                    let partial = error.partial().is_some();
                     if let Some(attempt) = recovering_message {
-                        let detail = failure_detail(&self.inner.config.redactor, &e.message);
-                        return self.park_imessage(
-                            key,
-                            attempt,
-                            &detail,
-                            error.partial().is_some(),
-                        );
+                        return self.park_imessage(key, attempt, &detail, partial);
+                    }
+                    if let Err(error) =
+                        self.inner
+                            .store
+                            .unconfirmed_send(key, &detail, partial, self.now())
+                    {
+                        self.alert("outbound_uncertainty_not_saved", key, &error.to_string());
+                        return false;
                     }
                     self.give_up(link, params, e)
                 }
@@ -6821,12 +6982,11 @@ impl Host {
         self.inner.runner.arrived(to, group, &said, read);
     }
 
-    /// Settles an answer that will not be sent again as `unknown`: it may have partly landed.
+    /// The original answer is now `unknown`: it may have partly landed.
     /// A streamed answer that could not be finished goes out whole as a new message, once, unless
     /// it may already be there whole; anything else that said something is told to the agent on its next turn there.
     fn give_up(&self, link: &SenseLink, params: &OutboundParams, refusal: &RpcError) -> bool {
         let key = params.idempotency_key.as_str();
-        let _ = self.inner.store.quarantine_side_effect(key, self.now());
         let says_something = !params.text.trim().is_empty() || params.composed_ui.is_some();
         let may_be_whole = refusal.code == code::UNCONFIRMED;
         // The host chose where its own words go, so when nothing went there (the message is gone,
@@ -6984,8 +7144,8 @@ impl Host {
     }
 
     /// [`Host::send_proactive`] with files [`Host::prepare_attachments`] staged. The sense
-    /// sends them before the text, or after it on Telegram, and the text may be empty when there
-    /// is at least one. The journal keeps the staged copies' paths, never their bytes.
+    /// sends them before the text, or after it on Teams and Telegram, and the text may be empty
+    /// when there is at least one. The journal keeps the staged copies' paths, never their bytes.
     pub fn send_proactive_with_attachments(
         &self,
         sense_id: &str,
@@ -7029,7 +7189,8 @@ impl Host {
         if idempotency_key.trim().is_empty() {
             return Err("idempotency_key must not be empty".into());
         }
-        self.check_unprompted(sense_id)?;
+        let refused = |why: String| self.refused_before_attempt(idempotency_key, &why);
+        self.check_unprompted(sense_id).map_err(refused)?;
         let transport = self.unprompted_transport(sense_id);
         // A send tried before keeps the address it was journaled with, so its key still matches.
         let kept = self
@@ -7043,15 +7204,18 @@ impl Host {
             }
             _ => self.address_now(&transport, conversation_id),
         };
-        let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
+        let link = self
+            .link_for(sense_id)
+            .map_err(|error| refused(error.to_string()))?;
         if !attachments.is_empty() && !link.capabilities.media_upload {
-            return Err(format!(
+            return Err(refused(format!(
                 "sense `{sense_id}` can't send attachments; send the text alone or use a sense that can"
-            ));
+            )));
         }
         for m in attachments {
-            media::check_staged(&self.inner.config.media, m)
-                .map_err(|e| format!("attachment `{}` is not ready to send: {e}", m.name))?;
+            media::check_staged(&self.inner.config.media, m).map_err(|e| {
+                refused(format!("attachment `{}` is not ready to send: {e}", m.name))
+            })?;
         }
         let params = OutboundParams {
             meta: SenseLink::blank_meta(),
@@ -7210,6 +7374,29 @@ impl Host {
         }
     }
 
+    fn refused_before_attempt(&self, key: &str, why: &str) -> String {
+        match self.record_preflight_refusal(key, why) {
+            Ok(reason) | Err(reason) => reason,
+        }
+    }
+
+    /// Only a recorded refusal lets another copy say that nothing was sent.
+    pub fn record_preflight_refusal(&self, key: &str, why: &str) -> Result<String, String> {
+        let reason = failure_detail(&self.inner.config.redactor, why);
+        match self
+            .inner
+            .store
+            .record_failed_send(key, None, &reason, self.now())
+        {
+            Ok(true) => Ok(reason),
+            Ok(false) => Err(reason),
+            Err(error) => {
+                self.alert("outbound_refusal_not_saved", key, &error.to_string());
+                Err(format!("{reason}. Could not save the outcome: {error}"))
+            }
+        }
+    }
+
     /// Refuses an outbound action while the host or the sense is paused.
     fn check_unprompted(&self, sense_id: &str) -> Result<(), String> {
         if self.inner.notices.is_paused().unwrap_or(false) {
@@ -7345,7 +7532,7 @@ impl Host {
             )
             .map_err(|e| format!("failed to journal outbound side effect: {e}"))?;
         drop(booking);
-        match outcome {
+        let attempt = match outcome {
             SideEffectWithPayloadOutcome::Existing { record, .. } => {
                 if let Some(receipt) = record.receipt {
                     return Ok((receipt_message_id(&receipt, idempotency_key), true));
@@ -7389,9 +7576,10 @@ impl Host {
                     "outbound `{idempotency_key}` conflicts with an existing stored payload; refusing duplicate send"
                 ));
             }
-            SideEffectWithPayloadOutcome::Started { .. } => {}
-        }
-        self.recheck_unprompted(sense_id, idempotency_key)?;
+            SideEffectWithPayloadOutcome::Started { attempt, .. } => attempt,
+        };
+        self.recheck_unprompted(sense_id, idempotency_key)
+            .map_err(|why| self.refused_before_attempt(idempotency_key, &why))?;
         self.emit(
             "outbound_attempted",
             Level::Info,
@@ -7405,11 +7593,40 @@ impl Host {
         self.inner.runner.sending(sense_id);
         self.catch_up_pause(link);
         let patience = receipt_timeout(&params.transport, &params.attachments);
-        let result = if imessage {
-            link.send_imessage(params, patience)
-        } else {
-            link.request(method::OUTBOUND, params, patience)
+        let send = |link: &SenseLink| {
+            if imessage {
+                link.send_imessage(params, patience)
+            } else {
+                link.request(method::OUTBOUND, params, patience)
+            }
         };
+        let mut result = send(link);
+        // Nothing was posted, and the words are lost if they are given up now (#5363).
+        for &wait_ms in &self.inner.config.outbound_retry_ms {
+            let Err(error) = &result else { break };
+            if !(imessage && supports_idempotency && error.target_not_looked_up()) {
+                break;
+            }
+            self.emit(
+                "outbound_retry",
+                Level::Warn,
+                &[
+                    ("key", json!(idempotency_key)),
+                    ("error", json!(error.to_string())),
+                    ("wait_ms", json!(wait_ms)),
+                ],
+            );
+            std::thread::sleep(Duration::from_millis(wait_ms));
+            if self.inner.closed.load(Ordering::SeqCst) || self.check_unprompted(sense_id).is_err()
+            {
+                break;
+            }
+            // The sense may have reconnected during the wait, or still be on its way back.
+            let Ok(link) = self.link_for(sense_id) else {
+                continue;
+            };
+            result = send(&link);
+        }
         match result {
             Ok(v) => {
                 if let Err(error) = self.record_returned_receipt(idempotency_key, &v) {
@@ -7440,25 +7657,27 @@ impl Host {
                 if self.settle_ended_call(link, idempotency_key, None, &e, false) {
                     return Err(format!("sense `{sense_id}` failed to deliver: {e}"));
                 }
-                // The agent hears of the failure and decides what to do next, so recovery must
-                // never send this later on its own. It may have partly gone out: unknown.
-                if imessage {
-                    if e.imessage_refused() {
-                        if let Err(error) = store.record_refusal(idempotency_key, None, self.now())
-                        {
-                            self.alert(
-                                "outbound_refusal_not_saved",
-                                idempotency_key,
-                                &error.to_string(),
-                            );
+                let why = match &e {
+                    LinkError::Rejected(r) => r.message.clone(),
+                    _ => e.to_string(),
+                };
+                let detail = failure_detail(&self.inner.config.redactor, &why);
+                if attempt == 1
+                    && (e == LinkError::BeforeWrite || (imessage && e.imessage_refused()))
+                {
+                    match store.record_failed_send(idempotency_key, Some(attempt), &detail, self.now()) {
+                        Ok(true) => {
+                            return Err(format!("sense `{sense_id}` refused this send; nothing was sent: {detail}"));
                         }
-                        return Err(format!("iMessage refused this send: {e}"));
+                        Ok(false) => return Err("Another attempt may have sent this message. Check the chat before sending again.".into()),
+                        Err(error) => {
+                            self.alert("outbound_refusal_not_saved", idempotency_key, &error.to_string());
+                            return Err(format!("Could not save the refusal: {error}. Check the chat before sending again."));
+                        }
                     }
-                    let why = match &e {
-                        LinkError::Rejected(r) => r.message.clone(),
-                        _ => e.to_string(),
-                    };
-                    let detail = failure_detail(&self.inner.config.redactor, &why);
+                }
+                // An error after dispatch may have left some or all of the message in the chat.
+                if imessage {
                     let partial = e.partial().is_some();
                     let warning = if partial {
                         ""
@@ -7490,17 +7709,33 @@ impl Host {
                     }
                     return Err(message);
                 }
-                let _ = store.quarantine_side_effect(idempotency_key, self.now());
+                let message = format!(
+                    "Delivery unconfirmed through `{sense_id}`: {}. Check the chat before sending again.",
+                    detail.trim_end_matches('.')
+                );
                 self.emit(
                     "outbound_uncertain",
                     Level::Warn,
                     &[
                         ("sense_id", json!(sense_id)),
                         ("key", json!(idempotency_key)),
-                        ("error", json!(e.to_string())),
+                        ("error", json!(detail)),
                     ],
                 );
-                Err(format!("sense `{sense_id}` failed to deliver: {e}"))
+                if let Err(error) = store.unconfirmed_send(
+                    idempotency_key,
+                    &detail,
+                    e.partial().is_some(),
+                    self.now(),
+                ) {
+                    self.alert(
+                        "outbound_uncertainty_not_saved",
+                        idempotency_key,
+                        &error.to_string(),
+                    );
+                    return Err(format!("{message} Could not save the outcome: {error}"));
+                }
+                Err(message)
             }
         }
     }
@@ -7618,6 +7853,10 @@ impl Host {
                 break;
             }
             match link.imessage_receipt(&params, left) {
+                // A permanent ID proves acceptance, but the chat still lacks a delivery verdict.
+                Ok(receipt) if receipt["delivered_at"] == ouro_sense_sdk::DELIVERY_UNCONFIRMED => {
+                    continue;
+                }
                 Ok(receipt) => {
                     let recovered = self.record_returned_receipt_for(&record, &receipt)?;
                     if recovered && params.composed_ui.is_none() {
@@ -8557,6 +8796,7 @@ impl Host {
             request_id.clone(),
             ActionEntry {
                 sense_id: sense_id.into(),
+                link: Arc::downgrade(&link),
                 request: request.clone(),
                 result: None,
             },
@@ -8653,6 +8893,14 @@ impl Host {
                 },
             )
             .map_err(|e| ActionError::Send(request_id.into(), e.to_string()))
+    }
+
+    /// Whether the connection `request_id` went out on is still there. Once it is gone the sense
+    /// may have had it and even done it, but its result is lost, although the sense may be back.
+    pub fn may_answer(&self, request_id: &str) -> bool {
+        let actions = lock(&self.inner.actions);
+        let link = actions.get(request_id).and_then(|e| e.link.upgrade());
+        link.is_some_and(|link| link.is_open())
     }
 
     pub fn wait_action_result(&self, request_id: &str, timeout: Duration) -> Option<ActionResult> {
@@ -8774,6 +9022,8 @@ struct Ctx<'a> {
     /// What the model is told before the turn's message (the chat's owed messages); never
     /// part of what a recovery turn quotes as the message.
     preface: Option<String>,
+    /// A pause held its answer, so the turn runs again at the next resume.
+    put_back: bool,
 }
 
 #[derive(Default)]
@@ -9189,6 +9439,8 @@ mod card_tests {
             SEND_TIMEOUT * 12
         );
         assert!(receipt_timeout("a2a", &files(1, 9)) >= SEND_TIMEOUT * 2);
+        assert_eq!(receipt_timeout("teams", &[]), SEND_TIMEOUT);
+        assert_eq!(receipt_timeout("teams", &files(2, 9)), SEND_TIMEOUT * 5);
         assert_eq!(receipt_timeout("telegram", &[]), SEND_TIMEOUT);
         // 20 MB at 2 Mbps takes 80 s, and a picture may go twice.
         let twice = Duration::from_secs(160);

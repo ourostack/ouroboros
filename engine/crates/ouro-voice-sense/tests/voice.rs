@@ -6,13 +6,11 @@ use ouro_voice_sense::auth::{
 use ouro_voice_sense::control::{
     VoiceControlCommand, decode_control_request, validate_dtmf_digits, validate_e164,
 };
-use ouro_voice_sense::floor::{
-    GateAction, TranscriptionFailureOutcome, VoiceFloorController, VoiceFloorOwner, VoiceFloorPhase,
-};
+use ouro_voice_sense::floor::{GateAction, VoiceFloorController, VoiceFloorOwner, VoiceFloorPhase};
 use ouro_voice_sense::media::{AudioArtifactClaims, MediaError, handle_audio, mint_audio_token};
 use ouro_voice_sense::reconnect::{LinkState, RealtimeSessionManager, ReconnectConfig};
 use ouro_voice_sense::trust::{PSTN_CALLER_ID_MAX_TRUST, VoiceTrustLevel};
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[test]
 fn caller_speech_over_a_reply_dispatches_response_cancel() {
@@ -63,33 +61,14 @@ fn floor_gate_blocks_post_hangup_speech() {
 }
 
 #[test]
-fn transcription_failed_recovers_without_killing_call() {
+fn a_failed_transcript_frees_the_floor_without_ending_the_call() {
     let mut ctrl = VoiceFloorController::new("CA789", "voice_pstn");
     ctrl.on_call_connected();
-
-    match ctrl.on_transcription_failed("item-1") {
-        TranscriptionFailureOutcome::Recover {
-            consecutive_failures,
-            recovery_prompt,
-        } => {
-            assert_eq!(consecutive_failures, 1);
-            assert!(!recovery_prompt.is_empty());
-        }
-        other => panic!("expected recovery, got {other:?}"),
-    }
-    assert!(!ctrl.is_terminal());
-    assert_eq!(ctrl.phase(), VoiceFloorPhase::Listening);
-
-    let _ = ctrl.on_transcription_failed("item-1");
-    match ctrl.on_transcription_failed("item-1") {
-        TranscriptionFailureOutcome::Recover {
-            consecutive_failures,
-            recovery_prompt,
-        } => {
-            assert_eq!(consecutive_failures, 3);
-            assert!(recovery_prompt.contains("transfer"));
-        }
-        other => panic!("expected escalated recovery, got {other:?}"),
+    ctrl.on_caller_speech_started("item-1");
+    for _ in 0..4 {
+        ctrl.on_caller_transcript_final("item-1");
+        assert!(!ctrl.is_terminal());
+        assert_eq!(ctrl.phase(), VoiceFloorPhase::Listening);
     }
 }
 
@@ -342,8 +321,46 @@ fn single_use_call_tokens_and_control_actions() {
             purpose: None,
             opening: Some("Hi, it's me.".into()),
             key: Some("k".into()),
+            follow: false,
         }
     );
+    // Following one takes the call, and an answer that names its question.
+    let follow = |args: Value| {
+        decode_control_request(&ActionRequest {
+            action: ActionName::VoiceFollow,
+            args,
+            ..req.clone()
+        })
+    };
+    let waits = |answer| VoiceControlCommand::VoiceFollow {
+        call: ouro_voice_sense::control::Followed::Call("CA1".into()),
+        answer,
+    };
+    assert_eq!(follow(json!({"call_id": "CA1"})).unwrap(), waits(None));
+    assert_eq!(
+        follow(json!({"call_id": "CA1", "answer": {"id": "q1", "text": " Yes. "}})).unwrap(),
+        waits(Some(ouro_voice_sense::control::VoiceAnswer {
+            to: ouro_voice_sense::control::AnswerTo::Question("q1".into()),
+            once: None,
+            text: "Yes.".into(),
+        }))
+    );
+    assert_eq!(
+        follow(json!({"call_id": "CA1", "answer": {"text": "Yes.", "once": "a"}})).unwrap(),
+        waits(Some(ouro_voice_sense::control::VoiceAnswer {
+            to: ouro_voice_sense::control::AnswerTo::Open,
+            once: Some("a".into()),
+            text: "Yes.".into(),
+        })),
+    );
+    assert_eq!(
+        follow(json!({"key": "placed"})).unwrap(),
+        VoiceControlCommand::VoiceFollow {
+            call: ouro_voice_sense::control::Followed::Key("placed".into()),
+            answer: None,
+        }
+    );
+    assert!(follow(json!({})).is_err());
     for bad in [
         "15550142",
         "+0155501",

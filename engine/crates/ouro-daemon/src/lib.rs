@@ -18,6 +18,7 @@ pub mod local_time;
 pub mod mcp_bridge;
 pub mod models;
 pub mod nerves;
+pub mod process_files;
 pub mod proprioception;
 pub mod providers;
 pub mod recent_exchange;
@@ -196,6 +197,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     If it's hurting someone, help them by hand first and say so. \
     Ready work goes now, whatever the hour or the date in a plan or an ask. \
     Put it off only for a time a person gave, or for something real that has to happen first: say which, and go the moment that's done. \
+    When a piece of work is over, remove the copies, downloads, test folders and checkouts you made for it, once what matters in them is saved and nothing still uses them. \
     A typo, or a list of faults they asked for, you just do. \
     Asked how something stands, look at its live source now: a note is only as fresh as its last look. \
     Asked how everything or the rest is, first list every product, project and errand of theirs that's open and fine to name in this chat, and everything waiting on someone else, such as a store's review. \
@@ -242,7 +244,8 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         sense: to.sense.clone(),
         conversation_id: to.conversation_id.clone(),
         thread: to.in_reply_to.clone(),
-        streams: chat.is_some_and(|(_, streams, _)| *streams),
+        // The app shows it live too, though nobody there is timed.
+        streams: to.sense == "ahp" || chat.is_some_and(|(_, streams, _)| *streams),
         wrote: false,
     })
 }
@@ -2147,10 +2150,11 @@ impl TurnGuard {
 /// The model a conversation turn's loop calls. When the provider rejects a step as too long for
 /// its window (`ModelError::ContextOverflow`, from the call or from the stream before any
 /// output), it trims what came before the turn ([`ContextBudget::refused_tokens`]), old tool output
-/// first and then the oldest messages, and sends the step again, twice at most
-/// (docs/design/context.md). The loop's own history keeps every message whole; the trimmed
-/// session, with the sender's look-alike tags defused ([`TurnGuard`]), is what the provider
-/// gets and what the daemon checkpoints and saves ([`TrimmingExecutor::saved`]).
+/// first and then the oldest messages, and then the turn's own older output if that isn't enough.
+/// It sends the step again, twice at most (docs/design/context.md). The loop's own history keeps
+/// every message whole; the trimmed session, with the sender's look-alike tags defused
+/// ([`TurnGuard`]), is what the provider gets and what the daemon checkpoints and saves
+/// ([`TrimmingExecutor::saved`]).
 struct TrimmingExecutor<'a> {
     inner: &'a SessionMediaExecutor<'a>,
     budget: ContextBudget,
@@ -2158,9 +2162,9 @@ struct TrimmingExecutor<'a> {
     sink: &'a dyn TelemetrySink,
     clock: &'a dyn Clock,
     guard: TurnGuard,
-    /// Where the turn's own steps start. A turn that goes on after a restart or an approval has
-    /// some from before `guard.start`: their output goes only when taking all that is older isn't
-    /// enough, and their messages never do.
+    /// Where the turn's own steps start, before `guard.start` in a turn that goes on after a
+    /// restart or an approval. Their output goes only when taking all that is older isn't enough
+    /// ([`Self::own_before`]), and their messages never do.
     keep_from: usize,
     /// The session's measure from before the turn.
     earlier_measure: Option<Measure>,
@@ -2274,6 +2278,11 @@ impl TrimNotice {
     }
 }
 
+/// The message that opened turn `key` in the `saved` history.
+fn turn_opening<'h>(saved: &'h mut [Message], key: &str) -> Option<&'h mut Message> {
+    (saved.iter_mut()).rfind(|m| resume::turn_key(m) == Some(key))
+}
+
 impl<'a> TrimmingExecutor<'a> {
     fn new(
         inner: &'a SessionMediaExecutor<'a>,
@@ -2313,16 +2322,16 @@ impl<'a> TrimmingExecutor<'a> {
         }
     }
 
-    /// Marks the opening of turn `key` in `saved` with a cut that no model has answered since,
-    /// for the next turn to tell. `history` is the loop's own.
-    fn keep_untold(&self, history: &[Message], saved: &mut [Message], key: &str) {
+    /// Marks the turn's saved `opening` with a cut that no model has answered since, for the next
+    /// turn to tell. `history` is the loop's own.
+    fn keep_untold(&self, history: &[Message], opening: Option<&mut Message>) {
         let state = self.state();
         let Some(notice) = &state.notice else { return };
         let since = notice.told_at.and_then(|at| history.get(at..));
         if since.is_some_and(|since| since.iter().any(|m| m.role == Role::Assistant)) {
             return;
         }
-        if let Some(opening) = saved.iter_mut().rfind(|m| resume::turn_key(m) == Some(key)) {
+        if let Some(opening) = opening {
             opening.pending_trim = Some(PendingTrim {
                 times: notice.times,
                 trust: self.viewer.0,
@@ -2336,6 +2345,13 @@ impl<'a> TrimmingExecutor<'a> {
         let outputs_before = state.outputs_before.saturating_sub(state.dropped);
         drop_tool_outputs(&mut kept, outputs_before, self.inner.bundle_root);
         kept
+    }
+
+    /// Where in the loop's `history` the turn's own output that may leave ends: its newest step,
+    /// whose output the model hasn't answered yet, keeps all of it.
+    fn own_before(&self, history: &[Message]) -> usize {
+        let newest = history.iter().rposition(|m| m.role == Role::Assistant);
+        self.guard.start.max(newest.unwrap_or_default())
     }
 
     /// How many of the loop's messages its steps have dropped.
@@ -2521,7 +2537,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
                 &budget,
                 budget.refused_tokens(size),
                 self.keep_from.saturating_sub(state.dropped),
-                self.guard.start.saturating_sub(state.dropped),
+                self.own_before(&guarded).saturating_sub(state.dropped),
             );
             if !trim.trimmed() {
                 continue;
@@ -3288,9 +3304,10 @@ impl Daemon {
         trust: Trust,
         call: &ouro_core::ToolCall,
     ) -> Result<ouro_core::ToolOutcome> {
-        if let Some(why) = self.refuses_unattended(trust, call)? {
-            return Ok(ouro_core::ToolOutcome::error(why));
-        }
+        let granted = match self.clears_unattended(trust, call)? {
+            Ok(granted) => granted,
+            Err(why) => return Ok(ouro_core::ToolOutcome::error(why)),
+        };
         let tools = self.live_tools(self.ensure_state()?);
         let ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
@@ -3300,15 +3317,17 @@ impl Daemon {
             subagent_depth: 0,
             action_key: None,
         };
-        Ok(tools.execute(call, &ctx))
+        let handle = CancelToken::new().for_call(granted);
+        Ok(tools.execute_cancellable(call, &ctx, &handle))
     }
 
-    /// Why the policy won't let `call` run with no one here, if it won't.
-    pub(crate) fn refuses_unattended(
+    /// Whether the policy lets `call` run with no one here: `Ok(granted)` when it does, `granted`
+    /// when that took a standing grant ([`CancelToken::is_granted`]), else why it won't.
+    pub(crate) fn clears_unattended(
         &self,
         trust: Trust,
         call: &ouro_core::ToolCall,
-    ) -> Result<Option<String>> {
+    ) -> Result<std::result::Result<bool, String>> {
         let desc = self
             .live_tools(self.ensure_state()?)
             .descriptors()
@@ -3317,12 +3336,12 @@ impl Daemon {
         let now_ms = self.clock.now_ms();
         Ok(
             match self.policy.evaluate(desc.as_ref(), call, trust, now_ms) {
-                ouro_core::policy::PolicyDecision::Allow => None,
-                ouro_core::policy::PolicyDecision::RequireApproval => Some(format!(
+                ouro_core::policy::PolicyDecision::Allow => Ok(desc.is_some_and(|d| d.confirm)),
+                ouro_core::policy::PolicyDecision::RequireApproval => Err(format!(
                     "`{}` needs approval, and no one is here to give it",
                     call.name
                 )),
-                ouro_core::policy::PolicyDecision::Deny(why) => Some(why),
+                ouro_core::policy::PolicyDecision::Deny(why) => Err(why),
             },
         )
     }
@@ -7677,7 +7696,7 @@ impl Daemon {
             note_ran(history);
             let dropped = trim.messages_dropped + looped.dropped();
             let mut saved = stored(looped.saved(history), dropped);
-            looped.keep_untold(history, &mut saved, key);
+            looped.keep_untold(history, turn_opening(&mut saved, key));
             if self.checkpoint_history(&req.session, &saved, &history_gen) {
                 on_disk.set(chat_history::OnDisk {
                     dropped,
@@ -7782,7 +7801,7 @@ impl Daemon {
             .map_err(|e| self.name_refused_item(&req.session, e, &looped, before, on_disk.get()))?;
         let dropped = trim.messages_dropped + looped.dropped();
         let mut saved = stored(looped.saved(&history), dropped);
-        looped.keep_untold(&history, &mut saved, key);
+        looped.keep_untold(&history, turn_opening(&mut saved, key));
         let new_gen = self
             .save_history_cas(&req.session, &saved, history_gen.get())
             .inspect_err(|_| {
@@ -8410,7 +8429,7 @@ impl Daemon {
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
             let mut saved = looped.saved(history).into_owned();
             if let Some(key) = &original_key {
-                looped.keep_untold(history, &mut saved, key);
+                looped.keep_untold(history, turn_opening(&mut saved, key));
             }
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
@@ -10738,6 +10757,7 @@ mod shared_orientation_tests {
             "If it's hurting someone, help them by hand first and say so",
             "Ready work goes now, whatever the hour or the date in a plan or an ask",
             "Put it off only for a time a person gave, or for something real that has to happen first",
+            "When a piece of work is over, remove the copies, downloads, test folders and checkouts you made for it, once what matters in them is saved and nothing still uses them.",
             "A typo, or a list of faults they asked for, you just do",
             "Asked how something stands, look at its live source now",
             "Asked how everything or the rest is, first list every product, project and errand of theirs that's open",

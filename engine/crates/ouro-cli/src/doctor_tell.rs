@@ -786,6 +786,21 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_waited_for_is_told_once_while_its_watches_expire() {
+        let key_of = |message: &str| {
+            let data = json!({"diagnostics": [{"severity": "error", "code": "waiting_for_machine",
+                "message": message, "repair": "Reconnect it.", "actor": "human-choice"}]});
+            let lines = crate::doctor_report::lines(&data);
+            let line = lines.iter().find(|l| l.area == "work").unwrap();
+            assert!(!line.ok);
+            key("slugger", line)
+        };
+        let both = key_of("Waiting for mini: watch `a`: report a; watch `b`: report b");
+        assert_eq!(key_of("Waiting for mini: watch `b`: report b"), both);
+        assert_ne!(key_of("Waiting for studio: watch `b`: report b"), both);
+    }
+
+    #[test]
     fn each_model_that_goes_red_and_recovers_is_told_and_cleared_once() {
         let run = |models: &[(&str, &str, &str)]| {
             let found: Vec<Value> = models
@@ -826,6 +841,39 @@ mod tests {
         assert!(fresh.is_empty());
         assert_eq!(cleared.len(), 1);
         assert!(told[&cleared[0]].contains(gpt));
+    }
+
+    #[test]
+    fn a_machine_that_reaches_no_model_is_told_once_and_clears_no_model_told_before() {
+        let run = |code: &str, message: &str| {
+            let data = json!({"lanes": {}, "diagnostics": [{"severity": "error", "code": code,
+                "message": message, "repair": "r", "actor": "agent-runnable"}]});
+            vec![(member("slugger"), crate::doctor_report::lines(&data))]
+        };
+        let none = ouro_daemon::providers::NONE_REACHED;
+        let mut told = BTreeMap::new();
+        let mut look = |results: Read| {
+            let (fresh, cleared) = news(&results, &told);
+            let fresh: Vec<_> = fresh
+                .into_iter()
+                .map(|(k, _, l)| (k, l.says.clone()))
+                .collect();
+            let count = (fresh.len(), cleared.len());
+            told.retain(|k, _| !cleared.contains(k));
+            told.extend(fresh);
+            count
+        };
+        let one = || {
+            run(
+                "lane_model_unanswered",
+                "the `outward` lane's model `p/a` didn't answer",
+            )
+        };
+        assert_eq!(look(one()), (1, 0));
+        assert_eq!(look(run(none, "couldn't reach any: `p/a`, `q/b`")), (1, 0));
+        assert_eq!(look(run(none, "couldn't reach any: `p/a`, `q/c`")), (0, 0));
+        // Back on the network, only the model that is still silent is left.
+        assert_eq!(look(one()), (0, 1));
     }
 
     #[test]

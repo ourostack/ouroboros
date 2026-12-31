@@ -1096,10 +1096,14 @@ fn run_command(
         .spawn()
         .map_err(|e| Failure::failed(format!("cannot start `{command}`: {e}")))?;
     if let Some(mut stdin) = child.stdin.take() {
-        let payload = envelope.to_string().into_bytes();
+        let mut payload = envelope.to_string();
+        if cfg!(windows) {
+            // A hook reads its input in the console's character set, and every one has ASCII.
+            payload = ascii_json(&payload);
+        }
         // A hook that never reads stdin is fine: the write fails once it exits.
         std::thread::spawn(move || {
-            let _ = stdin.write_all(&payload);
+            let _ = stdin.write_all(payload.as_bytes());
         });
     }
     let stdout = read_pipe(child.stdout.take(), MAX_HOOK_OUTPUT_BYTES, true);
@@ -1148,7 +1152,8 @@ fn run_command(
         },
     }
     .map_err(Failure::failed)?;
-    let stdout = String::from_utf8(out).map_err(|_| Failure::failed("hook output is not UTF-8"))?;
+    let stdout =
+        crate::console::read(&out).ok_or_else(|| Failure::failed("hook output is not UTF-8"))?;
     let stderr = stderr
         .recv_timeout(STDERR_GRACE)
         .ok()
@@ -1157,8 +1162,24 @@ fn run_command(
     Ok(Finished {
         status,
         stdout,
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        stderr: crate::console::read_lossy(&stderr),
     })
+}
+
+/// The same JSON with every letter past ASCII written as `\uXXXX`. In JSON those are only in
+/// strings.
+fn ascii_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
 }
 
 /// Reads a pipe to its end on its own thread. Past `cap` bytes a `strict` pipe is an error;
@@ -1177,7 +1198,7 @@ fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>, cap: usize, strict: bool
             Ok(_) if buf.len() > cap && strict => Err(format!("hook output exceeded {cap} bytes")),
             Ok(_) => {
                 if buf.len() > cap {
-                    buf.truncate(cap);
+                    buf.truncate(crate::console::before_cut(&buf[..cap]).len());
                     let _ = std::io::copy(&mut pipe, &mut std::io::sink());
                 }
                 Ok(buf)

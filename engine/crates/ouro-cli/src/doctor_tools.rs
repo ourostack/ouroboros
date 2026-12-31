@@ -1,5 +1,4 @@
-//! Doctor's `tools` line: every program this agent needs that this Mac lacks, in one place, so a
-//! Mac an agent just moved to says what is missing before something needs it.
+//! Doctor's `tools` line: what the agent needs on this computer before a file arrives.
 
 use crate::doctor_report::Line;
 use ouro_core::tools::{Tools, Waiting};
@@ -12,6 +11,52 @@ use ouro_daemon::sense_bridge::{Transcriber, Whisper, voice_note_transcriber};
 use ouro_daemon::senses::peers::this_kvm;
 use serde_json::{Value, json};
 use std::path::Path;
+
+pub(crate) fn photo_report(
+    status: Option<&Value>,
+    local: impl FnOnce() -> Option<(String, Option<Waiting>)>,
+    download: impl FnOnce() -> Option<Waiting>,
+) -> (Line, Value) {
+    let Some(checked) = status
+        .map(|s| &s["senses"]["photo_setup"])
+        .filter(|c| c.get("missing").is_some())
+    else {
+        return linux_photos(local());
+    };
+    let missing = checked["missing"].as_str().map(|why| {
+        let state = match (download(), checked["failure"].as_str()) {
+            (Some(Waiting::Coming(bytes)), _) => Some(Waiting::Coming(bytes)),
+            (_, Some(error)) => Some(Waiting::Failed(error.into())),
+            (state, None) => state,
+        };
+        (why.to_string(), state)
+    });
+    linux_photos(missing)
+}
+
+fn linux_photos(missing: Option<(String, Option<Waiting>)>) -> (Line, Value) {
+    let Some((mut says, waiting)) = missing else {
+        return (
+            Line::green("tools", "ffmpeg and ffprobe are ready for iPhone photos"),
+            json!([]),
+        );
+    };
+    let fix = if let Some(waiting) = waiting {
+        let (state, fix) = Missing::download(&waiting, false);
+        says.push_str(&format!("; {state}"));
+        if matches!(waiting, Waiting::Failed(_)) {
+            Some(
+                "check that ~/.ouro-cli/tools is writable, GitHub is reachable and curl, tar and xz can run; the daemon retries every minute",
+            )
+        } else {
+            fix
+        }
+    } else {
+        Some("put both programs together on the daemon's PATH")
+    };
+    let items = json!([{"name": "ffmpeg and ffprobe", "problem": says, "fix": fix}]);
+    (tools_line(says, fix.map(String::from)), items)
+}
 
 pub(crate) struct Missing {
     name: &'static str,
@@ -313,21 +358,27 @@ impl Missing {
     /// How it stands, and what fixes that. `coming` is whether a download is under way.
     fn reads(&self, coming: bool) -> (String, Option<&'static str>) {
         match &self.state {
-            State::Downloads(Waiting::Coming(bytes)) => {
+            State::Downloads(waiting) => Self::download(waiting, coming),
+            State::Install(how) => ("not installed".into(), Some(*how)),
+            State::Optional(how) => (format!("not installed; {how}"), None),
+        }
+    }
+
+    fn download(waiting: &Waiting, coming: bool) -> (String, Option<&'static str>) {
+        match waiting {
+            Waiting::Coming(bytes) => {
                 let so_far = format!("downloading, {} MB so far", bytes / 1_000_000);
                 (so_far, None)
             }
-            State::Downloads(_) if coming => ("waits for its download".into(), None),
-            State::Downloads(Waiting::Failed(why)) => (
+            _ if coming => ("waits for its download".into(), None),
+            Waiting::Failed(why) => (
                 why.clone(),
                 Some("clear what stops the download; a running daemon tries it every minute"),
             ),
-            State::Downloads(Waiting::NotStarted) => (
+            Waiting::NotStarted => (
                 "not downloaded".into(),
                 Some("`ouro-v2 restart` downloads what the daemon can get itself"),
             ),
-            State::Install(how) => ("not installed".into(), Some(*how)),
-            State::Optional(how) => (format!("not installed; {how}"), None),
         }
     }
 }
@@ -358,13 +409,17 @@ pub(crate) fn line(missing: &[Missing]) -> Line {
         fixes.extend(fix.filter(|fix| !fixes.contains(fix)));
     }
     let says = format!("this Mac lacks {}", says.join("; "));
-    if fixes.is_empty() {
+    tools_line(says, (!fixes.is_empty()).then(|| fixes.join("; ")))
+}
+
+fn tools_line(says: String, fix: Option<String>) -> Line {
+    if fix.is_none() {
         return Line::green("tools", says);
     }
     Line {
         area: "tools".into(),
         says,
-        fix: Some(fixes.join("; ")),
+        fix,
         actor: Some("agent-runnable".into()),
         // Which ones are missing changes as they come in, while it stays one problem.
         problem: Some("programs missing".into()),
@@ -383,6 +438,53 @@ mod tests {
             state,
         });
         line(&all.collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn linux_photos_use_the_daemons_result_even_when_the_shell_has_different_tools() {
+        let status = json!({"senses": {"photo_setup": {"missing": "iPhone photos need ffmpeg", "failure": "cannot prepare the tools folder"}}});
+        let (blocked, _) = photo_report(Some(&status), || None, || Some(Waiting::NotStarted));
+        assert!(!blocked.ok);
+        assert!(blocked.says.contains("cannot prepare the tools folder"));
+        assert!(blocked.says.contains("iPhone photos"));
+        let ready = json!({"senses": {"photo_setup": {"missing": null}}});
+        let absent = || Some(("ffmpeg is missing".into(), None));
+        assert!(photo_report(Some(&ready), absent, || None).0.ok);
+        assert!(!photo_report(Some(&json!({})), absent, || None).0.ok);
+    }
+
+    #[test]
+    fn linux_photos_report_the_failed_download_and_what_to_do_in_both_formats() {
+        let (report, json) = linux_photos(Some((
+            "iPhone photos need ffmpeg and ffprobe 7.1 or later; found ffprobe 6.1.1".into(),
+            Some(Waiting::Failed("curl: connection refused".into())),
+        )));
+        assert!(!report.ok);
+        for words in [
+            "iPhone photos",
+            "7.1",
+            "ffprobe 6.1.1",
+            "connection refused",
+        ] {
+            assert!(report.says.contains(words), "{}", report.says);
+            assert!(
+                json[0]["problem"].as_str().unwrap().contains(words),
+                "{json}"
+            );
+        }
+        assert!(!report.says.contains("Mac"));
+        assert!(report.fix.unwrap().contains("every minute"));
+        assert_eq!(json.as_array().unwrap().len(), 1);
+        assert_eq!(json[0]["name"], "ffmpeg and ffprobe");
+        let (none, _) = linux_photos(Some(("ffmpeg is missing".into(), None)));
+        assert!(none.fix.unwrap().contains("PATH"));
+        let (coming, _) = linux_photos(Some((
+            "ffmpeg is missing".into(),
+            Some(Waiting::Coming(5_000_000)),
+        )));
+        assert!(coming.ok && coming.says.contains("5 MB"));
+        let (ready, missing) = linux_photos(None);
+        assert!(ready.ok && missing == json!([]));
     }
 
     #[test]

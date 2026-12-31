@@ -37,7 +37,7 @@ tempfile.workspace = true
 uds_windows.workspace = true
 
 # Only this crate may use `unsafe` (RFC 0001 section 1): syscall FFI for Landlock, seccomp,
-# process groups, Windows jobs and file facts. Every block carries a safety comment.
+# process groups, thread priority, Windows jobs and file facts. Every block carries a safety comment.
 [lints.rust]
 unsafe_code = "deny"
 

@@ -45,6 +45,9 @@ use tungstenite::{Message, WebSocket};
 /// How long to wait for what should happen; each wait ends as soon as it does. 60 s: Claude 12-29,
 /// #4809, a loaded Windows runner took up to 17.4 s in 720 runs; measured.
 const T: Duration = Duration::from_secs(60);
+/// How long a parked turn waits to be let go: longer than the test's own waits, each up to `T`,
+/// add up to. It only ends a test that failed before letting its turn go.
+const PARKED: Duration = Duration::from_secs(300);
 const PRIMARY_CHAT: &str = "ahp-chat:/00000000-0000-4000-8000-0000000000a1";
 const TOKEN: &str = "ahp-token";
 /// The app's AHP `clientId`, which the host knows as the owner's.
@@ -386,7 +389,10 @@ impl Gate {
         state.0 += 1;
         let me = state.0;
         self.cv.notify_all();
-        let (_state, wait) = self.cv.wait_timeout_while(state, T, |s| s.1 < me).unwrap();
+        let (_state, wait) = self
+            .cv
+            .wait_timeout_while(state, PARKED, |s| s.1 < me)
+            .unwrap();
         assert!(!wait.timed_out(), "arrival {me} was never let go");
     }
 
@@ -735,6 +741,55 @@ fn repeated_video_is_heard_again_when_the_preview_tool_arrives() {
         "{second}"
     );
     assert_eq!(follow_ups(&rig), [json!({"item": "v1"})]);
+    rig.shutdown();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn repeated_photo_waiting_twice_follows_each_message_once() {
+    static READY: AtomicBool = AtomicBool::new(false);
+    let runner = Arc::new(core_runner(echo_model(), Arc::new(NoTools)));
+    let rig = Rig::start_in(tempfile::tempdir().unwrap(), runner, |media| {
+        media.set_up_retry = Duration::from_millis(10);
+        media.get_ffmpeg = Some(|| Err("offline".into()));
+        media.ffmpeg = || {
+            if !READY.load(Ordering::SeqCst) {
+                return Err("offline".into());
+            }
+            Ok(ouro_sense_host::preview::Ffmpeg {
+                ffmpeg: PathBuf::new(),
+                ffprobe: PathBuf::new(),
+                timeout: T,
+            })
+        };
+    });
+    let mut app = Ws::client(rig.addr());
+    let photo = inline_file("photo.heic", "image/heic", b"\0\0\0\x18ftypheic\0\0\0\0");
+    for (seq, id) in [(1, "p1"), (2, "p2")] {
+        let reply = send_file(&rig, &mut app, seq, id, photo.clone());
+        assert!(
+            reply.contains("[image:") && reply.contains("will follow"),
+            "{reply}"
+        );
+    }
+    let first = rig.journaled("p1").unwrap();
+    assert_eq!(first.attachments, rig.journaled("p2").unwrap().attachments);
+    assert!(
+        rig.sense
+            .as_ref()
+            .unwrap()
+            .client()
+            .send_inbound(&first)
+            .unwrap()
+            .duplicate
+    );
+    let pending = follow_ups(&rig);
+    READY.store(true, Ordering::SeqCst);
+    for _ in &pending {
+        app.action("chat/turnComplete");
+    }
+    assert_eq!(pending, [json!({"item": "p1"}), json!({"item": "p2"})]);
+    assert!(rig.host.wait_idle(T));
     rig.shutdown();
 }
 

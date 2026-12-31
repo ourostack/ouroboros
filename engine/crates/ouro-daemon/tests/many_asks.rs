@@ -223,6 +223,61 @@ fn an_ask_that_loses_its_worker_or_comes_due_is_back_in_full() {
 }
 
 #[test]
+fn a_step_whose_card_is_gone_or_unreadable_stays_in_full_though_a_task_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(NOW));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let arc = d.arc_store().unwrap();
+    fill(&arc, &root, "pat", "cli:other", clock.now_ms());
+    let rows =
+        "## Steps\n\n| Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n";
+    for (name, status, rows) in [
+        ("fine", "processing", rows),
+        ("torn", "processing", "## Steps\n\n| Step | State |\n"),
+        ("off", "cancelled", rows),
+    ] {
+        let dir = root.join(format!("desk/home/{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let card = format!("---\nstatus: {status}\nupdated: 2026-12-19T00:00:00Z\n---\n{rows}");
+        std::fs::write(dir.join("task.md"), card).unwrap();
+    }
+    // The card the ask is on, and the row one step is kept on.
+    let asks = [
+        ("words-fine", "fine", Value::Null, false),
+        ("words-torn", "torn", Value::Null, true),
+        ("words-off", "off", Value::Null, true),
+        ("row-fine", "fine", json!("home/fine#tell-pat"), false),
+        ("row-torn", "fine", json!("home/torn#tell-pat"), true),
+        ("row-off", "fine", json!("home/off#tell-pat"), true),
+        ("row-gone", "fine", json!("home/nowhere#tell-pat"), true),
+    ];
+    for (id, card, row, _) in &asks {
+        let ask = json!({"status": "asked", "words": format!("ask {id}"),
+            "keptBy": format!("home/{card}"), "createdAt": "2026-12-19T00:00:00Z",
+            "origin": {"friendId": "pat", "key": "cli:other"},
+            "steps": [{"step": "tell Pat how it went", "done": null, "keptBy": row}]});
+        arc.put_record(ouro_arc::KIND_OBLIGATIONS, id, &ask)
+            .unwrap();
+        let task = json!({"id": format!("on-{id}"), "title": "Tell Pat", "schedule": "once",
+            "prompt": format!("Tell Pat.\nPromise-Step: {id}#1"), "status": "active",
+            "enabled": true, "one_shot": true, "next_run_ms": NOW + 3_600_000});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, &format!("on-{id}"), &task)
+            .unwrap();
+    }
+    let (board, _) = turn(&d, CHAT, Trust::Family, "hi");
+    let why = "#1 tell Pat how it went (can't check its card's Steps table)";
+    assert_eq!(board.matches(why).count(), 2, "{board}");
+    for (id, _, _, full) in &asks {
+        assert_eq!(
+            board.contains(&format!("\"ask {id}\"")),
+            *full,
+            "{id}: {board}"
+        );
+    }
+}
+
+#[test]
 fn a_chat_somebody_below_family_reads_cannot_list_everyones_promises() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

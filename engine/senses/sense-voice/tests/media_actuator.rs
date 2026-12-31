@@ -21,8 +21,8 @@ use sense_voice::twilio::{
     MediaFrameOutcome, compute_twilio_signature, handle_media_stream_frame, stream_failure_twiml,
 };
 use sense_voice::{
-    CallControlSink, NO_MEDIA_ACTUATOR, PromptDelivery, ShutdownSignal, TRANSPORT_PSTN,
-    UnconfiguredCallControl, VoiceConfig, VoiceHandler, VoiceSense,
+    CallControlSink, NO_MEDIA_ACTUATOR, ShutdownSignal, TRANSPORT_PSTN, UnconfiguredCallControl,
+    VoiceConfig, VoiceHandler, VoiceSense,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -391,25 +391,21 @@ fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavaila
         Some("+15550101")
     );
 
-    // A failed transcription is not "recovered" when nothing can play the prompt.
+    // Even with no actuator, the agent hears that the words couldn't be written down. Nobody
+    // tries a canned spoken recovery.
     let failed = json!({"type": "conversation.item.input_audio_transcription.failed"});
-    let RealtimeEventOutcome::TranscriptionRecovery(recovery) = handle_realtime_event(
+    let outcome = handle_realtime_event(
         "CA-DIRECT",
         &failed,
         handler,
         Some(sense.client()),
         now_ms(),
-    ) else {
-        panic!("a failed transcription must attempt recovery");
+    );
+    let RealtimeEventOutcome::TranscriptForwarded(text) = outcome else {
+        panic!("the agent should hear that it failed");
     };
-    assert_eq!(recovery.consecutive_failures, 1);
-    let PromptDelivery::Failed(err) = &recovery.delivery else {
-        panic!(
-            "the prompt must not count as spoken: {:?}",
-            recovery.delivery
-        );
-    };
-    assert_eq!(err.code, code::UNSUPPORTED);
+    assert!(text.contains("couldn't be written down"));
+    assert!(!text.contains("transfer") && !text.contains("repeat"));
 
     // Caller audio has nowhere to go. That is reported once, not once per 20 ms frame.
     for frame in voiced_frames(3, 2_000.0) {

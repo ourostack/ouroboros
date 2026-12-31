@@ -1,0 +1,1 @@
+The now board and `track_promise` with `{"action":"list"}` show the asks that aren't covered first, such as one with a step nobody has. A step that is still only in words now stays in full when its card's Steps table can't be read, and says so.

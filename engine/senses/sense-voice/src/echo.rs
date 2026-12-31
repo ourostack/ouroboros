@@ -107,6 +107,11 @@ impl EchoGuard {
         Some(self.trip * 10)
     }
 
+    /// How many bytes of ours Twilio has yet to play.
+    pub fn unplayed(&self) -> usize {
+        self.queued.len()
+    }
+
     /// Twilio dropped what it had not played yet, and returns its marks early.
     pub fn cleared(&mut self) {
         self.queued.clear();

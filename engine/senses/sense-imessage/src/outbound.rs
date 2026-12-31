@@ -9,7 +9,7 @@
 //! fails is retried by the upkeep loop with backoff, and a keepalive refresh that crosses a stop
 //! in flight is cleared again once it lands.
 
-use crate::api::{BlueBubblesApi, ReplyTarget, SendTo, canonical_to_tapback};
+use crate::api::{BlueBubblesApi, ReplyTarget, SendTo, canonical_to_tapback, target_not_looked_up};
 use crate::delivery::{Book, Delivery, Part, hash, storage, uncertain};
 use crate::find_my;
 use crate::format::{Bubble, render_imessage};
@@ -488,8 +488,11 @@ impl IMessageHandler {
         if let Some(receipt) = delivery.receipt {
             return Ok(receipt);
         }
+        if mode == SendMode::Check && delivery.not_started {
+            return Err(target_not_looked_up("it did not answer in time"));
+        }
         if self.paused.load(Ordering::SeqCst) {
-            return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
+            return Err(RpcError::paused("sense is paused"));
         }
         let mut text = p.text.clone();
         if let Some(ui) = &p.composed_ui {
@@ -945,7 +948,7 @@ impl SenseHandler for IMessageHandler {
             return r;
         }
         if p.kind == OutboundKind::StreamStart && self.paused.load(Ordering::SeqCst) {
-            return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
+            return Err(RpcError::paused("sense is paused"));
         }
         // A send ends the chat's typing indicator whether it lands or fails. The keepalive
         // stops first, so no refresh goes out while the send is in flight.

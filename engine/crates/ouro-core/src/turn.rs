@@ -1631,6 +1631,9 @@ pub fn resume_turn_durable_with_liveness(
                         predecessor_id: Some(checkpoint.id.as_str()),
                         predecessor_disposition: None,
                         ownership_fence: Some(fence),
+                        unsent: checkpoint.words_unsent,
+                        // Approved from elsewhere, its reply goes there and not to the chat.
+                        wrote: cfg.waiting.as_ref().is_none_or(|w| w.wrote),
                     };
                     let step = process_calls(&fenced_deps, cfg, batch, &mut breaker);
                     if fence.is_lost() {
@@ -5919,6 +5922,8 @@ fn drive(
     let mut labelled_step = false;
     // How long the person this turn answers (`cfg.waiting`) has waited.
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
+    // Whether words beside a `rest` were already handed back this turn ([`WORDS_NOT_SENT`]).
+    let mut words_handed_back = false;
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
     let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
     // An earlier attempt's word that its steps don't time.
@@ -6318,6 +6323,16 @@ fn drive(
         dctx.observer.step_end(said);
         let assistant_message_index = history.len() - 1;
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
+        // Handed back once, so an agent that writes a note beside every `rest` still ends its turn.
+        let words = so_far.unwrap_or_default() + &text;
+        let shown =
+            dctx.observer.on_delta.is_some() && cfg.waiting.as_ref().is_some_and(|w| w.streams);
+        let unsent = cfg.waiting.is_some()
+            && !shown
+            && !words.trim().is_empty()
+            && !crate::is_silent_reply(&words)
+            && !words_handed_back
+            && steps_left;
         let batch = CallBatch {
             calls: &calls,
             start: 0,
@@ -6329,6 +6344,8 @@ fn drive(
             predecessor_id: dctx.predecessor_id,
             predecessor_disposition: dctx.predecessor_disposition,
             ownership_fence: dctx.ownership_fence,
+            unsent,
+            wrote,
         };
         match process_calls(deps, cfg, batch, &mut breaker).step {
             Step::Rested(results) => {
@@ -6347,6 +6364,7 @@ fn drive(
             }
             Step::Done(mut results) | Step::Steered(mut results) => {
                 ran_tool = true;
+                words_handed_back |= unsent && results.iter().any(says_unsent);
                 if let (Some(w), Some(wait)) = (&cfg.waiting, &mut wait) {
                     let now = deps.clock.now_ms();
                     if spoke_to(w, &calls, &results) {
@@ -6600,6 +6618,28 @@ const NOT_RESTED: &str = "a call beside this one failed or waited for an approva
                           while they ran, so the turn goes on and you can read it. Call rest again \
                           to end it";
 
+/// Why a `rest` beside words for a chat didn't end the turn: resting sends nothing, so an answer
+/// written there would be lost and nobody would know.
+const WORDS_NOT_SENT: &str = "the words you wrote beside this call reached nobody, because rest sends \
+                              nothing. If they were meant for the chat, write them again as your \
+                              reply, with no rest beside them. If they were only a note to yourself, \
+                              call rest again with no text";
+
+/// The same once the turn has written there with `send_message`: only that reaches the chat now.
+const NOTE_NOT_SENT: &str = "the words you wrote beside this call reached nobody, because rest sends \
+                             nothing. If they say anything the chat doesn't have yet, send only that \
+                             with send_message. Otherwise call rest again with no text";
+
+/// Whether `result` handed back the words beside a `rest`.
+fn says_unsent(result: &ContentBlock) -> bool {
+    let told = |text: &str| {
+        [WORDS_NOT_SENT, NOTE_NOT_SENT]
+            .iter()
+            .any(|why| text.contains(why))
+    };
+    matches!(result, ContentBlock::ToolResult { content, is_error: true, .. } if told(content))
+}
+
 fn skip(call: &ToolCall, why: &str) -> ContentBlock {
     let why = cut_off_call(&call.input).unwrap_or_else(|| format!("skipped: {why}"));
     ContentBlock::tool_result(&call.id, why, true)
@@ -6609,11 +6649,22 @@ fn skipped(calls: &[ToolCall], from: usize, results: &mut Vec<ContentBlock>, why
     results.extend(calls.iter().skip(from).map(|call| skip(call, why)));
 }
 
+/// Why a call may run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cleared {
+    /// Its tool needed no approval when the policy looked.
+    Unasked,
+    /// Its tool needs approval, and a standing grant covers the call.
+    Granted,
+    /// Someone approved exactly this call.
+    Approved,
+}
+
 /// A call after its pre-tool hook and the policy check.
 struct Prepared {
     call: ToolCall,
-    /// `Ok(approved)` runs the call; `Err` settles it with that error and runs nothing.
-    action: Result<bool, String>,
+    /// `Ok` runs the call; `Err` settles it with that error and runs nothing.
+    action: Result<Cleared, String>,
     /// Context the pre-tool hooks added, delivered with the call's result.
     context: Vec<String>,
 }
@@ -6656,7 +6707,8 @@ fn preflight(
         .policy
         .evaluate(desc, &call, cfg.trust, deps.clock.now_ms())
     {
-        PolicyDecision::Allow => Ok(false),
+        PolicyDecision::Allow if desc.is_some_and(|d| d.confirm) => Ok(Cleared::Granted),
+        PolicyDecision::Allow => Ok(Cleared::Unasked),
         PolicyDecision::Deny(why) => {
             let missing = (desc.is_none() && !cfg.trust.is_guest())
                 .then(|| deps.tools.why_missing(&call.name))
@@ -6695,7 +6747,8 @@ fn execute_group(
     let run = |member: &Prepared| -> Result<Option<ToolOutcome>, TurnError> {
         match &member.action {
             Err(why) => Ok(Some(ToolOutcome::error(why.clone()))),
-            Ok(approved) => {
+            Ok(cleared) => {
+                let approved = *cleared == Cleared::Approved;
                 if let Some(fence) = ownership_fence {
                     fence.verify_still_owner()?;
                 }
@@ -6703,8 +6756,8 @@ fn execute_group(
                     return Ok(None);
                 }
                 let ctx = ToolContext {
-                    approved: *approved,
-                    trust: (cfg.approver.filter(|_| *approved))
+                    approved,
+                    trust: (cfg.approver.filter(|_| approved))
                         .map_or(cfg.trust, |a| a.max(cfg.trust)),
                     action_key: cfg
                         .cause
@@ -6713,8 +6766,9 @@ fn execute_group(
                     ..base.clone()
                 };
                 cancel.beat();
-                let work = || tools.execute_cancellable(&member.call, &ctx, cancel);
-                let out = if *approved {
+                let handle = cancel.for_call(*cleared == Cleared::Granted);
+                let work = || tools.execute_cancellable(&member.call, &ctx, &handle);
+                let out = if approved {
                     // Its panic fails the turn, and the replay says nobody knows what it did.
                     work()
                 } else {
@@ -6869,6 +6923,10 @@ struct CallBatch<'a> {
     predecessor_id: Option<&'a str>,
     predecessor_disposition: Option<ApprovalDisposition>,
     ownership_fence: Option<&'a OwnershipFence<'a>>,
+    /// Whether a `rest` would lose the words beside it, which the chat was never shown.
+    unsent: bool,
+    /// Whether an earlier step wrote there with `send_message`.
+    wrote: bool,
 }
 
 struct CallStep {
@@ -6903,6 +6961,8 @@ fn process_calls(
         predecessor_id,
         predecessor_disposition,
         ownership_fence,
+        unsent,
+        wrote,
     } = batch;
     let descriptors = deps.tools.descriptors();
     // Unknown tools group with reads: policy refuses them before anything runs.
@@ -6940,12 +7000,35 @@ fn process_calls(
                 forced_disposition,
             };
         }
+        // A send beside it may be the answer, and then only another send reaches the chat.
+        let lost_words = |results: &[ContentBlock]| {
+            let sent = |w: &Waiting| spoke_to(w, calls, results);
+            let wrote = wrote || cfg.waiting.as_ref().is_some_and(sent);
+            unsent.then_some(if wrote { NOTE_NOT_SENT } else { WORDS_NOT_SENT })
+        };
         let failed =
             |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { is_error: true, .. });
         let unread =
             waited || results.iter().any(failed) || !results.is_empty() && deps.cancel.has_unread();
         if is_rest(&calls[i]) && forced.is_none() && unread {
-            skipped(calls, i, &mut results, NOT_RESTED);
+            let why = lost_words(&results).map_or(NOT_RESTED.into(), |words| {
+                format!("{NOT_RESTED}. And {words}")
+            });
+            skipped(calls, i, &mut results, &why);
+            break;
+        }
+        // Hanging up a phone call says what `hang_up` holds and nothing else. A blank one is no
+        // hanging up: some models fill in every field.
+        let hangs_up = |call: &ToolCall| {
+            let last_words = call.input["hang_up"].as_str().unwrap_or_default();
+            !last_words.trim().is_empty() || call.input["hang_up_silently"] == true
+        };
+        if is_rest(&calls[i])
+            && !hangs_up(&calls[i])
+            && cut_off_call(&calls[i].input).is_none()
+            && let Some(why) = lost_words(&results)
+        {
+            skipped(calls, i, &mut results, why);
             break;
         }
         let mut group: Vec<Prepared> = Vec::new();
@@ -6954,7 +7037,7 @@ fn process_calls(
         if let Some((call, approved)) = forced.take() {
             group_forced = Some(approved);
             let action = if approved {
-                Ok(true)
+                Ok(Cleared::Approved)
             } else {
                 Err("denied by the approver".to_string())
             };
@@ -7112,6 +7195,7 @@ fn process_calls(
             results.clone(),
         );
         cp.asker_trust = cfg.trust;
+        cp.words_unsent = unsent;
         // Answered by someone with at least the trust of the turn that asked, and enough that the
         // tool won't refuse the call they approved.
         let refuses_guests = (descriptors.iter()).any(|d| d.name == call.name && d.refuses_guests);

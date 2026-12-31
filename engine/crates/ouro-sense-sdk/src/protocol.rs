@@ -88,6 +88,23 @@ impl RpcError {
         self.code == code::RETRYABLE || self.code == code::BACKPRESSURE
     }
 
+    /// The sense is paused, and nothing of this message ever left it.
+    pub fn paused(message: impl Into<String>) -> Self {
+        Self {
+            code: code::RETRYABLE,
+            message: message.into(),
+            data: Some(json!({"reason": "paused"})),
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.code == code::RETRYABLE
+            && self
+                .data
+                .as_ref()
+                .is_some_and(|data| data["reason"] == "paused")
+    }
+
     /// Voice knows the call ended and no attempt at this reply was ever spoken.
     pub fn call_ended() -> Self {
         Self {
@@ -556,6 +573,9 @@ pub enum ActionName {
     VoiceEndCall,
     #[serde(rename = "voice_place_call")]
     VoicePlaceCall,
+    /// Waits for news of a call the voice holds by itself: a question for the agent, or its end.
+    #[serde(rename = "voice_follow")]
+    VoiceFollow,
     #[serde(rename = "response.cancel")]
     ResponseCancel,
     #[serde(rename = "channel.react")]
@@ -583,6 +603,7 @@ impl ActionName {
             ActionName::VoiceSendDtmf => "voice_send_dtmf",
             ActionName::VoiceEndCall => "voice_end_call",
             ActionName::VoicePlaceCall => "voice_place_call",
+            ActionName::VoiceFollow => "voice_follow",
             ActionName::ResponseCancel => "response.cancel",
             ActionName::ChannelReact => "channel.react",
             ActionName::ChannelEdit => "channel.edit",

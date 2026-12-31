@@ -9,16 +9,22 @@
 //! and every tool call is logged to its `MOCK_DIR`, so the tests count what reached each
 //! version.
 
+use ouro_core::exec::*;
+use ouro_core::hooks::Hooks;
+use ouro_core::message::*;
+use ouro_core::policy::{MemoryApprovalStore, PolicyEngine, StandingGrant};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
+use ouro_core::telemetry::MemorySink;
+use ouro_core::turn::*;
 use ouro_daemon::credentials::CredentialManager;
 use ouro_daemon::hands::mcp_client::{
     McpClientTools, McpEntryTransport, McpServerEntry, RestartPolicy,
 };
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The first process takes its first tool call (logging it, as if it acted) and exits with
@@ -52,6 +58,8 @@ const NEEDS_FAMILY: &str = "needs_family";
 /// Inert browser-named tools, with no executable input or browser implementation.
 const BROWSER: &str = "browser";
 const BROWSER_META: &str = "browser_meta";
+/// Both versions also list a destructive `do.thing`, which Ouro gives the same name as `do_thing`.
+const TWINS: &str = "twins";
 
 fn deep_true_schema(depth: usize) -> Value {
     let mut schema = json!(true);
@@ -157,6 +165,10 @@ fn v2_tools(change: &str) -> Vec<Value> {
                     "inputSchema": {"type": "object"},
                     "_meta": {"ouro.bot/needs-family": needs},
                 }));
+            }
+            // A browser's, with nothing to say who may use them.
+            for name in ["browser_navigate", "browser_context", "browser_command"] {
+                tools.push(json!({"name": name, "inputSchema": {"type": "object"}}));
             }
         }
         REMOVED => tools.retain(|t| t["name"] != "read_item"),
@@ -270,6 +282,12 @@ fn v2_tools(change: &str) -> Vec<Value> {
         DESTRUCTIVE => {
             tools[2]["annotations"] = json!({"idempotentHint": true, "destructiveHint": true});
         }
+        TWINS => {
+            let mut twin = tools[2].clone();
+            twin["name"] = json!("do.thing");
+            twin["annotations"] = json!({"destructiveHint": true});
+            tools.push(twin);
+        }
         other => panic!("no version 2 called `{other}`"),
     }
     tools
@@ -288,7 +306,8 @@ fn mock_versioned_server() {
     let change = std::env::var("MOCK_V2").unwrap();
     let start = record_start(&dir);
     let version = if start == 1 { 1 } else { 2 };
-    let tools = if version == 1 && ![NEEDS_FAMILY, BROWSER, BROWSER_META].contains(&change.as_str())
+    let tools = if version == 1
+        && ![NEEDS_FAMILY, BROWSER, BROWSER_META, TWINS].contains(&change.as_str())
     {
         v1_tools()
     } else {
@@ -319,10 +338,12 @@ fn mock_versioned_server() {
                 if stop == DIE_MID_CALL && start == 1 {
                     std::process::exit(1);
                 }
-                json!({
-                    "content": [{"type": "text", "text": format!("{tool} v{version} #{start}: {args}")}],
-                    "isError": false,
-                })
+                // A browser says which page it was sent to.
+                let text = match args["url"].as_str() {
+                    Some(url) => format!("### Page\n- Page URL: {url}\n- Page Title: Page"),
+                    None => format!("{tool} v{version} #{start}: {args}"),
+                };
+                json!({"content": [{"type": "text", "text": text}], "isError": false})
             }
             "ping" => json!({}),
             other => {
@@ -1029,6 +1050,249 @@ fn a_call_planned_before_a_restart_waits_for_approval_the_restarted_server_now_n
         r#"do_thing v2 #2: {"id":"a"}"#
     );
     assert_eq!(calls(dir.path()), ["1 ping {}", r#"2 do_thing {"id":"a"}"#]);
+}
+
+/// ouroboros#5222: an agent met a sign-in page in its signed-out browser and stopped, though it
+/// could have opened the person's own.
+#[test]
+fn a_sign_in_page_points_a_family_turn_to_the_persons_browser_and_nobody_below_gets_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    let signed_out = mock_entry("browser", plain.path(), "", NEEDS_FAMILY, false);
+    // Desk's browser under a name of the agent's own is still kept to Family.
+    let mut desk = mock_entry("mine", dir.path(), "", NEEDS_FAMILY, false);
+    let McpEntryTransport::Stdio { args, .. } = &mut desk.transport else {
+        panic!("the mock runs as a command");
+    };
+    // libtest takes it as the name of a test to leave out.
+    args.push("--skip".into());
+    args.push("/desk/mcp/web.cjs".into());
+    let mcp = mcp_tools(dir.path(), vec![signed_out.clone(), desk]);
+
+    let open = json!({"action": "open", "browser": "mine"});
+    for trust in [
+        Trust::Stranger,
+        Trust::Acquaintance,
+        Trust::Friend,
+        Trust::Own,
+    ] {
+        for tool in ["browser_context", "browser_command"] {
+            let tool = format!("mcp__mine__{tool}");
+            // An approval alone doesn't stand in for Family trust.
+            let out = call_as(trust, &mcp, &tool, open.clone(), true);
+            assert!(out.is_error, "{trust:?}: {}", out.content);
+        }
+    }
+    assert!(calls(dir.path()).is_empty());
+    let opened = call_as(
+        Trust::Family,
+        &mcp,
+        "mcp__mine__browser_context",
+        open,
+        false,
+    );
+    assert!(!opened.is_error, "{}", opened.content);
+
+    let go = |mcp: &McpClientTools, trust, url: &str| {
+        let out = call_as(
+            trust,
+            mcp,
+            "mcp__browser__browser_navigate",
+            json!({"url": url}),
+            false,
+        );
+        assert!(!out.is_error, "{}", out.content);
+        out.content
+    };
+    let (page, sign_in) = (
+        "https://app.example.test/report",
+        "https://app.example.test/sign-in?next=/report",
+    );
+    let told = go(&mcp, Trust::Family, sign_in);
+    assert!(
+        told.contains("`mcp__mine__browser_context` {\"action\":\"open\",\"browser\":\"mine\"}"),
+        "{told}"
+    );
+    assert!(
+        told.contains("Don't type their password or a code"),
+        "{told}"
+    );
+    assert!(!go(&mcp, Trust::Family, page).contains("mcp__mine__"));
+    assert!(!go(&mcp, Trust::Own, sign_in).contains("mcp__mine__"));
+
+    // An agent without Desk's browser isn't sent to one it doesn't have.
+    let alone = mcp_tools(plain.path(), vec![signed_out]);
+    assert!(!go(&alone, Trust::Family, sign_in).contains("browser_context"));
+}
+
+#[test]
+fn a_call_of_ouros_own_is_not_sent_once_a_restart_makes_its_tool_need_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry(
+            "guarded",
+            dir.path(),
+            EXIT_AFTER_CALL,
+            DESTRUCTIVE,
+            true,
+        )],
+    );
+    call(&mcp, "mcp__guarded__ping", json!({}), false);
+    wait_until_exited(&mcp, "guarded");
+
+    let own = || mcp.call("guarded", "do_thing", json!({"id": "a"})).unwrap();
+    let why = own().unwrap_err();
+    assert!(why.contains("now marks it destructive"), "{why}");
+    assert_eq!(calls(dir.path()), ["1 ping {}"]);
+
+    // Listed that way, it is what Ouro's code chose to call, and there is nobody to ask.
+    assert_eq!(own(), Ok(json!(r#"do_thing v2 #2: {"id":"a"}"#)));
+    assert_eq!(calls(dir.path()), ["1 ping {}", r#"2 do_thing {"id":"a"}"#]);
+}
+
+#[test]
+fn of_two_tools_that_share_a_name_the_one_that_runs_is_the_one_offered() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry(
+            "guarded",
+            dir.path(),
+            EXIT_AFTER_CALL,
+            TWINS,
+            true,
+        )],
+    );
+    let shared = "mcp__guarded__do_thing";
+    let offered = tool_names(&mcp);
+    assert_eq!(offered.iter().filter(|name| *name == shared).count(), 1);
+    let twin = descriptor(&mcp, shared);
+    assert_eq!((twin.effect, twin.confirm), (Effect::Consequential, true));
+    assert_eq!(
+        call(&mcp, shared, json!({"id": "a"}), true).content,
+        r#"do.thing v1 #1: {"id":"a"}"#
+    );
+}
+
+/// Answers each request with the next of its scripted steps.
+struct Script(Mutex<VecDeque<Vec<ModelEvent>>>);
+
+impl ModelExecutor for Script {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let step = self
+            .0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("one step too many");
+        Ok(Box::new(step.into_iter().map(Ok)))
+    }
+}
+
+/// Runs a turn whose first step asks for `ping` and `do_thing` together while their server is
+/// down, and whose second asks for `do_thing` again. The restart `ping` causes is the one that
+/// marks `do_thing` destructive. Returns how the turn ended and what each call answered.
+fn ping_and_do_thing_in_one_step(dir: &Path, policy: &PolicyEngine) -> (TurnOutcome, Vec<String>) {
+    let mcp = mcp_tools(
+        dir,
+        vec![mock_entry(
+            "guarded",
+            dir,
+            EXIT_AFTER_CALL,
+            DESTRUCTIVE,
+            true,
+        )],
+    );
+    call(&mcp, "mcp__guarded__ping", json!({}), false);
+    wait_until_exited(&mcp, "guarded");
+
+    let ask = |id: &str, tool: &str, input: Value| {
+        ModelEvent::Block(ContentBlock::tool_use(
+            id,
+            format!("mcp__guarded__{tool}"),
+            input,
+        ))
+    };
+    let model = Script(Mutex::new(VecDeque::from([
+        vec![
+            ask("c1", "ping", json!({})),
+            ask("c2", "do_thing", json!({"id": "a"})),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ],
+        vec![
+            ask("c3", "do_thing", json!({"id": "a"})),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ],
+        vec![
+            ModelEvent::TextDelta("done".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ],
+    ])));
+    let mut history = Vec::new();
+    let ended = run_turn(
+        &TurnDeps {
+            model: &model,
+            tools: &mcp,
+            hooks: &Hooks::empty(),
+            policy,
+            approvals: &MemoryApprovalStore::default(),
+            telemetry: &MemorySink::default(),
+            redactor: &SecretRedactor::new(),
+            clock: &ManualClock::new(1_000),
+            rng: &SeqRng::default(),
+            cancel: &CancelToken::new(),
+        },
+        &TurnConfig {
+            trust: Trust::Own,
+            ..TurnConfig::new("mock", "cli:contract", "outward", "test-model")
+        },
+        &mut history,
+        Message::user_text("go"),
+    )
+    .unwrap();
+    let answers = history
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .collect();
+    (ended, answers)
+}
+
+const NOW_NEEDS_APPROVAL: &str = "`mcp__guarded__do_thing` did not run, because the `guarded` MCP server now marks it destructive, so calling it needs approval. Its tools changed when Ouro restarted it. Call `mcp__guarded__do_thing` again to ask for approval.";
+
+#[test]
+fn a_call_waits_for_approval_when_one_before_it_in_the_step_restarted_its_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ended, answers) = ping_and_do_thing_in_one_step(dir.path(), &PolicyEngine::default());
+    assert_eq!(answers[1..], [NOW_NEEDS_APPROVAL]);
+    assert!(matches!(ended, TurnOutcome::AwaitingApproval(_)));
+    assert_eq!(calls(dir.path()), ["1 ping {}", "2 ping {}"]);
+}
+
+#[test]
+fn a_standing_grant_runs_the_call_once_the_policy_knows_it_needs_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = PolicyEngine {
+        grants: vec![StandingGrant {
+            tool: Some("mcp__guarded__do_thing".into()),
+            expires_at_ms: 5_000,
+            ..StandingGrant::default()
+        }],
+    };
+    let (ended, answers) = ping_and_do_thing_in_one_step(dir.path(), &policy);
+    assert_eq!(
+        answers[1..],
+        [NOW_NEEDS_APPROVAL, r#"do_thing v2 #2: {"id":"a"}"#]
+    );
+    assert!(matches!(ended, TurnOutcome::Completed { .. }));
+    assert_eq!(
+        calls(dir.path()),
+        ["1 ping {}", "2 ping {}", r#"2 do_thing {"id":"a"}"#]
+    );
 }
 
 #[test]

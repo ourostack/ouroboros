@@ -1,0 +1,1 @@
+The instructions every turn gets now tell the agent to remove the copies, downloads, test folders and checkouts it made for finished work, once what matters in them is saved and nothing still uses them. Leftovers from finished work had been filling the computer's disk.

@@ -117,7 +117,7 @@ fn name(bundle: &Path) -> String {
         .into_owned()
 }
 
-fn object(file: &Path) -> Option<Value> {
+pub(crate) fn object(file: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(file).ok()?;
     serde_json::from_str(&text).ok().filter(Value::is_object)
 }
@@ -175,6 +175,11 @@ pub(crate) fn runs_on_ouro_v2(bundle: &Path) -> bool {
     runs_on_v2(bundle, object(&bundle.join("agent.json")).as_ref())
         || ouro_daemon::read_descriptor(bundle)
             .is_some_and(|daemon| ouro_core::turn::is_os_pid_alive(daemon.pid))
+}
+
+/// Whether the bundle is an agent v1 runs: it has v1's metadata and no sign of ouro-v2.
+pub(crate) fn runs_on_v1(bundle: &Path) -> bool {
+    object(&bundle.join("bundle-meta.json")).is_some() && !runs_on_ouro_v2(bundle)
 }
 
 /// The ouro-v2 agents in `folder` by name, each with its bundle and whether it is turned on. One

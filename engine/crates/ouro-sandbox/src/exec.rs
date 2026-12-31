@@ -52,6 +52,8 @@ pub struct RunOutput {
     pub fell_back: bool,
     /// Full captured output when it exceeded the inline cap.
     pub overflow_artifact: Option<PathBuf>,
+    /// The streams that said more than `max_capture_bytes`, so their ends were not kept.
+    pub cut_streams: Vec<&'static str>,
 }
 
 pub struct Detached {
@@ -87,20 +89,22 @@ pub(crate) fn unsandboxed(cmd: &CommandSpec) -> Launch {
     }
 }
 
-/// Reads one stream of a command until it closes, or until `ended` is set and what was written
-/// by then is read. macOS can't make a pipe that new processes never inherit, so an unrelated one
-/// started at that moment can hold it open for as long as it lives.
+/// What `stream` said up to `cap` bytes, and whether it said more. Reads until it closes, or until
+/// `ended` is set and what was written by then is read. macOS can't make a pipe that new processes
+/// never inherit, so an unrelated one started at that moment can hold it open for as long as it
+/// lives.
 fn capture(
     #[cfg(unix)] mut stream: impl Read + std::os::fd::AsRawFd + Send + 'static,
     #[cfg(not(unix))] mut stream: impl Read + Send + 'static,
     cap: usize,
     turn: CancelToken,
     ended: Arc<AtomicBool>,
-) -> JoinHandle<Vec<u8>> {
+) -> JoinHandle<(Vec<u8>, bool)> {
     #[cfg(not(unix))]
     drop(ended);
     std::thread::spawn(move || {
         let mut kept = Vec::new();
+        let mut cut = false;
         let mut buf = [0u8; 8192];
         #[cfg(unix)]
         let mut left = None;
@@ -116,10 +120,14 @@ fn capture(
                     // Keep draining past the cap so the child never blocks on a full pipe.
                     let room = cap.saturating_sub(kept.len());
                     kept.extend_from_slice(&buf[..n.min(room)]);
+                    cut |= n > room;
                 }
             }
         }
-        kept
+        if cut {
+            kept.truncate(ouro_core::console::before_cut(&kept).len());
+        }
+        (kept, cut)
     })
 }
 
@@ -298,10 +306,15 @@ pub fn run(
     }
     // The command is over, so whoever still holds its output isn't part of it.
     ended.store(true, Ordering::SeqCst);
-    let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
-    let (out_bytes, err_bytes) = (join(out), join(err));
-    let out_full = String::from_utf8_lossy(&out_bytes).into_owned();
-    let err_full = String::from_utf8_lossy(&err_bytes).into_owned();
+    let join =
+        |h: Option<JoinHandle<(Vec<u8>, bool)>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let ((out_bytes, out_cut), (err_bytes, err_cut)) = (join(out), join(err));
+    let cut_streams = [("stdout", out_cut), ("stderr", err_cut)]
+        .into_iter()
+        .filter_map(|(name, cut)| cut.then_some(name))
+        .collect();
+    let out_full = ouro_core::console::read_lossy(&out_bytes);
+    let err_full = ouro_core::console::read_lossy(&err_bytes);
     let (stdout, stdout_truncated) = clip(&out_full, limits.max_output_chars);
     let (stderr, stderr_truncated) = clip(&err_full, limits.max_output_chars);
     let overflow_artifact = match overflow_dir {
@@ -321,6 +334,7 @@ pub fn run(
         backend: launch.backend.name(),
         fell_back,
         overflow_artifact,
+        cut_streams,
     })
 }
 
@@ -407,6 +421,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         !crate::is_alive(pid)
+    }
+
+    #[test]
+    fn output_past_the_limit_is_named_and_keeps_only_whole_letters() {
+        for (cap, kept, cut) in [(3, "aé", vec![]), (2, "a", vec!["stdout"])] {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", r"printf 'a\303\251'"]);
+            let launch = Launch {
+                command,
+                backend: BackendKind::Unsandboxed,
+                container: None,
+            };
+            let limits = Limits {
+                max_capture_bytes: cap,
+                ..Limits::default()
+            };
+            let out = run(launch, false, &limits, &CancelToken::new(), None).unwrap();
+            assert_eq!((out.stdout.as_str(), out.cut_streams), (kept, cut));
+        }
     }
 
     /// A command can join another group of its session, which stopping its own group misses.

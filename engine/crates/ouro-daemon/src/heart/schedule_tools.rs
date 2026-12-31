@@ -6,7 +6,7 @@
 
 use super::hand_off;
 use crate::hands::tools::{CopiesSlot, others};
-use crate::heart::copies::{For, Place, Watch, home_name, machines};
+use crate::heart::copies::{For, Place, Watch, abroad, home_name, machines};
 use crate::heart::obligations::is_card;
 use crate::heart::scheduler::{
     habit_cancelled, manual_habit_trust, resolve_task_trust, will_run_as_guest,
@@ -31,10 +31,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 const MAX_MINUTES_SCHEDULE: u64 = 525_600 * 10; // 10 years
 const MS_PER_MINUTE: u64 = 60_000;
+/// Where a cancelled watch's answer has the matched lines no turn has had.
+const UNSENT_LINES: &str = "unsent_lines";
+/// The same for those an earlier run of the command had printed too.
+const UNSENT_REPEATS: &str = "unsent_repeats";
 
 /// How the agent gets a link that another session put in a task.
 const WHOLE_TASK: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
     list_scheduled_tasks with the task's `id` shows it whole. Copy a prompt from there.";
+
+/// The same for a cancelled watch's lines, when this machine's record of it may lack them.
+const WHOLE_LINES: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
+    cancelling this again from the chat in `created_by_session` shows it whole, and so does \
+    list_scheduled_tasks with the watch's `id` on the machine that ran it.";
 
 const WHOLE_HABIT: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
     list_scheduled_tasks with the habit's `id` shows it whole in `last_receipt`.";
@@ -365,7 +374,7 @@ impl ScheduleTools {
         let (schedule, next_run_ms, one_shot) = if let Some(ts) = run_at {
             let run_at_ms = match &zone {
                 Some((tz, _)) if parse_iso8601_utc_ms(ts).is_err() => {
-                    crate::local_time::local_run_at(tz, ts, now_ms)?
+                    crate::local_time::local_time_ms(tz, "run_at", ts, now_ms)?
                 }
                 _ => parse_iso8601_utc_ms(ts).map_err(|e| e.to_string())?,
             };
@@ -648,6 +657,17 @@ impl ScheduleTools {
                     if let Some((_, runs, _)) = theirs {
                         let ended = (status == "ended").then_some(true);
                         monitor["done"] = json!(ended.or(runs.map(|runs| !runs)));
+                    }
+                    // What the job printed is for turns with the watch's trust, as in a cancel's
+                    // answer.
+                    if ctx.trust.is_guest()
+                        && resolve_task_trust(&task) > ctx.trust
+                        && let Some(fields) = monitor.as_object_mut()
+                    {
+                        fields.remove("matched");
+                        fields.remove("repeats");
+                        fields.remove("to_repeat");
+                        fields.remove("wake");
                     }
                     monitor
                 }),
@@ -988,6 +1008,8 @@ impl ScheduleTools {
             return Ok(self.scrub(&done));
         }
         let mut job = None;
+        let mut unsent = serde_json::Map::new();
+        let mut runs_here = false;
         if let Some(monitor) = monitor {
             // One that ended by itself may still have its wake to run.
             let how = if monitor.done || monitor.ended.is_some() {
@@ -999,14 +1021,23 @@ impl ScheduleTools {
             if let Some(by) = monitors::kept_by(&self.store, &task.body, &monitor) {
                 job = Some(if let Some(copies) = copies {
                     let watch = copies.watch(&by, id, task.body.created_at_ms);
-                    if watch.runs == Some(false) {
-                        format!("had already ended on {}", watch.on)
-                    } else {
-                        match copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel) {
-                            Ok(done) => done["job"].as_str().unwrap_or_default().to_string(),
-                            Err(e) if e.unheard => copies.cancel_unheard(&watch, id)?,
-                            Err(e) => return Err(e.why),
+                    match copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel) {
+                        Ok(done) => {
+                            for key in [UNSENT_LINES, UNSENT_REPEATS] {
+                                if let Some(lines) = done.get(key) {
+                                    unsent.insert(key.into(), lines.clone());
+                                }
+                            }
+                            done["job"].as_str().unwrap_or_default().to_string()
                         }
+                        // It is over there, as after a cancel whose answer was lost, but may
+                        // still keep lines no turn has had.
+                        Err(e) if watch.runs == Some(false) => {
+                            let why = e.why.split_once(". ").map_or(&*e.why, |(_, why)| why);
+                            format!("had already ended on {}. {why}", watch.on)
+                        }
+                        Err(e) if e.unheard => copies.cancel_unheard(&watch, id)?,
+                        Err(e) => return Err(e.why),
                     }
                 } else if made_for_another {
                     return Err(
@@ -1027,24 +1058,57 @@ impl ScheduleTools {
                         "not confirmed stopped: this watch runs on another machine, and {told}."
                     )
                 });
+            } else {
+                runs_here = true;
             }
         }
         // Never wait on another machine under the scan lock. Once cancelled locally a
         // concurrent scan must not be able to start the command again.
         let _scanning = monitors::scanning();
-        let mut task = self
+        let (was, mut task) = self
             .store
-            .cancel_scheduled_task(id)
+            .cancel_scheduled_task_from(id)
             .map_err(|e| e.to_string())?;
         let noted = asks::note_cancel(&self.store, id, ctx.starting_session());
+        if let Some(jobs) = self.jobs.as_deref().filter(|_| runs_here) {
+            let root = self.bundle_root.as_deref();
+            let now_ms = self.clock.now_ms();
+            let found = monitors::end_cancelled(jobs, &self.redactor, root, &was, now_ms);
+            let runs_with = resolve_task_trust(&was);
+            let count = found.lines.len() + found.repeats.len();
+            if ctx.trust.is_guest() && runs_with > ctx.trust {
+                if count > 0 {
+                    let why = format!(
+                        "{count} matched lines no turn has had. This watch runs with {} trust, more \
+                         than this {}-trust turn has, so they can't be shown here; a turn with that \
+                         trust gets them by cancelling it again.",
+                        crate::format_trust(runs_with),
+                        crate::format_trust(ctx.trust)
+                    );
+                    unsent.insert(UNSENT_LINES.into(), json!(why));
+                }
+            } else {
+                for (key, lines) in [(UNSENT_LINES, found.lines), (UNSENT_REPEATS, found.repeats)] {
+                    if !lines.is_empty() {
+                        unsent.insert(key.into(), json!(lines));
+                    }
+                }
+            }
+        }
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
-        if !alarms::made_here(&self.store, &task, ctx) {
+        let from_there = |by: &String| made_for_another && abroad(by) == ctx.session_id;
+        let own = alarms::made_here(&self.store, &task, ctx)
+            || task.created_by_session.as_ref().is_some_and(from_there);
+        if !own {
             task.title = ouro_core::redact::hide_link_keys(&task.title);
             task.prompt = ouro_core::redact::hide_link_keys(&task.prompt);
             // A watch's holds its pattern.
             task.schedule = ouro_core::redact::hide_link_keys(&task.schedule);
+            for lines in unsent.values_mut() {
+                *lines = ouro_core::redact::hide_link_keys_in(lines);
+            }
         }
         let mut payload = json!({
             "cancelled": true,
@@ -1064,11 +1128,15 @@ impl ScheduleTools {
                 payload["machine"] = json!(on.name);
             }
         }
-        if payload["task"]
-            .to_string()
-            .contains(ouro_core::redact::LINK_KEY)
-        {
+        let hidden = |shown: &Value| shown.to_string().contains(ouro_core::redact::LINK_KEY);
+        let line_hidden = unsent.values().any(hidden);
+        if line_hidden && !runs_here {
+            payload["hidden"] = json!(WHOLE_LINES);
+        } else if line_hidden || hidden(&payload["task"]) {
             payload["hidden"] = json!(WHOLE_TASK);
+        }
+        for (key, lines) in unsent {
+            payload[key] = lines;
         }
         Ok(self.scrub(&payload))
     }
@@ -1549,7 +1617,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "cancel_scheduled_task",
-                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. If that machine can't be heard, the cancel is saved for it and `job` says the job isn't confirmed stopped. To pause a watch instead, use tune_watch. Habit files under `habits/` are not touched.",
+                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. `unsent_lines` in the answer has the matched lines (the latest 1,000, or 100 KB) no turn has had: act on them, because nothing will wake you for them. `unsent_repeats` has those an earlier run of its command printed too, so maybe old news. If that machine can't be heard, the cancel is saved for it and `job` says so; cancel again later for its lines. To pause a watch, use tune_watch. Habit files under `habits/` are not touched.",
                 json!({
                     "type": "object",
                     "required": ["id"],

@@ -2,11 +2,13 @@
 //! turn as well; what one of those left in the journal is still read.
 
 use crate::common::*;
-use ouro_arc::InboundEvent;
+use ouro_arc::{InboundEvent, SideEffectAttempt};
 use ouro_core::exec::{ManualClock, Trust};
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::runner::{REFUSAL_REPLY, TurnReply, TurnRequest};
-use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
+use ouro_sense_sdk::{
+    Capabilities, DELIVERY_UNCONFIRMED, InboundParams, RpcError, SenseClient, code, method,
+};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -390,6 +392,50 @@ fn a_recovery_turn_reads_the_side_answer_and_may_leave_it_there() {
     chat.end(&gate);
 }
 
+/// The first releases with side turns noted nowhere which messages one answered (ouroboros#4048):
+/// it was named after the first it took, its later sends after that and the time, and a message it
+/// took came in again naming it.
+#[test]
+fn a_recovery_turn_reads_a_side_answer_nobody_noted() {
+    let other = "chat:chat-dm:k0";
+    for (side, took, reads) in [
+        (format!("side:{FIRST}"), None, true),
+        (format!("side:{FIRST}@1700000000000"), None, true),
+        (format!("side:back:{FIRST}@1700000000000"), None, true),
+        (format!("side:{other}"), Some(format!("side:{other}")), true),
+        (
+            format!("side:{other}@1700000000000"),
+            Some(format!("side:{other}")),
+            true,
+        ),
+        (format!("side:{other}"), None, false),
+        (format!("side:{FIRST}@x1"), None, false),
+    ] {
+        let (gate, briefs) = (Arc::new(Gate::default()), Arc::default());
+        let chat = failing(&gate, &briefs, TurnReply::Silent);
+        chat.nora("k1", "what time's the van?");
+        gate.wait_reached(1);
+        if let Some(took) = took {
+            let back = format!("back:{FIRST}");
+            let payload = json!({"sense_id": "chat", "key": back, "side_turn": took});
+            let event = InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: &back,
+                payload: &payload,
+            };
+            chat.rig.store.record_inbound(&event, 1).unwrap();
+        }
+        let host = &chat.rig.host;
+        host.send_proactive("chat", "c1", "side: 1", &side).unwrap();
+        gate.release();
+        assert!(chat.rig.host.wait_idle(T));
+        let briefs = briefs.lock().unwrap().join("\n");
+        let told = briefs.contains("It told them \"side: 1\".");
+        assert_eq!(told, reads, "{side}: {briefs}");
+        chat.end(&gate);
+    }
+}
+
 #[test]
 fn a_side_answer_that_may_not_have_arrived_is_not_called_an_answer() {
     let (gate, briefs) = (Arc::new(Gate::default()), Arc::default());
@@ -471,6 +517,59 @@ fn a_restart_answers_what_a_side_turn_had_taken_once() {
     assert!(asked.contains("What it did can't be known"), "{asked}");
     assert_eq!(asked.matches("what time's the van?").count(), 1, "{asked}");
     client.shutdown();
+}
+
+/// A service can take a message without saying it delivered it, and the turn that gets the question
+/// back was told that it had arrived (ouroboros#4048).
+#[test]
+fn a_message_handed_back_says_whether_the_side_answer_is_known_to_have_arrived() {
+    for (delivered_at, says) in [
+        (1, "It told them \"At two.\"."),
+        (
+            DELIVERY_UNCONFIRMED,
+            "It wrote \"At two.\", which may have arrived",
+        ),
+    ] {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        let runner = FnRunner::new(move |req, _| {
+            heard.lock().unwrap().push(req.text.clone());
+            TurnReply::Silent
+        });
+        let rig = rig_with(runner, |_| {});
+        let side = format!("side:{FIRST}");
+        let sent = SideEffectAttempt {
+            idempotency_key: &side,
+            action: method::OUTBOUND,
+            digest: "d",
+            supports_idempotency: true,
+            can_reconcile: false,
+        };
+        let words = json!({"transport": "chat-dm", "conversation_id": "c1", "text": "At two."});
+        let store = &rig.store;
+        (store.begin_side_effect_with_payload(&sent, &words, None, 1)).unwrap();
+        let receipt = json!({"external_message_id": "e1", "delivered_at": delivered_at});
+        store.record_receipt(&side, &receipt, 1).unwrap();
+        let back = format!("back:{FIRST}");
+        let said = inbound("chat-dm", "c1", "alice-ext", "k1", "what time's the van?");
+        let payload = json!({
+            "sense_id": "chat", "key": back, "params": said, "bound_approval": null,
+            "side_turn": side,
+        });
+        let event = InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &back,
+            payload: &payload,
+        };
+        store.record_inbound(&event, 1).unwrap();
+        let (client, _) = connect(&rig.host, "chat", "tok-chat", typing());
+        assert!(client.wait_connected(T));
+        wait_for("its turn", || !asked.lock().unwrap().is_empty());
+        assert!(rig.host.wait_idle(T));
+        let asked = asked.lock().unwrap().join("\n");
+        assert!(asked.contains(says), "{asked}");
+        client.shutdown();
+    }
 }
 
 /// A side answer is in the chat, or may be though nothing confirmed it. The chat's own turn failed and

@@ -19,15 +19,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The lines that open stdout and stderr in a saved full output.
-const STDOUT_HEADER: &str = "--- stdout ---";
 const STDERR_HEADER: &str = "--- stderr ---";
 
-/// A saved full output after scrubbing: how many lines it has, where stderr starts, and which
-/// streams reached the sandbox's capture limit, so their ends were not kept.
+/// A saved full output after scrubbing: how many lines it has and where stderr starts.
 struct SavedOutput {
     lines: usize,
     stderr_from: Option<usize>,
-    cut_streams: Vec<&'static str>,
 }
 
 /// `4 MiB`, `64 KiB` or `100 bytes`.
@@ -269,7 +266,7 @@ impl ShellTools {
         let full_output_note = out
             .overflow_artifact
             .as_deref()
-            .and_then(|path| self.settle_overflow(path));
+            .and_then(|path| self.settle_overflow(path, &out.cut_streams));
         let mut body = json!({
             "exit_code": out.exit_code,
             "stdout": stdout,
@@ -308,15 +305,15 @@ impl ShellTools {
 
     /// Scrubs the full output the sandbox saved raw, so a secret the inline output hides is not
     /// kept on disk or shown by a later read_file range that splits it, and returns how to page
-    /// it when the file tools can reach it.
-    fn settle_overflow(&self, path: &Path) -> Option<String> {
+    /// it when the file tools can reach it. The ends of `cut_streams` were not kept.
+    fn settle_overflow(&self, path: &Path, cut_streams: &[&str]) -> Option<String> {
         let text = std::fs::read_to_string(path).ok()?;
         let cap = self.spec.limits.max_capture_bytes;
         let clean = self.redactor.redact(&text);
         if clean != text {
             std::fs::write(path, clean.as_bytes()).ok()?;
         }
-        let saved = measure_saved_output(&text, &clean, cap);
+        let saved = measure_saved_output(&clean);
         let resolved = contain(&self.place.root, &path.to_string_lossy()).ok()?;
         let root = self.place.root.canonicalize().ok()?;
         let rel = resolved
@@ -328,7 +325,7 @@ impl ShellTools {
             .stderr_from
             .map(|line| format!(" and stderr from line {line}"))
             .unwrap_or_default();
-        let (all, cut) = if saved.cut_streams.is_empty() {
+        let (all, cut) = if cut_streams.is_empty() {
             ("All ", String::new())
         } else {
             (
@@ -336,7 +333,7 @@ impl ShellTools {
                 format!(
                     " Only the first {} of {} was kept.",
                     size(cap),
-                    saved.cut_streams.join(" and ")
+                    cut_streams.join(" and ")
                 ),
             )
         };
@@ -377,32 +374,18 @@ impl ShellTools {
     }
 }
 
-/// Measures a saved full output: its scrubbed lines, where stderr starts (the line after the
-/// first stderr header, which follows stdout) and, from the raw text as the sandbox wrote it,
-/// which streams filled the `cap` bytes it keeps of each.
-fn measure_saved_output(raw: &str, clean: &str, cap: usize) -> SavedOutput {
+/// Measures a saved full output: its scrubbed lines and where stderr starts (the line after the
+/// first stderr header, which follows stdout).
+fn measure_saved_output(clean: &str) -> SavedOutput {
     let mut saved = SavedOutput {
         lines: 0,
         stderr_from: None,
-        cut_streams: Vec::new(),
     };
     for (i, line) in clean.lines().enumerate() {
         if saved.stderr_from.is_none() && i > 0 && line == STDERR_HEADER {
             saved.stderr_from = Some(i + 2);
         }
         saved.lines = i + 1;
-    }
-    let body = raw
-        .strip_prefix(STDOUT_HEADER)
-        .and_then(|rest| rest.strip_prefix('\n'))
-        .unwrap_or(raw);
-    let separator = format!("\n{STDERR_HEADER}\n");
-    let (stdout, stderr) = body.split_once(&separator).unwrap_or((body, ""));
-    let stderr = stderr.strip_suffix('\n').unwrap_or(stderr);
-    for (name, stream) in [("stdout", stdout), ("stderr", stderr)] {
-        if stream.len() >= cap {
-            saved.cut_streams.push(name);
-        }
     }
     saved
 }
@@ -504,16 +487,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn saved_output_is_measured_and_capped_streams_are_named() {
+    fn saved_output_is_measured() {
         let raw = "--- stdout ---\none\ntwo\n--- stderr ---\noops\n";
-        let saved = measure_saved_output(raw, raw, 100);
+        let saved = measure_saved_output(raw);
         assert_eq!(saved.lines, 5);
         assert_eq!(saved.stderr_from, Some(5));
-        assert!(saved.cut_streams.is_empty());
-        let capped = measure_saved_output(raw, raw, 4);
-        assert_eq!(capped.cut_streams, vec!["stdout", "stderr"]);
         let quiet = "--- stdout ---\n\n--- stderr ---\n\n";
-        assert_eq!(measure_saved_output(quiet, quiet, 100).stderr_from, Some(4));
+        assert_eq!(measure_saved_output(quiet).stderr_from, Some(4));
         assert_eq!(size(4 << 20), "4 MiB");
         assert_eq!(size(64 << 10), "64 KiB");
         assert_eq!(size(100), "100 bytes");

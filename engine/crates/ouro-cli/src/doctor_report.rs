@@ -11,9 +11,10 @@ use crate::ax::TOOL_NAME;
 use crate::doctor_fix::STATE_PERMISSIONS_LOOSE;
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
+use ouro_daemon::hands::desk::BROWSER;
 use ouro_daemon::heart::launchd;
 use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
-use ouro_daemon::providers::{LaneProbe, Silence, lane_probe_diagnostics};
+use ouro_daemon::providers::{LaneProbe, NONE_REACHED, Silence, lane_probe_diagnostics};
 use ouro_daemon::senses::peers::SIGN_IN_ENDS;
 use ouro_daemon::{Daemon, HABIT_CANNOT_RUN, HABIT_LATE, nerves::imessage_health};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
@@ -120,13 +121,16 @@ pub(super) fn report_with(
         crate::doctor_fix::add_findings(&mut data, &[lost]);
         return data;
     }
-    let status = crate::live_status_for(daemon.bundle().root());
+    let crate::LiveStatus { status, silent } = crate::live_status_for(daemon.bundle().root());
     let restarting = crate::auto_update::restarting_now(home);
     let mut data = bundle_report(daemon, status.as_ref(), restarting.as_ref());
     if let Some((pid, _)) = database {
         data["database"] = json!({"pid": pid, "locked": true});
     }
-    imessage_health::extend_doctor(daemon, status.as_ref(), &mut data);
+    let unasked = silent
+        .as_ref()
+        .map(|_| json!({"senses": {"daemon_silent": true}}));
+    imessage_health::extend_doctor(daemon, status.as_ref().or(unasked.as_ref()), &mut data);
     crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
     if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
         if failed.severity == ouro_mind::Severity::Error {
@@ -239,16 +243,21 @@ pub(super) fn report_with(
         data["sync"] = sync;
     }
     if let Some(memory) = crate::memory::read() {
+        note_memory(&mut data, &memory);
         data["memory"] = memory;
     }
     let mut copies =
         ouro_daemon::heart::copies::report(daemon.bundle().root(), daemon.clock().now_ms());
-    // Its last note outlives a daemon that died.
+    // Its last note outlives a daemon that died. One that is only slow is judged by its note's age.
     let here = copies.as_array_mut().into_iter().flatten();
-    for c in here.filter(|c| c["here"] == true && status.is_none()) {
+    let gone = status.is_none() && silent.is_none();
+    for c in here.filter(|c| c["here"] == true && gone) {
         c["alive"] = json!(false);
     }
-    if !copies_line(&copies).ok {
+    if !real && agent_cfg.name == crate::tryout::NAME {
+        // Nobody needs a second copy of a throwaway.
+        copies = Value::Null;
+    } else if !copies_line(&copies).ok {
         data["ok"] = json!(false);
     }
     if teams_bot_line(&copies).is_some_and(|line| !line.ok) {
@@ -256,6 +265,19 @@ pub(super) fn report_with(
     }
     data["copies"] = copies;
     // An agent on the stand-in model has no work to be missing anything for.
+    if cfg!(target_os = "linux") && real && agent_cfg.senses.values().any(|s| s.enabled) {
+        use ouro_daemon::sense_bridge::Ffmpeg;
+        let (tools, missing) = crate::doctor_tools::photo_report(
+            status.as_ref(),
+            Ffmpeg::missing_for_photos,
+            Ffmpeg::photo_download,
+        );
+        if !tools.ok {
+            data["ok"] = json!(false);
+        }
+        data["tools"] = tools.to_json();
+        data["tools"]["missing"] = missing;
+    }
     if cfg!(target_os = "macos") && real {
         let missing = crate::doctor_tools::missing(daemon, home);
         let one_mac =
@@ -316,6 +338,7 @@ pub(super) fn report_with(
     }
     data["build"] = crate::doctor_build::report(
         status.as_ref(),
+        silent.as_deref(),
         probe.then_some(github),
         restarting.as_ref(),
     );
@@ -1403,7 +1426,7 @@ fn copies_line(copies: &Value) -> Line {
             "agent-runnable",
         ),
         (of::COPIES_TOO_FEW, Some(_)) => (
-            "`sync` is off in agent.json, so this agent runs as one copy, on this machine. If it goes down, the agent goes dark".to_string(),
+            "`sync` is off in agent.json, so this agent runs as one copy, on this machine. One is enough to run it, but if this machine goes down, the agent goes dark".to_string(),
             format!("turn on `sync` with a git remote and {add}"),
             "human-choice",
         ),
@@ -2174,7 +2197,8 @@ fn desk_line(desk: &Value) -> Option<Line> {
         .iter()
         .filter(|s| name(s) == "desk" || name(s).starts_with("desk-"))
         .collect();
-    if desks.is_empty() {
+    // Desk's browser is served whether or not the agent has a desk.
+    if desks.iter().all(|s| name(s) == BROWSER) {
         let says = format!("{has}, but the running daemon started without it");
         return Some(red(says, "run `ouro-v2 restart`"));
     }
@@ -2417,9 +2441,27 @@ const LANE_RED_CODES: [&str; 5] = [
     "lane_model_busy",
 ];
 
+/// Says so in the finding that no model could be reached when memory pressure is critical too. A
+/// Mac that swaps hard can fail to connect, but this run doesn't prove that it did.
+fn note_memory(data: &mut Value, memory: &Value) {
+    if memory["pressure"] != "critical" {
+        return;
+    }
+    let found = data["diagnostics"].as_array_mut().into_iter().flatten();
+    for d in found.filter(|d| d["code"] == NONE_REACHED) {
+        d["message"] = json!(format!(
+            "{}. Memory pressure here is critical too: look at that as well, though it may not be the cause",
+            text(&d["message"])
+        ));
+    }
+}
+
 /// The model a lane finding is about, which stays its problem whichever way it fails. The words
 /// alone can't tell two models apart: a line is compared without its numbers.
 fn silent_model(d: &Value) -> Option<String> {
+    if d["code"] == NONE_REACHED {
+        return Some("no model can be reached".into());
+    }
     let message = text(&d["message"]);
     let mut quoted = message.split('`').skip(1).step_by(2);
     let model = match d["code"].as_str() {
@@ -2640,6 +2682,8 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     } else {
         out.extend(lane_red.iter().map(|d| Line {
             problem: silent_model(d),
+            // It says nothing of each model, so one told earlier hasn't cleared.
+            unread: d["code"] == NONE_REACHED,
             ..Line::red("lanes", d)
         }));
         for l in incomplete.into_iter().filter(|_| !says_incomplete) {
@@ -2759,7 +2803,13 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     out.extend(work.iter().map(|d| {
         // The latest failure is the news; its age, and older ones leaving the window, aren't.
         let problem = (d["code"] == "turn_failed_recently" && latest.is_u64())
-            .then(|| format!("turn failed at {latest}"));
+            .then(|| format!("turn failed at {latest}"))
+            // One of its watches expiring isn't news.
+            .or_else(|| {
+                let waiting = d["code"] == "waiting_for_machine";
+                let machine = text(&d["message"]).split(": ").next().map(str::to_string);
+                machine.filter(|_| waiting)
+            });
         Line {
             problem,
             ..Line::red("work", d)
@@ -2927,6 +2977,15 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 ..Line::default()
             });
         }
+    }
+    // One copy is normal for somebody's first agent and stops nothing, so what does comes first.
+    let one_copy = Some(ouro_daemon::heart::copies::COPIES_TOO_FEW);
+    if let Some(copies) = out
+        .iter()
+        .position(|l| l.area == "copies" && l.problem.as_deref() == one_copy)
+        && let Some(last) = out.iter().rposition(|l| !l.ok)
+    {
+        out[copies..=last].rotate_left(1);
     }
     out
 }
@@ -4033,6 +4092,8 @@ for line in sys.stdin:
             says.ends_with("the running daemon started without it"),
             "{says}"
         );
+        let browser = json!([{"name": "desk-web", "connected": true}]);
+        assert!(!line(desk(browser)).unwrap().0, "a browser is no desk");
         let broken = json!([{"name": "desk", "connected": false, "last_error": "no node"}]);
         let (ok, says, _) = line(desk(broken)).unwrap();
         assert_eq!(
@@ -4538,6 +4599,38 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn a_machine_that_reaches_no_model_says_when_it_is_also_short_of_memory() {
+        let unreached = || {
+            let mut d = data();
+            d["diagnostics"] = json!([{"severity": "error", "code": NONE_REACHED,
+                "message": "this machine couldn't reach any", "repair": "r", "actor": "agent-runnable"}]);
+            d
+        };
+        for (pressure, says) in [("critical", true), ("warning", false)] {
+            let mut d = unreached();
+            note_memory(&mut d, &json!({"pressure": pressure}));
+            let lanes: Vec<_> = lines(&d)
+                .into_iter()
+                .filter(|l| l.area == "lanes")
+                .collect();
+            assert_eq!(lanes.len(), 1);
+            assert!(!lanes[0].ok);
+            assert_eq!(
+                lanes[0].says.contains("Memory pressure here is critical"),
+                says,
+                "{}",
+                lanes[0].says
+            );
+        }
+        let mut other = data();
+        other["diagnostics"] = json!([{"severity": "error", "code": "lane_model_unanswered",
+            "message": "m", "repair": "r"}]);
+        let before = other.clone();
+        note_memory(&mut other, &json!({"pressure": "critical"}));
+        assert_eq!(other, before);
+    }
+
+    #[test]
     fn a_sense_probe_adds_what_it_proved_or_turns_the_line_red() {
         let mut d = data();
         d["senses"] = json!([
@@ -4857,6 +4950,18 @@ for line in sys.stdin:
         let mut d = data();
         d["copies"] = json!({"off": "sync_off"});
         assert!(lines(&d).iter().any(|l| l.area == "copies" && !l.ok));
+
+        // It comes after every red line that stops the agent.
+        d["diagnostics"] = json!([{"severity": "error", "code": "agent_name_invalid",
+            "message": "agent.json names no agent", "repair": "name it", "actor": "agent-runnable"}]);
+        let all = lines(&d);
+        let red: Vec<&str> = all
+            .iter()
+            .filter(|l| !l.ok)
+            .map(|l| l.area.as_str())
+            .collect();
+        assert!(red.contains(&"bundle"), "{red:?}");
+        assert_eq!(red.last(), Some(&"copies"), "{red:?}");
     }
 
     #[test]

@@ -23,8 +23,8 @@ use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_OBLIGATIONS, Mark, Moment, MomentKind,
-    RunningInbound, ScheduledTask, Span, TASK_PAUSED, TASK_WATCHING, day_from_ms, lifecycle_open,
-    record_due_ms, record_time_ms,
+    RunningInbound, ScheduledTask, Span, TASK_PAUSED, TASK_WATCHING, lifecycle_open, record_due_ms,
+    record_time_ms,
 };
 use ouro_core::{Message, Role, Trust};
 use ouro_mind::now::{
@@ -42,6 +42,11 @@ const RUNNING_WINDOW_MS: u64 = 6 * 60 * 60 * 1000;
 
 /// How many sessions a refusal lists.
 const CLOSEST: usize = 5;
+
+/// The day a promise due at `at` was promised for, in the zone its deadline was given in.
+fn due_day(body: &Value, at: u64) -> String {
+    local_time::day_in(body["dueZone"].as_str(), at)
+}
 
 /// One session's view of the agent's other sessions.
 pub(crate) struct View<'a> {
@@ -315,7 +320,7 @@ impl View<'_> {
                             Some(why) => Err(why),
                             None => Ok(r.body["keptBy"].as_str().unwrap_or_default().to_string()),
                         },
-                        due: record_due_ms(&r.body).map(day_from_ms),
+                        due: record_due_ms(&r.body).map(|at| due_day(&r.body, at)),
                         soon: record_due_ms(&r.body)
                             .is_some_and(|at| at <= now_ms.saturating_add(DUE_SOON_MS)),
                         here: r.body["origin"]["key"]
@@ -739,11 +744,12 @@ impl View<'_> {
                     && self.friend_id.is_some()
                     && self.friend_id == r.body["origin"]["friendId"].as_str();
                 if (self.whole || theirs) && (all || soon || unkept.is_some()) {
+                    let day = at.map(|at| due_day(&r.body, at));
                     let promise = Due {
                         friend_id: r.body["origin"]["friendId"].as_str().map(str::to_string),
                         title: ouro_core::redact::hide_link_keys(title(&r.body).unwrap_or(&r.id)),
                         id: r.id,
-                        day: at.map(day_from_ms),
+                        day,
                         overdue: at.is_some_and(|at| at < now_ms),
                         unkept,
                         on: r.body["keptBy"].as_str().map(str::to_string),
