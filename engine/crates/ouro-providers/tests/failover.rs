@@ -240,6 +240,19 @@ fn a_blocked_turns_older_model_is_not_replaced_by_the_next_provider() {
     let moves = c.transitions();
     assert_eq!(moves.len(), 1);
     assert!(moves[0].to_model.is_none(), "{moves:?}");
+
+    // One passed over before it doesn't stand in for its outage either.
+    let (a, b) = (Scripted::new(vec![]), Scripted::new(vec![spent_until()]));
+    let (c, _) = chain(vec![entry("a", "m2", &a), entry("b", "m1", &b)]);
+    let told = fail(&c, &request);
+    assert!(matches!(told, ModelError::QuotaExhausted(_)), "{told:?}");
+    assert_eq!((a.calls(), b.calls()), (0, 1));
+}
+
+/// A spent quota whose answer says when to ask again.
+fn spent_until() -> Result<Vec<Result<ModelEvent, ModelError>>, ModelError> {
+    let headers = [("retry-after".to_string(), "60".to_string())];
+    Err(ouro_providers::map_http_error(402, &headers, "{}"))
 }
 
 #[test]
