@@ -5486,6 +5486,200 @@ fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
     hangs.store(false, SeqCst);
 }
 
+/// The turn the words were given to reads them and drops them. Their writer is told on its own
+/// machine, though its call ended long before.
+#[test]
+fn a_message_dropped_elsewhere_is_told_to_its_writer_on_its_own_machine() {
+    let w = World::new();
+    for machine in ["mini", "studio"] {
+        // Someone who may have the agent drop things.
+        let file = w.root(machine).join("friends/asker.json");
+        let asker = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, asker.replace("acquaintance", "family")).unwrap();
+    }
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let teams = w.teams_on(&first);
+    w.pass(MINUTE, &[&first, &second]);
+    let up = [&first, &second];
+    let until = |what: &str, ready: &dyn Fn() -> bool| {
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while !ready() {
+            assert!(std::time::Instant::now() < until, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    // The session that writes it, which `sending_to` names.
+    let mut hi = TurnRequest::new("cli:here", "hi");
+    hi.trust = Trust::Family;
+    let daemon = &second.daemon;
+    daemon.run_turn_arc(&hi, second.model.clone()).unwrap();
+    let hangs = w.hang_next();
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    until("the turn never began", &|| first.asked("question one") > 0);
+    let send = sending_to(&second, "a:chat", "bring the ladder", "call-1");
+    let said = until_sent(&w, &up, send).unwrap();
+    assert!(said.contains("handed"), "{said}");
+    // It looks something up, so it reads the words before its next step.
+    let next = w.hang_next();
+    *w.tool.lock().unwrap() = Some(("sense_status", json!({})));
+    let steps = first.model.asked.lock().unwrap().len();
+    hangs.store(false, SeqCst);
+    until("no next step", &|| {
+        first.model.asked.lock().unwrap().len() > steps
+    });
+    let sql = "SELECT idempotency_key AS key FROM inbound_journal \
+               WHERE idempotency_key LIKE '%:relay:%'";
+    let row = first.store.query_readonly(sql, Default::default()).unwrap();
+    let journaled = row.rows[0]["key"].as_str().unwrap().to_string();
+    let (_, key) = journaled.split_once(":relay:").unwrap();
+    let handed = ouro_sense_host::relay::Handed {
+        from: "",
+        text: "",
+        in_reply_to: None,
+        key,
+    };
+    let drop = json!({"id": handed.id(), "why": "he has one"});
+    *w.tool.lock().unwrap() = Some(("drop_message", drop));
+    next.store(false, SeqCst);
+    let told = || {
+        let said = second.store.session_history_blob("cli:here").unwrap();
+        said.is_some_and(|said| said.contains("won't go out") && said.contains("ladder"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !told() {
+        let asked = {
+            let calls = first.model.asked.lock().unwrap();
+            calls.last().and_then(|call| call.last.clone())
+        };
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never told: {asked:?}"
+        );
+        w.pass(15 * SECOND, &up);
+        up.iter().for_each(|copy| copy.copies.make_calls());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    let sent = teams.sent.lock().unwrap().clone();
+    assert!(!sent.iter().any(|text| text.contains("ladder")), "{sent:?}");
+}
+
+/// The turn a message came back to runs on the machine that held it, and lets it go. Its writer is
+/// told on its own machine, or it goes on record when that machine isn't known any more.
+#[test]
+fn a_returned_message_let_go_is_told_to_its_writer_on_its_own_machine() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(MINUTE, &[&first, &second]);
+    let mut hi = TurnRequest::new("cli:here", "hi");
+    hi.trust = Trust::Family;
+    let daemon = &second.daemon;
+    daemon.run_turn_arc(&hi, second.model.clone()).unwrap();
+    let machines = first.copies.session_machines();
+    let studio = machines.iter().find(|m| m.name == "studio").unwrap();
+    for (id, machine) in [("ab12", &studio.machine[..]), ("cd34", "gone")] {
+        let now = w.clock.now_ms();
+        let keep = |what, kept| first.store.record_held(id, what, &kept, now).unwrap();
+        keep("writer", json!({"machine": machine}));
+        keep("end", json!({"outcome": "dropped", "by": "moved-on"}));
+        let guidance = format!("Your message {id} wasn't sent");
+        keep(
+            "tell",
+            json!({"from": "moved-on", "to": "cli:here", "guidance": guidance}),
+        );
+    }
+    // The machine restarts before it has told them, and doesn't know the other one at first.
+    drop(first);
+    let first = w.start("mini");
+    let up = [&first, &second];
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    let told = |id| first.store.held(id, "told").unwrap();
+    while told("ab12").is_none() || told("cd34").is_none() {
+        assert!(std::time::Instant::now() < until, "never told");
+        w.pass(MINUTE, &up);
+        up.iter().for_each(|copy| copy.copies.make_calls());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let said = second.store.session_history_blob("cli:here").unwrap();
+    let said = said.unwrap();
+    assert!(said.contains("ab12") && !said.contains("cd34"), "{said}");
+    assert_eq!(told("ab12"), Some(json!("cli:here")));
+    assert_eq!(told("cd34"), Some(json!("on record")));
+}
+
+/// Only the machine that held a message knows what was sent for it, so no other runs its turn.
+/// What that turn sends through another machine's sense is known there as back once already.
+#[test]
+fn a_returned_message_is_judged_only_on_the_machine_that_held_it() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let up = [&first, &second];
+    let later = w.clock.now_ms() + 24 * 60 * MINUTE;
+    second.remind("moved-on-ab12", later);
+    second.remind("plain", later);
+    w.pass(2 * MINUTE, &up);
+    let knows = |id: &str| first.store.get_scheduled_task(id).unwrap().is_some();
+    assert!(knows("plain") && !knows("moved-on-ab12"));
+    let hangs = w.hang_next();
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let key = "tool:send_message:cli:here:back-once-ab12-s1:00";
+    let said = until_sent(&w, &up, sending_to(&second, "a:chat", "ready", key)).unwrap();
+    assert!(said.contains("whoever writes meanwhile"), "{said}");
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+}
+
+/// The other machine sends a returned message and never hears that it arrived, so neither it nor
+/// the turn that asked may take it for unsent.
+#[test]
+fn a_returned_message_sent_elsewhere_without_a_receipt_is_not_called_unsent() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let teams = w.teams_that(&first, true);
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let key = "tool:send_message:cli:here:back-once-ab12-s1:00";
+    for _ in 0..2 {
+        let said = until_sent(&w, &up, sending(&second, "ready", key)).unwrap_err();
+        assert!(!said.never_sent, "{said:?}");
+        w.pass(MINUTE, &up);
+    }
+    assert_eq!(sent_by(&teams), 1);
+}
+
+/// The chat's sense surely sent nothing, and that word is lost once. Asked again, the other machine
+/// still knows it.
+#[test]
+fn a_returned_message_refused_elsewhere_is_still_unsent_when_that_word_was_lost() {
+    struct Refuses(Arc<Mutex<u32>>);
+    impl SenseHandler for Refuses {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            *self.0.lock().unwrap() += 1;
+            Err(RpcError::new(code::TERMINAL, "not in that chat").nothing_sent())
+        }
+    }
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let tries = Arc::default();
+    let refuses = Arc::new(Refuses(Arc::clone(&tries)));
+    let _teams = w.connect(&first, Capabilities::default(), refuses);
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let hook = refusing(&w, "answers");
+    let key = "tool:send_message:cli:here:back-once-ab12-s1:00";
+    let said = until_sent(&w, &up, sending(&second, "ready", key)).unwrap_err();
+    assert!(!said.never_sent, "{said:?}");
+    std::fs::remove_file(&hook).unwrap();
+    w.pass(MINUTE, &up);
+    let said = until_sent(&w, &up, sending(&second, "ready", key)).unwrap_err();
+    assert!(said.never_sent, "{said:?}");
+    assert_eq!(*tries.lock().unwrap(), 1);
+}
+
 /// A restart starts a call over whose words a turn here was given to say, and by then its sense is
 /// on the other machine.
 #[test]

@@ -24,6 +24,7 @@ use crate::Delivered;
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
+use crate::hands::held::{self, MOVED_ON};
 use crate::heart::copies::turn_of;
 use crate::heart::hand_off::{self, InTurn, Went};
 use crate::heart::monitors::OwnJobs;
@@ -1154,11 +1155,31 @@ impl BackgroundScheduler {
             ..TickReport::default()
         };
         if let Some(arc) = self.ready(now_ms, &mut report) {
+            self.tell_writers();
             self.run_tasks(&arc, now_ms, start, &mut report);
         } else {
             self.waits(TASKS, None);
         }
         report
+    }
+
+    /// Tells sessions on other machines how the messages that came back here ended, on a thread of
+    /// its own: a machine can take minutes to answer.
+    fn tell_writers(&self) {
+        if !self.daemon.held_messages().has_news() {
+            return;
+        }
+        let daemon = self.daemon.clone();
+        std::thread::spawn(move || {
+            if let Err(error) = daemon.held_messages().tell_writers(&daemon) {
+                let now_ms = daemon.clock().now_ms();
+                let name = "returned_message_untold";
+                daemon.telemetry_sink().emit(
+                    TelemetryEvent::new("scheduler", name, Level::Error, now_ms)
+                        .attr("error", error),
+                );
+            }
+        });
     }
 
     /// The half that runs due habits, on a thread of its own in [`BackgroundScheduler::spawn`].
@@ -1230,7 +1251,8 @@ impl BackgroundScheduler {
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
-    /// in `state/` ([`crate::heart::upkeep`]), closes promises whose task told them, and
+    /// in `state/` ([`crate::heart::upkeep`]), reports returned messages whose approval nobody
+    /// answered ([`crate::hands::held`]), closes promises whose task told them, and
     /// deletes long closed ones ([`crate::heart::obligations`]), so nothing the bundle leaves
     /// behind grows forever.
     fn sweep_state(&self) {
@@ -1265,6 +1287,14 @@ impl BackgroundScheduler {
                 Ok(arc) => {
                     promises = crate::heart::obligations::sweep(&arc, root, now_ms);
                     self.check_waits(&arc);
+                    let held = self.daemon.held_messages();
+                    if let Err(error) = held.report_unanswered(&arc, root, now_ms) {
+                        let name = "returned_messages_not_checked";
+                        self.emit(
+                            TelemetryEvent::new("scheduler", name, Level::Error, now_ms)
+                                .attr("error", error),
+                        );
+                    }
                 }
                 Err(e) => promises.fold_error = Some(e.to_string()),
             }
@@ -1523,7 +1553,7 @@ impl BackgroundScheduler {
             let run_key = crate::heart::copies::task_run(&claimed.task.id, occurrence_ms);
             seen_task_ids.push(claimed.task.id.clone());
             // The previous daemon can still own the sender while the new one starts.
-            if self.daemon.is_session_taken(&run_session) {
+            if self.daemon.is_session_taken(&claimed.task.session()) {
                 self.leave_busy(arc, &claimed, now_ms, report);
                 continue;
             }
@@ -1595,11 +1625,7 @@ impl BackgroundScheduler {
         };
         let run = crate::heart::copies::task_run(&task.id, due);
         // Do not sample the set of lines until the sender has stopped adding to it.
-        if !reclaimed
-            && self
-                .daemon
-                .is_session_taken(&format!("scheduled:{}", task.id))
-        {
+        if !reclaimed && self.daemon.is_session_taken(&task.session()) {
             return Ok(true);
         }
         if reclaimed && let Some(copies) = self.daemon.copies() {
@@ -1688,7 +1714,7 @@ impl BackgroundScheduler {
         self.emit(
             TelemetryEvent::new("scheduler", "session_busy", Level::Debug, now_ms)
                 .attr("task_id", claimed.task.id.as_str())
-                .attr("session_id", format!("scheduled:{}", claimed.task.id)),
+                .attr("session_id", claimed.task.session()),
         );
     }
 
@@ -1709,7 +1735,7 @@ impl BackgroundScheduler {
         {
             *conv = now;
         }
-        let run_session = format!("scheduled:{}", claimed.task.id);
+        let run_session = claimed.task.session();
         let occurrence_ms = claimed.task.next_run_ms.unwrap_or(now_ms);
         let target = reminder_target(&claimed.task)
             .map(|(sense, conv)| (sense.to_string(), conv.to_string()));
@@ -1783,9 +1809,23 @@ impl BackgroundScheduler {
         req.transport = Some("scheduler".into());
         req.clean_context = claimed.task.id.starts_with("refusal-");
         req.expects_result = job.is_some();
-        let key = occurrence_key(arc, &run_session, occurrence_ms);
+        // Its own name, not the session's, so the scheduler knows a run cut off for its own.
+        let key = occurrence_key(
+            arc,
+            &format!("scheduled:{}", claimed.task.id),
+            occurrence_ms,
+        );
         req.inbound_key = Some(key.clone());
 
+        let back = self.daemon.held_messages();
+        let run = match back.begin(arc, &claimed.task.id, &run_session, false, now_ms) {
+            Ok(Some(run)) => run,
+            other => {
+                report.errors.extend(other.err().map(|e| e.to_string()));
+                self.leave_busy(arc, &claimed, now_ms, report);
+                return false;
+            }
+        };
         let mut no_model = false;
         // What a handed-off job wrote, whole: its receipt keeps only the start.
         let mut wrote = None;
@@ -1821,6 +1861,7 @@ impl BackgroundScheduler {
             }
             // Invariant 4: the run's own session is still in a turn.
             Ok(None) => {
+                let _ = back.end(arc, &claimed.task.id, &run_session, run, None, now_ms);
                 self.leave_busy(arc, &claimed, now_ms, report);
                 return false;
             }
@@ -1851,6 +1892,24 @@ impl BackgroundScheduler {
         };
 
         let finished_ms = self.daemon.clock().now_ms();
+        let ended = (outcome_str == "completed" && waiting_on.is_none()).then(|| {
+            let rested = arc.get_side_effect(&format!("rest:{key}")).ok().flatten();
+            let why = rested.and_then(|r| Some(r.receipt?["reason"].as_str()?.to_string()));
+            why.unwrap_or_else(|| summary.clone())
+        });
+        let kept = back.end(
+            arc,
+            &claimed.task.id,
+            &run_session,
+            run,
+            ended.as_deref(),
+            finished_ms,
+        );
+        if waiting_on.is_some() {
+            let kept = held::waits(arc, &claimed.task.id, &run_session, finished_ms);
+            report.errors.extend(kept.err().map(|e| e.to_string()));
+        }
+        report.errors.extend(kept.err().map(|e| e.to_string()));
         let run = crate::heart::copies::task_run(&claimed.task.id, occurrence_ms);
         let handed = if target.is_some() {
             let relays = self
@@ -2004,7 +2063,7 @@ impl BackgroundScheduler {
             finished_ms,
             outcome_str.clone(),
             steps,
-            summary,
+            summary.clone(),
             paid_turn,
         );
         if let Err(e) = arc.record_scheduled_receipt(&key, &receipt) {
@@ -2092,7 +2151,7 @@ impl BackgroundScheduler {
                     .map(|wait_ms| finished_ms.saturating_add(wait_ms));
                 let (id, claim) = (&claimed.task.id, &claimed.claim_token);
                 if let Some(job) = &job {
-                    let stopped = match (failed, waiting_on, outcome_str.as_str()) {
+                    let stopped = match (failed, &waiting_on, outcome_str.as_str()) {
                         (Some(why), ..) => Some(why),
                         (_, Some(tool), _) => Some(format!(
                             "it waits for approval to run `{tool}`; once that is decided, tell it to go on"
@@ -2121,6 +2180,12 @@ impl BackgroundScheduler {
                     report.errors.push(e.to_string());
                 }
             }
+        }
+        let open = ended.is_none() && waiting_on.is_none() && retry_at_ms.is_none();
+        if open && claimed.task.id.starts_with(MOVED_ON) {
+            let why = format!("{outcome_str}: {summary}");
+            let said = held::report_open(root, &claimed.task.id, &run_session, &why, finished_ms);
+            report.errors.extend(said.err());
         }
         self.daemon.mark_snapshots_dirty();
         let delivered_to_target = verdict
@@ -2868,7 +2933,7 @@ impl HabitRunner for LiveHabitRunner {
                 );
             }
         };
-        let handed_off = InTurn::begin(&self.store, &self.redactor, &session, &cancel, trust);
+        let handed_off = InTurn::begin(&self.store, &self.redactor, &session, &cancel, trust, None);
         let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
         let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());

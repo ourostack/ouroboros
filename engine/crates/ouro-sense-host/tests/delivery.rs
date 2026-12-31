@@ -578,8 +578,8 @@ fn stuck_sending(rig: &Rig, transport: &str, key: &str, at_ms: u64, supports_ide
     let payload = serde_json::to_value(OutboundParams {
         in_reply_to: None,
         meta: HostMeta {
-            nonce: "n".into(),
-            seq: 1,
+            nonce: String::new(),
+            seq: 0,
         },
         idempotency_key: key.into(),
         transport: transport.into(),
@@ -1370,6 +1370,107 @@ fn a_late_word_that_nothing_was_sent_is_kept_and_lets_the_words_go_again() {
         client.shutdown();
         rig.host.shutdown();
     }
+}
+
+/// The daemon died while a message that had waited for its chat went out, and iMessage then says
+/// that nothing went. Its writer was told it goes out, so the hand-off sends it after all, or
+/// gives it back when someone has written meanwhile.
+#[test]
+fn a_handed_imessage_refused_after_a_crash_still_goes_out_once() {
+    handed_and_refused(false);
+}
+
+#[test]
+fn a_handed_imessage_refused_after_a_crash_goes_back_once_someone_wrote() {
+    handed_and_refused(true);
+}
+
+fn handed_and_refused(wrote: bool) {
+    use ouro_core::Clock;
+    use std::sync::atomic::AtomicUsize;
+
+    struct Phone {
+        store: ouro_arc::ArcStore,
+        wrote: bool,
+        lookups: AtomicUsize,
+        sent: Mutex<Vec<String>>,
+    }
+    impl SenseHandler for Phone {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.sent.lock().unwrap().push(p.text);
+            Ok(DeliveryReceipt {
+                external_message_id: "new".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+        fn recover_outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            if self.wrote {
+                let hers = inbound("imessage", "c1", "dana-ext", "k9", "got it, thanks");
+                let key = journal(&self.store, &hers);
+                self.store.begin_turn(&key, 3, NOW).unwrap();
+                self.store.complete_turn(&key).unwrap();
+            }
+            Err(RpcError::new(code::TERMINAL, "refused").nothing_sent())
+        }
+    }
+    const NOW: u64 = 1_700_000_000_000;
+    fn journal(store: &ouro_arc::ArcStore, params: &InboundParams) -> String {
+        let key = format!("imessage:imessage:{}", params.idempotency_key);
+        let event = ouro_arc::InboundEvent {
+            transport: "imessage",
+            idempotency_key: &key,
+            payload: &serde_json::json!({"sense_id": "imessage", "key": key, "params": params, "bound_approval": null}),
+        };
+        store.record_inbound(&event, NOW).unwrap();
+        key
+    }
+    let clock = Arc::new(ouro_core::ManualClock::new(NOW));
+    let runner = FnRunner::new(|_, _| TurnReply::Silent);
+    let rig = rig_on(clock.clone(), runner.clone(), imessage);
+    let line = ouro_sense_host::relay::Handed {
+        from: "cli:s1",
+        text: ANSWER,
+        in_reply_to: None,
+        key: "tool:send_message:cli:s1:0f",
+    };
+    let mut params = inbound(
+        "imessage",
+        "c1",
+        "dana-ext",
+        &line.journal_key(),
+        &line.framed(),
+    );
+    params.transport_meta = serde_json::json!({"relay": line.meta(ouro_core::exec::Trust::Family)});
+    journal(&rig.store, &params);
+    stuck_on(&rig, "imessage", line.key, clock.now_ms());
+
+    let phone = Arc::new(Phone {
+        store: rig.store.clone(),
+        wrote,
+        lookups: AtomicUsize::new(0),
+        sent: Mutex::default(),
+    });
+    let client = connect_as(&rig, "imessage", phone.clone());
+    for _ in 0..5 {
+        assert!(rig.host.wait_idle(T));
+        clock.advance(60_000);
+        rig.host.poll_outage_replays();
+    }
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(phone.lookups.load(Ordering::SeqCst), 1);
+    let row = rig.store.get_side_effect(line.key).unwrap().unwrap();
+    let (times, status) = match wrote {
+        true => (0, SideEffectStatus::Cleared),
+        false => (1, SideEffectStatus::Receipt),
+    };
+    assert_eq!(phone.sent.lock().unwrap().len(), times);
+    assert_eq!(row.status, status);
+    assert_eq!(runner.moved_on.lock().unwrap().len(), usize::from(wrote));
+    assert!(runner.left_out.lock().unwrap().is_empty());
+    client.shutdown();
+    rig.host.shutdown();
 }
 
 #[test]

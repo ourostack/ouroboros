@@ -648,11 +648,21 @@ pub(crate) fn job_in(session: &str) -> Option<&str> {
     session.strip_prefix("scheduled:")?.split("/sub-").next()
 }
 
+/// What the job that runs in `session` did there. A turn that had a message of the job's back runs
+/// there too, and what it wrote and did isn't the job's.
 fn saved_history(arc: &ArcStore, session: &str) -> Vec<Message> {
     let saved = arc.session_history_blob(session).ok().flatten();
-    saved
+    let mut history: Vec<Message> = saved
         .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut own = true;
+    history.retain(|m| {
+        if let Some(turn) = crate::resume::turn_key(m) {
+            own = crate::hands::held::task_of(turn).is_none();
+        }
+        own
+    });
+    history
 }
 
 /// The last thing the agent wrote in `history`.
@@ -1177,15 +1187,20 @@ pub(crate) struct InTurn<'a> {
     key: (PathBuf, String),
     turn: CancelToken,
     trust: Trust,
+    /// Whether it hears what the job whose session it runs in is told. A turn that has a message
+    /// of that job's back doesn't do the job, so those words stay for the turn that does.
+    does_job: bool,
 }
 
 impl<'a> InTurn<'a> {
+    /// `inbound` is the key of the message the turn answers, when it has one.
     pub(crate) fn begin(
         arc: &'a ArcStore,
         redactor: &'a SecretRedactor,
         session: &str,
         turn: &CancelToken,
         trust: Trust,
+        inbound: Option<&str>,
     ) -> Self {
         let key = turn_key(arc, session);
         let running = (turn.clone(), trust);
@@ -1199,12 +1214,19 @@ impl<'a> InTurn<'a> {
             key,
             turn: turn.clone(),
             trust,
+            does_job: inbound.and_then(crate::hands::held::task_of).is_none(),
         }
+    }
+
+    /// The job whose own turn this is.
+    fn job(&self) -> Option<&str> {
+        let own = self.key.1.strip_prefix("scheduled:");
+        own.filter(|_| self.does_job)
     }
 
     /// The news held for this turn that `history` doesn't show yet, to call at each step.
     pub(crate) fn news(&self, history: &[Message]) -> Vec<String> {
-        let news = news(self.arc, &self.key.1, self.trust, history);
+        let news = news(self.arc, &self.key.1, self.job(), self.trust, history);
         news.iter().map(|text| self.redactor.redact(text)).collect()
     }
 
@@ -1212,7 +1234,7 @@ impl<'a> InTurn<'a> {
     /// the rest is told by the next scan.
     pub(crate) fn end(self, history: &[Message], finished: bool) {
         if finished {
-            settle(self.arc, &self.key.1, self.trust, history);
+            settle(self.arc, &self.key.1, self.job(), self.trust, history);
         }
     }
 }
@@ -1230,10 +1252,16 @@ impl Drop for InTurn<'_> {
 }
 
 /// What a running turn in `session` hasn't read yet: the news of the jobs its chat handed off,
-/// the questions that wait for an answer from there, and what its own job has been told.
-fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec<String> {
+/// the questions that wait for an answer from there, and what `own`, its own job, has been told.
+fn news(
+    arc: &ArcStore,
+    session: &str,
+    own: Option<&str>,
+    trust: Trust,
+    history: &[Message],
+) -> Vec<String> {
     let mut news = Vec::new();
-    if let Some(id) = session.strip_prefix("scheduled:")
+    if let Some(id) = own
         && let Some(job) = of(arc, id)
     {
         let task = arc.get_scheduled_task(id).ok().flatten();
@@ -1271,9 +1299,9 @@ fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec
 }
 
 /// Marks what the model of a turn that finished in `session` answered after as told.
-fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
+fn settle(arc: &ArcStore, session: &str, own: Option<&str>, trust: Trust, history: &[Message]) {
     // Unsaved, it is told again: twice rather than never.
-    if let Some(id) = session.strip_prefix("scheduled:")
+    if let Some(id) = own
         && of(arc, id).is_some_and(|job| !job.said.is_empty())
     {
         let _ = update(arc, id, |job, _| {
@@ -1321,8 +1349,22 @@ mod turn_tests {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let redactor = SecretRedactor::new();
-        let older = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Friend);
-        let newer = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Family);
+        let older = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Friend,
+            None,
+        );
+        let newer = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Family,
+            None,
+        );
         drop(older);
         assert!(turn_that_may_hear(&arc, "chat", Trust::Family));
         drop(newer);
@@ -1334,9 +1376,30 @@ mod turn_tests {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let redactor = SecretRedactor::new();
-        let older = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Family);
-        let newer = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Friend);
-        let another = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Friend);
+        let older = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Family,
+            None,
+        );
+        let newer = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Friend,
+            None,
+        );
+        let another = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Friend,
+            None,
+        );
         assert!(turn_that_may_hear(&arc, "chat", Trust::Family));
         drop(older);
         assert!(!turn_that_may_hear(&arc, "chat", Trust::Family));
@@ -1353,10 +1416,17 @@ mod turn_tests {
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let redactor = SecretRedactor::new();
         let stuck = CancelToken::new();
-        let older = InTurn::begin(&arc, &redactor, "chat", &stuck, Trust::Family);
+        let older = InTurn::begin(&arc, &redactor, "chat", &stuck, Trust::Family, None);
         stuck.abandon();
         assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend));
-        let newer = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Friend);
+        let newer = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Friend,
+            None,
+        );
         assert!(turn_that_may_hear(&arc, "chat", Trust::Friend));
         assert!(!turn_that_may_hear(&arc, "chat", Trust::Family));
         drop(newer);
@@ -1393,8 +1463,22 @@ mod turn_tests {
             job,
             task: arc.get_scheduled_task("job").unwrap(),
         };
-        let older = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Family);
-        let newer = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Family);
+        let older = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Family,
+            None,
+        );
+        let newer = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Family,
+            None,
+        );
         drop(older);
         let mut scan = Scan::default();
         wake(&arc, &mut row, 2, &mut scan).unwrap();

@@ -356,6 +356,11 @@ fn go_on(
     if cancelled(arc, &ask.session) {
         return settled(arc, checkpoint_id);
     }
+    // It wasn't the job that asked, but a turn that had a message of its back. That one is on record
+    // as still open, and the job has nothing to go on with.
+    if crate::hands::held::is_asked(arc, checkpoint_id).map_err(|e| e.to_string())? {
+        return settled(arc, checkpoint_id);
+    }
     let what = format!("request {} ({})", ask.number, ask.summary);
     let message = match host.ask_answer(checkpoint_id)? {
         Some(answer) if !never_ran(arc, checkpoint_id)? => {

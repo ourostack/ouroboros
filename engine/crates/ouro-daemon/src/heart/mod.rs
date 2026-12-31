@@ -40,9 +40,22 @@ impl crate::Daemon {
         title: String,
         prompt: String,
     ) -> crate::Result<()> {
+        self.wake_agent_in(None, id, trust, title, prompt)
+    }
+
+    /// [`wake_agent_as`](Self::wake_agent_as), in the session `run_in` when there is one.
+    pub(crate) fn wake_agent_in(
+        &self,
+        run_in: Option<String>,
+        id: String,
+        trust: Trust,
+        title: String,
+        prompt: String,
+    ) -> crate::Result<()> {
         let store = self.arc_store()?;
         let now_ms = self.clock().now_ms();
-        let task = store.wake_task(id, title, prompt, trust.as_str(), now_ms);
+        let mut task = store.wake_task(id, title, prompt, trust.as_str(), now_ms);
+        task.run_in = run_in;
         match store.create_local_task(&task, None) {
             Err(ArcError::AlreadyExists { .. }) => return Ok(()),
             made => made?,

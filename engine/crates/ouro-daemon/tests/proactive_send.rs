@@ -2228,7 +2228,7 @@ fn running_turn_process() {
     // The turn wrote before it read the link and not after, so the link follows as written.
     assert_eq!(sent[1], ("chat-10".into(), UPDATE_TEXT.into()));
     assert_eq!(sent[2], ("chat-10".into(), link.into()));
-    let guidance = "[from your session mcp-v1:worker, for this chat;";
+    let guidance = "[from your session mcp-v1:worker, for this chat, id ";
     step("checking the model requests");
     let requests = world.model.requests.lock().unwrap();
     let answering = requests

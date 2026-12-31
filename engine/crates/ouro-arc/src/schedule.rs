@@ -969,6 +969,16 @@ pub struct ScheduledTask {
     /// These travel with the task so a copy taking it over can check it before running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_warnings: Option<PeerDoctorWake>,
+    /// The session its turns run in, when that isn't `scheduled:<id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_in: Option<String>,
+}
+
+impl ScheduledTask {
+    /// The session its turns run in.
+    pub fn session(&self) -> String {
+        (self.run_in.clone()).unwrap_or_else(|| format!("scheduled:{}", self.id))
+    }
 }
 
 /// How a task's trust is saved. An older build runs a one-shot task as Family when it doesn't know
@@ -1116,6 +1126,7 @@ impl ArcStore {
             trust: Some(trust.into()),
             machine_id: self.machine(),
             peer_warnings: None,
+            run_in: None,
         }
     }
 
@@ -2107,6 +2118,7 @@ mod tests {
             trust: Some("family".into()),
             machine_id: None,
             peer_warnings: Default::default(),
+            run_in: None,
         };
         store.create_scheduled_task(&one_shot).unwrap();
 
@@ -2129,6 +2141,7 @@ mod tests {
             trust: Some("friend".into()),
             machine_id: None,
             peer_warnings: Default::default(),
+            run_in: None,
         };
         store.create_scheduled_task(&recurring).unwrap();
 
@@ -2243,6 +2256,7 @@ mod tests {
             trust: None,
             machine_id: None,
             peer_warnings: Default::default(),
+            run_in: None,
         };
         store.create_scheduled_task(&task("rem-1", true)).unwrap();
 

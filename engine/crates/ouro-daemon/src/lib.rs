@@ -260,7 +260,17 @@ const HANDS_OFF: &str = "You're the one who talks here, and whatever they write 
 /// Whether the turn for `req` hands work off. `hand_off` needs a friend, so a turn with less trust
 /// keeps the few tools it has.
 fn hands_off(req: &TurnRequest) -> bool {
-    HANDS_OFF_IN.contains(&turn_sense(req)) && req.trust >= Trust::Friend
+    // A message that comes back to a chat runs its turn in that chat's session.
+    let sense = match turn_sense(req) {
+        "scheduler" => session_sense(req),
+        sense => sense,
+    };
+    HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend
+}
+
+/// The sense of the chat whose session the turn for `req` runs in.
+fn session_sense(req: &TurnRequest) -> &str {
+    req.session.split(':').next().unwrap_or_default()
 }
 
 /// The `tools` a turn for `req` holds. One in a chat has those that read and those marked for it.
@@ -2740,6 +2750,7 @@ impl Daemon {
     }
 
     pub fn attach_sense_host(&self, host: Host) {
+        self.held_messages().started(self.clock().now_ms());
         *self
             .sense_host
             .lock()
@@ -3332,6 +3343,11 @@ impl Daemon {
         )
     }
 
+    /// The messages that came back unsent to turns running now.
+    pub(crate) fn held_messages(&self) -> &hands::held::HeldMessages {
+        &self.steering.held
+    }
+
     /// Makes a call another of the agent's machines left for this one. The policy there let it
     /// through.
     pub(crate) fn call_for_another(
@@ -3356,7 +3372,10 @@ impl Daemon {
             input: call.input.clone(),
         };
         let state = self.ensure_state().map_err(|e| e.to_string())?;
+        let held = self.held_messages();
+        held.called_by(&call.id, &call.from, &call.key);
         let out = state.base_tools.execute(&made, &ctx);
+        held.call_over(&call.id);
         if out.is_error {
             Err(out.content)
         } else {
@@ -7736,6 +7755,7 @@ impl Daemon {
             &req.session,
             &cancel,
             req.trust,
+            Some(key),
         );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
@@ -8141,12 +8161,65 @@ impl Daemon {
         child_model: Option<Arc<dyn ModelExecutor>>,
         mailbox: TurnMailbox,
     ) -> DaemonResumeOutcome {
-        ouro_core::panics::catch(|| self.resume_uncaught(req, answer, model, child_model, mailbox))
-            .unwrap_or_else(|said| DaemonResumeOutcome {
-                disposition: None,
-                checkpoint_retired: false,
-                result: Err(DaemonError::TurnPanicked(said)),
-            })
+        let returned = Mutex::new(None);
+        let outcome = ouro_core::panics::catch(|| {
+            self.resume_uncaught(req, answer, model, child_model, mailbox, &returned)
+        })
+        .unwrap_or_else(|said| DaemonResumeOutcome {
+            disposition: None,
+            checkpoint_retired: false,
+            result: Err(DaemonError::TurnPanicked(said)),
+        });
+        let returned = returned
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((task, session, run)) = returned {
+            self.end_returned(&task, &session, run, &outcome);
+        }
+        outcome
+    }
+
+    /// Settles the message that came back to a turn that waited for an approval, now that it went
+    /// on.
+    fn end_returned(&self, task: &str, session: &str, run: u64, outcome: &DaemonResumeOutcome) {
+        let (Ok(store), now) = (self.arc_store(), self.clock().now_ms()) else {
+            return;
+        };
+        let (ended, open) = match &outcome.result {
+            // It waits again.
+            Ok(report) if report.approval.is_some() => (None, None),
+            Ok(report) if report.status == "completed" => {
+                let why = report.rest.as_ref().map(|rest| rest.reason.clone());
+                (Some(why.unwrap_or_else(|| report.text.clone())), None)
+            }
+            Ok(report) => (None, Some(report.status.clone())),
+            // The approval still waits, so the turn can go on yet.
+            Err(_) if !outcome.checkpoint_retired => (None, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let held = self.held_messages();
+        let kept = held.end(&store, task, session, run, ended.as_deref(), now);
+        let mut failed = kept.err().map(|e| e.to_string());
+        if let Some(why) = open {
+            let why = self.redactor().redact(&why);
+            if let Err(e) =
+                crate::hands::held::report_open(self.bundle().root(), task, session, &why, now)
+            {
+                failed.get_or_insert(e);
+            }
+        }
+        if let Some(error) = failed {
+            self.telemetry_sink().emit(
+                TelemetryEvent::new(
+                    "sense_host",
+                    "returned_message_unsettled",
+                    Level::Error,
+                    now,
+                )
+                .attr("task_id", task)
+                .attr("error", error),
+            );
+        }
     }
 
     fn resume_uncaught(
@@ -8156,6 +8229,7 @@ impl Daemon {
         model: &dyn ModelExecutor,
         child_model: Option<Arc<dyn ModelExecutor>>,
         mailbox: TurnMailbox,
+        returned: &Mutex<Option<(String, String, u64)>>,
     ) -> DaemonResumeOutcome {
         let early_err = |err: DaemonError| DaemonResumeOutcome {
             disposition: None,
@@ -8230,17 +8304,6 @@ impl Daemon {
             Ok(checkpoint) => checkpoint,
             Err(error) => return early_err(TurnError::Approval(error).into()),
         };
-        // Whoever approved the call, the turn is still the asker's and sees what they may.
-        let asker = checkpoint.as_ref().map(|cp| cp.asker_trust);
-        let req = &TurnRequest {
-            trust: req.trust.min(asker.unwrap_or(req.trust)),
-            expects_result: req.expects_result
-                || req
-                    .session
-                    .strip_prefix("scheduled:")
-                    .is_some_and(|id| heart::hand_off::of(&shared.arc, id).is_some()),
-            ..req.clone()
-        };
         let origin = checkpoint
             .as_ref()
             .and_then(|cp| cp.assistant_message_id.as_deref())
@@ -8251,6 +8314,17 @@ impl Daemon {
             });
         let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
         let asked = history.get(opened).and_then(resume::turn_key);
+        // A turn that has a message of the job's back runs in its session too, and owes no result.
+        let owes_result = asked.and_then(hands::held::task_of).is_none()
+            && (req.session.strip_prefix("scheduled:"))
+                .is_some_and(|id| heart::hand_off::of(&shared.arc, id).is_some());
+        // Whoever approved the call, the turn is still the asker's and sees what they may.
+        let asker = checkpoint.as_ref().map(|cp| cp.asker_trust);
+        let req = &TurnRequest {
+            trust: req.trust.min(asker.unwrap_or(req.trust)),
+            expects_result: req.expects_result || owes_result,
+            ..req.clone()
+        };
         let habit_origin = match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
             Ok(origin) => origin,
             Err(err) => return early_err(err.into()),
@@ -8284,6 +8358,24 @@ impl Daemon {
         } else {
             self.turn_evidence(req)
         };
+        // A message that came back to this turn is its own to judge again.
+        if let Some(task) = original_key.as_deref().and_then(hands::held::task_of) {
+            let now = self.clock().now_ms();
+            // Kept first: once the approval is used, nothing else says whose it was. When the step
+            // that asked is gone from the history, the turn found is a guess, and the job must go on.
+            if origin.is_some()
+                && let Err(e) = hands::held::asked_by(&shared.arc, &answer.checkpoint_id, task, now)
+            {
+                return early_err(e.into());
+            }
+            match (self.held_messages()).begin(&shared.arc, task, &req.session, true, now) {
+                Ok(run) => {
+                    let mut returned = returned.lock().unwrap_or_else(PoisonError::into_inner);
+                    *returned = run.map(|run| (task.into(), req.session.clone(), run));
+                }
+                Err(e) => return early_err(e.into()),
+            }
+        }
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -8294,8 +8386,7 @@ impl Daemon {
             &mut evidence,
         ));
         // The yes can come from anywhere, so the session says which chat goes on.
-        let sense = req.session.split(':').next().unwrap_or_default();
-        let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
+        let in_chat = HANDS_OFF_IN.contains(&session_sense(req)) && req.trust >= Trust::Friend;
         let mut tools = self.tools_with_subagents(
             habit_origin,
             shared,
@@ -8470,6 +8561,7 @@ impl Daemon {
             &req.session,
             &cancel,
             req.trust,
+            original_key.as_deref(),
         );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,

@@ -295,6 +295,13 @@ pub trait OmissionBatcher {
     ) -> Result<(), String>;
 }
 
+/// A message someone wrote in a chat, and what the agent calls them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wrote {
+    pub who: String,
+    pub text: String,
+}
+
 /// Runs a turn for the host. The host steers and cancels a running turn through the
 /// [`CancelToken`] it passes (`TurnRequest::cancel`, or `cancel` on resume): a runner that hands
 /// that token to the turn loop gets live steering and barge-in with nothing more to do. Guidance
@@ -452,9 +459,25 @@ pub trait TurnRunner: Send + Sync {
         Ok(())
     }
 
+    /// Gives a handed message back to its writer unsent, because `since`, oldest first, was written
+    /// in its chat while it waited. `trust` is the writer's: the turn it starts has that and no
+    /// more, and below Family `since` is empty. An error has the host try again later.
+    fn moved_on(
+        &self,
+        _sense: &str,
+        _conversation_id: &str,
+        _handed: &Handed<'_>,
+        _trust: Trust,
+        _since: &[Wrote],
+    ) -> Result<(), String> {
+        Err("this runner has no agent to wake".into())
+    }
+
     /// Records `note` where the agent's `report_friction` tool writes. A runner with no friction
-    /// queue drops it.
-    fn report_friction(&self, _note: &FrictionNote) {}
+    /// queue drops it. False if it couldn't be written.
+    fn report_friction(&self, _note: &FrictionNote) -> bool {
+        true
+    }
 }
 
 /// Runs the `ouro_core` turn loop with per-conversation in-memory history.

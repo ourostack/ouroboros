@@ -12,6 +12,12 @@
 //! share a wake, but keep their own journal entries. A message that may not have arrived wakes it
 //! once: see [`IN_DOUBT`].
 //!
+//! A message can wait minutes, and by then the chat may have moved on. So when someone has written
+//! there since it was handed over, it isn't sent as written: it goes back to the session that
+//! wrote it ([`crate::runner::TurnRunner::moved_on`]), which sends it, changes it or drops it. It
+//! comes back once: what that turn sends ([`BACK_ONCE`]) goes out even if they write again. The
+//! chat's own turn can drop one it has read ([`crate::host::Host::drop_handed`]).
+//!
 //! With no turn in the chat, relay declines with [`Relayed::NoRunningTurn`] and journals nothing,
 //! and the caller sends the message itself.
 //!
@@ -22,6 +28,7 @@
 use ouro_core::exec::Trust;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 /// The `transport_meta` key marking a relayed item, holding the session it came from.
 pub const RELAY_META: &str = "relay";
@@ -36,6 +43,28 @@ pub const HEAD: &str = "[from your session ";
 /// held by a reply that may not have arrived, or left out after that. What its session hands to
 /// a chat wakes nobody when it ends in doubt again, or every lost reply could bring another copy.
 pub const IN_DOUBT: &str = "in-doubt-";
+
+/// What the key of a send holds that a returned message's turn makes for it, before that message's
+/// [`Handed::id`].
+pub const BACK_ONCE: &str = "back-once-";
+
+/// How the id of the task starts whose turn has a message back, before its [`Handed::id`].
+pub const MOVED_ON: &str = "moved-on-";
+
+/// What is kept of a handed message, by its [`Handed::id`]: the machine its writer is on when that
+/// isn't this one, that it went back to its writer unsent, and how that ended.
+pub const HELD_WRITER: &str = "writer";
+pub const HELD_BACK: &str = "back";
+pub const HELD_END: &str = "end";
+/// That its writer knows it was dropped.
+pub const HELD_TOLD: &str = "told";
+
+/// [`IN_DOUBT`], for words that had come back once already ([`LEFT_OUT_AGAIN`]).
+pub const IN_DOUBT_AGAIN: &str = "in-doubt-again-";
+
+/// How the id of a task starts that wakes the agent about words left out of a chat that had come
+/// back once already. What its session sends there comes back no more either.
+pub const LEFT_OUT_AGAIN: &str = "left-out-again-";
 
 /// What a turn tried again reads when its saved steps hold a handed message ([`holds_handed`])
 /// that the host didn't leave with it, since the turn wrote nothing after reading it: saying it too
@@ -92,6 +121,22 @@ impl<'a> Handed<'a> {
         journal_key(self.key)
     }
 
+    /// Its short name: what its turn calls it by, and what is kept of it goes under. The same
+    /// after a restart.
+    pub fn id(&self) -> String {
+        let hash = Sha256::digest(self.key);
+        hash[..8].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Whether it comes from a turn that had it back once: it goes out now, whoever wrote since.
+    pub fn came_back(&self) -> bool {
+        let task = self.from.strip_prefix("scheduled:");
+        self.key.contains(BACK_ONCE) || {
+            let again = [LEFT_OUT_AGAIN, IN_DOUBT_AGAIN];
+            task.is_some_and(|id| again.iter().any(|of| id.starts_with(of)))
+        }
+    }
+
     pub fn meta(&self, trust: Trust) -> Value {
         json!({"from": self.from, "in_reply_to": self.in_reply_to, "trust": trust.as_str()})
     }
@@ -111,19 +156,25 @@ impl<'a> Handed<'a> {
 
     /// The words the chat's turn reads: one line saying what this is, then the message.
     pub fn framed(&self) -> String {
-        if self.in_doubt() {
-            return self.headed(
-                "the person here didn't write it and may already have it, from a message that \
-                 may not have arrived. If they do, leave it out of your next message, and it \
-                 comes back to you later. If not, say it there, in these words where you can. If \
-                 you send none, it goes out as written.",
-            );
-        }
-        self.headed(
+        self.framed_for(Trust::Friend)
+    }
+
+    /// The same for a turn of `trust`: only one of Friend or above has `drop_message`.
+    pub fn framed_for(&self, trust: Trust) -> String {
+        let mut so = String::from(if self.in_doubt() {
+            "the person here didn't write it and may already have it, from a message that may not \
+             have arrived. If they do, leave it out of your next message, and it comes back to \
+             you later. If not, say it there, in these words where you can. If you send none, it \
+             goes out as written."
+        } else {
             "the person here didn't write it and hasn't seen it. Say it in your next message, in \
              these words where you can; if you send none, it goes out as written, and if you \
-             leave it out, it comes back to you later.",
-        )
+             leave it out, it comes back to you later."
+        });
+        if trust >= Trust::Friend {
+            so.push_str(" If it's wrong or pointless now, end it with `drop_message`.");
+        }
+        self.headed(&so)
     }
 
     /// The words it reads instead once the message has gone out some other way.
@@ -172,8 +223,10 @@ impl<'a> Handed<'a> {
             .map(|id| format!(", answering message {id}"))
             .unwrap_or_default();
         format!(
-            "{HEAD}{}, for this chat{answers}; {so}]\n{}",
-            self.from, self.text
+            "{HEAD}{}, for this chat{answers}, id {}; {so}]\n{}",
+            self.from,
+            self.id(),
+            self.text
         )
     }
 }

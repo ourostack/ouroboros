@@ -9,10 +9,15 @@ use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Copies, Host, HostParts, REPEAT_WINDOW_MS, Say};
-use ouro_sense_host::relay::{Handed, IN_DOUBT, Relayed};
+use ouro_sense_host::relay::{
+    BACK_ONCE, HELD_BACK, HELD_END, Handed, IN_DOUBT, IN_DOUBT_AGAIN, LEFT_OUT_AGAIN, MOVED_ON,
+    Relayed,
+};
 use ouro_sense_host::runner::{ApprovalPrompt, TurnReply, TurnRequest};
-use ouro_sense_sdk::{Capabilities, RpcError, code};
+use ouro_sense_sdk::{Capabilities, RpcError, canonical_json, code};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 const FROM: &str = "a2a:did:key:zPeer";
@@ -129,6 +134,8 @@ struct Chat {
     hold: Arc<Hold>,
     asked: Arc<Mutex<Vec<String>>>,
     runner: Arc<FnRunner>,
+    /// She wrote again while the turn waited.
+    wrote: Arc<AtomicBool>,
 }
 
 /// The turn writes `text` to Alice with `send_message`.
@@ -148,7 +155,9 @@ impl Chat {
         let hold = Arc::new(Hold::default());
         let asked = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::new(std::sync::OnceLock::<std::sync::Weak<Rig>>::new());
+        let wrote = Arc::new(AtomicBool::new(false));
         let (h, a, r) = (hold.clone(), asked.clone(), seen.clone());
+        let c = wrote.clone();
         let run = move |req: &TurnRequest, _: &mut dyn FnMut(&str)| {
             a.lock().unwrap().push(req.text.clone());
             if req.text.starts_with("[harness: owed]") {
@@ -158,7 +167,10 @@ impl Chat {
                 return TurnReply::Text(format!("echo: {}", req.text));
             }
             h.arrive_and_wait();
-            assert!(!req.cancel.has_steering(), "a hand-off skips no tool call");
+            // What she writes meanwhile does steer the turn, as it should.
+            let wrote = c.load(Ordering::Relaxed);
+            let skips = req.cancel.has_steering();
+            assert!(wrote || !skips, "a hand-off skips no tool call");
             let read = if reads {
                 req.cancel.take_steering()
             } else {
@@ -179,6 +191,7 @@ impl Chat {
             hold,
             asked,
             runner,
+            wrote,
         }
     }
 
@@ -204,6 +217,7 @@ impl Chat {
             hold: self.hold,
             asked,
             runner,
+            wrote: self.wrote,
         }
     }
 
@@ -1519,7 +1533,7 @@ fn a_restart_sends_a_hand_off_no_turn_said_and_wakes_the_agent_about_one_left_ou
             (store.join_turn("chat:chat-dm:k0", &journaled, now)).unwrap();
             let answer = SideEffectAttempt {
                 idempotency_key: "out:chat:chat-dm:k0:1",
-                action: "outbound",
+                action: ouro_sense_sdk::method::OUTBOUND,
                 digest: "d",
                 supports_idempotency: false,
                 can_reconcile: false,
@@ -1635,4 +1649,581 @@ fn the_same_text_goes_again_and_the_host_knows_it_went_before() {
         .unwrap();
     assert_eq!(rec.texts(), vec!["Thanks, that did it."; 3]);
     client.shutdown();
+}
+
+/// Alice's chat while `line` waits for its turn to end, and she writes `then` meanwhile. Returns
+/// what she got since "hi", and what went back to the session that wrote the line.
+fn waited(line: &Handed<'_>, trust: Trust, then: &[&str]) -> (Vec<String>, Vec<MovedOn>) {
+    let chat = Chat::running(false, Box::new(|_, _| TurnReply::Text("done".into())));
+    let relayed = chat.rig.host.relay("chat", "c1", line, trust);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    for (n, text) in then.iter().enumerate() {
+        let key = format!("later{n}");
+        chat.client.send_inbound(&dm(&key, text)).unwrap();
+        chat.wrote.store(true, Ordering::Relaxed);
+    }
+    chat.hold.release();
+    assert!(chat.rig.host.wait_idle(T));
+    assert_eq!(chat.rig.host.idle_counts(), (0, 0), "a slot was kept");
+    let journaled = format!("chat:chat-dm:{}", line.journal_key());
+    let settled = chat.rig.store.turn_attempt(&journaled).unwrap().unwrap();
+    assert_eq!(settled.status, TurnStatus::Completed);
+    // The sense comes back: nothing more goes out.
+    chat.client.shutdown();
+    let (client, rec) = connect(&chat.rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    assert!(chat.rig.host.wait_idle(T));
+    assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+    client.shutdown();
+    let back = chat.runner.moved_on.lock().unwrap().clone();
+    (chat.rec.texts().split_off(1), back)
+}
+
+/// The turn may not read the question, Alice answers it herself, and the question would have gone
+/// out after that. It goes back to its writer instead, who sees what she wrote only as Family.
+#[test]
+fn a_line_that_waited_while_they_wrote_goes_back_instead_of_out() {
+    let ask = "Which train are you on?";
+    let answer = "I'm on the 9:14";
+    let shown = vec![("alice".to_string(), answer.to_string())];
+    for (trust, since) in [(Trust::Friend, vec![]), (Trust::Family, shown)] {
+        let (got, back) = waited(&handed(ask, "h20"), trust, &[answer]);
+        assert!(got.contains(&"done".to_string()), "{got:?}");
+        assert!(!got.iter().any(|text| text.contains(ask)), "{got:?}");
+        assert_eq!(back, [(ask.to_string(), trust, since)]);
+    }
+}
+
+/// A long message counts like any other, and is given back whole.
+#[test]
+fn a_long_message_written_meanwhile_counts_too() {
+    let long = "It leaves at nine. ".repeat(2_000).trim().to_string();
+    let (got, back) = waited(&handed(LINK, "h26"), Trust::Family, &[&long]);
+    assert!(!got.iter().any(|text| text == LINK), "{got:?}");
+    let since = vec![("alice".to_string(), long)];
+    assert_eq!(back, [(LINK.to_string(), Trust::Family, since)]);
+}
+
+/// What a turn has already said can't be dropped any more.
+#[test]
+fn a_line_the_turn_has_said_is_not_dropped() {
+    let then: Then = Box::new(move |rig, _| {
+        writes(rig, LINK);
+        let id = handed(LINK, "h27").id();
+        let dropped = rig.host.drop_handed("chat-dm:c1", &id, "not needed");
+        assert!(dropped.unwrap_err().contains("went out already"));
+        TurnReply::Silent
+    });
+    let chat = Chat::running(true, then);
+    assert_eq!(relay(&chat.rig, LINK, "h27"), Relayed::Handed);
+    assert_eq!(chat.end(), [LINK]);
+}
+
+/// Nothing of it went out, and the sense knows: it is tried again as it is. A failure that says
+/// less has its writer woken instead, since it may have arrived.
+#[test]
+fn a_line_that_certainly_failed_goes_out_later() {
+    for certain in [true, false] {
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let then: Then = Box::new(|_, _| TurnReply::Silent);
+        let chat = Chat::on(clock.clone(), false, then);
+        assert_eq!(relay(&chat.rig, LINK, "h29"), Relayed::Handed);
+        let refused = RpcError::new(code::RETRYABLE, "offline");
+        let refused = if certain {
+            refused.nothing_sent()
+        } else {
+            refused
+        };
+        *chat.rec.refusal.lock().unwrap() = Some(refused);
+        chat.hold.release();
+        assert!(chat.rig.host.wait_idle(T));
+        let tries = || chat.rec.texts().iter().filter(|t| *t == LINK).count();
+        assert_eq!(tries(), 1);
+        *chat.rec.refusal.lock().unwrap() = None;
+        for _ in 0..5 {
+            clock.advance(60_000);
+            chat.rig.host.poll_outage_replays();
+            assert!(chat.rig.host.wait_idle(T));
+        }
+        assert_eq!(tries(), if certain { 2 } else { 1 });
+        let told = chat.runner.left_out.lock().unwrap().len();
+        assert_eq!(told, usize::from(!certain));
+        chat.client.shutdown();
+    }
+}
+
+/// A very long line may have arrived, and Alice wrote meanwhile. Its writer is never told that it
+/// wasn't sent.
+#[test]
+fn a_long_line_that_may_have_arrived_is_not_given_back_as_unsent() {
+    let long = "It leaves at nine. ".repeat(2_000).trim().to_string();
+    let words = long.clone();
+    let then: Then = Box::new(move |rig, _| {
+        // As when the daemon died while it was going out.
+        let lost = rig.host.send_proactive("chat", "c1", &words, "h31");
+        assert!(lost.is_err());
+        TurnReply::Silent
+    });
+    let chat = Chat::running(false, then);
+    *chat.rec.refusal.lock().unwrap() = Some(RpcError::new(code::UNCONFIRMED, "the line dropped"));
+    assert_eq!(relay(&chat.rig, &long, "h31"), Relayed::Handed);
+    let answer = dm("later", "I'm on the 9:14");
+    chat.client.send_inbound(&answer).unwrap();
+    chat.wrote.store(true, Ordering::Relaxed);
+    chat.hold.release();
+    assert!(chat.rig.host.wait_idle(T));
+    let own = chat.rig.store.get_side_effect("h31").unwrap().unwrap();
+    assert_eq!((own.status, own.attempts), (SideEffectStatus::Unknown, 1));
+    assert!(chat.runner.moved_on.lock().unwrap().is_empty());
+    let told = chat.runner.left_out.lock().unwrap().clone();
+    assert_eq!(told.len(), 1);
+    assert!(told[0].0 == long && told[0].2);
+    chat.client.shutdown();
+}
+
+/// iMessage refuses a direct send for good, because its caller hears of it. Nobody hears of a line
+/// that waited, so the host tries that one again.
+#[test]
+fn a_line_that_imessage_certainly_refused_goes_out_later() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let hold = Arc::new(Hold::default());
+    let h = hold.clone();
+    let runner = FnRunner::new(move |_, _| {
+        h.arrive_and_wait();
+        TurnReply::Silent
+    });
+    let rig = rig_on(clock.clone(), runner.clone(), |c| {
+        let transports = vec![TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Family,
+        }];
+        c.senses
+            .push(SenseBinding::new("imessage", "tok-im", transports, true));
+    });
+    let (client, rec) = connect(&rig.host, "imessage", "tok-im", text_caps());
+    assert!(client.wait_connected(T));
+    let asked = inbound("imessage", "c1", "dana-ext", "k1", "is it done?");
+    client.send_inbound(&asked).unwrap();
+    hold.wait_arrived();
+    let line = handed(LINK, "tool:send_message:cli:s1:0f");
+    let relayed = rig.host.relay("imessage", "c1", &line, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    let refused = RpcError::new(code::TERMINAL, "not connected").nothing_sent();
+    *rec.refusal.lock().unwrap() = Some(refused);
+    hold.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), [LINK]);
+
+    let direct = "tool:send_message:cli:s2:0f";
+    for _ in 0..2 {
+        let told = rig.host.send_proactive("imessage", "c1", "hello", direct);
+        assert!(told.unwrap_err().contains("refused"));
+    }
+    assert_eq!(rec.texts(), [LINK, "hello"], "a direct one is not retried");
+
+    *rec.refusal.lock().unwrap() = None;
+    for _ in 0..5 {
+        clock.advance(60_000);
+        rig.host.poll_outage_replays();
+        assert!(rig.host.wait_idle(T));
+    }
+    assert_eq!(rec.texts(), [LINK, "hello", LINK]);
+    assert!(runner.left_out.lock().unwrap().is_empty());
+    client.shutdown();
+}
+
+/// The sense refuses it every time. Its writer was told it goes out, so giving it up goes on record.
+#[test]
+fn a_line_that_is_given_up_goes_on_record() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let chat = Chat::on(clock.clone(), false, Box::new(|_, _| TurnReply::Silent));
+    assert_eq!(relay(&chat.rig, LINK, "h31"), Relayed::Handed);
+    let refused = RpcError::new(code::RETRYABLE, "offline").nothing_sent();
+    *chat.rec.refusal.lock().unwrap() = Some(refused);
+    chat.hold.release();
+    let host = &chat.rig.host;
+    assert!(host.wait_idle(T));
+    let given_up = || chat.runner.friction.lock().unwrap().clone();
+    for _ in 0..60 {
+        if !given_up().is_empty() {
+            break;
+        }
+        clock.advance(10 * 60_000);
+        host.poll_outage_replays();
+        assert!(host.wait_idle(T));
+    }
+    let on_record = given_up();
+    assert_eq!(on_record.len(), 1, "{on_record:?}");
+    assert!(on_record[0].symptom.contains("never went out"));
+    assert!(on_record[0].evidence.contains(LINK), "{on_record:?}");
+    assert!(
+        chat.runner.left_out.lock().unwrap().is_empty(),
+        "it is sure"
+    );
+    chat.client.shutdown();
+}
+
+/// A turn that can't use `drop_message` isn't told of it.
+#[test]
+fn only_a_turn_that_can_drop_a_line_is_told_how() {
+    let line = handed(LINK, "h28");
+    assert!(line.framed_for(Trust::Friend).contains("drop_message"));
+    let guest = line.framed_for(Trust::Acquaintance);
+    assert!(
+        !guest.contains("drop_message") && guest.ends_with(LINK),
+        "{guest}"
+    );
+}
+
+/// Nobody wrote, or only what says nothing: it goes out once, as it always did. So does what a
+/// turn that already had it back once sends, whoever writes.
+#[test]
+fn a_line_nobody_wrote_after_goes_out_once() {
+    let again = format!("tool:send_message:cli:{BACK_ONCE}ab12-s1:0f");
+    let judged = format!("scheduled:{LEFT_OUT_AGAIN}1");
+    let doubted = format!("scheduled:{IN_DOUBT_AGAIN}1");
+    let from_doubted = Handed {
+        from: &doubted,
+        ..handed(LINK, "h23")
+    };
+    let from_judged = Handed {
+        from: &judged,
+        ..handed(LINK, "h22")
+    };
+    let cases: [(Handed<'_>, &[&str]); 4] = [
+        (handed(LINK, "h21"), &[]),
+        (handed(LINK, &again), &["never mind"]),
+        (from_judged, &["never mind"]),
+        (from_doubted, &["never mind"]),
+    ];
+    for (line, then) in cases {
+        let (got, back) = waited(&line, Trust::Friend, then);
+        let times = got.iter().filter(|text| *text == LINK).count();
+        assert_eq!(times, 1, "{}: {got:?}", line.key);
+        assert!(back.is_empty(), "{}: {back:?}", line.key);
+    }
+}
+
+/// The daemon dies while a line that waited goes out. It is sent again once its sense is back,
+/// unless she has written since: then it may have arrived, and its writer hears so. The same goes
+/// for one left open while its sense stayed connected.
+#[test]
+fn a_restart_in_the_middle_of_a_send_never_sends_a_line_she_wrote_after() {
+    for (wrote, stayed) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (runner, _) = listening();
+        let rig = rig_with(runner.clone(), |_| {});
+        let connected = stayed.then(|| connect(&rig.host, "chat", "tok-chat", text_caps()));
+        if let Some((client, _)) = &connected {
+            assert!(client.wait_connected(T) && rig.host.wait_idle(T));
+        }
+        let line = handed(LINK, "h30");
+        let mut params = dm(&line.journal_key(), &line.framed());
+        params.transport_meta = json!({"relay": line.meta(Trust::Family)});
+        let journal = |params: &ouro_sense_sdk::InboundParams| {
+            let key = format!("chat:chat-dm:{}", params.idempotency_key);
+            let event = InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: &key,
+                payload: &json!({"sense_id": "chat", "key": key, "params": params, "bound_approval": null}),
+            };
+            rig.store.record_inbound(&event, 1).unwrap();
+            key
+        };
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        // Long past any wait for its receipt, and not too old to send again.
+        let sent_at = now - 5 * 60_000;
+        journal(&params);
+        let payload = json!({
+            "nonce": "n",
+            "seq": 1,
+            "idempotency_key": line.key,
+            "transport": "chat-dm",
+            "conversation_id": "c1",
+            "kind": "message",
+            "text": LINK,
+        });
+        let payload: ouro_sense_sdk::OutboundParams = serde_json::from_value(payload).unwrap();
+        let payload = serde_json::to_value(payload).unwrap();
+        let digest = Sha256::digest(canonical_json(&payload).as_bytes());
+        let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let send = SideEffectAttempt {
+            idempotency_key: line.key,
+            action: ouro_sense_sdk::method::OUTBOUND,
+            digest: &digest,
+            supports_idempotency: true,
+            can_reconcile: false,
+        };
+        (rig.store
+            .begin_side_effect_with_payload(&send, &payload, None, sent_at))
+        .unwrap();
+        if wrote {
+            let hers = journal(&dm("k9", "got it, thanks"));
+            rig.store.begin_turn(&hers, 3, now).unwrap();
+            rig.store.complete_turn(&hers).unwrap();
+        }
+        let (client, rec) =
+            connected.unwrap_or_else(|| connect(&rig.host, "chat", "tok-chat", text_caps()));
+        assert!(client.wait_connected(T));
+        let told = || runner.left_out.lock().unwrap().clone();
+        wait_for(&format!("wrote: {wrote}, stayed: {stayed}"), || {
+            if stayed {
+                rig.host.sweep_stuck_outbound();
+            }
+            let row = rig.store.get_side_effect(line.key).unwrap().unwrap();
+            row.status != SideEffectStatus::Attempted && (stayed || !wrote || !told().is_empty())
+        });
+        assert!(rig.host.wait_idle(T));
+        let sent: &[&str] = if wrote { &[] } else { &[LINK] };
+        assert_eq!(rec.texts(), sent);
+        let unsure: Vec<bool> = told().iter().map(|(_, _, unsure)| *unsure).collect();
+        // While its sense stays, the send that waits for the answer tells the writer, and here
+        // there is none.
+        if !(wrote && stayed) {
+            let expected = if wrote { vec![true] } else { vec![] };
+            assert_eq!(unsure, expected, "wrote: {wrote}, stayed: {stayed}");
+        }
+        client.shutdown();
+    }
+}
+
+/// The daemon dies before the hand-off is settled, and is away for hours or dies on every try.
+/// Nothing on record then says that a line didn't go out when it did, may have, or went back.
+#[test]
+fn a_long_outage_says_nothing_false_of_a_line() {
+    #[derive(Debug, PartialEq)]
+    enum Was {
+        Sent,
+        Unsure,
+        Back,
+    }
+    for was in [Was::Sent, Was::Unsure, Was::Back] {
+        for tries in [1, 3] {
+            let (runner, _) = listening();
+            let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+            let started = clock.now_ms();
+            let rig = rig_on(clock.clone(), runner.clone(), |_| {});
+            let line = handed(LINK, "h32");
+            let mut params = dm(&line.journal_key(), &line.framed());
+            params.transport_meta = json!({"relay": line.meta(Trust::Family)});
+            let key = format!("chat:chat-dm:{}", params.idempotency_key);
+            let event = InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: &key,
+                payload: &json!({"sense_id": "chat", "key": key, "params": params, "bound_approval": null}),
+            };
+            rig.store.record_inbound(&event, started).unwrap();
+            for again in 0..tries {
+                if again > 0 {
+                    rig.store.recover_incomplete(3).unwrap();
+                }
+                rig.store.begin_turn(&key, 3, started).unwrap();
+            }
+            if was == Was::Back {
+                let kept = json!({"sense": "chat", "conversation_id": "c1"});
+                (rig.store.record_held(&line.id(), HELD_BACK, &kept, started)).unwrap();
+                let task = format!("{MOVED_ON}{}", line.id());
+                let task = rig
+                    .store
+                    .wake_task(task, "t".into(), "p".into(), "family", started);
+                rig.store.create_scheduled_task(&task).unwrap();
+            }
+            if was != Was::Unsure {
+                let hers = dm("k9", "got it, thanks");
+                let hers_key = format!("chat:chat-dm:{}", hers.idempotency_key);
+                let event = InboundEvent {
+                    transport: "chat-dm",
+                    idempotency_key: &hers_key,
+                    payload: &json!({"sense_id": "chat", "key": hers_key, "params": hers, "bound_approval": null}),
+                };
+                rig.store.record_inbound(&event, started).unwrap();
+                rig.store.begin_turn(&hers_key, 3, started).unwrap();
+                rig.store.complete_turn(&hers_key).unwrap();
+            }
+            if was != Was::Back {
+                let send = SideEffectAttempt {
+                    idempotency_key: line.key,
+                    action: ouro_sense_sdk::method::OUTBOUND,
+                    digest: "d",
+                    supports_idempotency: false,
+                    can_reconcile: false,
+                };
+                let payload =
+                    json!({"transport": "chat-dm", "conversation_id": "c1", "text": LINK});
+                (rig.store
+                    .begin_side_effect_with_payload(&send, &payload, None, started))
+                .unwrap();
+            }
+            if was == Was::Sent {
+                let receipt = json!({"message_id": "m1"});
+                rig.store
+                    .record_receipt(line.key, &receipt, started)
+                    .unwrap();
+            }
+            clock.advance(5 * 60 * 60_000);
+            let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
+            assert!(client.wait_connected(T) && rig.host.wait_idle(T));
+            wait_for("the line to be settled", || {
+                let turn = rig.store.turn_attempt(&key).unwrap().unwrap();
+                matches!(turn.status, TurnStatus::Completed | TurnStatus::Abandoned)
+            });
+            assert!(rig.host.wait_idle(T));
+            let case = format!("{was:?}, {tries} tries");
+            assert!(!rec.texts().iter().any(|t| t == LINK), "{case}: sent again");
+            let back = runner.moved_on.lock().unwrap().len();
+            assert!(back == 0 || was == Was::Back, "{case}: it went back");
+            for note in runner.friction.lock().unwrap().iter() {
+                assert_eq!(was, Was::Unsure, "{case}: {note:?}");
+                assert!(note.symptom.contains("may not have arrived"), "{note:?}");
+            }
+            client.shutdown();
+        }
+    }
+}
+
+/// The same after a restart, and only what came after the line counts.
+#[test]
+fn a_restart_sends_back_only_a_line_they_wrote_after() {
+    let cases: [(&str, serde_json::Value, &str, Option<&str>); 6] = [
+        (
+            "k9",
+            json!({"kind": "text", "text": "got it, thanks"}),
+            "after",
+            Some("got it, thanks"),
+        ),
+        (
+            "k9",
+            json!({"kind": "text", "text": "got it, thanks"}),
+            "before",
+            None,
+        ),
+        (
+            "k9",
+            json!({"kind": "reaction", "name": "like", "target_external_id": "m1"}),
+            "after",
+            None,
+        ),
+        // The host journals these itself: they are no new word from her.
+        (
+            "back:chat:chat-dm:k0",
+            json!({"kind": "text", "text": "hi"}),
+            "after",
+            None,
+        ),
+        (
+            "owed:chat:chat-dm:k0",
+            json!({"kind": "text", "text": "hi"}),
+            "after",
+            None,
+        ),
+        (
+            "k9",
+            json!({"kind": "text", "text": "resume"}),
+            "after",
+            None,
+        ),
+    ];
+    for (n, (key, block, when, back)) in cases.into_iter().enumerate() {
+        let (runner, _) = listening();
+        let rig = rig_with(runner.clone(), |_| {});
+        let line = handed(LINK, "h23");
+        let mut params = dm(&line.journal_key(), &line.framed());
+        params.transport_meta = json!({"relay": line.meta(Trust::Family)});
+        let journaled = format!("chat:chat-dm:{}", line.journal_key());
+        let mut hers = serde_json::to_value(dm(key, "x")).unwrap();
+        hers["content_blocks"] = json!([block]);
+        let mut rows = [
+            (journaled, serde_json::to_value(params).unwrap()),
+            (key.to_string(), hers),
+        ];
+        if when == "before" {
+            rows.reverse();
+        }
+        for (key, params) in &rows {
+            let event = InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: key,
+                payload: &json!({"sense_id": "chat", "key": key, "params": params, "bound_approval": null}),
+            };
+            rig.store.record_inbound(&event, 1).unwrap();
+        }
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        // Hers was answered, so only the line is left to settle.
+        rig.store.begin_turn(key, 3, now).unwrap();
+        rig.store.complete_turn(key).unwrap();
+        let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
+        assert!(client.wait_connected(T));
+        let returned = || runner.moved_on.lock().unwrap().clone();
+        wait_for("the line to be settled", || {
+            !rec.texts().is_empty() || !returned().is_empty()
+        });
+        assert!(rig.host.wait_idle(T));
+        let since = |text: &str| vec![("alice".to_string(), text.to_string())];
+        let expected: Vec<MovedOn> = (back.iter())
+            .map(|text| (LINK.to_string(), Trust::Family, since(text)))
+            .collect();
+        assert_eq!(returned(), expected, "case {n}");
+        let sent: &[&str] = if back.is_some() { &[] } else { &[LINK] };
+        assert_eq!(rec.texts(), sent, "case {n}");
+        client.shutdown();
+    }
+}
+
+/// A line that can't be given back yet stays, and is given back later.
+#[test]
+fn a_line_that_cant_go_back_yet_is_tried_again() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let chat = Chat::on(
+        clock.clone(),
+        false,
+        Box::new(|_, _| TurnReply::Text("done".into())),
+    );
+    chat.runner
+        .cant_wake
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let line = handed(LINK, "h7");
+    let relayed = chat.rig.host.relay("chat", "c1", &line, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    chat.client.send_inbound(&dm("k3", "found it")).unwrap();
+    chat.hold.release();
+    assert!(chat.rig.host.wait_idle(T));
+    assert!(chat.runner.moved_on.lock().unwrap().is_empty());
+    chat.runner
+        .cant_wake
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    wait_for("the line to go back", || {
+        clock.advance(60_000);
+        chat.rig.host.poll_outage_replays();
+        assert!(chat.rig.host.wait_idle(T));
+        !chat.runner.moved_on.lock().unwrap().is_empty()
+    });
+    assert!(!chat.rec.texts().contains(&LINK.to_string()));
+    chat.client.shutdown();
+}
+
+/// The chat's turn can end a line it has read, for good, and no other.
+#[test]
+fn a_turn_drops_only_a_line_it_has_read() {
+    for reads in [true, false] {
+        let then: Then = Box::new(move |rig, _| {
+            let id = handed(LINK, "h24").id();
+            let dropped = |session: &str, id: &str| rig.host.drop_handed(session, id, "she has it");
+            assert!(dropped("chat-dm:elsewhere", &id).is_err());
+            assert!(dropped("chat-dm:c1", "nothing").is_err());
+            let dropped = dropped("chat-dm:c1", &id);
+            assert_eq!(dropped.is_ok(), reads, "{dropped:?}");
+            TurnReply::Silent
+        });
+        let chat = Chat::running(reads, then);
+        assert_eq!(relay(&chat.rig, LINK, "h24"), Relayed::Handed);
+        let (rig, runner) = (chat.rig.clone(), chat.runner.clone());
+        let sent: &[&str] = if reads { &[] } else { &[LINK] };
+        assert_eq!(chat.end(), sent);
+        let end = rig.store.held(&handed(LINK, "h24").id(), HELD_END).unwrap();
+        assert_eq!(end.is_some(), reads, "{end:?}");
+        assert!(runner.left_out.lock().unwrap().is_empty());
+        // Nobody told its writer, as when the daemon dies first: that goes on record, once.
+        let friction = runner.friction.lock().unwrap();
+        assert_eq!(friction.len(), usize::from(reads), "{friction:?}");
+        assert!(friction.iter().all(|note| note.evidence.contains(LINK)));
+    }
 }

@@ -24,6 +24,7 @@
 
 use crate::Daemon;
 use crate::canonical_session;
+use crate::hands::held::MOVED_ON;
 use crate::hands::messages;
 use crate::heart::asks;
 use crate::heart::git::{address, git_in, run_until};
@@ -52,10 +53,10 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 mod calls;
-pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) mod cancels;
 pub(crate) mod loss;
+pub(crate) use calls::{FOR_ANOTHER, KIND_CALLS, at_home};
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 mod takeover;
@@ -1163,6 +1164,8 @@ impl Copies {
         );
         // A watch or a handed-off job is told of only by its own machine.
         tasks.retain(|t| !paused_here(t) && !crate::heart::hand_off::stays(store, &t.id));
+        // Only the machine that held a message knows what was sent for it.
+        tasks.retain(|t| !t.id.starts_with(MOVED_ON));
         // Until the task is settled, how its run ended is not the last word on it.
         for t in tasks.iter().filter(|t| t.status == "running") {
             let mut runs = turns.iter_mut();

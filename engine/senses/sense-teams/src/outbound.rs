@@ -238,6 +238,23 @@ impl TeamsHandler {
         }
     }
 
+    /// `err`, which refuses the message `key`, saying so when no try at it has posted anything.
+    fn refused(&self, key: &str, err: RpcError) -> RpcError {
+        match self.nothing_posted(key) {
+            true => err.nothing_sent(),
+            false => err,
+        }
+    }
+
+    /// Whether Teams certainly has no part of the message `key`.
+    fn nothing_posted(&self, key: &str) -> bool {
+        match lock(&self.ledger).delivery(key) {
+            None => true,
+            Some(Delivery::Partial(ids)) => ids.is_empty(),
+            Some(_) => false,
+        }
+    }
+
     fn posted(&self, key: &str) -> Vec<String> {
         match lock(&self.ledger).delivery(key) {
             Some(Delivery::Partial(ids) | Delivery::Sending(ids)) => ids.clone(),
@@ -268,7 +285,8 @@ impl TeamsHandler {
         let text = with_attachment_note(body, &p.attachments);
         let parts = self.render(&text);
         if ui.is_none() && parts.iter().all(|t| t.trim().is_empty()) {
-            return Err(RpcError::new(code::TERMINAL, "message has no text"));
+            let err = RpcError::new(code::TERMINAL, "message has no text");
+            return Err(self.refused(&p.idempotency_key, err));
         }
         let receipt = self.post_parts(p, conv, &parts, ui)?;
         self.stop_typing(&p.conversation_id);
@@ -294,6 +312,7 @@ impl TeamsHandler {
         let key = p.idempotency_key.as_str();
         let card_at = |i: usize| ui.filter(|_| i + 1 == parts.len());
         let mut ids = self.posted(key);
+        let nothing_before = self.nothing_posted(key);
         let in_doubt = matches!(lock(&self.ledger).delivery(key), Some(Delivery::Sending(_)));
         if in_doubt && card_at(ids.len()).is_none() {
             return Err(unconfirmed());
@@ -318,10 +337,18 @@ impl TeamsHandler {
                 Ok(id) => ids.push(id),
                 Err(err) if err.code == code::UNCONFIRMED && card.is_none() => return Err(err),
                 Err(mut err) => {
-                    if err.code == code::UNCONFIRMED {
+                    let unsure = err.code == code::UNCONFIRMED;
+                    if unsure {
                         err.code = code::RETRYABLE;
                     }
-                    self.store(key, Delivery::Partial(ids));
+                    // A card that may be there leaves its `Sending` record, so that no later
+                    // refusal says nothing was sent.
+                    if !ids.is_empty() || (nothing_before && !unsure) {
+                        if ids.is_empty() {
+                            err = err.nothing_sent();
+                        }
+                        self.store(key, Delivery::Partial(ids));
+                    }
                     return Err(err);
                 }
             }
@@ -796,13 +823,15 @@ impl SenseHandler for TeamsHandler {
             return Ok(r);
         }
         let conv = self.hub.conversation(&p.conversation_id).ok_or_else(|| {
-            RpcError::new(
+            let err = RpcError::new(
                 code::TERMINAL,
                 "no known service url for this conversation; the user must message first",
-            )
+            );
+            self.refused(&p.idempotency_key, err)
         })?;
         if p.kind == OutboundKind::Message && self.hub.is_paused() {
-            return Err(RpcError::paused("sense is paused"));
+            let err = RpcError::paused("sense is paused");
+            return Err(self.refused(&p.idempotency_key, err));
         }
         match p.kind {
             OutboundKind::Message => self.send_message(&p, &conv),

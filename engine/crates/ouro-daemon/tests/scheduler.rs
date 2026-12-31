@@ -475,6 +475,7 @@ fn inner_lane_falls_back_to_outward_when_inner_is_unconfigured() {
             trust: Some("family".into()),
             machine_id: None,
             peer_warnings: Default::default(),
+            run_in: None,
         })
         .unwrap();
 
@@ -523,6 +524,7 @@ fn paused_flag_suppresses_all_runs_until_unpaused() {
             trust: Some("family".into()),
             machine_id: None,
             peer_warnings: Default::default(),
+            run_in: None,
         })
         .unwrap();
 
@@ -569,6 +571,7 @@ fn due_task(id: &str, at: u64, one_shot: bool) -> ScheduledTask {
         trust: Some("friend".into()),
         machine_id: None,
         peer_warnings: Default::default(),
+        run_in: None,
     }
 }
 
@@ -818,6 +821,7 @@ fn a_recurring_task_runs_while_the_chat_that_made_it_is_busy_and_only_its_own_se
             trust: Some("family".into()),
             machine_id: None,
             peer_warnings: Default::default(),
+            run_in: None,
         })
         .unwrap();
 
@@ -1617,6 +1621,7 @@ fn control_server_autostarts_background_scheduler_and_stops_cleanly_on_drop() {
             trust: Some("family".into()),
             machine_id: None,
             peer_warnings: Default::default(),
+            run_in: None,
         })
         .unwrap();
 
@@ -1720,6 +1725,7 @@ fn a_scheduled_task_into_a_chat_sees_the_recent_exchange_there() {
                 trust: Some("family".into()),
                 machine_id: None,
                 peer_warnings: Default::default(),
+                run_in: None,
             })
             .unwrap();
     }
