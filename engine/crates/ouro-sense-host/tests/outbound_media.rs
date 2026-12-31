@@ -240,6 +240,14 @@ fn a_sense_that_cannot_upload_refuses_files_before_journaling() {
     );
     assert!(w.sense.outbound.lock().unwrap().is_empty());
     assert!(w.rig.store.get_side_effect("k-noupload").unwrap().is_none());
+    let events = w
+        .rig
+        .store
+        .flight_events(&ouro_arc::day_from_ms(ouro_sense_sdk::now_ms()))
+        .unwrap();
+    assert!(events.iter().any(|e| e["event"] == "side_effect.failed"
+        && e["idempotency_key"] == "k-noupload"
+        && e["reason"] == err));
 }
 
 #[test]

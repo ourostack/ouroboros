@@ -901,7 +901,7 @@ fn matching_lines(
         None => 0,
     };
     let mut lines = Vec::new();
-    for line in String::from_utf8_lossy(&buf[..whole]).lines() {
+    for line in ouro_core::console::read_lossy(&buf[..whole]).lines() {
         // An event the relay got before the monitor was set, or after it expired, is no news to
         // it, however late it reaches this machine. (A log line's time has whole seconds.)
         let (said, news) = match event_monitor_set_ms {
@@ -1294,6 +1294,7 @@ pub(crate) fn live_on_board(
 /// Only the prompt of a task that can still do the work can speak for a step.
 pub(crate) fn assigned_steps(task: &ScheduledTask) -> impl Iterator<Item = &str> {
     let live = !crate::heart::scheduler::will_run_as_guest(task)
+        && !super::hand_off::is_news_of_one(&task.id)
         && (task.status != "active" || task.next_run_ms.is_some());
     obligations::step_refs(&task.prompt).filter(move |_| live)
 }

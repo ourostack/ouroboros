@@ -1,5 +1,4 @@
 import * as path from "path"
-import { FileFriendStore } from "@ouro.bot/friends"
 import { getAgentRoot } from "../identity"
 import { appendReplayNotice, isReplayWindowOpen } from "../../a2a/replay-harness"
 import { FileOutboxStore } from "../../a2a/outbox-store"
@@ -39,6 +38,7 @@ export function createA2AAwaitOwnerDeliverer(agentName: string, notifyOwner: Not
       return { status: "blocked", detail: "A2A await follow-up is missing a valid delivery id" }
     }
     try {
+      const { FileFriendStore } = await import("@ouro.bot/friends")
       const peer = await new FileFriendStore(path.join(getAgentRoot(agentName), "friends")).get(request.friendId)
       const agentRoot = getAgentRoot(agentName)
       const from = peer?.name ?? "a connected agent"

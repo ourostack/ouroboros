@@ -100,6 +100,20 @@ fn parse_when(key: &str, raw: &str, end_of_day: bool) -> Result<u64, String> {
     })
 }
 
+/// `due` in `tz` as UTC milliseconds. A date alone is due at the end of that day there; a time that
+/// carries its own offset keeps it.
+fn due_in_zone(tz: &jiff::tz::TimeZone, raw: &str, now_ms: u64) -> Result<u64, String> {
+    if let Ok(ms) = parse_iso8601_utc_ms(raw) {
+        return Ok(ms);
+    }
+    match jiff::fmt::temporal::Pieces::parse(raw) {
+        Ok(p) if p.time().is_none() && p.time_zone_annotation().is_none() => {
+            crate::local_time::end_of_day_ms(tz, p.date())
+        }
+        _ => crate::local_time::local_time_ms(tz, "due", raw, now_ms),
+    }
+}
+
 fn normalize_status(raw: &str) -> String {
     raw.trim().to_lowercase().replace([' ', '-'], "_")
 }
@@ -487,11 +501,25 @@ impl MemoryTools {
         }
         let now_ms = self.clock.now_ms();
         let now = format_iso8601_utc(now_ms);
+        let zone = optional_str(input, "time_zone")?
+            .map(|name| {
+                crate::local_time::zone_named(Some(&self.bundle_root), name).map_err(|e| {
+                    match roster.resolve_reference(name) {
+                        Ok(_) => e,
+                        Err(why) => format!("{e}: {why}"),
+                    }
+                })
+            })
+            .transpose()?;
         let due = match optional_str(input, "due")? {
-            Some(raw) => {
-                parse_when("due", raw, false)?;
-                Some(raw.trim().to_string())
-            }
+            Some(raw) => Some(match &zone {
+                Some((tz, _)) => format_iso8601_utc(due_in_zone(tz, raw, now_ms)?),
+                None => {
+                    parse_when("due", raw, false)
+                        .map_err(|e| format!("{e}; for a local time, add `time_zone`"))?;
+                    raw.to_string()
+                }
+            }),
             None if words.is_some() => None,
             None => Some(format_iso8601_utc(
                 now_ms + crate::heart::obligations::DEFAULT_DUE_MS,
@@ -530,6 +558,8 @@ impl MemoryTools {
             "createdAt": now,
             "updatedAt": now,
             "dueAt": due,
+            // The board shows the day it is due there, which can be another day in UTC.
+            "dueZone": zone.as_ref().filter(|_| due.is_some()).and_then(|(tz, _)| tz.iana_name()),
             "keptBy": kept_by,
         });
         let named = self.name_parts(&id, &mut body, true)?;
@@ -555,6 +585,10 @@ impl MemoryTools {
                 "nothing yet, so it is on every turn's now board until I `link` the card or task doing it or `close` it"
             ),
         });
+        if let (Some((tz, whose)), Some(due)) = (&zone, &due) {
+            let due_ms = parse_when("due", due, false)?;
+            payload["due_local"] = json!(crate::local_time::local_label(tz, due_ms, whose));
+        }
         self.card_updates(&mut payload, &body, &named);
         Ok(self.redacted_json(&payload))
     }
@@ -1370,7 +1404,8 @@ impl ToolExecutor for MemoryTools {
                         "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in order. A few words each, or the exact id of a row that is already on the card in `kept_by`, e.g. [\"book-boat\", \"tell Sam\"]. Each one in words gets its own row there; the reply has the `card_updates` that add them. To show who has a step, put `Promise-Step: id#number` on its own line in the session brief or task/watch prompt."},
                         "step_number": {"type": "integer", "minimum": 1, "description": "For `step` or `link`: its original number, starting at 1, not its place among the steps left. For `step`, give the promise `id` and a `note` saying what was done."},
                         "step": {"type": "string", "description": "For `step` or `link`, instead of `step_number`: the exact words of a step with a unique name."},
-                        "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`)."},
+                        "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`). With `time_zone`, their local time: `2026-12-21T12:00`, or `12:00` or `9am` (next occurrence). A date alone is then the end of that day."},
+                        "time_zone": {"type": "string", "description": "For `open`: read `due` as local time here: an IANA zone (`Europe/London`) or a friend's id or name for their time. The reply gives the deadline back in it as `due_local`."},
                         "kept_by": {"type": "string", "description": "For `open` or `link`: a desk card's `track/slug` or a one-time scheduled task's id. To `link` one step, give `step_number` and track/slug#row. A task that sends to their chat closes the promise on delivery. One that only wakes you doesn't: tell them, then `close` it. While a row waits, end its Evidence with a sentence that says for what, and the now board says when it has happened: `waits for owner/repo#12` (closed, merged or not), `waits for owner/repo#12 to merge`, `waits for owner/repo#12 to be released in v2-*` (the pull request, and how its releases' tags start) or `waits for 2027-01-04`."},
                         "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "told": {"type": "string", "description": "For `close` as `kept`, and the last `step`: the id of the message that told them, or `not needed`. Without it the promise still closes, and the now board shows it as done, not told."},

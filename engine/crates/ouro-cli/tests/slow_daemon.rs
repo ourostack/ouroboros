@@ -50,6 +50,10 @@ fn ask_after(answers: usize, command: &[&str]) -> (i32, Value, Duration) {
 
 /// `answers` for a daemon that answers about its health and cuts off everything else.
 const ONLY_HEALTH: usize = usize::MAX;
+/// For one that answers about its health and its senses, and cuts off the rest.
+const NO_STATUS: usize = usize::MAX - 1;
+/// For one that answers about those, and that anything else failed.
+const STATUS_FAILS: usize = usize::MAX - 2;
 
 /// The same, with `before` done to the bundle ahead of the command and `after` once it's over.
 fn ask_with<T>(
@@ -69,13 +73,17 @@ fn ask_with<T>(
                 let (mut asked, _) = answering.accept().unwrap();
                 let mut request = [0; 4096];
                 let read = asked.read(&mut request).unwrap();
-                if answers == ONLY_HEALTH
-                    && !String::from_utf8_lossy(&request[..read]).contains("health")
-                {
-                    continue;
-                }
+                let request = String::from_utf8_lossy(&request[..read]);
+                let health = request.contains("/v1/health");
+                let known = health || request.contains("/v1/senses");
+                let code = match answers {
+                    ONLY_HEALTH if !health => continue,
+                    NO_STATUS if !known => continue,
+                    STATUS_FAILS if !known => "500 Internal Server Error",
+                    _ => "200 OK",
+                };
                 asked
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                    .write_all(format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}").as_bytes())
                     .unwrap();
             }
             // The next is cut off. Any after it wait, unanswered.
@@ -409,4 +417,39 @@ fn a_refusal_is_printed_before_it_is_counted() {
         assert!(printed);
         assert!(silent.accept().is_ok(), "the daemon was told: {refused:?}");
     }
+}
+
+/// What doctor says, with Teams on, of a daemon that answers as `answers` says.
+fn doctor(answers: usize) -> Value {
+    let teams_on = |root: &Path| {
+        let path = root.join("agent.json");
+        let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        agent["senses"] = json!({"teams": {"enabled": true}});
+        std::fs::write(path, agent.to_string()).unwrap();
+    };
+    ask_with(answers, &["doctor"], teams_on, |_, ()| ()).1["data"].take()
+}
+
+#[test]
+fn doctor_names_no_update_or_restart_for_a_daemon_that_is_only_slow() {
+    for answers in [ONLY_HEALTH, NO_STATUS] {
+        let build = doctor(answers)["build"].take();
+        assert_eq!(build["ok"], true, "{build}");
+        assert_eq!(build["unread"], true, "{build}");
+        assert!(build["fix"].is_null(), "{build}");
+        let says = build["says"].as_str().unwrap();
+        assert!(says.contains("is running (pid"), "{says}");
+    }
+    // Still red, so one that hangs is seen, and it doesn't say the daemon stopped.
+    let teams = doctor(ONLY_HEALTH)["senses"][0].take();
+    assert_eq!(teams["ok"], false, "{teams}");
+    assert_eq!(teams["code"], "daemon_not_answering", "{teams}");
+}
+
+#[test]
+fn doctor_still_names_the_update_when_the_daemon_answered_that_its_status_failed() {
+    let build = doctor(STATUS_FAILS)["build"].take();
+    assert_eq!(build["ok"], false, "{build}");
+    assert_eq!(build["installed_verified"], false, "{build}");
+    assert!(build["fix"].as_str().unwrap().contains("update"), "{build}");
 }

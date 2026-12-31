@@ -2461,7 +2461,7 @@ impl ToolExecutor for DaemonTools {
                         "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file. Before you say something they asked for is ready, read what they asked where they said it and open the finished thing as they will. Where the two differ, fix it, or say so plainly here."},
                         "attachments": {
                             "type": "array",
-                            "description": "Any file by absolute path (Family trust), up to 25 MiB each. A2A takes up to 10 files totaling 512 KiB with the caption. Older peers get just the text; check `attachment_error`.",
+                            "description": "Any file by absolute path (Family trust), up to 25 MiB each. Teams takes only pictures. A2A takes up to 10 files totaling 512 KiB with the caption. Older peers get just the text; check `attachment_error`.",
                             "items": {
                                 "type": "object",
                                 "required": ["path"],

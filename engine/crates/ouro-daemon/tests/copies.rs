@@ -638,21 +638,26 @@ fn total(copies: &[&Copy], what: &str) -> usize {
 }
 
 fn check_peer(copy: &Copy, areas: &[&str]) {
+    let lines = areas
+        .iter()
+        .map(|area| json!({"area":area, "ok":false, "says":"down for 3 h", "problem":"offline"}))
+        .collect();
+    check_peer_lines(copy, lines);
+}
+
+fn check_peer_lines(copy: &Copy, lines: Vec<Value>) {
     let dir = copy.daemon.bundle().root().join("state/senses/a2a");
     std::fs::create_dir_all(&dir).unwrap();
     let peer = json!({"name":"A Friendly Alias", "did":"did:example:other", "url":"http://box"});
     std::fs::write(dir.join("peers.json"), json!([peer]).to_string()).unwrap();
     let card = json!({"name":"other", "metadata":{"ouro":{"machine":"box"}}});
-    let lines = areas
-        .iter()
-        .map(|area| json!({"area":area, "ok":false, "says":"down for 3 h", "problem":"offline"}));
     peers::check(
         &copy.daemon,
         &|_| Ok(card.clone()),
         &|_, _| None,
         &|_| Some(String::new()),
         &|_| false,
-        &|_, _| Ok(lines.clone().collect()),
+        &|_, _| Ok(lines.clone()),
     )
     .unwrap();
 }
@@ -720,6 +725,65 @@ fn peer_warning_from_fleet_counts_only_the_finished_turn_in_a_readable_note() {
         let tasks = b.store.list_scheduled_tasks().unwrap();
         assert_eq!(tasks.len(), wakes, "outcome={outcome}, readable={readable}");
     }
+}
+
+#[test]
+fn a_fleet_gap_completion_is_shared_without_losing_new_gaps_or_other_reminders() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let problem = format!("missed relayed events at {T0}-1");
+    let key = "doctor-gap:0123456789abcdef";
+    let said = json!({(format!("other events: {problem}")): {
+        "says":"other events: first gap", "at_ms":T0, "probe":true, "peer_turn":key,
+        "pending":true, "inbound_key":key, "message":"first gap"
+    }});
+    std::fs::write(
+        peers::doctor_said(a.daemon.bundle().root()),
+        said.to_string(),
+    )
+    .unwrap();
+    let mut request = TurnRequest::new("mcp:local:doctor", "first gap");
+    request.transport = Some("mcp".into());
+    request.inbound_key = Some(key.into());
+    assert_eq!(
+        a.daemon.run_turn(&request, &SyntheticModel).unwrap().status,
+        "completed"
+    );
+    a.copies.beat();
+    w.clock.advance(MINUTE);
+    b.copies.beat();
+    assert!(
+        peers::heard_warnings(b.daemon.bundle().root(), w.clock.now_ms())
+            .contains_key(&peers::warning_id("other", &format!("events: {problem}")))
+    );
+    let gap = |problem: &str, says: &str| json!({"area":"events","ok":false,"problem":problem,"says":says});
+    let mail = json!({"area":"mail","ok":false,"problem":"offline","says":"mail is down"});
+    let first = vec![gap(&problem, "first gap"), mail.clone()];
+    check_peer_lines(&b, first.clone());
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("first gap"), 0);
+    assert_eq!(b.asked("mail is down"), 1);
+    w.clock.advance(peers::SAY_AGAIN.as_millis() as u64);
+    check_peer_lines(&b, first);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("first gap"), 0);
+    assert_eq!(b.asked("mail is down"), 2);
+    w.clock.advance(peers::READ_EVERY.as_millis() as u64);
+    let next = format!("missed relayed events at {}-2", w.clock.now_ms());
+    check_peer_lines(&b, vec![gap(&next, "second gap"), mail]);
+    let task = b
+        .store
+        .list_scheduled_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|task| task.enabled && task.prompt.contains("second gap"))
+        .unwrap();
+    assert!(task.id.starts_with("doctor-gap-"));
+    assert!(task.peer_warnings.is_some());
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("first gap"), 0);
+    assert_eq!(b.asked("second gap"), 1);
+    assert_eq!(b.asked("mail is down"), 2);
 }
 
 #[test]
@@ -985,6 +1049,57 @@ fn a_job_handed_off_keeps_its_place() {
         let before = place(copy, "from-before");
         assert_eq!(before, ouro_arc::Source::default(), "{}", copy.machine);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copied_database_leaves_what_a_job_waits_for_to_its_machine() {
+    let w = World::new();
+    let first = w.start("mini");
+    w.pass(MINUTE, &[&first]);
+    let job = json!({
+        "title": "Ship it", "job": "Merge it once CI is green.", "done_when": "It is merged.",
+    });
+    let made = tool_on(&first, "hand_off", job).unwrap();
+    let id = made["handed_off"][0].as_str().unwrap();
+    let due = w.clock.now_ms() + 10 * MINUTE;
+    let (name, words) = ("look".to_string(), "See whether CI is green.".to_string());
+    let mut task = (first.store).wake_task(name.clone(), name, words, "family", due);
+    task.created_by_session = Some(format!("scheduled:{id}"));
+    first.store.create_scheduled_task(&task).unwrap();
+    let to = w.root("studio").join("state/ouro.db");
+    let live = ouro_arc::bundle_db_path(&w.root("mini"));
+    let db = rusqlite::Connection::open(live).unwrap();
+    db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+    let copy = w.start("studio");
+    w.pass(20 * MINUTE, &[&copy, &first]);
+    assert_eq!(copy.asked("See whether CI is green."), 0);
+    assert!(first.asked("See whether CI is green.") > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_handed_off_job_waits_for_stays_on_its_machine() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let job = json!({
+        "title": "Ship it", "job": "Merge it once CI is green.", "done_when": "It is merged.",
+    });
+    let made = tool_on(&a, "hand_off", job).unwrap();
+    let id = made["handed_off"][0].as_str().unwrap();
+    let due = T0 + 90 * MINUTE;
+    let mut task = (a.store).wake_task("look".into(), "look".into(), "Look.".into(), "family", due);
+    task.created_by_session = Some(format!("scheduled:{id}"));
+    a.store.create_scheduled_task(&task).unwrap();
+    a.remind("oven", due);
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let copied = |id: &str| b.store.get_scheduled_task(id).unwrap().is_some();
+    assert!(copied("oven"), "an ordinary task is shared");
+    assert!(
+        !copied("look"),
+        "only the job's machine knows whom it wakes"
+    );
 }
 
 #[cfg(unix)]
@@ -3151,6 +3266,77 @@ mod machine_loss {
         assert!(old.store.machine_losses().unwrap().is_empty());
     }
 
+    /// Doctor's findings about machines it waits for, as `(message, repair)`.
+    fn waited_for(copy: &Copy) -> Vec<(String, String)> {
+        let doctor = copy.daemon.doctor();
+        let found = doctor["diagnostics"].as_array().unwrap().iter();
+        found
+            .filter(|d| d["code"] == "waiting_for_machine")
+            .map(|d| {
+                let text = |key: &str| d[key].as_str().unwrap().to_string();
+                (text("message"), text("repair"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_expired_watch_on_a_silent_machine_is_named_only_for_its_cut_off_turn() {
+        // Known from the copied database, and from the other machine's note alone.
+        for copied in [true, false] {
+            let w = World::new();
+            let old = w.start("mini");
+            if !copied {
+                w.copy_database();
+            }
+            watch(&old, "expired", T0);
+            watch(&old, "cut-off", T0);
+            watch(&old, "live", T0 + 30 * MINUTE);
+            old.copies.beat();
+            w.clock.advance(35 * MINUTE);
+            cut_off_in(
+                &old.store,
+                "scheduled:cut-off",
+                "scheduled:cut-off:1",
+                w.clock.now_ms(),
+            );
+            old.copies.beat();
+            if copied {
+                w.copy_database();
+            }
+            let new = w.start("studio");
+            w.clock.advance(20 * MINUTE);
+            new.copies.beat();
+            let before = waited_for(&new);
+            assert_eq!(before.len(), 1, "{before:?}");
+            assert!(before[0].0.contains("`expired`"), "{before:?}");
+
+            w.clock.advance(10 * MINUTE);
+            new.copies.beat();
+            let after = waited_for(&new);
+            assert_eq!(after.len(), 1, "{after:?}");
+            let (message, repair) = &after[0];
+            assert!(!message.contains("`expired`"), "{message}");
+            assert!(message.contains("watch `live`"), "{message}");
+            if copied {
+                assert!(message.contains("turn `scheduled:cut-off:1`"), "{message}");
+            }
+            assert!(repair.contains("`cancel_scheduled_task`"), "{repair}");
+            assert!(repair.contains("`declare_machine_lost`"), "{repair}");
+
+            // Once the last has expired too, only the turn is left to name.
+            w.clock.advance(30 * MINUTE);
+            new.copies.beat();
+            let last = waited_for(&new);
+            assert!(!format!("{last:?}").contains("`live`"), "{last:?}");
+            if copied {
+                assert!(last[0].0.contains("scheduled:cut-off:1"), "{last:?}");
+            }
+
+            let ended = declare(&new, "mini", Trust::Family).unwrap();
+            assert_eq!(ended["ended_watches"]["live"]["what"], "report live");
+        }
+    }
+
     #[test]
     fn only_family_can_end_earlier_watches_and_a_second_loss_covers_new_work() {
         let w = World::new();
@@ -5221,6 +5407,63 @@ fn a_handed_reminder_withdrawn_before_dispatch_reports_loss_even_after_a_crash()
 }
 
 #[test]
+fn a_refusal_before_handoff_on_another_copy_releases_the_words_only_when_nothing_went() {
+    struct RefuseOnce(AtomicBool);
+    impl SenseHandler for RefuseOnce {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            if self.0.swap(false, SeqCst) {
+                let mut error = RpcError::new(code::RETRYABLE, "helper offline");
+                error.data = Some(json!({"nothing_sent":true}));
+                return Err(error);
+            }
+            Ok(DeliveryReceipt {
+                external_message_id: "accepted".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let w = World::new();
+    let (mut first, mut second) = (w.start("mini"), w.start("studio"));
+    w.takes_teams_for_imessage(&mut first);
+    w.takes_teams_for_imessage(&mut second);
+    first.sense = w.connect_as(
+        "imessage",
+        &first,
+        Capabilities::default(),
+        Arc::new(RefuseOnce(true.into())),
+    );
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let send = |key: &'static str| {
+        let copies = second.copies.clone();
+        until_sent(
+            &w,
+            &up,
+            std::thread::spawn(move || {
+                copies.send_through_another(
+                    For::SendMessage,
+                    "cli:here",
+                    Trust::Family,
+                    key,
+                    &json!({"sense":"imessage","conversation_id":"room","text":"ready"}),
+                    &[],
+                    &CancelToken::new(),
+                )
+            }),
+        )
+    };
+    let failed = send("first").unwrap_err();
+    assert!(
+        failed.never_sent && failed.why.contains("helper offline"),
+        "{failed:?}"
+    );
+    assert!(!failed.why.contains("may have gone out"), "{failed:?}");
+    let receipt: Value = serde_json::from_str(&send("second").unwrap()).unwrap();
+    assert_eq!(receipt["delivered"], true);
+}
+
+#[test]
 fn a_message_goes_out_once_through_the_copy_that_has_the_sense() {
     let (w, first, second, teams) = teams_on_the_first();
     let on = second.copies.senses_elsewhere();
@@ -5369,10 +5612,11 @@ fn refusing(w: &World, what: &str) -> PathBuf {
 
 #[test]
 fn a_message_that_cannot_be_handed_over_is_tried_until_it_is_too_old_and_then_is_unsent() {
-    for comes_back in [true, false] {
+    // Rejecting just the route must also keep the message out of the other copy's inbox.
+    for (refused, comes_back) in [("calls", true), ("calls", false), ("unconfirmed", false)] {
         let (w, first, second, teams) = teams_on_the_first();
         let up = [&first, &second];
-        let hook = refusing(&w, "calls");
+        let hook = refusing(&w, refused);
         let send = sending(&second, "ready", "call-1");
         std::thread::sleep(Duration::from_secs(3));
         w.pass(MINUTE, &up);
@@ -5388,6 +5632,58 @@ fn a_message_that_cannot_be_handed_over_is_tried_until_it_is_too_old_and_then_is
         }
         assert_eq!(sent_by(&teams), usize::from(comes_back));
     }
+}
+
+#[test]
+fn a_saved_receipt_without_its_row_blocks_both_refusal_and_handoff() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let store = &second.store;
+    let now = w.clock.now_ms();
+    let key = "call-1";
+    store
+        .begin_side_effect(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: ouro_sense_sdk::method::OUTBOUND,
+                digest: "synthetic",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            now,
+        )
+        .unwrap();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_receipt BEFORE UPDATE ON side_effect_journal
+         WHEN NEW.status = 'receipt' BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;",
+    )
+    .unwrap();
+    assert!(
+        store
+            .record_receipt(key, &json!({"external_message_id":"sent"}), now)
+            .is_err()
+    );
+    db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+    db.execute(
+        "DELETE FROM side_effect_journal WHERE idempotency_key = ?1",
+        [key],
+    )
+    .unwrap();
+    assert!(store.has_saved_receipt(key).unwrap());
+
+    for paused in [true, false] {
+        store.set_flag("paused", paused, now).unwrap();
+        let error = until_sent(&w, &[&first, &second], sending(&second, "ready", key)).unwrap_err();
+        assert!(!error.never_sent, "{error:?}");
+        assert_eq!(sent_by(&teams), 0);
+    }
+    assert!(
+        store
+            .flight_events(&ouro_arc::day_from_ms(now))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed" || e["idempotency_key"] != key)
+    );
 }
 
 #[test]
@@ -5483,6 +5779,14 @@ fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
     let again = sending_to(&second, "a:chat", "ready", "call-2");
     let said = until_sent(&w, &up, again).unwrap_err();
     assert!(!said.never_sent && said.why.contains("paused"), "{said:?}");
+    assert!(
+        first
+            .store
+            .flight_events(&ouro_arc::day_from_ms(w.clock.now_ms()))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed")
+    );
     hangs.store(false, SeqCst);
 }
 
@@ -5644,6 +5948,15 @@ fn a_message_that_waits_for_another_copy_is_taken_back_when_its_sender_is_paused
 /// the sense has moved on.
 #[test]
 fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
+    takeover_after_lost_answer(true);
+}
+
+#[test]
+fn a_withdrawn_call_with_a_lost_answer_is_not_a_fresh_send_on_takeover() {
+    takeover_after_lost_answer(false);
+}
+
+fn takeover_after_lost_answer(crashed_before_withdrawal: bool) {
     let (w, first, second, teams) = teams_on_the_first();
     let hook = refusing(&w, "answers");
     let send = sending(&second, "ready", "call-1");
@@ -5656,14 +5969,17 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     until_sent(&w, &[&second], send).unwrap_err();
     drop(second);
     std::fs::remove_file(&hook).unwrap();
-    // It never got to take its call back.
-    let (commit, at) = left.split_once(' ').unwrap();
-    let put_back = Command::new("git")
-        .arg("--git-dir")
-        .arg(w.dir.path().join("remote.git"))
-        .args(["update-ref", at, commit])
-        .status();
-    assert!(put_back.unwrap().success());
+    if crashed_before_withdrawal {
+        let (commit, at) = left.split_once(' ').unwrap();
+        let put_back = Command::new("git")
+            .arg("--git-dir")
+            .arg(w.dir.path().join("remote.git"))
+            .args(["update-ref", at, commit])
+            .status();
+        assert!(put_back.unwrap().success());
+    } else {
+        assert_eq!(calls_left(&w), "");
+    }
     teams.sense.shutdown();
     until_teams_is_gone(&first);
     for machine in ["air", "pro"] {
@@ -5674,6 +5990,25 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     let up = [&first, &third, &fourth];
     w.pass(MINUTE, &up);
     assert_eq!(third.copies.senses_elsewhere()["teams"], ["pro"]);
+    let now = w.clock.now_ms();
+    third.store.set_flag("paused", true, now).unwrap();
+    let paused = sending(&third, "ready", "call-1")
+        .join()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        !paused.never_sent && paused.why.contains("paused"),
+        "{paused:?}"
+    );
+    assert!(
+        third
+            .store
+            .flight_events(&ouro_arc::day_from_ms(now))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed")
+    );
+    third.store.set_flag("paused", false, now).unwrap();
     // While it can't see what was left, it neither sends this nor says that nobody did.
     let (remote, away) = (
         w.dir.path().join("remote.git"),
@@ -5699,6 +6034,14 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
         (&json!(true), &json!("mini"))
     );
     assert_eq!(sent_by(&there), 0);
+    assert_eq!(teams.sent.lock().unwrap().as_slice(), ["ready"]);
+    let routes = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
+        .args(["for-each-ref", "refs/ouro/unconfirmed"])
+        .output()
+        .unwrap();
+    assert!(routes.status.success() && routes.stdout.is_empty());
 }
 
 /// The text goes out, and word of it can't get back before that machine goes quiet.
@@ -5776,7 +6119,7 @@ fn a_message_no_copy_can_send_is_said_to_be_unsent_and_why() {
     w.pass(6 * MINUTE, &[&second]);
     let said = sending(&second, "ready", "c").join().unwrap().unwrap_err();
     assert!(
-        said.never_sent && said.why.contains("can't be told"),
+        !said.never_sent && said.why.contains("can't be told"),
         "{said:?}"
     );
     assert_eq!(sent_by(&teams), 0);
@@ -5932,6 +6275,34 @@ fn tool_in(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Resul
         return Err(text.into());
     }
     Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()))
+}
+
+#[cfg(unix)]
+#[test]
+fn send_message_records_one_failure_before_handoff_when_paused_or_offline_everywhere() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(MINUTE, &[&first, &second]);
+    let now = w.clock.now_ms();
+    let store = &second.store;
+    store.set_flag("paused:imessage", true, now).unwrap();
+    for (sense, why) in [("imessage", "paused"), ("teams", "isn't connected")] {
+        let input = json!({"sense":sense, "conversation_id":"room", "text":"ready"});
+        let error = tool_on(&second, "send_message", input).unwrap_err();
+        assert!(error.contains(why), "{error}");
+        let events = store.flight_events(&ouro_arc::day_from_ms(now)).unwrap();
+        let mut failed = events.iter().filter(|e| {
+            e["event"] == "side_effect.failed"
+                && e["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains(why))
+        });
+        let key = failed.next().expect("missing refusal")["idempotency_key"]
+            .as_str()
+            .unwrap();
+        assert!(failed.next().is_none());
+        assert!(store.get_side_effect(key).unwrap().is_none());
+    }
 }
 
 #[cfg(unix)]

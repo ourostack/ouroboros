@@ -192,6 +192,27 @@ mod tests {
     }
 
     #[test]
+    fn printed_letters_survive_whatever_character_set_the_console_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("café £5.txt"), "déjà UTF-8\r\n").unwrap();
+        for page in [437, 65001] {
+            let line = format!("chcp {page} >nul & dir /b & dir /b 1>&2 & type *.txt 2>nul");
+            let cmd = CommandSpec::new("cmd", &["/D", "/C", &line], dir.path());
+            let out = Sandbox::detect()
+                .run(
+                    &SandboxSpec::unsandboxed("owner"),
+                    &cmd,
+                    &CancelToken::new(),
+                    None,
+                )
+                .unwrap();
+            let lines: Vec<_> = out.stdout.lines().collect();
+            assert_eq!(lines, ["café £5.txt", "déjà UTF-8"], "{page}");
+            assert_eq!(out.stderr.trim(), "café £5.txt", "{page}");
+        }
+    }
+
+    #[test]
     fn cancelling_foreground_stops_the_child_holding_the_pipes() {
         let dir = tempfile::tempdir().unwrap();
         let cmd = CommandSpec::new(

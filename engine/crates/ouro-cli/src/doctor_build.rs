@@ -195,14 +195,36 @@ pub(crate) fn behind(status: &Value, commit: &str) -> Vec<String> {
 }
 
 /// Extend the existing running-build verdict with evidence from the daemon's launch path.
-/// An unrelated invoking CLI is never evidence that the daemon needs a restart. While the update
-/// job is `restarting` agents onto what it installed, neither is one still on the old build.
+/// An unrelated invoking CLI is never evidence that the daemon needs a restart. `silent` is why a
+/// daemon that runs didn't give its status: what is missing then says nothing about its build, and
+/// only a build it or a connected sense named can still be a fault. While the update job is
+/// `restarting` agents onto what it installed, one still on the old build is not a fault either.
 pub(crate) fn report(
     status: Option<&Value>,
+    silent: Option<&str>,
     github: Option<Github>,
     restarting: Option<&Restarting>,
 ) -> Value {
     let running = running(status);
+    if let Some(why) = silent {
+        let (cli, named) = running.split_at(1);
+        let mut says = format!("ouro-v2 runs {}", short(&cli[0].1));
+        let mut out = json!({"ok": true});
+        if !named.is_empty() {
+            out = verdict(named, github);
+            says.push_str(&format!("; {}", out["says"].as_str().unwrap_or_default()));
+        }
+        out["says"] = json!(format!("{says}; installed build unproven: {why}"));
+        out["running"] = json!(
+            running
+                .iter()
+                .map(|(b, c)| json!({"binary": b, "commit": c}))
+                .collect::<Vec<_>>()
+        );
+        out["installed_verified"] = json!(false);
+        out["unread"] = json!(true);
+        return out;
+    }
     let mut out = verdict(&running, github);
     let Some(status) = status else { return out };
     let daemon = &status["engine"];
@@ -649,14 +671,14 @@ mod tests {
         }
         // Nor does the daemon's own word that its build wasn't on main.
         let refused = |_: &str, _: &str| Err(limited());
-        let v = report(Some(&status), Some(&refused), None);
+        let v = report(Some(&status), None, Some(&refused), None);
         assert_eq!(v["ok"], true, "{v}");
         // A daemon that is only behind the installed branch build is restarted onto it.
         let mut behind = status.clone();
         behind["agent"] = json!("slugger");
         behind["installed_engine"]["commit"] = json!(OLD);
         behind["missing_commits"] = json!([OLD]);
-        let v = report(Some(&behind), Some(&refused), None);
+        let v = report(Some(&behind), None, Some(&refused), None);
         assert!(
             v["fix"]
                 .as_str()
@@ -731,7 +753,7 @@ mod tests {
             "engine":{"commit": OLD, "version":"0.1.0", "on_main":true},
             "installed_engine":{"commit": MAIN, "version":"v2-alpha.20", "on_main":true},
         });
-        let result = report(Some(&status), None, None);
+        let result = report(Some(&status), None, None, None);
         assert_eq!(result["ok"], false);
         assert!(
             result["says"]
@@ -754,7 +776,7 @@ mod tests {
             {"id":"teams","connected":false,"health":{"commit":OLD}},
             {"id":"custom","connected":true,"health":{"commit":BRANCH}}
         ]});
-        let result = report(Some(&status), None, None);
+        let result = report(Some(&status), None, None, None);
         assert_eq!(result["ok"], false);
         assert_eq!(
             result["sense_issues"],
@@ -764,11 +786,14 @@ mod tests {
         );
         assert!(result["fix"].to_string().contains("--agent slugger`"));
         status["installed_build_unknown"] = json!(true);
-        assert_eq!(report(Some(&status), None, None)["fix"], RELEASE_REPAIR);
+        assert_eq!(
+            report(Some(&status), None, None, None)["fix"],
+            RELEASE_REPAIR
+        );
         status["installed_build_unknown"] = json!(false);
         status["installed_engine"]["commit"] = json!(STRAY);
         assert!(
-            report(Some(&status), None, None)["fix"]
+            report(Some(&status), None, None, None)["fix"]
                 .as_str()
                 .unwrap()
                 .starts_with("compare")
@@ -799,18 +824,18 @@ mod tests {
                 .contains("sense-imessage doesn't say")
         );
 
-        let waiting = report(Some(&status(Value::Null)), None, None);
+        let waiting = report(Some(&status(Value::Null)), None, None, None);
         assert_eq!(waiting["ok"], true, "{waiting}");
         assert_eq!(waiting["unread"], true, "an earlier fault has not cleared");
         let says = waiting["says"].to_string();
         assert!(says.contains("sense-imessage has just connected"), "{says}");
-        let reported = report(Some(&status(json!({"commit": MAIN}))), None, None);
+        let reported = report(Some(&status(json!({"commit": MAIN}))), None, None, None);
         assert_ne!(reported["unread"], true, "{reported}");
 
         // A fault GitHub has nothing to do with is still told while a sense is waited for.
         let mut stray = status(Value::Null);
         stray["engine"]["on_main"] = json!(false);
-        let stray = report(Some(&stray), None, None);
+        let stray = report(Some(&stray), None, None, None);
         assert_eq!(stray["ok"], false, "{stray}");
         assert_eq!(stray["fix"], RELEASE_REPAIR);
     }
@@ -827,7 +852,7 @@ mod tests {
                 "sense-voice":{"problem":"unverified"}
             },
         });
-        let result = report(Some(&status), None, None);
+        let result = report(Some(&status), None, None, None);
         assert_eq!(result["ok"], false);
         assert_eq!(result["sense_issues"][0]["problem"], "older");
         assert_eq!(result["sense_issues"][1]["problem"], "different");
@@ -849,19 +874,19 @@ mod tests {
     #[test]
     fn an_old_daemon_cannot_claim_a_verified_install_or_be_mistaken_for_a_newer_cli() {
         let mut status = json!({"engine":{"version":"v2-alpha.17", "commit": OLD}});
-        let legacy = report(Some(&status), None, None);
+        let legacy = report(Some(&status), None, None, None);
         assert_eq!(legacy["ok"], false);
         assert_eq!(legacy["installed_verified"], false);
         assert!(legacy["says"].as_str().unwrap().contains("unverified"));
         status["installed_build_unknown"] = json!(true);
-        let missing = report(Some(&status), None, None);
+        let missing = report(Some(&status), None, None, None);
         assert_eq!(missing["ok"], false);
         assert!(missing["says"].as_str().unwrap().contains("launch file"));
         status["installed_build_unknown"] = json!(false);
         status["installed_engine"] = status["engine"].clone();
-        assert_eq!(report(Some(&status), None, None)["ok"], true);
+        assert_eq!(report(Some(&status), None, None, None)["ok"], true);
         status["installed_engine"] = json!({"version":"v2-alpha.18","commit": MAIN});
-        let result = report(Some(&status), None, None);
+        let result = report(Some(&status), None, None, None);
         assert_eq!(result["ok"], false);
         assert!(result["fix"].as_str().unwrap().contains("restart"));
     }
@@ -897,7 +922,7 @@ mod tests {
             _ => Err("Could not find service".into()),
         };
         let now = crate::auto_update::restarting(state, &launchd);
-        report(Some(status), None, now.as_ref())
+        report(Some(status), None, None, now.as_ref())
     }
 
     #[test]
@@ -981,5 +1006,34 @@ mod tests {
         let mut status = waiting();
         status["senses"]["senses"][0]["health"]["commit"] = json!(BRANCH);
         assert_eq!(during(&status, Some("42"), Some(MAIN))["ok"], false);
+    }
+
+    #[test]
+    fn a_daemon_too_slow_to_give_its_status_is_not_told_to_update_or_restart() {
+        // What `/v1/health` and `/v1/senses` still say, which never name the installed build.
+        let part = json!({"engine": {"commit": MAIN}, "senses": {"senses": [
+            {"id": "mail", "connected": true, "health": {"commit": MAIN}}]}});
+        let why = "the daemon is running (pid 7) but didn't give its status: timed out";
+        for status in [None, Some(&part)] {
+            let slow = report(status, Some(why), None, None);
+            assert_eq!(slow["ok"], true, "{slow}");
+            assert_eq!(slow["unread"], true, "an earlier fault has not cleared");
+            assert!(slow["fix"].is_null(), "{slow}");
+            assert!(slow["says"].as_str().unwrap().ends_with(why), "{slow}");
+        }
+        // This command's own build, which GitHub doesn't find on main, says nothing of the daemon's.
+        for status in [None, Some(&part)] {
+            let own = report(status, Some(why), Some(&github), None);
+            assert_eq!(own["ok"], true, "{own}");
+            assert!(own["fix"].is_null(), "{own}");
+            assert_eq!(own["running"][0]["binary"], "ouro-v2", "{own}");
+        }
+        let stray = json!({"engine": {"commit": STRAY}, "senses": {"senses": []}});
+        let named = report(Some(&stray), Some(why), Some(&github), None);
+        assert_eq!(named["ok"], false, "{named}");
+        // The same from a daemon that gave its status is a fault.
+        let answered = report(Some(&part), None, None, None);
+        assert_eq!(answered["ok"], false, "{answered}");
+        assert_eq!(answered["fix"], RELEASE_REPAIR);
     }
 }

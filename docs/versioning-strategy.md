@@ -54,9 +54,9 @@ To start a new release line (for example `0.2.0-alpha.0`, or a stable `1.0.0`), 
 
 ### Dropping an old-style bump
 
-`npm run release:drop-bump` rebuilds the local branch. If already published, first [check for other writers](sync-and-merge-conventions.md#conflict-resolution) and create a new unpublished branch from the reviewed PR head with `git switch --no-track -c <new-branch> <reviewed-PR-head-sha>`. Leave the original branch intact.
+`npm run release:drop-bump` rebuilds the local branch. If the branch is already published and you didn't push its last commit yourself ([how to tell](sync-and-merge-conventions.md#on-the-same-pull-request)), leave it as it is and work on a new branch from its head: `git switch --no-track -c <new-branch> <PR-head-sha>`.
 
-Run `npm run release:drop-bump`. It moves new `changelog.json` entries into a change note, keeps corrections to older entries, restores release versions and merges `main` locally. If it stops for conflicts, resolve them, commit and run it again. It folds the result into one commit because the queue would replay a version bump even if a later commit undid it. Review the diff, retest and [recheck both refs](sync-and-merge-conventions.md#before-publishing) before publishing a replacement with `gh ouro-pr`.
+Run `npm run release:drop-bump`. It moves new `changelog.json` entries into a change note, keeps corrections to older entries, restores release versions and merges `main` locally. If it stops for conflicts, resolve them, commit and run it again. It folds the result into one commit because the queue would replay a version bump even if a later commit undid it. Review the diff and retest. Then push it over your own last push [with a lease](sync-and-merge-conventions.md#on-the-same-pull-request), or publish the new branch as a [replacement](sync-and-merge-conventions.md#replacement).
 
 ## 2. Runtime Metadata
 

@@ -6,6 +6,7 @@ use crate::health::SendHealth;
 use crate::hub::{Hub, emit, lock};
 use crate::ledger::{Delivery, Ledger};
 use crate::markdown::{DEFAULT_TEAMS_MAX_BYTES, chunk_teams_markdown};
+use crate::picture;
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetrySink};
 use ouro_sense_sdk::{
@@ -24,6 +25,8 @@ const SETTLED_STREAM_RETENTION_MS: u64 = 600_000;
 /// Attachments named one by one in a "not delivered" note; the rest are counted.
 const MAX_LISTED_ATTACHMENTS: usize = 10;
 const MAX_ATTACHMENT_LABEL_CHARS: usize = 80;
+/// Marks a kept reason among message ids, which never start with a space.
+const REFUSED: &str = " ";
 
 #[derive(Debug, Clone)]
 pub struct OutboundConfig {
@@ -264,13 +267,32 @@ impl TeamsHandler {
         // attachments that could not be sent.
         let ui = p.composed_ui.as_ref();
         let body = if ui.is_some() { "" } else { p.text.as_str() };
-        self.report_undelivered(p.attachments.len());
-        let text = with_attachment_note(body, &p.attachments);
+        // Made before the words go, so the note under them can name what isn't coming.
+        let pictures: Vec<Result<Value, String>> = (p.attachments.iter())
+            .map(|a| match ui {
+                Some(_) => Err("a card goes out alone".into()),
+                None => picture::inline(a),
+            })
+            .collect();
+        let undelivered: Vec<_> = (p.attachments.iter().zip(&pictures))
+            .filter(|(_, picture)| picture.is_err())
+            .map(|(a, _)| a.clone())
+            .collect();
+        self.report_undelivered(undelivered.len());
+        let text = with_attachment_note(body, &undelivered);
         let parts = self.render(&text);
-        if ui.is_none() && parts.iter().all(|t| t.trim().is_empty()) {
+        let words = ui.is_some() || parts.iter().any(|t| !t.trim().is_empty());
+        if !words && pictures.is_empty() {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
-        let receipt = self.post_parts(p, conv, &parts, ui)?;
+        let mut receipt = None;
+        if words {
+            // With attachments, an earlier try may have got the words there and no further.
+            receipt = match self.cached(&p.idempotency_key) {
+                None => Some(self.post_parts(p, conv, &parts, ui)?),
+                there => there,
+            };
+        }
         self.stop_typing(&p.conversation_id);
         if let Some(ui) = &p.composed_ui {
             let options = choices(ui);
@@ -278,7 +300,97 @@ impl TeamsHandler {
                 self.hub.offer_options(&p.conversation_id, options);
             }
         }
-        Ok(receipt)
+        match receipt {
+            Some(receipt) if pictures.is_empty() => Ok(receipt),
+            receipt => self.post_pictures(p, conv, &pictures, receipt),
+        }
+    }
+
+    /// Posts `pictures`, one for each attachment of `p`, each as a message of its own, once the
+    /// words are there. When one doesn't arrive the answer is an error that says what did, so the
+    /// agent neither thinks it was seen nor sends the rest again.
+    fn post_pictures(
+        &self,
+        p: &OutboundParams,
+        conv: &ConversationRef,
+        pictures: &[Result<Value, String>],
+        words: Option<DeliveryReceipt>,
+    ) -> Result<DeliveryReceipt, RpcError> {
+        let reply_to = reply_target(p);
+        let key = pictures_key(p);
+        // What became of each attachment so far: its message's id, or why it won't come.
+        let mut ends = self.posted(&key);
+        if matches!(
+            lock(&self.ledger).delivery(&key),
+            Some(Delivery::Sending(_))
+        ) {
+            return Err(unconfirmed());
+        }
+        let mut lost = None;
+        for picture in pictures.iter().skip(ends.len()) {
+            let end = match picture {
+                Err(why) => format!("{REFUSED}{why}"),
+                Ok(picture) => {
+                    let mut activity = BotApi::message_activity(
+                        &p.conversation_id,
+                        conv,
+                        "",
+                        reply_to.as_deref(),
+                        vec![picture.clone()],
+                    );
+                    // Named for a client that lists or announces it without drawing it.
+                    activity["summary"] = picture["name"].clone();
+                    self.store(&key, Delivery::Sending(ends.clone()));
+                    let sent =
+                        self.api
+                            .send(&p.conversation_id, conv, reply_to.as_deref(), &activity);
+                    match sent {
+                        Ok(id) => id,
+                        Err(e) if e.code == code::TERMINAL => format!("{REFUSED}{}", e.message),
+                        Err(e) => {
+                            if e.code != code::UNCONFIRMED {
+                                self.store(&key, Delivery::Partial(ends.clone()));
+                            }
+                            lost = Some(e);
+                            break;
+                        }
+                    }
+                }
+            };
+            ends.push(end);
+            self.store(&key, Delivery::Partial(ends.clone()));
+        }
+        if lost.is_none() && !ends.iter().any(|end| end.starts_with(REFUSED)) {
+            let words = words
+                .into_iter()
+                .flat_map(|r| std::iter::once(r.external_message_id).chain(r.other_message_ids));
+            let ids: Vec<String> = words.chain(ends).collect();
+            return Ok(self.done(&key, &ids));
+        }
+        let mut said = match words {
+            Some(_) => "The text arrived.".to_string(),
+            None => String::new(),
+        };
+        for (i, a) in p.attachments.iter().enumerate() {
+            let name = one_line(a.name.as_deref().unwrap_or_default())
+                .unwrap_or_else(|| format!("attachment {}", i + 1));
+            let end = match (ends.get(i), &lost) {
+                (Some(end), _) => match end.strip_prefix(REFUSED) {
+                    Some(why) => format!("didn't arrive: {why}"),
+                    None => "arrived".into(),
+                },
+                (None, Some(e)) if i == ends.len() => {
+                    format!("didn't get an answer: {}", e.message)
+                }
+                _ => "wasn't tried".into(),
+            };
+            said.push_str(&format!(" `{name}` {end}."));
+        }
+        said.push_str(" Don't send again what arrived.");
+        let mut err = lost.unwrap_or_else(|| RpcError::new(code::TERMINAL, ""));
+        err.message = said.trim_start().into();
+        err.data = Some(json!({"partial": true}));
+        Err(err)
     }
 
     /// A lost answer leaves the same `Sending` record as a restart mid-post. Only a card goes
@@ -691,7 +803,7 @@ fn with_card(mut activity: Value, ui: Option<&ComposedUi>) -> Value {
     activity
 }
 
-/// `text` with the note for attachments Teams cannot receive from this sense under it.
+/// `text` with a note under it naming the attachments that aren't coming.
 fn with_attachment_note(text: &str, attachments: &[AttachmentRef]) -> String {
     match attachment_note(attachments) {
         None => text.to_string(),
@@ -700,17 +812,15 @@ fn with_attachment_note(text: &str, attachments: &[AttachmentRef]) -> String {
     }
 }
 
-/// Stands in for attachments this sense cannot upload: how many, why, then one line per file
-/// with its name, type and size, so the reader knows exactly what is missing.
+/// Stands in for attachments that aren't coming: how many, then one line per file with its name,
+/// type and size, so the reader knows exactly what is missing.
 fn attachment_note(attachments: &[AttachmentRef]) -> Option<String> {
     let count = attachments.len();
     if count == 0 {
         return None;
     }
     let plural = if count == 1 { "" } else { "s" };
-    let mut note = format!(
-        "({count} attachment{plural} not delivered: this Teams connection cannot upload files)"
-    );
+    let mut note = format!("({count} attachment{plural} not delivered)");
     for (i, a) in attachments.iter().take(MAX_LISTED_ATTACHMENTS).enumerate() {
         let name = one_line(a.name.as_deref().unwrap_or_default())
             .unwrap_or_else(|| format!("attachment {}", i + 1));
@@ -792,7 +902,11 @@ impl SenseHandler for TeamsHandler {
     }
 
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        if let Some(r) = self.cached(&p.idempotency_key) {
+        let whole = match p.kind {
+            OutboundKind::Message if !p.attachments.is_empty() => pictures_key(&p),
+            _ => p.idempotency_key.clone(),
+        };
+        if let Some(r) = self.cached(&whole) {
             return Ok(r);
         }
         let conv = self.hub.conversation(&p.conversation_id).ok_or_else(|| {
@@ -847,6 +961,11 @@ impl SenseHandler for TeamsHandler {
         self.flush_all();
         self.shutdown.trigger();
     }
+}
+
+/// What the pictures of `p` are kept under, apart from its words, which arrive first.
+fn pictures_key(p: &OutboundParams) -> String {
+    format!("{}:pictures", p.idempotency_key)
 }
 
 /// The activity a post answers. A channel post goes in its thread, under the thread's root; a

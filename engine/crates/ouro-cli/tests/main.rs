@@ -8,6 +8,8 @@ mod ax_conformance;
 mod backup_cli;
 mod cancel_cli;
 mod chat_repl_streaming;
+#[cfg(unix)]
+mod chat_status;
 mod cli;
 mod control_plane;
 mod daemon_chat_streaming;
@@ -31,3 +33,5 @@ mod stop_ends_commands;
 mod time_turns;
 mod two_machines;
 mod up_after_down;
+#[cfg(windows)]
+mod windows_daemon_record;

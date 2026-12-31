@@ -1,0 +1,1 @@
+Pictures an agent sends to a Teams chat now show in the chat. Before, `send_message` refused them and sent nothing. A picture bigger than Teams shows is made smaller first. If a file is one Teams will not take, the words still arrive and the agent is told which file did not.

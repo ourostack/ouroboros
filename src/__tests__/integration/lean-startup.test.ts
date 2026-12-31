@@ -32,8 +32,8 @@ const PRODUCT_SDKS = [
   "better-sqlite3",
 ]
 const CAPS = {
-  version: { modules: 265, maxRssMb: 125 },
-  daemon: { modules: 275, maxRssMb: 130 },
+  version: { modules: 240, maxRssMb: 125 },
+  daemon: { modules: 200, maxRssMb: 130 },
 }
 
 const REPO_ROOT = process.cwd()

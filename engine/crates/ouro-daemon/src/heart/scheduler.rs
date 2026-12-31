@@ -1477,6 +1477,21 @@ impl BackgroundScheduler {
             return;
         }
 
+        // A copied database also has what another machine's handed-off jobs go on by.
+        let elsewhere = arc.elsewhere();
+        let other_tasks: Vec<_> = tasks
+            .iter()
+            .filter(|t| elsewhere(t.machine_id.as_deref()))
+            .cloned()
+            .collect();
+        let kept_elsewhere = match hand_off::owned(arc, &other_tasks) {
+            Ok(ids) => ids,
+            Err(e) => {
+                report.errors.push(e.to_string());
+                return;
+            }
+        };
+
         // Every copy of the agent has its tasks: one of them runs each.
         let copies = self.daemon.copies();
         let max_runs = self.config.max_runs_per_tick.max(1);
@@ -1491,6 +1506,7 @@ impl BackgroundScheduler {
             // Asked again before each run: the one before may have taken a while.
             let mut skipped_task_ids = seen_task_ids.clone();
             let held = self.held_back(&tasks, now_ms);
+            skipped_task_ids.extend(kept_elsewhere.iter().cloned());
             let left = copies.map_or(Ok(Vec::new()), |c| {
                 c.take_in_tasks()?;
                 c.tasks_to_leave(&held)
@@ -1714,6 +1730,51 @@ impl BackgroundScheduler {
         let target = reminder_target(&claimed.task)
             .map(|(sense, conv)| (sense.to_string(), conv.to_string()));
         let monitor = crate::heart::monitors::of(arc, &claimed.task.id);
+        // A job's own watch or one-time task starts no turn of its own: the job goes on with it.
+        let words = match &monitor {
+            Some(m) => m.wake.as_ref().map(|wake| {
+                let said = crate::heart::monitors::wake_lines(m, wake, &claimed.task.id);
+                format!("{said}{}", claimed.task.prompt.trim())
+            }),
+            None => Some(format!(
+                "Your one-time task `{}`, {}, is due:\n{}",
+                claimed.task.id, claimed.task.title, claimed.task.prompt
+            )),
+        };
+        let woke = words.map_or(Ok(None), |words| {
+            hand_off::woke(arc, &claimed.task, &self.daemon.redactor().redact(&words))
+        });
+        match woke {
+            Ok(Some(summary)) => {
+                let receipt = HabitReceipt::new(
+                    format!(
+                        "rcpt-{}-{now_ms}-{}",
+                        claimed.task.id,
+                        random_hex(&OsRng, 4)
+                    ),
+                    claimed.task.id.clone(),
+                    "scheduled_task",
+                    now_ms,
+                    "completed",
+                    0,
+                    summary,
+                    false,
+                );
+                let key = occurrence_key(arc, &run_session, occurrence_ms);
+                if let Err(e) = arc.record_scheduled_receipt(&key, &receipt) {
+                    report.errors.push(e.to_string());
+                }
+                let (id, claim) = (&claimed.task.id, &claimed.claim_token);
+                if let Err(e) = arc.complete_scheduled_task(id, claim, "completed") {
+                    report.errors.push(e.to_string());
+                }
+                self.daemon.mark_snapshots_dirty();
+                report.tasks_ran.push(claimed.task.id);
+                return true;
+            }
+            Ok(None) => {}
+            Err(e) => report.errors.push(e),
+        }
         // Each wake of a monitor is delivered afresh: only its own runs count as attempts.
         let wake_ms = monitor
             .as_ref()
@@ -2055,6 +2116,12 @@ impl BackgroundScheduler {
             Some(ReminderVerdict::Undelivered {
                 diagnostic: text, ..
             }) => {
+                // One held for approval may still tell them once it is decided.
+                if waiting_on.is_none()
+                    && let Err(e) = hand_off::wake_lost(arc, &claimed.task.id, finished_ms)
+                {
+                    report.errors.push(e);
+                }
                 if let Err(e) = arc.complete_scheduled_task(
                     &claimed.task.id,
                     &claimed.claim_token,
@@ -2091,6 +2158,7 @@ impl BackgroundScheduler {
                     .or(again)
                     .map(|wait_ms| finished_ms.saturating_add(wait_ms));
                 let (id, claim) = (&claimed.task.id, &claimed.claim_token);
+                let held = waiting_on.is_some();
                 if let Some(job) = &job {
                     let stopped = match (failed, waiting_on, outcome_str.as_str()) {
                         (Some(why), ..) => Some(why),
@@ -2104,11 +2172,21 @@ impl BackgroundScheduler {
                         key: &key,
                         text: wrote.as_deref(),
                         stopped,
+                        refused: outcome_str == "refused",
                         again: again.is_some(),
                     };
                     report
                         .errors
                         .extend(hand_off::went(arc, id, job, went).err());
+                }
+                // The wake of a job no chat waits for: only the board is left to say so.
+                if verdict.is_none()
+                    && again.is_none()
+                    && !held
+                    && !matches!(task_outcome.as_str(), "completed" | "rested")
+                    && let Err(e) = hand_off::wake_lost(arc, id, finished_ms)
+                {
+                    report.errors.push(e);
                 }
                 let settled = match again {
                     Some(at_ms) => arc.retry_scheduled_task(id, claim, at_ms).map(|_| ()),

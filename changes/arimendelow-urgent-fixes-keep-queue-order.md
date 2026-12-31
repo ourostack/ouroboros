@@ -1,0 +1,1 @@
+Agents working on Ouroboros now read, beside the merge queue guidance, never to move a pull request to the front by hand: a job moves urgent fixes, and the line links how to mark one so the job finds it.

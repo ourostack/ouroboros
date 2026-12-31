@@ -2,7 +2,8 @@
 //! `desk.lock.json` pins, the same Desk that Claude Code, Codex and Copilot run.
 //!
 //! An agent works at its own desk, `<bundle>/desk`, through the `desk` server, and at each other
-//! desk `desks` names in agent.json through `desk-<name>`. `"desk": false` turns it off.
+//! desk `desks` names in agent.json through `desk-<name>`. `desk-web` opens a private copy of the
+//! person's own signed-in browser. `"desk": false` turns them all off.
 //!
 //! `"plugins"` in agent.json names other plugins of that repository, such as `people-skills`, whose
 //! skills the agent also wants. They come from the same pinned commit, so what moves Desk moves
@@ -27,6 +28,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 const SERVER: &str = "desk";
+/// The browser's server. It serves no desk.
+pub const BROWSER: &str = "desk-web";
+/// What runs [`BROWSER`], from Desk's folder.
+const BROWSER_PROGRAM: &str = "mcp/web.cjs";
 /// The record, friend notes and friction have tools of their own that write to the same folder,
 /// so this says what Desk's are for and rules nothing out.
 const CARDS: &str =
@@ -321,27 +326,48 @@ pub fn load(home: &Path) -> Result<Plugin, String> {
     })
 }
 
-/// A server for the agent's own desk and one for each other desk that is on this machine, run from
-/// the Desk at `root`, which [`restore`] gets if it is gone when one starts.
+/// A server for the agent's own desk, one for each other desk that is on this machine and the
+/// browser's, run from the Desk at `root`, which [`restore`] gets if it is gone when one starts.
 pub(crate) fn servers(root: &Path, bundle: &Path) -> Vec<McpServerEntry> {
+    let entry = |name: String, args: &[&Path]| McpServerEntry {
+        name,
+        transport: McpEntryTransport::Stdio {
+            command: "node".into(),
+            args: args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect(),
+            env: Default::default(),
+            cwd: Some(root.into()),
+        },
+        require_approval: false,
+        sampling: false,
+    };
     let boot = root.join("mcp/bootstrap.cjs");
-    desk_roots(bundle)
+    let mut servers: Vec<_> = desk_roots(bundle)
         .into_iter()
         .filter(|(_, folder)| folder.is_dir())
-        .map(|(name, folder)| McpServerEntry {
-            name: name.map_or_else(|| SERVER.into(), |name| format!("{SERVER}-{name}")),
-            transport: McpEntryTransport::Stdio {
-                command: "node".into(),
-                args: [boot.as_path(), Path::new("--root"), &folder]
-                    .map(|arg| arg.to_string_lossy().into_owned())
-                    .into(),
-                env: Default::default(),
-                cwd: Some(root.into()),
-            },
-            require_approval: false,
-            sampling: false,
+        .map(|(name, folder)| {
+            let name = name.map_or_else(|| SERVER.into(), |name| format!("{SERVER}-{name}"));
+            entry(name, &[&boot, Path::new("--root"), &folder])
         })
-        .collect()
+        .collect();
+    // A desk somebody named `web` keeps its server.
+    if servers.iter().all(|s| s.name != BROWSER) {
+        servers.push(entry(BROWSER.into(), &[&root.join(BROWSER_PROGRAM)]));
+    }
+    servers
+}
+
+/// Whether `entry` runs Desk's browser from its own file, whatever it is called: it opens what the
+/// person is signed in to, so only a turn with Family trust may use it.
+pub(crate) fn is_browser(entry: &McpServerEntry) -> bool {
+    match &entry.transport {
+        McpEntryTransport::Stdio { args, .. } => args
+            .iter()
+            .any(|arg| Path::new(arg).ends_with(BROWSER_PROGRAM)),
+        McpEntryTransport::Http { .. } => false,
+    }
 }
 
 /// An agent's instructions: with how to use Desk only when Desk serves its own desk, since an
@@ -416,7 +442,7 @@ mod tests {
         );
         assert!(!told_of_desk(&daemon));
         let daemon = daemon.with_desk(Some(home.path().into()));
-        assert_eq!(server_names(&daemon), ["desk", "desk-ari"]);
+        assert_eq!(server_names(&daemon), ["desk", "desk-ari", "desk-web"]);
         assert!(told_of_desk(&daemon));
         let skills = &daemon.extensions().skills;
         assert_eq!(skills.get("start-task").unwrap().description, "from Desk");
@@ -428,6 +454,10 @@ mod tests {
         };
         assert_eq!(command, "node");
         assert!(args[0].ends_with("bootstrap.cjs"), "{args:?}");
+        assert_eq!(
+            entries.iter().map(is_browser).collect::<Vec<_>>(),
+            [false, false, true]
+        );
         assert_eq!(
             args[1..],
             ["--root".to_string(), ari.path().display().to_string()]
@@ -450,7 +480,7 @@ mod tests {
         let daemon = daemon.with_desk(Some(home.path().into()));
         assert!(!told_of_desk(&daemon), "those are not Desk's tools");
         let (entries, _) = daemon.mcp_entries();
-        assert_eq!(entries.len(), 1);
+        assert_eq!(server_names(&daemon), ["desk", "desk-web"]);
         assert!(matches!(&entries[0].transport,
             McpEntryTransport::Stdio { command, .. } if command == "my-desk"));
     }
@@ -712,6 +742,17 @@ mod tests {
         );
         assert_eq!(disabled["issue"]["result"], "not_filed", "{disabled}");
         assert_eq!(fs::read_to_string(desk.join("writes")).unwrap(), writes);
+    }
+
+    #[test]
+    fn a_desk_named_web_keeps_its_server() {
+        let home = home_with_desk();
+        let web = tempfile::tempdir().unwrap();
+        let bundle = agent(json!({"name": "a", "desks": {"web": web.path()}}));
+        let daemon = Daemon::open(bundle.path()).unwrap();
+        let daemon = daemon.with_desk(Some(home.path().into()));
+        assert_eq!(server_names(&daemon), ["desk", "desk-web"]);
+        assert!(!daemon.mcp_entries().0.iter().any(is_browser));
     }
 
     #[test]
@@ -1003,7 +1044,7 @@ mod tests {
         assert_eq!(daemon.desk().unwrap().unwrap_err(), why);
         // Its server gets the copy when it starts.
         assert!(told_of_desk(&daemon));
-        assert_eq!(server_names(&daemon), ["desk"]);
+        assert_eq!(server_names(&daemon), ["desk", "desk-web"]);
     }
 
     #[test]
@@ -1027,8 +1068,11 @@ mod tests {
         let away = home.path().join("away");
         fs::rename(root(home.path()), &away).unwrap();
         let lane = json!({"provider": "synthetic", "model": "m"});
-        let bundle = agent(json!({"name": "a", "outward": lane, "inner": lane}));
-        // With a desk of its own, the turn would start Desk's server, which downloads the real one.
+        // Any server of Desk's would download the real one when the turn starts it. So the agent has
+        // no desk of its own, and names another program as its browser's server.
+        let servers = json!({BROWSER: {"command": "my-browser"}});
+        let bundle =
+            agent(json!({"name": "a", "outward": lane, "inner": lane, "mcpServers": servers}));
         fs::remove_dir(bundle.path().join("desk")).unwrap();
         let daemon = Daemon::open(bundle.path()).unwrap();
         let daemon = daemon.with_desk(Some(home.path().into()));

@@ -7,6 +7,7 @@
 pub mod accept;
 pub mod breaker;
 pub mod build;
+pub mod console;
 pub mod effort;
 pub mod exec;
 pub mod friend_files;

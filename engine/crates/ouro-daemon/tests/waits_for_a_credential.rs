@@ -221,8 +221,8 @@ fn turns_wait_for_an_unreadable_credential_and_run_once_it_opens() {
         let reply: Value = reply.join().unwrap().unwrap();
         assert_eq!(reply["text"], "Here now.", "{reply}");
         until("the reminder's turn ends", || {
-            let turn = store.turn_attempt(REMINDER).unwrap()?;
-            (turn.status == TurnStatus::Completed && turn.attempts == 1).then_some(())
+            let (status, attempts, _) = committed_turn(store, REMINDER)?;
+            (status == TurnStatus::Completed && attempts == 1).then_some(())
         });
     });
     until("the habit's turn ends", || {
@@ -546,9 +546,22 @@ impl Revoked {
     }
 
     fn turn(&self, key: &str) -> Option<(TurnStatus, u32, Option<String>)> {
-        let turn = self.w.store.turn_attempt(key).unwrap()?;
-        Some((turn.status, turn.attempts, turn.last_error))
+        committed_turn(&self.w.store, key)
     }
+}
+
+/// The turn as last saved. `turn_attempt` waits for the write lock, and repeating that while a
+/// daemon is saving can fail with "database is locked".
+fn committed_turn(store: &ArcStore, key: &str) -> Option<(TurnStatus, u32, Option<String>)> {
+    let sql = "SELECT json_array(status, attempts, last_error) FROM turn_attempts \
+               WHERE inbound_key = ?1";
+    let turn = store.find_payload(sql, &[key]).unwrap()?;
+    let (saved, attempts, error): (String, u32, _) = serde_json::from_value(turn).unwrap();
+    use TurnStatus::{Abandoned, Completed, Pending, Running};
+    let status = [Pending, Running, Completed, Abandoned]
+        .into_iter()
+        .find(|status| status.as_str() == saved);
+    Some((status.unwrap(), attempts, error))
 }
 
 fn message(key: &str) -> Value {

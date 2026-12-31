@@ -206,6 +206,120 @@ fn a_promise_in_my_own_words_belongs_to_the_chat_i_made_it_in() {
 }
 
 #[test]
+fn a_deadline_in_local_time_is_read_and_said_back_in_that_zone() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    friend(
+        &h.root,
+        "robin",
+        json!({"id": "robin", "name": "Robin", "trustLevel": "friend"}),
+    );
+    let rhythms = h.root.join("friends/_rhythms");
+    std::fs::create_dir_all(&rhythms).unwrap();
+    std::fs::write(
+        rhythms.join("robin.json"),
+        json!({"timeZone": "America/Los_Angeles"}).to_string(),
+    )
+    .unwrap();
+    let open = |due: &str, zone: &str| {
+        h.call(
+            "track_promise",
+            json!({"action": "open", "friend": "Robin", "promise": "send the plan",
+                "due": due, "time_zone": zone}),
+        )
+    };
+    let la = "America/Los_Angeles";
+    for (due, zone, utc, local) in [
+        // Clocks go forward on 14 March 2027 and back on 7 November 2027.
+        (
+            "2027-03-13T12:00",
+            la,
+            "2027-03-13T20:00:00Z",
+            "Sat 13 Mar 12:00pm (America/Los_Angeles)",
+        ),
+        (
+            "2027-03-14T12:00",
+            la,
+            "2027-03-14T19:00:00Z",
+            "Sun 14 Mar 12:00pm (America/Los_Angeles)",
+        ),
+        (
+            "2027-11-06T12:00",
+            la,
+            "2027-11-06T19:00:00Z",
+            "Sat 6 Nov 12:00pm (America/Los_Angeles)",
+        ),
+        (
+            "2027-11-07T12:00",
+            "Robin",
+            "2027-11-07T20:00:00Z",
+            "Sun 7 Nov 12:00pm (Robin's time)",
+        ),
+        (
+            "2027-03-14",
+            la,
+            "2027-03-15T06:59:00Z",
+            "Sun 14 Mar 11:59pm (America/Los_Angeles)",
+        ),
+        // Clocks there go back at midnight, so 11:59pm comes twice; the day ends at the second.
+        (
+            "2027-10-28",
+            "Africa/Cairo",
+            "2027-10-28T21:59:00Z",
+            "Thu 28 Oct 11:59pm (Africa/Cairo)",
+        ),
+        (
+            "2027-03-13T20:00:00Z",
+            la,
+            "2027-03-13T20:00:00Z",
+            "Sat 13 Mar 12:00pm (America/Los_Angeles)",
+        ),
+        (
+            "2027-03-13T12:00:00-05:00",
+            la,
+            "2027-03-13T17:00:00Z",
+            "Sat 13 Mar 9:00am (America/Los_Angeles)",
+        ),
+    ] {
+        let opened = open(due, zone).unwrap();
+        assert_eq!(opened["due"], utc, "{due}: {opened}");
+        assert_eq!(opened["due_local"], local, "{due}: {opened}");
+        let id = opened["id"].as_str().unwrap();
+        let stored = h.store.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
+        assert_eq!(stored.body["dueAt"], utc, "{due}");
+    }
+
+    let bad = open("next Friday", la).unwrap_err();
+    assert!(
+        bad.contains("`due` `next Friday` with `time_zone`"),
+        "{bad}"
+    );
+    // A name two friends share is never guessed at; either's id still works.
+    for (id, name, zone) in [("sam-la", "Sam", la), ("sam", "Sam Fox", "Europe/London")] {
+        let sam = json!({"id": id, "name": name, "trustLevel": "friend"});
+        friend(&h.root, id, sam);
+        let zone = json!({"timeZone": zone}).to_string();
+        std::fs::write(rhythms.join(format!("{id}.json")), zone).unwrap();
+    }
+    let kept = h.store.list(KIND_OBLIGATIONS).unwrap().len();
+    let either = open("2027-03-13T12:00", "Sam").unwrap_err();
+    assert!(
+        either.contains("sam-la") && either.contains("Sam Fox"),
+        "{either}"
+    );
+    assert_eq!(h.store.list(KIND_OBLIGATIONS).unwrap().len(), kept);
+    let one = open("2027-03-13T12:00", "sam").unwrap();
+    assert_eq!(one["due"], "2027-03-13T12:00:00Z", "{one}");
+    let full = open("2027-03-13T12:00", "Sam Fox").unwrap();
+    assert_eq!(full["due"], "2027-03-13T12:00:00Z", "{full}");
+
+    let unknown = open("2027-03-13T12:00", "Pat").unwrap_err();
+    assert!(unknown.contains("neither an IANA time zone"), "{unknown}");
+    let zoneless = open("2027-03-13T12:00", "").unwrap_err();
+    assert!(zoneless.contains("add `time_zone`"), "{zoneless}");
+}
+
+#[test]
 fn a_speaker_is_named_only_when_let_in_and_the_account_is_theirs_alone() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());
