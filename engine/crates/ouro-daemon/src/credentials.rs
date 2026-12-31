@@ -195,8 +195,12 @@ pub trait KeychainBackend: Send + Sync {
         self.get(service, account)
     }
     fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String>;
-    /// Keeps a copy of a secret the agent's vault holds, which can be read from there again.
+    /// Puts back a copy of a secret the agent's vault holds, on a machine that holds none.
     fn set_copy(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+        self.set(service, account, secret)
+    }
+    /// Takes the vault's copy in place of the one here.
+    fn replace_with_copy(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
         self.set(service, account, secret)
     }
     fn delete(&self, service: &str, account: &str) -> Result<(), String>;
@@ -826,6 +830,11 @@ impl KeychainBackend for OsKeychain {
     #[cfg(target_os = "linux")]
     fn set_copy(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
         LinuxKeyring::of_this_machine().set_copy(service, account, secret)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn replace_with_copy(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+        LinuxKeyring::of_this_machine().replace_with_copy(service, account, secret)
     }
 
     #[cfg(target_os = "linux")]
@@ -1848,7 +1857,7 @@ impl CredentialManager {
         } else {
             let service = self.service_name();
             let kept = if from_vault {
-                self.keychain.set_copy(&service, &item, trimmed)
+                self.keychain.replace_with_copy(&service, &item, trimmed)
             } else {
                 self.keychain.set(&service, &item, trimmed)
             };

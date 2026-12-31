@@ -9,7 +9,7 @@ use ouro_core::ouro_cli::{output_by, output_fed_until};
 use ouro_vault::{LocalStore, Slot, StoreKind};
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::Instant;
 use zeroize::Zeroizing;
 
@@ -62,13 +62,13 @@ impl LinuxKeyring {
         {
             return Ok(Some(secret.to_string()));
         }
-        let mut lookup = Command::new(&self.tool);
-        lookup.args(["lookup", "service", service, "account", account]);
-        let out = match output_by(&mut lookup, deadline) {
+        let out = match self.look_up(service, account, deadline) {
             Ok(out) => out,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("linux secret-tool unavailable: {e}")),
         };
+        // A machine whose keyring never works must still reach its vault, so a failure isn't an error
+        // here. `surely_holds_none` tells the two apart before a write relies on it.
         if !out.status.success() {
             return Ok(None);
         }
@@ -80,15 +80,53 @@ impl LinuxKeyring {
         self.keep(service, account, secret, true)
     }
 
-    /// Keeps a copy of what the agent's vault holds. The vault can be read again, so this starts no
-    /// sealed file; one that is already here is replaced, because it would be read first.
+    /// Puts back a copy of what the agent's vault holds, on a machine that holds none. The vault can
+    /// be read again, so this starts no sealed file. A keyring that failed the lookup may hold a
+    /// newer credential, so it is asked again first.
     pub(crate) fn set_copy(
         &self,
         service: &str,
         account: &str,
         secret: &str,
     ) -> Result<(), String> {
-        self.keep(service, account, secret, self.is_sealed(service, account))
+        let sealed = self.is_sealed(service, account);
+        if !sealed && !self.surely_holds_none(service, account) {
+            return Err("the Linux keyring may hold a newer credential".into());
+        }
+        self.keep(service, account, secret, sealed)
+    }
+
+    /// Takes the vault's credential in place of the one here. It is sealed when the keyring refuses
+    /// it but may hold an older one, which would win once that keyring answers again.
+    pub(crate) fn replace_with_copy(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), String> {
+        let may_seal =
+            self.is_sealed(service, account) || !self.surely_holds_none(service, account);
+        self.keep(service, account, secret, may_seal)
+    }
+
+    /// Whether the keyring said it has no such item, or there is no keyring. A lookup that fails
+    /// says why, and one that finds nothing says nothing.
+    fn surely_holds_none(&self, service: &str, account: &str) -> bool {
+        match self.look_up(service, account, Some(Instant::now() + SAVE_WAIT)) {
+            Ok(out) => out.stdout.trim_ascii().is_empty() && out.stderr.trim_ascii().is_empty(),
+            Err(e) => e.kind() == ErrorKind::NotFound,
+        }
+    }
+
+    fn look_up(
+        &self,
+        service: &str,
+        account: &str,
+        deadline: Option<Instant>,
+    ) -> std::io::Result<Output> {
+        let mut lookup = Command::new(&self.tool);
+        lookup.args(["lookup", "service", service, "account", account]);
+        output_by(&mut lookup, deadline)
     }
 
     fn keep(
@@ -202,13 +240,13 @@ mod tests {
     const SERVICE: &str = "ouroboros-v2.ada";
     const ACCOUNT: &str = "providers/anthropic";
 
-    /// A `secret-tool` that keeps one item in a file, and refuses to store while `refuse` exists.
+    /// A `secret-tool` that keeps one item in a file, and refuses everything while `refuse` exists.
     fn keyring(dir: &Path) -> LinuxKeyring {
         let tool = dir.join("secret-tool");
         let held = dir.join("held");
         let refuse = dir.join("refuse");
         let script = format!(
-            "#!/bin/sh\ncase \"$1\" in\nstore) [ -e '{1}' ] && {{ echo 'Cannot autolaunch D-Bus' >&2; exit 1; }}; cat > '{0}';;\nlookup) [ -e '{0}' ] && cat '{0}';;\nclear) [ -e '{1}' ] && {{ echo 'Cannot autolaunch D-Bus' >&2; exit 1; }}; rm -f '{0}';;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\nstore) [ -e '{1}' ] && {{ echo 'Cannot autolaunch D-Bus' >&2; exit 1; }}; cat > '{0}';;\nlookup) [ -e '{1}' ] && {{ echo 'Cannot autolaunch D-Bus' >&2; exit 1; }}; [ -e '{0}' ] && cat '{0}';;\nclear) [ -e '{1}' ] && {{ echo 'Cannot autolaunch D-Bus' >&2; exit 1; }}; rm -f '{0}';;\nesac\n",
             held.display(),
             refuse.display()
         );
@@ -315,6 +353,52 @@ mod tests {
         machine.set(SERVICE, ACCOUNT, "sk-typed").unwrap();
         machine.set_copy(SERVICE, ACCOUNT, "sk-vault").unwrap();
         let found = machine.get(SERVICE, ACCOUNT, None).unwrap();
+        assert_eq!(found.as_deref(), Some("sk-vault"));
+    }
+
+    #[test]
+    fn the_vaults_key_taken_while_the_keyring_is_away_still_wins_when_it_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = keyring(dir.path());
+        keyring.set(SERVICE, ACCOUNT, "sk-old").unwrap();
+        let refuse = dir.path().join("refuse");
+        std::fs::write(&refuse, "").unwrap();
+        keyring
+            .replace_with_copy(SERVICE, ACCOUNT, "sk-vault")
+            .unwrap();
+        std::fs::remove_file(&refuse).unwrap();
+        let found = keyring.get(SERVICE, ACCOUNT, None).unwrap();
+        assert_eq!(found.as_deref(), Some("sk-vault"));
+
+        let bare = tempfile::tempdir().unwrap();
+        let bare_machine = none(bare.path());
+        assert!(
+            bare_machine
+                .replace_with_copy(SERVICE, ACCOUNT, "sk-vault")
+                .is_err()
+        );
+        assert!(sealed_files(bare.path()).is_empty());
+    }
+
+    #[test]
+    fn a_copy_put_back_never_replaces_a_key_the_keyring_did_not_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = keyring(dir.path());
+        keyring.set(SERVICE, ACCOUNT, "sk-newer").unwrap();
+        let refuse = dir.path().join("refuse");
+        std::fs::write(&refuse, "").unwrap();
+        assert_eq!(keyring.get(SERVICE, ACCOUNT, None), Ok(None));
+        assert!(keyring.set_copy(SERVICE, ACCOUNT, "sk-vault").is_err());
+        assert!(sealed_files(dir.path()).is_empty());
+
+        std::fs::remove_file(&refuse).unwrap();
+        assert!(keyring.set_copy(SERVICE, ACCOUNT, "sk-vault").is_err());
+        let found = keyring.get(SERVICE, ACCOUNT, None).unwrap();
+        assert_eq!(found.as_deref(), Some("sk-newer"));
+
+        keyring.delete(SERVICE, ACCOUNT).unwrap();
+        keyring.set_copy(SERVICE, ACCOUNT, "sk-vault").unwrap();
+        let found = keyring.get(SERVICE, ACCOUNT, None).unwrap();
         assert_eq!(found.as_deref(), Some("sk-vault"));
     }
 
