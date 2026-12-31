@@ -145,26 +145,31 @@ fn a_notice_goes_in_the_thread_the_owner_wrote_in_and_nowhere_else() {
     let from = |chat: &str, who: &str, key: &str, thread: Option<&str>| {
         let mut message = inbound("chat-dm", chat, who, key, "fail");
         message.thread_id = thread.map(Into::into);
+        // With no thread session, an inline reply names the message it answers.
+        message.transport_meta = json!({"message_id": key, "reply_to": {"message_id": "root"}});
         client.send_inbound(&message).unwrap();
         assert!(rig.host.wait_idle(T));
         let sent = rec.outbound.lock().unwrap().last().unwrap().clone();
         assert_eq!(sent.conversation_id, OWNER_CHAT);
         assert!(sent.text.contains("couldn't recover"), "{}", sent.text);
-        assert_eq!(sent.in_reply_to, None);
-        sent.thread_id
+        (sent.thread_id, sent.in_reply_to)
     };
     let in_thread = from(OWNER_CHAT, "alice-ext", "o2", Some("t-1"));
-    assert_eq!(in_thread.as_deref(), Some("t-1"));
-    assert_eq!(from("dm;-;bob", "bob-ext", "b1", Some("t-2")), None);
+    assert_eq!(in_thread, (Some("t-1".into()), None));
+    let elsewhere = from("dm;-;bob", "bob-ext", "b1", None);
+    assert_eq!(elsewhere, (None, None));
     client.shutdown();
 
     let rig = rig_with(failing_on_fail(), |_| {});
     let (client, rec) = connected(&rig);
     owner_writes_first(&rig, &client, &rec);
-    let message = inbound("chat-dm", OWNER_CHAT, "alice-ext", "o2", "fail");
+    let mut message = inbound("chat-dm", OWNER_CHAT, "alice-ext", "o2", "fail");
+    message.transport_meta = json!({"message_id": "m-2", "reply_to": {"message_id": "root"}});
     client.send_inbound(&message).unwrap();
     assert!(rig.host.wait_idle(T));
-    assert_eq!(rec.outbound.lock().unwrap()[1].thread_id, None);
+    let sent = rec.outbound.lock().unwrap()[1].clone();
+    assert_eq!(sent.thread_id, None);
+    assert_eq!(sent.in_reply_to.as_deref(), Some("m-2"));
     client.shutdown();
 }
 

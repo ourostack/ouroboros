@@ -641,6 +641,108 @@ fn low_trust_cannot_approve() {
     client.shutdown();
 }
 
+/// A message written in a thread, with the sense's own id for it.
+fn threaded(key: &str, text: &str) -> InboundParams {
+    let mut message = dm(key, text);
+    message.transport_meta =
+        serde_json::json!({"message_id": key, "reply_to": {"message_id": "root"}});
+    message
+}
+
+fn went_under(rec: &Recorder) -> Vec<(OutboundKind, Option<String>)> {
+    let sent = rec.outbound.lock().unwrap();
+    sent.iter()
+        .map(|o| (o.kind, o.in_reply_to.clone()))
+        .collect()
+}
+
+#[test]
+fn a_streamed_answer_and_its_updates_stay_in_the_thread() {
+    let rig = rig_with(
+        FnRunner::new(|_, on_delta| {
+            on_delta("Hel");
+            on_delta("lo");
+            TurnReply::Text("Hello".into())
+        }),
+        |_| {},
+    );
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..Capabilities::default()
+    };
+    let (client, rec) = connected(&rig, caps);
+    client.send_inbound(&threaded("m1", "go")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let at = || Some("m1".to_string());
+    assert_eq!(
+        went_under(&rec),
+        [
+            (OutboundKind::StreamStart, at()),
+            (OutboundKind::StreamUpdate, at()),
+            (OutboundKind::StreamFinal, at()),
+        ]
+    );
+    client.shutdown();
+}
+
+/// The card goes where the ask was written, and the answer after it where the yes was.
+#[test]
+fn an_answer_after_an_approval_goes_where_the_yes_was_written() {
+    for (yes, at) in [(threaded("m2", "1"), Some("m2")), (dm("m2", "1"), None)] {
+        let rig = rig_with(approval_runner(), |_| {});
+        let (client, rec) = connected(&rig, text_caps());
+        client.send_inbound(&threaded("m1", "deploy it")).unwrap();
+        wait_for("card", || rec.texts().len() == 1);
+        assert!(rig.host.wait_idle(T));
+        client.send_inbound(&yes).unwrap();
+        wait_for("answer", || {
+            rec.texts().iter().any(|t| t == "approved=true")
+        });
+        assert!(rig.host.wait_idle(T));
+        let sent = rec.outbound.lock().unwrap().clone();
+        assert_eq!(sent[0].in_reply_to.as_deref(), Some("m1"));
+        let answer = sent.iter().find(|o| o.text == "approved=true").unwrap();
+        assert_eq!(answer.in_reply_to.as_deref(), at);
+        client.shutdown();
+    }
+}
+
+/// A sense that can't put anything under a message, as when it was unsent, and says so.
+#[derive(Default)]
+struct NoThreads(Mutex<Vec<OutboundParams>>);
+
+impl SenseHandler for NoThreads {
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.0.lock().unwrap().push(p.clone());
+        if p.in_reply_to.is_some() {
+            return Err(RpcError {
+                data: Some(serde_json::json!({"nothing_sent": true})),
+                ..RpcError::new(code::TERMINAL, "Nothing was sent.")
+            });
+        }
+        Ok(DeliveryReceipt {
+            external_message_id: "sent-1".into(),
+            delivered_at: 1,
+            other_message_ids: Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn an_answer_its_thread_cannot_take_goes_to_the_main_chat_once() {
+    let rig = rig_with(echo_runner(), |_| {});
+    let sense = Arc::new(NoThreads::default());
+    let client = connected_with(&rig, sense.clone());
+    client.send_inbound(&threaded("m1", "hello")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let sent = sense.0.lock().unwrap().clone();
+    let places: Vec<_> = sent.iter().map(|p| p.in_reply_to.as_deref()).collect();
+    assert_eq!(places, [Some("m1"), None]);
+    assert_eq!(sent[0].text, sent[1].text);
+    assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+    client.shutdown();
+}
+
 #[test]
 fn streams_always_finish_even_when_the_turn_fails() {
     let rig = rig_with(

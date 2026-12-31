@@ -1701,7 +1701,8 @@ fn a_quick_correction_is_part_of_the_message_it_corrects() {
     client.shutdown();
 }
 
-/// The turn's `send_message` address names a thread only when all it opens with was written there.
+/// The turn's `send_message` address names a thread only when all it opens with was written there,
+/// and its final text goes to that same address.
 #[test]
 fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -1759,6 +1760,10 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
         assert!(rig.host.wait_idle(T));
     }
     assert_eq!(rec.texts()[5..], ["a1", "main chat"]);
+    for sent in rec.outbound.lock().unwrap().iter() {
+        let to = sent.in_reply_to.as_deref().unwrap_or("main chat");
+        assert_eq!(to, sent.text);
+    }
     client.shutdown();
 }
 

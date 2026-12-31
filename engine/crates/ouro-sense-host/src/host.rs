@@ -4326,7 +4326,9 @@ impl Host {
             conversation_id: owner_conversation,
             // Where an ordinary answer to the message would go.
             thread_id: p.thread_id.clone().filter(|_| own_chat),
-            in_reply_to: None,
+            in_reply_to: (self.reply_to(ctx.job, &ctx.session_id))
+                .filter(|_| own_chat)
+                .and_then(|to| to.in_reply_to),
             kind: OutboundKind::Message,
             stream_id: None,
             text,
@@ -5362,8 +5364,8 @@ impl Host {
         }
         // An edit is journaled again with the first wording's time, so the later row wins.
         // A send is in the thread when it answers a message that is. Its `thread_id` says nothing:
-        // a turn's final answer copies it, but goes to the main chat. Two sends can share a
-        // millisecond, so the later row wins there too.
+        // a final answer to messages from several places copies it, but goes to the main chat.
+        // Two sends can share a millisecond, so the later row wins there too.
         let sql = format!(
             "WITH RECURSIVE heard(id, at, seq, payload) AS MATERIALIZED ( \
              SELECT CAST(coalesce(json_extract(payload, '$.params.transport_meta.message_id'), \
@@ -5467,13 +5469,15 @@ impl Host {
     ) -> OutboundParams {
         let p = &ctx.job.params;
         let composed = ui.filter(|_| ctx.link.capabilities.composed_ui);
+        let to = self.reply_to(ctx.job, &ctx.session_id);
         OutboundParams {
             meta: SenseLink::blank_meta(),
             idempotency_key: key.into(),
             transport: p.transport.clone(),
             conversation_id: p.conversation_id.clone(),
             thread_id: p.thread_id.clone(),
-            in_reply_to: None,
+            // Where `send_message` would answer it: under a message written in a thread.
+            in_reply_to: to.and_then(|to| to.in_reply_to),
             kind,
             stream_id,
             text: text.into(),
@@ -6074,18 +6078,24 @@ impl Host {
 
     /// Settles an answer that will not be sent again as `unknown`: it may have partly landed.
     /// A streamed answer that could not be finished goes out whole as a new message, once, unless
-    /// it may already be there whole; anything else that said something is told to the agent on its next turn there.
+    /// it may already be there whole. So does an answer in a thread that the sense sent nothing of,
+    /// but to the main chat: the message it went under may be gone, and the person still waits.
+    /// Anything else that said something is told to the agent on its next turn there.
     fn give_up(&self, link: &SenseLink, params: &OutboundParams, refusal: &RpcError) -> bool {
         let key = params.idempotency_key.as_str();
         let _ = self.inner.store.quarantine_side_effect(key, self.now());
         let says_something = !params.text.trim().is_empty() || params.composed_ui.is_some();
         let may_be_whole = refusal.code == code::UNCONFIRMED;
-        if params.kind == OutboundKind::StreamFinal && says_something && !may_be_whole {
+        let nothing_sent = (refusal.data.as_ref()).is_some_and(|d| d["nothing_sent"] == true);
+        let unthread = nothing_sent && params.in_reply_to.is_some();
+        let streamed = params.kind == OutboundKind::StreamFinal;
+        if (streamed || unthread) && says_something && !may_be_whole {
             self.emit("outbound_sent_whole", Level::Warn, &[("key", json!(key))]);
             let whole = OutboundParams {
                 idempotency_key: format!("{key}:whole"),
                 kind: OutboundKind::Message,
                 stream_id: None,
+                in_reply_to: params.in_reply_to.clone().filter(|_| !unthread),
                 ..params.clone()
             };
             return self.deliver_params(link, &whole, None, false);
