@@ -50,7 +50,7 @@ In a Family turn, use `send_message` with the same `sense` and `conversation_id`
   "sense": "a2a",
   "conversation_id": "did:key:z6Mk...",
   "text": "Which label is upside down?",
-  "attachments": [{"path": "/full/path/labels.png"}]
+  "attachments": [{"as_seen": "One label is upside down: which?", "path": "/full/path/labels.png"}]
 }
 ```
 
