@@ -1390,6 +1390,20 @@ impl ModelFallback {
         )
     }
 
+    /// The line beside the newest message that goes with [`Self::note`]. Once it has done a step of
+    /// the turn, it may have said it already.
+    pub fn reminder(&self) -> String {
+        let say = if self.answered {
+            "If you haven't yet, say so"
+        } else {
+            "Say so"
+        };
+        format!(
+            "[harness: who is answering] You are {}, standing in for this agent's usual model this turn, as your instructions say. {say} in what you send, in a few words of your own. If you're going on with a reply that was cut off, finish its sentence first.",
+            model_name(&self.to)
+        )
+    }
+
     /// What the model that stands in is told. It says so to the person itself, in its own words.
     pub fn note(&self) -> String {
         let tried: Vec<_> = self.tried.iter().map(TriedModel::describe).collect();

@@ -6001,14 +6001,13 @@ fn drive(
 
         let mut request = ModelRequest::new(&cfg.lane, &cfg.model, req_messages);
         request.system.clone_from(&system);
-        if let Some((to, _)) = &fallback {
-            append_uncached_system_note(&mut request.system, to.note());
-        }
         request.tools = tools;
         request.max_tokens = cfg.max_tokens;
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
-        request.fallback = fallback.as_ref().map(|(to, _)| to.clone());
+        if let Some((to, _)) = &fallback {
+            tell_stand_in(&mut request, &system, to.clone());
+        }
         request.silent_chat = cfg.hedge_silent_model.then(|| cfg.session_id.clone());
         let answers_a_chat = cfg.rest_enabled && cfg.chat.is_some();
         let asks_again =
@@ -6051,9 +6050,7 @@ fn drive(
                     fallback: to,
                 }) => {
                     let to = take_over(deps, cfg, &mut fallback, category, *to)?;
-                    request.system.clone_from(&system);
-                    append_uncached_system_note(&mut request.system, to.note());
-                    request.fallback = Some(to);
+                    tell_stand_in(&mut request, &system, to);
                     continue;
                 }
                 Err(err) => {
@@ -6063,9 +6060,7 @@ fn drive(
                         return Err(fence.lost_error());
                     }
                     let to = after_a_stand_in(deps, cfg, &mut fallback, &request, err)?;
-                    request.system.clone_from(&system);
-                    append_uncached_system_note(&mut request.system, to.note());
-                    request.fallback = Some(to);
+                    tell_stand_in(&mut request, &system, to);
                     continue;
                 }
             };
@@ -6142,9 +6137,7 @@ fn drive(
                     fallback: to,
                 }) => {
                     let to = take_over(deps, cfg, &mut fallback, category, *to)?;
-                    request.system.clone_from(&system);
-                    append_uncached_system_note(&mut request.system, to.note());
-                    request.fallback = Some(to);
+                    tell_stand_in(&mut request, &system, to);
                     continue;
                 }
                 Err(err) => {
@@ -6154,9 +6147,7 @@ fn drive(
                         return Err(fence.lost_error());
                     }
                     let to = after_a_stand_in(deps, cfg, &mut fallback, &request, err)?;
-                    request.system.clone_from(&system);
-                    append_uncached_system_note(&mut request.system, to.note());
-                    request.fallback = Some(to);
+                    tell_stand_in(&mut request, &system, to);
                     continue;
                 }
             }
@@ -6418,6 +6409,25 @@ fn after_a_stand_in(
         Some(next) => take_over(deps, cfg, fallback, category, next),
         None => Err(ModelError::Refused(category).into()),
     }
+}
+
+/// Hands `request` to `to` and tells it who it is: in full after `system`, and in a line after the
+/// newest message, since a model that reads only the first often doesn't say it to the person.
+fn tell_stand_in(
+    request: &mut ModelRequest,
+    system: &[SystemBlock],
+    to: crate::exec::ModelFallback,
+) {
+    let told_before = request.fallback.is_some();
+    request.system = system.to_vec();
+    append_uncached_system_note(&mut request.system, to.note());
+    if let Some(newest) = request.messages.last_mut() {
+        if told_before {
+            newest.content.pop();
+        }
+        newest.content.push(ContentBlock::text(to.reminder()));
+    }
+    request.fallback = Some(to);
 }
 
 /// Hands the rest of a turn whose model was blocked to `to`, which is told so in the request. A turn

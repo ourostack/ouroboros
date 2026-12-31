@@ -1400,10 +1400,20 @@ fn a_blocked_turn_goes_whole_to_the_next_model_which_is_told_what_happened() {
     let handed: Vec<_> = seen.iter().map(ModelRequest::is_handed_over).collect();
     assert_eq!(handed, [false, false, true, true, false]);
     for again in &seen[2..4] {
-        assert_eq!(
-            again.messages, seen[1].messages,
-            "nothing reworded, added or left out"
+        // Who it is stands beside the newest message, once, and all else is as it was.
+        let mut messages = again.messages.clone();
+        let line = messages.last_mut().unwrap().content.pop();
+        let name = if again.asked_model() == MODELS[1] {
+            "You are Claude Opus 5,"
+        } else {
+            "You are Gpt 6.3 Astra,"
+        };
+        assert!(
+            matches!(&line, Some(ContentBlock::Text { text, .. })
+                if text.contains(name) && text.contains("Say so in what you send")),
+            "{line:?}"
         );
+        assert_eq!(messages, seen[1].messages, "nothing reworded or left out");
         assert_eq!(
             (&again.tools, again.effort),
             (&seen[1].tools, seen[1].effort)
@@ -1428,6 +1438,8 @@ fn a_blocked_turn_goes_whole_to_the_next_model_which_is_told_what_happened() {
         "{third}"
     );
     assert!(told(&seen[4]).contains("You are Gpt 6.3 Astra"));
+    let newest = seen[4].messages.last().unwrap().text();
+    assert!(newest.contains("If you haven't yet, say so"), "{newest}");
     assert!(!told(&seen[1]).contains("standing in"));
     assert!(
         !format!("{history:?}").contains("standing in"),
@@ -1585,7 +1597,10 @@ fn a_repaired_request_that_is_then_blocked_is_the_one_handed_over() {
     run_turn(&rig.deps(), &cfg, &mut Vec::new(), Message::user_text("go")).unwrap();
     let seen = rig.model.requests();
     assert!(seen[0].thinking.is_some() && seen[1].thinking.is_none());
-    assert_eq!(seen[2].messages, seen[1].messages);
+    let mut messages = seen[2].messages.clone();
+    // The line that says who it is.
+    messages.last_mut().unwrap().content.pop();
+    assert_eq!(messages, seen[1].messages);
     assert!(seen[2].thinking.is_none());
 }
 
