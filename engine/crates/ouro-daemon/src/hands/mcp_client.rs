@@ -1381,9 +1381,15 @@ impl<'a> SchemaValidator<'a> {
             .iter()
             .copied()
             .filter(|&(branches, depth)| {
-                branches
-                    .iter()
-                    .all(|branch| self.restricted_only(branch, choices, &mut relevant, depth + 1))
+                // If every alternative rejects extra fields, none of those
+                // fields can distinguish one otherwise matching branch.
+                let closed = branches.iter().all(|b| b["additionalProperties"] == false);
+                if closed {
+                    relevant.extend(choices.iter().map(|arg| arg.name.to_owned()));
+                }
+                branches.iter().all(|branch| {
+                    self.restricted_only(branch, choices, &mut relevant, closed, depth + 1)
+                })
             })
             .collect();
         if self.steps >= MAX_VALIDATION_STEPS {
@@ -1431,6 +1437,7 @@ impl<'a> SchemaValidator<'a> {
         rule: &Value,
         choices: &[RestrictedArgument<'_>],
         relevant: &mut BTreeSet<String>,
+        closed: bool,
         depth: usize,
     ) -> bool {
         if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
@@ -1439,9 +1446,10 @@ impl<'a> SchemaValidator<'a> {
         self.steps += 1;
         if rule.get("const").is_some()
             || rule.get("enum").is_some()
-            || rule
-                .get("additionalProperties")
-                .is_some_and(|v| !matches!(v, Value::Bool(true)))
+            || !closed
+                && rule
+                    .get("additionalProperties")
+                    .is_some_and(|v| !matches!(v, Value::Bool(true)))
         {
             return false;
         }
@@ -1464,7 +1472,9 @@ impl<'a> SchemaValidator<'a> {
             && !reference
                 .as_str()
                 .and_then(|r| resolve_local_ref(self.root, r))
-                .is_some_and(|target| self.restricted_only(target, choices, relevant, depth + 1))
+                .is_some_and(|target| {
+                    self.restricted_only(target, choices, relevant, closed, depth + 1)
+                })
         {
             return false;
         }
@@ -1472,7 +1482,7 @@ impl<'a> SchemaValidator<'a> {
             rule[key].as_array().is_none_or(|parts| {
                 parts
                     .iter()
-                    .all(|part| self.restricted_only(part, choices, relevant, depth + 1))
+                    .all(|part| self.restricted_only(part, choices, relevant, closed, depth + 1))
             })
         })
     }

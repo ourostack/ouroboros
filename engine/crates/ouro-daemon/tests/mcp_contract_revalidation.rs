@@ -145,6 +145,27 @@ fn v2_tools(change: &str) -> Vec<Value> {
         };
         for (name, schema) in [
             (
+                "closed",
+                json!({"oneOf":[
+                    {"properties":{"id":{"type":"string"}},"additionalProperties":false},
+                    {"properties":{"id":{"type":"integer"}},"additionalProperties":false}
+                ]}),
+            ),
+            (
+                "omittable",
+                json!({"oneOf":[
+                    {"required":["id"],"properties":{"id":{"type":"string"}},"additionalProperties":false},
+                    {"properties":{"id":{"type":"integer"}},"additionalProperties":false}
+                ]}),
+            ),
+            (
+                "nullok",
+                json!({"oneOf":[
+                    {"properties":{"id":{"type":"string"}},"additionalProperties":false},
+                    {"properties":{"id":{"type":["integer","null"]}},"additionalProperties":false}
+                ]}),
+            ),
+            (
                 "exclusive",
                 json!({"oneOf":[
                     {"properties":{"id":{"type":"string"}}},
@@ -1177,6 +1198,7 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
         "lookup",
         "itineraries",
         "exclusive",
+        "closed",
     ] {
         let names = ["a", "b"].map(|server| format!("mcp__{server}__{name}"));
         let [a, b] = &names;
@@ -1220,6 +1242,8 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
         .is_error
     );
     for (name, args) in [
+        ("omittable", json!({})),
+        ("nullok", json!({"id":null})),
         ("optional", json!({})),
         ("nullable", json!({"id":null})),
         ("invoices", json!({})),
