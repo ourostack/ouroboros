@@ -56,6 +56,18 @@ class ReleaseChanges(unittest.TestCase):
         self.git("tag", "v2-2.0.11")
         self.assertEqual(changes(self.root, "v2-2.0.11")["versions"], expected)
 
+    def test_only_what_the_release_is_built_from_counts(self):
+        self.land({"engine/crates/a/src/main.rs": "1"}, tag="v2-2.0.0")
+        self.land({"engine/.cargo/config.toml": "1", "engine/crates/a/tests/a.rs": "1", "changes/build.md": "A build setting."}, tag="v2-2.0.1")
+        self.land({"engine/crates/a/examples/trial.rs": "1", "changes/example.md": "Only an example."})
+        self.land({"engine/crates/a/examples/trial.rs": "2", "engine/crates/a/src/lib.rs": "1", "changes/both.md": "Both."})
+        self.land({"engine/crates/ouro-sim/src/lib.rs": "1", "engine/crates/ouro-eval/src/main.rs": "1", "changes/trials.md": "Only trial tools."})
+        self.land({"engine/crates/a/skills/hello/SKILL.md": "1", "changes/skill.md": "A built-in skill."})
+        self.assertEqual(
+            changes(self.root, "v2-2.0.2")["versions"],
+            [{"version": "v2-2.0.2", "changes": ["A built-in skill.", "Both."]}, {"version": "v2-2.0.1", "changes": ["A build setting."]}],
+        )
+
     def test_a_branch_build_without_tags_has_none(self):
         self.assertEqual(changes(self.root, "v2-0.0.0-abc"), {"versions": []})
 
