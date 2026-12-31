@@ -5,6 +5,7 @@
 //! say worked there ([`copies::had_elsewhere`]). What it can do here is the live probe's word, and
 //! a thing nothing tried is never said to work.
 
+use crate::doctor_bluebubbles;
 use crate::doctor_report::{Line, is_desk_server, lines};
 use crate::{OutcomeBuilder, TOOL_NAME, failure};
 use ouro_daemon::Daemon;
@@ -34,6 +35,8 @@ struct Ability {
 pub(crate) struct Reader {
     pub line: Line,
     pub lacking: bool,
+    /// What to know of other logins on this Mac that offer theirs.
+    pub offer: Option<String>,
 }
 
 /// What the list needs beside doctor's report.
@@ -89,6 +92,7 @@ pub(crate) fn run(
         .into_iter()
         .map(|tool| Reader {
             lacking: tool.lacking,
+            offer: tool.offer,
             line: tool.line,
         })
         .collect(),
@@ -200,6 +204,13 @@ fn abilities(data: &Value, facts: &Facts) -> Vec<Ability> {
     let of_the_machine = |l: &&Line| !l.ok && OF_THE_MACHINE.contains(&l.area.as_str());
     let of_the_machine = lines.iter().filter(of_the_machine);
     all.extend(of_the_machine.map(|l| Ability::of(&l.area, State::Not, l)));
+    // Green says only that our helper is in place, and iMessage has its own entry.
+    let fixes = lines.iter().filter(|l| l.area == doctor_bluebubbles::AREA);
+    all.extend(fixes.filter_map(|l| match (l.ok, l.unread) {
+        (false, _) => Some(Ability::of(&l.area, State::Not, l)),
+        (true, true) => Some(Ability::of(&l.area, State::Untried, l)),
+        (true, false) => None,
+    }));
     // Watches and cut-off turns stay with a machine, and this one can't hear theirs.
     let said = data["diagnostics"].as_array().unwrap_or(&empty);
     all.extend(said.iter().filter_map(|d| {
@@ -419,6 +430,7 @@ fn readers(senses: &[Value], facts: &Facts) -> Vec<Ability> {
             return Some(with_had(Ability::of(name, state, &found.line), had));
         }
         let had = had?;
+        let bring = bring(tool, found.and_then(|r| r.offer.as_deref()));
         if had.alive {
             let on = &had.on;
             // Its machine says the chats are set up there, and not that macOS lets it read them.
@@ -433,7 +445,7 @@ fn readers(senses: &[Value], facts: &Facts) -> Vec<Ability> {
                 ),
             };
             let fix = if facts.mac {
-                format!("if {on} is going away, {}", bring(tool))
+                format!("if {on} is going away: {bring}")
             } else {
                 format!("leave {on} running: it needs a Mac")
             };
@@ -453,22 +465,27 @@ fn readers(senses: &[Value], facts: &Facts) -> Vec<Ability> {
                 For::Whereabouts => "this Mac's iMessage sense doesn't look in Find My",
                 _ => "this Mac has no reader for your person's own chats",
             };
-            Ability::new(name, State::Not, says).fix(bring(tool))
+            Ability::new(name, State::Not, says).fix(bring)
         };
         Some(with_had(left, Some(had)))
     });
     all.into_iter().flatten().collect()
 }
 
-/// How `tool`'s reader comes to this Mac.
-fn bring(tool: For) -> &'static str {
-    match tool {
+/// How `tool`'s reader comes to this Mac. An `offer` from another login here comes first, since
+/// taking it is one command.
+fn bring(tool: For, offer: Option<&str>) -> String {
+    let how = match tool {
         For::Whereabouts => {
             "connect the iMessage sense here (its own line says how). It also needs a person to let it look in Find My, so ask for that with the rest: run this again once the sense is connected, and it says where"
         }
         _ => {
             "run `ouro-v2 connect-messages` here, if your person, not you, is signed in to Messages on this Mac; otherwise on the Mac where they are, with a copy of the agent running there"
         }
+    };
+    match offer {
+        Some(offer) => format!("{offer} Otherwise, {how}"),
+        None => how.to_string(),
     }
 }
 
@@ -672,6 +689,7 @@ mod tests {
         let readers = vec![Reader {
             line: Line::green("read_chat", "no machine says it can"),
             lacking: true,
+            offer: None,
         }];
         Facts {
             elsewhere: before(alive),
@@ -1004,6 +1022,7 @@ mod tests {
                     ..Line::green(name, "macOS doesn't permit it")
                 },
                 lacking: true,
+                offer: None,
             })
             .into();
         let mut data = report();
@@ -1017,5 +1036,65 @@ mod tests {
         assert_eq!(text.matches("give access for").count(), 2, "{text}");
         let listed = to_json(&all, &facts.elsewhere);
         assert_eq!(listed["for_a_person"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_helper_that_lost_our_fixes_is_on_the_list_and_so_is_one_that_cant_be_read() {
+        let listed = |line: Line| {
+            let mut data = report();
+            data["bluebubbles_fixes"] = line.to_json();
+            abilities(&data, &facts(false, true))
+        };
+        let area = doctor_bluebubbles::AREA;
+        let fine = Line::green(area, "our helper is in BlueBubbles");
+        assert!(listed(fine).iter().all(|a| a.name != area));
+
+        let all = listed(Line {
+            ok: false,
+            fix: Some("put it back".into()),
+            actor: Some("agent-runnable".into()),
+            ..Line::green(area, "BlueBubbles' helper isn't ours")
+        });
+        let red = one(&all, area);
+        assert_eq!(
+            (red.state, red.fix.as_deref()),
+            (State::Not, Some("put it back"))
+        );
+
+        let all = listed(Line {
+            unread: true,
+            ..Line::green(area, "can't read the helper")
+        });
+        assert_eq!(one(&all, area).state, State::Untried);
+    }
+
+    #[test]
+    fn another_logins_offer_of_its_messages_is_the_first_way_to_bring_them() {
+        const OFFER: &str = "The login `pat` on this Mac offers you its Messages.";
+        let read_chat = |alive: bool| {
+            let mut facts = facts(alive, true);
+            facts.readers[0].offer = Some(OFFER.into());
+            one(&abilities(&report(), &facts), "read_chat").clone()
+        };
+        let gone = read_chat(false);
+        assert_eq!(gone.state, State::Not);
+        let fix = gone.fix.unwrap();
+        assert!(fix.starts_with(OFFER), "{fix}");
+        assert!(
+            fix.contains("Otherwise, run `ouro-v2 connect-messages` here"),
+            "{fix}"
+        );
+        let fix = read_chat(true).fix.unwrap();
+        assert!(
+            fix.starts_with(&format!("if old-mac is going away: {OFFER}")),
+            "{fix}"
+        );
+
+        // An agent that never had the chats didn't lose them in the move.
+        let mut never = facts(false, true);
+        never.readers[0].offer = Some(OFFER.into());
+        never.elsewhere.had.retain(|had| had.kind != Kind::Reader);
+        let all = abilities(&report(), &never);
+        assert!(all.iter().all(|a| a.name != "read_chat"), "{all:?}");
     }
 }

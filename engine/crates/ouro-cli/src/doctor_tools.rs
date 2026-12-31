@@ -81,6 +81,8 @@ pub(crate) struct OneMac {
     pub line: Line,
     /// Whether it is known not to work, from here or through another of the agent's machines.
     pub lacking: bool,
+    /// What to know of other logins on this Mac that offer theirs. `line` says it too.
+    pub offer: Option<String>,
 }
 
 /// `copies` is what the report says of the agent's machines.
@@ -103,6 +105,7 @@ fn works(tool: For, says: impl Into<String>) -> OneMac {
     OneMac {
         line,
         lacking: false,
+        offer: None,
     }
 }
 
@@ -206,6 +209,7 @@ fn read_chat(home: &Path, copies: &Value, probe: bool, texts: bool) -> Option<On
         none
     });
     found.line.says += &format!(". {offer}");
+    found.offer = Some(offer);
     Some(found)
 }
 
