@@ -200,6 +200,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
         st.handler.end_call(&call_id);
     }
     if let Some(call_id) = attached {
+        st.handler.wait_written(&call_id);
         st.handler.detach_media(&call_id);
     }
     let _ = ws.close(None);

@@ -8,6 +8,34 @@ use serde_json::Value;
 
 pub const MAX_DTMF_LEN: usize = 32;
 
+/// Which call to follow: by its id, or by the `key` it was asked for under, for somebody who asked
+/// and never heard the id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Followed {
+    Call(String),
+    Key(String),
+}
+
+/// What the agent has the voice know or say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceAnswer {
+    pub to: AnswerTo,
+    /// Names this answer, so one sent again is given once.
+    pub once: Option<String>,
+    pub text: String,
+}
+
+/// What an answer is to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnswerTo {
+    /// This question. Once that is answered, it is dropped.
+    Question(String),
+    /// The open question, whichever it is, from somebody who no longer knows. A note if none is.
+    Open,
+    /// No question: a note.
+    Nothing,
+}
+
 /// Validated call-control commands that a voice sense plugin executes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VoiceControlCommand {
@@ -23,11 +51,10 @@ pub enum VoiceControlCommand {
         key: Option<String>,
         follow: bool,
     },
-    /// Give the voice the agent's `answer` (which question it is to, and its words), then wait for
-    /// the next question or the end of the call.
+    /// Give the voice the agent's `answer`, or wait for the next question or the end of the call.
     VoiceFollow {
-        call_id: String,
-        answer: Option<(String, String)>,
+        call: Followed,
+        answer: Option<VoiceAnswer>,
     },
     /// Hand the live call off to a human destination (consequential: requires host authorization).
     VoicePass {
@@ -170,13 +197,21 @@ pub fn decode_control_request(req: &ActionRequest) -> Result<VoiceControlCommand
             follow: req.args["follow"].as_bool().unwrap_or(false),
         }),
         ActionName::VoiceFollow => Ok(VoiceControlCommand::VoiceFollow {
-            call_id: require_str(&req.args, "call_id")?.to_string(),
+            call: match optional_str(&req.args, "key") {
+                Some(key) => Followed::Key(key),
+                None => Followed::Call(require_str(&req.args, "call_id")?.to_string()),
+            },
             answer: match &req.args["answer"] {
                 Value::Null => None,
-                answer => Some((
-                    require_str(answer, "id")?.to_string(),
-                    require_str(answer, "text")?.to_string(),
-                )),
+                answer => Some(VoiceAnswer {
+                    to: match optional_str(answer, "id") {
+                        Some(id) => AnswerTo::Question(id),
+                        None if answer["note"] == true => AnswerTo::Nothing,
+                        None => AnswerTo::Open,
+                    },
+                    once: optional_str(answer, "once"),
+                    text: require_str(answer, "text")?.to_string(),
+                }),
             },
         }),
         ActionName::VoicePass => {

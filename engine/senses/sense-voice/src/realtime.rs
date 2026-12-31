@@ -1,9 +1,9 @@
 //! OpenAI Realtime: the session the media plane opens for each call, the frames it sends, and
-//! the handling of the events that concern the sense (transcripts, caller speech, failed
-//! transcriptions). The model is the call's ears, and its voice unless a speech model is; the
+//! the handling of the events that concern the sense (transcripts, failed ones, caller
+//! speech). The model is the call's ears, and its voice unless a speech model is; the
 //! agent's mind writes the replies.
 
-use crate::handler::{TranscriptionRecovery, VoiceHandler};
+use crate::handler::VoiceHandler;
 use crate::numbers::differ_only_in_number_style;
 use icu_normalizer::ComposingNormalizerBorrowed;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
@@ -166,13 +166,16 @@ pub fn append_audio_frame(mulaw_b64: &str) -> Value {
 pub enum RealtimeEventOutcome {
     TranscriptForwarded(String),
     BargeInSent(Value),
-    /// A failed transcription and whether the prompt to repeat actually reached the caller.
-    TranscriptionRecovery(TranscriptionRecovery),
     Noop,
 }
 
-/// Processes one OpenAI Realtime WebSocket event for an active call, wiring transcripts,
-/// barge-in `response.cancel`, and `transcription.failed` recovery cleanly.
+/// What the agent hears when the caller said something nobody could write down. What to say to them
+/// is the agent's to choose.
+const NOT_WRITTEN: &str =
+    "[they said something, and it couldn't be written down; you haven't answered them]";
+
+/// Processes one OpenAI Realtime WebSocket event for an active call: what the caller said, or that
+/// it couldn't be written down, goes to the agent, and their talking stops a reply.
 pub fn handle_realtime_event(
     call_id: &str,
     event: &Value,
@@ -203,14 +206,16 @@ pub fn handle_realtime_event(
             handler.on_caller_stopped(call_id);
             RealtimeEventOutcome::Noop
         }
-        "conversation.item.input_audio_transcription.completed" => {
-            let transcript = event
-                .get("transcript")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            handler.on_caller_transcript(call_id, item_id);
+        "conversation.item.input_audio_transcription.completed"
+        | "conversation.item.input_audio_transcription.failed" => {
+            let transcript = if ty.ends_with("failed") {
+                let news = handler.on_transcription_failed(call_id, item_id);
+                if news { NOT_WRITTEN } else { "" }.to_string()
+            } else {
+                handler.on_caller_transcript(call_id, item_id);
+                let words = event["transcript"].as_str().unwrap_or("");
+                words.trim().to_string()
+            };
             if transcript.is_empty() {
                 return RealtimeEventOutcome::Noop;
             }
@@ -240,12 +245,6 @@ pub fn handle_realtime_event(
             }
             RealtimeEventOutcome::TranscriptForwarded(transcript)
         }
-        "conversation.item.input_audio_transcription.failed" => handler
-            .on_transcription_failed(call_id, item_id, now_ms)
-            .map_or(
-                RealtimeEventOutcome::Noop,
-                RealtimeEventOutcome::TranscriptionRecovery,
-            ),
         _ => RealtimeEventOutcome::Noop,
     }
 }

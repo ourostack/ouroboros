@@ -231,7 +231,7 @@ impl Opening {
             (true, _) => " They've hung up, so nobody hears a reply.",
             (_, false) => " Speak now: say who you are and why.",
             _ if self.unclear => {
-                " They answered, but it couldn't be made out: ask them to say it again."
+                " They answered, but it couldn't be made out. What to say to that is up to you."
             }
             _ if self.answer.is_empty() => " They've said nothing since.",
             _ => " Go on from what they say.",

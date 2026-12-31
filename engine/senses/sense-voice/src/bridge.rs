@@ -16,7 +16,7 @@ use crate::handler::{CallControlSink, CallLeg, ModelEvents, lock};
 use crate::media_stream::{POLL, would_block};
 use crate::realtime::{Readback, add_to_session, append_audio_frame, session_update, speak_frame};
 use crate::speech::{ToPhone, has_voice, sentences};
-use crate::talk::own_id;
+use crate::talk::{own_id, trial_session};
 use crate::twilio::{CUT_SHORT, escape_xml};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -117,6 +117,13 @@ impl BridgeConfig {
         self.openai_api_base = format!("{}/openai", endpoint.trim().trim_end_matches('/'));
     }
 
+    /// Whether the Realtime model thinks before it speaks, as the `gpt-realtime-2` family does. The
+    /// dated names of the first one, such as `gpt-realtime-2025-08-28`, only look like it.
+    fn thinks(&self) -> bool {
+        let family = self.realtime_model.split_once("realtime-2");
+        family.is_some_and(|(_, rest)| !rest.starts_with(|c: char| c.is_ascii_digit()))
+    }
+
     fn api(&self, path: &str) -> String {
         format!("{}/v1/{path}", self.openai_api_base.trim_end_matches('/'))
     }
@@ -186,7 +193,8 @@ impl std::fmt::Display for CredentialProblem {
 /// Checks the Twilio account and auth token, and that the key can use the models, before the
 /// sense says it can take calls. Azure's list of models doesn't say what is deployed, so there it
 /// opens a call's session, and asks for a transcript without giving any audio and for speech
-/// without giving any words.
+/// without giving any words. A model that may talk by itself has to take the session for that too,
+/// wherever it runs: its tools and settings are ones another model turns down.
 pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
     let twilio = ureq::get(&twilio_url(cfg, ".json"))
         .set("Authorization", &twilio_basic_auth(cfg))
@@ -204,12 +212,16 @@ pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
                 cfg.turned_down(model, status)
             })?;
         }
+        if cfg.talks {
+            taken(&mut open_session(cfg, Some(trial_session()))?, cfg)?;
+        }
         return Ok(());
     }
-    let mut session = open_session(cfg, None)?;
-    if cfg.voice_live {
+    let mut session = open_session(cfg, cfg.talks.then(trial_session))?;
+    if cfg.voice_live || cfg.talks {
         taken(&mut session, cfg)?;
-    } else {
+    }
+    if !cfg.voice_live {
         check_ears(cfg)?;
     }
     let Some(model) = &cfg.speech_model else {
@@ -256,16 +268,21 @@ fn check_ears(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
     }
 }
 
-/// Waits for Voice Live to take the session. It runs the transcription model inside it, so this
-/// is where a wrong name shows.
+/// Waits for the model to take the session, which is where one it can't have shows: a setting it
+/// lacks, or on Voice Live, which runs the transcription model inside it, a wrong name.
 fn taken(ws: &mut ModelSocket, cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
+    let service = match (cfg.voice_live, cfg.azure) {
+        (true, _) => "Voice Live",
+        (_, true) => "Azure OpenAI",
+        _ => "OpenAI",
+    };
     let deadline = Instant::now() + REST_TIMEOUT;
     while Instant::now() < deadline {
         let event = match ws.read() {
             Ok(Message::Text(text)) => serde_json::from_str::<Value>(&text).unwrap_or_default(),
             Ok(_) => continue,
             Err(e) if would_block(&e) => continue,
-            Err(e) => return Err(format!("Voice Live broke off: {e}").into()),
+            Err(e) => return Err(format!("{service} broke off: {e}").into()),
         };
         if event["type"] == "session.updated" {
             return Ok(());
@@ -273,12 +290,12 @@ fn taken(ws: &mut ModelSocket, cfg: &BridgeConfig) -> Result<(), CredentialProbl
         if event["type"] == "error" {
             let why = event["error"]["message"].as_str().unwrap_or("no reason");
             return Err(CredentialProblem::Rejected(format!(
-                "Voice Live turned down a session with `{}`, `{}` and the voice `{}`: {why}",
+                "{service} turned down a session with `{}`, `{}` and the voice `{}`: {why}",
                 cfg.realtime_model, cfg.transcription_model, cfg.voice
             )));
         }
     }
-    Err("Voice Live didn't answer in time".to_string().into())
+    Err(format!("{service} didn't answer in time").into())
 }
 
 /// Keeps its connection between replies, so the next one starts sooner. It follows no redirect: one
@@ -1118,8 +1135,8 @@ fn open_session(cfg: &BridgeConfig, talk: Option<Value>) -> Result<ModelSocket, 
     let mut session = session_update(&cfg.voice, &cfg.transcription_model);
     if let Some(talk) = talk {
         add_to_session(&mut session["session"], talk);
-        // Only these models think first, and people on a phone won't wait for it.
-        if cfg.realtime_model.contains("realtime-2") {
+        // People on a phone won't wait for it to think.
+        if cfg.thinks() {
             session["session"]["reasoning"] = json!({"effort": "minimal"});
         }
     }
@@ -1345,15 +1362,21 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
                 let _ = leg.play(&delta);
             }
         }
-        "response.output_audio_transcript.done" | "response.audio_transcript.done" => {
-            if leg.talks {
-                events.on_model_event(&leg.call_id, event);
+        "response.output_audio_transcript.delta"
+        | "response.output_audio_transcript.done"
+        | "response.audio_transcript.delta"
+        | "response.audio_transcript.done" => {
+            let id = event["response_id"].as_str().unwrap_or("");
+            // Words it was given to read out are known already.
+            if let Some(reply) = lock(&leg.replies).by_model_id.get_mut(id) {
+                if ty.ends_with("done") {
+                    reply.transcript_done(event);
+                }
+                return;
             }
-            if let Some(id) = event["response_id"].as_str()
-                && let Some(reply) = lock(&leg.replies).by_model_id.get_mut(id)
-            {
-                reply.transcript_done(event);
-            }
+            let mut own = event.clone();
+            own["type"] = json!(ty.replace("response.audio_", "response.output_audio_"));
+            events.on_model_event(&leg.call_id, &own);
         }
         "response.done" => {
             let response = &event["response"];
@@ -1421,4 +1444,25 @@ fn emit(inner: &Inner, leg: &Leg, event: &str, level: Level, detail: Option<&str
         e = e.attr("detail", d);
     }
     inner.telemetry.emit(e);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_model_that_thinks_is_told_how_hard() {
+        let mut cfg = BridgeConfig::new("AC1", "token", "key");
+        for (model, thinks) in [
+            ("gpt-realtime-2", true),
+            ("gpt-realtime-2.1", true),
+            ("gpt-realtime-2-mini", true),
+            ("gpt-realtime-2025-08-28", false),
+            ("gpt-realtime", false),
+            ("gpt-realtime-mini-2025-10-06", false),
+        ] {
+            cfg.realtime_model = model.into();
+            assert_eq!(cfg.thinks(), thinks, "{model}");
+        }
+    }
 }

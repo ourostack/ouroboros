@@ -2947,16 +2947,20 @@ fn the_model_holds_the_call(cloud: &FakeCloud, host: &MockHost, sense: &VoiceSen
     callee
 }
 
-/// What the agent hears of the call, having given `answer`.
+/// What the agent hears of the call, having given `answer`. It asks again while there is none, as
+/// the daemon does.
 fn news(host: &MockHost, answer: Value) -> Value {
+    let mut news = follow(host, json!({"call_id": FOLLOWED, "answer": answer}));
+    while news["news"] == "none" {
+        news = follow(host, json!({"call_id": FOLLOWED}));
+    }
+    news
+}
+
+fn follow(host: &MockHost, args: Value) -> Value {
     static ASKED: AtomicUsize = AtomicUsize::new(0);
     let id = format!("follow-{}", ASKED.fetch_add(1, Ordering::SeqCst));
-    let done = act(
-        host,
-        &id,
-        ActionName::VoiceFollow,
-        json!({"call_id": FOLLOWED, "answer": answer}),
-    );
+    let done = act(host, &id, ActionName::VoiceFollow, args);
     assert_eq!(done["status"], "ok", "{done}");
     done["result"].clone()
 }
@@ -3236,7 +3240,14 @@ fn a_new_model_session_knows_the_call_so_far_and_the_open_question() {
     cloud.drop_now.store(true, Ordering::SeqCst);
     assert!(wait_until(WAIT, || cloud.sessions.load(Ordering::SeqCst) == 2));
     let told = cloud.told(before + 5);
-    let session = cloud.frames_of("session.update").pop().unwrap();
+    let mut sessions = cloud.frames_of("session.update");
+    // Whether it answers by itself is said again, in case that changed while the socket was down.
+    let listens = sessions.pop().unwrap();
+    assert_eq!(
+        listens["session"]["audio"]["input"]["turn_detection"]["create_response"],
+        true
+    );
+    let session = sessions.pop().unwrap();
     assert!(
         session["session"]["instructions"]
             .as_str()
@@ -3278,10 +3289,220 @@ fn a_new_model_session_knows_the_call_so_far_and_the_open_question() {
         assert!(wait_until(WAIT, || !cloud
             .frames_of("response.create")
             .is_empty()));
+        // An answer given is still known after another drop.
+        let before = cloud.told(1).len();
+        cloud.drop_now.store(true, Ordering::SeqCst);
+        assert!(wait_until(WAIT, || cloud.sessions.load(Ordering::SeqCst) == 3));
+        let told = cloud.told(before + 5);
+        let known = told[before + 4]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            known.contains("What name is it for?") && known.contains("Rivers"),
+            "{known}"
+        );
         callee.send(&json!({"event": "stop", "streamSid": "MZ1"}));
         assert_eq!(next.join().unwrap()["news"], "over");
     });
     sense.stop();
+}
+
+/// The model had called `hang_up` as they cut in, and its call comes after their first sound.
+#[test]
+fn a_hang_up_that_comes_as_they_start_to_talk_is_not_done() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+    cloud.says("r1", "Thanks, bye!", 1);
+    assert!(callee.hear_until(|h| played(h) > 0));
+    cloud.starts_talking("oh");
+    cloud.calls("r1", "hang_up", "{}");
+    cloud.done("r1", "cancelled");
+    let told = cloud.told(2);
+    assert_eq!(told[1]["call_id"], "call-r1");
+    assert!(told[1]["output"].as_str().unwrap().contains("still open"));
+    cloud.stops_talking("oh");
+    cloud.writes_down("oh", "Oh, and your number?");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!hung_up(&cloud), "they were asking something");
+    sense.stop();
+}
+
+/// People say the last thing and hang up, so it is written down after the line is gone.
+#[test]
+fn the_last_words_before_they_hang_up_are_kept() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+    cloud.says("r1", "Which day suits you?", 1);
+    cloud.done("r1", "completed");
+    hears_it_out(&mut callee, "talk:r1");
+    cloud.starts_talking("bye");
+    // The sense has heard that they began.
+    cloud.says("r2", "", 0);
+    std::thread::sleep(Duration::from_millis(100));
+    callee.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    // There is no pause after it for the model to notice, so it is told.
+    let commits = || cloud.frames_of("input_audio_buffer.commit").len();
+    assert!(wait_until(WAIT, || commits() == 1));
+    cloud.writes_down("bye", "Friday at eight. Bye!");
+    let over = news(&host, Value::Null);
+    assert_eq!(
+        (&over["news"], &over["ended_by"]),
+        (&json!("over"), &json!("them"))
+    );
+    let said = over["said"].as_array().unwrap();
+    assert_eq!(said.last().unwrap(), "They: Friday at eight. Bye!");
+    assert!(callee.closed());
+    sense.stop();
+}
+
+/// Times as they are on a call, through the loop that carries it.
+#[test]
+fn a_question_that_waits_is_spoken_about_on_the_line() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+    let asked = Instant::now();
+    cloud.says("r1", "One moment, let me check.", 1);
+    cloud.calls("r1", "ask", r#"{"question": "Which day?"}"#);
+    cloud.done("r1", "completed");
+    hears_it_out(&mut callee, "talk:r1");
+    let notes = || {
+        let items = cloud.frames_of("conversation.item.create");
+        let system = items
+            .iter()
+            .filter(|i| i["item"]["role"] == "system")
+            .count();
+        let outputs = cloud.told(1);
+        let outputs = outputs
+            .iter()
+            .filter(|i| i["type"] == "function_call_output");
+        (
+            system,
+            outputs.count(),
+            cloud.frames_of("response.create").len(),
+        )
+    };
+    assert!(
+        wait_until(4 * WAIT, || notes() == (1, 0, 1)),
+        "{:?}",
+        notes()
+    );
+    assert!(asked.elapsed() >= Duration::from_secs(10));
+    cloud.says("r2", "Still checking.", 1);
+    cloud.done("r2", "completed");
+    hears_it_out(&mut callee, "talk:r2");
+    assert!(
+        wait_until(6 * WAIT, || notes() == (1, 1, 2)),
+        "{:?}",
+        notes()
+    );
+    assert!(asked.elapsed() >= Duration::from_secs(30));
+    let told = cloud.told(3);
+    assert!(
+        told[1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("still checking")
+    );
+    assert!(
+        told[2]["output"]
+            .as_str()
+            .unwrap()
+            .contains("No answer came")
+    );
+    sense.stop();
+}
+
+/// Without a speech model the Realtime model reads the opening, and says what it read.
+#[test]
+fn an_opening_the_model_reads_is_written_down_once() {
+    for old in [false, true] {
+        let (cloud, host, sense, _audio) = phone_line_with(|bridge| {
+            bridge.talks = true;
+            bridge.speech_model = None;
+        });
+        cloud.hold_next_reply.store(true, Ordering::SeqCst);
+        let asked = json!({"to": "+15550142", "opening": OPENING, "follow": true});
+        let (mut callee, _) = they_pick_up_when_asked(&host, &sense, asked);
+        assert!(hears_us(&mut callee, WAIT).is_some());
+        let kind = |of: &str| match old {
+            true => format!("response.audio_transcript.{of}"),
+            false => format!("response.output_audio_transcript.{of}"),
+        };
+        let transcript = |id: &str, text: &str| {
+            let item = format!("item-{id}");
+            cloud.push(
+                json!({"type": kind("delta"), "response_id": id, "item_id": item, "delta": text}),
+            );
+            cloud.push(
+                json!({"type": kind("done"), "response_id": id, "item_id": item,
+                "output_index": 0, "content_index": 0, "transcript": text}),
+            );
+        };
+        transcript("rt-1", OPENING);
+        cloud.done("rt-1", "completed");
+        hears_it_out(&mut callee, "open:CA-OUT1");
+        assert!(wait_until(WAIT, || cloud.frames_of("session.update").len() == 2));
+        cloud.says("r1", "", 0);
+        transcript("r1", "Are you there?");
+        cloud.calls("r1", "ask", r#"{"question": "Shall I wait?"}"#);
+        let said = news(&host, Value::Null)["said"].clone();
+        assert_eq!(
+            said,
+            json!([format!("You: {OPENING}"), "You: Are you there?"])
+        );
+        sense.stop();
+    }
+}
+
+/// Whoever asked for a call and never heard its id finds it by what it was asked for under.
+#[test]
+fn a_call_is_found_by_the_key_it_was_asked_for_under() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let asked = json!({"to": "+15550142", "opening": OPENING, "follow": true, "key": "k1"});
+    let (_callee, _) = they_pick_up_when_asked(&host, &sense, asked);
+    let found = follow(&host, json!({"key": "k1"}));
+    assert_eq!(found, json!({"news": "none", "call_id": "CA-OUT1"}));
+    let other = act(
+        &host,
+        "other",
+        ActionName::VoiceFollow,
+        json!({"key": "k2"}),
+    );
+    assert_eq!(other["status"], "error", "{other}");
+    assert_eq!(placed_calls(&cloud).len(), 1);
+    // A word from the agent that answers no question.
+    let note = json!({"text": "Wrong number: apologise.", "note": true, "once": "a"});
+    for _ in 0..2 {
+        follow(&host, json!({"call_id": "CA-OUT1", "answer": note}));
+    }
+    let told = || cloud.frames_of("conversation.item.create");
+    let notes = || {
+        let told = told();
+        let text = |f: &Value| f["item"]["content"][0]["text"].to_string();
+        told.iter()
+            .filter(|f| text(f).contains("apologise"))
+            .count()
+    };
+    assert!(wait_until(WAIT, || notes() > 0));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(notes(), 1);
+    sense.stop();
+}
+
+/// A model that can't hold a conversation says so before a call, not on it.
+#[test]
+fn a_voice_that_talks_is_checked_with_the_session_it_will_need() {
+    let (cloud, addr) = FakeCloud::start();
+    let mut cfg = bridge_config(addr);
+    assert_eq!(verify_credentials(&cfg), Ok(()));
+    assert!(cloud.frames_of("session.update").is_empty());
+    cfg.talks = true;
+    assert_eq!(verify_credentials(&cfg), Ok(()));
+    let session = cloud.frames_of("session.update").remove(0)["session"].clone();
+    assert_eq!(session["tools"].as_array().unwrap().len(), 4);
+    cfg.transcription_model = "gpt-nope".into();
+    let Err(CredentialProblem::Rejected(why)) = verify_credentials(&cfg) else {
+        panic!("it can hold no call");
+    };
+    assert!(why.starts_with("OpenAI turned down"), "{why}");
 }
 
 #[test]
@@ -3361,6 +3582,13 @@ fn a_call_nobody_follows_or_a_voice_that_may_not_talk_is_the_agents_turn_by_turn
         hears_it_out(&mut callee, "open:CA-OUT1");
         cloud.they_say("yes", "Yes, at eight.");
         assert_eq!(texts(&host).1[1], "Yes, at eight.");
+        // The agent hears of words nobody could write down, and speaks for itself.
+        cloud.starts_talking("mumble");
+        cloud.stops_talking("mumble");
+        let kind = "conversation.item.input_audio_transcription.failed";
+        cloud.push(json!({"type": kind, "item_id": "mumble"}));
+        let (_, heard) = texts(&host);
+        assert!(heard[0].contains("couldn't be written down"), "{heard:?}");
         let session = cloud.frames_of("session.update");
         assert_eq!(session.len(), 1);
         assert_eq!(session[0]["session"].get("tools"), None);
