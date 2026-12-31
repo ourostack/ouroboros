@@ -1050,7 +1050,19 @@ pub(crate) fn resolving(task: &ScheduledTask, monitor: &JobMonitor) -> bool {
 pub(crate) fn assigned_steps(task: &ScheduledTask) -> impl Iterator<Item = &str> {
     let live = !crate::heart::scheduler::will_run_as_guest(task)
         && (task.status != "active" || task.next_run_ms.is_some());
-    obligations::step_refs(&task.prompt).filter(move |_| live)
+    let brief = if super::hand_off::is_job(&task.id) {
+        task.prompt
+            .split_once("\n\nThe job: ")
+            .and_then(|(_, job)| job.split_once("\nDone means: "))
+            .map_or(task.prompt.as_str(), |(job, _)| job)
+    } else if super::hand_off::is_of_one(&task.id) {
+        // A reminder quotes the job, its output and the person's words. It does
+        // not take on any of those assignments by repeating them.
+        ""
+    } else {
+        &task.prompt
+    };
+    obligations::step_refs(brief).filter(move |_| live)
 }
 
 /// What a watch is for, as its machine tells the agent's other copies.

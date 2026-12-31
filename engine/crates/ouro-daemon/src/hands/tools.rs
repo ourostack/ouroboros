@@ -3593,7 +3593,8 @@ mod web_search_wiring_tests {
             assert_eq!(said["confirmed"] == false, !confirmed, "{said}");
             assert_eq!(said["note"].is_string(), !confirmed, "{said}");
             assert_eq!(said["delivered_at"].as_u64(), confirmed.then_some(7));
-            assert!(crate::Delivered::from_receipt(&input, &said).is_some());
+            let sent = crate::Delivered::from_receipt(&input, &said).unwrap();
+            assert_eq!(sent.confirmed, confirmed);
         }
     }
 

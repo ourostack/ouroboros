@@ -1209,9 +1209,19 @@ fn tick(n: u64) -> Reply {
 #[test]
 fn a_job_that_ticks_its_steps_goes_on_and_tells_its_result_once() {
     // With a third step still open, or with the whole ask done and so owed a report.
-    for steps in [
-        &["compare the fares", "tell her", "book it"][..],
-        &["compare the fares", "tell her"][..],
+    for (steps, brief) in [
+        (
+            &["compare the fares", "tell her", "book it"][..],
+            "Compare them.\nPromise-Step: trams#1\nPromise-Step: trams#2",
+        ),
+        (
+            &["compare the fares", "tell her"][..],
+            "Compare them.\nPromise-Step: trams#1\nPromise-Step: trams#2",
+        ),
+        (
+            &["compare the fares", "tell her"][..],
+            "Promise-Step: trams#1\nCompare them.\nPromise-Step: trams#2",
+        ),
     ] {
         let w = world(model(move |prompt, request| {
             assert!(
@@ -1227,7 +1237,7 @@ fn a_job_that_ticks_its_steps_goes_on_and_tells_its_result_once() {
         }));
         w.asked(steps);
         let mut job = comparison();
-        job["job"] = json!("Compare them.\nPromise-Step: trams#1\nPromise-Step: trams#2");
+        job["job"] = json!(brief);
         w.hand_off(&job);
         w.settle();
         w.settle();

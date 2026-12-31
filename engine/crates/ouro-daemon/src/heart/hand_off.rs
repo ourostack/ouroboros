@@ -252,14 +252,8 @@ pub(crate) fn is_untold(arc: &ArcStore, task: &ScheduledTask) -> bool {
 /// How the reminder that a job has ended begins.
 const OVER: &str = "A job you handed off is over";
 
-/// The brief of the job whose end `task` tells of, if it is such a reminder. It says so itself,
-/// because another machine has it without the record of its job.
-pub(crate) fn ended_brief(task: &ScheduledTask) -> Option<&str> {
-    let tells = is_of_one(&task.id) && !is_job(&task.id) && task.title.starts_with(OVER);
-    // What the job wrote comes before its brief, and isn't read for steps.
-    tells
-        .then(|| task.prompt.rsplit_once("\n\nThe job: "))?
-        .map(|(_, brief)| brief)
+pub(crate) fn is_ending(task: &ScheduledTask) -> bool {
+    is_of_one(&task.id) && !is_job(&task.id) && task.title.starts_with(OVER)
 }
 
 /// Whether a turn with `trust` may see `task`: a handed-off job and its wake, only with the trust
@@ -1007,6 +1001,11 @@ fn save(arc: &ArcStore, rows: &[&Row], wake: Option<&ScheduledTask>) -> ouro_arc
             tx.cas_update(KIND_HAND_OFFS, &row.id, row.generation, &body)?;
         }
         if let Some(wake) = wake {
+            if is_ending(wake) {
+                for row in rows {
+                    super::obligations::carry::bind_reminder(tx, wake, &row.job.job)?;
+                }
+            }
             tx.put_record(KIND_SCHEDULED_TASKS, &wake.id, &serde_json::to_value(wake)?)?;
         }
         Ok(())

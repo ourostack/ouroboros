@@ -556,9 +556,17 @@ pub struct Delivered {
     pub text: String,
     /// When its sense delivered it, if the receipt says.
     pub at_ms: Option<u64>,
+    /// An unconfirmed send still prevents a duplicate, but cannot settle a report.
+    pub confirmed: bool,
 }
 
 impl Delivered {
+    fn confirmed_receipt(receipt: &Value) -> bool {
+        receipt["confirmed"] != false
+            && !hands::outbound_record::is_unconfirmed(receipt)
+            && receipt["attachment_error"].is_null()
+    }
+
     fn from_receipt(input: &Value, receipt: &Value) -> Option<Self> {
         if receipt["delivered"] != true {
             return None;
@@ -583,6 +591,7 @@ impl Delivered {
                 .trim()
                 .to_string(),
             at_ms: receipt["delivered_at"].as_u64(),
+            confirmed: Self::confirmed_receipt(receipt),
         })
     }
 
