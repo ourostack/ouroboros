@@ -997,11 +997,15 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
         }
         if (!binding?.active) return JSON.stringify({ error: "resolve_await is limited to the current relationship request or bound external event", code: "outside-request" })
         authorized = existing
+      } else if (a.verdict === "yes" && !validateName(a.name)) {
+        // Capture the instance before waiting. A filing that wins the lock must not inherit this decision.
+        authorized = readAwaitDefinition(agentRoot, a.name)
+        if (!authorized) return JSON.stringify({ error: `await "${a.name}" not found in awaiting/`, code: "await-not-found" })
       }
       const resolve = () => resolveAwaitTool(a, ctx, agentRoot, agentName, authorized)
       // A self wake must check the note it saw and advance the event in the same critical section.
       // Request deliveries may wait on another service; their archive checks the instance again after sending.
-      return a.verdict === "yes" && !authorized?.request_id ? withAwaitDecision(agentRoot, a.name, resolve) : resolve()
+      return a.verdict === "yes" && authorized && selfFiled(authorized) ? withAwaitDecision(agentRoot, a.name, resolve) : resolve()
     },
     ax: { id: "tool:resolve_await", group: "turn-awaits", when: "Record what you saw on a scheduled check, or flag an error in your own watch when a family peer points it out.", effect: "write", errors: [
       { code: "invalid-await-name", means: "name was empty or had characters other than letters, digits, underscores and hyphens.", fix: "Call again with a name such as dentist_reply or pr-1234-merged." },
