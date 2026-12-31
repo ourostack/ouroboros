@@ -7508,8 +7508,9 @@ impl Daemon {
                 self.clock.now_ms(),
                 desk.as_ref(),
                 Some(key),
+                &self.redactor,
             ) {
-                push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
+                push_line(&mut evidence, &text);
             }
         }
         // The evidence rides on the turn's own user message and is saved with it, so `system`

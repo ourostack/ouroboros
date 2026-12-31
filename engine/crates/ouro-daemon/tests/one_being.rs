@@ -4422,6 +4422,32 @@ fn one_beat_in_four_is_its_own() {
 }
 
 #[test]
+fn an_own_beat_shows_its_page_with_working_links_and_no_secrets() {
+    // Made up: they open nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let secret = "ghp_syntheticsyntheticsynthetic";
+    let beats = Beats::new();
+    beats.own(3);
+    write(
+        &beats.root,
+        "cares.md",
+        &format!("Our bike plan: {link} and {secret}\n"),
+    );
+    let sent = format!("Nora's plan: {link}");
+    delivered(&beats.daemon, "plan", OWNER_CHAT, &sent);
+    let own = beats.beat();
+    assert!(own.contains(OWN), "{own}");
+    assert!(
+        own.contains(&format!("Our bike plan: {link} and ")),
+        "{own}"
+    );
+    assert!(!own.contains(secret), "{own}");
+    // The board on the same beat quotes another chat, so the key stays out of it.
+    let hidden = "Nora's plan: https://plans.example/s/[REDACTED:link-key]";
+    assert!(own.contains(hidden), "{own}");
+}
+
+#[test]
 fn somebody_waiting_comes_first() {
     let beats = Beats::new();
     let arc = beats.daemon.arc_store().unwrap();

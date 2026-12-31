@@ -2774,8 +2774,9 @@ impl HabitRunner for LiveHabitRunner {
             &view,
             (lane == LaneName::Inner && !trust.is_guest()).then_some(model.as_ref()),
             now_ms,
+            &self.redactor,
         ) {
-            crate::push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
+            crate::push_line(&mut evidence, &text);
         }
         let instructions = crate::instructions_for(&self.instructions, trust);
         let instructions = crate::with_skills(instructions, &version.extensions.skills);
