@@ -54,10 +54,10 @@ use ouro_core::subagent::{NarrowedTools, stopped_short};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
 use ouro_core::{
-    AS_SAID, Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor,
-    OsRng, Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec,
-    SubagentState, SubagentStatus, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust, Usage, deed, random_hex,
+    AS_SAID, AS_SEEN, Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError,
+    ModelExecutor, OsRng, Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner,
+    SubagentSpec, SubagentState, SubagentStatus, ToolCall, ToolContext, ToolDescriptor,
+    ToolExecutor, ToolOutcome, Trust, Usage, deed, random_hex,
 };
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -2516,8 +2516,9 @@ impl ToolExecutor for DaemonTools {
                             "description": "Any file by absolute path (Family trust), up to 25 MiB each. Teams takes only pictures. A2A takes up to 10 files totaling 512 KiB with the caption. Older peers get just the text; check `attachment_error`.",
                             "items": {
                                 "type": "object",
-                                "required": ["path"],
+                                "required": [AS_SEEN, "path"],
                                 "properties": {
+                                    AS_SEEN: {"type": "string", "description": "Open the file as they will, then write what in it looks different from the rest, or from what `text` says, and the question they'd ask about that, in their words. Answer it in `text`, even if only to say you don't know yet, or put the file right first. \"none\" if nothing does. If you can't open it, say what you checked instead."},
                                     "path": {"type": "string", "description": "Absolute path of the file, for example a photo you received or an image you saved in the workspace."},
                                     "name": {"type": "string", "description": "Optional file name the recipient sees; the file's own name by default."},
                                     "mime": {"type": "string", "description": "Optional type, used only when the file's bytes don't show it."}
