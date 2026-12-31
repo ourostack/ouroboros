@@ -33,7 +33,7 @@ const PRODUCT_SDKS = [
 ]
 const CAPS = {
   version: { modules: 240, maxRssMb: 125 },
-  daemon: { modules: 260, maxRssMb: 130 },
+  daemon: { modules: 200, maxRssMb: 130 },
 }
 
 const REPO_ROOT = process.cwd()

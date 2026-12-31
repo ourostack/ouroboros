@@ -250,7 +250,7 @@ describe("sealChatMessage", () => {
     const to = mintIdentity()
     const sealed = sealEnvelope({
       sodium, friendsKind: "coordination", fromIdentity: from, recipientDid: to.did,
-      envelope: { fromAgentId: from.did, missionId: "m-1", op: "claim", issuedAt: new Date().toISOString() },
+      envelope: { fromAgentId: from.did, intent: "request", subject: { missionKey: "m-1", title: "A mission" }, issuedAt: new Date().toISOString() },
       recipientX25519Pub: keyAgreementFromDidKey({ sodium, ed25519Pub: to.ed25519Pub }),
     })
     const message = wrapInDataPart({ sealedEnvelope: sealed, recipientDid: to.did })

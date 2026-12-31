@@ -7086,7 +7086,7 @@ describe("ouro friend CLI execution", () => {
       externalIds: expect.arrayContaining([
         expect.objectContaining({ provider: "imessage-handle", externalId: "+1234567890" }),
       ]),
-    }))
+    }), { expectedGeneration: undefined })
     expect(mockFriendStore.findByExternalId).toHaveBeenCalledWith("imessage-handle", "+1234567890")
   })
 
@@ -7267,7 +7267,7 @@ describe("ouro friend CLI execution", () => {
       externalIds: [
         expect.objectContaining({ provider: "local", externalId: "ari" }),
       ],
-    }))
+    }), { expectedGeneration: undefined })
   })
 
   it("ouro friend unlink returns not-found when friend does not exist", async () => {
@@ -8501,6 +8501,7 @@ describe("ouro friend update", () => {
         trustLevel: "family",
         role: "family",
       }),
+      { expectedGeneration: undefined },
     )
   })
 

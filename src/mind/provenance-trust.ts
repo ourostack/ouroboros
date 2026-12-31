@@ -1,5 +1,5 @@
 import type { DiaryEntryProvenance } from "./diary"
-import { isTrustedLevel, type TrustLevel } from "@ouro.bot/friends"
+import { isTrustedLevel, type TrustLevel } from "@ouro.bot/friends/types"
 
 export type ProvenanceTrust = "self" | "trusted" | "external"
 
