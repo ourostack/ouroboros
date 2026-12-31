@@ -32,10 +32,17 @@ impl Chat {
     fn new(
         turn: impl Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync + 'static,
     ) -> Self {
+        Self::with_caps(typing(), turn)
+    }
+
+    fn with_caps(
+        caps: Capabilities,
+        turn: impl Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync + 'static,
+    ) -> Self {
         let runner = FnRunner::new(turn);
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
         let rig = rig_on(clock.clone(), runner.clone(), |c| c.settle_ms = 0);
-        let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+        let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
         assert!(client.wait_connected(T));
         Self {
             rig,
@@ -91,14 +98,31 @@ impl Chat {
 /// message (ouroboros#5463).
 #[test]
 fn one_message_gets_one_answer_however_long_its_turn_takes() {
+    check_one_answer(None);
+    check_one_answer(Some("private"));
+}
+
+fn check_one_answer(thread: Option<&'static str>) {
     let (gate, asked) = (Arc::new(Gate::default()), Arc::new(Mutex::new(0)));
     let (busy, turns) = (gate.clone(), asked.clone());
-    let chat = Chat::new(move |_, _| {
+    let caps = Capabilities {
+        threading: thread.is_some(),
+        ..typing()
+    };
+    let chat = Chat::with_caps(caps, move |req, _| {
+        if let Some(id) = thread {
+            assert_eq!(
+                req.reply_to.as_ref().unwrap().arguments()["conversation_id"],
+                format!("chat:c1#{id}")
+            );
+        }
         *turns.lock().unwrap() += 1;
         busy.pass();
         TurnReply::Text("At two.".into())
     });
-    chat.nora("k1", "what time's the van?");
+    let mut ask = inbound("chat-dm", "c1", "alice-ext", "k1", "what time's the van?");
+    ask.thread_id = thread.map(str::to_owned);
+    chat.client.send_inbound(&ask).unwrap();
     gate.wait_reached(1);
     chat.an_hour();
     assert_eq!(*asked.lock().unwrap(), 1);
@@ -106,6 +130,10 @@ fn one_message_gets_one_answer_however_long_its_turn_takes() {
     gate.release();
     assert!(chat.rig.host.wait_idle(T));
     assert_eq!(chat.rec.texts(), ["At two."]);
+    assert_eq!(
+        chat.rec.outbound.lock().unwrap()[0].thread_id.as_deref(),
+        thread
+    );
     assert_eq!(*asked.lock().unwrap(), 1);
     chat.end(&gate);
 }

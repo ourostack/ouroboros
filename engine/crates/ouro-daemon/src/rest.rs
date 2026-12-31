@@ -194,10 +194,16 @@ impl Rest {
         error: bool,
         live: Option<(&ToolContext, &str)>,
     ) {
-        let (Some(chat), Ok(to)) = (&self.reply, tools::destination(input)) else {
+        let transport = tools::send_transport(self.host.as_ref(), input);
+        let (Some(chat), Ok(to)) = (
+            &self.reply,
+            tools::destination_on(input, transport.as_deref()),
+        ) else {
             return;
         };
-        if to.sense != chat.sense || to.conversation_id != chat.conversation_id {
+        let (conversation, thread) =
+            ouro_core::session::send_target(&chat.sense, &chat.conversation_id);
+        if to.sense != chat.sense || to.conversation_id != conversation || to.thread_id != thread {
             return;
         }
         let confirmed = if error {
@@ -211,7 +217,7 @@ impl Rest {
                 if files || action.trim().is_empty() {
                     return None;
                 }
-                tools::sent_key(&ctx.session_id, action, input)
+                Some(tools::sent_key_to(&ctx.session_id, action, input, &to))
             });
             if let Some(key) = key {
                 match self.store.get_side_effect(&key) {
@@ -226,10 +232,7 @@ impl Rest {
             let delivered = receipt
                 .as_ref()
                 .and_then(|r| Delivered::from_receipt(input, r));
-            if delivered
-                .as_ref()
-                .is_some_and(|d| !d.is_to(&chat.sense, &chat.conversation_id))
-            {
+            if delivered.as_ref().is_some_and(|d| !d.in_room(chat)) {
                 return;
             }
             // Without a turn-bound key a replay can belong to a previous turn.
@@ -308,13 +311,17 @@ impl Rest {
         let questions = owed.len();
         if let Some(to) = &req.reply_to {
             let transport = req.transport.as_deref().unwrap_or(&to.sense);
-            if let Ok(messages) = store.owed_in_chat(
-                transport,
-                &to.conversation_id,
-                now.saturating_sub(OWED_WINDOW_MS),
-            ) {
+            let (chat, thread) = ouro_core::session::send_target(&to.sense, &to.conversation_id);
+            if let Ok(messages) =
+                store.owed_in_chat(transport, chat, now.saturating_sub(OWED_WINDOW_MS))
+            {
                 for m in messages {
                     let p = &m.payload["params"];
+                    if !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&transport)
+                        && p["thread_id"].as_str() != thread
+                    {
+                        continue;
+                    }
                     let text = p["content_blocks"]
                         .as_array()
                         .into_iter()

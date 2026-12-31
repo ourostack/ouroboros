@@ -147,6 +147,10 @@ enum Card {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ApprovalOrigin {
     pub key: String,
+    /// A spent approval can start a new turn that asks for another approval.
+    /// Its sends belong to that turn, but the original asker still owns the request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continuations: Vec<String>,
     pub friend_id: Option<String>,
     pub trust: Trust,
 }
@@ -519,6 +523,7 @@ mod tests {
         for trust in Trust::ALL {
             card.origin = Some(ApprovalOrigin {
                 key: "k".into(),
+                continuations: Vec::new(),
                 friend_id: None,
                 trust,
             });
