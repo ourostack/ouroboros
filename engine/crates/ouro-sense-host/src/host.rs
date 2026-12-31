@@ -729,13 +729,10 @@ impl Conv {
             .into_iter()
             .partition(|job| job.key == key || (!running && job.burst.as_deref() == Some(key)));
         self.queue = rest;
-        let queued: Vec<Job> = Vec::from(queued);
-        self.unheard
-            .retain(|job| queued.iter().all(|gone| gone.key != job.key));
         Stopped {
             running,
             unseen,
-            queued,
+            queued: queued.into(),
         }
     }
 
