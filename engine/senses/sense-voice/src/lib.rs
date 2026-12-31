@@ -212,6 +212,12 @@ impl VoiceSense {
         self.shutdown.wait(for_up_to)
     }
 
+    /// Runs until the host shuts the sense down.
+    pub fn run(self) {
+        while !self.shut_down(Duration::from_millis(100)) {}
+        self.stop();
+    }
+
     pub fn stop(mut self) {
         if let Some(s) = self.server.take() {
             s.stop();
