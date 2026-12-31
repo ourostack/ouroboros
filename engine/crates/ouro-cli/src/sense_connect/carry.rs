@@ -499,8 +499,7 @@ impl Connect<'_> {
         }
         // Whatever the vault says it came from, so also when that is this computer.
         let had = (self.may_have)(channel.id);
-        let (stopped, others): (Vec<_>, Vec<_>) = had.into_iter().partition(|had| had.stopped);
-        let mut others = others.into_iter();
+        let mut others = had.into_iter().filter(|had| !had.stopped);
         if let Some(copies::Had { machine, name, .. }) = others.next() {
             let mut text = self.may_run(&machine, &name, record.is_some());
             let too: Vec<_> = others
@@ -515,18 +514,26 @@ impl Connect<'_> {
             return Brought::new(channel, "elsewhere", stays);
         }
         let Some(record) = record else {
-            return Brought::stopped(
-                channel,
-                (
-                    "the agent's vault doesn't have it yet".into(),
-                    format!(
-                        "run `{}` here, or run `ouro update` on the computer that had it, wait two minutes, and run `{again}` here again",
-                        self.command(),
-                    ),
-                ),
-            );
+            let by_hand = self.command();
+            let old = self.stopped_on(None);
+            let fix = if old.is_empty() {
+                format!(
+                    "run `{by_hand}` here, or run `ouro update` on the computer that had it, wait two minutes, and run `{again}` here again"
+                )
+            } else {
+                // The line deletes what the vault's copy is made from, so it comes second.
+                format!(
+                    "on {}, start the agent again with `ouro-v2 up --agent {}`, run `ouro update`, wait two minutes, and run `{again}` here again. Or set it up here by hand: paste this in Terminal there, or both could answer the same person once `{}` runs there again: `{}`. Then run `{by_hand}` here",
+                    old.join(" and on "),
+                    agent_word(self.bundle),
+                    self.agent,
+                    self.unload()
+                )
+            };
+            let problem = "the agent's vault doesn't have it yet";
+            return Brought::stopped(channel, (problem.into(), fix));
         };
-        self.brought(record, &stopped)
+        self.brought(record)
     }
 
     /// Why the channel stays with the computer `record` came from, and what a person can do, when
@@ -604,9 +611,19 @@ impl Connect<'_> {
         format!("launchctl bootout gui/$UID/{label}; rm -f ~/Library/LaunchAgents/{label}.plist")
     }
 
-    /// Sets this channel up from `record`, and warns of the computer it came from and of those in
-    /// `stopped`: `down` there stops the agent, and leaves this channel's job to take it up again.
-    fn brought(&self, record: &Value, stopped: &[copies::Had]) -> Brought {
+    /// The computers this channel's job may still be on though the agent stopped there, without
+    /// the one `record` came from.
+    fn stopped_on(&self, record: Option<&Value>) -> Vec<String> {
+        let from = record.and_then(|record| record["machine"]["id"].as_str());
+        let had = (self.may_have)(self.channel.id).into_iter();
+        had.filter(|had| had.stopped && from != Some(&had.machine))
+            .map(|had| had.name)
+            .collect()
+    }
+
+    /// Sets this channel up from `record`, and warns of every computer that had it: `down` there
+    /// stops the agent, and leaves this channel's job to take it up again.
+    fn brought(&self, record: &Value) -> Brought {
         let did = self.from(record);
         // Teams counts as needing a person even when it is set up.
         let set_up =
@@ -614,10 +631,7 @@ impl Connect<'_> {
         let mut brought = Brought::of(self.channel, did);
         let from = self.stands(record).filter(|s| *s != Standing::Lost);
         let mut old: Vec<_> = from.map(|_| came_from(record)).into_iter().collect();
-        let others = stopped
-            .iter()
-            .filter(|had| record["machine"]["id"] != had.machine.as_str());
-        old.extend(others.map(|had| had.name.clone()));
+        old.extend(self.stopped_on(Some(record)));
         if set_up && !old.is_empty() {
             brought.warning = Some(format!(
                 "On {}, paste this in Terminal: `{}`. Without it, both could answer the same person once `{}` runs there again, such as after a login.",

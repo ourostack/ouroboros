@@ -186,6 +186,18 @@ fn every_computer_that_stopped_gets_the_line_that_ends_its_channel() {
         let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
         assert_eq!(states, ["telegram here"], "{said}");
         assert!(said.contains(on), "{said}");
+
+        // The vault may never get one that somebody set up there by hand.
+        new.says.replace(vec![json!({})]);
+        new.copies[0]["senses"] = json!(["teams"]);
+        let (said, states) = new.bring(&[&TEAMS], &[]);
+        assert_eq!(states, ["teams needs_you"], "{said}");
+        assert!(
+            said.contains("on Desk Mac, start the agent again"),
+            "{said}"
+        );
+        let line = "bot.ouro.v2.ada.teams.plist`. Then run `ouro connect teams --agent ada` here";
+        assert!(said.contains(line), "{said}");
     }
 }
 
