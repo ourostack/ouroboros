@@ -541,6 +541,7 @@ impl TurnRunner for DaemonTurnRunner {
         key: &str,
         on_delta: &mut dyn FnMut(&str),
     ) -> TurnReply {
+        ouro_sandbox::someone_waits();
         self.answer(self.turn(req), key, req, on_delta)
     }
 
@@ -564,6 +565,7 @@ impl TurnRunner for DaemonTurnRunner {
         decision: &ApprovalDecision,
         cancel: &CancelToken,
     ) -> ResumeReply {
+        ouro_sandbox::someone_waits();
         let answer = ouro_core::policy::ApprovalAnswer {
             checkpoint_id: decision.checkpoint_id.clone(),
             digest: decision.digest.clone(),
