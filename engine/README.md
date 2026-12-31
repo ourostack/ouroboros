@@ -161,7 +161,7 @@ After `up` reports a sense socket, `status --json` keeps that path in `data.sens
 
 `ouro-v2 status` shows the last unexpected stop (`data.last_interruption` in JSON). On restart the agent gets one private notice of each. Reading the status doesn't dismiss it. A fatal panic records its time and source line; its message goes only to the daemon's log. When `ouro-v2 mind` restarts a frozen daemon, the notice says it froze, why the minder thinks so and when it first saw that. Any other kill or a power cut leaves no reason, and the notice says so, with when the daemon was last seen running (noted every 10 seconds) and the longest it can have been down. A clean stop, restart or update sends no notice and leaves the previous interruption in place.
 
-`doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
+`doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. When the daemon runs but is too slow to give its status, the line is `unproven` and names no fix, unless it or a connected sense did name a build that is off main. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
 
 `data.on_main` in `--version --json` reports ancestry at build time. It is `null` when Git history cannot answer. Use `ouro-v2 doctor --probe` to compare with main today.
 

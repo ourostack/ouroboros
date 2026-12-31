@@ -31,6 +31,8 @@ use std::path::Path;
 pub mod codes {
     /// The daemon isn't running, so no sense is answering.
     pub const DAEMON_NOT_RUNNING: &str = "daemon_not_running";
+    /// The daemon runs and didn't answer in time, so nothing is known of its senses.
+    pub const DAEMON_NOT_ANSWERING: &str = "daemon_not_answering";
     /// The agent, or this sense, was paused on purpose.
     pub const SENSE_PAUSED: &str = "sense_paused";
     /// The sense is enabled but not connected to the daemon.
@@ -146,6 +148,8 @@ impl SenseVerdict {
             "call_ended_replies": a.call_ended_replies,
             "latest_turn": a.latest_turn,
             "runs_on": self.runs_on,
+            // An earlier fault has not cleared when nothing could be asked about it.
+            "unread": self.problem.as_ref().is_some_and(|p| p.code == codes::DAEMON_NOT_ANSWERING),
         })
     }
 
@@ -212,7 +216,9 @@ pub fn check(
             // One connected here gets the messages that come here, even paused.
             let off_here = live.is_some_and(|live| {
                 let entry = live_entry(live, id).unwrap_or(&Value::Null);
-                live["paused"] != true && entry["connected"] != true
+                live["daemon_silent"] != true
+                    && live["paused"] != true
+                    && entry["connected"] != true
             });
             match off_here.then(|| copy_with(&copies, id)).flatten() {
                 None => found,
@@ -346,6 +352,17 @@ fn verdict(
             RepairActor::AgentRunnable,
         );
     };
+    if live["daemon_silent"] == true {
+        return red(
+            "the daemon is running but didn't answer in time, so whether this sense works isn't known"
+                .into(),
+            codes::DAEMON_NOT_ANSWERING,
+            format!(
+                "run `ouro-v2 doctor` again in a few minutes: a busy machine's daemon answers late. Only if it still doesn't answer and the machine isn't busy, run {restart}, which cuts off any reply it is writing"
+            ),
+            RepairActor::AgentRunnable,
+        );
+    }
     let entry = live_entry(live, id).unwrap_or(&Value::Null);
     if live["paused"] == json!(true) || entry["paused"] == json!(true) {
         return red(
@@ -1474,6 +1491,20 @@ mod tests {
             down.iter()
                 .all(|v| v.problem.as_ref().unwrap().code == codes::DAEMON_NOT_RUNNING)
         );
+
+        for v in check(Some(&json!({"daemon_silent": true}))) {
+            assert_eq!(
+                v.to_json()["unread"],
+                true,
+                "an earlier fault has not cleared"
+            );
+            let slow = v.problem.unwrap();
+            assert_eq!(slow.code, codes::DAEMON_NOT_ANSWERING);
+            // One that hangs has a way out, after a second look.
+            let (look, restart) = slow.fix.split_once("Only if").unwrap();
+            assert!(look.contains("again in a few minutes"), "{}", slow.fix);
+            assert!(restart.contains("ouro-v2 restart"), "{}", slow.fix);
+        }
 
         let paused = check(Some(&live(json!([]), true)));
         assert_eq!(
