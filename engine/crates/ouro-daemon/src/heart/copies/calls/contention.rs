@@ -34,6 +34,10 @@ impl Remote {
             .tempdir()
             .unwrap();
         git(dir.path(), &["init", "-q", "--bare", "remote.git"]);
+        // Every call, answer and note is a commit of the empty tree, and a machine calls only one whose note it
+        // has read there, so a real remote has that tree before the first call. Without it, writers that
+        // arrive together each try to add it, and on Windows git refuses the push of one that loses (#5660).
+        git(dir.path(), &["--git-dir=remote.git", "mktree"]);
         let bundle = dir.path().join("synthetic.ouro");
         std::fs::create_dir(&bundle).unwrap();
         git(&bundle, &["init", "-q"]);
