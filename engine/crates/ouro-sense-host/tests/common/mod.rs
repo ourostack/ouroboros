@@ -373,6 +373,8 @@ pub struct FnRunner {
     pub wrote: std::sync::atomic::AtomicBool,
     /// The one turn that did, when it matters which.
     pub wrote_as: Mutex<Option<String>>,
+    /// Whether its retried turns go on from saved steps.
+    pub goes_on: std::sync::atomic::AtomicBool,
 }
 
 impl FnRunner {
@@ -388,6 +390,7 @@ impl FnRunner {
             arrived_read: Mutex::default(),
             wrote: false.into(),
             wrote_as: Mutex::default(),
+            goes_on: false.into(),
         })
     }
 }
@@ -402,6 +405,9 @@ impl TurnRunner for FnRunner {
         let which = self.wrote_as.lock().unwrap();
         let this = which.as_ref().is_none_or(|which| which == key);
         Ok(this && self.wrote.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    fn goes_on(&self, _: &str, _: &str) -> Result<bool, String> {
+        Ok(self.goes_on.load(std::sync::atomic::Ordering::SeqCst))
     }
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         (self.run)(req, on_delta)

@@ -517,6 +517,14 @@ impl TurnRunner for DaemonTurnRunner {
             .any(|d| d.is_to(&to.sense, &to.conversation_id)))
     }
 
+    fn goes_on(&self, session: &str, key: &str) -> Result<bool, String> {
+        let history = self.daemon.load_history(session);
+        Ok(crate::resume::goes_on(
+            &history.map_err(|e| e.to_string())?,
+            key,
+        ))
+    }
+
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         self.run_inbound(req, &format!("sense:{}", random_hex(&OsRng, 12)), on_delta)
     }
