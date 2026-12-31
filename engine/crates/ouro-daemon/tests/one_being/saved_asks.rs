@@ -1635,6 +1635,63 @@ fn a_step_named_before_a_pause_comes_along_when_its_ask_moves() {
 }
 
 #[test]
+fn a_withdrawn_go_says_its_card_still_shows_one() {
+    for state in ["later", "stopped", "question"] {
+        let c = Chat::new();
+        let rows = [("publish", "pending"), ("tell-sam", "delivered")];
+        card(&c, "trips/boat", &rows);
+        let path = "desk/trips/boat/task.md";
+        let file = c.daemon.bundle().root().join(path);
+        c.nora("go", "Publish it, tell Sam and Lee.");
+        let opened = c
+            .track(
+                json!({"action":"open","friend":"Nora","words":"Publish it, tell Sam and Lee.",
+                "state":"go","owners":["Nora"],"steps":["publish","tell-sam","tell-lee"],
+                "covers":["publish","tell-sam"],"kept_by":"trips/boat"}),
+            )
+            .unwrap();
+        let id = &opened["id"];
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        for update in opened["card_updates"].as_array().unwrap() {
+            text.push_str(&format!(
+                "\n{}\n",
+                update["input"]["body_append"].as_str().unwrap()
+            ));
+        }
+        write(c.daemon.bundle().root(), path, &text);
+
+        c.nora("change", "Hold on.");
+        let input = if state == "question" {
+            json!({"action":"decide","id":id,"needs":[{"question":"Which day?","of":"Nora",
+                "by":"2026-12-21","if_no_answer":"wait"}]})
+        } else {
+            json!({"action":"decide","id":id,"state":state,"words":"Hold on."})
+        };
+        let held = c.track(input).unwrap();
+        let next = held["next"].as_str().unwrap();
+        assert!(
+            next.contains("still says a person asked for trips/boat#publish"),
+            "{state}: {held}"
+        );
+        assert!(!next.contains("tell-sam") && !next.contains("tell-lee"));
+        assert_eq!(held["card_updates"], json!([]), "{state}");
+
+        let input = if state == "question" {
+            json!({"action":"decide","id":id,"needs":[]})
+        } else {
+            c.nora("again", "Go on, publish it.");
+            json!({"action":"decide","id":id,"state":"go","words":"Go on, publish it.",
+                "covers":["publish"]})
+        };
+        let again = c.track(input).unwrap();
+        assert_eq!(again["card_updates"], json!([]), "{state}: {again}");
+        let next = again["next"].as_str().unwrap();
+        assert!(next.contains("trips/boat#publish has a go."), "{again}");
+        assert_eq!(row_of(&c, id, 0), "trips/boat#publish");
+    }
+}
+
+#[test]
 fn an_idle_card_is_shown_while_any_agreed_step_uses_it_and_not_for_parked_ones() {
     let idle = "trips/van (last update unknown)";
     let c = Chat::new();
