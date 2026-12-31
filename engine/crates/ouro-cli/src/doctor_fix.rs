@@ -876,28 +876,27 @@ fn repair_senses(daemon: &Daemon) -> Vec<Value> {
         return Vec::new();
     };
     let live = client.senses().ok();
-    let mut mended = Vec::new();
-    for verdict in ouro_daemon::nerves::sense_checks::check_senses(daemon, live.as_ref()) {
-        // One slow sense can use up the time, so what the ones before it did is said first.
-        crate::doctor_progress::repaired(&receipts(&mended, sense_receipt));
-        let step = format!("what it can repair in its {} sense", verdict.sense);
-        crate::doctor_progress::checking(&step, &Value::Null);
-        mended.extend(repairs(
-            std::slice::from_ref(&verdict),
-            |id| client.ask_sense(id, "repair"),
-            |id| ouro_daemon::heart::launchd::restart_sense(root, id),
-            |id| wait_connected(&client, id),
-        ));
-    }
-    mended
+    repairs(
+        &ouro_daemon::nerves::sense_checks::check_senses(daemon, live.as_ref()),
+        |id, mended| {
+            crate::doctor_progress::repaired(&receipts(mended, sense_receipt));
+            let step = format!("what it can repair in its {id} sense");
+            crate::doctor_progress::checking(&step, &Value::Null);
+        },
+        |id| client.ask_sense(id, "repair"),
+        |id| ouro_daemon::heart::launchd::restart_sense(root, id),
+        |id| wait_connected(&client, id),
+    )
 }
 
 /// One that has dropped off the daemon has its launchd job restarted (`restart`) and is given
 /// time to reconnect (`back`); each connected one is asked to put right its own wiring (`ask`,
 /// `sense.repair`: a BlueBubbles webhook for iMessage). One that runs on another machine is left
-/// alone. One receipt per sense that said or did something.
+/// alone. One receipt per sense that said or did something. `next` hears each sense before its
+/// repair, with the receipts so far, because one slow sense can use up the doctor's time.
 fn repairs(
     verdicts: &[ouro_daemon::nerves::sense_checks::SenseVerdict],
+    next: impl Fn(&str, &[Value]),
     ask: impl Fn(&str) -> Result<Value, String>,
     restart: impl Fn(&str) -> Result<String, String>,
     back: impl Fn(&str) -> bool,
@@ -907,6 +906,7 @@ fn repairs(
         |sense: &str, ok: bool, did: String| json!({"sense": sense, "ok": ok, "did": did});
     let mut out = Vec::new();
     for v in verdicts.iter().filter(|v| v.runs_on.is_none()) {
+        next(&v.sense, &out);
         let code = v.problem.as_ref().map(|p| p.code);
         if code == Some(codes::SENSE_DISCONNECTED) {
             out.push(match restart(&v.sense) {
@@ -1301,8 +1301,10 @@ mod tests {
             v("quiet", Some(codes::SENSE_PAUSED)),
             moved,
         ];
+        let said = std::cell::RefCell::new(Vec::new());
         let got = super::repairs(
             &verdicts,
+            |id, mended| said.borrow_mut().push((id.to_string(), mended.len())),
             |id| match id {
                 "imessage" => Ok(json!({"ok": true, "says": "webhook registered again"})),
                 "mail" => Ok(json!({"ok": false, "error": "401"})),
@@ -1324,6 +1326,22 @@ mod tests {
                 json!({"sense": "voice", "ok": false, "did": "restarted bot.ouro.sense-voice; it hasn't reconnected yet"}),
                 json!({"sense": "a2a", "ok": false, "did": "no launchd job runs sense-a2a for this bundle"}),
                 json!({"sense": "mail", "ok": false, "did": "repair failed: 401"}),
+            ]
+        );
+        // Before each one on this machine, with what the ones before it did.
+        let said = said.into_inner();
+        let said: Vec<_> = said.iter().map(|(id, n)| (id.as_str(), *n)).collect();
+        assert_eq!(
+            said,
+            [
+                ("imessage", 0),
+                ("teams", 1),
+                ("voice", 2),
+                ("a2a", 3),
+                ("mail", 4),
+                ("cli", 5),
+                ("old", 5),
+                ("quiet", 5),
             ]
         );
     }
