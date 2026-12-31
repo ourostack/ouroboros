@@ -273,6 +273,40 @@ fn a_habit_pause_asks_once_at_its_end_even_with_the_heartbeat_off() {
 }
 
 #[test]
+fn cancelling_a_pause_question_keeps_the_whole_reason_available_by_task_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), json!({}));
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    write_file(
+        &root,
+        "habits/walk.md",
+        &format!(
+            "---\nstatus: paused\npause_reason: See {link}\npause_until: 2026-12-10T08:00:00Z\n---\nWalk.\n"
+        ),
+    );
+    let (clock, daemon) = open(&root, at("2026-12-10T08:00:00Z"));
+    let model = Recorder::new();
+    let scheduler = make_scheduler(&daemon, &model, SchedulerConfig::default());
+    assert!(scheduler.tick().errors.is_empty());
+    let task = daemon
+        .arc_store()
+        .unwrap()
+        .list_scheduled_tasks()
+        .unwrap()
+        .remove(0);
+    let by_id = json!({"id": task.id});
+    let cancelled = call_tool(&daemon, &root, &clock, "cancel_scheduled_task", &by_id).unwrap();
+    assert!(
+        cancelled.contains("shows it whole") && !cancelled.contains(link),
+        "{cancelled}"
+    );
+    let detail = call_tool(&daemon, &root, &clock, "list_scheduled_tasks", &by_id).unwrap();
+    assert!(detail.contains(link), "{detail}");
+    assert!(scheduler.tick().errors.is_empty());
+    assert!(model.prompts().is_empty());
+}
+
+#[test]
 fn an_old_pause_is_named_once_and_a_replacement_survives_a_queued_wake() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), json!({}));

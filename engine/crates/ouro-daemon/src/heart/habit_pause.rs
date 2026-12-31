@@ -303,6 +303,8 @@ pub(super) fn retire_if_stale(
         let trust = current_trust.min(resolve_task_trust(&claimed.task));
         claimed.task.trust = Some(trust.as_str().into());
         let prompt = &mut claimed.task.prompt;
+        // The scheduled turn is a different session. Keep the stored task whole for an explicit read by id.
+        *prompt = ouro_core::redact::hide_link_keys(prompt);
         if trust < Trust::Family {
             prompt.push_str(
                 " Only a Family turn can change this pause. Leave it paused for that decision.",
@@ -461,7 +463,7 @@ pub(super) fn check(
         let mut task = arc.wake_task(
             id,
             format!("Review paused habit {habit}"),
-            ouro_core::redact::hide_link_keys(&prompt),
+            prompt,
             trust.as_str(),
             at,
         );
