@@ -50,6 +50,9 @@ pub const CUT_CALL_PROMPT: &str = "[harness: cut off] Your last call was cut off
 /// Opens the message that has a turn go on after the daemon restarted or the model failed.
 pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
 
+/// Added to it when another message was answered since.
+const ANSWERED_SINCE: &str = "Since then you answered another message. Go on with what you were doing before it: the call that waited for an answer has its result beside it.";
+
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with it";
 
@@ -86,6 +89,12 @@ pub struct TurnConfig {
     pub approver: Option<Trust>,
     /// The turn whose approval this one answers, when it goes on with that turn's work.
     pub goes_on: Option<crate::effort::GoesOn>,
+    /// Where the approved turn's own steps end in the history it resumes, if known. What comes
+    /// after is another turn's work, so it can't be its reply.
+    pub own_end: Option<usize>,
+    /// Whether [`restore_unsaved_results`] put results back. The approval holds their only stored
+    /// copy, so they are saved before a model is asked.
+    pub results_restored: bool,
     pub approval_ttl_ms: u64,
     /// Renewable lease duration for an in-flight [`ApprovalStage::Executing`] claim.
     pub execution_lease_ms: u64,
@@ -161,6 +170,8 @@ impl TurnConfig {
             trust: Trust::Friend,
             approver: None,
             goes_on: None,
+            own_end: None,
+            results_restored: false,
             approval_ttl_ms: 15 * 60 * 1000,
             execution_lease_ms: DEFAULT_EXECUTION_LEASE_MS,
             subagent_depth: 0,
@@ -906,6 +917,7 @@ pub fn run_turn_observed(
     let mut dctx = DriveContext {
         turn_start,
         prior_tool_effect: false,
+        ends_in_approved_step: false,
         observer: &mut observer,
         commit_history: &mut no_commit,
         predecessor_id: None,
@@ -2018,16 +2030,18 @@ pub fn resume_turn_durable_with_liveness(
                 disposition =
                     disposition_from_batch(approved, false, batch, &checkpoint.tool_call.id)
                         .unwrap_or(ApprovalDisposition::InterruptedUnknown);
-                if has_completed_assistant_reply_for(history, &checkpoint) {
+                if has_completed_assistant_reply_for(own_steps(cfg, history), &checkpoint) {
                     match deps.approvals.retire_if_generation_with_disposition(
                         &checkpoint.id,
                         generation,
                         disposition,
                     ) {
                         Ok(true) => {
-                            if let Some(outcome) =
-                                completed_assistant_reply_for(history, &checkpoint, &mut observer)
-                            {
+                            if let Some(outcome) = completed_assistant_reply_for(
+                                own_steps(cfg, history),
+                                &checkpoint,
+                                &mut observer,
+                            ) {
                                 return ResumeReport::ok(Some(disposition), true, outcome);
                             }
                         }
@@ -2055,6 +2069,11 @@ pub fn resume_turn_durable_with_liveness(
                         ),
                     );
                 }
+                let batch_results: Vec<ContentBlock> = batch
+                    .iter()
+                    .flat_map(|m| m.content.iter().cloned())
+                    .collect();
+                go_on_after_another(cfg, history);
                 if history.last().is_some_and(|m| m.role == Role::Assistant) {
                     return ResumeReport::failed(
                         Some(disposition),
@@ -2065,10 +2084,6 @@ pub fn resume_turn_durable_with_liveness(
                         ),
                     );
                 }
-                let batch_results: Vec<ContentBlock> = batch
-                    .iter()
-                    .flat_map(|m| m.content.iter().cloned())
-                    .collect();
                 let reserved = match reserve_executed_ownership(
                     deps,
                     cfg,
@@ -2092,27 +2107,12 @@ pub fn resume_turn_durable_with_liveness(
                 };
                 executed_reservation = reserved;
             } else {
-                let (calls, needs_restore) = match prepare_pending_calls(history, &checkpoint) {
+                let (calls, needs_restore) = match prepare_after_another(cfg, history, &checkpoint)
+                {
                     Ok(prepared) => prepared,
                     Err(err) => return ResumeReport::failed(None, false, err),
                 };
-                let mut results = checkpoint.completed.clone();
-                let note = if approved {
-                    INTERRUPTED_TOOL_RESULT
-                } else {
-                    "denied by the approver"
-                };
-                results.push(ContentBlock::tool_result(
-                    &checkpoint.tool_call.id,
-                    note,
-                    true,
-                ));
-                skipped(
-                    &calls,
-                    checkpoint.call_index + 1,
-                    &mut results,
-                    "interrupted by a crash during the previous call",
-                );
+                let results = cut_call_results(&checkpoint, &calls, approved);
                 let interrupted = approved;
                 disposition = if approved {
                     ApprovalDisposition::InterruptedUnknown
@@ -2259,7 +2259,7 @@ pub fn resume_turn_durable_with_liveness(
                 }
             }
             if current_turn_has_tool_result_for(history, &checkpoint) {
-                if has_completed_assistant_reply_for(history, &checkpoint) {
+                if has_completed_assistant_reply_for(own_steps(cfg, history), &checkpoint) {
                     match deps.approvals.retire_if_generation_with_disposition(
                         &checkpoint.id,
                         generation,
@@ -2271,9 +2271,11 @@ pub fn resume_turn_durable_with_liveness(
                                     .attr("approved", approved)
                                     .attr("tool", checkpoint.tool_call.name.as_str()),
                             );
-                            if let Some(outcome) =
-                                completed_assistant_reply_for(history, &checkpoint, &mut observer)
-                            {
+                            if let Some(outcome) = completed_assistant_reply_for(
+                                own_steps(cfg, history),
+                                &checkpoint,
+                                &mut observer,
+                            ) {
                                 return ResumeReport::ok(Some(disposition), true, outcome);
                             }
                         }
@@ -2301,6 +2303,7 @@ pub fn resume_turn_durable_with_liveness(
                         ),
                     );
                 }
+                go_on_after_another(cfg, history);
                 if history.last().is_some_and(|m| m.role == Role::Assistant) {
                     return ResumeReport::failed(
                         Some(disposition),
@@ -2338,7 +2341,8 @@ pub fn resume_turn_durable_with_liveness(
                         .attr("approved", approved)
                         .attr("tool", checkpoint.tool_call.name.as_str()),
                 );
-            } else if let Ok((_, needs_restore)) = prepare_pending_calls(history, &checkpoint) {
+            } else if let Ok((_, needs_restore)) = prepare_after_another(cfg, history, &checkpoint)
+            {
                 let reserved = match reserve_executed_ownership(
                     deps,
                     cfg,
@@ -2372,7 +2376,7 @@ pub fn resume_turn_durable_with_liveness(
                     results,
                     interrupted_recovered_approved: None,
                 });
-            } else if has_completed_assistant_reply_for(history, &checkpoint) {
+            } else if has_completed_assistant_reply_for(own_steps(cfg, history), &checkpoint) {
                 match deps.approvals.retire_if_generation_with_disposition(
                     &checkpoint.id,
                     generation,
@@ -2384,9 +2388,11 @@ pub fn resume_turn_durable_with_liveness(
                                 .attr("approved", approved)
                                 .attr("tool", checkpoint.tool_call.name.as_str()),
                         );
-                        if let Some(outcome) =
-                            completed_assistant_reply_for(history, &checkpoint, &mut observer)
-                        {
+                        if let Some(outcome) = completed_assistant_reply_for(
+                            own_steps(cfg, history),
+                            &checkpoint,
+                            &mut observer,
+                        ) {
                             return ResumeReport::ok(Some(disposition), true, outcome);
                         }
                     }
@@ -3317,6 +3323,7 @@ fn run_fenced_executed_turn(
         lease_ms: cfg.execution_lease_ms,
         caller_cancel: deps.cancel,
     };
+    let answers_now = initial_commit.is_some();
     with_checkpoint_heartbeat(hcfg, |fence| {
         if let Some(init) = initial_commit {
             fence.verify_still_owner()?;
@@ -3345,6 +3352,13 @@ fn run_fenced_executed_turn(
             }
         } else {
             fence.verify_still_owner()?;
+            if cfg.results_restored {
+                // A turn that is retried is told to go on in its own words, so leave these out.
+                let told = history.last() == Some(&told_to_go_on());
+                let saved = &history[..history.len() - usize::from(told)];
+                commit_step(saved, observer, commit_history, Some(fence))?;
+                fence.verify_still_owner()?;
+            }
         }
         let fenced_deps = TurnDeps {
             model: deps.model,
@@ -3361,6 +3375,9 @@ fn run_fenced_executed_turn(
         let mut dctx = DriveContext {
             turn_start: current_turn_start(history),
             prior_tool_effect: true,
+            ends_in_approved_step: answers_now
+                || originating_assistant_index(history, checkpoint)
+                    .is_some_and(|asked| asked + 2 == history.len()),
             observer,
             commit_history,
             predecessor_id: Some(checkpoint.id.as_str()),
@@ -5651,6 +5668,85 @@ fn is_completed_assistant_reply_for(msg: &Message, checkpoint: &ApprovalCheckpoi
     true
 }
 
+/// The part of `history` that can hold the approved turn's own reply.
+fn own_steps<'h>(cfg: &TurnConfig, history: &'h [Message]) -> &'h [Message] {
+    let end = cfg.own_end.unwrap_or(history.len());
+    &history[..end.min(history.len())]
+}
+
+/// Has the approved turn go on when `history` ends in what another turn said: a model answers a
+/// message, not a reply.
+fn go_on_after_another(cfg: &TurnConfig, history: &mut Vec<Message>) {
+    let ends_in_reply =
+        (history.last()).is_some_and(|m| m.role == Role::Assistant && !m.has_tool_use());
+    if ends_in_reply && own_steps(cfg, history).len() < history.len() {
+        history.push(told_to_go_on());
+    }
+}
+
+fn told_to_go_on() -> Message {
+    Message::user_text(format!("{GO_ON} {ANSWERED_SINCE}"))
+}
+
+/// The results of a step whose approved or declined call left none before the process stopped.
+fn cut_call_results(
+    checkpoint: &ApprovalCheckpoint,
+    calls: &[ToolCall],
+    approved: bool,
+) -> Vec<ContentBlock> {
+    let note = if approved {
+        INTERRUPTED_TOOL_RESULT
+    } else {
+        "denied by the approver"
+    };
+    let mut results = checkpoint.completed.clone();
+    results.push(ContentBlock::tool_result(
+        &checkpoint.tool_call.id,
+        note,
+        true,
+    ));
+    skipped(
+        calls,
+        checkpoint.call_index + 1,
+        &mut results,
+        "interrupted by a crash during the previous call",
+    );
+    results
+}
+
+/// Puts the results of the step that asked back beside it in `history`, when saving them failed and
+/// other messages came after it. Call it before anything counts positions in `history`, and tell
+/// the turn in [`TurnConfig::results_restored`] whether it did.
+#[must_use]
+pub fn restore_unsaved_results(
+    history: &mut Vec<Message>,
+    checkpoint: &ApprovalCheckpoint,
+) -> bool {
+    let Some(asked) = checkpoint.assistant_message_id.as_deref().and_then(|id| {
+        history.iter().rposition(|m| {
+            m.id.as_deref() == Some(id) && assistant_matches_checkpoint(m, checkpoint)
+        })
+    }) else {
+        return false;
+    };
+    let saved = contiguous_result_batch(history, asked);
+    if asked + 1 == history.len() || batch_has_tool_result(saved, &checkpoint.tool_call.id) {
+        return false;
+    }
+    let results = match &checkpoint.stage {
+        ApprovalStage::Executed { results, .. } => results.clone(),
+        ApprovalStage::Executing { approved, .. } => {
+            let Ok(calls) = message_tool_calls(&history[asked]) else {
+                return false;
+            };
+            cut_call_results(checkpoint, &calls, *approved)
+        }
+        _ => return false,
+    };
+    history.insert(asked + 1, Message::user(results));
+    true
+}
+
 fn has_completed_assistant_reply_for(history: &[Message], checkpoint: &ApprovalCheckpoint) -> bool {
     history
         .last()
@@ -5769,6 +5865,16 @@ fn prepare_pending_calls(
         ));
     }
     Ok((calls, true))
+}
+
+/// [`prepare_pending_calls`] for a call that already ran, when another turn may have come since.
+fn prepare_after_another(
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    checkpoint: &ApprovalCheckpoint,
+) -> Result<(Vec<ToolCall>, bool), TurnError> {
+    go_on_after_another(cfg, history);
+    prepare_pending_calls(history, checkpoint)
 }
 
 fn append_uncached_system_note(system: &mut Vec<SystemBlock>, note: String) {
@@ -5902,6 +6008,9 @@ struct DriveContext<'a, 'b, 'c> {
     /// Where this turn began in the history: requests leave out the thinking before it.
     turn_start: usize,
     prior_tool_effect: bool,
+    /// Whether the history ends in the results of the step an approval resumed. Otherwise its last
+    /// batch may be another turn's.
+    ends_in_approved_step: bool,
     observer: &'a mut TurnObserver<'b>,
     commit_history: &'a mut Option<OnHistoryCommit<'c>>,
     predecessor_id: Option<&'a str>,
@@ -5926,8 +6035,17 @@ fn drive(
     let mut labelled_step = false;
     // How long the person this turn answers (`cfg.waiting`) has waited.
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
+    let approved_step = if dctx.ends_in_approved_step {
+        &history[history.len().saturating_sub(2)..]
+    } else {
+        &[]
+    };
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
-    let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
+    let mut wrote =
+        (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, approved_step));
+    // Whether it tried to where its text goes, even if that failed: the words may have arrived.
+    let mut tried =
+        (cfg.waiting.as_ref()).is_some_and(|w| w.tried || w.tried_in(approved_step, history));
     // An earlier attempt's word that its steps don't time.
     if let Some(wait) = wait.as_mut().filter(|_| wrote) {
         wait.replied |= wait.last_word_ms.is_none();
@@ -5983,6 +6101,7 @@ fn drive(
             message.group_all_family = None;
             message.pending_trim = None;
             message.wait = None;
+            message.turn = None;
             if quiet_alias {
                 rename_tool_uses(message, "rest", QUIET_MODEL_TOOL);
             }
@@ -5994,18 +6113,10 @@ fn drive(
         }
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
         if cfg.rest_enabled
-            && cfg
-                .waiting
-                .as_ref()
-                .is_some_and(|w| w.who.is_some() && !w.streams)
+            && let Some(w) = (cfg.waiting.as_ref()).filter(|w| w.who.is_some() && !w.streams)
             && let Some(rest) = tools.iter_mut().find(|tool| tool.name == "rest")
         {
-            let sent = if wrote {
-                "send_message reported success for this chat earlier in this turn; that alone does not say whether the question was answered."
-            } else {
-                "No send_message has reported success for this chat in this turn."
-            };
-            rest.description = format!("{sent} {}", rest.description);
+            rest.description = format!("{} {}", w.sends_so_far(wrote, tried), rest.description);
         }
         if quiet_alias {
             for tool in &mut tools {
@@ -6390,6 +6501,7 @@ fn drive(
                 ran_tool = true;
                 if let (Some(w), Some(wait)) = (&cfg.waiting, &mut wait) {
                     let now = deps.clock.now_ms();
+                    tried |= calls.iter().any(|call| w.goes_there(call, history));
                     if spoke_to(w, &calls, &results) {
                         wait.wrote(now);
                         wrote = true;

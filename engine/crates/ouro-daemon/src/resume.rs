@@ -6,13 +6,14 @@
 //! after its last step. A call cut off while it ran is never run again here. It is answered from
 //! its receipt when it left one, and otherwise the agent is told its outcome is unknown.
 
-use crate::{Delivered, TurnRequest, deliveries, hands::tools};
+use crate::{TurnRequest, hands::tools};
 use ouro_arc::ArcStore;
 use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
 use ouro_core::turn::GO_ON;
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
+use std::collections::HashMap;
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
 /// it ended.
@@ -171,21 +172,59 @@ pub(crate) fn interrupted_sends(
     Ok(pending)
 }
 
-/// What turn `key` delivered with `send_message`, read from the saved history (a turn that
-/// failed keeps every step it finished).
-pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
-    let mut sent = Vec::new();
-    while let Some(start) = history.iter().position(|m| turn_key(m) == Some(key)) {
-        let this = &history[start..];
-        let end = this
-            .iter()
-            .skip(1)
-            .position(|m| turn_key(m).is_some())
-            .map_or(this.len(), |i| i + 1);
-        sent.extend(deliveries(&this[..end]));
-        history = &this[end..];
+/// What every attempt of the turns `keys` added to the saved history, the oldest first.
+pub(crate) fn steps_of(history: &[Message], keys: &[impl AsRef<str>]) -> Vec<Message> {
+    let own = |owner: &str| keys.iter().any(|key| key.as_ref() == owner);
+    (history.iter().zip(owners(history)))
+        .filter(|(_, owner)| owner.is_some_and(own))
+        .map(|(message, _)| message.clone())
+        .collect()
+}
+
+/// Where the steps of the turns `keys` end in `history`: 0 when it holds none and ends in another
+/// turn's, and `None` when it doesn't say whose its last message is.
+pub(crate) fn end_of(history: &[Message], keys: &[String]) -> Option<usize> {
+    let own = |owner: &Option<&str>| owner.is_some_and(|owner| keys.iter().any(|k| k == owner));
+    let owners = owners(history);
+    let end = owners.iter().rposition(own).map(|at| at + 1);
+    end.or_else(|| owners.last().copied().flatten().map(|_| 0))
+}
+
+/// The turn each message in `history` is the work of. A step that went on after an approval says so
+/// itself, and a result goes with its call; the rest go with the opening before them.
+pub(crate) fn owners(history: &[Message]) -> Vec<Option<&str>> {
+    let (mut opened, mut last) = (None, None);
+    let mut calls = HashMap::new();
+    let mut owners = Vec::with_capacity(history.len());
+    for message in history {
+        let results = message.content.iter().filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        });
+        if let Some(key) = turn_key(message) {
+            opened = Some(key);
+            last = opened;
+        } else if message.role == Role::Assistant {
+            last = message.turn.as_deref().or(opened);
+        } else if let Some(owner) = results.filter_map(|id| calls.get(id).copied()).next() {
+            last = owner;
+        }
+        calls.extend(message.tool_uses().iter().map(|call| (call.0, last)));
+        owners.push(last);
     }
-    sent
+    owners
+}
+
+/// Drops the `count` oldest messages. The steps left without the opening before them still say
+/// whose they are.
+pub(crate) fn drop_oldest(history: &mut Vec<Message>, count: usize) {
+    let count = count.min(history.len());
+    let opened = (history.drain(..count).rev()).find_map(|m| turn_key(&m).map(str::to_owned));
+    for step in history.iter_mut().take_while(|m| turn_key(m).is_none()) {
+        if step.role == Role::Assistant && step.turn.is_none() {
+            step.turn.clone_from(&opened);
+        }
+    }
 }
 
 /// `history` with what the step `waiting` stopped had finished by then, which only the checkpoint
@@ -394,9 +433,15 @@ pub(crate) fn find(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::{Delivered, deliveries};
     use ouro_arc::SideEffectAttempt;
     use ouro_core::policy::ApprovalStore;
     use serde_json::{Value, json};
+
+    /// What turn `k` delivered.
+    fn delivered(history: &[Message]) -> Vec<Delivered> {
+        deliveries(&steps_of(history, &["k"]))
+    }
 
     fn opening(text: &str, key: &str) -> Message {
         mark(Message::user_text(text), key)
@@ -583,7 +628,7 @@ mod tests {
                 found(&store, &mut history),
                 Found::Steps { start: 0, .. }
             ));
-            let went = delivered(&history, "k");
+            let went = delivered(&history);
             assert_eq!(went.len(), usize::from(sent));
             if sent {
                 let first = (went[0].text.as_str(), went[0].at_ms);
@@ -593,7 +638,7 @@ mod tests {
             assert_eq!(result.contains("m9"), sent, "{result}");
             assert_eq!(result.contains(OUTCOME_UNKNOWN), !sent, "{result}");
         }
-        assert!(delivered(&[], "k").is_empty());
+        assert!(delivered(&[]).is_empty());
     }
 
     #[test]
@@ -609,7 +654,7 @@ mod tests {
             call("call_0", "send_message", send),
         ];
         assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
-        assert!(delivered(&history, "k").is_empty(), "{:?}", history[2]);
+        assert!(delivered(&history).is_empty(), "{:?}", history[2]);
         let result = serde_json::to_string(&history[2].content[0]).unwrap();
         assert!(result.contains("handed"), "{result}");
     }
@@ -639,7 +684,7 @@ mod tests {
             call("call_0", "send_message", send).with_id("step_new"),
         ];
         assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
-        assert!(delivered(&history, "k").is_empty());
+        assert!(delivered(&history).is_empty());
         assert_eq!(
             history[2].content,
             [ContentBlock::tool_result("call_0", OUTCOME_UNKNOWN, true)]

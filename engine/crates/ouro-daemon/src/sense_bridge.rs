@@ -526,8 +526,7 @@ impl TurnRunner for DaemonTurnRunner {
             .daemon
             .load_history(session)
             .map_err(|e| e.to_string())?;
-        Ok(crate::resume::delivered(&history, key)
-            .iter()
+        Ok((self.daemon.delivered(&history, key).iter())
             .any(|d| d.is_to(&to.sense, &to.conversation_id)))
     }
 
