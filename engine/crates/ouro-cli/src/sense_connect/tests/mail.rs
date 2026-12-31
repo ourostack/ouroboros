@@ -484,7 +484,8 @@ fn a_key_too_long_for_the_keychain_is_named() {
 fn another_machine_with_its_mail_keeps_it() {
     let service = Service::new();
     let mut mac = service.mac();
-    mac.copies = json!([{"name": "mini", "here": false, "seen_s_ago": 3, "senses": ["mail"]}]);
+    mac.copies = json!([{"name": "mini", "here": false, "seen_s_ago": 3, "senses": ["mail"],
+        "alive": true}]);
     let (state, said) = mac.mail(SERVICE_TOKEN, &at(&free()));
     assert_eq!(state, "failed");
     assert!(said.contains("mini"), "{said}");

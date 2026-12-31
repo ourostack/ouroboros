@@ -394,3 +394,54 @@ fn teams_comes_with_its_organisations_and_says_what_azure_needs() {
     assert_eq!(tenants.count(), 2, "{job:?}");
     assert_eq!(new.restarts.borrow().len(), 1);
 }
+
+#[test]
+fn a_machine_gone_quiet_says_since_when_and_how_long_to_wait() {
+    let old = Mac::new();
+    old.connect(TOKEN);
+    let kept = [old.record(&TELEGRAM_BOT)];
+    let quiet = |name: &str, s: u64| {
+        json!({"name": name, "here": false, "senses": ["telegram"], "seen_s_ago": s,
+            "alive": false, "stopped": false})
+    };
+
+    let mut new = Mac::new();
+    new.says.replace(vec![json!({})]);
+    // The one heard from last takes the longest to wait out.
+    new.copies = json!([
+        quiet("Older Mac", 900),
+        quiet("Old Mac", 390),
+        quiet("Oldest Mac", 1100)
+    ]);
+    let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
+    assert_eq!(states, ["telegram elsewhere"], "{said}");
+    assert!(
+        said.contains("Old Mac had it and may still: it was last heard from 7 minutes ago"),
+        "{said}"
+    );
+    assert!(said.contains("again in 14 minutes."), "{said}");
+    assert!(!said.contains("has it now"), "{said}");
+    new.untouched();
+
+    let (_, said) = new.connect(TOKEN);
+    assert!(said.contains("last heard from 7 minutes ago"), "{said}");
+    assert!(said.contains("run this again in 14 minutes"), "{said}");
+    new.untouched();
+
+    // One heard from just now has it, however many are quiet; after a minute it says how long ago.
+    let runs = json!({"name": "Desk Mac", "here": false, "senses": ["telegram"], "seen_s_ago": 100,
+        "alive": true});
+    new.copies = json!([quiet("Old Mac", 190), runs]);
+    let (said, _) = new.bring(&[&TELEGRAM_BOT], &kept);
+    assert!(
+        said.contains("stays on Desk Mac, which has it now (last heard from 2 minutes ago)."),
+        "{said}"
+    );
+
+    // Long enough: it comes here.
+    let mut new = Mac::new().alone();
+    new.needs_a_restart(2);
+    new.copies = json!([quiet("Old Mac", 1200), new.copies[0]]);
+    let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
+    assert_eq!(states, ["telegram here"], "{said}");
+}
