@@ -1771,7 +1771,11 @@ impl Host {
         if let Some(named) = named.filter(|named| all_went(named, &texts(&[&landed]))) {
             let kept = store.record_held(&handed.id(), HELD_SAID, named, self.now());
             if let Err(error) = kept {
-                self.fail_handed(ctx, &format!("could not keep how it was said: {error}"));
+                self.fail_handed(
+                    job,
+                    ctx.attempt,
+                    &format!("could not keep how it was said: {error}"),
+                );
                 return false;
             }
             let sense = [("sense_id", json!(job.sense_id))];
