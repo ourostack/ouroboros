@@ -850,6 +850,40 @@ describe("ponder packets in runAgent", () => {
     expect(result.completion?.answer).toBe("Private pass queued. Will return when ready.")
   })
 
+  it.each([
+    "I can't promise when, but I queued the private pass.",
+    "I queued the private pass, but I can't promise when it will finish.",
+  ])("rejects a queued claim even alongside an unrelated qualification: %s", async (answer) => {
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks(answer)))
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("I have not started the work.")))
+    const callbacks = makeCallbacks()
+    const result = await runAgent(
+      [{ role: "user", content: "Think privately and report back later." }],
+      callbacks,
+      "mcp",
+    )
+    expect(callbacks.onToolEnd).toHaveBeenCalledWith("settle", expect.any(String), false)
+    expect(result.completion?.answer).toBe("I have not started the work.")
+  })
+
+  it("checks a newer steering request for a false private-return claim", async () => {
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("The private pass is queued.")))
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("I have not started the work.")))
+    const drainSteeringFollowUps = vi.fn()
+      .mockReturnValueOnce([{ text: "Think privately and report back later." }])
+      .mockReturnValue([])
+    const callbacks = makeCallbacks()
+    const result = await runAgent(
+      [{ role: "user", content: "Hello." }],
+      callbacks,
+      "mcp",
+      undefined,
+      { drainSteeringFollowUps },
+    )
+    expect(callbacks.onToolEnd).toHaveBeenCalledWith("settle", expect.any(String), false)
+    expect(result.completion?.answer).toBe("I have not started the work.")
+  })
+
   it("rejects legacy private-runtime completion acknowledgements that did not create a ponder packet", async () => {
     const legacyPrivateRuntimeLabel = ["inner", "dialog"].join(" ")
     mockCreate.mockReturnValueOnce(makeStream(settleChunks(

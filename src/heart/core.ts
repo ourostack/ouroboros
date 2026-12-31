@@ -1335,7 +1335,8 @@ function privateReturnAckLeakError(answer: string | undefined, heldTokens: Reado
 function claimsPrivateReturnQueued(answer: string | undefined): boolean {
   if (!answer) return false
   const normalized = answer.toLowerCase()
-  if (/\b(?:can't|cannot|won't|will not)\s+(?:promise|claim|say|guarantee|return|queue)\b/.test(normalized)) return false
+  if (/\b(?:can't|cannot|won't|will not)\s+(?:promise|claim|say|guarantee|return|queue)\b/.test(normalized)
+    && !/\b(?:i(?:'ve| have)?\s+queued|(?:private pass|private work)\s+(?:is|has been)\s+queued)\b/.test(normalized)) return false
   return /\b(queued|queue|will return|return when|when .*complete|when .*completes|private pass|private runtime completes|inner dialog completes|later)\b/.test(normalized)
     && /\b(private|inner|return|queued|later)\b/.test(normalized)
 }
@@ -2242,7 +2243,7 @@ async function runCountedTurn(
   let toldNothingQueued = false;
   const privateReturnRefusal = (answer: string, withoutPonder: string | null): string | null => {
     if (withoutPonder !== null && toldNothingQueued) return null
-    const refusal = privateReturnMissingPonderError({ latestUserRequest: latestUserMessageText(messages.slice(0, turnStartLength)), answer, sawPonder, withoutPonder })
+    const refusal = privateReturnMissingPonderError({ latestUserRequest: latestUserMessageText(messages), answer, sawPonder, withoutPonder })
     if (refusal !== null && withoutPonder !== null && stepReportIteration !== null) {
       stepReportIteration = providerIterations + 1
     }
@@ -2683,7 +2684,6 @@ async function runCountedTurn(
       : candidateActiveTools
     const activeToolNames = new Set(activeTools.map((tool) => tool.function.name));
     const offersPonder = activeToolNames.has("ponder")
-    const withoutPonder = offersPonder ? null : nothingQueued
     const steeringFollowUps = options?.drainSteeringFollowUps?.() ?? [];
     if (steeringFollowUps.length > 0) {
       const hasSupersedingFollowUp = steeringFollowUps.some((followUp) => followUp.effect === "clear_and_supersede");
@@ -3069,6 +3069,10 @@ async function runCountedTurn(
         && typeof result.content === "string"
         && stripThinkBlocksForViolationCheck(result.content).length === 0
         && result.content.length > 0;
+      const nextStep = providerIterations + 1
+      const nextStepCanWork = nextStep < stepBudget
+        || (lastProgressIteration > 0 && lastProgressIteration >= nextStep - STEP_BUDGET_EXTENSION)
+      const withoutPonder = offersPonder && stepReportIteration === null && nextStepCanWork ? null : nothingQueued
       const privateReturnTextAckRetryError = !result.toolCalls.length
         ? privateReturnRefusal(stripThinkBlocksForViolationCheck(result.content), withoutPonder)
         : null;
@@ -3125,8 +3129,8 @@ async function runCountedTurn(
           emitNervesEvent({ level: "warn", component: "engine", event: "engine.required_tool_answer_rejected", message: "unsupported terminal answer rejected after required reads", meta: { answerLength: String(msg.content ?? "").length } })
           continue
         }
-        if (privateReturnTextAckRetryError && (offersPonder || noToolCallRetries < NO_TOOL_CALL_MAX_RETRIES)) {
-          toldNothingQueued ||= !offersPonder
+        if (privateReturnTextAckRetryError && (withoutPonder === null || noToolCallRetries < NO_TOOL_CALL_MAX_RETRIES)) {
+          toldNothingQueued ||= withoutPonder !== null
           streamCallbackBuffer?.discard();
           callbacks.onClearText?.();
           if (noToolCallRetries < NO_TOOL_CALL_MAX_RETRIES) {
@@ -3147,7 +3151,7 @@ async function runCountedTurn(
             });
             rejectAttempt(msg, [{
               role: "user",
-              content: offersPonder
+              content: withoutPonder === null
                 ? `${privateReturnTextAckRetryError} Emit the ponder(action=create, ...) tool call now, or ask a blocking clarification without saying the private work is queued.`
                 : privateReturnTextAckRetryError,
             }]);
