@@ -349,13 +349,14 @@ impl Host {
         let kept = body
             .and_then(|body| {
                 (self.inner.store)
-                    .save_side_effect_payload(&answer_key(checkpoint_id), &body)
+                    .save_side_effect_payload_with_approval(&answer_key(checkpoint_id), &body, None)
                     .map_err(|e| e.to_string())
             })
-            .and_then(|()| self.ask_answer(checkpoint_id));
+            .and_then(|counts| Ok((counts, self.ask_answer(checkpoint_id)?)));
         match kept {
-            Ok(Some(first)) if first.approved == answer.approved => {
-                if let Some(seq) = seq.filter(|_| answer.approved) {
+            Ok((counts, Some(first))) if first.approved == answer.approved => {
+                // A second yes may be newer than a wait that came after the first.
+                if let Some(seq) = seq.filter(|_| counts && answer.approved) {
                     self.inner.runner.hears_yes(checkpoint_id, seq);
                 }
             }
@@ -377,6 +378,58 @@ impl Host {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::config::HostConfig;
+    use crate::friends::StaticFriends;
+    use crate::host::HostParts;
+    use crate::media::MediaPolicy;
+    use crate::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
+    use ouro_core::exec::CancelToken;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Heard(Mutex<Vec<u64>>);
+
+    impl TurnRunner for Heard {
+        fn hears_yes(&self, _: &str, seq: u64) {
+            self.0.lock().unwrap().push(seq);
+        }
+
+        fn run(&self, _: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
+            unreachable!()
+        }
+
+        fn resume(&self, _: &str, _: &ApprovalDecision, _: &CancelToken) -> TurnReply {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn only_the_yes_that_counts_lets_a_job_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let heard = Arc::new(Heard::default());
+        let host = Host::new(HostParts {
+            config: HostConfig::new("testagent", MediaPolicy::new(&dir.path().join("staging"))),
+            store: ArcStore::open_bundle(dir.path()).unwrap(),
+            friends: Arc::new(StaticFriends(Vec::new())),
+            runner: heard.clone(),
+            clock: Arc::new(ouro_core::exec::SystemClock),
+            telemetry: Arc::new(ouro_core::telemetry::MemorySink::default()),
+        });
+        let mut yes = AskReading {
+            answers: Some((
+                "checkpoint".into(),
+                AskAnswer {
+                    approved: true,
+                    trust: Trust::Family,
+                },
+            )),
+            note: String::new(),
+        };
+        // Both were read as answers while the question was open.
+        host.keep_answer("first", Some(3), &mut yes);
+        host.keep_answer("second", Some(5), &mut yes);
+        assert_eq!(*heard.0.lock().unwrap(), [3]);
+    }
 
     #[test]
     fn only_a_short_plain_answer_reads_as_one() {
