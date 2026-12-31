@@ -13,9 +13,11 @@
 //! that restarts cut off wakes the agent first, and is left to the board only if that tells nobody.
 
 use crate::heart::asks::{self, WaitsFor};
+use crate::heart::cards::is_card;
 use crate::heart::looks;
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
+use crate::proprioception::card_words::CardDesks;
 use ouro_arc::{
     ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
     TASK_PAUSED, TASK_WATCHING,
@@ -28,13 +30,14 @@ use ouro_core::{
 };
 use ouro_hands::CompositeTools;
 use ouro_hands::alarms::brief;
+use ouro_mind::bundle::desk_roots;
 use ouro_mind::now::{NEWS_PREFIX, gist};
 use ouro_sense_host::host::Host;
 use ouro_sense_sdk::InboundParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -769,6 +772,7 @@ SELECT json_quote(CASE WHEN r.brought AND r.parent IS NOT NULL THEN r.parent
 pub(crate) fn call(
     store: &ArcStore,
     host: Option<&Host>,
+    bundle_root: Option<&Path>,
     redactor: &SecretRedactor,
     now_ms: u64,
     input: &Value,
@@ -777,7 +781,7 @@ pub(crate) fn call(
     ctx.needs_friend("hand_off")?;
     let given = |key: &str| text(input, key).is_some();
     match (given("job"), given("say") || given("id"), given("ask")) {
-        (true, false, false) => start(store, host, now_ms, input, ctx),
+        (true, false, false) => start(store, host, bundle_root, now_ms, input, ctx),
         (false, true, false) => say(store, now_ms, input, ctx),
         (false, false, true) => ask(store, redactor, input, ctx),
         _ => Err(
@@ -791,6 +795,7 @@ pub(crate) fn call(
 fn start(
     store: &ArcStore,
     host: Option<&Host>,
+    bundle_root: Option<&Path>,
     now_ms: u64,
     input: &Value,
     ctx: &ToolContext,
@@ -905,18 +910,37 @@ fn start(
         (None, Some(_)) => "to be told to the person where they asked",
         (None, None) => "in a turn of your own, since `answer_to` names no chat",
     };
-    let unplaced = match part_of {
-        Some(_) => "",
-        None => {
+    let desk = bundle_root.filter(|root| desk_roots(root).iter().any(|(_, desk)| desk.is_dir()));
+    let cards = desk.map(|root| {
+        let named =
+            CardDesks::read(root).named(&format!("{}\n{job}", part_of.unwrap_or_default()), []);
+        let live = named.into_iter().filter(|id| is_card(root, id));
+        live.map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    let placed = match cards {
+        Some(cards) if !cards.is_empty() => {
+            format!(" Its brief and its result name the card it is for: {cards}.")
+        }
+        // A guest's chat has no desk to put it on.
+        Some(_) if words.is_some() && !ctx.trust.is_guest() => {
+            " What they asked is on no card yet: put it on one with `task_create`, in their words, \
+             then tell the job which with `id` and `say`."
+                .into()
+        }
+        _ if part_of.is_none() => {
             " You didn't say which plan this is part of: look for one, and tell the job with `id` and \
              `say`."
+                .into()
         }
+        _ => String::new(),
     };
     Ok(json!({
         "handed_off": ids,
         "next": format!(
             "It works on its own now. You are woken once each when it ends, asks something or goes \
-             quiet, {back}, so don't wait for it or look in on it. Tell the person you're on it.{unplaced}"
+             quiet, {back}, so don't wait for it or look in on it. Tell the person you're on it.{placed}"
         ),
     }))
 }
