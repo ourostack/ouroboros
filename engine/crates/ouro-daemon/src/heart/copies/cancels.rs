@@ -94,7 +94,7 @@ impl Copies {
             if let (Some(daemon), Some(jobs), true) = (&daemon, &jobs, runs_here) {
                 let (redactor, now_ms) = (daemon.redactor(), self.clock.now_ms());
                 let root = Some(self.place.bundle.as_path());
-                monitors::end_cancelled(jobs, &redactor, root, &was, now_ms)?;
+                monitors::end_cancelled(jobs, &redactor, root, &was, now_ms);
             }
             self.log.emit(
                 TelemetryEvent::new(

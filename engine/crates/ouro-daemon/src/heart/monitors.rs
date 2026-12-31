@@ -160,17 +160,17 @@ fn id_after(id: &str, job_id: &str) -> String {
     )
 }
 
-/// The id of the watch's next job, and whether that job was already started. One stopped since is
-/// passed over.
-fn next_job(jobs: &JobManager, id: &str, job_id: &str) -> Result<(String, bool), JobError> {
-    let mut next = id_after(id, job_id);
-    loop {
-        match jobs.status(&next) {
-            Ok(job) if job.status == JobStatus::Killed => next = id_after(id, &next),
-            Ok(_) => return Ok((next, true)),
-            Err(JobError::Unknown(_)) => return Ok((next, false)),
-            Err(e) => return Err(e),
-        }
+/// The id of the watch's next job, and that job's status if it was already started.
+fn next_job(
+    jobs: &JobManager,
+    id: &str,
+    job_id: &str,
+) -> Result<(String, Option<JobStatus>), JobError> {
+    let next = id_after(id, job_id);
+    match jobs.status(&next) {
+        Ok(job) => Ok((next, Some(job.status))),
+        Err(JobError::Unknown(_)) => Ok((next, None)),
+        Err(e) => Err(e),
     }
 }
 
@@ -450,12 +450,13 @@ pub(super) fn resume(
 /// first. The wake whose turn may be asking for this stays as it is.
 pub(super) fn start_afresh(
     jobs: &JobManager,
+    redactor: &SecretRedactor,
     id: &str,
     watch: &mut JobMonitor,
     now_ms: u64,
 ) -> Result<(), String> {
-    // One started since and never saved is the old copy.
-    let mut unsaved = None;
+    // The last one started since and never saved is the old copy.
+    let mut unsaved = Vec::new();
     let mut next = id_after(id, &watch.job_id);
     while jobs
         .store()
@@ -464,9 +465,9 @@ pub(super) fn start_afresh(
         .is_some()
     {
         let after = id_after(id, &next);
-        unsaved = Some(std::mem::replace(&mut next, after));
+        unsaved.push(std::mem::replace(&mut next, after));
     }
-    let old = unsaved.as_ref().unwrap_or(&watch.job_id);
+    let old = unsaved.last().unwrap_or(&watch.job_id);
     // A command that ended makes its wake the last, whatever wakes are left.
     let last = watch.wake.as_ref().is_some_and(|w| w.last);
     // `exit` waits for the end itself, so that is still told. For `line` it's no news any more.
@@ -491,10 +492,9 @@ pub(super) fn start_afresh(
         if let Some(wake) = watch.wake.as_mut() {
             wake.last = false;
         }
-        if let Some(unsaved) = unsaved {
-            // What it printed is still to read.
-            watch.job_id = unsaved;
-            watch.offset = 0;
+        for job in unsaved {
+            read_rest(jobs, redactor, watch, now_ms, MAX_MATCHED);
+            read_next(jobs, redactor, watch, job);
         }
         // The old script's losses say nothing about the new one.
         watch.relaunches = 0;
@@ -619,7 +619,7 @@ fn follow_job(
     }
     monitor.resume_job = false;
     let start_again = std::mem::take(&mut monitor.start_again);
-    if let Some((next, true)) = &next {
+    if let Some((next, Some(status))) = &next {
         // Started by a daemon that ended before saving so.
         if caught_up {
             follow_next(
@@ -631,6 +631,11 @@ fn follow_job(
                 resume,
                 now_ms,
             );
+            if *status == JobStatus::Killed {
+                // The pause or restart that stopped it still wants another, once this one is read.
+                monitor.resume_job = resume;
+                monitor.start_again = start_again;
+            }
         }
         return caught_up;
     }
@@ -850,19 +855,19 @@ pub(super) fn end_cancelled(
     root: Option<&Path>,
     task: &ScheduledTask,
     now_ms: u64,
-) -> ouro_arc::Result<Unsent> {
+) -> Unsent {
     let arc = jobs.store();
     let Ok(Some(rec)) = arc.get_record(KIND_JOB_MONITORS, &task.id) else {
-        return Ok(Unsent::default());
+        return Unsent::default();
     };
     let Ok(mut monitor) = serde_json::from_value::<JobMonitor>(rec.body) else {
-        return Ok(Unsent::default());
+        return Unsent::default();
     };
     if monitor.done {
-        return Ok(Unsent {
+        return Unsent {
             lines: monitor.matched,
             repeats: monitor.repeats,
-        });
+        };
     }
     let stopped = stop_paused_job(jobs, &task.id, &monitor).is_ok();
     let status = monitor
@@ -884,23 +889,12 @@ pub(super) fn end_cancelled(
     let keep = MAX_LAST_MATCHED;
     match monitor.wake_on {
         WakeOn::Line => loop {
-            if let Ok(job) = jobs.status(&monitor.job_id) {
-                let log = Path::new(&job.log_path);
-                // A job that couldn't be stopped may write faster than it is read.
-                let end = std::fs::metadata(log).map_or(0, |m| m.len());
-                while !read_lines(redactor, &mut monitor, log, false, now_ms, None, keep)
-                    && monitor.offset < end
-                {}
-            }
+            read_rest(jobs, redactor, &mut monitor, now_ms, keep);
             let next = id_after(&task.id, &monitor.job_id);
-            if arc.get_job(&next)?.is_none() {
+            if !matches!(arc.get_job(&next), Ok(Some(_))) {
                 break;
             }
-            if let Ok(job) = jobs.status(&monitor.job_id) {
-                note_printed(redactor, &mut monitor, Path::new(&job.log_path));
-            }
-            monitor.job_id = next;
-            monitor.offset = 0;
+            read_next(jobs, redactor, &mut monitor, next);
         },
         WakeOn::Event => {
             // As in [`resume`]: past its expiry, a paused watch's unread events may be too late.
@@ -920,11 +914,43 @@ pub(super) fn end_cancelled(
         monitor.resume_job = false;
     }
     // The task is cancelled either way, and the next scan ends a monitor that wasn't saved.
-    save(arc, &task.id, rec.generation, &monitor, None)?;
-    Ok(Unsent {
+    let _ = save(arc, &task.id, rec.generation, &monitor, None);
+    Unsent {
         lines: monitor.matched,
         repeats: monitor.repeats,
-    })
+    }
+}
+
+/// Reads the output of a `line` watch's job up to where it is now.
+fn read_rest(
+    jobs: &JobManager,
+    redactor: &SecretRedactor,
+    monitor: &mut JobMonitor,
+    now_ms: u64,
+    keep: usize,
+) {
+    if monitor.wake_on != WakeOn::Line {
+        return;
+    }
+    if let Ok(job) = jobs.status(&monitor.job_id) {
+        let log = Path::new(&job.log_path);
+        // A job that couldn't be stopped may write faster than it is read.
+        let end = std::fs::metadata(log).map_or(0, |m| m.len());
+        while !read_lines(redactor, monitor, log, false, now_ms, None, keep) && monitor.offset < end
+        {
+        }
+    }
+}
+
+/// Goes on from a job read to its end to `next`, the one started after it.
+fn read_next(jobs: &JobManager, redactor: &SecretRedactor, monitor: &mut JobMonitor, next: String) {
+    if monitor.wake_on == WakeOn::Line
+        && let Ok(job) = jobs.status(&monitor.job_id)
+    {
+        note_printed(redactor, monitor, Path::new(&job.log_path));
+    }
+    monitor.job_id = next;
+    monitor.offset = 0;
 }
 
 /// Keeps the latest of `lines` that are at most `max` bytes together, and of a latest one longer

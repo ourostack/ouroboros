@@ -3399,9 +3399,10 @@ fn a_watch_paused_after_an_unsaved_start_runs_one_copy_when_resumed() {
     w.scheduler.tick();
 }
 
+/// A `line` watch woken for its first run's line. That run is lost, and the daemon is killed after
+/// it starts the second and before it saves so. Its id, and the id of each run's job.
 #[cfg(unix)]
-#[test]
-fn cancelling_an_unsaved_start_gives_its_unread_lines_and_keeps_repeats_apart() {
+fn watch_with_an_unsaved_start() -> (World, String, [String; 2]) {
     let w = world();
     let id = w
         .monitor(
@@ -3414,14 +3415,22 @@ fn cancelling_an_unsaved_start_gives_its_unread_lines_and_keeps_repeats_apart() 
     assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
     lose_job(&w, &id);
     let before = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    let first = w.record(&id).job_id;
     w.scheduler.tick();
     w.wait_output(&id, "READY run 2");
-    let started = w.job(&id);
+    let second = w.record(&id).job_id;
     let now = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
     w.arc()
         .cas_update(KIND_JOB_MONITORS, &id, now.generation, &before.body)
         .unwrap();
-    let w = after_a_crash(w);
+    (after_a_crash(w), id, [first, second])
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_an_unsaved_start_gives_its_unread_lines_and_keeps_repeats_apart() {
+    let (w, id, [_, second]) = watch_with_an_unsaved_start();
+    let started = w.arc().get_job(&second).unwrap().unwrap();
     for _ in 0..2 {
         let (answer, failed) = w.call("cancel_scheduled_task", json!({"id": id}));
         assert!(!failed, "{answer}");
@@ -3439,6 +3448,41 @@ fn cancelling_an_unsaved_start_gives_its_unread_lines_and_keeps_repeats_apart() 
             .unwrap()
             .is_empty()
     );
+}
+
+/// The agent can act on the watch before a scan has found the unsaved run.
+#[cfg(unix)]
+#[test]
+fn restarting_or_pausing_after_an_unsaved_start_loses_no_runs_lines() {
+    for paused in [false, true] {
+        let (w, id, [first, _]) = watch_with_an_unsaved_start();
+        let log = w.arc().get_job(&first).unwrap().unwrap().log_path;
+        let mut said = std::fs::read_to_string(&log).unwrap();
+        said.push_str("READY last of run 1\n");
+        std::fs::write(&log, said).unwrap();
+        if paused {
+            w.tune(&id, "paused");
+            w.tune(&id, "watching");
+        } else {
+            let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+            assert!(!failed, "{reply}");
+        }
+        let mut heard = Vec::new();
+        assert!(
+            wait_for(|| {
+                w.clock.advance(1_000);
+                if !w.scheduler.tick().tasks_ran.is_empty() {
+                    heard.extend(w.record(&id).wake.unwrap().lines);
+                }
+                heard.contains(&"READY run 3".to_string())
+            }),
+            "{heard:?}"
+        );
+        let all = ["READY last of run 1", "READY run 2", "READY run 3"];
+        assert_eq!(heard, all, "paused: {paused}");
+        w.call("cancel_scheduled_task", json!({"id": id}));
+        w.scheduler.tick();
+    }
 }
 
 /// A command started unsaved can end before the agent asks for a fresh start. Its end is what the

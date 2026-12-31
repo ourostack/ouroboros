@@ -907,7 +907,8 @@ impl ScheduleTools {
                 monitors::resume(&mut task, &mut watch, self.clock.now_ms())?;
             }
             if restart {
-                monitors::start_afresh(jobs, id, &mut watch, self.clock.now_ms())?;
+                let now_ms = self.clock.now_ms();
+                monitors::start_afresh(jobs, &self.redactor, id, &mut watch, now_ms)?;
             }
             monitors::save(
                 &self.store,
@@ -1073,8 +1074,7 @@ impl ScheduleTools {
         if let Some(jobs) = self.jobs.as_deref().filter(|_| runs_here) {
             let root = self.bundle_root.as_deref();
             let now_ms = self.clock.now_ms();
-            let found = monitors::end_cancelled(jobs, &self.redactor, root, &was, now_ms)
-                .map_err(|e| e.to_string())?;
+            let found = monitors::end_cancelled(jobs, &self.redactor, root, &was, now_ms);
             let runs_with = resolve_task_trust(&was);
             let count = found.lines.len() + found.repeats.len();
             if ctx.trust.is_guest() && runs_with > ctx.trust {
