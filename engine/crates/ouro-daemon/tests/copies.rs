@@ -91,6 +91,21 @@ impl ToolExecutor for LookUp {
     }
 }
 
+/// Needs approval, and counts its calls.
+struct Pay(Arc<AtomicUsize>);
+
+impl ToolExecutor for Pay {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let tool = ToolDescriptor::new("pay", "Pays it.", json!({"type": "object"}));
+        vec![tool.with_effect(Effect::Consequential, true).in_chat()]
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        self.0.fetch_add(1, SeqCst);
+        ToolOutcome::ok("paid")
+    }
+}
+
 /// Whether `message` says `what`, apart from the harness's own words before it.
 fn says(message: &ouro_core::Message, what: &str) -> bool {
     let skip = usize::from(ouro_mind::prompt::turn_context_of(message).is_some());
@@ -228,6 +243,8 @@ struct World {
     /// What the copies' models look up first, and how often they did.
     looks_up: Option<&'static str>,
     looked_up: Arc<AtomicUsize>,
+    /// Gives each copy [`Pay`], counted here.
+    paid: Option<Arc<AtomicUsize>>,
     /// The machine that has room for one turn at a time.
     one_turn: Option<&'static str>,
     /// Gives each copy [`mock_mcp_server`]'s tools, and calls to it this limit.
@@ -261,6 +278,7 @@ impl World {
             tool: Arc::default(),
             looks_up: None,
             looked_up: Arc::default(),
+            paid: None,
             one_turn: None,
             mcp_limit: None,
             ticks: Mutex::default(),
@@ -353,6 +371,9 @@ impl World {
         }
         if self.looks_up.is_some() {
             daemon = daemon.with_tools(Box::new(LookUp(Arc::clone(&self.looked_up))));
+        }
+        if let Some(paid) = &self.paid {
+            daemon = daemon.with_tools(Box::new(Pay(Arc::clone(paid))));
         }
         let daemon = Arc::new(daemon);
         let model = Arc::new(Model {
@@ -3294,6 +3315,62 @@ mod machine_loss {
             .unwrap();
         assert_eq!(monitor.body["done"], true);
         assert_eq!(back.asked("report gone"), 0);
+    }
+
+    #[test]
+    fn a_turn_going_on_after_an_approval_stops_when_its_machine_is_declared_lost() {
+        let mut w = World::new();
+        let paid = Arc::<AtomicUsize>::default();
+        w.paid = Some(Arc::clone(&paid));
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        *w.tool.lock().unwrap() = Some(("pay", json!({})));
+        let mut req = TurnRequest::new("cli", "pay the fictional bill");
+        req.trust = Trust::Family;
+        req.inbound_key = Some("desk-1".into());
+        let waiting = a.daemon.run_turn_arc(&req, a.model.clone()).unwrap();
+        assert_eq!(waiting.status, "awaiting_approval");
+        let asked = waiting.approval.unwrap();
+        let answer = ouro_core::policy::ApprovalAnswer {
+            checkpoint_id: asked["checkpoint_id"].as_str().unwrap().into(),
+            digest: asked["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        w.clock.advance(SECOND);
+        a.copies.beat();
+        b.copies.beat();
+
+        let hangs = w.hang_next();
+        let calls = a.model.asked.lock().unwrap().len();
+        let over = std::thread::scope(|s| {
+            let resumed = s.spawn(|| {
+                let model = a.model.clone();
+                a.daemon
+                    .decide_approval_arc(&answer, None, LaneName::Outward, model)
+            });
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while a.model.asked.lock().unwrap().len() == calls {
+                if std::time::Instant::now() > until {
+                    hangs.store(false, SeqCst);
+                    panic!("the approved turn never went on: {:?}", resumed.join());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let said = declare(&b, "mini", Trust::Family);
+            a.copies.beat();
+            hangs.store(false, SeqCst);
+            said.unwrap();
+            resumed.join().unwrap()
+        });
+        assert_eq!(paid.load(SeqCst), 1);
+        assert!(
+            !over.as_ref().is_ok_and(|r| r.status == "completed"),
+            "{over:?}"
+        );
+        assert_eq!(
+            a.store.turn_attempt("desk-1").unwrap().unwrap().status,
+            ouro_arc::TurnStatus::Abandoned
+        );
     }
 
     #[cfg(unix)]
