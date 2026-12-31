@@ -2,7 +2,7 @@
 
 use crate::exec::Effort;
 use crate::message::{ContentBlock, Message, Role};
-use crate::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
+use crate::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, LET_GO, THOUGHT_ONLY_PROMPT};
 use crate::waiting::NOT_SENT;
 
 /// How the id of the message that opens a turn starts, before the turn's key. A turn picked up
@@ -26,7 +26,13 @@ fn has_any(message: &Message, prompts: &[&str]) -> bool {
 
 /// Whether `message` holds a prompt that has the step before it go on or run again.
 fn same_step(message: &Message) -> bool {
-    let prompts = [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, CUT_CALL_PROMPT, GO_ON];
+    let prompts = [
+        CONTINUE_PROMPT,
+        THOUGHT_ONLY_PROMPT,
+        CUT_CALL_PROMPT,
+        GO_ON,
+        LET_GO,
+    ];
     has_any(message, &prompts)
 }
 

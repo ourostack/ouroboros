@@ -1344,6 +1344,32 @@ impl ArcStore {
         })
     }
 
+    /// Notes that the running attempt of turn `inbound_key` left between two steps, so that the
+    /// next attempt knows nothing of it was cut off.
+    pub fn note_let_go(&self, inbound_key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.let_go', t.attempts) \
+                 FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1",
+                params![inbound_key],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether [`Self::note_let_go`] was the last word on turn `inbound_key`. It says so once: a
+    /// later attempt may be cut off like any other.
+    pub fn take_let_go(&self, inbound_key: &str) -> Result<bool> {
+        self.transaction(|tx| {
+            let taken = tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_remove(payload, '$.let_go') \
+                 WHERE idempotency_key = ?1 AND json_extract(payload, '$.let_go') IS NOT NULL",
+                params![inbound_key],
+            )?;
+            Ok(taken > 0)
+        })
+    }
+
     /// The turns of `session` keyed `<session>:<when>` that were cut off and wait to run again,
     /// newest first, each with when it first came in.
     pub fn cut_off_turns(&self, session: &str) -> Result<Vec<(String, u64)>> {

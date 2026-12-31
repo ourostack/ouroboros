@@ -59,6 +59,35 @@ pub(crate) fn turns_running(bundle: &Path) -> Option<usize> {
 /// How long a daemon asked to stop has before it is stopped harder.
 pub(crate) const STOPS: Duration = Duration::from_secs(20);
 
+/// How long the turns of a daemon that is about to be stopped have to finish the step they are in.
+// 20 s: hot swap 2026-12-31, most answers and short commands end within it, and a chat waits no
+// longer for its next word than for a slow answer; a guess, and `restart.log` says what it saved.
+const STEPS_END: Duration = Duration::from_secs(20);
+
+/// Has the daemon of `bundle` finish the steps its turns are in, so that stopping it cuts off no
+/// more than it has to. A daemon from before this says it doesn't know how, and is stopped as it
+/// always was.
+fn let_go(bundle: &Path) {
+    let Some(desc) = read_descriptor(bundle) else {
+        return;
+    };
+    if let Ok(answer) = ControlClient::from_descriptor(&desc).let_go(STEPS_END)
+        && let Some(said) = steps_ended(&answer)
+    {
+        log(bundle, &said);
+    }
+}
+
+/// The line `restart.log` gets on what [`let_go`] was good for; none when no turn ran.
+fn steps_ended(answer: &serde_json::Value) -> Option<String> {
+    let ran = answer["ran"].as_u64().filter(|ran| *ran > 0)?;
+    let still = answer["still"].as_u64()?;
+    let seconds = answer["waited_ms"].as_u64()?.div_ceil(1000);
+    Some(format!(
+        "Of {ran} running turns, {still} were still in a step after {seconds} s and are cut off; the others lost nothing."
+    ))
+}
+
 /// Stops every daemon of `bundle` that outlived its LaunchAgent's `bootout`: someone ran them by
 /// hand, and one would hold the socket the new daemon needs. The one `daemon.json` names is asked
 /// first, so it ends well.
@@ -176,6 +205,7 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
         turns: &|| turns_running(bundle),
         submit: &|| submit(agent, bundle),
         prepare: &|| crate::prepare_desk(daemon, COMES_BACK),
+        let_go: &|| let_go(bundle),
         stop_leftover: &|| stop_leftover(&launchd::system, bundle, STOPS, Duration::from_secs(1)),
         up: &|more| up(bundle, more),
         apart: &|| apart(bundle),
@@ -293,6 +323,8 @@ struct Restart<'a> {
     turns: &'a dyn Fn() -> Option<usize>,
     /// Fetches what the new daemon needs, within a limit.
     prepare: &'a dyn Fn(),
+    /// Lets the old daemon's turns finish the step they are in, within a limit.
+    let_go: &'a dyn Fn(),
     /// Stops a daemon launchd does not run.
     stop_leftover: &'a dyn Fn(),
     /// Runs a plain `up` with these flags too, which starts the daemon or, with `--check`, says
@@ -422,6 +454,12 @@ impl Restart<'_> {
         // while it downloads; with none answering, nobody should wait for that.
         if (self.started)() > 0 {
             (self.prepare)();
+            (self.let_go)();
+            // This took a while, on a Mac that slept perhaps very long. A daemon that nobody
+            // stopped has then ended by itself, and launchd has started this build already.
+            if (self.started)() > old {
+                return Ok(service.target());
+            }
         }
         let gone = service.unload(self.run, self.pause);
         // With the job still loaded, launchd may run a daemon of its own, and starts it again.
@@ -685,6 +723,7 @@ mod tests {
                     Ok(())
                 },
                 prepare: &|| self.calls.borrow_mut().push("launchctl (desk)".into()),
+                let_go: &|| self.calls.borrow_mut().push("launchctl (steps end)".into()),
                 stop_leftover: &|| self.calls.borrow_mut().push("launchctl (leftover)".into()),
                 up: &|more| {
                     self.run("up", more)?;
@@ -936,6 +975,7 @@ mod tests {
                 "print gui/501".to_string(),
                 "print-disabled gui/501".to_string(),
                 "(desk)".to_string(),
+                "(steps end)".to_string(),
                 format!("bootout {target}"),
                 format!("print {target}"),
                 "(leftover)".to_string(),
@@ -945,6 +985,38 @@ mod tests {
                 format!("remove {JOB}"),
             ]
         );
+    }
+
+    #[test]
+    fn a_daemon_that_ended_by_itself_while_its_steps_finished_is_not_stopped_again() {
+        let mac = Mac::new(false);
+        let let_go = || mac.started.set(200);
+        let result = mac.with(|here| {
+            Restart {
+                let_go: &let_go,
+                ..*here
+            }
+            .reload(100)
+        });
+        assert_eq!(said(&result).0, "done");
+        let calls = mac.launchctl();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("bootout gui/501/bot.ouro.v2.slugger")),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn the_log_says_how_many_steps_a_restart_cut_off() {
+        let said = |ran, still| steps_ended(&json!({"ran": ran, "still": still, "waited_ms": 4100}));
+        assert_eq!(said(0, 0), None);
+        let line = said(25, 3).unwrap();
+        assert!(line.starts_with("Of 25 running turns, 3 were still in a step after 5 s"));
+        // The line that says how the restart went comes after it.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("state")).unwrap();
+        log(dir.path(), &line);
+        assert!(last_failure(dir.path()).is_none());
     }
 
     #[test]

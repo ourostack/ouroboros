@@ -344,6 +344,211 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
     }
 }
 
+/// Notes what it is told, then stays in the call until it may return. One in `kitchen` never does.
+struct GatedNote(PathBuf, Arc<(Mutex<(usize, bool)>, Condvar)>);
+
+impl GatedNote {
+    fn new(root: &Path) -> Self {
+        Self(root.join("notes.txt"), Arc::default())
+    }
+}
+
+/// Waits until `calls` calls run.
+fn in_call(gate: &(Mutex<(usize, bool)>, Condvar), calls: usize) {
+    let (state, changed) = gate;
+    let state = state.lock().unwrap();
+    drop(changed.wait_while(state, |s| s.0 < calls).unwrap());
+}
+
+/// Lets the calls return.
+fn open(gate: &(Mutex<(usize, bool)>, Condvar)) {
+    gate.0.lock().unwrap().1 = true;
+    gate.1.notify_all();
+}
+
+impl ToolExecutor for GatedNote {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        NoteTool(self.0.clone(), Arc::new(Stuck(None))).descriptors()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        let done = NoteTool(self.0.clone(), Arc::new(Stuck(None))).execute(call, ctx);
+        let (state, changed) = &*self.1;
+        let mut state = state.lock().unwrap();
+        state.0 += 1;
+        changed.notify_all();
+        let never = ctx.session_id == "kitchen";
+        drop(changed.wait_while(state, |s| never || !s.1).unwrap());
+        done
+    }
+}
+
+/// What a daemon that lets go prints before what it answered.
+const LET_GO_SAID: &str = "let go: ";
+const LATE: &str = "mcp-v1:late:1";
+
+/// Runs the helper `named` on `root` until it ends, and answers what it said when it let go.
+fn let_go_by(named: &str, root: &Path) -> Value {
+    let mut leaving = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", named, "--nocapture"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(leaving.stdin.as_mut().unwrap(), "{}", root.display()).unwrap();
+    let lines = BufReader::new(leaving.stdout.take().unwrap()).lines();
+    let said = lines
+        .map_while(Result::ok)
+        .find_map(|line| Some(line.split_once(LET_GO_SAID)?.1.to_string()));
+    leaving.wait().unwrap();
+    serde_json::from_str(&said.expect("the helper let go")).unwrap()
+}
+
+/// Re-entered by the test below: a daemon asked to let go while one call is about to return and
+/// another never does, and asked something new after that. It then ends as if it was killed.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_lets_go() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let tool = GatedNote::new(root);
+    let gate = Arc::clone(&tool.1);
+    let daemon = Arc::new(Daemon::open(root).unwrap().with_tools(Box::new(tool)));
+    let model = Arc::new(NoteModel(Arc::new(Stuck(None)), Mutex::default()));
+    let config = ControlConfig::default();
+    let server = ControlServer::start(daemon, model.clone(), None, config).unwrap();
+    std::thread::scope(|s| {
+        for key in [AFTER_CALL, IN_CALL] {
+            let server = &server;
+            s.spawn(move || ask(server, key));
+        }
+        in_call(&gate, 2);
+        let asked = Instant::now();
+        let letting = s.spawn(|| server.client().let_go(Duration::from_secs(5)).unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!letting.is_finished(), "it waits for the call");
+        open(&gate);
+        let mut said = letting.join().unwrap();
+        assert!(asked.elapsed() >= Duration::from_secs(5), "one never ends");
+        let before = model.1.lock().unwrap().len();
+        said["late"] = ask(&server, LATE).unwrap()["status"].clone();
+        said["asked_since"] = json!(model.1.lock().unwrap().len() - before);
+        println!("{LET_GO_SAID}{said}");
+        std::process::exit(0);
+    });
+}
+
+#[test]
+fn a_daemon_that_lets_go_finishes_steps_and_the_next_one_goes_on_from_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let said = let_go_by("restart_resumes_turns::daemon_that_lets_go", &root);
+    assert_eq!((&said["ran"], &said["still"]), (&json!(2), &json!(1)));
+    // What comes after it is kept for the next daemon, and no model is asked.
+    assert_eq!(said["late"], "in_progress");
+    assert_eq!(said["asked_since"], 0);
+
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let turn = |key| store.poll_turn_attempt(key).unwrap().unwrap();
+    assert_eq!(turn(AFTER_CALL).status, TurnStatus::Pending);
+    assert_eq!(turn(IN_CALL).status, TurnStatus::Running, "still in its call");
+    assert_eq!((turn(LATE).status, turn(LATE).attempts), (TurnStatus::Pending, 0));
+
+    let (_daemon, model, _server) = start(&root, Arc::new(Stuck(None)));
+    let give_up = Instant::now() + PATIENCE;
+    for key in [AFTER_CALL, IN_CALL, LATE] {
+        while turn(key).status != TurnStatus::Completed {
+            assert!(Instant::now() < give_up, "{key}: {:?}", turn(key));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    let mut noted: Vec<&str> = notes.lines().collect();
+    noted.sort_unstable();
+    assert_eq!(noted, ["desk", "kitchen", "late"], "each call ran once");
+    // One more request for each that had called, and two for the one that hadn't begun.
+    assert_eq!(model.1.lock().unwrap().len(), 4);
+    let told = |session| store.session_history_blob(session).unwrap().unwrap();
+    let whole = "Nothing was cut off";
+    let cut = "You were cut off";
+    assert!(told("desk").contains(whole) && !told("desk").contains(cut));
+    assert!(told("kitchen").contains(cut) && !told("kitchen").contains(whole));
+    assert!(told("kitchen").contains("it may or may not have finished"));
+    assert!(!told("late").contains(cut) && !told("late").contains(whole));
+}
+
+/// Re-entered by the test below: a daemon asked to let go in the middle of a chat turn's call.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_lets_go_of_a_chat() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let tool = GatedNote::new(root);
+    let gate = Arc::clone(&tool.1);
+    let model = Arc::new(NoteModel(Arc::new(Stuck(None)), Mutex::default()));
+    let (daemon, host, sense, outbox, _) =
+        connected_with(root, Arc::new(tool), model.clone(), NOON, None);
+    let config = ControlConfig::default();
+    let server = ControlServer::start(daemon, model, Some(host), config).unwrap();
+    say(&sense, "m1", "note it", NOON);
+    in_call(&gate, 1);
+    std::thread::scope(|s| {
+        let letting = s.spawn(|| server.client().let_go(PATIENCE).unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!letting.is_finished(), "it waits for the call");
+        // Another message comes while it does. It is taken in, and nothing answers it here.
+        say(&sense, "m2", "and the red one", NOON + MIN);
+        open(&gate);
+        let mut said = letting.join().unwrap();
+        said["sent"] = json!(outbox.0.lock().unwrap().len());
+        println!("{LET_GO_SAID}{said}");
+        std::process::exit(0);
+    });
+}
+
+#[test]
+fn a_chat_turn_that_was_let_go_is_answered_once_by_the_next_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let said = let_go_by(
+        "restart_resumes_turns::daemon_that_lets_go_of_a_chat",
+        &root,
+    );
+    assert_eq!((&said["still"], &said["sent"]), (&json!(0), &json!(0)));
+
+    let alive = Arc::new(Stuck(None));
+    let model = Arc::new(NoteModel(Arc::clone(&alive), Mutex::default()));
+    let (host, sense, outbox, _) = chatting(&root, alive, model, NOON + 2 * MIN);
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let done = |id: &str| {
+        let turn = store.turn_attempt(&format!("imessage:imessage:{id}")).unwrap();
+        turn.is_some_and(|t| t.status == TurnStatus::Completed)
+    };
+    let give_up = Instant::now() + PATIENCE;
+    while !(done("m1") && done("m2")) {
+        assert!(Instant::now() < give_up, "a message was never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(host.wait_idle(PATIENCE));
+    let answers = outbox.0.lock().unwrap().clone();
+    assert!(
+        (1..=2).contains(&answers.len()) && answers.iter().all(|a| a == REPLY),
+        "one answer for each message at most: {answers:?}"
+    );
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    assert_eq!(notes.lines().count(), 1, "its call ran once");
+    sense.shutdown();
+    host.shutdown();
+}
+
 /// When the message below comes in.
 const NOON: u64 = 1_798_113_600_000;
 const MIN: u64 = 60_000;

@@ -509,6 +509,41 @@ fn a_daemon_told_to_stop_leaves_no_command_running() {
 
 #[cfg(unix)]
 #[test]
+fn a_daemon_that_let_go_ends_by_itself_and_the_next_one_repeats_no_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (mut daemon, client) = start(&root);
+    let asked = ask(
+        &root,
+        "echo ran >> runs; while [ ! -e go ]; do sleep 0.05; done; echo finished >> runs",
+    );
+    wait_for("the command runs", || {
+        root.join("runs").exists().then_some(())
+    });
+    let letting = std::thread::spawn(move || {
+        let body = json!({"within_ms": 60_000, "ends_in_ms": 3_000});
+        client.post("/v1/actions/let_go", &body).unwrap()
+    });
+    std::fs::write(root.join("go"), "").unwrap();
+    let (_, said) = letting.join().unwrap();
+    assert_eq!((&said["ran"], &said["still"]), (&json!(1), &json!(0)));
+    assert_eq!(asked.join().unwrap().unwrap()["status"], "in_progress");
+    // Whoever asked never comes to stop it.
+    let ended = wait_for("it ends by itself", || daemon.0.try_wait().unwrap());
+    assert_eq!(ended.signal(), Some(15), "as if launchd had stopped it");
+
+    let (_next, _) = start(&root);
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    wait_for("the next daemon ends the turn", || {
+        let turn = store.poll_turn_attempt("k").unwrap()?;
+        (turn.status == ouro_arc::TurnStatus::Completed).then_some(())
+    });
+    let runs = std::fs::read_to_string(root.join("runs")).unwrap();
+    assert_eq!(runs.matches("ran").count(), 1, "{runs}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_daemon_told_to_stop_writes_its_last_changes_first() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

@@ -32,7 +32,7 @@ use ouro_sense_sdk::polled::PolledStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -363,6 +363,8 @@ struct ServerState {
     scheduler: Mutex<Option<SchedulerHandle>>,
     /// The turns the Control API runs, so `POST /v1/turns/{session}/cancel` can stop them.
     turns: ApiTurns,
+    /// When this daemon ends by itself, once it has let its turns go ([`let_go`]).
+    ends_at: OnceLock<Instant>,
 }
 
 impl ServerState {
@@ -476,6 +478,7 @@ impl ControlServer {
             write_descriptor: config.write_descriptor,
             scheduler: Mutex::new(None),
             turns: ApiTurns::default(),
+            ends_at: OnceLock::new(),
         });
 
         // Notes a grant, so a build that loses it can tell.
@@ -589,6 +592,12 @@ impl ControlServer {
 
     pub fn is_stopped(&self) -> bool {
         self.state.stop.load(Ordering::SeqCst)
+    }
+
+    /// Whether this daemon let its turns go for a restart that then never stopped it. It takes no
+    /// work any more, so whoever runs it should end it, for launchd to start the next one.
+    pub fn is_left_over(&self) -> bool {
+        (self.state.ends_at.get()).is_some_and(|at| Instant::now() >= *at)
     }
 
     pub fn client(&self) -> ControlClient {
@@ -1604,6 +1613,12 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                 let tested = state.daemon.test_second_sign_in();
                 return HttpResp::json(200, "OK", &json!({"action": action, "tested": tested}));
             }
+            if action == "let_go" {
+                let ms = |name: &str| body[name].as_u64().map(Duration::from_millis);
+                let within = ms("within_ms").unwrap_or_default();
+                let ends_in = ms("ends_in_ms").unwrap_or(within + LEFT_OVER_AFTER);
+                return HttpResp::json(200, "OK", &let_go(state, within, ends_in));
+            }
             if action == "restart" {
                 let bundle = state.daemon.bundle();
                 return restart_reply(launchd::submit_restart(
@@ -1689,6 +1704,52 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
             &format!("no route for {} {}", req.method, req.path),
         ),
     }
+}
+
+/// 30 s: hot swap 2026-12-31, far longer than `launchctl bootout` takes to come after the answer,
+/// and as long as an agent should go without taking work when the restart that asked has died; a
+/// guess.
+const LEFT_OVER_AFTER: Duration = Duration::from_secs(30);
+
+/// `POST /v1/actions/let_go`, which `ouro-v2 restart` calls just before it stops this daemon: every
+/// turn leaves at the end of the step it is in, saved, and the next daemon goes on with it. Answers
+/// once none runs or `within` is over, with how many ran and how many are still in a step, which
+/// the stop then cuts off. It can't be taken back, so a daemon nobody stops ends by itself
+/// `ends_in` after it was asked ([`ControlServer::is_left_over`]).
+fn let_go(state: &ServerState, within: Duration, ends_in: Duration) -> Value {
+    let asked = Instant::now();
+    let running = || {
+        let listed = state.daemon.active_turns(state.sense_host.as_ref());
+        let sessions = listed.into_iter().map(|turn| turn.session_id);
+        sessions.chain(state.turns.sessions()).collect::<BTreeSet<_>>().len()
+    };
+    let ran = running();
+    let _ = state.ends_at.set(asked + ends_in);
+    // What falls due now is the next daemon's.
+    if let Some(scheduler) = &*lock(&state.scheduler) {
+        scheduler.ask_to_stop();
+    }
+    state.daemon.let_turns_go();
+    let still = loop {
+        let still = running();
+        if still == 0 || asked.elapsed() >= within {
+            break still;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let waited_ms = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+    state.daemon.telemetry_sink().emit(
+        TelemetryEvent::new(
+            "control_api",
+            "turns_let_go",
+            Level::Info,
+            state.daemon.clock().now_ms(),
+        )
+        .attr("ran", ran)
+        .attr("still", still)
+        .attr("waited_ms", waited_ms),
+    );
+    json!({"ok": true, "action": "let_go", "ran": ran, "still": still, "waited_ms": waited_ms})
 }
 
 /// What `POST /v1/actions/restart` answers: whether the job that restarts this daemon started.
@@ -2866,6 +2927,15 @@ impl ControlClient {
 
     pub fn shutdown(&self) -> std::result::Result<Value, String> {
         expect_200(self.post("/v1/actions/shutdown", &json!({})))
+    }
+
+    /// Has the daemon's turns finish the step they are in, for at most `within`, before the caller
+    /// stops it: `{ran, still, waited_ms}`, with `still` the turns in a step it didn't wait out. A
+    /// daemon asked this takes no work any more and ends by itself if nobody stops it.
+    pub fn let_go(&self, within: Duration) -> std::result::Result<Value, String> {
+        let within_ms = u64::try_from(within.as_millis()).unwrap_or(u64::MAX);
+        let patient = self.clone().with_read_timeout(within + Self::DEFAULT_READ_TIMEOUT);
+        expect_200(patient.post("/v1/actions/let_go", &json!({"within_ms": within_ms})))
     }
 }
 

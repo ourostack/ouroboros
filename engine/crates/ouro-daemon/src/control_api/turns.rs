@@ -80,6 +80,11 @@ impl ApiTurns {
         lock(&self.running).clone()
     }
 
+    /// The conversation of each turn listed.
+    pub(super) fn sessions(&self) -> Vec<String> {
+        self.running().iter().map(|run| run.session.clone()).collect()
+    }
+
     #[cfg(test)]
     pub(super) fn steps(&self, session: &str) -> Option<u64> {
         let running = self.running();

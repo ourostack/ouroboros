@@ -10,7 +10,7 @@
 use crate::outbound_record::{TakenSends, hide_sessions};
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
-use ouro_core::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
+use ouro_core::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, LET_GO, THOUGHT_ONLY_PROMPT};
 use ouro_core::{ContentBlock, Message, Role, Trust};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
 use ouro_sense_host::host::{HANDED_BACK, split_headings};
@@ -346,6 +346,7 @@ fn harness_wrote(text: &str) -> bool {
         THOUGHT_ONLY_PROMPT,
         CUT_CALL_PROMPT,
         GO_ON,
+        LET_GO,
         ouro_mind::now::NEWS_PREFIX,
         crate::outbound_record::NOTE_PREFIX,
         crate::outbound_record::UNSAVED_PREFIX,

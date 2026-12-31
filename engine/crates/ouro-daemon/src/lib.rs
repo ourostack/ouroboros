@@ -135,7 +135,9 @@ pub use mcp_bridge::{
 };
 #[cfg(windows)]
 pub use ouro_sandbox::observe_foreground_exit;
-pub use ouro_sandbox::{booted_at, holds_lock, stop_foreground, stop_if_told, watch_for_stop};
+pub use ouro_sandbox::{
+    booted_at, holds_lock, stop_foreground, stop_if_told, stop_self, watch_for_stop,
+};
 pub use ouro_sense_sdk::ActionName;
 pub use proprioception::now_board::{SessionWith, who_sessions_are_with};
 pub use providers::{
@@ -1167,6 +1169,8 @@ pub struct Daemon {
     foreground: Option<Arc<interruptions::Foreground>>,
     /// Cancelled once the daemon starts to stop, so a turn waiting to start ends its wait.
     stopping: CancelToken,
+    /// Cancelled once the daemon is about to be replaced ([`Self::let_turns_go`]).
+    leaving: CancelToken,
     /// How often each sense was restarted for being silent, when it last was, and whether the agent
     /// was told.
     silent_restarts: Mutex<HashMap<String, (u32, u64, bool)>>,
@@ -2653,6 +2657,7 @@ impl Daemon {
             serves: AtomicBool::new(false),
             foreground: None,
             stopping: CancelToken::new(),
+            leaving: CancelToken::new(),
             silent_restarts: Mutex::default(),
             logs_providers: AtomicBool::new(false),
             in_doubt: Mutex::default(),
@@ -4474,6 +4479,13 @@ impl Daemon {
         Ok(())
     }
 
+    /// Has every turn leave at the end of the step it is in, for the daemon that replaces this one
+    /// to go on with. It can't be taken back: a turn that starts after it leaves before its first
+    /// step. Sub-agents and approved calls run on, since nothing could go on with those.
+    pub(crate) fn let_turns_go(&self) {
+        self.leaving.cancel();
+    }
+
     /// Whether [`Self::interrupted_turns`] left turns whose process may still live.
     pub(crate) fn has_turns_in_doubt(&self) -> bool {
         #[cfg(windows)]
@@ -5912,6 +5924,7 @@ impl Daemon {
             clock: Arc::clone(&self.clock),
             sink: self.log_sink(),
             stopping: self.stopping.clone(),
+            leaving: self.leaving.clone(),
         }
     }
 }
@@ -6075,7 +6088,7 @@ impl Daemon {
             };
             _waiting = Some(self.credentials.wait_for(unread, 1, self.clock.now_ms()));
             let pause = u64::try_from(providers::LOOK_AGAIN.as_millis()).unwrap_or(u64::MAX);
-            if !ThreadSleeper.sleep(pause, &self.stopping) {
+            if !ThreadSleeper.sleep(pause, &self.stopping) || self.leaving.is_cancelled() {
                 return false;
             }
             self.refresh_bundle();
@@ -7706,6 +7719,21 @@ impl Daemon {
         }
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         if outcome.is_err() && waits.left() {
+            if self.leaving.is_cancelled()
+                && let Err(error) = shared.arc.note_let_go(key)
+            {
+                // The next attempt is then told that it was cut off, and goes on all the same.
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "let_go_not_noted",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("inbound_key", key)
+                    .attr("error", error.to_string()),
+                );
+            }
             return Ok(report(key, "in_progress", ""));
         }
         let outcome = outcome
