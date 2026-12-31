@@ -885,9 +885,8 @@ fn a_peer_whose_program_is_gone_is_left_to_its_machines_owner() {
         ouro.as_object_mut()
             .unwrap()
             .extend(more.as_object().unwrap().clone());
-        let url = serve_once(
-            json!({"did": "did:key:a", "name": "slugger", "metadata": {"ouro": ouro}}),
-        );
+        let url =
+            serve_once(json!({"did": "did:key:a", "name": "slugger", "metadata": {"ouro": ouro}}));
         let probe = |peer: &Peer| {
             probe_card(&Peer {
                 card_url: url.clone(),
