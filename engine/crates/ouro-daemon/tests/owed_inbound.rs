@@ -443,6 +443,8 @@ fn a_reply_a_second_pause_refused_goes_out_once() {
         if pauses_again {
             assert!(d.outbox.to(GROUP).is_empty(), "held by the second pause");
             resume();
+            // What the host's own thread does at its next tick, which `start` turns off.
+            assert_eq!(d.host.poll_outage_replays(), 1);
         }
         wait_for("the group answered", || !d.outbox.to(GROUP).is_empty());
         assert!(d.host.wait_idle(WAIT));
