@@ -5,7 +5,7 @@ use crate::activity::{
     parse_rfc3339_ms, url_allowed,
 };
 use crate::card::choice_from_value;
-use crate::hub::Hub;
+use crate::hub::{Hub, write_atomic};
 use crate::smiley;
 use crate::token::TokenProvider;
 use ouro_chat_sense::reaction::from_platform;
@@ -439,6 +439,11 @@ impl Stager {
         Self { cfg, tokens }
     }
 
+    /// Where messages wait for the host. No activity's own folder starts with a dot.
+    pub(crate) fn waiting_dir(&self) -> PathBuf {
+        self.cfg.dir.join(".waiting")
+    }
+
     /// Downloads each candidate; failures become structured errors rather than disappearing.
     pub fn stage(&self, act: &Activity) -> (Vec<AttachmentRef>, Vec<Value>) {
         let key = sanitize(&activity_key(act), 48);
@@ -559,9 +564,9 @@ impl Stager {
         let mime = self.resolve_mime(&declared, response_ct.as_deref(), &c.name, &body)?;
         let staged_name = ensure_extension(&c.name, &mime);
         let dir = self.cfg.dir.join(key);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("staging failed: {}", e.kind()))?;
         let path = dir.join(format!("{index}-{}", sanitize(&staged_name, 80)));
-        std::fs::write(&path, &body).map_err(|e| format!("staging failed: {}", e.kind()))?;
+        // Whole or not at all: after a restart the agent may be reading the copy already there.
+        write_atomic(&path, &body).map_err(|e| format!("staging failed: {}", e.kind()))?;
         Ok(AttachmentRef {
             handle: format!("attachment:teams:{key}-{index}"),
             mime,
