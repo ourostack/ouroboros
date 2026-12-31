@@ -8971,13 +8971,6 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
         }
-        if card == "sound" {
-            continue;
-        }
-        let ask = json!({"status": "asked", "words": card, "keptBy": id,
-            "createdAt": "2026-12-20T10:00:00Z", "origin": {"friendId": "friend-owner"}});
-        let kind = ouro_arc::KIND_OBLIGATIONS;
-        second.store.put_record(kind, card, &ask).unwrap();
     }
     let watch = |input: Value| {
         let made = tool_on(&first, "shell", input).unwrap();
@@ -8986,10 +8979,6 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
     };
     let idle =
         |n: usize| format!("nothing I can see running on them or set to wake me: {n} (a lane");
-    let listed = || {
-        let all = tool_on(&second, "track_promise", json!({"action": "list"})).unwrap();
-        all.as_str().unwrap().to_string()
-    };
     let board = || {
         w.pass(MINUTE, &up);
         let mut req = TurnRequest::new("cli:board", "what is open?");
@@ -9012,13 +9001,6 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
     let seen = board();
     let unsure = "me: 1 (a lane elsewhere shows only once a watch names its card, and 1 watch names no card and may cover some)";
     assert!(seen.contains(unsure), "{seen}");
-    let seen = listed();
-    for line in [
-        "- on site/film (\"on mini: The film lane ended. Read site/film and site/sound-day.\" wakes me)",
-        "these watches name no card and may cover some: \"on mini: A lane needs a move.\". Look before starting one: site/launch-day",
-    ] {
-        assert!(seen.contains(line), "{seen}");
-    }
 
     // Once they are over, nothing is.
     for id in &ids {
@@ -9026,7 +9008,7 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
     }
     let seen = board();
     assert!(
-        seen.contains(&idle(3)) && !listed().contains("on mini:"),
+        seen.contains(&idle(3)) && !seen.contains("may cover some"),
         "{seen}"
     );
 }

@@ -397,7 +397,7 @@ impl OpenCards {
         let mut open = Self::default();
         let mut folders = BTreeMap::new();
         let partial = visit_folders(root, |id, dir| {
-            // Like obligations::keeper, the first readable card owns this id, even if closed.
+            // The first readable card owns this id, even if closed.
             let std::collections::btree_map::Entry::Vacant(entry) = folders.entry(id) else {
                 return;
             };
