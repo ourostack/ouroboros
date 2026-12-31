@@ -3116,6 +3116,41 @@ fn a_watch_paused_after_an_unsaved_start_runs_one_copy_when_resumed() {
     w.scheduler.tick();
 }
 
+/// A command started unsaved can end before the agent asks for a fresh start. Its end is what the
+/// watch waits for, so that is told instead.
+#[cfg(unix)]
+#[test]
+fn the_end_of_an_unsaved_start_is_told_though_a_restart_was_asked_for() {
+    let w = world();
+    let id = w
+        .monitor("echo started; sleep 60", json!({"wake_on": "exit"}))
+        .unwrap();
+    lose_job(&w, &id);
+    let before = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    w.scheduler.tick();
+    let started = w.job(&id);
+    let now = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    w.arc()
+        .cas_update(KIND_JOB_MONITORS, &id, now.generation, &before.body)
+        .unwrap();
+    let w = after_a_crash(w);
+    let jobs = w.daemon.job_manager().unwrap();
+    let ended = jobs.kill(&started.job_id).unwrap();
+    w.arc()
+        .set_job_status(&ended.job_id, ended.generation, JobStatus::Exited, Some(3))
+        .unwrap();
+
+    let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+    assert!(failed && reply.contains("the command has ended"), "{reply}");
+    let fired = w.scheduler.tick().monitors_fired.len() + w.scheduler.tick().monitors_fired.len();
+    assert_eq!(fired, 1);
+    let watch = w.record(&id);
+    assert_eq!(watch.job_id, started.job_id);
+    assert_eq!(watch.ended.unwrap().exit_code, Some(3));
+    let running = w.arc().list_jobs(Some(JobStatus::Running)).unwrap();
+    assert!(running.is_empty(), "{running:?}");
+}
+
 /// A kill is recorded before the process is stopped, and the daemon can be killed in between.
 #[cfg(unix)]
 #[test]
