@@ -5715,6 +5715,47 @@ fn paired_results<'a>(
         .collect()
 }
 
+/// A tool installed during a pause may own the old search name. Rebind only
+/// recorded searches in the request copy, never the journal or installed calls.
+pub fn replay_searches<'a>(
+    history: &'a [Message],
+    tools: &[ToolDescriptor],
+) -> std::borrow::Cow<'a, [Message]> {
+    let mut replay = std::borrow::Cow::Borrowed(history);
+    let Some(search) = tools.iter().find(|t| t.is_tool_search) else {
+        return replay;
+    };
+    let marked = |block: &ContentBlock| {
+        matches!(
+            block,
+            ContentBlock::ToolResult {
+                tool_search: true,
+                ..
+            }
+        )
+    };
+    for (at, pair) in history.windows(2).enumerate() {
+        if pair[0].role != Role::Assistant || !pair[1].content.iter().any(marked) {
+            continue;
+        }
+        let previous = paired_results(&pair[0], &pair[1].content)
+            .into_iter()
+            .find(|(_, answer)| answer.is_some_and(marked));
+        if let Some((old, _)) = previous
+            && old != search.name
+        {
+            for block in &mut replay.to_mut()[at].content {
+                if let ContentBlock::ToolUse { name, .. } = block
+                    && name == old
+                {
+                    name.clone_from(&search.name);
+                }
+            }
+        }
+    }
+    replay
+}
+
 fn pending_calls(history: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
     let last = history
         .last()
@@ -5970,7 +6011,9 @@ fn drive(
         // The reply this step goes on with, when the output token limit cut it.
         let so_far = mid_reply(history).0;
         let continuing = so_far.is_some();
-        let mut req_messages = history.clone();
+        let mut tools = offered_tools(deps.tools, cfg.trust);
+        sort_tool_descriptors(&mut tools);
+        let mut req_messages = replay_searches(history, &tools).into_owned();
         for message in &mut req_messages {
             message.read_notes.clear();
             message.group_all_family = None;
@@ -5988,9 +6031,6 @@ fn drive(
             m.content.retain(|b| !b.is_thinking());
         }
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
-        let mut tools = offered_tools(deps.tools, cfg.trust);
-        sort_tool_descriptors(&mut tools);
-
         let with_choice;
         let goes_on = cfg.goes_on.as_ref();
         let cfg = match crate::effort::chosen_effort(history, dctx.turn_start, goes_on) {

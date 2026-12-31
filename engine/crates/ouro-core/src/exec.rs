@@ -1175,7 +1175,10 @@ impl ModelRequest {
                 .filter(|s| !crate::message::is_blank(&s.text))
                 .cloned()
                 .collect(),
-            messages: crate::message::sendable_messages(&self.messages),
+            messages: crate::message::sendable_messages(&crate::turn::replay_searches(
+                &self.messages,
+                &self.tools,
+            )),
             lane: self.lane.clone(),
             model: self.model.clone(),
             tools: self.tools.clone(),

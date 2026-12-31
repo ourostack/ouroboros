@@ -75,7 +75,8 @@ fn schema_costs(sent: &[Message], tools: &[ToolDescriptor], keep_from: usize) ->
     // The wire pairs results and rewrites duplicate IDs. Orphan results are
     // plain text, so their saved references load nothing.
     let mut original = HashMap::new();
-    for (source, message) in ouro_core::message::sendable_with_sources(sent) {
+    let replay = ouro_core::turn::replay_searches(sent, tools);
+    for (source, message) in ouro_core::message::sendable_with_sources(&replay) {
         let Some(at) = source else { continue };
         let mut ids = sent[at].tool_uses().into_iter();
         // The wire keeps paired results in order, converting orphans to text.

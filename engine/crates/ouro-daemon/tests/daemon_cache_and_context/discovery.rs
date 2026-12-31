@@ -1119,6 +1119,8 @@ fn an_approved_result_counts_even_when_another_daemon_resumes_it() {
 
 fn check_approved_search(before: bool, after: bool) {
     use ouro_core::policy::ApprovalAnswer;
+    use ouro_mind::context::replayed_schema_tokens;
+    use ouro_providers::chat::{self, ChatOptions, MaxTokensField};
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({"desk":false}));
     let open = |collision: bool| {
@@ -1127,7 +1129,7 @@ fn check_approved_search(before: bool, after: bool) {
             tools.0.push(ToolDescriptor::new(
                 "find_tools",
                 "Installed tool",
-                json!({"type":"object"}),
+                json!({"type":"object","description":"x".repeat(80_000)}),
             ));
         }
         let reserve = tools
@@ -1174,7 +1176,8 @@ fn check_approved_search(before: bool, after: bool) {
             })
             .count()
     };
-    assert_eq!(searches(&saved_history(&root, "trip")), 1);
+    let saved = saved_history(&root, "trip");
+    assert_eq!(searches(&saved), 1);
     drop(d);
     let answer = ApprovalAnswer {
         checkpoint_id: cp.id,
@@ -1195,12 +1198,106 @@ fn check_approved_search(before: bool, after: bool) {
         current.name,
         if after { "find_tools_2" } else { "find_tools" }
     );
-    let wire = ouro_providers::responses::build_body(resumed, None)
-        .unwrap()
-        .to_string();
-    assert!(!wire.contains("\"tool_search\""));
-    if before {
-        assert!(wire.contains("processed find_tools for sample"));
+    assert_eq!(
+        resumed
+            .tools
+            .iter()
+            .any(|t| t.name == "find_tools" && t.defer_loading),
+        after
+    );
+    let mut without = resumed.tools.clone();
+    without.retain(|t| t.is_tool_search || t.name != "find_tools");
+    for history in [&saved, &resumed.messages] {
+        let extra = replayed_schema_tokens(history, &resumed.tools)
+            - replayed_schema_tokens(history, &without);
+        if before && after {
+            assert!(extra >= 20_000);
+        } else {
+            assert_eq!(extra, 0);
+        }
+    }
+    let options = ChatOptions {
+        max_tokens_field: MaxTokensField::MaxTokens,
+        reasoning_effort: None,
+        max_output_tokens_limit: None,
+    };
+    let mut replay = resumed.clone();
+    replay.messages = saved;
+    let stored = saved_history(&root, "trip");
+    assert_eq!(searches(&stored), 1);
+    assert!(
+        stored
+            .iter()
+            .flat_map(Message::tool_uses)
+            .any(|(id, name, _)| id == "f" && name == search)
+    );
+    for request in [&replay, resumed] {
+        let native = ouro_providers::anthropic::build_body(request).unwrap();
+        let blocks = native["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["content"].as_array().unwrap());
+        let call = |id: &str| {
+            blocks
+                .clone()
+                .find(|b| b["type"] == "tool_use" && b["id"] == id)
+                .unwrap()
+        };
+        assert_eq!(call("f")["name"], current.name);
+        if after {
+            let descriptor = native["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "find_tools")
+                .unwrap();
+            assert_eq!(descriptor["defer_loading"] == true, !before);
+        }
+        if before {
+            assert_eq!(call("installed")["name"], "find_tools");
+        }
+        for (body, responses) in [
+            (
+                ouro_providers::responses::build_body(request, None).unwrap(),
+                true,
+            ),
+            (chat::build_body(request, &options).unwrap(), false),
+        ] {
+            assert!(!body.to_string().contains("\"tool_search\""));
+            let items = body[if responses { "input" } else { "messages" }]
+                .as_array()
+                .unwrap();
+            let tool = |id: &str| {
+                if responses {
+                    items
+                        .iter()
+                        .find(|item| item["type"] == "function_call" && item["call_id"] == id)
+                        .unwrap()
+                } else {
+                    let entry = items
+                        .iter()
+                        .flat_map(|item| item["tool_calls"].as_array().into_iter().flatten())
+                        .find(|item| item["id"] == id)
+                        .unwrap();
+                    &entry["function"]
+                }
+            };
+            assert_eq!(tool("f")["name"], current.name);
+            if before {
+                let actual = tool("installed");
+                if after {
+                    assert_eq!(actual["name"], "use_tool");
+                    let args: Value =
+                        serde_json::from_str(actual["arguments"].as_str().unwrap()).unwrap();
+                    assert_eq!(args["name"], "find_tools");
+                    assert_eq!(args["input"]["record"], "sample");
+                } else {
+                    assert_eq!(actual["name"], "find_tools");
+                }
+                assert!(body.to_string().contains("processed find_tools for sample"));
+            }
+        }
     }
     let report =
         ouro_daemon::nerves::surface_usage::usage_report(&store, NEW_YEAR_MS, 1, &[]).unwrap();
