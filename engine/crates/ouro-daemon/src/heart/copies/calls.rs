@@ -1517,7 +1517,7 @@ impl Copies {
     ///
     /// When the remote can't be asked, this tries for as long as a call waits if it is to
     /// `insist`. Otherwise that fails it only when a turn in `session` was cut off elsewhere, or
-    /// this same send failed so before: any other message is taken for a new one, and goes out here
+    /// this same send may be out already: any other message is taken for a new one, and goes out here
     /// without the remote.
     fn left_by_another(
         &self,
@@ -1528,8 +1528,17 @@ impl Copies {
         cancel: &CancelToken,
     ) -> Result<Option<Call>, String> {
         let doubts = self.doubts(session, key, input);
-        let left = self.look_for_left((session, !doubts.is_empty()), key, input, insist, cancel);
-        if left.is_ok() {
+        let (wake, now) = (self.wake_of(session), self.clock.now_ms());
+        let cut_off =
+            !doubts.is_empty() || self.was_cut_off_elsewhere(session, wake.as_deref(), now);
+        let found = match self.look_for_left(cut_off, insist, cancel) {
+            Ok(Some(left)) => self.pick_left((session, wake.as_deref()), key, input, left),
+            Ok(None) => return Ok(None),
+            // Nothing says another machine had this to send, so the same words said next are new.
+            Err(why) if !cut_off => return Err(why),
+            Err(why) => Err(why),
+        };
+        if found.is_ok() {
             for (id, generation) in doubts {
                 let _ = self.store.delete_record(KIND_DOUBTS, &id, generation);
             }
@@ -1537,43 +1546,43 @@ impl Copies {
             // The turn that hears this may end here, and then nothing else says that the same
             // words said next may be out already.
             let doubt = json!({
-                "session": session, "wake": self.wake_of(session), "key": key, "input": input,
-                "at_ms": self.clock.now_ms(),
+                "session": session, "wake": wake, "key": key, "input": input, "at_ms": now,
             });
             self.store
                 .put_record(KIND_DOUBTS, &call_id(session, key), &doubt)
                 .map_err(|e| e.to_string())?;
         }
-        left
+        found
     }
 
-    /// The records that this same send may have gone out from another machine.
+    /// The records that this same send may have gone out from another machine. Drops the old ones.
     fn doubts(&self, session: &str, key: &str, input: &Value) -> Vec<(String, u64)> {
         let (wake, now) = (json!(self.wake_of(session)), self.clock.now_ms());
         let mut kept = self.store.list(KIND_DOUBTS).unwrap_or_default();
         kept.retain(|doubt| {
             let of = &doubt.body;
+            if now.saturating_sub(of["at_ms"].as_u64().unwrap_or_default()) >= SAME_CALL {
+                let _ = (self.store).delete_record(KIND_DOUBTS, &doubt.id, doubt.generation);
+                return false;
+            }
             of["session"] == session
                 && of["input"] == *input
                 && (of["key"] == key || (moves(session) && of["wake"] == wake))
-                && now.saturating_sub(of["at_ms"].as_u64().unwrap_or(now)) < SAME_CALL
         });
         kept.into_iter().map(|d| (d.id, d.generation)).collect()
     }
 
-    /// [`Self::left_by_another`], for a `session` in which this send was `doubted` before.
+    /// Every call on the remote. When it can't be asked, that is an error if this send may have
+    /// been `cut_off` elsewhere or this is to `insist`, and otherwise `None`.
+    #[allow(clippy::type_complexity)]
     fn look_for_left(
         &self,
-        (session, doubted): (&str, bool),
-        key: &str,
-        input: &Value,
+        cut_off: bool,
         insist: bool,
         cancel: &CancelToken,
-    ) -> Result<Option<Call>, String> {
+    ) -> Result<Option<Vec<(String, Option<Call>)>>, String> {
         let (from, began) = (self.clock.now_ms(), std::time::Instant::now());
-        let wake = self.wake_of(session);
-        let doubt = insist || doubted || self.was_cut_off_elsewhere(session, wake.as_deref(), from);
-        let cant = |why: &str| match doubt {
+        let cant = |why: &str| match insist || cut_off {
             true => Err(format!(
                 "The git remote can't be reached to see whether another machine left this already \
                  ({why})"
@@ -1588,9 +1597,12 @@ impl Copies {
         {
             return cant(&why);
         }
-        let left = loop {
+        loop {
             match self.calls_left() {
-                Ok(left) => break left,
+                Ok(left) => {
+                    *lock(&self.calls.look_failed) = None;
+                    return Ok(Some(left));
+                }
                 Err(_) if insist && !self.waited(from, began) && !self.ends(cancel) => {
                     std::thread::sleep(LOOK_FOR_ANSWER);
                 }
@@ -1600,8 +1612,17 @@ impl Copies {
                     return said;
                 }
             }
-        };
-        *lock(&self.calls.look_failed) = None;
+        }
+    }
+
+    /// The one of `left` that is this same send, kept here from now on.
+    fn pick_left(
+        &self,
+        (session, wake): (&str, Option<&str>),
+        key: &str,
+        input: &Value,
+        left: Vec<(String, Option<Call>)>,
+    ) -> Result<Option<Call>, String> {
         let (here, now) = (&self.place.machine, self.clock.now_ms());
         let id = call_id(session, key);
         let mut found = Vec::new();
@@ -1616,7 +1637,7 @@ impl Copies {
             if call.from == *here
                 || (call.key != key && !moves(session))
                 || call.session != abroad(session)
-                || !call.is_for((&call.session, wake.as_deref()), key, input, now)?
+                || !call.is_for((&call.session, wake), key, input, now)?
             {
                 continue;
             }
@@ -3256,6 +3277,19 @@ mod tests {
         assert_eq!(look(&here, "next", &input), Ok(None));
         std::fs::rename(&remote, &away).unwrap();
         assert_eq!(look(&here, "later", &input), Ok(None));
+    }
+
+    #[test]
+    fn a_new_message_no_other_machine_had_is_not_held_once_its_sense_is_here() {
+        let input = message().input;
+        let dir = tempfile::tempdir().unwrap();
+        let here = asked_by_studio(dir.path(), &[]);
+        std::fs::remove_dir_all(dir.path().join("remote.git")).unwrap();
+        let ended = CancelToken::new();
+        ended.cancel();
+        let said = here.left_by_another("teams:test", "first", &input, true, &ended);
+        assert!(said.is_err(), "{said:?}");
+        assert_eq!(look(&here, "next", &input), Ok(None));
     }
 
     #[test]
