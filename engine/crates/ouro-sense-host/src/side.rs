@@ -113,26 +113,64 @@ impl Host {
         let _ = self.steer_active_note(&transport, conversation_id, &words, None, false);
     }
 
-    /// What the side turn `key` sent the chat, and whether it is known to have arrived. `None`
-    /// when nothing went out.
+    /// The side turns that answered `message`, by key: those noted as doing so, and those that only
+    /// their keys tell of, since releases before v2-2.0.48 noted none (ouroboros#4048). A side turn
+    /// is named after the first message it took, and what comes in again names the turn that took it.
+    fn sides_of(&self, message: &str) -> Vec<String> {
+        let store = &self.inner.store;
+        let back = back_key(message);
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let took = (self.recall_payload(sql, &[&back]))
+            .and_then(|row| row["side_turn"].as_str().map(str::to_string));
+        let mut sides = vec![format!("{SIDE}{message}"), format!("{SIDE}{back}")];
+        if let Some(first) = took.as_deref().and_then(|side| side.strip_prefix(SIDE)) {
+            let first = match first.rsplit_once('@') {
+                Some((first, at)) if at.bytes().all(|b| b.is_ascii_digit()) => first,
+                _ => first,
+            };
+            let first = first.strip_prefix(BACK).unwrap_or(first);
+            sides.extend([
+                format!("{SIDE}{first}"),
+                format!("{SIDE}{}", back_key(first)),
+            ]);
+        }
+        let later: Vec<_> = (sides.iter())
+            .flat_map(|side| store.side_follow_ups(side).unwrap_or_default())
+            .collect();
+        sides.extend(later);
+        for key in [message, &back] {
+            sides.extend(store.answered_beside(key).unwrap_or_default());
+        }
+        sides.sort();
+        sides.dedup();
+        sides
+    }
+
+    /// What the side turn `key` sent the chat, and whether it is known to have arrived: a service
+    /// can take a message without saying it delivered it. `None` when nothing went out.
     fn side_words(&self, key: &str) -> Option<(bool, String)> {
         let (sent, stored) = self.inner.store.get_side_effect_and_payload(key).ok()?;
         let sent = sent.filter(|sent| sent.status != SideEffectStatus::Cleared)?;
         let text = stored?.payload["text"].as_str()?.to_string();
-        Some((sent.receipt.is_some(), text))
+        let arrived = sent.receipt.is_some_and(|receipt| {
+            receipt["delivered_at"].as_u64() != Some(ouro_sense_sdk::DELIVERY_UNCONFIRMED)
+        });
+        Some((arrived, text))
     }
 
-    /// What the side turn `key` wrote to the chat, for a turn that may otherwise say it again.
-    fn side_wrote(&self, key: &str) -> Option<String> {
+    /// What the side turn `key` wrote to the chat, for a turn that may otherwise say it again, and
+    /// whether it is known to have arrived.
+    fn side_wrote(&self, key: &str) -> Option<(bool, String)> {
         let (arrived, text) = self.side_words(key)?;
         let text = clip(&text, RECOVERY_SEND_CHARS);
-        Some(match arrived {
+        let wrote = match arrived {
             true => format!("It told them \"{text}\"."),
             false => format!(
                 "It wrote \"{text}\", which may have arrived: look in the chat first, and say it \
                  again only if you know it didn't."
             ),
-        })
+        };
+        Some((arrived, wrote))
     }
 
     /// What side turns sent the chat about the owed message `m`: the words, when they are known,
@@ -149,24 +187,10 @@ impl Host {
             message_id: None,
             in_reply_to: None,
         };
-        let store = &self.inner.store;
         let message = (m.inbound_key.strip_prefix(BACK)).unwrap_or(&m.inbound_key);
-        let sides = [message.to_string(), back_key(message)]
-            .into_iter()
-            .flat_map(|key| store.answered_beside(&key).unwrap_or_default());
-        sides
+        (self.sides_of(message).into_iter())
             .filter_map(|side| match self.side_words(&side) {
-                Some((receipt, words)) => {
-                    let sent = store.get_side_effect(&side).ok().flatten();
-                    let receipt = receipt
-                        .then(|| sent.and_then(|sent| sent.receipt))
-                        .flatten();
-                    let arrived = receipt.is_some_and(|receipt| {
-                        receipt["delivered_at"].as_u64()
-                            != Some(ouro_sense_sdk::DELIVERY_UNCONFIRMED)
-                    });
-                    Some(Some((arrived, clip(&words, RECOVERY_SEND_CHARS))))
-                }
+                Some((arrived, words)) => Some(Some((arrived, clip(&words, RECOVERY_SEND_CHARS)))),
                 None => (self.inner.runner)
                     .already_sent(&session(&ck), &side, &to)
                     .unwrap_or(false)
@@ -194,21 +218,14 @@ impl Host {
             in_reply_to: None,
         };
         let (mut arrived, mut told) = (false, Vec::new());
-        for key in [message.to_string(), back_key(message)] {
-            for side in self.inner.store.answered_beside(&key).unwrap_or_default() {
-                // Its last words go out under its own key, and what it sent with a tool doesn't.
-                if let Some(wrote) = self.side_wrote(&side) {
-                    let sent = self.inner.store.get_side_effect(&side).ok().flatten();
-                    let receipt = sent.and_then(|sent| sent.receipt).unwrap_or_default();
-                    let at = receipt["delivered_at"].as_u64();
-                    arrived |= at.is_some_and(|at| at != ouro_sense_sdk::DELIVERY_UNCONFIRMED);
-                    told.push(wrote);
-                } else if (self.inner.runner.already_sent(&session(ck), &side, &to))
-                    .unwrap_or(false)
-                {
-                    // Whether that one was confirmed isn't known here.
-                    told.push("It wrote to them with `send_message`.".into());
-                }
+        for side in self.sides_of(message) {
+            // Its last words go out under its own key, and what it sent with a tool doesn't.
+            if let Some((it_arrived, wrote)) = self.side_wrote(&side) {
+                arrived |= it_arrived;
+                told.push(wrote);
+            } else if (self.inner.runner.already_sent(&session(ck), &side, &to)).unwrap_or(false) {
+                // Whether that one was confirmed isn't known here.
+                told.push("It wrote to them with `send_message`.".into());
             }
         }
         (!told.is_empty()).then(|| (arrived, told.join(" ")))
@@ -226,7 +243,7 @@ impl Host {
             ),
             None => "What it did can't be known, so check before you do what they ask.".into(),
         };
-        let wrote = self.side_wrote(key).map(|wrote| format!(" {wrote}"));
+        let wrote = self.side_wrote(key).map(|(_, wrote)| format!(" {wrote}"));
         back_note(&wrote.unwrap_or_default(), &did)
     }
 }

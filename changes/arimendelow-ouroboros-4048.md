@@ -1,0 +1,1 @@
+After an update from an older version, the agent knows what its side turn had already told someone, even when that version never noted which message it answered. It no longer says an answer arrived when the service never confirmed that.
