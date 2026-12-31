@@ -41,6 +41,8 @@ const FILES_LIMIT: Duration = Duration::from_millis(SILENT);
 const LARGEST: u64 = 74 * 1024 * 1024;
 /// The calls this copy hasn't had an answer to.
 const KIND_CALLS: &str = "calls_to_copies";
+/// The sends this copy said may have gone out, as it couldn't see whether another had made them.
+const KIND_DOUBTS: &str = "sends_in_doubt";
 /// How often a copy looks for calls: a person is waiting, and a look is one small fetch. Chosen by
 /// the agent that wrote this, 2026-12-23, by judgement.
 const LOOK_FOR_CALLS: Duration = Duration::from_secs(10);
@@ -797,7 +799,10 @@ impl Copies {
             Ok(Some(t)) if t.action == SENT_ELSEWHERE => true,
             Ok(None) if !matches!(self.as_receiver(session, key, input), Ok(None)) => true,
             // The sense may have come here since the machine that had this turn asked another.
-            Ok(None) if connected && (others || unheard) => {
+            Ok(None)
+                if connected
+                    && (others || unheard || !self.doubts(session, key, input).is_empty()) =>
+            {
                 match self.left_by_another(session, key, input, false, &CancelToken::new()) {
                     Ok(left) => left.is_some(),
                     Err(why) => {
@@ -1511,8 +1516,9 @@ impl Copies {
     /// It is kept here from then on, so it is asked about under its own key and not made anew.
     ///
     /// When the remote can't be asked, this tries for as long as a call waits if it is to
-    /// `insist`. Otherwise that fails it only when a turn in `session` was cut off elsewhere: any
-    /// other message is taken for a new one, and goes out here without the remote.
+    /// `insist`. Otherwise that fails it only when a turn in `session` was cut off elsewhere, or
+    /// this same send failed so before: any other message is taken for a new one, and goes out here
+    /// without the remote.
     fn left_by_another(
         &self,
         session: &str,
@@ -1521,9 +1527,52 @@ impl Copies {
         insist: bool,
         cancel: &CancelToken,
     ) -> Result<Option<Call>, String> {
+        let doubts = self.doubts(session, key, input);
+        let left = self.look_for_left((session, !doubts.is_empty()), key, input, insist, cancel);
+        if left.is_ok() {
+            for (id, generation) in doubts {
+                let _ = self.store.delete_record(KIND_DOUBTS, &id, generation);
+            }
+        } else if doubts.is_empty() {
+            // The turn that hears this may end here, and then nothing else says that the same
+            // words said next may be out already.
+            let doubt = json!({
+                "session": session, "wake": self.wake_of(session), "key": key, "input": input,
+                "at_ms": self.clock.now_ms(),
+            });
+            self.store
+                .put_record(KIND_DOUBTS, &call_id(session, key), &doubt)
+                .map_err(|e| e.to_string())?;
+        }
+        left
+    }
+
+    /// The records that this same send may have gone out from another machine.
+    fn doubts(&self, session: &str, key: &str, input: &Value) -> Vec<(String, u64)> {
+        let (wake, now) = (json!(self.wake_of(session)), self.clock.now_ms());
+        let mut kept = self.store.list(KIND_DOUBTS).unwrap_or_default();
+        kept.retain(|doubt| {
+            let of = &doubt.body;
+            of["session"] == session
+                && of["input"] == *input
+                && (of["key"] == key || (moves(session) && of["wake"] == wake))
+                && now.saturating_sub(of["at_ms"].as_u64().unwrap_or(now)) < SAME_CALL
+        });
+        kept.into_iter().map(|d| (d.id, d.generation)).collect()
+    }
+
+    /// [`Self::left_by_another`], for a `session` in which this send was `doubted` before.
+    fn look_for_left(
+        &self,
+        (session, doubted): (&str, bool),
+        key: &str,
+        input: &Value,
+        insist: bool,
+        cancel: &CancelToken,
+    ) -> Result<Option<Call>, String> {
         let (from, began) = (self.clock.now_ms(), std::time::Instant::now());
         let wake = self.wake_of(session);
-        let doubt = insist || self.was_cut_off_elsewhere(session, wake.as_deref(), from);
+        let doubt = insist || doubted || self.was_cut_off_elsewhere(session, wake.as_deref(), from);
         let cant = |why: &str| match doubt {
             true => Err(format!(
                 "The git remote can't be reached to see whether another machine left this already \
@@ -3179,6 +3228,37 @@ mod tests {
     }
 
     #[test]
+    fn a_send_in_doubt_stays_so_past_its_turn_and_a_restart_until_the_remote_is_seen() {
+        let input = message().input;
+        let dir = tempfile::tempdir().unwrap();
+        let here = asked_by_studio(dir.path(), &[]);
+        let (remote, away) = (dir.path().join("remote.git"), dir.path().join("away"));
+        std::fs::rename(&remote, &away).unwrap();
+        let turn = json!({"key": "turn", "chat": "teams:test", "started_ms": 5, "state": "open"});
+        let mut note = json!({"machine": "studio", "name": "studio", "at_ms": 10, "senses": []});
+        note["turns"] = json!([turn]);
+        hear(&here, note.clone());
+        assert!(look(&here, "first", &input).is_err());
+        note["turns"][0]["state"] = json!("done");
+        hear(&here, note);
+        assert!(look(&here, "next", &input).is_err());
+        let mut other = input.clone();
+        other["conversation_id"] = json!("other-chat");
+        assert_eq!(look(&here, "other", &other), Ok(None));
+        drop(here);
+
+        // It has heard of no other machine yet.
+        let mut here = copy(dir.path());
+        here.place.remote = remote.to_str().unwrap().into();
+        assert!(here.carries(true, "teams:test", "next", &input));
+        std::fs::rename(&away, &remote).unwrap();
+        *lock(&here.calls.look_failed) = None;
+        assert_eq!(look(&here, "next", &input), Ok(None));
+        std::fs::rename(&remote, &away).unwrap();
+        assert_eq!(look(&here, "later", &input), Ok(None));
+    }
+
+    #[test]
     fn a_remote_that_cannot_be_asked_holds_up_only_a_session_cut_off_elsewhere() {
         let call = from_studio("there");
         let dir = tempfile::tempdir().unwrap();
@@ -3197,9 +3277,11 @@ mod tests {
             note["senses"] = json!([]);
             note["turns"] = json!([turn]);
             hear(&here, note);
-            let said = look(&here, "new", &call.input);
+            let mut input = call.input.clone();
+            input["text"] = json!(format!("{chat} {state}"));
+            let said = look(&here, &input["text"].to_string(), &input);
             assert_eq!(said.is_err(), held, "{chat} {state}: {said:?}");
-            assert_eq!(here.carries(true, "teams:test", "new", &call.input), held);
+            assert_eq!(here.carries(true, "teams:test", "new", &input), held);
         }
         // It says so though the remote is back by the time it is to say anything.
         let turn = json!({"key": "turn", "chat": "teams:test", "started_ms": 5, "state": "open"});

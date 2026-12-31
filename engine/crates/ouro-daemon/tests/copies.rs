@@ -5800,9 +5800,14 @@ fn a_machine_that_cannot_see_what_a_dead_one_left_neither_sends_it_nor_says_nobo
     let said = saying(&third, "turn-1", "chat-ari").join().unwrap();
     let said = said.unwrap_err();
     assert!(said.contains("may have gone out"), "{said}");
+    // The turn that heard so is over, and the agent tries again before the remote is back.
+    let said = saying(&third, "turn-2", "chat-ari").join().unwrap();
+    let said = said.unwrap_err();
+    assert!(said.contains("may have gone out"), "{said}");
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 0));
     move_dir(&away, &remote);
     w.pass(4 * MINUTE, &up);
-    assert_the_first_sent_it(until_sent(&w, &up, saying(&third, "turn-2", "chat-ari")));
+    assert_the_first_sent_it(until_sent(&w, &up, saying(&third, "turn-3", "chat-ari")));
     assert_eq!((sent_by(&teams), sent_by(&there)), (1, 0));
 }
 
