@@ -1,0 +1,52 @@
+name: probe 5779 overflow words
+on:
+  push:
+    branches: ["probe/5779-on-5788"]
+permissions:
+  contents: read
+jobs:
+  words:
+    name: ${{ matrix.source }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [fixed]
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 3
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Put the new tests on the source from before these corrections
+        if: matrix.source == 'before'
+        run: |
+          f=crates/ouro-daemon/src/lib.rs
+          git show HEAD~2:engine/$f > /tmp/old.rs
+          python3 - "$f" <<'P'
+          import sys
+          m = "mod approval_durability_tests {"
+          old, new = open("/tmp/old.rs").read(), open(sys.argv[1]).read()
+          open(sys.argv[1], "w").write(old[:old.index(m)] + new[new.index(m):])
+          P
+      - name: Test
+        run: cargo test --locked -p ouro-daemon --lib approval_durability_tests --no-fail-fast -- --test-threads=16
+      - name: The whole crate
+        if: matrix.source == 'fixed'
+        run: cargo test --locked -p ouro-daemon --no-fail-fast -- --test-threads=16
+      - name: Clippy
+        if: matrix.source == 'fixed'
+        run: cargo clippy -p ouro-daemon --all-targets --locked -- -D warnings
