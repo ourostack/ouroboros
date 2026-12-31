@@ -5,7 +5,7 @@ use crate::message::{ContentBlock, Effect, Message, SILENT_REPLY, ToolDescriptor
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// The longest one foreground shell command may run. A turn may make no progress for that long and
@@ -324,20 +324,56 @@ impl std::fmt::Debug for ApprovalStop {
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
+    /// Cancelled while the turn itself went on. Cancelling the turn later doesn't undo it.
+    dropped: AtomicBool,
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
     steering: Mutex<Steering>,
     /// Whether what its next model request needs has been gathered.
     ready: AtomicBool,
     beats: AtomicU64,
+    /// How many times something came back from a model's provider.
+    heard: AtomicU64,
     beat_at: BeatAt,
     /// Each tool call under way that can say nothing for long.
     limits: Mutex<Vec<Limit>>,
     /// What else the turn has open, by number, for as long as that takes.
-    open: Mutex<Vec<(u64, Alive)>>,
+    open: Mutex<Vec<Open>>,
     opened: AtomicU64,
     waiting: AtomicU64,
+    model: Mutex<ModelCalls>,
     parent: Option<Arc<TurnSignals>>,
+}
+
+/// What the request to the model under this token made each model do.
+#[derive(Debug, Default)]
+struct ModelCalls {
+    /// The model being asked now.
+    asking: String,
+    worked: Vec<ModelWork>,
+}
+
+impl ModelCalls {
+    fn worked(&mut self) -> &mut ModelWork {
+        let at = self.worked.iter().position(|w| w.model == self.asking);
+        let at = at.unwrap_or_else(|| {
+            self.worked.push(ModelWork {
+                model: self.asking.clone(),
+                ..ModelWork::default()
+            });
+            self.worked.len() - 1
+        });
+        &mut self.worked[at]
+    }
+}
+
+/// What one model used for a request ([`CancelToken::model_work`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelWork {
+    pub model: String,
+    pub usage: Usage,
+    /// Whether a response broke off, so `usage` may be too little.
+    pub broke_off: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -364,6 +400,13 @@ struct Limit {
     limit: Duration,
     what: Alive,
     began: Instant,
+}
+
+#[derive(Debug)]
+struct Open {
+    id: u64,
+    what: Alive,
+    owner: Weak<TurnSignals>,
 }
 
 /// When a turn last beat, or began.
@@ -401,6 +444,18 @@ impl TurnSignals {
                 return true;
             }
             cur = parent.parent.as_deref();
+        }
+        false
+    }
+
+    /// Whether this part of the turn was cancelled while the turn itself went on.
+    fn dropped(&self) -> bool {
+        let mut cur = Some(self);
+        while let Some(part) = cur {
+            if part.dropped.load(Ordering::SeqCst) {
+                return true;
+            }
+            cur = part.parent.as_deref();
         }
         false
     }
@@ -501,6 +556,9 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
+        if self.0.parent.is_some() && !self.0.is_cancelled() {
+            self.0.dropped.store(true, Ordering::SeqCst);
+        }
         self.0.cancelled.store(true, Ordering::SeqCst);
     }
 
@@ -536,8 +594,51 @@ impl CancelToken {
     /// Marks progress: the turn beats as each step of getting ready ends, the turn loop as each
     /// tool call starts and ends, and whatever sees a long call get on (a shell's output, a
     /// sub-agent's steps, the model's stream) beats too.
+    /// A part of the turn that was dropped while the turn goes on marks none.
     pub fn beat(&self) {
-        self.0.root().beat();
+        if !self.0.dropped() {
+            self.0.root().beat();
+        }
+    }
+
+    /// Marks that something came back from a model's provider, were it only a refusal. A beat too.
+    pub fn heard(&self) {
+        if !self.0.dropped() {
+            self.0.root().heard.fetch_add(1, Ordering::SeqCst);
+            self.beat();
+        }
+    }
+
+    /// How many times the turn has heard from a model's provider.
+    pub fn times_heard(&self) -> u64 {
+        self.0.root().heard.load(Ordering::SeqCst)
+    }
+
+    /// Says that a request under this token now asks `model`.
+    pub fn asks_model(&self, model: &str) {
+        let mut calls = lock_model(&self.0);
+        if calls.asking != model {
+            calls.asking = model.into();
+        }
+    }
+
+    /// Says that the model being asked worked on the request, and used `usage` for it. One that
+    /// only refused it, or never got it, did not.
+    pub fn model_worked(&self, usage: Usage) {
+        lock_model(&self.0).worked().usage.add(&usage);
+    }
+
+    /// The same of a response that broke off, with what it had said it used by then.
+    pub fn model_broke_off(&self, usage: Usage) {
+        let mut calls = lock_model(&self.0);
+        let work = calls.worked();
+        work.usage.add(&usage);
+        work.broke_off = true;
+    }
+
+    /// Each model that worked on the request, the first to do so first.
+    pub fn model_work(&self) -> Vec<ModelWork> {
+        lock_model(&self.0).worked.clone()
     }
 
     /// How many times the turn has beaten. A count that stands still is a turn that does too.
@@ -564,10 +665,15 @@ impl CancelToken {
 
     /// Says that `what` is alive in the turn, however long it says nothing, until the returned
     /// value is dropped. For what something else ends, such as a request with its own timeout.
+    /// A part of the turn that was dropped no longer keeps the turn alive.
     pub fn alive_while(&self, what: Alive) -> AliveWhile {
         let root = self.0.root();
         let id = root.opened.fetch_add(1, Ordering::SeqCst);
-        lock_open(root).push((id, what));
+        lock_open(root).push(Open {
+            id,
+            what,
+            owner: Arc::downgrade(&self.0),
+        });
         AliveWhile(self.clone(), id)
     }
 
@@ -579,8 +685,12 @@ impl CancelToken {
         if let Some(call) = call {
             return call.what;
         }
-        if let Some((_, what)) = lock_open(root).last() {
-            return *what;
+        if let Some(open) = lock_open(root)
+            .iter()
+            .rev()
+            .find(|open| open.owner.upgrade().is_some_and(|owner| !owner.dropped()))
+        {
+            return open.what;
         }
         if self.waits() {
             return Alive::WaitingFor("something outside the turn");
@@ -855,7 +965,11 @@ fn lock_limits(root: &TurnSignals) -> MutexGuard<'_, Vec<Limit>> {
     root.limits.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn lock_open(root: &TurnSignals) -> MutexGuard<'_, Vec<(u64, Alive)>> {
+fn lock_model(part: &TurnSignals) -> MutexGuard<'_, ModelCalls> {
+    part.model.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_open(root: &TurnSignals) -> MutexGuard<'_, Vec<Open>> {
     root.open.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -890,8 +1004,63 @@ pub struct AliveWhile(CancelToken, u64);
 impl Drop for AliveWhile {
     fn drop(&mut self) {
         let root = self.0.0.root();
-        root.touch();
-        lock_open(root).retain(|(id, _)| *id != self.1);
+        if !self.0.0.dropped() {
+            root.touch();
+        }
+        lock_open(root).retain(|open| open.id != self.1);
+    }
+}
+
+#[cfg(test)]
+mod cancelled_model_tests {
+    use super::{Alive, CancelToken};
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_cancelled_model_cannot_restart_the_surviving_turns_stillness_clock() {
+        let turn = CancelToken::new();
+        let model = turn.child();
+        let open = model.alive_while(Alive::ModelOpen);
+        let began = *turn.0.beat_at.0.lock().unwrap();
+        assert_eq!(turn.alive_inside(), Alive::ModelOpen);
+        model.cancel();
+        assert_eq!(turn.alive_inside(), Alive::Nothing);
+        model.beat();
+        drop(open);
+        assert_eq!(turn.beats(), 0);
+        assert_eq!(*turn.0.beat_at.0.lock().unwrap(), began);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_request_dropped_before_its_turn_was_cancelled_stays_dropped() {
+        let turn = CancelToken::new();
+        let race = turn.child();
+        let (lost, kept) = (race.child(), race.child());
+        let lost_open = lost.alive_while(Alive::ModelOpen);
+        let kept_open = kept.alive_while(Alive::ModelOpen);
+        lost.cancel();
+        turn.cancel();
+        kept.cancel();
+        assert_eq!(turn.alive_inside(), Alive::ModelOpen);
+        drop(kept_open);
+        assert_eq!(turn.alive_inside(), Alive::Nothing);
+        let ended = *turn.0.beat_at.0.lock().unwrap();
+        lost.beat();
+        drop(lost_open);
+        assert_eq!(turn.beats(), 0);
+        assert_eq!(*turn.0.beat_at.0.lock().unwrap(), ended);
+    }
+
+    #[test]
+    fn a_cancelled_turns_own_request_is_alive_until_it_ends() {
+        let turn = CancelToken::new();
+        let model = turn.child();
+        let open = model.alive_while(Alive::ModelOpen);
+        turn.cancel();
+        assert_eq!(turn.alive_inside(), Alive::ModelOpen);
+        drop(open);
+        assert_eq!(turn.alive_inside(), Alive::Nothing);
     }
 }
 
@@ -1079,6 +1248,10 @@ pub struct ModelRequest {
     /// Set once `model`'s provider has blocked this turn: who answers the rest of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<ModelFallback>,
+    /// Host-selected chat session whose silent request may be asked again beside itself.
+    /// This is execution metadata, not provider wire or model-controlled input.
+    #[serde(skip)]
+    pub silent_chat: Option<String>,
 }
 
 /// The older model that takes over a turn from one whose provider blocked it.
@@ -1161,6 +1334,7 @@ impl ModelRequest {
             thinking: None,
             effort: None,
             fallback: None,
+            silent_chat: None,
         }
     }
 
@@ -1183,6 +1357,7 @@ impl ModelRequest {
             thinking: self.thinking.clone(),
             effort: self.effort,
             fallback: self.fallback.clone(),
+            silent_chat: self.silent_chat.clone(),
         }
     }
 
