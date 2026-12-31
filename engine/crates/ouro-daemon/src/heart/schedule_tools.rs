@@ -449,6 +449,8 @@ impl ScheduleTools {
             .store
             .tool_source(ctx, now_ms)
             .map_err(|e| e.to_string())?;
+        // Before the task exists, so it can't come due unknown to its job.
+        hand_off::scheduled(&self.store, &ctx.session_id, &task.id)?;
         self.store
             .create_local_task(&task, Some(&source))
             .map_err(|e| e.to_string())?;

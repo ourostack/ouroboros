@@ -989,6 +989,57 @@ fn a_job_handed_off_keeps_its_place() {
 
 #[cfg(unix)]
 #[test]
+fn a_copied_database_leaves_what_a_job_waits_for_to_its_machine() {
+    let w = World::new();
+    let first = w.start("mini");
+    w.pass(MINUTE, &[&first]);
+    let job = json!({
+        "title": "Ship it", "job": "Merge it once CI is green.", "done_when": "It is merged.",
+    });
+    let made = tool_on(&first, "hand_off", job).unwrap();
+    let id = made["handed_off"][0].as_str().unwrap();
+    let due = w.clock.now_ms() + 10 * MINUTE;
+    let (name, words) = ("look".to_string(), "See whether CI is green.".to_string());
+    let mut task = (first.store).wake_task(name.clone(), name, words, "family", due);
+    task.created_by_session = Some(format!("scheduled:{id}"));
+    first.store.create_scheduled_task(&task).unwrap();
+    let to = w.root("studio").join("state/ouro.db");
+    let live = ouro_arc::bundle_db_path(&w.root("mini"));
+    let db = rusqlite::Connection::open(live).unwrap();
+    db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+    let copy = w.start("studio");
+    w.pass(20 * MINUTE, &[&copy, &first]);
+    assert_eq!(copy.asked("See whether CI is green."), 0);
+    assert!(first.asked("See whether CI is green.") > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_handed_off_job_waits_for_stays_on_its_machine() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let job = json!({
+        "title": "Ship it", "job": "Merge it once CI is green.", "done_when": "It is merged.",
+    });
+    let made = tool_on(&a, "hand_off", job).unwrap();
+    let id = made["handed_off"][0].as_str().unwrap();
+    let due = T0 + 90 * MINUTE;
+    let mut task = (a.store).wake_task("look".into(), "look".into(), "Look.".into(), "family", due);
+    task.created_by_session = Some(format!("scheduled:{id}"));
+    a.store.create_scheduled_task(&task).unwrap();
+    a.remind("oven", due);
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let copied = |id: &str| b.store.get_scheduled_task(id).unwrap().is_some();
+    assert!(copied("oven"), "an ordinary task is shared");
+    assert!(
+        !copied("look"),
+        "only the job's machine knows whom it wakes"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn a_reminder_and_a_watch_set_in_a_chat_say_so_privately() {
     let w = World::new();
     let a = w.start("mini");

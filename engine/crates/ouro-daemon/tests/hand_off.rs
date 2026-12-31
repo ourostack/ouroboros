@@ -282,6 +282,8 @@ fn progress_with_a_side_effect() -> Vec<ouro_core::ModelEvent> {
             "title": "Synthetic follow-up",
             "prompt": "Check the fictional tram fares again.",
             "in_minutes": 60,
+            "target_sense": "teams",
+            "target_conversation_id": "conv-nora",
         }),
     );
     step.insert(
@@ -969,9 +971,14 @@ fn a_quiet_one_with_no_open_call_waits_for_the_model() {
 
 #[test]
 fn a_call_of_a_turn_that_died_is_not_what_the_next_one_is_in() {
+    // Their time limits together are longer than the wait, and don't count for the next turn.
+    let wait = json!({"command": "sleep 591", "timeout_ms": 600_000});
     let died = [
         Message::user_text("Compare the trams."),
-        Message::assistant(vec![shell("a", "sleep 591")]),
+        Message::assistant(vec![
+            ContentBlock::tool_use("a", "shell", wait.clone()),
+            ContentBlock::tool_use("b", "shell", wait),
+        ]),
     ];
     for before_ms in [1_000, 0] {
         let told = told_of_quiet(&died, Some(before_ms));
@@ -1025,6 +1032,394 @@ fn a_retry_that_goes_quiet_is_not_said_to_be_still_to_come() {
     assert!(quiet.contains("the tram site is down"), "{quiet}");
     assert!(quiet.contains("waiting for the model"), "{quiet}");
     assert!(!quiet.contains("will be tried again"), "{quiet}");
+}
+
+/// A job that waits: its first turn makes `tool`'s call and ends, and the turn told `news` is done.
+#[cfg(unix)]
+fn waiter(tool: &'static str, input: Value, news: &'static str) -> Arc<ScriptedModel> {
+    model(move |prompt, request| {
+        Ok(match (prompt.contains(news), has_result(request)) {
+            (true, _) => say("Merged."),
+            (false, true) => say("Waiting for CI."),
+            (false, false) => call("wait", tool, input.clone()),
+        })
+    })
+}
+
+/// A command that runs until the file `go` is made in `dir`, then does `then`.
+#[cfg(unix)]
+fn until_go(dir: &Path, then: &str) -> String {
+    let go = dir.join("go");
+    format!(
+        "while [ ! -f '{}' ]; do sleep 0.1; done; {then}",
+        go.display()
+    )
+}
+
+#[cfg(unix)]
+impl World {
+    /// Lets the job end its first turn and checks that, long after, it only waits.
+    fn waits(&self, id: &str, minutes: u64) {
+        self.settle();
+        for _ in 0..2 {
+            assert_eq!(self.status(id), TASK_WATCHING);
+            assert_eq!(
+                self.sent(),
+                Vec::<String>::new(),
+                "it is neither over nor quiet"
+            );
+            self.clock.advance(minutes * MINUTE);
+            self.settle();
+        }
+    }
+
+    /// Lets the scheduler run until the asker is told the job is done.
+    fn resumes(&self) -> Vec<String> {
+        for _ in 0..200 {
+            self.settle();
+            if !self.sent().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let sent = self.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(sent[0].contains("Merged."), "{sent:#?}");
+        let resumed = self.model.requests().into_iter();
+        resumed
+            .map(|r| newest_prompt(&r))
+            .filter(|p| p.contains("This job was handed to you") && p.contains("woke you"))
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_that_waits_for_its_watch_ends_its_turn_and_goes_on_when_it_fires() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = json!({"command": until_go(dir.path(), "echo CI green"), "wake_on": "exit"});
+    let w = world(waiter("shell", watch, "CI green"));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.waits(&id, 20);
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    let resumed = w.resumes();
+    assert!(resumed[0].contains("CI green"), "{resumed:#?}");
+    let session = format!("scheduled:{id}");
+    let history = w.arc().session_history_blob(&session).unwrap().unwrap();
+    assert!(history.contains("Waiting for CI."), "in the same session");
+}
+
+/// Four queued `sleep 590` calls once kept a job from news that came with the first (#5307).
+#[cfg(unix)]
+#[test]
+fn the_first_news_of_several_waits_reaches_the_job_while_the_others_still_run() {
+    use ouro_core::{ModelEvent, StopReason};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut commands = vec!["sleep 590".to_string(); 3];
+    commands.insert(0, until_go(dir.path(), "echo CI green"));
+    let running = Arc::new(OnceLock::<Arc<Daemon>>::new());
+    let seen = Arc::clone(&running);
+    let w = world(model(move |prompt, request| {
+        let step = |calls: Vec<Vec<ModelEvent>>| {
+            let mut events: Vec<ModelEvent> = calls.into_iter().flatten().collect();
+            events.retain(|e| !matches!(e, ModelEvent::Stop(_)));
+            events.push(ModelEvent::Stop(StopReason::ToolUse));
+            events
+        };
+        Ok(match (prompt.contains("CI green"), has_result(request)) {
+            (false, false) => step(
+                commands
+                    .iter()
+                    .enumerate()
+                    .map(|(n, command)| {
+                        let input = json!({"command": command, "wake_on": "exit"});
+                        call(&format!("wait-{n}"), "shell", input)
+                    })
+                    .collect(),
+            ),
+            (false, true) => say("Waiting for CI."),
+            (true, false) => {
+                let tasks = seen.get().unwrap().arc_store().unwrap();
+                let tasks = tasks.list_scheduled_tasks().unwrap();
+                let left: Vec<_> = tasks
+                    .iter()
+                    .filter(|t| t.id.starts_with("watch-") && t.status == TASK_WATCHING)
+                    .collect();
+                assert_eq!(left.len(), 3, "the other waits still run: {tasks:#?}");
+                step(
+                    left.iter()
+                        .map(|t| call(&t.id, "cancel_scheduled_task", json!({"id": t.id})))
+                        .collect(),
+                )
+            }
+            (true, true) => say("Merged."),
+        })
+    }));
+    let _ = running.set(Arc::clone(&w.daemon));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.waits(&id, 5);
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    w.resumes();
+    assert_eq!(w.status(&id), "completed");
+    let turns = w.model.requests().len();
+    w.clock.advance(60 * MINUTE);
+    w.settle();
+    assert_eq!(w.model.requests().len(), turns, "nothing wakes for nothing");
+    assert_eq!(w.sent().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_hears_that_the_watch_it_waits_for_expired() {
+    let watch = json!({"command": "sleep 60", "wake_on": "exit", "expires_in_minutes": 60});
+    let w = world(waiter("shell", watch, "it expired"));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.waits(&id, 20);
+    w.clock.advance(30 * MINUTE);
+    w.resumes();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_hears_that_the_watch_it_waits_for_died() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = json!({
+        "command": until_go(dir.path(), "exit 3"), "wake_on": "line", "match": "^READY",
+    });
+    let w = world(waiter("shell", watch, "with code 3"));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.waits(&id, 20);
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    w.resumes();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_that_waits_for_its_one_time_task_goes_on_when_it_is_due() {
+    let task = json!({"title": "Check CI", "prompt": "Look at the checks.", "in_minutes": 60});
+    let w = world(waiter("schedule_task", task, "Look at the checks."));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.waits(&id, 20);
+    w.clock.advance(30 * MINUTE);
+    let resumed = w.resumes();
+    assert!(resumed[0].contains("Check CI"), "{resumed:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_friends_job_waits_for_its_one_time_task_too() {
+    let task = json!({"title": "Check CI", "prompt": "Look at the checks.", "in_minutes": 60});
+    let w = world(waiter("schedule_task", task, "Look at the checks."));
+    let (made, is_error) = w.hand_off_as(Trust::Friend, &comparison());
+    assert!(!is_error, "{made}");
+    let made: Value = serde_json::from_str(&made).unwrap();
+    let id = made["handed_off"][0].as_str().unwrap();
+    w.settle();
+    assert_eq!(w.status(id), TASK_WATCHING);
+    w.clock.advance(61 * MINUTE);
+    w.settle();
+    let requests = w.model.requests();
+    let resumed = requests
+        .iter()
+        .map(newest_prompt)
+        .find(|p| p.contains("This job was handed to you") && p.contains("Look at the checks."));
+    assert!(resumed.is_some(), "it goes on in the job");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_with_a_task_that_repeats_is_over_when_its_turn_ends() {
+    let task = json!({"title": "Check CI", "prompt": "Look.", "every_minutes": 60});
+    let w = world(waiter("schedule_task", task, "nothing says this"));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("Waiting for CI."), "{sent:#?}");
+    assert_eq!(w.status(&id), "completed");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_whose_watch_is_cancelled_while_it_waits_is_over() {
+    let watch = json!({"command": "sleep 60", "wake_on": "exit"});
+    let w = world(waiter("shell", watch, "nothing says this"));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    assert_eq!(w.status(&id), TASK_WATCHING);
+    let tasks = w.arc().list_scheduled_tasks().unwrap();
+    let watch = tasks.iter().find(|t| t.id.starts_with("watch-")).unwrap();
+    let (text, is_error) = w.tool(
+        Trust::Family,
+        "cancel_scheduled_task",
+        &json!({"id": watch.id}),
+    );
+    assert!(!is_error, "{text}");
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("Waiting for CI."), "{sent:#?}");
+    assert_eq!(w.status(&id), "completed");
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_job_that_waits_cancels_what_it_waits_for() {
+    let watch = json!({"command": "sleep 60", "wake_on": "exit", "expires_in_minutes": 60});
+    let task = json!({"title": "Check CI", "prompt": "Look.", "in_minutes": 60});
+    for (tool, input) in [("shell", watch), ("schedule_task", task)] {
+        let w = world(waiter(tool, input, "nothing says this"));
+        let id = w.hand_off(&comparison()).remove(0);
+        w.settle();
+        assert_eq!(w.status(&id), TASK_WATCHING);
+        let turns = w.model.requests().len();
+        let (text, is_error) = w.tool(Trust::Family, "cancel_scheduled_task", &json!({"id": id}));
+        assert!(!is_error, "{text}");
+        w.settle();
+        let left = w.arc().list_scheduled_tasks().unwrap();
+        assert!(left.iter().all(|t| t.status == "cancelled"), "{left:#?}");
+        w.clock.advance(61 * MINUTE);
+        w.settle();
+        assert_eq!(w.model.requests().len(), turns, "{tool}: nothing goes on");
+        assert_eq!(w.sent(), Vec::<String>::new());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_job_sets_up_after_it_was_cancelled_is_cancelled_too() {
+    let watch = json!({"command": "sleep 60", "wake_on": "exit", "expires_in_minutes": 60});
+    let task = json!({"title": "Check CI", "prompt": "Look.", "in_minutes": 60});
+    for (tool, input) in [("shell", watch), ("schedule_task", task)] {
+        let running = Arc::new(OnceLock::<(Arc<Daemon>, Arc<ManualClock>, String)>::new());
+        let seen = Arc::clone(&running);
+        let w = world(model(move |_, request| {
+            if has_result(request) {
+                return Ok(say("Waiting for CI."));
+            }
+            let (daemon, clock, id) = seen.get().unwrap();
+            let arc = daemon.arc_store().unwrap();
+            arc.cancel_scheduled_task(id).unwrap();
+            let found = scan(daemon, clock.now_ms());
+            assert!(found.errors.is_empty(), "{:?}", found.errors);
+            Ok(call("wait", tool, input.clone()))
+        }));
+        let id = w.hand_off(&comparison()).remove(0);
+        let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock), id.clone()));
+        w.settle();
+        let tasks = w.arc().list_scheduled_tasks().unwrap();
+        let made: Vec<_> = tasks.iter().filter(|t| t.id != id).collect();
+        assert_eq!(made.len(), 1, "{tool}: {tasks:#?}");
+        assert_eq!(made[0].status, "cancelled", "{tool}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_still_at_work_reads_at_its_next_step_that_its_task_is_due() {
+    const WOKE: &str = "what this job waited for woke it";
+    let running = Arc::new(OnceLock::<(Arc<Daemon>, Arc<ManualClock>)>::new());
+    let seen = Arc::clone(&running);
+    let w = world(model(move |_, request| {
+        Ok(
+            if request.messages.iter().any(|m| m.text().contains(WOKE)) {
+                say("Merged.")
+            } else if !has_result(request) {
+                let task = json!({"title": "Check CI", "prompt": "Look.", "in_minutes": 1});
+                call("set", "schedule_task", task)
+            } else {
+                // It comes due while this turn goes on.
+                let (daemon, clock) = seen.get().unwrap();
+                clock.advance(2 * MINUTE);
+                let idle = model(|_, _| Ok(say("A turn of its own.")));
+                let config = SchedulerConfig::default();
+                BackgroundScheduler::new(Arc::clone(daemon), idle, config).tick();
+                call("on", "shell", json!({"command": "true"}))
+            },
+        )
+    }));
+    let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock)));
+    w.hand_off(&comparison());
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("Merged."), "{sent:#?}");
+    // Three steps of the job and two of the turn that tells of it: none for a turn of the task's.
+    assert_eq!(w.model.requests().len(), 5);
+}
+
+/// Runs a job whose one step makes `limits.len()` shell calls with those time limits, and looks at
+/// it after each of `minutes` more. Says how many times the chat was woken at each look.
+#[cfg(unix)]
+fn looks_at_a_step(limits: &[Option<u64>], minutes: &[u64]) -> Vec<usize> {
+    let dir = tempfile::tempdir().unwrap();
+    let command = until_go(dir.path(), "true");
+    let calls: Vec<Value> = limits
+        .iter()
+        .map(|limit| match limit {
+            Some(ms) => json!({"command": command, "timeout_ms": ms}),
+            None => json!({"command": command}),
+        })
+        .collect();
+    let w = world(model(move |_, request| {
+        if has_result(request) {
+            return Ok(say("Done."));
+        }
+        let mut events = Vec::new();
+        for (n, input) in calls.iter().enumerate() {
+            let mut one = call(&format!("run-{n}"), "shell", input.clone());
+            one.truncate(1);
+            events.append(&mut one);
+        }
+        events.extend(call("x", "shell", json!({})).into_iter().skip(1));
+        Ok(events)
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    let session = format!("scheduled:{id}");
+    std::thread::scope(|threads| {
+        let job = threads.spawn(|| w.settle());
+        let arc = w.arc();
+        let began = std::time::Instant::now();
+        while !arc
+            .session_history_blob(&session)
+            .unwrap()
+            .is_some_and(|h| h.contains("run-0"))
+        {
+            assert!(began.elapsed().as_secs() < 20, "the step never began");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // The first look sees the step, which is when it begins to stand still.
+        w.clock.advance(1_000);
+        scan(&w.daemon, w.clock.now_ms());
+        let woken = minutes
+            .iter()
+            .map(|more| {
+                w.clock.advance(more * MINUTE);
+                let found = scan(&w.daemon, w.clock.now_ms());
+                assert!(found.errors.is_empty(), "{:?}", found.errors);
+                found.fired.len()
+            })
+            .collect();
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        job.join().unwrap();
+        woken
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn a_step_is_not_quiet_until_the_time_limits_of_its_commands_have_passed() {
+    let ten = Some(600_000);
+    // 20 minutes of limits: nothing at 16 or 19, one wake at 21.
+    assert_eq!(looks_at_a_step(&[ten, ten], &[16, 3, 2]), [0, 0, 1]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_step_past_its_time_limits_is_quiet_after_15_minutes_as_before() {
+    // The default limit and a short one are long past by then.
+    assert_eq!(looks_at_a_step(&[None, Some(1_000)], &[14, 2]), [0, 1]);
 }
 
 #[test]

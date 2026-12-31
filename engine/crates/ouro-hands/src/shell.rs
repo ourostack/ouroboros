@@ -13,10 +13,27 @@ use ouro_core::{
     CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust,
 };
-use ouro_sandbox::{GUEST_PROGRAMS, Sandbox, SandboxSpec};
+use ouro_sandbox::{GUEST_PROGRAMS, Limits, Sandbox, SandboxSpec};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// The most `timeout_ms` can ask for in a sandbox that otherwise stops a command at `default_ms`.
+fn cap_ms(default_ms: u64) -> u64 {
+    default_ms.max(MAX_SHELL_TIMEOUT_MS)
+}
+
+/// The longest a `shell` call with `input` holds its turn under the default limits; 0 when its
+/// command runs in the background.
+pub fn held_ms(input: &Value) -> u64 {
+    let background = input["background"].as_bool().unwrap_or(false);
+    if background || !matches!(crate::monitor::Request::parse(input), Ok(None)) {
+        return 0;
+    }
+    let default_ms = Limits::default().timeout_ms;
+    let asked = input["timeout_ms"].as_u64();
+    asked.map_or(default_ms, |ms| ms.clamp(1, cap_ms(default_ms)))
+}
 
 /// The lines that open stdout and stderr in a saved full output.
 const STDERR_HEADER: &str = "--- stderr ---";
@@ -203,8 +220,7 @@ impl ShellTools {
         };
         let mut spec = self.effective_spec(ctx);
         if let Some(ms) = a.get("timeout_ms").and_then(Value::as_u64) {
-            let cap = self.spec.limits.timeout_ms.max(MAX_SHELL_TIMEOUT_MS);
-            spec = spec.timeout_ms(ms.clamp(1, cap));
+            spec = spec.timeout_ms(ms.clamp(1, cap_ms(self.spec.limits.timeout_ms)));
         }
         if let Some(monitor) = monitor {
             let id = self
