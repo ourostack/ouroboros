@@ -313,6 +313,17 @@ pub trait TurnRunner: Send + Sync {
         Ok(false)
     }
 
+    /// Whether the turn for `key`, though it goes on from what it saved, is shown the messages
+    /// `owed` again, because some it was shown before have been answered.
+    fn shows_owed_again(
+        &self,
+        _session: &str,
+        _key: &str,
+        _owed: &[String],
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// A durable runner can confirm a prior send when a restart separated the turn's
     /// last model step from delivery of its receipt.
     fn already_sent(&self, _session: &str, _key: &str, _to: &ReplyTo) -> Result<bool, String> {

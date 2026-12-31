@@ -3400,7 +3400,12 @@ impl Host {
                 // Answered since it was queued.
                 return true;
             }
-            if ctx.afresh {
+            let shown_again = || {
+                let keys: Vec<String> = owed.iter().map(|m| m.inbound_key.clone()).collect();
+                let (runner, session) = (&self.inner.runner, session_of(&ck, p));
+                runner.shows_owed_again(&session, &ctx.job.key, &keys)
+            };
+            if ctx.afresh || shown_again().unwrap_or(false) {
                 self.note_shown(&ctx.job.key, &owed);
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));

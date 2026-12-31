@@ -2733,11 +2733,12 @@ mod tests {
     #[test]
     fn other_copies_hear_that_a_later_turn_answered_a_message_that_had_failed() {
         // Whether another machine gave the later answer, whether the failed one may have arrived,
-        // and what the other copies hear.
-        for (elsewhere, sent, state, went_out) in [
-            (false, false, "done", None),
-            (false, true, "done", Some(true)),
-            (true, false, "open", None),
+        // whether the later turn was shown the message, and what the other copies hear.
+        for (elsewhere, sent, shown, state, went_out) in [
+            (false, false, true, "done", None),
+            (false, true, true, "done", Some(true)),
+            (true, false, true, "open", None),
+            (false, false, false, "open", None),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let store = ArcStore::open_bundle(dir.path()).unwrap();
@@ -2760,6 +2761,9 @@ mod tests {
                     can_reconcile: false,
                 };
                 store.begin_side_effect(&answer, 3).unwrap();
+            }
+            if !shown {
+                store.note_unshown("two", &[], true, 0, 3).unwrap();
             }
             store.fail_turn("one", "the provider is down", 1).unwrap();
             store.begin_turn("two", 1, 5).unwrap();

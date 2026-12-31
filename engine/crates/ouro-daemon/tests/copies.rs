@@ -5014,34 +5014,6 @@ fn a_chat_turn_cut_off_by_a_move_is_answered_on_the_machine_its_sense_moved_to()
     hangs.store(false, SeqCst);
 }
 
-/// How often a Teams message was answered by its own machine, cut off while answering it, and by
-/// the other one, which has Teams and is up for `away` before the first is back.
-fn answers_to_a_cut_off_question(away: u64) -> (usize, usize) {
-    let (w, first, hangs) = copied_while_answering();
-    drop(first);
-    let second = w.start("studio");
-    let there = w.teams_on(&second);
-    if away > 0 {
-        w.pass_for_chats_while_busy(away, &[&second]);
-        assert_eq!(sent_by(&there), 1, "the other machine took it over");
-    }
-    let first = w.start("mini");
-    let back = w.teams_on(&first);
-    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
-    hangs.store(false, SeqCst);
-    (sent_by(&back), sent_by(&there))
-}
-
-#[test]
-fn a_cut_off_question_answered_elsewhere_is_not_answered_again_when_its_machine_is_back() {
-    assert_eq!(answers_to_a_cut_off_question(8 * MINUTE), (0, 1));
-}
-
-#[test]
-fn a_cut_off_question_nobody_answered_is_answered_when_its_machine_is_back() {
-    assert_eq!(answers_to_a_cut_off_question(0), (1, 0));
-}
-
 /// Another message in the Teams chat of [`World::in_teams`].
 fn also_in_teams(w: &World, id: &str) -> InboundParams {
     InboundParams {
@@ -5049,252 +5021,6 @@ fn also_in_teams(w: &World, id: &str) -> InboundParams {
         content_blocks: w.message(id).content_blocks,
         ..w.in_teams()
     }
-}
-
-#[test]
-fn a_cut_off_question_and_a_new_one_are_answered_soon_without_any_look() {
-    let (w, first, hangs) = copied_while_answering();
-    drop(first);
-    let remote = w.dir.path().join("remote.git");
-    move_dir(&remote, &w.dir.path().join("away.git"));
-    let first = w.start("mini");
-    let back = w.teams_on(&first);
-    // Its beat never runs, as while the vault hangs, and the remote is out of reach.
-    let two = also_in_teams(&w, "two");
-    assert!(back.sense.send_inbound(&two).unwrap().accepted);
-    let until = std::time::Instant::now() + Duration::from_secs(45);
-    // Either can come first: the new one arrives as the old one is brought in again.
-    while ["question one", "question two"]
-        .iter()
-        .any(|q| first.asked(q) == 0)
-        || sent_by(&back) == 0
-    {
-        assert!(std::time::Instant::now() < until, "it still waits");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert_eq!(first.asked("question one"), 1);
-    hangs.store(false, SeqCst);
-}
-
-#[test]
-fn a_message_the_other_machine_never_had_is_answered_after_one_it_answered() {
-    let (w, first, teams, hangs) = copied_with_teams_up(false);
-    // The other machine's database is a copy from before this one.
-    let two = also_in_teams(&w, "two");
-    assert!(teams.sense.send_inbound(&two).unwrap().accepted);
-    teams.sense.shutdown();
-    until_teams_is_gone(&first);
-    drop(first);
-    let second = w.start("studio");
-    let there = w.teams_on(&second);
-    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
-    assert_eq!(sent_by(&there), 1);
-    let first = w.start("mini");
-    let back = w.teams_on(&first);
-    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
-    assert_eq!((sent_by(&back), sent_by(&there)), (1, 1));
-    assert_eq!(first.asked("question two"), 1);
-    hangs.store(false, SeqCst);
-}
-
-/// What happens on a machine that wakes with its turn still running, before its model goes on.
-#[derive(Clone, Copy, PartialEq)]
-enum Waking {
-    Quietly,
-    /// Its first look at the notes fails, for its network comes back a little later.
-    WithoutNetwork,
-    /// The model then answers with `send_message`.
-    ToSendMessage,
-    /// The model then refuses to answer.
-    Refused,
-}
-
-/// The same for a machine that sleeps for `asleep` while it answers in a Teams that shows an
-/// answer as it is written. `other` says whether the other machine is up meanwhile. What the first
-/// one showed after it woke, and how many answers the other one gave.
-fn answers_after_a_sleep(other: bool, waking: Waking) -> (Vec<String>, usize) {
-    let asleep = 8 * MINUTE;
-    let (w, first, teams, hangs) = copied_with(|w, first| {
-        if waking == Waking::ToSendMessage {
-            // An acquaintance's turn can't use it.
-            let asker = w.root("mini").join("friends/asker.json");
-            let known = std::fs::read_to_string(&asker).unwrap();
-            assert!(known.contains("acquaintance"));
-            std::fs::write(asker, known.replace("acquaintance", "family")).unwrap();
-        }
-        w.live_teams_on(first)
-    });
-    let second = other.then(|| w.start("studio"));
-    let there = second.as_ref().map(|second| w.teams_on(second));
-    match &second {
-        Some(second) => w.pass_for_chats_while_busy(asleep, &[second]),
-        None => w.clock.advance(asleep),
-    }
-    let before = teams.sent.lock().unwrap().len();
-    match waking {
-        Waking::Quietly => {}
-        Waking::WithoutNetwork => {
-            let remote = w.dir.path().join("remote.git");
-            let away = w.dir.path().join("away.git");
-            move_dir(&remote, &away);
-            first.copies.beat();
-            move_dir(&away, &remote);
-        }
-        Waking::ToSendMessage => {
-            let to = json!({"sense": "teams", "conversation_id": "a:chat", "text": "By hand"});
-            *w.tool.lock().unwrap() = Some(("send_message", to));
-        }
-        Waking::Refused => first.model.declines.store(true, SeqCst),
-    }
-    // Its answer is ready before its next beat.
-    hangs.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(60)));
-    let shown = teams.sent.lock().unwrap()[before..].to_vec();
-    (shown, there.map_or(0, |there| sent_by(&there)))
-}
-
-#[test]
-fn a_machine_that_wakes_shows_nothing_of_an_answer_the_other_one_gave() {
-    for waking in [
-        Waking::Quietly,
-        Waking::WithoutNetwork,
-        Waking::ToSendMessage,
-        Waking::Refused,
-    ] {
-        let (here, there) = answers_after_a_sleep(true, waking);
-        assert_eq!((here, there), (vec![], 1));
-    }
-}
-
-#[test]
-fn a_question_nobody_answered_while_its_machine_slept_is_answered_when_it_wakes() {
-    let (here, _) = answers_after_a_sleep(false, Waking::Quietly);
-    assert!(here.last().unwrap().contains("question one"), "{here:?}");
-    let (here, _) = answers_after_a_sleep(false, Waking::ToSendMessage);
-    assert!(here.iter().any(|said| said == "By hand"), "{here:?}");
-    let (here, _) = answers_after_a_sleep(false, Waking::Refused);
-    assert_eq!(here.len(), 1, "{here:?}");
-}
-
-#[test]
-fn of_two_machines_on_the_same_question_only_the_first_to_finish_answers() {
-    let (w, first, teams, hangs) = copied_with(World::live_teams_on);
-    let second = w.start("studio");
-    let there = w.live_teams_on(&second);
-    let hangs_there = w.hang_next_in_chat();
-    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
-    assert_eq!(second.asked("question one"), 1, "the other took it over");
-    // The first wakes, answers, and has no beat before the second is ready. Its answer comes
-    // whole, for the second could have finished while it was being written.
-    hangs.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
-    assert_eq!(sent_by(&teams), 1);
-    std::thread::sleep(Duration::from_secs(3));
-    hangs_there.store(false, SeqCst);
-    assert!(second.host.wait_idle(Duration::from_secs(30)));
-    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 0));
-}
-
-#[test]
-fn a_restarted_machine_tells_at_once_what_it_answered_before_its_first_note() {
-    let (w, first, hangs) = copied_while_answering();
-    let second = w.start("studio");
-    let there = w.live_teams_on(&second);
-    let hangs_there = w.hang_next_in_chat();
-    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
-    assert_eq!(second.asked("question one"), 1, "the other took it over");
-    drop(first);
-    // Its first beat is still to come, as while the vault is slow.
-    let first = w.start("mini");
-    let back = w.live_teams_on(&first);
-    let until = std::time::Instant::now() + Duration::from_secs(45);
-    while sent_by(&back) == 0 {
-        assert!(std::time::Instant::now() < until, "it still waits");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
-    std::thread::sleep(Duration::from_secs(3));
-    hangs_there.store(false, SeqCst);
-    assert!(second.host.wait_idle(Duration::from_secs(30)));
-    assert_eq!((sent_by(&back), sent_by(&there)), (1, 0));
-    hangs.store(false, SeqCst);
-}
-
-#[test]
-fn a_follow_up_the_other_machine_is_on_is_answered_once() {
-    let (w, first, teams, hangs) = copied_with(World::live_teams_on);
-    let two = also_in_teams(&w, "two");
-    assert!(teams.sense.send_inbound(&two).unwrap().accepted);
-    *w.tool.lock().unwrap() = Some(("no_such_tool", json!({})));
-    let again = w.hang_next_in_chat();
-    hangs.store(false, SeqCst);
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while first.asked("question two") == 0 {
-        assert!(std::time::Instant::now() < until, "it never read it");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // The other machine answers the first question and is still on the second.
-    let second = w.start("studio");
-    let there = w.teams_on(&second);
-    let on_one = w.hang_next_in_chat();
-    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
-    assert!(second.asked("question one") > 0);
-    assert!(there.sense.send_inbound(&two).unwrap().accepted);
-    let on_two = w.hang_next_in_chat();
-    on_one.store(false, SeqCst);
-    w.pass_for_chats_while_busy(5 * MINUTE, &[&second]);
-    assert_eq!(sent_by(&there), 1);
-    assert!(second.asked("question two") > 0);
-    // This one wakes and answers both, in one piece.
-    again.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
-    assert_eq!(sent_by(&teams), 1);
-    std::thread::sleep(Duration::from_secs(3));
-    on_two.store(false, SeqCst);
-    assert!(second.host.wait_idle(Duration::from_secs(30)));
-    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 1));
-}
-
-#[test]
-fn an_answer_from_the_other_machine_leaves_an_earlier_question_only_this_one_had_owed() {
-    let w = World::new();
-    let first = w.start("mini");
-    let teams = w.live_teams_on(&first);
-    w.pass(MINUTE, &[&first]);
-    w.copy_database();
-    let earlier = also_in_teams(&w, "zero");
-    let event = ouro_arc::InboundEvent {
-        transport: "teams",
-        idempotency_key: &earlier.idempotency_key,
-        payload: &json!({"sense_id": "teams", "params": earlier}),
-    };
-    let store = &first.store;
-    store.record_inbound(&event, w.clock.now_ms()).unwrap();
-    store
-        .fail_turn(&earlier.idempotency_key, "down", 0)
-        .unwrap();
-    let hangs = w.hang_next_in_chat();
-    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while first.asked("question one") == 0 {
-        assert!(std::time::Instant::now() < until, "the turn never began");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // Its machine sleeps, and the other one gets the later question and answers it.
-    let second = w.start("studio");
-    let there = w.teams_on(&second);
-    assert!(there.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
-    assert_eq!(sent_by(&there), 1);
-    hangs.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
-    // It drops its answer to that, and then answers the earlier one.
-    w.pass_for_chats(3 * MINUTE, &[&first, &second]);
-    assert!(store.owed_inbound(0).unwrap().is_empty());
-    assert_eq!(first.asked("question one"), 1);
-    assert!(first.asked("question zero") > 0);
-    assert!(sent_by(&teams) > 0);
-    assert_eq!(sent_by(&there), 1);
 }
 
 /// Records on `copy` that its turn on the Teams message `p` failed for good, and gives its key.
@@ -5310,56 +5036,6 @@ fn gives_up_on(w: &World, copy: &Copy, p: &InboundParams) -> String {
     key
 }
 
-#[test]
-fn a_machine_that_only_slept_does_not_answer_what_it_gave_up_and_the_other_answered() {
-    let w = World::new();
-    let first = w.start("mini");
-    let teams = w.teams_on(&first);
-    w.pass(MINUTE, &[&first]);
-    w.copy_database();
-    gives_up_on(&w, &first, &w.in_teams());
-    let second = w.start("studio");
-    let there = w.teams_on(&second);
-    assert!(there.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    w.pass_for_chats_while_busy(3 * MINUTE, &[&second]);
-    assert_eq!(sent_by(&there), 1);
-    // It hears the next question before its beat has read the other one's notes.
-    let two = also_in_teams(&w, "two");
-    assert!(teams.sense.send_inbound(&two).unwrap().accepted);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
-    assert_eq!(sent_by(&teams), 1);
-    assert_eq!(first.asked("question two"), 1);
-    assert_eq!(first.asked("question one"), 0);
-    assert!(first.store.owed_inbound(0).unwrap().is_empty());
-}
-
-#[test]
-fn an_unconfirmed_answer_the_other_machine_gave_too_leaves_an_earlier_question_owed() {
-    let w = World::new();
-    let first = w.start("mini");
-    let teams = w.teams_that(&first, true);
-    w.pass(MINUTE, &[&first]);
-    w.copy_database();
-    gives_up_on(&w, &first, &also_in_teams(&w, "zero"));
-    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
-    teams.sense.shutdown();
-    until_teams_is_gone(&first);
-    drop(first);
-    let second = w.start("studio");
-    let there = w.teams_on(&second);
-    assert!(there.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
-    assert_eq!(sent_by(&there), 1);
-    let first = w.start("mini");
-    let back = w.teams_on(&first);
-    w.pass_for_chats(3 * MINUTE, &[&first, &second]);
-    assert_eq!(sent_by(&there), 1);
-    assert_eq!(sent_by(&back), 1, "only the earlier question is answered");
-    assert!(first.asked("question zero") > 0);
-    assert!(first.store.owed_inbound(0).unwrap().is_empty());
-}
-
 /// Whether the turn on the message `about`, on `copy`, was shown `owed` too.
 fn shown_beside(copy: &Copy, about: &str, owed: &str) -> bool {
     let asked = copy.model.asked.lock().unwrap();
@@ -5367,232 +5043,562 @@ fn shown_beside(copy: &Copy, about: &str, owed: &str) -> bool {
     shown.any(|last| last.contains(about) && last.contains(owed))
 }
 
-#[test]
-fn a_copy_of_this_machines_own_unconfirmed_answer_does_not_settle_the_question() {
-    let w = World::new();
-    let first = w.start("mini");
-    let teams = w.teams_that(&first, true);
-    w.pass(MINUTE, &[&first]);
-    let zero = also_in_teams(&w, "zero");
-    assert!(teams.sense.send_inbound(&zero).unwrap().accepted);
-    // Its answer is sent again under the same key until the host gives up hearing that it arrived,
-    // and so is the one to what it then owes.
-    w.pass_for_chats(8 * MINUTE, &[&first]);
-    let key = format!("teams:teams:{}", zero.idempotency_key);
-    let owes = || {
-        let chats = first.store.owed_inbound(0).unwrap();
-        let mut owed = chats.iter().flat_map(|chat| &chat.messages);
-        owed.any(|m| m.inbound_key == key)
-    };
-    assert!(owes(), "nothing says that it arrived");
-    w.copy_database();
-    let second = w.start("studio");
-    w.pass_for_chats(3 * MINUTE, &[&first, &second]);
-    let two = also_in_teams(&w, "two");
-    assert!(teams.sense.send_inbound(&two).unwrap().accepted);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
-    assert!(shown_beside(&first, "question two", "question zero"));
-    assert!(!first.store.settled_elsewhere(&key).unwrap());
-}
+/// A message both machines have, and one of them was cut off or away. Kept apart from the
+/// `copies::a_` tests, which fill a Windows job of `rust-v2.yml` by themselves.
+mod one_of_them_was_away {
+    use super::*;
 
-#[test]
-fn a_question_settled_by_this_machines_own_unconfirmed_answer_stays_owed_here() {
-    let w = World::new();
-    let first = w.start("mini");
-    let teams = w.teams_on(&first);
-    w.pass(MINUTE, &[&first]);
-    w.copy_database();
-    let key = gives_up_on(&w, &first, &w.in_teams());
-    let second = w.start("studio");
-    let there = w.teams_that(&second, true);
-    assert!(there.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    w.pass_for_chats(3 * MINUTE, &[&first, &second]);
-    let mut answers = there.sent.lock().unwrap().clone();
-    answers.dedup();
-    assert_eq!(answers.len(), 1, "one answer, sent again: {answers:?}");
-    // The first machine settles its question, and says so in its note. The other one gives up
-    // hearing that its answer arrived, and then that the one to what it still owes did.
-    teams.sense.shutdown();
-    until_teams_is_gone(&first);
-    let back = w.teams_on(&first);
-    w.pass_for_chats(8 * MINUTE, &[&first, &second]);
-    assert!(first.store.settled_elsewhere(&key).unwrap());
-    assert_eq!(sent_by(&back), 0);
-    let two = also_in_teams(&w, "two");
-    assert!(there.sense.send_inbound(&two).unwrap().accepted);
-    assert!(second.host.wait_idle(Duration::from_secs(30)));
-    assert!(shown_beside(&second, "question two", "question one"));
-    assert!(!second.store.settled_elsewhere(&key).unwrap());
-}
-
-#[test]
-fn a_question_given_up_here_is_answered_when_the_other_machines_answer_never_left() {
-    let w = World::new();
-    let first = w.start("mini");
-    w.pass(MINUTE, &[&first]);
-    w.copy_database();
-    let key = gives_up_on(&w, &first, &w.in_teams());
-    let second = w.start("studio");
-    let event = ouro_arc::InboundEvent {
-        transport: "teams",
-        idempotency_key: &key,
-        payload: &json!({"sense_id": "teams", "params": w.in_teams()}),
-    };
-    let (store, now) = (&second.store, w.clock.now_ms());
-    store.record_inbound(&event, now).unwrap();
-    store.begin_turn(&key, 5, now).unwrap();
-    let answer = format!("out:{key}:1");
-    let send = ouro_arc::SideEffectAttempt {
-        idempotency_key: &answer,
-        action: "send_message",
-        digest: "digest",
-        supports_idempotency: false,
-        can_reconcile: false,
-    };
-    store.begin_side_effect(&send, now).unwrap();
-    store.mark_unsent(&answer, now).unwrap();
-    store.complete_turn(&key).unwrap();
-    w.pass(MINUTE, &[&first, &second]);
-    drop(second);
-    let teams = w.teams_on(&first);
-    w.pass_for_chats(8 * MINUTE, &[&first]);
-    assert_eq!(sent_by(&teams), 1);
-    assert!(first.store.owed_inbound(0).unwrap().is_empty());
-}
-
-#[test]
-fn a_follow_up_the_other_machine_never_had_is_answered_by_the_turn_that_read_it() {
-    let (w, first, teams, hangs) = copied_with(World::live_teams_on);
-    let two = also_in_teams(&w, "two");
-    assert!(teams.sense.send_inbound(&two).unwrap().accepted);
-    // It reads the follow-up after a tool call, and then its machine sleeps.
-    *w.tool.lock().unwrap() = Some(("no_such_tool", json!({})));
-    let again = w.hang_next_in_chat();
-    hangs.store(false, SeqCst);
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while first.asked("question two") == 0 {
-        assert!(std::time::Instant::now() < until, "it never read it");
-        std::thread::sleep(Duration::from_millis(20));
+    /// How often a Teams message was answered by its own machine, cut off while answering it, and by
+    /// the other one, which has Teams and is up for `away` before the first is back.
+    fn answers_to_a_cut_off_question(away: u64) -> (usize, usize) {
+        let (w, first, hangs) = copied_while_answering();
+        drop(first);
+        let second = w.start("studio");
+        let there = w.teams_on(&second);
+        if away > 0 {
+            w.pass_for_chats_while_busy(away, &[&second]);
+            assert_eq!(sent_by(&there), 1, "the other machine took it over");
+        }
+        let first = w.start("mini");
+        let back = w.teams_on(&first);
+        w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+        hangs.store(false, SeqCst);
+        (sent_by(&back), sent_by(&there))
     }
-    assert_eq!(sent_by(&teams), 0);
-    let second = w.start("studio");
-    let there = w.teams_on(&second);
-    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
-    assert_eq!(sent_by(&there), 1);
-    again.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
-    assert!(sent_by(&teams) > 0);
-    assert_eq!(first.asked("question two"), 1, "one turn answers it");
-}
 
-#[test]
-fn an_answer_is_checked_again_when_the_first_look_failed() {
-    let (w, first, hangs) = copied_while_answering();
-    drop(first);
-    let second = w.start("studio");
-    let there = w.teams_on(&second);
-    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
-    let remote = w.dir.path().join("remote.git");
-    let away = w.dir.path().join("away.git");
-    move_dir(&remote, &away);
-    let first = w.start("mini");
-    let again = w.hang_next_in_chat();
-    let back = w.live_teams_on(&first);
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while first.asked("question one") == 0 {
-        assert!(std::time::Instant::now() < until, "the turn never began");
-        std::thread::sleep(Duration::from_millis(20));
+    #[test]
+    fn a_cut_off_question_answered_elsewhere_is_not_answered_again_when_its_machine_is_back() {
+        assert_eq!(answers_to_a_cut_off_question(8 * MINUTE), (0, 1));
     }
-    // The network is back while the model works.
-    move_dir(&away, &remote);
-    again.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
-    assert_eq!((sent_by(&back), sent_by(&there)), (0, 1));
-    hangs.store(false, SeqCst);
-}
 
-#[test]
-fn a_question_that_failed_here_and_was_answered_there_is_not_answered_again_as_owed() {
-    failed_here_and_answered_there(5);
-}
-
-#[test]
-fn a_question_given_up_here_and_answered_there_is_not_answered_again_as_owed() {
-    failed_here_and_answered_there(0);
-}
-
-/// `mini` owes an earlier question that only it has. Its try at the next one fails, with `tries`
-/// allowed, and `studio` answers that one before `mini` starts again.
-fn failed_here_and_answered_there(tries: u32) {
-    let w = World::new();
-    let first = w.start("mini");
-    let teams = w.teams_on(&first);
-    w.pass(MINUTE, &[&first]);
-    w.copy_database();
-    let hangs = w.hang_next_in_chat();
-    let earlier = also_in_teams(&w, "zero");
-    let key_of = |p: &InboundParams| format!("teams:teams:{}", p.idempotency_key);
-    let event = ouro_arc::InboundEvent {
-        transport: "teams",
-        idempotency_key: &key_of(&earlier),
-        payload: &json!({"sense_id": "teams", "params": earlier}),
-    };
-    let store = first.store.clone();
-    store.record_inbound(&event, w.clock.now_ms()).unwrap();
-    store.fail_turn(&key_of(&earlier), "down", 0).unwrap();
-    let message = w.in_teams();
-    assert!(teams.sense.send_inbound(&message).unwrap().accepted);
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while first.asked("question one") == 0 {
-        assert!(std::time::Instant::now() < until, "the turn never began");
-        std::thread::sleep(Duration::from_millis(20));
+    #[test]
+    fn a_cut_off_question_nobody_answered_is_answered_when_its_machine_is_back() {
+        assert_eq!(answers_to_a_cut_off_question(0), (1, 0));
     }
-    // Its try fails, and it stops before it tries again.
-    teams.sense.shutdown();
-    until_teams_is_gone(&first);
-    drop(first);
-    store.fail_turn(&key_of(&message), "down", tries).unwrap();
-    drop(store);
-    let second = w.start("studio");
-    let there = w.teams_on(&second);
-    assert!(there.sense.send_inbound(&message).unwrap().accepted);
-    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
-    assert_eq!(sent_by(&there), 1);
 
-    let first = w.start("mini");
-    let back = w.teams_on(&first);
-    w.pass_for_chats(3 * MINUTE, &[&first, &second]);
-    assert_eq!(sent_by(&there), 1);
-    assert_eq!(sent_by(&back), 1, "only the earlier question is answered");
-    assert!(first.asked("question zero") > 0);
-    assert!(first.store.owed_inbound(0).unwrap().is_empty());
-    hangs.store(false, SeqCst);
-}
+    #[test]
+    fn a_cut_off_question_and_a_new_one_are_answered_soon_without_any_look() {
+        let (w, first, hangs) = copied_while_answering();
+        drop(first);
+        let remote = w.dir.path().join("remote.git");
+        move_dir(&remote, &w.dir.path().join("away.git"));
+        let first = w.start("mini");
+        let back = w.teams_on(&first);
+        // Its beat never runs, as while the vault hangs, and the remote is out of reach.
+        let two = also_in_teams(&w, "two");
+        assert!(back.sense.send_inbound(&two).unwrap().accepted);
+        let until = std::time::Instant::now() + Duration::from_secs(45);
+        // Either can come first: the new one arrives as the old one is brought in again.
+        while ["question one", "question two"]
+            .iter()
+            .any(|q| first.asked(q) == 0)
+            || sent_by(&back) == 0
+        {
+            assert!(std::time::Instant::now() < until, "it still waits");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(first.asked("question one"), 1);
+        hangs.store(false, SeqCst);
+    }
 
-#[test]
-fn a_machine_that_fell_silent_is_looked_at_once_for_an_answer_and_only_for_its_senses() {
-    let w = World::new();
-    let (first, second) = (w.start("mini"), w.start("studio"));
-    w.pass(10 * MINUTE, &[&first, &second]);
-    w.pass(5 * MINUTE, &[&first]);
-    let keys = ["bb:msg:late".to_string()];
-    let answered = |sense: &str| Arc::clone(&first.copies).answered(&keys, sense, false, false);
-    assert!(!answered("imessage"));
-    // It wakes and answers what its last note didn't tell of.
-    let event = ouro_arc::InboundEvent {
-        transport: "imessage",
-        idempotency_key: &keys[0],
-        payload: &json!({"sense_id": "imessage", "params": w.message("late")}),
-    };
-    let now = w.clock.now_ms();
-    second.store.record_inbound(&event, now).unwrap();
-    second.store.begin_turn(&keys[0], 5, now).unwrap();
-    second.store.complete_turn(&keys[0]).unwrap();
-    second.copies.beat();
-    assert!(!answered("imessage"), "it looked again for the same answer");
-    w.clock.advance(5 * SECOND);
-    assert!(!answered("teams"), "it looked at one without Teams");
-    assert!(answered("imessage"));
+    #[test]
+    fn a_message_the_other_machine_never_had_is_answered_after_one_it_answered() {
+        let (w, first, teams, hangs) = copied_with_teams_up(false);
+        // The other machine's database is a copy from before this one.
+        let two = also_in_teams(&w, "two");
+        assert!(teams.sense.send_inbound(&two).unwrap().accepted);
+        teams.sense.shutdown();
+        until_teams_is_gone(&first);
+        drop(first);
+        let second = w.start("studio");
+        let there = w.teams_on(&second);
+        w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+        assert_eq!(sent_by(&there), 1);
+        let first = w.start("mini");
+        let back = w.teams_on(&first);
+        w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+        assert_eq!((sent_by(&back), sent_by(&there)), (1, 1));
+        assert_eq!(first.asked("question two"), 1);
+        hangs.store(false, SeqCst);
+    }
+
+    /// What happens on a machine that wakes with its turn still running, before its model goes on.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Waking {
+        Quietly,
+        /// Its first look at the notes fails, for its network comes back a little later.
+        WithoutNetwork,
+        /// The model then answers with `send_message`.
+        ToSendMessage,
+        /// The model then refuses to answer.
+        Refused,
+    }
+
+    /// The same for a machine that sleeps for `asleep` while it answers in a Teams that shows an
+    /// answer as it is written. `other` says whether the other machine is up meanwhile. What the first
+    /// one showed after it woke, and how many answers the other one gave.
+    fn answers_after_a_sleep(other: bool, waking: Waking) -> (Vec<String>, usize) {
+        let asleep = 8 * MINUTE;
+        let (w, first, teams, hangs) = copied_with(|w, first| {
+            if waking == Waking::ToSendMessage {
+                // An acquaintance's turn can't use it.
+                let asker = w.root("mini").join("friends/asker.json");
+                let known = std::fs::read_to_string(&asker).unwrap();
+                assert!(known.contains("acquaintance"));
+                std::fs::write(asker, known.replace("acquaintance", "family")).unwrap();
+            }
+            w.live_teams_on(first)
+        });
+        let second = other.then(|| w.start("studio"));
+        let there = second.as_ref().map(|second| w.teams_on(second));
+        match &second {
+            Some(second) => w.pass_for_chats_while_busy(asleep, &[second]),
+            None => w.clock.advance(asleep),
+        }
+        let before = teams.sent.lock().unwrap().len();
+        match waking {
+            Waking::Quietly => {}
+            Waking::WithoutNetwork => {
+                let remote = w.dir.path().join("remote.git");
+                let away = w.dir.path().join("away.git");
+                move_dir(&remote, &away);
+                first.copies.beat();
+                move_dir(&away, &remote);
+            }
+            Waking::ToSendMessage => {
+                let to = json!({"sense": "teams", "conversation_id": "a:chat", "text": "By hand"});
+                *w.tool.lock().unwrap() = Some(("send_message", to));
+            }
+            Waking::Refused => first.model.declines.store(true, SeqCst),
+        }
+        // Its answer is ready before its next beat.
+        hangs.store(false, SeqCst);
+        assert!(first.host.wait_idle(Duration::from_secs(60)));
+        let shown = teams.sent.lock().unwrap()[before..].to_vec();
+        (shown, there.map_or(0, |there| sent_by(&there)))
+    }
+
+    #[test]
+    fn a_machine_that_wakes_shows_nothing_of_an_answer_the_other_one_gave() {
+        for waking in [
+            Waking::Quietly,
+            Waking::WithoutNetwork,
+            Waking::ToSendMessage,
+            Waking::Refused,
+        ] {
+            let (here, there) = answers_after_a_sleep(true, waking);
+            assert_eq!((here, there), (vec![], 1));
+        }
+    }
+
+    #[test]
+    fn a_question_nobody_answered_while_its_machine_slept_is_answered_when_it_wakes() {
+        let (here, _) = answers_after_a_sleep(false, Waking::Quietly);
+        assert!(here.last().unwrap().contains("question one"), "{here:?}");
+        let (here, _) = answers_after_a_sleep(false, Waking::ToSendMessage);
+        assert!(here.iter().any(|said| said == "By hand"), "{here:?}");
+        let (here, _) = answers_after_a_sleep(false, Waking::Refused);
+        assert_eq!(here.len(), 1, "{here:?}");
+    }
+
+    #[test]
+    fn of_two_machines_on_the_same_question_only_the_first_to_finish_answers() {
+        let (w, first, teams, hangs) = copied_with(World::live_teams_on);
+        let second = w.start("studio");
+        let there = w.live_teams_on(&second);
+        let hangs_there = w.hang_next_in_chat();
+        w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+        assert_eq!(second.asked("question one"), 1, "the other took it over");
+        // The first wakes, answers, and has no beat before the second is ready. Its answer comes
+        // whole, for the second could have finished while it was being written.
+        hangs.store(false, SeqCst);
+        assert!(first.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!(sent_by(&teams), 1);
+        std::thread::sleep(Duration::from_secs(3));
+        hangs_there.store(false, SeqCst);
+        assert!(second.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!((sent_by(&teams), sent_by(&there)), (1, 0));
+    }
+
+    #[test]
+    fn a_restarted_machine_tells_at_once_what_it_answered_before_its_first_note() {
+        let (w, first, hangs) = copied_while_answering();
+        let second = w.start("studio");
+        let there = w.live_teams_on(&second);
+        let hangs_there = w.hang_next_in_chat();
+        w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+        assert_eq!(second.asked("question one"), 1, "the other took it over");
+        drop(first);
+        // Its first beat is still to come, as while the vault is slow.
+        let first = w.start("mini");
+        let back = w.live_teams_on(&first);
+        let until = std::time::Instant::now() + Duration::from_secs(45);
+        while sent_by(&back) == 0 {
+            assert!(std::time::Instant::now() < until, "it still waits");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(first.host.wait_idle(Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_secs(3));
+        hangs_there.store(false, SeqCst);
+        assert!(second.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!((sent_by(&back), sent_by(&there)), (1, 0));
+        hangs.store(false, SeqCst);
+    }
+
+    #[test]
+    fn a_follow_up_the_other_machine_is_on_is_answered_once() {
+        let (w, first, teams, hangs) = copied_with(World::live_teams_on);
+        let two = also_in_teams(&w, "two");
+        assert!(teams.sense.send_inbound(&two).unwrap().accepted);
+        *w.tool.lock().unwrap() = Some(("no_such_tool", json!({})));
+        let again = w.hang_next_in_chat();
+        hangs.store(false, SeqCst);
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while first.asked("question two") == 0 {
+            assert!(std::time::Instant::now() < until, "it never read it");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The other machine answers the first question and is still on the second.
+        let second = w.start("studio");
+        let there = w.teams_on(&second);
+        let on_one = w.hang_next_in_chat();
+        w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+        assert!(second.asked("question one") > 0);
+        assert!(there.sense.send_inbound(&two).unwrap().accepted);
+        let on_two = w.hang_next_in_chat();
+        on_one.store(false, SeqCst);
+        w.pass_for_chats_while_busy(5 * MINUTE, &[&second]);
+        assert_eq!(sent_by(&there), 1);
+        assert!(second.asked("question two") > 0);
+        // This one wakes and answers both, in one piece.
+        again.store(false, SeqCst);
+        assert!(first.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!(sent_by(&teams), 1);
+        std::thread::sleep(Duration::from_secs(3));
+        on_two.store(false, SeqCst);
+        assert!(second.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!((sent_by(&teams), sent_by(&there)), (1, 1));
+    }
+
+    #[test]
+    fn an_answer_from_the_other_machine_leaves_an_earlier_question_only_this_one_had_owed() {
+        let w = World::new();
+        let first = w.start("mini");
+        let teams = w.live_teams_on(&first);
+        w.pass(MINUTE, &[&first]);
+        w.copy_database();
+        let earlier = also_in_teams(&w, "zero");
+        let event = ouro_arc::InboundEvent {
+            transport: "teams",
+            idempotency_key: &earlier.idempotency_key,
+            payload: &json!({"sense_id": "teams", "params": earlier}),
+        };
+        let store = &first.store;
+        store.record_inbound(&event, w.clock.now_ms()).unwrap();
+        store
+            .fail_turn(&earlier.idempotency_key, "down", 0)
+            .unwrap();
+        let hangs = w.hang_next_in_chat();
+        assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while first.asked("question one") == 0 {
+            assert!(std::time::Instant::now() < until, "the turn never began");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Its machine sleeps, and the other one gets the later question and answers it.
+        let second = w.start("studio");
+        let there = w.teams_on(&second);
+        assert!(there.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+        w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+        assert_eq!(sent_by(&there), 1);
+        hangs.store(false, SeqCst);
+        assert!(first.host.wait_idle(Duration::from_secs(30)));
+        // It drops its answer to that, and then answers the earlier one.
+        w.pass_for_chats(3 * MINUTE, &[&first, &second]);
+        assert!(store.owed_inbound(0).unwrap().is_empty());
+        assert_eq!(first.asked("question one"), 1);
+        assert!(first.asked("question zero") > 0);
+        assert!(sent_by(&teams) > 0);
+        assert_eq!(sent_by(&there), 1);
+    }
+
+    #[test]
+    fn a_machine_that_only_slept_does_not_answer_what_it_gave_up_and_the_other_answered() {
+        let w = World::new();
+        let first = w.start("mini");
+        let teams = w.teams_on(&first);
+        w.pass(MINUTE, &[&first]);
+        w.copy_database();
+        gives_up_on(&w, &first, &w.in_teams());
+        let second = w.start("studio");
+        let there = w.teams_on(&second);
+        assert!(there.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+        w.pass_for_chats_while_busy(3 * MINUTE, &[&second]);
+        assert_eq!(sent_by(&there), 1);
+        // It hears the next question before its beat has read the other one's notes.
+        let two = also_in_teams(&w, "two");
+        assert!(teams.sense.send_inbound(&two).unwrap().accepted);
+        assert!(first.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!(sent_by(&teams), 1);
+        assert_eq!(first.asked("question two"), 1);
+        assert_eq!(first.asked("question one"), 0);
+        assert!(first.store.owed_inbound(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unconfirmed_answer_the_other_machine_gave_too_leaves_an_earlier_question_owed() {
+        let w = World::new();
+        let first = w.start("mini");
+        let teams = w.teams_that(&first, true);
+        w.pass(MINUTE, &[&first]);
+        w.copy_database();
+        gives_up_on(&w, &first, &also_in_teams(&w, "zero"));
+        assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+        assert!(first.host.wait_idle(Duration::from_secs(30)));
+        teams.sense.shutdown();
+        until_teams_is_gone(&first);
+        drop(first);
+        let second = w.start("studio");
+        let there = w.teams_on(&second);
+        assert!(there.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+        w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+        assert_eq!(sent_by(&there), 1);
+        let first = w.start("mini");
+        let back = w.teams_on(&first);
+        w.pass_for_chats(3 * MINUTE, &[&first, &second]);
+        assert_eq!(sent_by(&there), 1);
+        assert_eq!(sent_by(&back), 1, "only the earlier question is answered");
+        assert!(first.asked("question zero") > 0);
+        assert!(first.store.owed_inbound(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_copy_of_this_machines_own_unconfirmed_answer_does_not_settle_the_question() {
+        let w = World::new();
+        let first = w.start("mini");
+        let teams = w.teams_that(&first, true);
+        w.pass(MINUTE, &[&first]);
+        let zero = also_in_teams(&w, "zero");
+        assert!(teams.sense.send_inbound(&zero).unwrap().accepted);
+        // Its answer is sent again under the same key until the host gives up hearing that it arrived,
+        // and so is the one to what it then owes.
+        w.pass_for_chats(8 * MINUTE, &[&first]);
+        let key = format!("teams:teams:{}", zero.idempotency_key);
+        let owes = || {
+            let chats = first.store.owed_inbound(0).unwrap();
+            let mut owed = chats.iter().flat_map(|chat| &chat.messages);
+            owed.any(|m| m.inbound_key == key)
+        };
+        assert!(owes(), "nothing says that it arrived");
+        w.copy_database();
+        let second = w.start("studio");
+        w.pass_for_chats(3 * MINUTE, &[&first, &second]);
+        let two = also_in_teams(&w, "two");
+        assert!(teams.sense.send_inbound(&two).unwrap().accepted);
+        assert!(first.host.wait_idle(Duration::from_secs(30)));
+        assert!(shown_beside(&first, "question two", "question zero"));
+        assert!(!first.store.settled_elsewhere(&key).unwrap());
+    }
+
+    #[test]
+    fn a_question_settled_by_this_machines_own_unconfirmed_answer_stays_owed_here() {
+        let w = World::new();
+        let first = w.start("mini");
+        let teams = w.teams_on(&first);
+        w.pass(MINUTE, &[&first]);
+        w.copy_database();
+        let key = gives_up_on(&w, &first, &w.in_teams());
+        let second = w.start("studio");
+        let there = w.teams_that(&second, true);
+        assert!(there.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+        w.pass_for_chats(3 * MINUTE, &[&first, &second]);
+        let mut answers = there.sent.lock().unwrap().clone();
+        answers.dedup();
+        assert_eq!(answers.len(), 1, "one answer, sent again: {answers:?}");
+        // The first machine settles its question, and says so in its note. The other one gives up
+        // hearing that its answer arrived, and then that the one to what it still owes did.
+        teams.sense.shutdown();
+        until_teams_is_gone(&first);
+        let back = w.teams_on(&first);
+        w.pass_for_chats(8 * MINUTE, &[&first, &second]);
+        assert!(first.store.settled_elsewhere(&key).unwrap());
+        assert_eq!(sent_by(&back), 0);
+        let two = also_in_teams(&w, "two");
+        assert!(there.sense.send_inbound(&two).unwrap().accepted);
+        assert!(second.host.wait_idle(Duration::from_secs(30)));
+        assert!(shown_beside(&second, "question two", "question one"));
+        assert!(!second.store.settled_elsewhere(&key).unwrap());
+    }
+
+    #[test]
+    fn a_question_given_up_here_is_answered_when_the_other_machines_answer_never_left() {
+        let w = World::new();
+        let first = w.start("mini");
+        w.pass(MINUTE, &[&first]);
+        w.copy_database();
+        let key = gives_up_on(&w, &first, &w.in_teams());
+        let second = w.start("studio");
+        let event = ouro_arc::InboundEvent {
+            transport: "teams",
+            idempotency_key: &key,
+            payload: &json!({"sense_id": "teams", "params": w.in_teams()}),
+        };
+        let (store, now) = (&second.store, w.clock.now_ms());
+        store.record_inbound(&event, now).unwrap();
+        store.begin_turn(&key, 5, now).unwrap();
+        let answer = format!("out:{key}:1");
+        let send = ouro_arc::SideEffectAttempt {
+            idempotency_key: &answer,
+            action: "send_message",
+            digest: "digest",
+            supports_idempotency: false,
+            can_reconcile: false,
+        };
+        store.begin_side_effect(&send, now).unwrap();
+        store.mark_unsent(&answer, now).unwrap();
+        store.complete_turn(&key).unwrap();
+        w.pass(MINUTE, &[&first, &second]);
+        drop(second);
+        let teams = w.teams_on(&first);
+        w.pass_for_chats(8 * MINUTE, &[&first]);
+        assert_eq!(sent_by(&teams), 1);
+        assert!(first.store.owed_inbound(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_follow_up_the_other_machine_never_had_is_answered_by_the_turn_that_read_it() {
+        let (w, first, teams, hangs) = copied_with(World::live_teams_on);
+        let two = also_in_teams(&w, "two");
+        assert!(teams.sense.send_inbound(&two).unwrap().accepted);
+        // It reads the follow-up after a tool call, and then its machine sleeps.
+        *w.tool.lock().unwrap() = Some(("no_such_tool", json!({})));
+        let again = w.hang_next_in_chat();
+        hangs.store(false, SeqCst);
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while first.asked("question two") == 0 {
+            assert!(std::time::Instant::now() < until, "it never read it");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sent_by(&teams), 0);
+        let second = w.start("studio");
+        let there = w.teams_on(&second);
+        w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+        assert_eq!(sent_by(&there), 1);
+        again.store(false, SeqCst);
+        assert!(first.host.wait_idle(Duration::from_secs(30)));
+        assert!(sent_by(&teams) > 0);
+        assert_eq!(first.asked("question two"), 1, "one turn answers it");
+    }
+
+    #[test]
+    fn an_answer_is_checked_again_when_the_first_look_failed() {
+        let (w, first, hangs) = copied_while_answering();
+        drop(first);
+        let second = w.start("studio");
+        let there = w.teams_on(&second);
+        w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+        let remote = w.dir.path().join("remote.git");
+        let away = w.dir.path().join("away.git");
+        move_dir(&remote, &away);
+        let first = w.start("mini");
+        let again = w.hang_next_in_chat();
+        let back = w.live_teams_on(&first);
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while first.asked("question one") == 0 {
+            assert!(std::time::Instant::now() < until, "the turn never began");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The network is back while the model works.
+        move_dir(&away, &remote);
+        again.store(false, SeqCst);
+        assert!(first.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!((sent_by(&back), sent_by(&there)), (0, 1));
+        hangs.store(false, SeqCst);
+    }
+
+    #[test]
+    fn a_question_that_failed_here_and_was_answered_there_is_not_answered_again_as_owed() {
+        failed_here_and_answered_there(5);
+    }
+
+    #[test]
+    fn a_question_given_up_here_and_answered_there_is_not_answered_again_as_owed() {
+        failed_here_and_answered_there(0);
+    }
+
+    /// `mini` owes an earlier question that only it has. Its try at the next one fails, with `tries`
+    /// allowed, and `studio` answers that one before `mini` starts again.
+    fn failed_here_and_answered_there(tries: u32) {
+        let w = World::new();
+        let first = w.start("mini");
+        let teams = w.teams_on(&first);
+        w.pass(MINUTE, &[&first]);
+        w.copy_database();
+        let hangs = w.hang_next_in_chat();
+        let earlier = also_in_teams(&w, "zero");
+        let key_of = |p: &InboundParams| format!("teams:teams:{}", p.idempotency_key);
+        let event = ouro_arc::InboundEvent {
+            transport: "teams",
+            idempotency_key: &key_of(&earlier),
+            payload: &json!({"sense_id": "teams", "params": earlier}),
+        };
+        let store = first.store.clone();
+        store.record_inbound(&event, w.clock.now_ms()).unwrap();
+        store.fail_turn(&key_of(&earlier), "down", 0).unwrap();
+        let message = w.in_teams();
+        assert!(teams.sense.send_inbound(&message).unwrap().accepted);
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while first.asked("question one") == 0 {
+            assert!(std::time::Instant::now() < until, "the turn never began");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Its try fails, and it stops before it tries again.
+        teams.sense.shutdown();
+        until_teams_is_gone(&first);
+        drop(first);
+        store.fail_turn(&key_of(&message), "down", tries).unwrap();
+        drop(store);
+        let second = w.start("studio");
+        let there = w.teams_on(&second);
+        assert!(there.sense.send_inbound(&message).unwrap().accepted);
+        w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+        assert_eq!(sent_by(&there), 1);
+
+        let first = w.start("mini");
+        let back = w.teams_on(&first);
+        w.pass_for_chats(3 * MINUTE, &[&first, &second]);
+        assert_eq!(sent_by(&there), 1);
+        assert_eq!(sent_by(&back), 1, "only the earlier question is answered");
+        assert!(first.asked("question zero") > 0);
+        assert!(first.store.owed_inbound(0).unwrap().is_empty());
+        hangs.store(false, SeqCst);
+    }
+
+    #[test]
+    fn a_machine_that_fell_silent_is_looked_at_once_for_an_answer_and_only_for_its_senses() {
+        let w = World::new();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        w.pass(10 * MINUTE, &[&first, &second]);
+        w.pass(5 * MINUTE, &[&first]);
+        let keys = ["bb:msg:late".to_string()];
+        let answered = |sense: &str| Arc::clone(&first.copies).answered(&keys, sense, false, false);
+        assert!(!answered("imessage"));
+        // It wakes and answers what its last note didn't tell of.
+        let event = ouro_arc::InboundEvent {
+            transport: "imessage",
+            idempotency_key: &keys[0],
+            payload: &json!({"sense_id": "imessage", "params": w.message("late")}),
+        };
+        let now = w.clock.now_ms();
+        second.store.record_inbound(&event, now).unwrap();
+        second.store.begin_turn(&keys[0], 5, now).unwrap();
+        second.store.complete_turn(&keys[0]).unwrap();
+        second.copies.beat();
+        assert!(!answered("imessage"), "it looked again for the same answer");
+        w.clock.advance(5 * SECOND);
+        assert!(!answered("teams"), "it looked at one without Teams");
+        assert!(answered("imessage"));
+    }
 }
 
 #[test]

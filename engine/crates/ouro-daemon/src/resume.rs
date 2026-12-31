@@ -305,6 +305,53 @@ pub(crate) fn goes_on(history: &[Message], key: &str) -> bool {
     })
 }
 
+/// Whether some of the messages `shown`, an opening of a turn on owed messages, showed it are not
+/// among those still `owed`.
+fn answered_since(shown: &Message, owed: &[String]) -> bool {
+    shown.owed.iter().any(|key| !owed.contains(key))
+}
+
+/// The last message of `steps` that isn't a send of the agent's own, when it makes calls.
+fn last_calls(steps: &[Message]) -> Option<usize> {
+    let last = steps.iter().rposition(|m| !m.proactive_outbound)?;
+    steps[last].has_tool_use().then_some(last)
+}
+
+/// The approval that one of `asked`'s calls waits for in `session`.
+fn waiting_approval(
+    store: &ArcStore,
+    session: &str,
+    asked: &Message,
+) -> ouro_arc::Result<Option<ApprovalCheckpoint>> {
+    let calls = asked.tool_uses();
+    Ok(store
+        .list_approvals(None)?
+        .into_iter()
+        .find(|cp| cp.session_id == session && calls.iter().any(|(id, ..)| *id == cp.tool_call.id)))
+}
+
+/// Whether turn `key` goes on from saved steps and is shown `owed` again, since some it was shown
+/// before have been answered. One that waits for an approval is shown nothing ([`find`]).
+pub(crate) fn shows_owed_again(
+    store: &ArcStore,
+    session: &str,
+    history: &[Message],
+    key: &str,
+    owed: &[String],
+) -> ouro_arc::Result<bool> {
+    let Some((_, latest, end)) = span(history, key) else {
+        return Ok(false);
+    };
+    if !answered_since(&history[latest], owed) {
+        return Ok(false);
+    }
+    let steps = &history[latest + 1..end];
+    Ok(match last_calls(steps) {
+        Some(at) => waiting_approval(store, session, &steps[at])?.is_none(),
+        None => true,
+    })
+}
+
 /// Finds what an earlier attempt of turn `key` left in `history`, answering in place the calls
 /// it was cut off in.
 pub(crate) fn find(
@@ -319,15 +366,11 @@ pub(crate) fn find(
         return Ok(Found::Nothing);
     };
     let mut added = None;
-    let last = history[..end].iter().rposition(|m| !m.proactive_outbound);
-    if let Some(at) = last.filter(|at| *at > latest && history[*at].has_tool_use()) {
-        let calls = history[at].tool_uses();
-        let waiting = store.list_approvals(None)?.into_iter().find(|cp| {
-            cp.session_id == req.session && calls.iter().any(|(id, ..)| *id == cp.tool_call.id)
-        });
-        if let Some(checkpoint) = waiting {
+    if let Some(at) = last_calls(&history[latest + 1..end]).map(|at| latest + 1 + at) {
+        if let Some(checkpoint) = waiting_approval(store, &req.session, &history[at])? {
             return Ok(Found::Approval(Box::new(checkpoint)));
         }
+        let calls = history[at].tool_uses();
         let mut results = Vec::new();
         for (id, name, input) in calls {
             let receipt = match name {
@@ -362,8 +405,7 @@ pub(crate) fn find(
         added = Some(at + 1);
         end += 1;
     }
-    let shown = &history[latest].owed;
-    let answered_since = shown.iter().any(|key| !req.owed.contains(key));
+    let answered_since = answered_since(&history[latest], &req.owed);
     if !answered_since
         && let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end])
     {
@@ -446,6 +488,11 @@ mod tests {
             panic!("it sent the reply to both");
         };
         assert!(ask.contains("still owed: one"), "{ask}");
+        assert!(goes_on(&history, "k"));
+        let again =
+            |still: &[&str]| shows_owed_again(&store, "desk", &history, "k", &owed(still)).unwrap();
+        assert!(again(&["one"]));
+        assert!(!again(&["zero", "one", "two"]));
         // Cut off again before it wrote, and then after.
         history.push(shown(&ask, &["one"]));
         assert!(matches!(find(&history, &["one"]), Found::Steps { .. }));
@@ -790,10 +837,16 @@ mod tests {
         .unwrap();
         store.put(&checkpoint).unwrap();
         let mut history = vec![opening("book it", "k"), call("call_0", "note", json!({}))];
+        history[0].owed = vec!["zero".into(), "one".into()];
         assert!(matches!(
             found(&store, &mut history),
             Found::Approval(cp) if cp.id == "cp"
         ));
+        let again = |session| {
+            shows_owed_again(&store, session, &history, "k", &["one".to_string()]).unwrap()
+        };
+        assert!(!again("desk"), "it is shown nothing while it waits");
+        assert!(again("elsewhere"));
         assert_eq!(
             history.len(),
             2,

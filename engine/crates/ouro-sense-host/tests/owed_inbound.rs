@@ -1608,6 +1608,58 @@ fn what_the_host_says_itself_answers_no_earlier_message() {
     stop(d, client);
 }
 
+/// A turn on an owed message goes on from its saved steps once an older message is given up. It
+/// answers that one too if it is shown what is owed again.
+#[test]
+fn a_replay_that_goes_on_answers_what_was_given_up_since_only_if_shown_it() {
+    for again in [false, true] {
+        let phase = Arc::new(Mutex::new("out"));
+        let p2 = phase.clone();
+        let (runner, seen) = model(move |_| match *p2.lock().unwrap() {
+            "well" => TurnReply::Text("Both work.".into()),
+            "out" => unreachable_model(),
+            _ => TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            },
+        });
+        let saved = std::sync::atomic::Ordering::SeqCst;
+        runner.goes_on.store(true, saved);
+        runner.shows_owed_again.store(again, saved);
+        let d = start_with(None, "v1", runner, T15, |c| {
+            c.outage_replay.backoff_ms = vec![5 * MINUTE];
+        });
+        let (client, rec) = connected(&d);
+        send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+        *phase.lock().unwrap() = "stuck";
+        send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+        assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "only the second");
+        *phase.lock().unwrap() = "out";
+        let before = seen.lock().unwrap().len();
+        later(&d, MINUTE);
+        assert!(seen.lock().unwrap().len() > before, "the second's try runs");
+        let gave_up = (0..30).any(|_| {
+            later(&d, MINUTE);
+            owed(&d) == [(GROUP.to_string(), 2)]
+        });
+        assert!(gave_up, "the first is given up");
+        *phase.lock().unwrap() = "well";
+        let answered = (0..120).any(|_| {
+            later(&d, MINUTE);
+            !sent_to(&rec, GROUP).is_empty()
+        });
+        assert!(answered, "the second's next try answers");
+        let left = if again {
+            Vec::new()
+        } else {
+            vec![(GROUP.to_string(), 1)]
+        };
+        assert_eq!(owed(&d), left, "shown what is owed again: {again}");
+        stop(d, client);
+    }
+}
+
 /// The agent leaves the newest message. An older one that is given up after that is still tried.
 #[test]
 fn a_message_the_agent_left_does_not_hold_back_an_older_one() {
