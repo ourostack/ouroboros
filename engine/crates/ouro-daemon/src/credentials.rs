@@ -123,6 +123,22 @@ pub struct CredentialStatus {
     pub keychain_backend: &'static str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupStatus {
+    Present,
+    Verified,
+    Refused,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct VaultCopy {
+    pub status: BackupStatus,
+    /// Compared with the credential already loaded for this sign-in, if any.
+    pub token_differs: Option<bool>,
+}
+
 /// Abstract agent vault backend (Bitwarden/Vaultwarden in-memory unlocked client or test fake).
 pub trait VaultSecretBackend: Send + Sync {
     fn get_secret(&self, item_path: &str, field: &str) -> Result<Option<String>, String>;
@@ -1775,6 +1791,48 @@ impl CredentialManager {
     /// Proof of a vault copy, not merely a working credential in memory or the OS keychain.
     pub fn provider_has_vault_copy(&self, provider: &str) -> Result<bool, CredentialError> {
         Ok(self.vault_copy(provider)?.is_some())
+    }
+
+    /// Ask with just the backup. Resolving the lane here could backfill the keychain, use
+    /// another sign-in, or record a backup's refusal against the working credential.
+    pub fn probe_vault_copy(
+        &self,
+        provider: &str,
+        ctx: &ouro_providers::BuildContext,
+    ) -> Result<Option<VaultCopy>, CredentialError> {
+        use ouro_providers::{
+            CopilotConfig, ProviderSettings, is_sign_in_turned_away, model_catalog,
+        };
+
+        let Some(copy) = self.vault_copy(provider)? else {
+            return Ok(None);
+        };
+        let mut result = VaultCopy {
+            status: BackupStatus::Present,
+            token_differs: None,
+        };
+        if is_copilot(provider) || provider == SECOND_COPILOT {
+            let parse = CopilotConfig::from_credential_str;
+            let Ok(config) = parse(&copy) else {
+                result.status = BackupStatus::Inconclusive;
+                return Ok(Some(result));
+            };
+            self.register_redaction(config.credential_token());
+            result.token_differs = self.memory.read().ok().and_then(|held| {
+                let local = parse(held.get(provider)?).ok()?;
+                Some(local.credential_token() != config.credential_token())
+            });
+            // A token exchange alone is neither proof nor refusal of /models access.
+            result.status = match model_catalog(ProviderSettings::Copilot(config), ctx) {
+                Ok(catalog) => match catalog.lists_models() {
+                    Ok(true) => BackupStatus::Verified,
+                    Err(e) if is_sign_in_turned_away(&e) => BackupStatus::Refused,
+                    _ => BackupStatus::Inconclusive,
+                },
+                Err(_) => BackupStatus::Inconclusive,
+            };
+        }
+        Ok(Some(result))
     }
 
     /// Stores a provider credential in the agent vault (if configured) or OS keychain, and primes

@@ -431,12 +431,10 @@ mod tests {
         assert_eq!(fresh.len(), 1, "another restart's replacement is news");
         assert_eq!(cleared, ["one custody: another finding"]);
         let unknown = result(None);
-        assert!(
-            unknown[0]
-                .1
-                .iter()
-                .any(|l| l.says == "read from the agent's vault: model")
-        );
+        assert!(unknown[0].1.iter().any(|l| l.says
+            == "`model` vault backup present; provider not tested"
+            && l.ok
+            && l.unread));
         let (fresh, cleared) = news(&unknown, &told);
         assert!(fresh.is_empty());
         assert_eq!(cleared, ["one custody: another finding"]);
