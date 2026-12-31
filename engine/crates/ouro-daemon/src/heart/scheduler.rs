@@ -1344,6 +1344,8 @@ impl BackgroundScheduler {
     /// restarts cannot cut it off. Only a Mac's launchd runs it; doctor says so elsewhere.
     fn start_auto_update(&self, now_ms: u64) {
         let bundle = self.daemon.bundle();
+        // 1 min: butler-sanctuary for #5583 12-31, as often as the job itself looks, and each check
+        // is one `plutil` and one `launchctl list`; derived from auto_update's LOOK_EVERY.
         const EVERY_MS: u64 = 60 * 1000;
         let last = self.update_job_at_ms.load(Ordering::SeqCst);
         if !cfg!(target_os = "macos")

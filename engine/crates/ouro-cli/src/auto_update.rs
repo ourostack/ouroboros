@@ -1,9 +1,9 @@
 //! `ouro-v2 update --at-lull`: the launchd job a daemon starts, unless it runs already, while its
 //! agent's `autoUpdate` is on ([`ouro_daemon::heart::launchd::submit_update`]). It looks for a
-//! newer `v2-*` release every minute, also while one waits, and launchd starts it again whenever
-//! it ends, so a new build looks with its own program. It installs
-//! through the same [`updater::run_update`] as `ouro-v2 update`, and only at a
-//! lull for ordinary releases: no turn running in any agent this install starts and no person messaging them for
+//! newer `v2-*` release every minute, also while one waits or an agent is too busy to restart, and
+//! launchd starts it again whenever it ends, so a new build looks with its own program. It installs
+//! through the same [`updater::run_update`] as `ouro-v2 update`, and ordinary releases only at a
+//! lull: no turn running in any agent this install starts and no person messaging them for
 //! [`QUIET_MS`]. After waiting [`FALLBACK_MS`] for a lull it installs at its next check, busy or
 //! not. A verified priority fix takes that path at the next check, without the daily wait.
 //! The new daemon goes on with the turns the restart cuts off. An agent on its way back from
@@ -11,7 +11,7 @@
 //! build ran, checks the new build answers and that every doctor line that was green still is, and
 //! puts the old binaries back when not.
 //!
-//! Before any of that the job keeps v1's `ouro` up to date where nothing else does
+//! Beside that the job keeps v1's `ouro` up to date where nothing else does
 //! ([`crate::ouro_update`]).
 //!
 //! [`line`] is doctor's `update` line: what this install does, and red after a rollback.
