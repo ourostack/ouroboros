@@ -2783,7 +2783,7 @@ fn background_turns_let_a_persons_turn_get_ready_first() {
     drop(scheduler);
     // It writes to someone, so it runs at the first look, which also holds back `soon`.
     let mut mark = told;
-    (mark.id, mark.next_run_ms) = ("mark".into(), Some(clock.now_ms()));
+    (mark.id, mark.next_run_ms) = ("mark".into(), Some(ouro_core::Clock::now_ms(&*clock)));
     store.create_scheduled_task(&mark).unwrap();
     let finishes = |id: &str| {
         let asked = Instant::now();
