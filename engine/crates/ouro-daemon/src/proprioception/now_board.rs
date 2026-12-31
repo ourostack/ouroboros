@@ -68,6 +68,17 @@ fn place(on: &str, what: &str) -> String {
     format!("on {on}: {what}")
 }
 
+/// Whether an ask saved from session `key` was made in the chat `session`: its sub-agents count, and
+/// machines can write one iMessage chat two ways.
+fn asked_in(key: &str, session: &str) -> bool {
+    let chat = |s: &'_ str| {
+        let s = s.split("/sub-").next().unwrap_or(s).to_string();
+        let sense = s.split(':').next().unwrap_or_default().to_string();
+        (sense, same_chat(&s).to_string())
+    };
+    chat(key) == chat(session)
+}
+
 impl View<'_> {
     /// The sense may have normalized away an unreadable iMessage address. Check the
     /// opening event, not today's chat membership, before showing the board or limits.
@@ -154,7 +165,7 @@ impl View<'_> {
             working,
             asked,
             untold: self.untold(&labels),
-            due: self.promises(now_ms),
+            due: self.promises(now_ms, false),
             waiting: self.waiting(&labels, now_ms),
             people: people_times(
                 arc,
@@ -304,6 +315,11 @@ impl View<'_> {
                             None => Ok(r.body["keptBy"].as_str().unwrap_or_default().to_string()),
                         },
                         due: record_due_ms(&r.body).map(day_from_ms),
+                        soon: record_due_ms(&r.body)
+                            .is_some_and(|at| at <= now_ms.saturating_add(DUE_SOON_MS)),
+                        here: r.body["origin"]["key"]
+                            .as_str()
+                            .is_some_and(|key| asked_in(key, self.session)),
                         id: r.id.clone(),
                     };
                     (at, asked)
@@ -648,10 +664,58 @@ impl View<'_> {
             .collect()
     }
 
+    /// Every open ask and promise in full, `friend`'s only when given, with what is live on the cards
+    /// and tasks keeping them. The board counts some of it ([`NowBoard::render`]).
+    pub(crate) fn every_promise(
+        &self,
+        friend: Option<&str>,
+        now_ms: u64,
+    ) -> ouro_arc::Result<String> {
+        // What can't be read must not look like nothing owed.
+        for kind in PROMISE_KINDS {
+            self.arc.list(kind)?;
+        }
+        let labels = Labels::new(self.arc, self.bundle_root);
+        let (asked, since) = self.asked(&labels, now_ms);
+        let mut board = NowBoard {
+            asked,
+            untold: self.untold(&labels),
+            due: self.promises(now_ms, true),
+            all_family: self.whole,
+            session: Some(self.session.into()),
+            ..NowBoard::default()
+        };
+        let open = OpenCards::read(self.bundle_root, |_, _, _| {}).0;
+        board.cards_unknown = open.partial;
+        board.remote_unknown = self.copies.is_some_and(|copies| !copies.observing());
+        let running = self
+            .arc
+            .running_inbound(now_ms.saturating_sub(RUNNING_WINDOW_MS));
+        let active = self.steering.active(None);
+        let work =
+            running.and_then(|rows| self.work(&mut board, since, &open, &active, &rows, now_ms));
+        board.work_unknown = work.is_err();
+        if let Some(friend) = friend {
+            board.asked.retain(|a| a.friend_id == friend);
+            board.untold.retain(|u| u.friend_id == friend);
+            board.due.retain(|d| d.friend_id.as_deref() == Some(friend));
+        }
+        // Other open cards are the board's to show.
+        let mut on = HashSet::new();
+        for ask in &board.asked {
+            on.extend(ask.kept_by.as_deref().ok());
+            let rows = ask.left.iter().filter_map(|step| step.row.as_ref());
+            on.extend(rows.filter_map(|row| Some(row.id.split_once('#')?.0)));
+        }
+        board.work.retain(|w| on.contains(w.id.as_str()));
+        Ok(board.render_promises())
+    }
+
     /// Every open promise nothing is keeping, and any due within [`DUE_SOON_MS`], soonest due
-    /// first. None is left out or only counted: the board is what keeps a promise from going
-    /// quiet. It shows where only Family reads, and to the friend it was made to.
-    fn promises(&self, now_ms: u64) -> Vec<Due> {
+    /// first; with `all`, the rest too. None is left out or only counted: the board is what keeps
+    /// a promise from going quiet. It shows where only Family reads, and to the friend it was made
+    /// to.
+    fn promises(&self, now_ms: u64, all: bool) -> Vec<Due> {
         let mut due: Vec<(Option<u64>, Due)> = Vec::new();
         for kind in PROMISE_KINDS {
             for r in self.arc.list(kind).unwrap_or_default() {
@@ -664,7 +728,7 @@ impl View<'_> {
                 let theirs = kind == KIND_OBLIGATIONS
                     && self.friend_id.is_some()
                     && self.friend_id == r.body["origin"]["friendId"].as_str();
-                if (self.whole || theirs) && (soon || unkept.is_some()) {
+                if (self.whole || theirs) && (all || soon || unkept.is_some()) {
                     let promise = Due {
                         friend_id: r.body["origin"]["friendId"].as_str().map(str::to_string),
                         title: ouro_core::redact::hide_link_keys(title(&r.body).unwrap_or(&r.id)),
@@ -672,6 +736,7 @@ impl View<'_> {
                         day: at.map(day_from_ms),
                         overdue: at.is_some_and(|at| at < now_ms),
                         unkept,
+                        on: r.body["keptBy"].as_str().map(str::to_string),
                     };
                     due.push((at, promise));
                 }
@@ -1277,6 +1342,16 @@ impl<'a> Labels<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_ask_belongs_to_its_chat_however_a_machine_or_a_sub_agent_wrote_it() {
+        use super::asked_in;
+        let chat = "imessage:any;-;+15550100100";
+        assert!(asked_in("imessage:iMessage;-;+15550100100", chat));
+        assert!(asked_in("imessage:any;-;+15550100100/sub-1-a", chat));
+        assert!(!asked_in("imessage:any;-;+15550100200", chat));
+        assert!(!asked_in("mail:+15550100100", chat));
+    }
+
     use super::*;
     use crate::hands::tools::DaemonTools;
     use crate::proprioception::related::Shelf;
