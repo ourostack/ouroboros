@@ -1705,7 +1705,7 @@ fn a_job_that_waits_for_its_chat_lets_the_daemon_stop_and_goes_on_after() {
     let chat = std::sync::Mutex::new(Some((released, waits)));
     let (daemon, asked) = (Arc::clone(&running), AtomicUsize::new(0));
     let turn = Arc::new(std::sync::Mutex::new(None));
-    let open = Arc::clone(&turn);
+    let chats_turn = Arc::clone(&turn);
     let mut w = world(model(move |_, request| {
         let of_the_job = |m: &Message| m.text().contains("This job was handed to you");
         if !request.messages.iter().any(of_the_job) {
@@ -1718,7 +1718,7 @@ fn a_job_that_waits_for_its_chat_lets_the_daemon_stop_and_goes_on_after() {
         if let Some((released, waits)) = chat.lock().unwrap().take() {
             let (started, starts) = std::sync::mpsc::channel();
             let daemon = Arc::clone(daemon.get().unwrap());
-            *open.lock().unwrap() = Some(std::thread::spawn(move || {
+            *chats_turn.lock().unwrap() = Some(std::thread::spawn(move || {
                 let released = std::sync::Mutex::new(released);
                 let model = ScriptedModel::new(move |_, _| {
                     let _ = started.send(());
