@@ -882,9 +882,10 @@ fn unseal_bytes(line: &str, key: &XChaCha20Poly1305) -> Option<Vec<u8>> {
     key.decrypt(XNonce::from_slice(nonce), bytes).ok()
 }
 
-/// The git locks under `repo` last written over `age` ago, by this machine's clock. A git killed
-/// while it packs refs also leaves `packed-refs.new`, which fails the next one like a lock.
-fn locks_older_than(repo: &Path, age: Duration) -> Vec<PathBuf> {
+/// What a git that died left under `repo`, last written over `age` ago by this machine's clock:
+/// its locks, a `packed-refs.new`, which fails the next pack like a lock, and an empty ref, which
+/// fails every fetch and which git never writes on purpose.
+fn left_by_dead_gits(repo: &Path, age: Duration) -> Vec<PathBuf> {
     let mut old = Vec::new();
     // Nor is one followed in place of `repo`, which could point at another repository.
     let real = std::fs::symlink_metadata(repo).is_ok_and(|m| m.is_dir());
@@ -896,11 +897,15 @@ fn locks_older_than(repo: &Path, age: Duration) -> Vec<PathBuf> {
                 continue;
             };
             let path = entry.path();
+            let empty_ref = || {
+                path.starts_with(repo.join("refs")) && entry.metadata().is_ok_and(|m| m.len() == 0)
+            };
             if kind.is_dir() {
                 dirs.push(path);
             } else if kind.is_file()
                 && (path.extension().is_some_and(|e| e == "lock")
-                    || path.file_name().is_some_and(|n| n == "packed-refs.new"))
+                    || path.file_name().is_some_and(|n| n == "packed-refs.new")
+                    || empty_ref())
                 && entry
                     .metadata()
                     .and_then(|m| m.modified())
@@ -1016,7 +1021,8 @@ impl Copies {
     /// removed first. A git that is killed leaves its lock, and every later one then fails on
     /// it. The caller holds the repository: only this daemon writes it, one git at a time, and
     /// one that runs out of time ends with all it started ([`tree_until`]). Only a git that
-    /// outlived a killed daemon could still have a lock this old; at worst a note is read later.
+    /// outlived a killed daemon could still have a lock this old. The worst seen from taking it is
+    /// an empty ref, which the next failed git clears in turn.
     fn git_past_left_locks(&self, args: &[&str]) -> Result<String, String> {
         let first = self.git(args, None);
         if first.is_ok() || self.stop.load(Ordering::SeqCst) {
@@ -1024,7 +1030,7 @@ impl Copies {
         }
         let repo = self.place.repo();
         let mut removed = false;
-        for lock in locks_older_than(&repo, self.git_limit * LEFT_LOCK_AGE) {
+        for lock in left_by_dead_gits(&repo, self.git_limit * LEFT_LOCK_AGE) {
             // Windows keeps one that a process still has open.
             if std::fs::remove_file(&lock).is_ok() {
                 removed = true;
@@ -2521,7 +2527,7 @@ pub fn end_left_to_another(
 pub fn left_lock(bundle: &Path) -> Option<String> {
     let repo = Place::of(bundle)?.repo();
     let refs = repo.join("refs");
-    let mut locks = locks_older_than(&repo, GIT_LIMIT * LEFT_LOCK_AGE).into_iter();
+    let mut locks = left_by_dead_gits(&repo, GIT_LIMIT * LEFT_LOCK_AGE).into_iter();
     let lock = locks.find(|lock| lock.starts_with(&refs))?;
     let lock = lock.strip_prefix(bundle).unwrap_or(&lock);
     Some(lock.display().to_string().replace('\\', "/"))

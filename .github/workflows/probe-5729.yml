@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        without: [nothing, removal, fallback, tree, packnew]
+        without: [nothing, removal, fallback, tree, packnew, emptyref]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     defaults:
@@ -41,6 +41,10 @@ jobs:
       - if: matrix.without == 'packnew'
         run: |
           sed -i 's/n == "packed-refs.new"/n == "none"/' crates/ouro-daemon/src/heart/copies.rs
+          git diff --exit-code && exit 1 || true
+      - if: matrix.without == 'emptyref'
+        run: |
+          sed -i 's/|| empty_ref())/|| (false \&\& empty_ref()))/' crates/ouro-daemon/src/heart/copies.rs
           git diff --exit-code && exit 1 || true
       - run: git --version && cargo test --locked -p ouro-daemon --test ouro-daemon copies::left_lock
       - if: matrix.without == 'nothing'
