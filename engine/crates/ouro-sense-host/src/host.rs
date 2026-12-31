@@ -821,6 +821,8 @@ struct Inner {
     receipt_save_failed: AtomicBool,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
+    /// When a turn last met an outage, if none has reached the model since; otherwise 0.
+    outage_at: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -1132,6 +1134,7 @@ impl Host {
                 alerts: Mutex::new(Vec::new()),
                 receipt_save_failed: AtomicBool::new(false),
                 replays: Replays::new(),
+                outage_at: AtomicU64::new(0),
             }),
         };
         host.retry_saved_receipts();
@@ -3799,6 +3802,7 @@ impl Host {
         reply: TurnReply,
         stream: Option<StreamState>,
     ) -> bool {
+        self.note_reached(&reply);
         if let Some(ended) = self.line_instead(ctx, ck, &reply, stream.as_ref()) {
             return ended;
         }

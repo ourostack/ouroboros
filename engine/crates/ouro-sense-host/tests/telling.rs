@@ -2,7 +2,7 @@
 //! out, and its next turn in that chat is told what the line said.
 
 use crate::common::*;
-use ouro_core::exec::Trust;
+use ouro_core::exec::{ManualClock, Trust};
 use ouro_sense_host::runner::{ApprovalPrompt, TurnReply};
 use ouro_sense_sdk::*;
 use serde_json::json;
@@ -192,6 +192,34 @@ fn a_pause_gets_one_line_when_the_turn_cannot_say_it() {
         let line = "Paused. I won't check in or send proactive notes until you say /resume.";
         assert_eq!(rec.texts(), [line]);
         hears_of(&rig, &client, &seen, line);
+        client.shutdown();
+    }
+}
+
+/// Nobody waits through an outage the last turn met: the line goes out and the model isn't asked.
+#[test]
+fn a_pause_during_a_known_outage_asks_no_model() {
+    for back in [true, false] {
+        let (runner, seen) = says("all quiet now");
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let rig = rig_on(clock.clone(), runner, |c| c.outage_replay.tick = None);
+        let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
+        assert!(client.wait_connected(T));
+        send(&rig, &client, OWNER_CHAT, "m1", "offline");
+        send(&rig, &client, OWNER_CHAT, "p1", "/pause");
+        assert!(rig.host.notices().is_paused().unwrap());
+        assert!(rec.texts().last().unwrap().starts_with("Paused."));
+        let asked = || (seen.lock().unwrap().iter()).any(|t| t.contains("Tell them"));
+        assert!(!asked());
+        // The agent speaks again once a turn has reached the model, or the outage is old news.
+        if back {
+            send(&rig, &client, OWNER_CHAT, "m2", "hello");
+        } else {
+            clock.advance(120_000);
+        }
+        send(&rig, &client, OWNER_CHAT, "p2", "/pause");
+        assert!(asked());
+        assert_eq!(rec.texts().last().unwrap(), "all quiet now");
         client.shutdown();
     }
 }

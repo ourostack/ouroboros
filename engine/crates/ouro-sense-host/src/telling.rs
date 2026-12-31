@@ -18,6 +18,7 @@ use ouro_arc::{InboundEvent, InboundOutcome};
 use ouro_core::telemetry::Level;
 use ouro_sense_sdk::{ContentBlock, InboundParams, OutboundKind};
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// What starts the key of a turn that tells the owner about another chat, before the notice's own.
@@ -25,6 +26,11 @@ const TELL_PREFIX: &str = "tell:";
 
 /// The longest name or reason from outside that the agent is given in what happened.
 const NAME_CHARS: usize = 120;
+
+/// How long after an outage the model counts as away when no turn has reached it since.
+// 2 min: Slugger 12-31, ouroboros#5739. The host asks again after 15 s and then 1 min, so news of
+// an outage that goes on comes sooner than this; a guess, not measured.
+const OUTAGE_KNOWN_MS: u64 = 120_000;
 
 /// The line that goes out if the turn `p` starts can't tell the owner, when it is such a turn.
 pub(super) fn line_of(p: &InboundParams) -> Option<&str> {
@@ -115,13 +121,30 @@ impl Host {
         if ctx.attempt > 1 {
             return self.after_restart(ctx, ck, line);
         }
-        // A pause is taken up before the model can be asked, and nobody waits for a sign-in to hear
-        // that it holds.
-        if self.card_waits(ck) || !self.inner.runner.is_ready() {
+        if !self.can_say(ck) {
             return self.send_line(ctx, ck, None, line);
         }
         ctx.telling = Some(line.to_string());
         self.run_message(ctx, ck, text, Some(&format!("[{fact}]")))
+    }
+
+    /// Whether a turn in the chat `ck` could tell somebody now. A pause is taken up before the model
+    /// can be asked, and nobody waits for a sign-in or through an outage to hear that it holds.
+    fn can_say(&self, ck: &str) -> bool {
+        let met = self.inner.outage_at.load(Ordering::SeqCst);
+        let down = met != 0 && self.now().saturating_sub(met) < OUTAGE_KNOWN_MS;
+        !down && !self.card_waits(ck) && self.inner.runner.is_ready()
+    }
+
+    /// Keeps whether the turn that ended with `reply` met an outage or reached the model.
+    pub(super) fn note_reached(&self, reply: &TurnReply) {
+        let met = match reply {
+            TurnReply::Failed { outage: true, .. } => self.now(),
+            // These can end a turn that never asked the model.
+            TurnReply::Silent | TurnReply::Deferred | TurnReply::RefusalUnconfirmed => return,
+            _ => 0,
+        };
+        self.inner.outage_at.store(met, Ordering::SeqCst);
     }
 
     /// Whether an approval waits in the chat `ck`. Any turn there would leave it unanswerable
@@ -153,7 +176,7 @@ impl Host {
         if ctx.attempt > 1 {
             return self.after_restart(ctx, ck, line);
         }
-        if self.card_waits(ck) || !self.inner.runner.is_ready() {
+        if !self.can_say(ck) {
             return self.send_line(ctx, ck, None, line);
         }
         let fact = ctx.job.params.content_blocks.iter().find_map(|b| match b {
