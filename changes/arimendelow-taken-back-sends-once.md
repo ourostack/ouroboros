@@ -1,0 +1,1 @@
+When one of an agent's machines gives up waiting for another to send a message, takes its request back and then stops, a later turn on a third machine that sends the same words asks about that message. Before, if the other machine had sent it after all, the person got it twice.

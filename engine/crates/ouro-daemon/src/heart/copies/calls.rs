@@ -28,7 +28,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// Calls for a machine are at `<CALLS><machine>/<id>`, answers for it at `<ANSWERS><machine>/<id>`.
 const CALLS: &str = "refs/ouro/calls/";
 const ANSWERS: &str = "refs/ouro/answers/";
-/// A withdrawn message may have arrived. Keep only its route, outside the inbox any copy reads.
+/// A withdrawn message may have arrived. Keep only its [`Call::route`], outside the inbox any copy
+/// reads.
 const UNCONFIRMED: &str = "refs/ouro/unconfirmed/";
 /// The files of a call are at `<FILES><machine>/<id>`, each named by its place among them.
 const FILES: &str = "refs/ouro/files/";
@@ -72,6 +73,9 @@ pub struct Call {
     pub session: String,
     pub trust: Trust,
     pub input: Value,
+    /// The digest of the input, in a [`Self::route`], which has no input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
     /// What its first try was sent under here.
     key: String,
     /// The occurrence asking for this text, before its session is named abroad.
@@ -90,6 +94,27 @@ impl Call {
         format!("{CALLS}{}/{}", self.to, self.id)
     }
 
+    fn route_ref(&self) -> String {
+        format!("{UNCONFIRMED}{}/{}", self.to, self.id)
+    }
+
+    /// What stays on the remote once this is taken back: enough to know the same send by, without
+    /// what it says.
+    fn route(&self) -> Self {
+        Self {
+            input: Value::Null,
+            digest: Some(digest_of(&self.input)),
+            ..self.clone()
+        }
+    }
+
+    fn asks(&self, input: &Value) -> bool {
+        match &self.digest {
+            Some(digest) => *digest == digest_of(input),
+            None => asked(&self.input) == asked(input),
+        }
+    }
+
     /// Whether a send of `input` from `session` under `key`, in the run `wake` if it is one, is
     /// this call made again.
     fn is_for(
@@ -99,7 +124,7 @@ impl Call {
         input: &Value,
         now: u64,
     ) -> Result<bool, String> {
-        let same = self.session == session && asked(&self.input) == asked(input);
+        let same = self.session == session && self.asks(input);
         if self.key == key {
             return match same {
                 true => Ok(true),
@@ -1325,6 +1350,7 @@ impl Copies {
             session: abroad(session),
             trust,
             input: input.clone(),
+            digest: None,
             key: String::new(),
             reminder: None,
             wake: None,
@@ -1636,7 +1662,7 @@ impl Copies {
         let id = call_id(session, key);
         let mut found = Vec::new();
         for (left_as, call) in left {
-            let Some(call) = call else {
+            let Some(mut call) = call else {
                 if left_as == id {
                     return Err("another machine left this already, and it can't be read".into());
                 }
@@ -1649,6 +1675,9 @@ impl Copies {
                 || !call.is_for((&call.session, wake), key, input, now)?
             {
                 continue;
+            }
+            if call.digest.take().is_some() {
+                call.input = input.clone();
             }
             // Its turn has its receipt here, so it is over and these words are new.
             let settled = (self.store.get_side_effect(&call.key)).map_err(|e| e.to_string())?;
@@ -1800,7 +1829,7 @@ impl Copies {
             };
             let waits =
                 call.from != self.place.machine && now.saturating_sub(call.left_ms) < 2 * WAIT;
-            if over && (waits || !self.take_back(&format!("{CALLS}{}/{}", call.to, call.id))) {
+            if over && (waits || !self.take_back_all(call)) {
                 none = false;
             }
         }
@@ -1900,6 +1929,7 @@ impl Copies {
             session: abroad(session),
             trust,
             input: input.clone(),
+            digest: None,
             key: key.into(),
             reminder,
             wake: self.wake_of(session),
@@ -2261,21 +2291,33 @@ impl Copies {
             self.take_back(&format!("{FILES}{}/{}", call.to, call.id));
         }
         self.take_back(&format!("{ANSWERS}{}/{}", call.from, call.id));
-        self.take_back(&call.request_ref());
-        if call.tool == For::SendMessage {
-            self.take_back(&format!("{UNCONFIRMED}{}/{}", call.to, call.id));
+        self.take_back_all(call);
+    }
+
+    /// Takes `call` and its route off the remote. Whether both are off.
+    fn take_back_all(&self, call: &Call) -> bool {
+        let (request, route) = (call.request_ref(), call.route_ref());
+        match call.tool {
+            // Together, since either alone would answer for the same words said later.
+            For::SendMessage => self.take_back_each(&[&request, &route]),
+            _ => self.take_back(&request),
         }
     }
 
     /// Takes the ref `at` off the remote. Whether it is off.
     fn take_back(&self, at: &str) -> bool {
-        let remote = &self.place.remote;
-        let gone = self
-            .calls_git(&["push", "-q", remote, &format!(":{at}")])
-            .is_ok()
-            || self
-                .calls_git(&["ls-remote", remote, at])
-                .is_ok_and(|refs| refs.is_empty());
+        self.take_back_each(&[at])
+    }
+
+    fn take_back_each(&self, refs: &[&str]) -> bool {
+        let remote = self.place.remote.as_str();
+        let off: Vec<_> = refs.iter().map(|at| format!(":{at}")).collect();
+        let mut push = vec!["push", "-q", remote];
+        push.extend(off.iter().map(String::as_str));
+        let mut list = vec!["ls-remote", remote];
+        list.extend(refs);
+        let gone = self.calls_git(&push).is_ok()
+            || self.calls_git(&list).is_ok_and(|refs| refs.is_empty());
         if !gone {
             self.calls.tidied.store(false, Ordering::SeqCst);
         }
@@ -2283,13 +2325,17 @@ impl Copies {
     }
 
     fn leave_call(&self, call: &Call) -> Result<(), String> {
-        let route = (call.tool == For::SendMessage)
-            .then(|| format!("{UNCONFIRMED}{}/{}", call.to, call.id));
-        self.leave(&call.request_ref(), call, route.as_deref())
+        let route = (call.tool == For::SendMessage).then(|| (call.route_ref(), call.route()));
+        self.leave(&call.request_ref(), call, route)
     }
 
     /// Leaves `what` on the remote, sealed, at the ref `at`.
-    fn leave(&self, at: &str, what: &impl Serialize, route: Option<&str>) -> Result<(), String> {
+    fn leave(
+        &self,
+        at: &str,
+        what: &impl Serialize,
+        route: Option<(String, Call)>,
+    ) -> Result<(), String> {
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(what, &key).ok_or("it can't be encrypted")?;
         let repo = self.calls_repo()?;
@@ -2304,14 +2350,15 @@ impl Copies {
         let to = format!("+{commit}:{at}");
         // A pause can take the request back immediately after another copy sends it.
         // Publish its non-dispatchable route in the same push, without the message.
-        if let Some(route) = route {
-            let empty = self.git_at(
+        if let Some((at, route)) = route {
+            let text = seal(&route, &key).ok_or("it can't be encrypted")?;
+            let route = self.git_at(
                 repo,
-                &["commit-tree", &tree, "-m", "unconfirmed"],
-                None,
+                &["commit-tree", &tree, "-F", "-"],
+                Some(&text),
                 &self.calls.stop,
             )?;
-            let marker = format!("+{empty}:{route}");
+            let marker = format!("+{route}:{at}");
             self.git_at(
                 repo,
                 &["push", "-q", "--atomic", &self.place.remote, &to, &marker],
@@ -2454,33 +2501,45 @@ impl Copies {
     }
 
     fn fetch_result<T: serde::de::DeserializeOwned>(&self, prefix: &str) -> Result<Vec<T>, String> {
-        let listed = self.fetch_listed(prefix, "%(contents:subject)")?;
+        let listed = self.fetch_listed(&[prefix], "%(contents:subject)")?;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         Ok(listed.lines().filter_map(|l| unseal(l, &key)).collect())
     }
 
-    /// Every call on the remote, whoever it is for, by its id. `None` is one that can't be read.
+    /// Every call on the remote, whoever it is for, by its id, and the route of each that was taken
+    /// back. `None` is one that can't be read, as an older build's route can't: it says nothing but
+    /// its id.
     fn calls_left(&self) -> Result<Vec<(String, Option<Call>)>, String> {
-        let listed = self.fetch_listed(CALLS, "%(refname) %(contents:subject)")?;
+        let listed = self.fetch_listed(&[CALLS, UNCONFIRMED], "%(refname) %(contents:subject)")?;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
-        let lines = listed.lines().filter_map(|line| line.split_once(' '));
-        Ok(lines
-            .map(|(at, sealed)| {
-                let id = at.rsplit('/').next().unwrap_or(at);
-                (id.to_string(), unseal(sealed, &key))
-            })
-            .collect())
+        let (mut calls, mut routes) = (Vec::new(), Vec::new());
+        for (at, sealed) in listed.lines().filter_map(|line| line.split_once(' ')) {
+            let id = at.rsplit('/').next().unwrap_or(at).to_string();
+            let call: Option<Call> = unseal(sealed, &key);
+            if at.starts_with(CALLS) {
+                calls.push((id, call));
+            } else {
+                routes.push((id, call));
+            }
+        }
+        routes.retain(|(id, _)| calls.iter().all(|(call, _)| call != id));
+        calls.append(&mut routes);
+        Ok(calls)
     }
 
-    /// The refs on the remote under `prefix`, a line each as `format` says. The fetch and the list
+    /// The refs on the remote under `prefixes`, a line each as `format` says. The fetch and the list
     /// share one repository, which is gone afterwards.
-    fn fetch_listed(&self, prefix: &str, format: &str) -> Result<String, String> {
+    fn fetch_listed(&self, prefixes: &[&str], format: &str) -> Result<String, String> {
         let repo = self.calls_repo()?;
         let git = |args: &[&str]| self.git_at(repo.path(), args, None, &self.calls.stop);
-        let refs = format!("+{prefix}*:{prefix}*");
-        let remote = &self.place.remote;
-        git(&["fetch", "-q", "--prune", "--no-tags", remote, &refs])?;
-        git(&["for-each-ref", &format!("--format={format}"), prefix])
+        let refs: Vec<_> = prefixes.iter().map(|p| format!("+{p}*:{p}*")).collect();
+        let mut fetch = vec!["fetch", "-q", "--prune", "--no-tags", &self.place.remote];
+        fetch.extend(refs.iter().map(String::as_str));
+        git(&fetch)?;
+        let format = format!("--format={format}");
+        let mut list = vec!["for-each-ref", &format];
+        list.extend(prefixes);
+        git(&list)
     }
 
     fn calls_git(&self, args: &[&str]) -> Result<String, String> {
@@ -2523,13 +2582,23 @@ impl Copies {
 }
 
 /// What `input` asks for. The same phone call with its first words put another way, or with none
-/// from an older machine, is still that call.
+/// from an older machine, is still that call, and so is a message whose chat is named another way.
 fn asked(input: &Value) -> Value {
     let mut asked = input.clone();
     if let Some(asked) = asked.as_object_mut() {
         asked.remove("opening");
+        if let Ok(to) = destination(input) {
+            asked.insert("sense".into(), json!(to.sense));
+            asked.insert("conversation_id".into(), json!(to.conversation_id));
+            asked.insert("in_reply_to".into(), json!(to.in_reply_to));
+        }
     }
     asked
+}
+
+fn digest_of(input: &Value) -> String {
+    let asked = ouro_sense_sdk::canonical_json(&asked(input));
+    format!("{:x}", Sha256::digest(asked.as_bytes()))
 }
 
 #[cfg(test)]
@@ -2574,6 +2643,7 @@ mod tests {
             reminder: None,
             wake: None,
             input,
+            digest: None,
             at_ms: 10,
             left_ms: 10,
         }
@@ -3140,6 +3210,46 @@ mod tests {
             assert_eq!(look(&here, "new", &call.input), Ok(None));
             assert!(look(&here, &call.key, &call.input).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn a_send_that_was_taken_back_is_known_by_its_words_and_does_not_keep_them() {
+        let call = from_studio("there");
+        assert!(!json!(call.route()).to_string().contains("synthetic"));
+        let mut spelled = call.input.clone();
+        spelled["conversation_id"] = json!("teams:test-chat");
+        spelled["in_reply_to"] = json!(" ");
+        assert!(call.route().asks(&spelled));
+        for key in [&call.key, "new"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut here = asked_by_studio(dir.path(), &[]);
+            put(&here, &call.route_ref(), &call.route());
+            let mut other = call.input.clone();
+            other["text"] = json!("something else");
+            assert_eq!(look(&here, "other", &other), Ok(None));
+            let mut same = call.clone();
+            same.from = "here".into();
+            assert_eq!(look(&here, key, &call.input), Ok(Some(same)));
+
+            // Once its turn has the receipt here, the same words are new to every machine.
+            let receipt = json!({"external_message_id": "test-id"});
+            here.store
+                .record_sent_elsewhere(&call.key, &receipt, 11)
+                .unwrap();
+            here.clock = Arc::new(ManualClock::new(2 * WAIT + 10));
+            assert!(here.take_back_finished());
+            assert_eq!(here.calls_left(), Ok(vec![]));
+        }
+
+        // An older build's route says only which machine was asked.
+        let dir = tempfile::tempdir().unwrap();
+        let here = asked_by_studio(dir.path(), &[]);
+        put(&here, &call.route_ref(), &"unconfirmed");
+        let unreadable = look(&here, &call.key, &call.input).unwrap_err();
+        assert!(unreadable.contains("can't be read"), "{unreadable}");
+        assert_eq!(look(&here, "new", &call.input), Ok(None));
+        let before = here.left_before(&call.id, false, &CancelToken::new());
+        assert_eq!(before.unwrap().unwrap().0, "there");
     }
 
     #[test]

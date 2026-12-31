@@ -6040,6 +6040,31 @@ fn a_later_turn_that_says_the_same_finds_what_a_dead_machine_had_sent() {
 
 #[cfg(unix)]
 #[test]
+fn a_later_turn_finds_what_was_sent_for_a_dead_machine_that_had_taken_its_call_back() {
+    let (w, [first, third], [teams, there]) = teams_moved_to_a_third((THEIR_CHAT, "turn-1"));
+    let left = calls_left(&w);
+    let (_, at) = left.split_once(' ').unwrap();
+    let taken_back = Command::new("git")
+        .args(["update-ref", "-d", at])
+        .current_dir(w.dir.path().join("remote.git"))
+        .status();
+    assert!(taken_back.unwrap().success());
+    let up = [&first, &third];
+    w.pass(4 * MINUTE, &up);
+    // Another chat was never told.
+    until_sent(&w, &up, saying(&third, "turn-2", "chat-bo")).unwrap();
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 1));
+    // The later turn may name the chat as its session does.
+    let same = saying(&third, "turn-3", "teams:chat-ari");
+    assert_the_first_sent_it(until_sent(&w, &up, same));
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 1));
+    // Now that it is known, the same words said again are new.
+    until_sent(&w, &up, saying(&third, "turn-4", "chat-ari")).unwrap();
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 2));
+}
+
+#[cfg(unix)]
+#[test]
 fn the_next_run_of_a_habit_or_task_sends_its_own_message() {
     for [session, before, next] in [
         ["habit:stretch", "habit:stretch:1", "habit:stretch:2"],

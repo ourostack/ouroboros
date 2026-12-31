@@ -81,6 +81,7 @@ impl Remote {
             session: abroad("cli:synthetic"),
             trust: Trust::Family,
             input: json!({"sense":"teams","conversation_id":"synthetic","text":"synthetic"}),
+            digest: None,
             key: format!("key-{n}"),
             reminder: None,
             wake: None,
