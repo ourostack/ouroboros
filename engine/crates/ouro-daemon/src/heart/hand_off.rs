@@ -1078,7 +1078,7 @@ fn step(
             let why = match status {
                 "failed" if ouro_core::turn::finished_reply(turn).is_some() => None,
                 "failed" if asks::ran_out(arc, &row.id, job.began_ms, job.asked.as_deref())? => {
-                    Some("nobody approved what it asked for in time, so that didn't run")
+                    Some("the time for a yes ran out before what it asked for could run")
                 }
                 "failed" if job.asked.is_some() => {
                     Some("it went on after they had answered, and that turn failed")
