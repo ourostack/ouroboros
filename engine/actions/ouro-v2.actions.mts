@@ -84,12 +84,12 @@ export const ouroV2Actions = defineActions("ouro", [
     id: "inspect_obligations",
     consent: "read",
     label: "View obligations",
-    description: "See the obligations Ouro is tracking.",
-    agent: "Read the obligations Ouro is tracking.",
-    when: "Use to inspect tracked obligations or find what is due.",
+    description: "See promises kept by older versions of Ouro.",
+    agent: "Read promises kept by older versions of Ouro. What people ask for now is on desk cards.",
+    when: "Use to look up what an older version of Ouro promised somebody.",
     input: {},
     output: {
-      count: { kind: "integer", label: "Obligations", description: "Number of tracked obligations.", returned: true },
+      count: { kind: "integer", label: "Obligations", description: "Number of promises kept by older versions.", returned: true },
     },
   }),
   defineAction({

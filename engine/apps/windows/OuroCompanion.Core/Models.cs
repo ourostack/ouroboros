@@ -524,7 +524,7 @@ public static class OuroActions
             ["send_message"] = new("send_message", OuroConsent.Consequential, "Send message", "Send this message to the selected conversation.", "Send after the person confirms.", "Send this message to the conversation?"),
             ["set_sense_paused"] = new("set_sense_paused", OuroConsent.Write, "Change sense activity", "Pause or resume the selected sense.", "Pause or resume one sense."),
             ["decide_checkpoint"] = new("decide_checkpoint", OuroConsent.Consequential, "Decide checkpoint", "Approve or deny a checkpoint after checking its digest.", "Record a confirmed decision for the reviewed digest.", "Apply this decision to the checkpoint with the reviewed digest?"),
-            ["inspect_obligations"] = new("inspect_obligations", OuroConsent.Read, "View obligations", "See the obligations Ouro is tracking.", "Read tracked obligations."),
+            ["inspect_obligations"] = new("inspect_obligations", OuroConsent.Read, "View obligations", "See promises kept by older versions of Ouro.", "Read promises kept by older versions of Ouro."),
             ["migrate_bundle"] = new("migrate_bundle", OuroConsent.PersonOnly, "Import v1 history", "Import this agent's Ouro v1 records into its v2 store, in place.", "The person must start the import of v1 history.", PersonOnlyHow: "Open the Ouro companion and choose Import v1 history."),
         };
 }

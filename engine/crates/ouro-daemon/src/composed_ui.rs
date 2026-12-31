@@ -69,7 +69,7 @@ pub fn companion_catalog() -> Value {
                 "consent": "read",
                 "press": "run",
                 "label": "View obligations",
-                "description": "See the obligations Ouro is tracking.",
+                "description": "See promises kept by older versions of Ouro.",
                 "input": {}
             },
             "set_sense_paused": {
