@@ -1683,6 +1683,15 @@ impl DaemonTools {
             if cancel.is_cancelled() {
                 return Err("stopped; the call goes on without you, and the voice ends it".into());
             }
+            // Whoever writes meanwhile isn't kept waiting for the call to end. An answer goes first.
+            if answer.is_none() && cancel.has_steering() {
+                return Ok(json!({
+                    "call_id": call_id,
+                    "outcome": "on",
+                    "note": "a message came for you, so read it. The call goes on by itself: stay with it again with `voice_call` {call_id}, or nobody answers what they ask",
+                })
+                .to_string());
+            }
             cancel.beat();
             let mut args = json!({"call_id": call_id});
             if let Some((Some(id), text)) = &answer {
@@ -1693,7 +1702,11 @@ impl DaemonTools {
             let done = asked.ok().and_then(|request| {
                 // A look at a time, so a stopped turn ends.
                 std::iter::repeat_with(|| host.wait_action_result(&request, PHONE_LOOK))
-                    .take_while(|_| !cancel.is_cancelled() && began.elapsed() < VOICE_CALL_WAIT)
+                    .take_while(|_| {
+                        !cancel.is_cancelled()
+                            && (answer.is_some() || !cancel.has_steering())
+                            && began.elapsed() < VOICE_CALL_WAIT
+                    })
                     .find_map(|done| done)
             });
             let Some(done) = done else {
@@ -2420,7 +2433,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "voice_call",
-                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. They hear `opening` as soon as they've said hello. If your voice can hold the call by itself, it then does, from `purpose`, and this waits until it needs you: `asks` has a `question` and what was said since the last one, and you answer with `call_id` and `answer`, quickly, because they're waiting; `over` has everything both sides said. Otherwise the call is its own session (named in the receipt), whose first turn has what was said and why you called. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
+                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. They hear `opening` as soon as they've said hello. If your voice can hold the call by itself, it then does, from `purpose`, and this waits until it needs you: `asks` has a `question` and what was said since the last one, and you answer with `call_id` and `answer`, quickly, because they're waiting; `over` has everything both sides said; `on` means a message came for you meanwhile. Otherwise the call is its own session (named in the receipt), whose first turn has what was said and why you called. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {

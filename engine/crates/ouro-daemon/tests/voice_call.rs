@@ -628,3 +628,43 @@ fn a_stopped_turn_leaves_the_call_going() {
         assert!(began.elapsed() < WAIT);
     });
 }
+
+/// Whoever writes while the agent is on the phone is read at once, and the call goes on.
+#[test]
+fn a_message_during_a_call_is_read_and_the_call_goes_on() {
+    let w = a_voice_that_talks(vec![]);
+    let place = json!({"to": "+15550142", "opening": "Hi!"});
+    let mut req = TurnRequest::new("owner", &format!("/tool voice_call {place}"));
+    req.trust = Trust::Family;
+    let cancel = CancelToken::new();
+    std::thread::scope(|scope| {
+        let turn = scope.spawn(|| {
+            let model = Arc::new(SyntheticModel);
+            w.daemon
+                .run_turn_unjournaled_arc(&req, model, cancel.clone())
+        });
+        let until = std::time::Instant::now() + WAIT;
+        while w.phone.follows.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let began = std::time::Instant::now();
+        cancel.steer("Are you there?");
+        while !turn.is_finished() && began.elapsed() < WAIT {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let read = turn.is_finished();
+        cancel.cancel();
+        assert!(read, "the message waited for the call to end");
+        assert_eq!(turn.join().unwrap().unwrap().status, "completed");
+    });
+    let path = w.root.join("state/sessions/owner.history.json");
+    let history: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut results = Vec::new();
+    tool_results(&history, &mut results);
+    let on: Value = serde_json::from_str(&results[0].1).unwrap();
+    assert_eq!(
+        (&on["outcome"], &on["call_id"]),
+        (&json!("on"), &json!("CA1"))
+    );
+    assert_eq!(w.asked().len(), 1, "it rang once");
+}

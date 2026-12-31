@@ -3300,7 +3300,7 @@ fn voice_live_is_reached_and_set_up_as_it_was_when_it_worked() {
         bridge.voice_live = true;
         bridge.talks = true;
         bridge.realtime_model = "gpt-realtime-2.1".into();
-        bridge.transcription_model = "gpt-transcribe".into();
+        bridge.transcription_model = "mai-transcribe-2".into();
     };
     // Its start-up check asks nothing of a deployment it hasn't got.
     let (_cloud, addr) = FakeCloud::start();
@@ -3334,7 +3334,7 @@ fn voice_live_is_reached_and_set_up_as_it_was_when_it_worked() {
             "audio": {
                 "input": {
                     "format": {"type": "audio/pcmu"},
-                    "transcription": {"model": "gpt-transcribe"},
+                    "transcription": {"model": "mai-transcribe-2"},
                     "turn_detection": {"type": "server_vad", "create_response": false,
                         "interrupt_response": false, "silence_duration_ms": 500},
                 },
