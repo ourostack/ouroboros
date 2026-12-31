@@ -189,11 +189,20 @@ fn every_computer_that_stopped_gets_the_line_that_ends_its_channel() {
 
         // The vault may never get one that somebody set up there by hand.
         new.says.replace(vec![json!({})]);
+        let mut last = stopped("mini", "Mini Mac");
+        last["senses"] = json!(["teams"]);
         new.copies[0]["senses"] = json!(["teams"]);
+        new.copies.as_array_mut().unwrap().insert(0, last);
         let (said, states) = new.bring(&[&TEAMS], &[]);
         assert_eq!(states, ["teams needs_you"], "{said}");
         assert!(
-            said.contains("on Desk Mac, start the agent again"),
+            said.contains("on Mini Mac, start the agent again"),
+            "{said}"
+        );
+        // Started on both, both would answer.
+        assert!(!said.contains("Desk Mac, start"), "{said}");
+        assert!(
+            said.contains("on Mini Mac and on Desk Mac, paste"),
             "{said}"
         );
         let line = "bot.ouro.v2.ada.teams.plist`. Then run `ouro connect teams --agent ada` here";

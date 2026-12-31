@@ -516,18 +516,19 @@ impl Connect<'_> {
         let Some(record) = record else {
             let by_hand = self.command();
             let old = self.stopped_on(None);
-            let fix = if old.is_empty() {
+            let fix = if let Some(last) = old.first() {
+                // Started on one only, since each would answer. The line deletes what the vault's copy is made from, so it comes second.
                 format!(
-                    "run `{by_hand}` here, or run `ouro update` on the computer that had it, wait two minutes, and run `{again}` here again"
-                )
-            } else {
-                // The line deletes what the vault's copy is made from, so it comes second.
-                format!(
-                    "on {}, start the agent again with `ouro-v2 up --agent {}`, run `ouro update`, wait two minutes, and run `{again}` here again. Or set it up here by hand: paste this in Terminal there, or both could answer the same person once `{}` runs there again: `{}`. Then run `{by_hand}` here",
-                    old.join(" and on "),
+                    "on {}, start the agent again with `ouro-v2 up --agent {}`, run `ouro update`, wait two minutes, and run `{again}` here again. Or set it up here by hand: on {}, paste this in Terminal, or both could answer the same person once `{}` runs there again: `{}`. Then run `{by_hand}` here",
+                    last,
                     agent_word(self.bundle),
+                    old.join(" and on "),
                     self.agent,
                     self.unload()
+                )
+            } else {
+                format!(
+                    "run `{by_hand}` here, or run `ouro update` on the computer that had it, wait two minutes, and run `{again}` here again"
                 )
             };
             let problem = "the agent's vault doesn't have it yet";
