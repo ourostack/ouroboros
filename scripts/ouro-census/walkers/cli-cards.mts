@@ -15,9 +15,10 @@
 // A declaration that names no walked door is stale, a census error. The declaration of an alias (`down` for `stop`)
 // needs no card: the door's card lists the alias instead (cards.mts checks that).
 import { createRequire } from "node:module";
-import { join, relative, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { Door, DoorCard } from "../types.mts";
 import { literalsOutsideCards } from "./literals.mts";
+import { repoPath } from "./source-files.mts";
 import type { Sources } from "./ts-argv.mts";
 
 export interface CliDeclaration {
@@ -118,7 +119,7 @@ export function applyCards(doors: Door[], cards: LoadedCards, raises: Raises, sp
 export function serverErrorsCheck(doors: readonly Door[], cards: LoadedCards, raises: Raises, root: string): string[] {
   if (!doors.some((d) => d.card)) return [];
   const list = Array.isArray(cards.serverErrors) ? (cards.serverErrors as { code?: unknown }[]) : [];
-  const module = relative(root, resolve(root, cards.module));
+  const module = repoPath(root, resolve(root, cards.module));
   if (!list.some((c) => c?.code === "unknown-door")) return [`${module}: the CLI declares cards but exports no serverErrors with an unknown-door card, the answer to an unknown command.`];
   if (!doors.some((d) => raises.has(d.file, "unknown-door"))) return [`${module}: the CLI declares cards but unknown-door is never raised in its handler files.`];
   return [];
