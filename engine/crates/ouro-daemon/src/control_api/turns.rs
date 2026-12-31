@@ -76,16 +76,8 @@ impl ApiTurns {
         (held.is_some(), runs.len() - usize::from(held.is_some()))
     }
 
-    fn running(&self) -> Vec<Arc<Running>> {
+    pub(super) fn running(&self) -> Vec<Arc<Running>> {
         lock(&self.running).clone()
-    }
-
-    /// The conversation of each turn listed.
-    pub(super) fn sessions(&self) -> Vec<String> {
-        self.running()
-            .iter()
-            .map(|run| run.session.clone())
-            .collect()
     }
 
     #[cfg(test)]

@@ -385,11 +385,15 @@ where
     }
 
     fn check_stop(&self, sign_ins: &SignIns, cancel: &CancelToken) -> Result<(), ModelError> {
-        if sign_ins.stopping.is_cancelled() || self.leaves(sign_ins) {
+        if sign_ins.stopping.is_cancelled() {
             return Err(self.leave("the daemon is stopping"));
         }
+        // One that somebody stopped is over, and must not come back in the next daemon.
         if cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
+        }
+        if self.leaves(sign_ins) {
+            return Err(self.leave("the daemon is about to restart"));
         }
         Ok(())
     }

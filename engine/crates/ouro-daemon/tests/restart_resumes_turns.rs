@@ -414,6 +414,11 @@ fn daemon_that_lets_go() {
     if line.trim().is_empty() {
         return;
     }
+    // A failed check must end it: a call that never returns would keep it for ever.
+    std::panic::set_hook(Box::new(|why| {
+        eprintln!("{why}");
+        std::process::exit(101);
+    }));
     let root = Path::new(line.trim());
     let tool = GatedNote::new(root);
     let gate = Arc::clone(&tool.1);
@@ -480,7 +485,7 @@ fn a_daemon_that_lets_go_finishes_steps_and_the_next_one_goes_on_from_them() {
     // One more request for each that had called, and two for the one that hadn't begun.
     assert_eq!(model.1.lock().unwrap().len(), 4);
     let told = |session| store.session_history_blob(session).unwrap().unwrap();
-    let whole = "Nothing was cut off";
+    let whole = "cut nothing off";
     let cut = "You were cut off";
     assert!(told("desk").contains(whole) && !told("desk").contains(cut));
     assert!(told("kitchen").contains(cut) && !told("kitchen").contains(whole));
@@ -497,6 +502,11 @@ fn daemon_that_lets_go_of_a_chat() {
     if line.trim().is_empty() {
         return;
     }
+    // A failed check must end it: a call that never returns would keep it for ever.
+    std::panic::set_hook(Box::new(|why| {
+        eprintln!("{why}");
+        std::process::exit(101);
+    }));
     let root = Path::new(line.trim());
     let tool = GatedNote::new(root);
     let gate = Arc::clone(&tool.1);

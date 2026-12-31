@@ -80,12 +80,16 @@ fn let_go(bundle: &Path) {
 
 /// The line `restart.log` gets on what [`let_go`] was good for; none when no turn ran.
 fn steps_ended(answer: &serde_json::Value) -> Option<String> {
-    let ran = answer["ran"].as_u64().filter(|ran| *ran > 0)?;
     let still = answer["still"].as_u64()?;
+    // A turn may have started after the first count.
+    let ran = answer["ran"].as_u64()?.max(still);
     let seconds = answer["waited_ms"].as_u64()?.div_ceil(1000);
-    Some(format!(
-        "Of {ran} running turns, {still} were still in a step after {seconds} s and are cut off; the others lost nothing."
-    ))
+    (ran > 0).then(|| {
+        format!(
+            "Of {ran} running turns, {} finished their step first, and {still} were still in one after {seconds} s and are cut off.",
+            ran - still
+        )
+    })
 }
 
 /// Stops every daemon of `bundle` that outlived its LaunchAgent's `bootout`: someone ran them by
@@ -454,10 +458,15 @@ impl Restart<'_> {
         // while it downloads; with none answering, nobody should wait for that.
         if (self.started)() > 0 {
             (self.prepare)();
+            // Another one may have come up while that was fetched, and has nothing to let go for.
+            let before = (self.started)();
+            if before > old {
+                return Ok(service.target());
+            }
             (self.let_go)();
-            // This took a while, on a Mac that slept perhaps very long. A daemon that nobody
-            // stopped has then ended by itself, and launchd has started this build already.
-            if (self.started)() > old {
+            // It ended by itself, as when this process was held up for long, and launchd has
+            // started the next one: stopping that would cut off the turns it goes on with.
+            if (self.started)() > before {
                 return Ok(service.target());
             }
         }
@@ -526,7 +535,10 @@ impl Restart<'_> {
         }
         let agent = self.agent;
         if turns != Some(0) {
-            return self.cuts_off_turns();
+            return self.goes_on(&format!(
+                "Each turn it is running, yours too if this is one, gets up to {} seconds to finish the step it is in, and the new daemon goes on with each from its last saved step.",
+                STEPS_END.as_secs()
+            ));
         }
         if wait(self.comes_back, self.pause, || (self.started)() > old) {
             let summary = format!("Restarted the daemon for `{agent}`; the new one is answering.");
@@ -540,12 +552,9 @@ impl Restart<'_> {
         self.outcome(OutcomeState::Uncertain, summary)
     }
 
-    /// What a restart answers when a turn it cuts off may be the caller's own.
-    fn cuts_off_turns(&self) -> ExecResult {
-        let summary = format!(
-            "The daemon for `{}` is restarting. That cuts off the turns it is running, yours too if this is one, and the new daemon goes on with each from its last saved step.",
-            self.agent
-        );
+    /// What a restart answers when a turn it replaces may be the caller's own.
+    fn goes_on(&self, turns: &str) -> ExecResult {
+        let summary = format!("The daemon for `{}` is restarting. {turns}", self.agent);
         self.outcome(OutcomeState::Queued, summary)
     }
 
@@ -574,7 +583,7 @@ impl Restart<'_> {
         }
         if turns != Some(0) {
             return match (self.apart)() {
-                Ok(()) => self.cuts_off_turns(),
+                Ok(()) => self.goes_on("That cuts off the turns it is running, yours too if this is one, and the new daemon goes on with each from its last saved step."),
                 Err(problem) => left(&problem, format!("from a terminal: {again}")),
             };
         }
@@ -1014,7 +1023,9 @@ mod tests {
             |ran, still| steps_ended(&json!({"ran": ran, "still": still, "waited_ms": 4100}));
         assert_eq!(said(0, 0), None);
         let line = said(25, 3).unwrap();
-        assert!(line.starts_with("Of 25 running turns, 3 were still in a step after 5 s"));
+        assert!(
+            line.starts_with("Of 25 running turns, 22 finished their step first, and 3 were still")
+        );
         // The line that says how the restart went comes after it.
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("state")).unwrap();

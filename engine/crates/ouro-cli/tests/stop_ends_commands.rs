@@ -520,9 +520,19 @@ fn a_daemon_that_let_go_ends_by_itself_and_the_next_one_repeats_no_command() {
     wait_for("the command runs", || {
         root.join("runs").exists().then_some(())
     });
-    let letting = std::thread::spawn(move || {
-        let body = json!({"within_ms": 60_000, "ends_in_ms": 3_000});
-        client.post("/v1/actions/let_go", &body).unwrap()
+    let letting = std::thread::spawn({
+        let client = client.clone();
+        move || {
+            let body = json!({"within_ms": 60_000, "ends_in_ms": 2_000});
+            client.post("/v1/actions/let_go", &body).unwrap()
+        }
+    });
+    // Once it has let go, it answers no new message any more.
+    wait_for("it lets go", || {
+        let late = client
+            .post_message("late", &json!({"message": "hello"}))
+            .unwrap();
+        (late["status"] == "in_progress").then_some(())
     });
     std::fs::write(root.join("go"), "").unwrap();
     let (_, said) = letting.join().unwrap();

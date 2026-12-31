@@ -1102,6 +1102,22 @@ impl Drop for OwnTurnListing<'_> {
 
 type PluginFetcher = Arc<dyn Fn(&Path, &[String]) -> std::result::Result<(), String> + Send + Sync>;
 
+/// Counts a turn until it is settled, however it ends.
+struct Unsettled<'a>(&'a AtomicUsize);
+
+impl<'a> Unsettled<'a> {
+    fn one_more(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Unsettled<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct Daemon {
     /// The bundle versions the daemon has run on, oldest first; [`Daemon::bundle`] is the
     /// newest.
@@ -1171,6 +1187,9 @@ pub struct Daemon {
     stopping: CancelToken,
     /// Cancelled once the daemon is about to be replaced ([`Self::let_turns_go`]).
     leaving: CancelToken,
+    /// How many turns of its own (not the sense host's) the daemon has claimed and not yet settled
+    /// in the journal. A turn's listing ends before that.
+    unsettled: AtomicUsize,
     /// How often each sense was restarted for being silent, when it last was, and whether the agent
     /// was told.
     silent_restarts: Mutex<HashMap<String, (u32, u64, bool)>>,
@@ -2658,6 +2677,7 @@ impl Daemon {
             foreground: None,
             stopping: CancelToken::new(),
             leaving: CancelToken::new(),
+            unsettled: AtomicUsize::new(0),
             silent_restarts: Mutex::default(),
             logs_providers: AtomicBool::new(false),
             in_doubt: Mutex::default(),
@@ -4484,6 +4504,12 @@ impl Daemon {
     /// step. Sub-agents and approved calls run on, since nothing could go on with those.
     pub(crate) fn let_turns_go(&self) {
         self.leaving.cancel();
+    }
+
+    /// How many turns this process runs or hasn't settled yet, the sense host's among them.
+    pub(crate) fn turns_unsettled(&self, sense_host: Option<&Host>) -> usize {
+        let chats = sense_host.map_or(0, |host| host.active_turns_snapshot().len());
+        self.unsettled.load(Ordering::SeqCst) + chats
     }
 
     /// Whether [`Self::interrupted_turns`] left turns whose process may still live.
@@ -6842,6 +6868,7 @@ impl Daemon {
         #[cfg(windows)]
         self.admit_foreground(&req.session, None)?;
         let arc = &shared.arc;
+        let _unsettled = Unsettled::one_more(&self.unsettled);
         let now = self.clock.now_ms();
         let key = req
             .inbound_key

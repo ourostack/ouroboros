@@ -32,7 +32,7 @@ use ouro_sense_sdk::polled::PolledStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -364,7 +364,7 @@ struct ServerState {
     /// The turns the Control API runs, so `POST /v1/turns/{session}/cancel` can stop them.
     turns: ApiTurns,
     /// When this daemon ends by itself, once it has let its turns go ([`let_go`]).
-    ends_at: OnceLock<Instant>,
+    ends_at: Mutex<Option<Instant>>,
 }
 
 impl ServerState {
@@ -478,7 +478,7 @@ impl ControlServer {
             write_descriptor: config.write_descriptor,
             scheduler: Mutex::new(None),
             turns: ApiTurns::default(),
-            ends_at: OnceLock::new(),
+            ends_at: Mutex::default(),
         });
 
         // Notes a grant, so a build that loses it can tell.
@@ -597,7 +597,7 @@ impl ControlServer {
     /// Whether this daemon let its turns go for a restart that then never stopped it. It takes no
     /// work any more, so whoever runs it should end it, for launchd to start the next one.
     pub fn is_left_over(&self) -> bool {
-        (self.state.ends_at.get()).is_some_and(|at| Instant::now() >= *at)
+        lock(&self.state.ends_at).is_some_and(|at| Instant::now() >= at)
     }
 
     pub fn client(&self) -> ControlClient {
@@ -1613,10 +1613,11 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                 let tested = state.daemon.test_second_sign_in();
                 return HttpResp::json(200, "OK", &json!({"action": action, "tested": tested}));
             }
-            if action == "let_go" {
+            // Elsewhere nothing would end a daemon that was asked and then left running.
+            if action == "let_go" && cfg!(unix) {
                 let ms = |name: &str| body[name].as_u64().map(Duration::from_millis);
                 let within = ms("within_ms").unwrap_or_default();
-                let ends_in = ms("ends_in_ms").unwrap_or(within + LEFT_OVER_AFTER);
+                let ends_in = ms("ends_in_ms").unwrap_or(LEFT_OVER_AFTER);
                 return HttpResp::json(200, "OK", &let_go(state, within, ends_in));
             }
             if action == "restart" {
@@ -1714,20 +1715,16 @@ const LEFT_OVER_AFTER: Duration = Duration::from_secs(30);
 /// `POST /v1/actions/let_go`, which `ouro-v2 restart` calls just before it stops this daemon: every
 /// turn leaves at the end of the step it is in, saved, and the next daemon goes on with it. Answers
 /// once none runs or `within` is over, with how many ran and how many are still in a step, which
-/// the stop then cuts off. It can't be taken back, so a daemon nobody stops ends by itself
-/// `ends_in` after it was asked ([`ControlServer::is_left_over`]).
+/// the stop then cuts off. It can't be taken back, so a daemon nobody stops within `ends_in` of the
+/// answer ends by itself ([`ControlServer::is_left_over`]).
 fn let_go(state: &ServerState, within: Duration, ends_in: Duration) -> Value {
     let asked = Instant::now();
     let running = || {
-        let listed = state.daemon.active_turns(state.sense_host.as_ref());
-        let sessions = listed.into_iter().map(|turn| turn.session_id);
-        sessions
-            .chain(state.turns.sessions())
-            .collect::<BTreeSet<_>>()
-            .len()
+        let chats = state.daemon.turns_unsettled(state.sense_host.as_ref());
+        // An approved call that goes on by itself is listed only here.
+        chats.max(state.turns.running().len())
     };
     let ran = running();
-    let _ = state.ends_at.set(asked + ends_in);
     // What falls due now is the next daemon's.
     if let Some(scheduler) = &*lock(&state.scheduler) {
         scheduler.ask_to_stop();
@@ -1740,6 +1737,7 @@ fn let_go(state: &ServerState, within: Duration, ends_in: Duration) -> Value {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    *lock(&state.ends_at) = Some(Instant::now() + ends_in);
     let waited_ms = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
     state.daemon.telemetry_sink().emit(
         TelemetryEvent::new(
