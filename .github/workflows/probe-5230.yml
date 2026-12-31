@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tag: [v2-2.0.50]
+        tag: [v2-2.0.55, v2-2.0.67]
     steps:
       - uses: actions/checkout@v6
       - env:
