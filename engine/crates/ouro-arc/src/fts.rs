@@ -354,9 +354,10 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     if max_chars <= 3 {
         return text.chars().take(max_chars).collect();
     }
-    let mut out: String = text.chars().take(max_chars - 3).collect();
-    out.push_str("...");
-    out
+    format!(
+        "{}...",
+        ouro_core::redact::cut_before_key(text, max_chars - 3)
+    )
 }
 
 fn file_mtime_ms(path: &Path) -> Option<u64> {

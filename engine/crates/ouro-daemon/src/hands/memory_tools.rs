@@ -233,17 +233,29 @@ impl MemoryTools {
     }
 
     fn redacted_json(&self, payload: &Value) -> String {
-        let scrubbed = self.redactor.redact_value(payload);
+        let mut scrubbed = self.redactor.redact_value(payload);
+        if scrubbed.to_string().contains(ouro_core::redact::LINK_KEY) {
+            scrubbed["hidden"] = json!(crate::recent_exchange::WHOLE_LINK_IN_RECORD);
+        }
         self.redactor.redact(&scrubbed.to_string())
     }
 
-    fn hit_json(&self, hit: &MemoryHit) -> Value {
+    fn hit_json(&self, hit: &MemoryHit, session: &str) -> Value {
         let mut obj = Map::new();
         obj.insert("cite".into(), json!(cite(hit)));
         obj.insert("kind".into(), json!(hit.kind));
+        // Bundle notes are the agent's own; other records may quote another chat.
+        let own = [ouro_arc::KIND_DIARY, ouro_arc::KIND_NOTES, ouro_arc::KIND_FRIENDS]
+            .contains(&hit.kind.as_str())
+            || PROMISE_KINDS.contains(&hit.kind.as_str())
+                && hit.source.record.as_ref().is_some_and(|body| reads_whole(body, session));
+        let shown = |text: &str| match own {
+            true => self.redactor.redact(text),
+            false => self.redactor.redact_elsewhere(text),
+        };
         obj.insert("id".into(), json!(self.redactor.redact(&hit.id)));
-        obj.insert("title".into(), json!(self.redactor.redact(&hit.title)));
-        obj.insert("snippet".into(), json!(self.redactor.redact(&hit.snippet)));
+        obj.insert("title".into(), json!(shown(&hit.title)));
+        obj.insert("snippet".into(), json!(shown(&hit.snippet)));
         if hit.updated_at_ms > 0 {
             obj.insert("when".into(), json!(day_from_ms(hit.updated_at_ms)));
         }
@@ -397,7 +409,7 @@ impl MemoryTools {
         }
 
         let show = |hit: &MemoryHit| {
-            let mut shown = self.hit_json(hit);
+            let mut shown = self.hit_json(hit, ctx.starting_session());
             let Some(line) = kept.get(&hit.id).filter(|_| hit.kind == KIND_KEPT_WORDS) else {
                 return shown;
             };
@@ -409,7 +421,12 @@ impl MemoryTools {
                 ("session", "session"),
                 ("message_id", "messageId"),
             ] {
-                shown[name] = line[field].clone();
+                shown[name] = match field {
+                    "words" if line["session"] != ctx.starting_session() => {
+                        ouro_core::redact::hide_link_keys_in(&line[field])
+                    }
+                    _ => line[field].clone(),
+                };
             }
             if only_chat.is_some()
                 && let Some(shown) = shown.as_object_mut()
@@ -577,6 +594,24 @@ impl MemoryTools {
             "record": body,
         })))
     }
+}
+
+fn reads_whole(body: &Value, session: &str) -> bool {
+    let made_here = body["origin"]["key"].as_str().is_some_and(|by| {
+        by.strip_prefix(session).is_some_and(|rest| {
+            let rest = rest.strip_prefix(ouro_core::waiting::BESIDE).unwrap_or(rest);
+            rest.is_empty() || rest.starts_with("/sub-")
+        })
+    });
+    let mut since = body.clone();
+    if let Some(record) = since.as_object_mut() {
+        record.remove("content");
+        record.remove("words");
+    }
+    for step in since.get_mut("steps").and_then(Value::as_array_mut).into_iter().flatten() {
+        *step = step["done"].clone();
+    }
+    made_here && ouro_core::redact::hide_link_keys_in(&since) == since
 }
 
 impl ToolExecutor for MemoryTools {

@@ -1028,7 +1028,7 @@ fn obligations_show_gives_one_promise_whole() {
             .unwrap();
     };
 
-    // Made up: it opens nothing. Any session can run the command, so the key is hidden.
+    // Made up: it opens nothing. A list hides its key, and `--show` with the id reads it whole.
     let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
     put(
         "obligations",
@@ -1036,11 +1036,24 @@ fn obligations_show_gives_one_promise_whole() {
                "createdAt": "2026-12-02T09:00:00Z"}),
     );
     let (out, v) = show("plan-link");
-    assert!(!out.stdout.contains(link), "{v}");
-    assert_eq!(
-        v["data"]["promise"],
-        "Update https://plans.example/s/[REDACTED:link-key]"
-    );
+    assert_eq!(out.exit, EXIT_DONE);
+    assert_eq!(v["data"]["promise"], format!("Update {link}"));
+    let text = call(&["obligations", "--show", "plan-link", "--bundle", b]).stdout;
+    assert!(text.contains(link), "{text}");
+    for args in [
+        &["obligations", "--bundle", b][..],
+        &["obligations", "--status", "all", "--bundle", b],
+        &["memory", "search", "update", "--bundle", b],
+    ] {
+        let (_, v) = call_json(args);
+        let how = v["data"]["hidden"].as_str().unwrap_or_default();
+        assert!(how.contains("ouro-v2 obligations --show"), "{args:?}: {v}");
+        for text in [v.to_string(), call(args).stdout] {
+            assert!(text.contains("/s/[REDACTED:link-key]"), "{args:?}: {text}");
+            assert!(text.contains(how), "{args:?}: {text}");
+            assert!(!text.contains("q7Zt0VbX3nLr"), "{args:?}: {text}");
+        }
+    }
 
     // The list leads to it, and it leads to the conversation it was made in.
     let (_, v) = call_json(&["obligations", "--friend", "jordan", "--bundle", b]);

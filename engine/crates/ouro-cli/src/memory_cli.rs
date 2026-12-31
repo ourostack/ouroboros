@@ -321,7 +321,7 @@ fn matching_messages(
         .iter()
         .filter(|m| sent_or_received(m) && message_excerpt(&m.text, query).is_some())
         // Redacted before it is cut, since a secret cut in two no longer looks like one.
-        .filter_map(|m| Some((m, message_excerpt(&redactor.redact(&m.text), query)?)))
+        .filter_map(|m| Some((m, message_excerpt(&redactor.redact_elsewhere(&m.text), query)?)))
         .take(limit + 1)
         .collect();
     let more = found.len() > limit;
@@ -371,6 +371,15 @@ fn message_lines(message: &Value) -> [String; 3] {
         format!("      {}", one_line(said("excerpt"))),
         format!("      whole: {}", said("whole")),
     ]
+}
+
+/// Says in `data` and `lines` how to read a link whole, when `data` hides one's key.
+fn say_whole_link(data: &mut Value, lines: &mut Vec<String>) {
+    if data.to_string().contains(ouro_core::redact::LINK_KEY) {
+        let how = ouro_daemon::recent_exchange::WHOLE_LINK_IN_RECORD;
+        data["hidden"] = json!(how);
+        lines.push(how.to_string());
+    }
 }
 
 /// `ouro-v2 memory search <query...> [--kind <kind>] [--limit N]`.
@@ -496,6 +505,7 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         }
         lines.push(format!("Searched {WORDS_ONLY}."));
     }
+    say_whole_link(&mut reply, &mut lines);
     let mut out = OutcomeBuilder::done("memory search", &summary);
     out.target = Some(agent_ref(agent));
     out.postcondition = Postcondition {
@@ -718,9 +728,8 @@ fn show_promise(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
         .map(|lanes| lanes.into_iter().flatten().map(|r| r.id).collect());
     let shown = match memory_tools(daemon, store).promise(&id) {
         // Before anything is clipped: a secret cut short no longer looks like one.
-        Ok(shown) => {
-            shown.map(|shown| ouro_core::redact::hide_link_keys_in(&redactor.redact_value(&shown)))
-        }
+        // Asked for by its id, so its links are whole, as a message's are in `sessions --message`.
+        Ok(shown) => shown.map(|shown| redactor.redact_value(&shown)),
         Err(problem) => {
             return finish(store_failure("obligations", problem, daemon), "", &redactor);
         }
@@ -918,7 +927,7 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         holds: Some(true),
         how: "listed the outward and inner obligations in state/ouro.db newest first, each open or closed as its record says and linked to friends as the agent links them".into(),
     };
-    out.data = Some(json!({
+    let mut data = json!({
         "status": status,
         "friend_query": friend,
         "friend": resolved,
@@ -928,7 +937,9 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         "more": more,
         "db_present": true,
         "obligations": &promises,
-    }));
+    });
+    say_whole_link(&mut data, &mut lines);
+    out.data = Some(data);
     out.next = Vec::new();
     if more && limit < OBLIGATIONS_MAX_LIMIT {
         out.next.push(next_step(

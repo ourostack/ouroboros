@@ -37,11 +37,22 @@ pub(crate) const WHOLE_LINK: &str = "Where a link reads [REDACTED:link-key], its
     `hand_off` has a job run it and tell you.";
 
 /// [`WHOLE_LINK`] for a list that holds more than messages.
-pub(crate) const WHOLE_LINK_IN_RECORD: &str = "Where a link reads [REDACTED:link-key], its key \
+pub const WHOLE_LINK_IN_RECORD: &str = "Where a link reads [REDACTED:link-key], its key \
     lets anyone in. To read it whole: for a message, run `ouro-v2 sessions --message <id>`, or \
-    `hand_off` has a job run it if this turn has no `shell`; for a scheduled task, \
+    `hand_off` has a job run it if this turn has no `shell`; for a promise, run \
+    `ouro-v2 obligations --show <id>` the same way; for a scheduled task, \
     `list_scheduled_tasks` with its `id`; for anything else, find the message it came from with \
     `peek_session`.";
+
+/// `records` as a session that didn't write them reads them: the keys in links are hidden, and
+/// when one is, `hidden` says how to read it whole.
+pub fn records_elsewhere(records: &serde_json::Value) -> serde_json::Value {
+    let mut shown = ouro_core::redact::hide_link_keys_in(records);
+    if shown != *records {
+        shown["hidden"] = serde_json::json!(WHOLE_LINK_IN_RECORD);
+    }
+    shown
+}
 
 /// A one-to-one chat is a conversation when each side said at least this much within
 /// [`LIVE_WINDOW_MS`]; fewer is a question and its answer.
