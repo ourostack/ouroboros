@@ -10,9 +10,9 @@ use crate::ax::{AxRef, OutcomeBuilder, Postcondition, TOOL_NAME, next_step};
 use crate::backup_cli::reply;
 use crate::memory_cli::shell_word;
 use crate::{
-    AgentResolveError, ExecResult, Parsed, Usage, absolute, agent_folders, arg, env_agent_home,
-    execute, failure, flag, has, ouro_update, parse, resolve_agent_bundle, shortest_name,
-    user_home_dir,
+    AgentResolveError, ExecResult, Parsed, Reached, SOON, Usage, absolute, agent_folders, arg,
+    env_agent_home, execute, failure, flag, has, ouro_update, parse, resolve_agent_bundle,
+    shortest_name, user_home_dir,
 };
 use ouro_daemon::control_api::{ControlClient, read_descriptor};
 use ouro_daemon::heart::copies;
@@ -139,17 +139,21 @@ fn origin_of(bundle: &Path) -> Option<String> {
     Some(url.trim().to_string())
 }
 
-/// Every agent on this computer, wherever a command looks for one.
-fn all_here() -> Vec<PathBuf> {
+/// Every agent folder on this computer, wherever a command looks for one, and whether commands
+/// take it for an agent. They don't once somebody set it aside under another name.
+fn all_here() -> Vec<(PathBuf, bool)> {
     let (agent_home, user_home) = (env_agent_home(), user_home_dir());
     let mut folders = agent_folders(None, user_home.as_deref());
     folders.extend(agent_folders(agent_home.as_deref(), None));
     let inside = folders.iter().filter_map(|folder| folder.read_dir().ok());
-    let inside = inside.flatten().flatten().map(|entry| entry.path());
-    // As every command does, so that a folder somebody set aside is no agent.
-    let inside = inside.filter(|folder| folder.extension().is_some_and(|e| e == "ouro"));
-    let mut all: Vec<PathBuf> = agent_home.into_iter().chain(inside).collect();
-    all.retain(|bundle| bundle.join("agent.json").is_file());
+    let inside = inside.flatten().flatten().map(|entry| {
+        let folder = entry.path();
+        let named = folder.extension().is_some_and(|e| e == "ouro");
+        (folder, named)
+    });
+    let home = agent_home.into_iter().map(|home| (home, true));
+    let mut all: Vec<(PathBuf, bool)> = home.chain(inside).collect();
+    all.retain(|(bundle, _)| bundle.join("agent.json").is_file());
     all.sort();
     all
 }
@@ -363,7 +367,28 @@ impl Coming {
         let same = |bundle: &PathBuf| {
             *bundle != self.bundle && origin_of(bundle).is_some_and(|url| plain(&url) == ours)
         };
-        let Some(there) = all_here().into_iter().find(same) else {
+        let (agents, aside): (Vec<_>, Vec<_>) =
+            all_here().into_iter().partition(|(_, named)| *named);
+        // Its daemon outlives the new name, and this computer's copies don't hear of each other.
+        let runs = |(folder, _): &(PathBuf, bool)| {
+            same(folder) && !matches!(Reached::look(folder, SOON), Reached::Gone)
+        };
+        if let Some((folder, _)) = aside.into_iter().find(runs) {
+            return refuse(
+                "already_here",
+                format!(
+                    "the agent from {} still runs from {}, a folder somebody renamed, and a second copy here would answer everyone twice",
+                    self.shown,
+                    folder.display()
+                ),
+                format!(
+                    "give that folder its old name back, which ends in `.ouro`, run `{TOOL_NAME} down --agent` with that name, and rename it again; then {}",
+                    self.once_more()
+                ),
+            );
+        }
+        let mut agents = agents.into_iter().map(|(bundle, _)| bundle);
+        let Some(there) = agents.find(same) else {
             return Ok(());
         };
         let file = there.file_name().unwrap_or_default().to_string_lossy();
@@ -425,7 +450,8 @@ impl Coming {
         if self.stopped_there || syncs(pushed) {
             return Ok(());
         }
-        let job = label_for(&self.name);
+        // Not `self.name`: a first backup's remote is named after no agent.
+        let job = label_for("NAME");
         refuse(
             "sync_off_there",
             format!(
@@ -433,10 +459,9 @@ impl Coming {
                 self.name, self.shown
             ),
             format!(
-                "on the computer that runs it, set `sync.enabled` to true in its agent.json and restart it, and a few minutes later {}. If its folder there has no git remote called `origin`, as when only its first backup was made, its sync can't reach {}: stop it there for good (`{TOOL_NAME} down --agent {}` and, on a Mac, `rm -f ~/Library/LaunchAgents/{job}.plist ~/Library/LaunchAgents/{job}.minder.plist`, or it starts again at the next login); it then goes on here from what {} holds. Once no other computer runs it, {}",
+                "on the computer that runs it, set `sync.enabled` to true in its agent.json and restart it, and a few minutes later {}. If its folder there has no git remote called `origin`, as when only its first backup was made, its sync can't reach {}, so stop it there for good, with the agent's name there (its folder's name without `.ouro`) for NAME: run `{TOOL_NAME} down --agent NAME` and then, or it starts again at the next login, on a Mac `rm -f ~/Library/LaunchAgents/{job}.plist ~/Library/LaunchAgents/{job}.minder.plist`, or on Linux `systemctl --user disable ouro-v2-daemon-NAME.service ouro-v2-minder-NAME.timer`. It then goes on here from what {} holds. Once no other computer runs it, {}",
                 self.once_more(),
                 self.shown,
-                shell_word(&self.name),
                 self.shown,
                 self.vouched()
             ),

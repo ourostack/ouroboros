@@ -693,8 +693,11 @@ fn a_clone_never_makes_two_that_answer_and_takes_a_new_sign_in() {
     let fix = said["error"]["fix"].as_str().unwrap();
     assert!(fix.contains(" --stopped-there`"), "{fix}");
     // An agent known only from its first backup never syncs, so it has to stop for good there.
+    // Its remote is named after no agent, so no name here is the one it has there.
     assert!(fix.contains("no git remote called `origin`"), "{fix}");
-    assert!(fix.contains("bot.ouro.v2.ada.minder.plist"), "{fix}");
+    assert!(fix.contains("down --agent NAME`"), "{fix}");
+    assert!(fix.contains("bot.ouro.v2.NAME.minder.plist"), "{fix}");
+    assert!(fix.contains("disable ouro-v2-daemon-NAME.service"), "{fix}");
     assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 0);
 
     // A vault never opens for an agent kept elsewhere.
@@ -730,6 +733,20 @@ fn a_clone_never_makes_two_that_answer_and_takes_a_new_sign_in() {
     // A folder somebody set aside is no agent, so it doesn't stand in the way.
     let aside = kept.join("ada.ouro.old");
     std::fs::rename(kept.join("ada.ouro"), &aside).unwrap();
+    // Unless its daemon still runs, which a new name doesn't stop.
+    let daemon = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = daemon.local_addr().unwrap().to_string();
+    let runs = json!({"pid": std::process::id(), "token": "t", "agent": "ada", "addr": addr,
+        "started_at_ms": 1});
+    let state = aside.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("daemon.json"), runs.to_string()).unwrap();
+    let (_, said) = clone_to(&home, &[remote, "--stopped-there"]);
+    assert_eq!(code(&said), "already_here", "{said}");
+    assert!(said.to_string().contains("still runs from"), "{said}");
+    assert!(!kept.join("ada.ouro").exists());
+    drop(daemon);
+    std::fs::remove_file(state.join("daemon.json")).unwrap();
     let (_, said) = clone_to(&home, &[remote, "--stopped-there"]);
     assert_eq!(code(&said), "vault_locked", "{said}");
     assert!(aside.is_dir() && kept.join("ada.ouro").is_dir());
