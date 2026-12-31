@@ -23,6 +23,7 @@ use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager,
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,12 @@ pub fn media_unavailable(what: &str) -> RpcError {
         data: Some(json!({"unavailable": true, "reason": "no_live_media_actuator"})),
     }
 }
+
+/// What a caller hears once in a pause, in place of the first thing the agent would have said, so
+/// the line doesn't just go quiet. It may open the call, so it assumes nothing was said before. It
+/// promises nothing: nobody knows when the resume comes.
+pub const PAUSED_LINE: &str =
+    "I'm paused right now, so I can't talk. You can stay on the line or hang up.";
 
 #[derive(Default)]
 pub struct ShutdownSignal {
@@ -213,6 +220,15 @@ pub struct ActiveCallState {
     caller_audio_failing: bool,
     /// The agent placed this call.
     placed: bool,
+    /// The [`PAUSED_LINE`] this call was given in the pause going on now, unless it was cut off.
+    paused_line: Option<String>,
+}
+
+impl ActiveCallState {
+    /// `response_id` was cut off: if it was the paused line, the caller still has to hear it.
+    fn paused_line_unheard(&mut self, response_id: &str) {
+        self.paused_line.take_if(|line| line == response_id);
+    }
 }
 
 /// How the prompt asking the caller to repeat themselves fared.
@@ -238,6 +254,8 @@ pub struct TranscriptionRecovery {
 enum Speech {
     Spoken,
     Held(FloorDecision),
+    /// A pause held it.
+    Paused,
 }
 
 /// Why the agent did not hang up: something it said was not heard to its end.
@@ -263,6 +281,9 @@ pub struct VoiceHandler {
     telemetry: Arc<dyn TelemetrySink>,
     shutdown: Arc<ShutdownSignal>,
     calls: Mutex<HashMap<String, ActiveCallState>>,
+    /// The agent or its voice is paused: no new speech, calls, key tones or transfers. What is
+    /// already being said is heard out.
+    paused: AtomicBool,
     /// Woken when a reply stops playing: heard to its end, cut off, or its call over.
     speech_over: Condvar,
     // A turn can outlive its call. Keep only recent call IDs, never the audio.
@@ -293,6 +314,7 @@ impl VoiceHandler {
             telemetry,
             shutdown,
             calls: Mutex::new(HashMap::new()),
+            paused: AtomicBool::new(false),
             speech_over: Condvar::new(),
             ended: Mutex::new(VecDeque::new()),
             receipts: Mutex::new(VecDeque::new()),
@@ -436,6 +458,7 @@ impl VoiceHandler {
             speech_turn: Arc::new(Mutex::new(())),
             caller_audio_failing: false,
             placed: false,
+            paused_line: None,
         };
         lock(&self.calls).insert(call_id.into(), state);
     }
@@ -542,6 +565,7 @@ impl VoiceHandler {
             Ok(Speech::Held(decision)) => PromptDelivery::Held {
                 reason: decision.reason,
             },
+            Ok(Speech::Paused) => PromptDelivery::Held { reason: "paused" },
             Err(e) => PromptDelivery::Failed(e),
         };
         Some(TranscriptionRecovery {
@@ -568,6 +592,7 @@ impl VoiceHandler {
     pub fn on_assistant_speech_cut_short(&self, call_id: &str, response_id: &str) {
         if let Some(call) = lock(&self.calls).get_mut(call_id) {
             call.cut_short = Some(response_id.into());
+            call.paused_line_unheard(response_id);
         }
         self.on_assistant_speech_done(call_id, response_id);
     }
@@ -638,9 +663,10 @@ impl VoiceHandler {
         self.until_heard(call_id)?;
         if let Some(words) = last_words {
             let id = format!("last:{call_id}:{}", now_ms());
-            let said = self.speak_through_floor(call_id, &id, &without_code(words))?;
-            if matches!(said, Speech::Held(_)) {
-                return Err(still_open("they were talking"));
+            match self.speak_through_floor(call_id, &id, &without_code(words))? {
+                Speech::Spoken => {}
+                Speech::Held(_) => return Err(still_open("they were talking")),
+                Speech::Paused => return Err(still_open("a pause held your last words")),
             }
             self.until_heard(call_id)?;
             let calls = lock(&self.calls);
@@ -717,6 +743,18 @@ impl VoiceHandler {
         if !self.is_media_live() {
             return Err(media_unavailable(req.action.as_str()));
         }
+        // Stopping speech and hanging up stay possible.
+        let starts_something = matches!(
+            cmd,
+            VoiceControlCommand::VoicePlaceCall { .. }
+                | VoiceControlCommand::VoiceSendDtmf { .. }
+                | VoiceControlCommand::VoicePass { .. }
+        );
+        if starts_something && self.paused.load(Ordering::SeqCst) {
+            // Terminal, because the daemon takes a retryable call for one that may have rung.
+            let message = "phone calls are paused, so nothing was done: try again after the resume";
+            return Err(RpcError::new(code::TERMINAL, message));
+        }
         match cmd {
             VoiceControlCommand::VoicePlaceCall { to, purpose, key } => {
                 self.place_call(&to, purpose, key)
@@ -791,7 +829,8 @@ impl VoiceHandler {
         }
     }
 
-    /// Plays `text` on the call through the floor gate that every reply passes. If the actuator
+    /// Plays `text` on the call through the floor gate that every reply passes. In a pause the
+    /// caller hears [`PAUSED_LINE`] in its place, once, and then nothing. If the actuator
     /// fails, the floor is handed back so a reply that never played does not hold up the next one.
     fn speak_through_floor(
         &self,
@@ -804,17 +843,53 @@ impl VoiceHandler {
         }
         let turn = self.speech_turn(call_id)?;
         let _dispatch = lock(&turn);
+        if !self.paused.load(Ordering::SeqCst) {
+            return self.speak_in_turn(call_id, response_id, text);
+        }
+        // A line held, failed or cut off is said again in place of the next words.
+        let line_id = format!("paused:{call_id}:{}", now_ms());
+        let told = {
+            let mut calls = lock(&self.calls);
+            let call = calls.get_mut(call_id).ok_or_else(RpcError::call_ended)?;
+            let told = call.paused_line.is_some();
+            call.paused_line.get_or_insert_with(|| line_id.clone());
+            told
+        };
+        if !told
+            && !matches!(
+                self.speak_in_turn(call_id, &line_id, PAUSED_LINE),
+                Ok(Speech::Spoken)
+            )
+            && let Some(call) = lock(&self.calls).get_mut(call_id)
+        {
+            call.paused_line_unheard(&line_id);
+        }
+        self.reply_held(call_id, response_id, "paused");
+        Ok(Speech::Paused)
+    }
+
+    fn reply_held(&self, call_id: &str, response_id: &str, reason: &str) {
+        self.telemetry.emit(
+            TelemetryEvent::new("sense_voice", "reply_held", Level::Info, now_ms())
+                .attr("call_id", call_id)
+                .attr("response_id", response_id)
+                .attr("reason", reason),
+        );
+    }
+
+    /// The part of [`Self::speak_through_floor`] done while holding the call's `speech_turn`.
+    fn speak_in_turn(
+        &self,
+        call_id: &str,
+        response_id: &str,
+        text: &str,
+    ) -> Result<Speech, RpcError> {
         {
             let mut calls = lock(&self.calls);
             let call = calls.get_mut(call_id).ok_or_else(RpcError::call_ended)?;
             let gate = call.floor.gate_response_create(response_id);
             if !gate.allowed {
-                self.telemetry.emit(
-                    TelemetryEvent::new("sense_voice", "reply_held", Level::Info, now_ms())
-                        .attr("call_id", call_id)
-                        .attr("response_id", response_id)
-                        .attr("reason", gate.reason),
-                );
+                self.reply_held(call_id, response_id, gate.reason);
                 return Ok(Speech::Held(gate));
             }
             call.floor.on_assistant_speech_started(response_id);
@@ -845,6 +920,9 @@ impl VoiceHandler {
             .cancel_response(call_id, cancel_frame, clear_frame);
         self.speech_over.notify_all();
         if let Some(id) = cancel_frame["response_id"].as_str() {
+            if let Some(call) = lock(&self.calls).get_mut(call_id) {
+                call.paused_line_unheard(id);
+            }
             self.telemetry.emit(
                 TelemetryEvent::new("sense_voice", "reply_stopped", Level::Info, now_ms())
                     .attr("call_id", call_id)
@@ -998,6 +1076,16 @@ impl SenseHandler for VoiceHandler {
                 Ok(receipt)
             }
             Speech::Held(decision) => Err(floor_refusal(&decision)),
+            Speech::Paused => Err(RpcError::paused("sense is paused")),
+        }
+    }
+
+    fn pause(&self, paused: bool) {
+        // At either change: a line starting just as a pause ends may be noted after it.
+        if self.paused.swap(paused, Ordering::SeqCst) != paused {
+            for call in lock(&self.calls).values_mut() {
+                call.paused_line = None;
+            }
         }
     }
 

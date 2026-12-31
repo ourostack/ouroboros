@@ -1,0 +1,1 @@
+Pausing the agent, or its phone line alone, now holds during a phone call. What it's already saying is heard to the end. Then the caller hears once that it's paused, and nothing more until you resume it. A caller who stays on the line gets the answer after the resume. While paused, it places no calls, sends no key tones and transfers nobody, but it can still hang up.
