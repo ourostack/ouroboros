@@ -616,7 +616,7 @@ fn mcp_tool_effect_classification_and_per_server_require_approval() {
             for (server, visible) in [("browser", browser), ("payments", payments)] {
                 let name = format!("mcp__{server}__browser_tabs");
                 assert_eq!(
-                    found.content.contains(&name),
+                    found.content.contains(&format!("\"name\":\"{name}\"")),
                     visible,
                     "{trust:?}: {found:?}"
                 );
