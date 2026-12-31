@@ -6877,12 +6877,13 @@ impl Host {
                 ],
             );
             std::thread::sleep(Duration::from_millis(wait_ms));
-            if self.check_unprompted(sense_id).is_err() {
+            if self.inner.closed.load(Ordering::SeqCst) || self.check_unprompted(sense_id).is_err()
+            {
                 break;
             }
-            // The sense may have reconnected during the wait.
+            // The sense may have reconnected during the wait, or still be on its way back.
             let Ok(link) = self.link_for(sense_id) else {
-                break;
+                continue;
             };
             result = send(&link);
         }
