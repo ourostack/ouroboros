@@ -2298,8 +2298,9 @@ async function runCountedTurn(
   // The holds the agent has already been told about.
   const heldCallsAsked = new WeakSet<object>()
   const heldCallsFrom = Math.max(0, messages.length - (options?.pausedHeldCalls?.messages ?? 0))
+  let offeredTools: ToolSelection | undefined
   const heldCallsOwed = () => heldCallsNotRun(messages.slice(heldCallsFrom), (name, args) =>
-    riskProfileForToolName(name, args, toolSelection)?.mutates !== "none" && !(name === "shell" && shellCommandOnlyReads(String(args.command))))
+    riskProfileForToolName(name, args, offeredTools)?.mutates !== "none" && !(name === "shell" && shellCommandOnlyReads(String(args.command))))
   // An answer went back over a held call. Until another ends the turn, or a speak comes after the last piece of work, the person
   // has been told nothing that takes its place.
   let heldAnswerWentBack = options?.pausedHeldCalls?.answerOwed ?? false
@@ -2497,6 +2498,7 @@ async function runCountedTurn(
     }
   }
   let { selection: toolSelection, base: baseTools, definitions: ordinaryDefinitionsByName } = offerTools(false)
+  offeredTools = toolSelection
   // Augment tool context with reasoning effort controls from provider
   const baseToolContext: ToolContext = options?.toolContext
     ?? { signin: async () => undefined, ...(turnOrientationFrame ? { orientationFrame: turnOrientationFrame } : {}) }
@@ -2530,6 +2532,7 @@ async function runCountedTurn(
   const takeUpLateTools = (): void => {
     ({ selection: toolSelection, base: baseTools, definitions: ordinaryDefinitionsByName } = offerTools(true))
     augmentedToolContext.toolSelection = toolSelection
+    offeredTools = toolSelection
   }
   let toolServerNoteSent = false
     while (!done) {
