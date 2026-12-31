@@ -2490,11 +2490,11 @@ fn shell_refuses_a_monitor_it_cannot_keep() {
             "go together",
         ),
         (
-            json!({"wake_on": "exit", "max_wakes": 0}),
+            json!({"wake_on": "exit", "max_wakes": -1}),
             "`max_wakes` must be",
         ),
         (
-            json!({"wake_on": "exit", "expires_in_minutes": 0}),
+            json!({"wake_on": "exit", "expires_in_minutes": -1}),
             "`expires_in_minutes` must be",
         ),
     ] {

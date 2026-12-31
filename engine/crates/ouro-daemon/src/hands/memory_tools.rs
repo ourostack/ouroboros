@@ -19,7 +19,7 @@ use ouro_arc::{
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, given,
 };
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -145,15 +145,12 @@ fn parse_also(input: &Value) -> Result<Vec<String>, String> {
 }
 
 fn parse_limit(input: &Value, most_hits: usize) -> Result<usize, String> {
-    match input.get("limit") {
-        None | Some(Value::Null) => Ok(DEFAULT_MEMORY_LIMIT),
+    match given(input, "limit") {
+        None => Ok(DEFAULT_MEMORY_LIMIT),
         Some(v) => {
             let raw = v
                 .as_u64()
                 .ok_or_else(|| "`limit` must be a positive integer".to_string())?;
-            if raw == 0 {
-                return Err("`limit` must be at least 1".into());
-            }
             Ok(usize::try_from(raw).map_or(most_hits, |asked| asked.min(most_hits)))
         }
     }
