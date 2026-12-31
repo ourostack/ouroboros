@@ -1,0 +1,1 @@
+`ouro-v2` now ships SQLite 3.51.3, up from 3.50.2. It fixes a very rare fault in SQLite that could damage an agent's database when two programs, such as the agent and `ouro-v2 status`, wrote to it at the same instant.
