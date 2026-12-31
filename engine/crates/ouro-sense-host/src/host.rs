@@ -69,7 +69,7 @@ pub use copies::{Copies, Say};
 
 #[path = "asks.rs"]
 mod asks;
-pub use asks::{Ask, AskAnswer, ask_send_key};
+pub use asks::{Ask, AskAnswer, ask_send_key, asked_by};
 
 #[path = "decisions.rs"]
 mod decisions;
@@ -5572,6 +5572,7 @@ impl Host {
         let p = &ctx.job.params;
         let owner_conversation =
             owner.and_then(|o| self.owner_chat(&ctx.job.sense_id, &p.transport, &o.id));
+        let owner_conversation = owner_conversation.map(|(_, conversation)| conversation);
         let Some(owner_conversation) = owner_conversation else {
             self.emit(
                 "failure_notice_withheld",
@@ -5671,9 +5672,24 @@ impl Host {
         format!("my chat with {who}")
     }
 
-    /// The owner's 1:1 on `transport`: the latest chat not marked a group, and not a relay,
-    /// whose sender binds to the owner's friend record (`owner_id`).
-    fn owner_chat(&self, sense_id: &str, transport: &str, owner_id: &str) -> Option<String> {
+    /// The transport and conversation of the 1:1 the owner last wrote in, on any sense.
+    pub fn owners_own_chat(&self) -> Option<(String, String)> {
+        let owner = self.inner.friends.owner()?;
+        let senses = self.inner.config.senses.iter();
+        let chats = senses.flat_map(|s| s.transports.iter().map(move |t| (s, &t.transport)));
+        chats
+            .filter_map(|(sense, transport)| {
+                let (last, chat) = self.owner_chat(&sense.sense_id, transport, &owner.id)?;
+                Some((last, transport.clone(), chat))
+            })
+            .max()
+            .map(|(_, transport, chat)| (transport, chat))
+    }
+
+    /// The owner's 1:1 on `transport`, after its last message's place in the journal: the latest
+    /// chat not marked a group, and not a relay, whose sender binds to the owner's friend record
+    /// (`owner_id`).
+    fn owner_chat(&self, sense_id: &str, transport: &str, owner_id: &str) -> Option<(i64, String)> {
         if transport.contains('\0') {
             return None;
         }
@@ -5719,6 +5735,7 @@ impl Host {
         rows.into_iter().find_map(|row| {
             let conversation = row.get("conversation_id")?.as_str()?.to_string();
             let sender = row.get("sender")?.as_str()?;
+            let last = row.get("last")?.as_i64()?;
             let tenant = row
                 .get("tenant")
                 .and_then(Value::as_str)
@@ -5727,7 +5744,7 @@ impl Host {
             let bound =
                 identity::bind_in_tenant(binding, &self.inner.friends, transport, sender, tenant)
                     .ok()?;
-            (bound.friend_id.as_deref() == Some(owner_id)).then_some(conversation)
+            (bound.friend_id.as_deref() == Some(owner_id)).then_some((last, conversation))
         })
     }
 

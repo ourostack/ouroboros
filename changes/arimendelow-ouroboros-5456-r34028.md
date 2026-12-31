@@ -1,0 +1,6 @@
+- A step your agent leaves for one of its fully trusted turns now gets a turn of its own within a minute or so, once. That turn checks it and does it, declines it or hands it on. Before, every session saw the request and none had to take it, so it could wait for days.
+- A request left while the engine was off, or by an earlier version, gets its turn when the engine is back.
+- If that turn ends without settling the request, the agent's board says so and how long it has waited. A request that has to wait for someone or something now carries the reason, with `family_request`'s new `waiting` status.
+- If that turn comes to something you have to approve, your agent asks you in your own chat with it, not in the chat the request came from.
+- Once a request is settled or has a reason to wait, no further turn starts for it. If another session settled it, approving what its own turn had asked for runs nothing.
+- A copy of your agent's data on a second machine never starts or asks about a request left on the first. Its board says to look on the first machine. The exception is a request left by an earlier version in data you copied before this upgrade: both machines may take it. If you run two copies, settle or decline their pending requests on one of them before you upgrade it.

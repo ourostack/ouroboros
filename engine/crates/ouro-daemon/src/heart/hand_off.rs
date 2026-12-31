@@ -426,15 +426,17 @@ pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
     resolve_task_trust(task) <= trust || !is_of_one(&task.id)
 }
 
-/// Whether `task` stays with the machine it was made on: a watch, whose job runs there, a
-/// handed-off job, which only that machine tells the asker of, or what such a job goes on by.
+/// Whether `task` stays with the machine it was made on: what `keeps_record` names, or what a
+/// handed-off job goes on by.
 pub(crate) fn stays(arc: &ArcStore, task: &ScheduledTask) -> ouro_arc::Result<bool> {
     Ok(keeps_record(arc, &task.id) || owner(arc, task)?.is_some())
 }
 
-/// Whether task `id` is a watch or a handed-off job of this machine's.
+/// Whether task `id` is one that only this machine can see through: a watch, whose job runs here, a
+/// handed-off job, which only this machine tells the asker of, or the review of a request for
+/// Family, which only this machine has.
 pub(crate) fn keeps_record(arc: &ArcStore, id: &str) -> bool {
-    monitors::of(arc, id).is_some() || of(arc, id).is_some()
+    monitors::of(arc, id).is_some() || of(arc, id).is_some() || arc.reviews_family_request(id)
 }
 
 /// `hand_off` from a turn that would give a habit it makes `origin`. The jobs keep it.
