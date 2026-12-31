@@ -69,9 +69,8 @@ impl Transport {
                     state.posts += 1;
                     if state.refuse {
                         status = 400;
-                        json!({"status":400, "data":{
-                            "chatGuid":CHAT, "tempGuid":posted["tempGuid"],
-                            "isFromMe":true, "isSent":false
+                        json!({"status":400, "error":{"type":"Validation Error",
+                            "message":"Text formatting is only supported on macOS Sequoia (15) and newer"
                         }})
                     } else if state.posts == 1 {
                         state
