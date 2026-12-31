@@ -1488,3 +1488,64 @@ fn a_stuck_listing_holds_up_neither_a_chats_second_request_nor_the_next_one() {
         );
     }
 }
+
+/// Whichever request the listing holds up, and whether it was read before or not.
+#[test]
+fn a_request_beside_another_reads_no_listing_for_a_route_that_is_known() {
+    for (model, read_before) in [("gpt-5", true), ("gpt-5-codex", false)] {
+        let (t, clock, copilot) = setup();
+        if read_before {
+            copilot.catalog().refresh().unwrap();
+            clock.advance(DEFAULT_TTL_MS);
+        }
+        let before = t.requests().len();
+        let mut request = req(model);
+        request.beside_another = true;
+        assert_eq!(text_of(&events(&copilot, &request)), "via responses");
+        assert_eq!(t.requests().len(), before + 1);
+    }
+}
+
+#[test]
+fn a_listing_somebody_is_reading_is_waited_for_and_used() {
+    let (asked, listing_asked) = mpsc::channel();
+    let (release, let_go) = mpsc::channel();
+    let (fake, late) = (FakeTransport::new(), FakeTransport::new());
+    fake.route("/models", FakeResponse::new(200, MODELS));
+    fake.route("/responses", FakeResponse::sse(RESP_SSE));
+    fake.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+    let moved = json!({"data":[{"id":"gpt-5","supported_endpoints":["/chat/completions"]}]});
+    late.route("/models", FakeResponse::json(200, &moved));
+    let t = Arc::new(StuckListing {
+        fake,
+        stuck: AtomicBool::new(false),
+        asked,
+        let_go: Mutex::new(let_go),
+        late,
+    });
+    let clock = Arc::new(ManualClock::new(1_000));
+    let copilot = Arc::new(CopilotProvider::new(
+        CopilotConfig::new("test-key"),
+        t.clone(),
+        clock.clone(),
+    ));
+    copilot.catalog().refresh().unwrap();
+    clock.advance(DEFAULT_TTL_MS);
+    t.stuck.store(true, Ordering::SeqCst);
+    let (answer, answered) = mpsc::channel();
+    let ask = || {
+        let (copilot, answer) = (Arc::clone(&copilot), answer.clone());
+        std::thread::spawn(move || {
+            let _ = answer.send(text_of(&events(copilot.as_ref(), &req("gpt-5"))));
+        });
+    };
+    let watchdog = Duration::from_secs(5);
+    ask();
+    listing_asked.recv_timeout(watchdog).unwrap();
+    ask();
+    assert!(answered.recv_timeout(Duration::from_millis(100)).is_err());
+    release.send(()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(answered.recv_timeout(watchdog).unwrap(), "via chat");
+    }
+}
