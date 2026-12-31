@@ -11,7 +11,7 @@ use ouro_sandbox::inspect_job_process as inspect_process;
 use ouro_sandbox::inspect_process;
 use ouro_sandbox::{
     BackendKind, CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox,
-    SandboxError, SandboxSpec, booted_at, kill_tree, open_plain, try_kill_tree,
+    SandboxError, SandboxSpec, boot_session_id, booted_at, kill_tree, open_plain, try_kill_tree,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -117,6 +117,54 @@ fn read_exit(dir: &Path, id: &str) -> Option<i32> {
     code.trim().parse().ok()
 }
 
+/// Whether a job is from before the machine last started: by the boot it ran in when both boots are
+/// known, which a change of the clock can't alter, else by the times.
+fn ended_before_boot(
+    ended: Option<std::time::SystemTime>,
+    booted: Option<std::time::SystemTime>,
+    ran_in: Option<&str>,
+    current: Option<&str>,
+) -> bool {
+    let known = |id: &&str| valid_boot_id(id);
+    match ran_in.filter(known).zip(current.filter(known)) {
+        Some((ran_in, current)) => !ran_in.eq_ignore_ascii_case(current),
+        None => ended.zip(booted).is_some_and(|(ended, boot)| ended < boot),
+    }
+}
+
+fn valid_boot_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+fn write_boot_id(dir: &Path, id: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    ouro_core::private_files::options()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("boot"))?
+        .write_all(id.as_bytes())
+}
+
+fn read_boot_id(dir: &Path) -> Option<String> {
+    // A UUID has 36 ASCII characters; one extra byte detects trailing data.
+    let file = open_plain(&dir.join("boot")).ok()?;
+    std::io::read_to_string(file.take(37)).ok()
+}
+
+/// Whether what a look at the job's pid found is the job; `None` when that can't be told.
+fn still_runs(job: &JobRecord, look: Look) -> Option<bool> {
+    match look.ok()? {
+        Some(found) if !found.zombie => {
+            (job.start_time_ns != 0).then(|| token(found.start_token) == job.start_time_ns)
+        }
+        _ => Some(false),
+    }
+}
+
 /// The container a job runs in, recovered from its recorded backend, so a restarted daemon can
 /// still remove it.
 fn container_of(job: &JobRecord) -> Option<ContainerHandle> {
@@ -152,13 +200,7 @@ impl JobManager {
         let elsewhere = self.store.elsewhere();
         move |job| {
             elsewhere(job.machine_id.as_deref())
-                || inspect(job.pid).map_or(true, |found| {
-                    found.is_some_and(|info| {
-                        !info.zombie
-                            && (job.start_time_ns == 0
-                                || token(info.start_token) == job.start_time_ns)
-                    })
-                })
+                || still_runs(job, inspect(job.pid)).unwrap_or(true)
         }
     }
 
@@ -169,11 +211,24 @@ impl JobManager {
     }
 
     fn reconcile_with(&self, inspect: impl Fn(u32) -> Look) -> Result<Vec<String>, JobError> {
-        let alive = self.alive(inspect);
+        let elsewhere = self.store.elsewhere();
+        let boot = boot_session_id().filter(|id| valid_boot_id(id));
         let mut missing = HashMap::new();
         for job in self.store.list_jobs(Some(JobStatus::Running))? {
-            if !waits_here(&job.job_id) && !alive(&job) && !self.finalize(&job)? {
-                missing.insert(job.job_id, job.generation);
+            if waits_here(&job.job_id) || elsewhere(job.machine_id.as_deref()) {
+                continue;
+            }
+            match still_runs(&job, inspect(job.pid)) {
+                // One an older version started has no boot recorded, and it's running in this one.
+                Some(true) => {
+                    if let Some(boot) = &boot {
+                        let _ = write_boot_id(&self.dir.join(&job.job_id), boot);
+                    }
+                }
+                Some(false) if !self.finalize(&job)? => {
+                    missing.insert(job.job_id, job.generation);
+                }
+                _ => {}
             }
         }
         if missing.is_empty() {
@@ -293,6 +348,12 @@ impl JobManager {
                 spec = spec.writes(file);
             }
         }
+        if let Some(boot) = boot_session_id().filter(|id| valid_boot_id(id)) {
+            write_boot_id(&job_dir, &boot).map_err(|e| {
+                undo();
+                JobError::Io(e.to_string())
+            })?;
+        }
         // `docker run` gives its command no input to read, so a container isn't held. Nor is a
         // Windows job, which runs in `cmd`.
         let contained = !spec.unsandboxed
@@ -385,16 +446,22 @@ impl JobManager {
         Ok(job)
     }
 
-    /// Whether the machine's restart ended the job: a signal did, before the machine last started.
+    /// Whether the machine's restart ended the job.
     /// A shutdown signals every process, and a job's shell can note its command's end before it
     /// is stopped itself, which reads like an end of the command's own.
     pub fn ended_by_restart(&self, job: &JobRecord) -> bool {
-        job.status == JobStatus::Exited
-            && job.exit_code.is_some_and(|code| code > 128)
-            && read_exit(&self.dir, &job.job_id).is_some()
-            && std::fs::metadata(exit_file(&self.dir, &job.job_id))
-                .and_then(|file| file.modified())
-                .is_ok_and(|ended| booted_at().is_some_and(|boot| ended < boot))
+        if job.status != JobStatus::Exited
+            || !job.exit_code.is_some_and(|code| code > 128)
+            || read_exit(&self.dir, &job.job_id).is_none()
+        {
+            return false;
+        }
+        let ended = std::fs::metadata(exit_file(&self.dir, &job.job_id))
+            .and_then(|file| file.modified())
+            .ok();
+        let ran_in = read_boot_id(&self.dir.join(&job.job_id));
+        let current = boot_session_id();
+        ended_before_boot(ended, booted_at(), ran_in.as_deref(), current.as_deref())
     }
 
     pub fn list(&self) -> Result<Vec<JobRecord>, JobError> {
@@ -519,6 +586,115 @@ impl JobManager {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_known_boot_decides_over_the_clock_and_an_unknown_one_leaves_it_to_the_times() {
+        let time = |seconds| Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds));
+        let current = "12345678-1234-1234-1234-123456789abc";
+        let previous = "abcdefab-1234-1234-1234-123456789abc";
+        let upper = current.to_uppercase();
+        for (ended, earlier) in [(100, true), (300, false)] {
+            let before = |ran_in, now| ended_before_boot(time(ended), time(200), ran_in, now);
+            assert!(before(Some(previous), Some(current)));
+            assert!(!before(Some(current), Some(current)));
+            assert!(!before(Some(current), Some(&upper)));
+            for (ran_in, now) in [
+                (None, None),
+                (None, Some(current)),
+                (Some(previous), None),
+                (Some("bad"), Some(current)),
+                (Some(previous), Some("bad")),
+            ] {
+                assert_eq!(before(ran_in, now), earlier, "{ran_in:?} {now:?}");
+            }
+        }
+        assert!(!ended_before_boot(None, time(200), None, None));
+        assert!(!ended_before_boot(time(100), None, None, None));
+    }
+
+    #[test]
+    fn boot_evidence_is_private_and_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        assert!(read_boot_id(dir.path()).is_none());
+        write_boot_id(dir.path(), boot).unwrap();
+        assert_eq!(read_boot_id(dir.path()).as_deref(), Some(boot));
+        assert!(write_boot_id(dir.path(), "other").is_err());
+        assert_eq!(read_boot_id(dir.path()).as_deref(), Some(boot));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir.path().join("boot"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o077,
+                0
+            );
+        }
+        std::fs::write(dir.path().join("boot"), format!("{boot}extra")).unwrap();
+        assert!(!valid_boot_id(&read_boot_id(dir.path()).unwrap()));
+    }
+
+    /// A job an older version started runs on through the update, then ends as the clock steps.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_job_with_no_boot_recorded_gets_the_one_it_is_seen_running_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
+        let own = std::process::id();
+        let started = token(inspect_process(own).unwrap().unwrap().start_token);
+        let away = "00000000-0000-0000-0000-000000000000";
+        for (id, start_time_ns) in [
+            ("job-seen", started),
+            ("job-recorded", started),
+            // Its process was never looked at, so whose pid this is can't be told.
+            ("job-unsure", 0),
+        ] {
+            std::fs::create_dir(dir.path().join(id)).unwrap();
+            store
+                .register_job(&NewJob {
+                    job_id: id.into(),
+                    pid: own,
+                    pgid: None,
+                    start_time_ns,
+                    command: "test".into(),
+                    sandbox_profile: "test".into(),
+                    log_path: "out.log".into(),
+                })
+                .unwrap();
+        }
+        write_boot_id(&dir.path().join("job-recorded"), away).unwrap();
+        assert!(
+            jobs.reconcile_with(|_| Err(std::io::ErrorKind::WouldBlock.into()))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(read_boot_id(&dir.path().join("job-seen")), None);
+
+        assert!(jobs.reconcile().unwrap().is_empty());
+        let recorded = |id: &str| read_boot_id(&dir.path().join(id));
+        assert_eq!(recorded("job-seen"), boot_session_id());
+        assert_eq!(recorded("job-recorded").as_deref(), Some(away));
+        assert_eq!(recorded("job-unsure"), None);
+
+        for (id, restarted) in [("job-seen", false), ("job-unsure", true)] {
+            std::fs::write(exit_file(dir.path(), id), "143").unwrap();
+            let exit = std::fs::File::options()
+                .write(true)
+                .open(exit_file(dir.path(), id))
+                .unwrap();
+            exit.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+            store
+                .set_job_status(id, 1, JobStatus::Exited, Some(143))
+                .unwrap();
+            let job = store.get_job(id).unwrap().unwrap();
+            assert_eq!(jobs.ended_by_restart(&job), restarted, "{id}");
+        }
+    }
 
     #[test]
     fn restart_checks_each_local_job_once_and_keeps_concurrent_exits() {
