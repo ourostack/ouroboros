@@ -191,7 +191,7 @@ describe("an ordinary agent takes external events", () => {
       executionState: "handled", shouldWake: false, attemptCount: 1,
       disposition: { classification: "expected", decision: "silent", nextWake: { kind: "on_change" }, stewardPolicy: { kind: "none" } },
     })
-  }, 30_000)
+  })
 
   it("reports to its owner through its own routing: the machine owner's family friend gets the message", async () => {
     const f = await fixture()
@@ -211,7 +211,7 @@ describe("an ordinary agent takes external events", () => {
     const deferredDir = getDeferredReturnDir("plainagent", ownerId)
     const queued = fs.readdirSync(deferredDir).map((name) => JSON.parse(fs.readFileSync(path.join(deferredDir, name), "utf8")))
     expect(queued).toEqual([expect.objectContaining({ friendId: ownerId, content: "Housesitter found Plex stopped and restarted it." })])
-  }, 30_000)
+  })
 
   it("sets a timed re-wake with its own Await, wakes under its own authority, and resolves it", async () => {
     const f = await fixture()
@@ -243,5 +243,5 @@ describe("an ordinary agent takes external events", () => {
     expect(wakeRequests[0]!.tools!.map((tool) => tool.function.name)).toContain("resolve_await")
     expect(fs.existsSync(path.join(f.agentRoot, "awaiting", "recheck-peer.md"))).toBe(false)
     expect(f.event()).toMatchObject({ executionState: "queued", shouldWake: true })
-  }, 30_000)
+  })
 })

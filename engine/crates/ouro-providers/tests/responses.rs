@@ -74,7 +74,7 @@ fn request_body_shape() {
     t.push(FakeResponse::sse(STREAM));
     let mut r = req("gpt-5-codex");
     r.system = vec![SystemBlock::plain("be brief")];
-    r.max_tokens = 999;
+    r.max_tokens = Some(999);
     r.thinking = Some(ThinkingConfig {
         adaptive: true,
         budget_tokens: None,
@@ -123,14 +123,14 @@ fn effort_and_max_output_tokens_clamp_on_responses() {
 
     let mut r1 = req("gpt-5-codex");
     r1.effort = Some(Effort::Xhigh);
-    r1.max_tokens = 200_000;
+    r1.max_tokens = Some(200_000);
     events(&p, &r1);
     assert_eq!(body(&t, 0)["reasoning"], json!({"effort": "xhigh"}));
     assert_eq!(body(&t, 0)["max_output_tokens"], json!(128_000));
 
     let mut r2 = req("gpt-4.1");
     r2.effort = Some(Effort::High);
-    r2.max_tokens = 100_000;
+    r2.max_tokens = Some(100_000);
     events(&p, &r2);
     assert!(body(&t, 1).get("reasoning").is_none());
     assert_eq!(body(&t, 1)["max_output_tokens"], json!(32_768));

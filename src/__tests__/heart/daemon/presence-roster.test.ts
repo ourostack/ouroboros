@@ -12,8 +12,6 @@ import { fetchRemote, pushHeadToBranch } from "../../../heart/sync"
 beforeAll(() => { vi.useFakeTimers({ now: Date.parse("2026-11-10T03:05:00.000Z"), toFake: ["Date"] }) })
 afterAll(() => { vi.useRealTimers() })
 
-vi.setConfig({ testTimeout: 30_000 })
-
 const LAPTOP = "machine_laptop"
 const MINI = "machine_mini"
 const V = "0.1.0-alpha.1003"

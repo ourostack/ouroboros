@@ -1,0 +1,1 @@
+- An agent is now asked before it ends a turn in which your newer message stopped a change it was about to make, so it can make the change if you still want it, or tell you it isn't done. Before, it could say the change was made when nothing had happened, or never mention it.

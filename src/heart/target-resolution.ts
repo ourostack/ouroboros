@@ -1,5 +1,4 @@
-import { describeTrustContext, type TrustExplanation } from "@ouro.bot/friends"
-import type { FriendStore, Channel, FriendRecord } from "@ouro.bot/friends"
+import type { FriendStore, Channel, FriendRecord, TrustExplanation } from "@ouro.bot/friends"
 import { summarizeSessionTail, type SessionTailOptions } from "./session-transcript"
 import { listSessionActivity } from "./session-activity"
 import { emitNervesEvent } from "../nerves/runtime"
@@ -109,6 +108,7 @@ export async function listTargetSessionCandidates(input: {
     currentSession: input.currentSession ?? null,
   }).filter((entry) => entry.channel !== "inner")
 
+  const { describeTrustContext } = await import("@ouro.bot/friends")
   const candidates: TargetSessionCandidate[] = []
 
   for (const entry of activity) {

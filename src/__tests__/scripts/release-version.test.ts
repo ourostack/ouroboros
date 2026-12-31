@@ -151,7 +151,7 @@ describe("isReleasableCommit", () => {
   })
 })
 
-describe("planRelease", { timeout: 30_000 }, () => {
+describe("planRelease", () => {
   it("releases the anchor's own version when nothing has landed after it", () => {
     const root = makeRepo()
     const plan = planRelease({ root })
@@ -752,7 +752,7 @@ describe("compareVersions", () => {
   })
 })
 
-describe("npmRegistry", { timeout: 30_000 }, () => {
+describe("npmRegistry", () => {
   function failure(stderr: string): Error {
     return Object.assign(new Error("npm failed"), { status: 1, stderr })
   }
@@ -839,7 +839,7 @@ describe("npmRegistry", { timeout: 30_000 }, () => {
   })
 })
 
-describe("applyRelease", { timeout: 30_000 }, () => {
+describe("applyRelease", () => {
   it("writes every entry since the switch from git, never reading a tarball from npm", () => {
     const root = makeRepo()
     write(root, "changes/a.md", "A.\n")
@@ -922,7 +922,7 @@ describe("applyRelease", { timeout: 30_000 }, () => {
   })
 })
 
-describe("runReleaseVersionCli", { timeout: 30_000 }, () => {
+describe("runReleaseVersionCli", () => {
   function capture(root: string, argv: string[], published = registry({})) {
     const out: string[] = []
     const err: string[] = []

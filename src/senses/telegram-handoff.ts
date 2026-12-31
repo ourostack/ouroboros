@@ -69,18 +69,30 @@ export function isCriticalNoticeKey(key: string): boolean {
 
 const RELEASED_KEYS_LIMIT = 500
 
-/** Keys of messages that went out inside a folded batch or that the owner's primary agent accepted, so a retried decision sees its message was already sent. */
-export function readReleasedHeldKeys(filePath: string): string[] {
+/**
+ * Messages that left the held file inside a folded batch, or that the owner's primary agent accepted, by key, with where each
+ * went: the batch's effect key, or that agent as it was named then. Null for an entry saved before this was recorded.
+ */
+export function readReleasedKeys(filePath: string): Map<string, string | null> {
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"))
-    return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string") : []
+    const released = new Map<string, string | null>()
+    for (const entry of Array.isArray(parsed) ? parsed : []) {
+      if (typeof entry === "string") released.set(entry, null)
+      else if (typeof entry?.key === "string" && typeof entry?.to === "string") released.set(entry.key, entry.to)
+    }
+    return released
   } catch {
-    return []
+    return new Map()
   }
 }
 
-export function recordReleasedHeldKeys(filePath: string, keys: readonly string[]): void {
+export function recordReleasedKeys(filePath: string, keys: readonly string[], to: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const next = [...readReleasedHeldKeys(filePath).filter((key) => !keys.includes(key)), ...keys].slice(-RELEASED_KEYS_LIMIT)
-  writeFileAtomicSync(filePath, JSON.stringify(next))
+  const released = readReleasedKeys(filePath)
+  for (const key of keys) {
+    released.delete(key)
+    released.set(key, to)
+  }
+  writeFileAtomicSync(filePath, JSON.stringify([...released].slice(-RELEASED_KEYS_LIMIT).map(([key, sentTo]) => sentTo === null ? key : { key, to: sentTo })))
 }

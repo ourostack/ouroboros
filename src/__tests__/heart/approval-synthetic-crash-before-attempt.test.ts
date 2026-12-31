@@ -16,7 +16,7 @@ import {
 
 afterEach(removeRememberedRoots)
 
-describe("synthetic crash and restart matrix: before and at the attempt", { timeout: 20_000 }, () => {
+describe("synthetic crash and restart matrix: before and at the attempt", () => {
   it.each([
     ["after_journal_prepare", "abandoned_before_attempt", true],
     ["after_token_persist", "abandoned_before_attempt", true],

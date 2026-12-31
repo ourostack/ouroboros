@@ -54,7 +54,11 @@ export default defineConfig({
       "src/__tests__/senses/cli/*.tsx",
     ],
     maxWorkers: 1,
-    setupFiles: ["src/__tests__/test-helpers/isolated-tmpdir.ts", "src/__tests__/nerves/global-capture.ts", "src/__tests__/test-helpers/trusted-uid.ts", "src/__tests__/test-helpers/no-built-in-desk.ts", "src/__tests__/test-helpers/no-image-product.ts", "src/__tests__/test-helpers/no-real-ouro-v2.ts", "src/__tests__/test-helpers/in-memory-a2a-keys.ts"],
+    // Vitest's own 5 s for a test and 10 s for a hook failed tests with nothing wrong in them on busy runners (#5727).
+    // 60 s: slugger-mini-refused-answered 2026-12-31, room for two full waits (patient-waits.ts), and only ends a hang; guess
+    testTimeout: 60_000,
+    hookTimeout: 60_000,
+    setupFiles: ["src/__tests__/test-helpers/patient-waits.ts", "src/__tests__/test-helpers/isolated-tmpdir.ts", "src/__tests__/nerves/global-capture.ts", "src/__tests__/test-helpers/trusted-uid.ts", "src/__tests__/test-helpers/no-built-in-desk.ts", "src/__tests__/test-helpers/no-image-product.ts", "src/__tests__/test-helpers/no-real-ouro-v2.ts", "src/__tests__/test-helpers/in-memory-a2a-keys.ts"],
     coverage: {
       provider: "v8",
       reporter: ["text", "lcov", "json-summary"],

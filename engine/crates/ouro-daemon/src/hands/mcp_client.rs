@@ -34,6 +34,7 @@
 
 use crate::ENGINE_VERSION;
 use crate::credentials::CredentialManager;
+use crate::hands::desk::is_browser;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
@@ -422,7 +423,7 @@ impl ServerSlot {
         self.tools
             .iter()
             .rfind(|t| t.name == tool)
-            .map(|t| ToolContract::of(t, self.entry.require_approval))
+            .map(|t| ToolContract::on(&self.entry, t))
     }
 
     /// Spends one restart.
@@ -597,7 +598,7 @@ impl InnerState {
                     exposed_name(&slot.entry.name, &tool.name),
                     ToolRoute {
                         server_idx: idx,
-                        contract: ToolContract::of(tool, slot.entry.require_approval),
+                        contract: ToolContract::on(&slot.entry, tool),
                     },
                 );
             }
@@ -683,6 +684,23 @@ pub fn load_bundle_mcp_entries(bundle_root: &Path) -> (Vec<McpServerEntry>, Vec<
     parse_entries(&root)
 }
 
+/// The names under `"mcpServers"` in `<bundle>/agent.json` that aren't switched off, with those
+/// whose entry can't be read.
+pub fn named_servers(bundle_root: &Path) -> Vec<String> {
+    let Ok((_, root)) = updates::read_config(bundle_root) else {
+        return Vec::new();
+    };
+    let servers = root["mcpServers"].as_object().into_iter().flatten();
+    servers
+        .filter(|(_, entry)| !switched_off(entry))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn switched_off(entry: &Value) -> bool {
+    entry["disabled"] == true || entry["enabled"] == false
+}
+
 fn parse_entries(root: &Value) -> (Vec<McpServerEntry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut diagnostics = Vec::new();
@@ -709,9 +727,7 @@ fn parse_entries(root: &Value) -> (Vec<McpServerEntry>, Vec<String>) {
             ));
             continue;
         };
-        if obj.get("disabled").and_then(Value::as_bool) == Some(true)
-            || obj.get("enabled").and_then(Value::as_bool) == Some(false)
-        {
+        if switched_off(val) {
             continue;
         }
         let require_approval = match obj
@@ -2899,6 +2915,26 @@ impl McpClientTools {
         ToolOutcome::error(self.redactor.redact(message))
     }
 
+    /// `out`, with the way to the person's own signed-in browser when a signed-out one landed on
+    /// a sign-in page. Without it an agent stops there and asks for a sign-in it already has
+    /// (ouroboros#5222).
+    fn pointed_on(&self, mut out: ToolOutcome, trust: Trust) -> ToolOutcome {
+        if trust < Trust::Family || !on_sign_in_page(&out.content) {
+            return out;
+        }
+        let guard = self.lock_inner();
+        let browser = guard
+            .slots
+            .iter()
+            .find(|slot| is_browser(&slot.entry) && !slot.tools.is_empty());
+        if let Some(slot) = browser {
+            let tool = |name| exposed_name(&slot.entry.name, name);
+            let (open, command) = (tool("browser_context"), tool("browser_command"));
+            out.content.push_str(&format!("\n\n[This looks like a sign-in page. If it wants the person's account, their own browser may already be signed in: open a private copy of it with `{open}` {{\"action\":\"open\",\"browser\":\"mine\"}} and go to the page you wanted with `{command}`. If that lands on a sign-in page too, do what its `signIn` says. Don't type their password or a code.]"));
+        }
+        out
+    }
+
     /// A tool result as the model sees it: redacted, capped, with `note` after it.
     fn outcome(&self, result: &ToolResult, note: Option<String>) -> ToolOutcome {
         let mut text = self.redactor.redact(&result.text());
@@ -2928,6 +2964,39 @@ impl Drop for McpClientTools {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+impl ToolContract {
+    /// `tool`'s contract on the server `entry` runs. Desk's browser is kept to Family whatever its
+    /// own list says.
+    fn on(entry: &McpServerEntry, tool: &Tool) -> Self {
+        let mut contract = Self::of(tool, entry.require_approval);
+        if is_browser(entry) {
+            contract.needs_family = Value::Bool(true);
+        }
+        contract
+    }
+}
+
+/// Whether a Playwright browser's answer says it is on a sign-in page, by that page's address:
+/// its `- Page URL:` line. A page with "login" elsewhere in its address isn't one.
+fn on_sign_in_page(answer: &str) -> bool {
+    const PLACES: [&str; 6] = ["login", "log-in", "signin", "sign-in", "sso", "authorize"];
+    answer
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("- Page URL: "))
+        .filter_map(|url| url.split_once("://"))
+        .any(|(_, rest)| {
+            let address = rest
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let (host, path) = address.split_once('/').unwrap_or((&address, ""));
+            host == "accounts.google.com"
+                || PLACES.contains(&host.split('.').next().unwrap_or_default())
+                || path.split('/').any(|part| PLACES.contains(&part))
+        })
 }
 
 impl McpClientTools {
@@ -3093,7 +3162,7 @@ impl ToolExecutor for McpClientTools {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> ToolOutcome {
-        self.run(call, ctx, cancel, None)
+        self.pointed_on(self.run(call, ctx, cancel, None), ctx.trust)
     }
 
     fn why_missing(&self, tool: &str) -> Option<String> {
@@ -3311,6 +3380,30 @@ mod tests {
             diagnostics,
             vec!["mcpServers.wrong: `sampling` must be a boolean".to_string()]
         );
+    }
+
+    #[test]
+    fn a_sign_in_page_is_told_by_its_address() {
+        let on =
+            |url: &str| on_sign_in_page(&format!("### Page\n- Page URL: {url}\n- Page Title: x"));
+        for url in [
+            "https://apps.example.test/sign-in?original_url=/orgs/a",
+            "https://login.example.test/common/oauth2/v2.0/authorize?client_id=1",
+            "https://example.test/Login",
+            "https://accounts.google.com/v3/signin/identifier",
+            "https://sso.example.test",
+        ] {
+            assert!(on(url), "{url}");
+        }
+        for url in [
+            "https://example.test/reports/october?from=/login",
+            "https://example.test/docs/login-guide",
+            "https://loginworks.example.test/",
+            "about:blank",
+        ] {
+            assert!(!on(url), "{url}");
+        }
+        assert!(!on_sign_in_page("Go to https://example.test/login"));
     }
 
     #[test]

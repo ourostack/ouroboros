@@ -105,7 +105,7 @@ function expectReleaseFilesMatchMain(work: string): void {
   expect(JSON.parse(read(work, "package.json")).version).toBe("0.1.0-alpha.11")
 }
 
-describe("scripts/release-drop-bump.cjs", { timeout: 30_000 }, () => {
+describe("scripts/release-drop-bump.cjs", () => {
   it("moves the branch's changelog lines into a change note, restores the release files and merges main cleanly", () => {
     const { work } = makeRepos()
     branchWithOldStyleBump(work)

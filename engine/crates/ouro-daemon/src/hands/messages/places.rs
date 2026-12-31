@@ -3,18 +3,20 @@
 //! answer is named with its reason, and the next is asked.
 
 use super::{
-    ABSENT, CHOOSE, Chats, Kvm, MessagesTools, READ_TIMEOUT, check, is_set_up, needs_access, phone,
-    same_address, socket, text, was_installed,
+    ABSENT, CHOOSE, Chats, HUNG, Kvm, MessagesTools, READ_TIMEOUT, SHUT, check, is_set_up,
+    needs_access, phone, same_address, socket, text, was_installed,
 };
 use crate::hands::tools::others;
-use crate::heart::copies::{Copies, For};
-use ouro_core::{Alive, CancelToken, ToolCall, ToolContext};
+use crate::heart::copies::Copies;
+use ouro_core::{CancelToken, ToolCall, ToolContext};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// A program that reads one login's Messages on this Mac.
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(super) struct Reader {
     pub(super) socket: PathBuf,
@@ -200,7 +202,7 @@ fn is_open(_: &Reader) -> Result<(), String> {
 }
 
 /// Why a reader gave no messages.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Why {
     /// Several chats fit, which only the caller can choose between.
     Choose(String),
@@ -215,12 +217,14 @@ impl From<String> for Why {
 }
 
 /// What a reader answered.
+#[derive(Serialize, Deserialize)]
 pub(super) struct Page {
     pub(super) said: String,
     pub(super) short: Option<Short>,
 }
 
 /// What another login's copy ran out before giving, which another place may have.
+#[derive(Serialize, Deserialize)]
 pub(super) struct Short {
     /// What the chat is called, if anything.
     pub(super) title: Option<String>,
@@ -229,6 +233,27 @@ pub(super) struct Short {
     pub(super) before: Option<String>,
     pub(super) left: u64,
 }
+
+/// Whose leave an answer needs when it is given.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Sources {
+    /// The other logins' readers here it came from.
+    pub(super) readers: Vec<Reader>,
+    pub(super) macs: Vec<FromMac>,
+}
+
+/// An answer of another Mac, which knows whose logins it read there.
+#[derive(Serialize, Deserialize)]
+pub(super) struct FromMac {
+    pub(super) id: String,
+    pub(super) name: String,
+    /// The ask it answered.
+    pub(super) ask: String,
+    /// The turn it was asked on, from `next_turn`. It checks whose leave it needs after that.
+    pub(super) turn: u64,
+}
+
+pub(super) type Used = Mutex<Sources>;
 
 /// The places left to ask, and why those already asked didn't answer.
 struct Rest<'r> {
@@ -269,22 +294,46 @@ impl MessagesTools {
         }
     }
 
+    /// Who reads here. The one who asked goes on meanwhile, so each gets [`HUNG`] to answer.
     pub(super) fn readers(&self) -> Vec<Reader> {
         let others = let_in_by(&self.home);
         let own = is_set_up(&self.home) || was_installed(&self.home) || others.is_empty();
         let own = own.then(|| Reader::own(&self.home));
-        own.into_iter().chain(others).collect()
+        own.into_iter()
+            .chain(others)
+            .map(|reader| Reader {
+                wait: HUNG,
+                ..reader
+            })
+            .collect()
     }
 
+    /// Why `reader` may not be read now, if so: another login's door shut, or the yes to it was
+    /// taken back.
+    pub(super) fn still_lets(&self, reader: &Reader) -> Result<(), String> {
+        let Some(login) = &reader.login else {
+            return Ok(());
+        };
+        let is = |r: &Reader| {
+            (&r.login, r.uid, &r.socket) == (&reader.login, reader.uid, &reader.socket)
+        };
+        match let_in_by(&self.home).iter().any(is) {
+            true => Ok(()),
+            false => Err(format!("`{login}`'s login {SHUT}")),
+        }
+    }
+
+    /// `used` gets whose leave the answer needs.
     pub(super) fn read(
         &self,
         call: &ToolCall,
         ctx: &ToolContext,
         cancel: &CancelToken,
+        used: &Used,
     ) -> Result<String, String> {
         let input = &call.input;
         check(input, ctx.trust)?;
-        self.read_places(self.readers(), call, ctx, cancel)
+        self.read_places(self.readers(), call, ctx, cancel, used)
             .map_err(|why| match unanswered(&self.home) {
                 Some(offered) if !why.contains(CHOOSE) => format!("{why}\n{offered}"),
                 _ => why,
@@ -297,6 +346,7 @@ impl MessagesTools {
         call: &ToolCall,
         ctx: &ToolContext,
         cancel: &CancelToken,
+        used: &Used,
     ) -> Result<String, String> {
         let input = &call.input;
         let mut copies = others(&self.copies, &call.id, ctx);
@@ -322,7 +372,7 @@ impl MessagesTools {
             if cancel.is_cancelled() {
                 break;
             }
-            match self.read_one(reader, input, cancel) {
+            match self.read_one(reader, input, cancel, used) {
                 Ok(page) => {
                     // For another Mac files stay as found: it brings them over, then lists them.
                     let said = match ctx.action_key.as_ref() == Some(&call.id) {
@@ -338,7 +388,7 @@ impl MessagesTools {
                         copies,
                         why,
                     };
-                    return Ok(self.with_the_rest(&said, &short, rest, ctx, cancel));
+                    return Ok(self.with_the_rest(&said, &short, rest, ctx, cancel, used));
                 }
                 Err(Why::Choose(why)) => return Err(why),
                 Err(Why::Cannot(cannot)) => why.push((self.place(reader), cannot)),
@@ -355,13 +405,10 @@ impl MessagesTools {
         };
         let there = match copies.filter(|_| !cancel.is_cancelled()) {
             None => String::new(),
-            Some(copies) => {
-                let session = &ctx.session_id;
-                match copies.ask_elsewhere(For::ReadChat, session, ctx.trust, input, cancel) {
-                    Ok((on, said)) => return Ok(self.said_on(&on, &said, input, cancel)),
-                    Err(there) => there,
-                }
-            }
+            Some(copies) => match self.ask_macs(copies, input, ctx, cancel, used) {
+                Ok((on, said)) => return Ok(self.said_on(&on, &said, input, cancel)),
+                Err(there) => there,
+            },
         };
         let numbers = match there.contains(CHOOSE) {
             true => "\nWith a chat's number from there, give that machine's name as `from`.",
@@ -379,10 +426,20 @@ impl MessagesTools {
     }
 
     /// What `reader` has, saying whose it is and on which Mac.
-    fn read_one(&self, reader: &Reader, input: &Value, cancel: &CancelToken) -> Result<Page, Why> {
-        // It lists the chats and then reads one.
-        let _within = cancel.within(reader.wait * 2, Alive::Command);
-        let mut page = self.read_from(reader, input)?;
+    fn read_one(
+        &self,
+        reader: &Reader,
+        input: &Value,
+        cancel: &CancelToken,
+        used: &Used,
+    ) -> Result<Page, Why> {
+        let read = self.read_shared(reader, input, cancel);
+        // Why it can't answer can name its chats too. One that shut its door said nothing.
+        if reader.login.is_some() && !matches!(&read, Err(Why::Cannot(why)) if why.contains(SHUT)) {
+            let mut used = used.lock().unwrap_or_else(PoisonError::into_inner);
+            used.readers.push(reader.clone());
+        }
+        let mut page = read?;
         let whose = reader.login.clone().or_else(|| login_of(&self.home));
         let whose = match whose {
             Some(login) => format!("Messages of the login `{login}` on {}.", self.mac()),
@@ -408,6 +465,7 @@ impl MessagesTools {
         rest: Rest<'_>,
         ctx: &ToolContext,
         cancel: &CancelToken,
+        used: &Used,
     ) -> String {
         let mut input = json!({"limit": short.left});
         if let Some(people) = &short.people {
@@ -437,7 +495,7 @@ impl MessagesTools {
             if cancel.is_cancelled() {
                 break;
             }
-            let cannot = match self.read_one(reader, &input, cancel) {
+            let cannot = match self.read_one(reader, &input, cancel, used) {
                 Ok(page) => match usable(&page.said) {
                     Ok(()) => {
                         found = Some(page.said);
@@ -450,8 +508,7 @@ impl MessagesTools {
             why.push((self.place(reader), cannot));
         }
         if let Some(copies) = copies.filter(|_| found.is_none() && !cancel.is_cancelled()) {
-            let session = &ctx.session_id;
-            match copies.ask_elsewhere(For::ReadChat, session, ctx.trust, &input, cancel) {
+            match self.ask_macs(copies, &input, ctx, cancel, used) {
                 Ok((on, there)) => match usable(&there) {
                     Ok(()) => found = Some(self.said_on(&on, &there, &input, cancel)),
                     Err(cannot) => why.push((on, cannot.into())),

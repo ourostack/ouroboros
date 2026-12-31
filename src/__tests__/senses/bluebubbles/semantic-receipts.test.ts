@@ -2244,7 +2244,7 @@ describe("BlueBubbles durable semantic store", () => {
       getBlueBubblesSemanticPaths("synthetic-agent").coordinates,
       `${oppositeHash}.owner.lock`,
     ))).toBe(false)
-  }, 30_000)
+  })
 
   it("refuses a live coordinate owner under the same 50 ms and 5,000 ms liveness contract", async () => {
     const store = await loadSemanticStore()
@@ -2397,7 +2397,7 @@ describe("BlueBubbles durable semantic store", () => {
     ])
     expect(Math.max(...differentKeys.map((result) => result.acquiredAtMs)))
       .toBeLessThan(Math.min(...differentKeys.map((result) => result.releasedAtMs)))
-  }, 30_000)
+  })
 
   it("creates a versioned SQLite ownership authority while retaining canonical JSON evidence", async () => {
     const store = await loadSemanticStore()
@@ -2775,7 +2775,7 @@ describe("BlueBubbles durable semantic store", () => {
       lease as SemanticClaimLeaseForTest,
     )).toBe(true)
     await child
-  }, 30_000)
+  })
 
   it.each([
     ["version", (ownership: Database.Database) => {
@@ -2904,7 +2904,7 @@ describe("BlueBubbles durable semantic store", () => {
       getBlueBubblesSemanticPaths("synthetic-agent").root,
       "ownership.sqlite",
     )).subarray(0, 16).toString("binary")).toBe("SQLite format 3\u0000")
-  }, 30_000)
+  })
 
   it("allows one claimant per key, waits in 50 ms steps, and lets different keys proceed independently", async () => {
     const store = await loadSemanticStore()

@@ -923,7 +923,7 @@ describe("actual Teams feedback adapter and leased pipeline", () => {
 
 // A message a dead process admitted but never answered is answered by the next process, or recorded as failed when
 // part of its reply already went out or its tries are used up. A reply that went out is never sent again.
-describe("Teams messages whose turn never finished", { timeout: 20_000 }, () => {
+describe("Teams messages whose turn never finished", () => {
   const sessionFile = () => path.join(state.root, "sessions", "owner", "private-chat.json")
 
   /** The state a process leaves when it dies mid-turn: the admission, and a journal entry with one attempt counted. */

@@ -249,7 +249,7 @@ fn reasoning_effort_only_when_configured() {
     let b = body(&t, 1);
     assert_eq!(b["reasoning_effort"], "high");
     assert!(b.get("max_tokens").is_none());
-    assert_eq!(b["max_completion_tokens"], json!(16384));
+    assert_eq!(b["max_completion_tokens"], json!(100_000));
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn effort_and_max_tokens_clamp_for_openai_chat_and_ignore_unsupported() {
     // 1. GPT-5 accepts xhigh reasoning_effort and clamps oversized max_tokens to 128000.
     let mut r1 = req("gpt-5");
     r1.effort = Some(Effort::Xhigh);
-    r1.max_tokens = 250_000;
+    r1.max_tokens = Some(250_000);
     events(&openai, &r1);
     assert_eq!(body(&t, 0)["reasoning_effort"], "xhigh");
     assert_eq!(body(&t, 0)["max_completion_tokens"], json!(128_000));
@@ -277,7 +277,7 @@ fn effort_and_max_tokens_clamp_for_openai_chat_and_ignore_unsupported() {
     // 3. gpt-4o ignores effort gracefully and clamps max_tokens to 16384.
     let mut r3 = req("gpt-4o");
     r3.effort = Some(Effort::High);
-    r3.max_tokens = 65_536;
+    r3.max_tokens = Some(65_536);
     events(&openai, &r3);
     assert!(body(&t, 2).get("reasoning_effort").is_none());
     assert_eq!(body(&t, 2)["max_completion_tokens"], json!(16_384));

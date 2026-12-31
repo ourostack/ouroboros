@@ -147,7 +147,7 @@ describe("trusted Shepherd mandate store", () => {
     expect(receipts[0]).toMatchObject({ revision: 1, operation: "grant" })
     expect(receipts).toEqual([receipts[0], receipts[0], receipts[0]])
     expect(readShepherdMandates(root).revision).toBe(1)
-  }, 20_000)
+  })
 
   it("rejects malformed administrative requests without creating state", async () => {
     const invalid: unknown[] = [

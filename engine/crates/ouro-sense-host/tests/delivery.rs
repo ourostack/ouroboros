@@ -331,12 +331,17 @@ fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so(
     assert!(rig.host.wait_idle(T));
     client.send_inbound(&dm("t1", "tell me")).unwrap();
     assert!(rig.host.wait_idle(T));
-    let finals = sense.whole(OutboundKind::StreamFinal);
+    for _ in 0..2 {
+        let (_, sends) = rig.store.failures_since(0).unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].recipient.as_deref(), Some("chat-dm:c1"));
+        assert_eq!(sends[0].reason.as_deref(), Some("stopped while sending"));
+    }
+    assert_eq!(sense.whole(OutboundKind::StreamFinal), 1);
     assert_eq!(sense.whole(OutboundKind::Message), 0, "{:?}", sense.kinds());
     assert_eq!(attempted(&rig), 0);
     client.send_inbound(&dm("t2", "thanks")).unwrap();
     assert!(rig.host.wait_idle(T));
-    assert!(finals >= 1);
     let turns = turns.lock().unwrap();
     assert!(
         turns[1..].iter().any(|t| t.contains("may not have")),
@@ -353,7 +358,7 @@ fn an_answer_goes_out_at_once_on_the_connection_a_restarted_sense_came_back_on()
     let runner = FnRunner::new(move |_, on_delta| {
         on_delta("Here is the whole ");
         begun.send(()).unwrap();
-        wait_go.lock().unwrap().recv_timeout(T).unwrap();
+        wait_go.lock().unwrap().recv_timeout(PARKED).unwrap();
         TurnReply::Text(ANSWER.into())
     });
     let rig = rig_with(runner, |c| c.outbound_retry_ms = vec![0, 0, 0]);
@@ -640,7 +645,7 @@ fn stalled_first(wait_for_second: bool) {
         fn recover_outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
             self.entered.send(p.idempotency_key.clone()).unwrap();
             if p.idempotency_key == "tool:send_message:active" {
-                self.release.lock().unwrap().recv_timeout(T).unwrap();
+                self.release.lock().unwrap().recv_timeout(PARKED).unwrap();
             }
             Ok(DeliveryReceipt {
                 external_message_id: "original".into(),
@@ -885,6 +890,44 @@ impl SenseHandler for FoundLater {
             other_message_ids: Vec::new(),
         })
     }
+}
+
+#[test]
+fn a_late_message_id_without_delivery_does_not_confirm_an_ordinary_reply() {
+    #[derive(Default)]
+    struct Accepted {
+        posts: Mutex<usize>,
+    }
+    impl SenseHandler for Accepted {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            *self.posts.lock().unwrap() += 1;
+            Err(RpcError::new(code::UNCONFIRMED, "stopped while sending"))
+        }
+
+        fn outbound_receipt(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Ok(DeliveryReceipt {
+                external_message_id: "accepted-1".into(),
+                delivered_at: DELIVERY_UNCONFIRMED,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let runner = FnRunner::new(|_, _| TurnReply::Text(ANSWER.into()));
+    let rig = rig_with(runner.clone(), imessage);
+    let phone = Arc::new(Accepted::default());
+    let client = connect_as(&rig, "imessage", phone.clone());
+    assert!(rig.host.wait_idle(T));
+    client
+        .send_inbound(&inbound("imessage", "room", "dana-ext", "q1", "When?"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    let sends = rig.host.check_imessage_sends("imessage:room").unwrap();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].kind, ouro_arc::MomentKind::Unconfirmed);
+    assert!(sends[0].text.contains("stopped while sending"));
+    assert!(runner.arrived.lock().unwrap().is_empty());
+    assert_eq!(*phone.posts.lock().unwrap(), 1);
+    client.shutdown();
 }
 
 /// A look at the chat can find a side turn's answer long after it went. It answers what that
@@ -1303,6 +1346,47 @@ fn an_imessage_check_leaves_a_late_refusal_for_the_next_budget_and_retires_old_c
 }
 
 #[test]
+fn a_refusal_before_handoff_keeps_the_reason_and_releases_only_the_words() {
+    let (rig, _) = imessage_rig();
+    let phone = Scripted::new(|_, n| {
+        if n == 1 {
+            let mut error = RpcError::new(code::RETRYABLE, "helper disconnected\n?token=private");
+            error.data = Some(serde_json::json!({"nothing_sent":true}));
+            return Err(error);
+        }
+        Ok(())
+    });
+    let client = connect_as(&rig, "imessage", phone.clone());
+    let key = "tool:send_message:trip:1:d";
+    let send = |key| rig.host.send_proactive("imessage", "room", ANSWER, key);
+    let error = send(key).unwrap_err();
+    let row = rig.store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(row.status, SideEffectStatus::Cleared);
+    assert!(row.receipt.is_none());
+    let events = rig
+        .store
+        .flight_events(&ouro_arc::day_from_ms(row.attempted_at_ms))
+        .unwrap();
+    let failure = events
+        .iter()
+        .find(|e| e["event"] == "side_effect.failed" && e["idempotency_key"] == key)
+        .unwrap();
+    assert!(
+        failure["reason"]
+            .as_str()
+            .unwrap()
+            .contains("helper disconnected")
+    );
+    assert!(!failure.to_string().contains("private") && !error.contains("private"));
+    assert!(send(key).is_err());
+    assert_eq!(phone.whole(OutboundKind::Message), 1);
+    assert_eq!(send("tool:send_message:trip:2:d").unwrap(), "ext-1");
+    assert_eq!(phone.whole(OutboundKind::Message), 2);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
 fn an_unconfirmed_imessage_holds_its_words_back_for_ten_minutes_and_not_for_good() {
     let (rig, clock, phone, client) = unsure_phone();
     let send = |key: &str| {
@@ -1370,6 +1454,117 @@ fn a_late_word_that_nothing_was_sent_is_kept_and_lets_the_words_go_again() {
         client.shutdown();
         rig.host.shutdown();
     }
+}
+
+#[test]
+fn a_threaded_send_waits_out_a_failed_lookup_but_no_other_refusal() {
+    struct Stalled {
+        failures: Mutex<usize>,
+        marked: bool,
+        asked: Mutex<Vec<(String, Option<String>)>>,
+    }
+    impl SenseHandler for Stalled {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            (self.asked.lock().unwrap()).push((p.idempotency_key, p.in_reply_to));
+            let mut left = self.failures.lock().unwrap();
+            if *left == 0 {
+                return Ok(DeliveryReceipt {
+                    external_message_id: "landed".into(),
+                    delivered_at: 1,
+                    other_message_ids: vec![],
+                });
+            }
+            *left -= 1;
+            let mut error = RpcError::new(code::RETRYABLE, "Nothing was sent. No lookup");
+            error.data = Some(
+                serde_json::json!({"nothing_sent": true, "target_not_looked_up": self.marked}),
+            );
+            Err(error)
+        }
+    }
+    let key = "tool:send_message:trip:1:d";
+    // How many sends fail, whether only the lookup did, how often it is asked, whether it lands.
+    for (failures, marked, asked, lands) in [
+        (2, true, 3, true),
+        (9, true, 4, false),
+        (1, false, 1, false),
+    ] {
+        let rig = rig_with(FnRunner::new(|_, _| TurnReply::Silent), |c| {
+            imessage(c);
+            c.outbound_retry_ms = vec![0, 0, 0];
+        });
+        let phone = Arc::new(Stalled {
+            failures: Mutex::new(failures),
+            marked,
+            asked: Mutex::default(),
+        });
+        let client = connect_as(&rig, "imessage", phone.clone());
+        let sent = rig.host.send_proactive_with_receipt(
+            "imessage",
+            "room",
+            Some("question"),
+            ANSWER,
+            &[],
+            key,
+        );
+        assert_eq!(sent.is_ok(), lands, "{sent:?}");
+        if let Err(why) = sent {
+            assert!(why.contains("Nothing was sent"), "{why}");
+        }
+        assert_eq!(
+            *phone.asked.lock().unwrap(),
+            vec![(key.to_string(), Some("question".to_string())); asked]
+        );
+        client.shutdown();
+        rig.host.shutdown();
+    }
+}
+
+/// The sense drops out while a send waits to be tried again, and is still away at the next try.
+#[test]
+fn a_threaded_send_that_waits_goes_out_once_its_sense_is_back() {
+    struct Phone(Mutex<Vec<String>>, bool);
+    impl SenseHandler for Phone {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.0.lock().unwrap().push(p.idempotency_key);
+            if self.1 {
+                return Ok(DeliveryReceipt {
+                    external_message_id: "landed".into(),
+                    delivered_at: 1,
+                    other_message_ids: vec![],
+                });
+            }
+            let mut error = RpcError::new(code::RETRYABLE, "Nothing was sent. No lookup");
+            error.data =
+                Some(serde_json::json!({"nothing_sent": true, "target_not_looked_up": true}));
+            Err(error)
+        }
+    }
+    let rig = rig_with(FnRunner::new(|_, _| TurnReply::Silent), |c| {
+        imessage(c);
+        c.outbound_retry_ms = vec![1_000, 5_000];
+    });
+    let away = Arc::new(Phone(Mutex::default(), false));
+    let client = connect_as(&rig, "imessage", away.clone());
+    let host = rig.host.clone();
+    let key = "tool:send_message:drop:1:d";
+    let sending = std::thread::spawn(move || {
+        host.send_proactive_with_receipt("imessage", "room", Some("q"), ANSWER, &[], key)
+    });
+    let waits = |n: usize| {
+        let events = rig.sink.events();
+        events.iter().filter(|e| e.name == "outbound_retry").count() == n
+    };
+    wait_for("the first wait", || waits(1));
+    client.shutdown();
+    wait_for("the second wait", || waits(2));
+    let back = Arc::new(Phone(Mutex::default(), true));
+    let client = connect_as(&rig, "imessage", back.clone());
+    let sent = sending.join().unwrap();
+    assert_eq!(sent, Ok(("landed".to_string(), false)));
+    assert_eq!(*away.0.lock().unwrap(), [key]);
+    assert_eq!(*back.0.lock().unwrap(), [key]);
+    client.shutdown();
 }
 
 #[test]

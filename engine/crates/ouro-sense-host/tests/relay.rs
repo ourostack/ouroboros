@@ -102,7 +102,7 @@ impl Hold {
         let mut s = self.state.lock().unwrap();
         s.0 = true;
         self.cv.notify_all();
-        let (_s, wait) = self.cv.wait_timeout_while(s, T, |s| !s.1).unwrap();
+        let (_s, wait) = self.cv.wait_timeout_while(s, PARKED, |s| !s.1).unwrap();
         assert!(!wait.timed_out(), "the turn was never let go");
     }
     fn wait_arrived(&self) {

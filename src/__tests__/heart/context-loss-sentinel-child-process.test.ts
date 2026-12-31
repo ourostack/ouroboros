@@ -75,5 +75,5 @@ describe.skipIf(!process.env.SENTINEL_AGENT_ROOT)("child Sentinel refresh", () =
     }
     const lastId = rounds ? `${id}-${rounds - 1}` : id
     expect(readContextLossSentinelView(agentRoot, { limit: 100 }).history.map((entry) => entry.id)).toContain(lastId)
-  }, 50_000)
+  })
 })

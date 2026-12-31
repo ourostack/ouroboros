@@ -9,7 +9,7 @@
 //! fails is retried by the upkeep loop with backoff, and a keepalive refresh that crosses a stop
 //! in flight is cleared again once it lands.
 
-use crate::api::{BlueBubblesApi, ReplyTarget, SendTo, canonical_to_tapback};
+use crate::api::{BlueBubblesApi, ReplyTarget, SendTo, canonical_to_tapback, target_not_looked_up};
 use crate::delivery::{Book, Delivery, Part, hash, storage, uncertain};
 use crate::find_my;
 use crate::format::{Bubble, render_imessage};
@@ -487,6 +487,9 @@ impl IMessageHandler {
         let mut delivery = book.lookup(&self.api, p, mode != SendMode::New)?;
         if let Some(receipt) = delivery.receipt {
             return Ok(receipt);
+        }
+        if mode == SendMode::Check && delivery.not_started {
+            return Err(target_not_looked_up("it did not answer in time"));
         }
         if self.paused.load(Ordering::SeqCst) {
             return Err(RpcError::paused("sense is paused"));

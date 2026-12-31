@@ -3440,7 +3440,8 @@ def _with_train_skills(w: World) -> None:
     desk = release / "desk"
     (desk / ".ouro-desk.json").write_text(json.dumps({"tree": pin["tree"]}))
     (desk / "mcp").mkdir()
-    (desk / "mcp/bootstrap.cjs").write_text("""\
+    for server in ("bootstrap.cjs", "web.cjs"):
+        (desk / "mcp" / server).write_text("""\
 require("readline").createInterface({input: process.stdin}).on("line", line => {
   const {id, method, params} = JSON.parse(line);
   if (id === undefined) return;

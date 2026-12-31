@@ -821,7 +821,7 @@ pub fn probe_lane_models(
             model,
             vec![ouro_core::Message::user_text("Reply with the word OK.")],
         );
-        request.max_tokens = 16;
+        request.max_tokens = Some(16);
         ask_once(&executor, &request, clock.as_ref()).map_err(|e| Unanswered {
             why: redactor.redact(&e.to_string()),
             cause: Silence::from(&e),
@@ -934,7 +934,7 @@ fn test_request(agent: &AgentConfig, lane: LaneName, model: &str) -> ModelReques
         vec![ouro_core::Message::user_text("Reply with the word OK.")],
     );
     // 4096 tokens: Copilot agent 12-22, room for a high effort's thinking before a one-word answer; guess, not measured
-    request.max_tokens = settings.max_tokens.unwrap_or(4096).min(4096);
+    request.max_tokens = Some(settings.max_tokens.unwrap_or(4096).min(4096));
     request.effort = settings.effort;
     request.thinking = settings.thinking.clone();
     request
@@ -1145,8 +1145,12 @@ pub fn check_sign_ins(creds: &Arc<CredentialManager>, ctx: &BuildContext) -> Che
     }
 }
 
-/// One finding per model of `agent`'s that didn't answer, naming each lane that uses it. `agent` is
-/// as `ouro --agent` takes it ([`ouro_core::ouro_cli::agent_word`]).
+/// The one finding for a machine that could reach none of the models it asked.
+pub const NONE_REACHED: &str = "lane_models_unreachable";
+
+/// One finding per model of `agent`'s that didn't answer, naming each lane that uses it, or
+/// [`NONE_REACHED`] alone when none could be reached at more than one provider: what they share is
+/// this machine. `agent` is as `ouro --agent` takes it ([`ouro_core::ouro_cli::agent_word`]).
 pub fn lane_probe_diagnostics(agent: &str, probes: &[LaneProbe]) -> Vec<Diagnostic> {
     let mut silent: Vec<(&LaneProbe, &Unanswered, Vec<String>)> = Vec::new();
     for p in probes {
@@ -1164,6 +1168,34 @@ pub fn lane_probe_diagnostics(agent: &str, probes: &[LaneProbe]) -> Vec<Diagnost
             Some((.., lanes)) => lanes.push(used),
             None => silent.push((p, why, vec![used])),
         }
+    }
+    let unreached = |p: &LaneProbe| {
+        p.answered
+            .as_ref()
+            .is_err_and(|e| e.cause == Silence::Unreachable)
+    };
+    let providers: BTreeSet<&str> = probes.iter().map(|p| p.provider.as_str()).collect();
+    if providers.len() > 1 && probes.iter().all(unreached) {
+        let models: Vec<String> = silent
+            .iter()
+            .map(|(p, ..)| format!("`{}/{}`", p.provider, p.model))
+            .collect();
+        let whys: BTreeSet<&str> = silent.iter().map(|(_, e, _)| e.why.as_str()).collect();
+        return vec![Diagnostic::new(
+            Severity::Error,
+            NONE_REACHED,
+            format!(
+                "this machine couldn't reach any of the {} models it asked, at {} providers: {} ({})",
+                models.len(),
+                providers.len(),
+                models.join(", "),
+                whys.into_iter().collect::<Vec<_>>().join("; ")
+            ),
+            RepairActor::AgentRunnable,
+            format!(
+                "check this machine's network connection, then run `ouro models --agent {agent} --test`"
+            ),
+        )];
     }
     let finding = |(p, Unanswered { why, cause }, lanes): (
         &LaneProbe,

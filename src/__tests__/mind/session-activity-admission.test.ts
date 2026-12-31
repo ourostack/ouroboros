@@ -128,5 +128,5 @@ describe("durable session activity admission", () => {
     })))
     expect(results.filter(state => state === "admitted")).toHaveLength(1)
     expect(results.filter(state => state === "duplicate")).toHaveLength(3)
-  }, 15_000)
+  })
 })

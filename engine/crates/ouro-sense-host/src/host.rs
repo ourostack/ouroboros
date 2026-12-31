@@ -108,8 +108,10 @@ fn receipt_timeout(transport: &str, attachments: &[AttachmentRef]) -> Duration {
     }
     // #4015, 2026-12-27: allow a second send for the caption if an older peer
     // declines files. One window can expire after a card lookup and two routes.
+    // Teams gets the words, then makes each picture fit and posts it.
     let sends = match transport {
         "a2a" if files > 0 => files.max(2),
+        "teams" => 1 + files * 2,
         _ => files.max(1),
     };
     SEND_TIMEOUT * u32::try_from(sends).unwrap_or(u32::MAX)
@@ -938,6 +940,11 @@ impl Conv {
             still_ms: (t.mailbox.as_ref()).map_or(now_ms.saturating_sub(t.started_ms), |m| {
                 m.token.still().as_millis() as u64
             }),
+            since_progress_ms: (t.mailbox.as_ref())
+                .map_or(now_ms.saturating_sub(t.started_ms), |m| {
+                    m.token.since_beat().as_millis() as u64
+                }),
+            waits: t.mailbox.as_ref().is_some_and(|m| m.token.waits()),
             queued_count: self.queue.len(),
             steerable: t.mailbox.as_ref().is_some_and(|m| !m.token.is_cancelled()),
         }
@@ -1896,16 +1903,23 @@ impl Host {
         handed: &Handed<'_>,
         trust: Trust,
     ) -> Result<Relayed, String> {
-        self.check_unprompted(sense_id)?;
+        let unread = |e| format!("could not read the hand-off journal: {e}");
+        let handed_before = self.was_handed(sense_id, handed.key).map_err(unread)?;
+        self.check_unprompted(sense_id).map_err(|why| {
+            if handed_before {
+                why
+            } else {
+                self.refused_before_attempt(handed.key, &why)
+            }
+        })?;
+        if handed_before {
+            return Ok(Relayed::AlreadyHanded);
+        }
         let transport = self.unprompted_transport(sense_id);
         let conversation_id = &self.address_now(&transport, conversation_id);
         let ck = conv_key(&transport, conversation_id);
         let key = relay::turn_key(sense_id, &transport, handed.key);
-        let unread = |e| format!("could not read the hand-off journal: {e}");
         let store = &self.inner.store;
-        if self.was_handed(sense_id, handed.key).map_err(unread)? {
-            return Ok(Relayed::AlreadyHanded);
-        }
         // Sent before a turn started here: the caller's send says so.
         if store.get_side_effect(handed.key).map_err(unread)?.is_some()
             || !lock(&self.inner.convs).running.contains_key(&ck)
@@ -6362,7 +6376,7 @@ impl Host {
     }
 
     /// The payload a one-row lookup in the journals finds.
-    fn recall_payload(&self, sql: &str, bind: &[&str]) -> Option<Value> {
+    pub(crate) fn recall_payload(&self, sql: &str, bind: &[&str]) -> Option<Value> {
         (self.inner.store.find_payload(sql, bind)).unwrap_or_else(|e| {
             self.emit(
                 "reply_context_unavailable",
@@ -6793,7 +6807,7 @@ impl Host {
             }
             let refused = match &error {
                 LinkError::Rejected(e) => Some(e),
-                LinkError::Disconnected | LinkError::Timeout => None,
+                LinkError::BeforeWrite | LinkError::Disconnected | LinkError::Timeout => None,
             };
             let retryable =
                 refused.is_some_and(|e| matches!(e.code, code::RETRYABLE | code::BACKPRESSURE));
@@ -6881,14 +6895,18 @@ impl Host {
                         && approval.is_none()
                         && self.plain_answer(key) =>
                 {
+                    let detail = failure_detail(&self.inner.config.redactor, &e.message);
+                    let partial = error.partial().is_some();
                     if let Some(attempt) = recovering_message {
-                        let detail = failure_detail(&self.inner.config.redactor, &e.message);
-                        return self.park_imessage(
-                            key,
-                            attempt,
-                            &detail,
-                            error.partial().is_some(),
-                        );
+                        return self.park_imessage(key, attempt, &detail, partial);
+                    }
+                    if let Err(error) =
+                        self.inner
+                            .store
+                            .unconfirmed_send(key, &detail, partial, self.now())
+                    {
+                        self.alert("outbound_uncertainty_not_saved", key, &error.to_string());
+                        return false;
                     }
                     self.give_up(link, params, e)
                 }
@@ -7076,12 +7094,11 @@ impl Host {
         self.inner.runner.arrived(to, group, &said, read);
     }
 
-    /// Settles an answer that will not be sent again as `unknown`: it may have partly landed.
+    /// The original answer is now `unknown`: it may have partly landed.
     /// A streamed answer that could not be finished goes out whole as a new message, once, unless
     /// it may already be there whole; anything else that said something is told to the agent on its next turn there.
     fn give_up(&self, link: &SenseLink, params: &OutboundParams, refusal: &RpcError) -> bool {
         let key = params.idempotency_key.as_str();
-        let _ = self.inner.store.quarantine_side_effect(key, self.now());
         let says_something = !params.text.trim().is_empty() || params.composed_ui.is_some();
         let may_be_whole = refusal.code == code::UNCONFIRMED;
         // The host chose where its own words go, so when nothing went there (the message is gone,
@@ -7239,8 +7256,8 @@ impl Host {
     }
 
     /// [`Host::send_proactive`] with files [`Host::prepare_attachments`] staged. The sense
-    /// sends them before the text, or after it on Telegram, and the text may be empty when there
-    /// is at least one. The journal keeps the staged copies' paths, never their bytes.
+    /// sends them before the text, or after it on Teams and Telegram, and the text may be empty
+    /// when there is at least one. The journal keeps the staged copies' paths, never their bytes.
     pub fn send_proactive_with_attachments(
         &self,
         sense_id: &str,
@@ -7308,7 +7325,8 @@ impl Host {
         if idempotency_key.trim().is_empty() {
             return Err("idempotency_key must not be empty".into());
         }
-        self.check_unprompted(sense_id)?;
+        let refused = |why: String| self.refused_before_attempt(idempotency_key, &why);
+        self.check_unprompted(sense_id).map_err(refused)?;
         let transport = self.unprompted_transport(sense_id);
         // A send tried before keeps the address it was journaled with, so its key still matches.
         let kept = self
@@ -7323,15 +7341,18 @@ impl Host {
             }
             _ => self.address_now(&transport, conversation_id),
         };
-        let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
+        let link = self
+            .link_for(sense_id)
+            .map_err(|error| refused(error.to_string()))?;
         if !attachments.is_empty() && !link.capabilities.media_upload {
-            return Err(format!(
+            return Err(refused(format!(
                 "sense `{sense_id}` can't send attachments; send the text alone or use a sense that can"
-            ));
+            )));
         }
         for m in attachments {
-            media::check_staged(&self.inner.config.media, m)
-                .map_err(|e| format!("attachment `{}` is not ready to send: {e}", m.name))?;
+            media::check_staged(&self.inner.config.media, m).map_err(|e| {
+                refused(format!("attachment `{}` is not ready to send: {e}", m.name))
+            })?;
         }
         let params = OutboundParams {
             meta: SenseLink::blank_meta(),
@@ -7494,6 +7515,29 @@ impl Host {
         }
     }
 
+    fn refused_before_attempt(&self, key: &str, why: &str) -> String {
+        match self.record_preflight_refusal(key, why) {
+            Ok(reason) | Err(reason) => reason,
+        }
+    }
+
+    /// Only a recorded refusal lets another copy say that nothing was sent.
+    pub fn record_preflight_refusal(&self, key: &str, why: &str) -> Result<String, String> {
+        let reason = failure_detail(&self.inner.config.redactor, why);
+        match self
+            .inner
+            .store
+            .record_failed_send(key, None, &reason, self.now())
+        {
+            Ok(true) => Ok(reason),
+            Ok(false) => Err(reason),
+            Err(error) => {
+                self.alert("outbound_refusal_not_saved", key, &error.to_string());
+                Err(format!("{reason}. Could not save the outcome: {error}"))
+            }
+        }
+    }
+
     /// Refuses an outbound action while the host or the sense is paused.
     fn check_unprompted(&self, sense_id: &str) -> Result<(), String> {
         if self.inner.notices.is_paused().unwrap_or(false) {
@@ -7633,7 +7677,7 @@ impl Host {
             )
             .map_err(|e| format!("failed to journal outbound side effect: {e}"))?;
         drop(booking);
-        match outcome {
+        let attempt = match outcome {
             SideEffectWithPayloadOutcome::Existing { record, .. } => {
                 if let Some(receipt) = record.receipt {
                     return Ok((receipt_message_id(&receipt, idempotency_key), true));
@@ -7677,9 +7721,10 @@ impl Host {
                     "outbound `{idempotency_key}` conflicts with an existing stored payload; refusing duplicate send"
                 ));
             }
-            SideEffectWithPayloadOutcome::Started { .. } => {}
-        }
-        self.recheck_unprompted(sense_id, idempotency_key)?;
+            SideEffectWithPayloadOutcome::Started { attempt, .. } => attempt,
+        };
+        self.recheck_unprompted(sense_id, idempotency_key)
+            .map_err(|why| self.refused_before_attempt(idempotency_key, &why))?;
         self.emit(
             "outbound_attempted",
             Level::Info,
@@ -7693,11 +7738,40 @@ impl Host {
         self.inner.runner.sending(sense_id);
         self.catch_up_pause(link);
         let patience = receipt_timeout(&params.transport, &params.attachments);
-        let result = if imessage {
-            link.send_imessage(params, patience)
-        } else {
-            link.request(method::OUTBOUND, params, patience)
+        let send = |link: &SenseLink| {
+            if imessage {
+                link.send_imessage(params, patience)
+            } else {
+                link.request(method::OUTBOUND, params, patience)
+            }
         };
+        let mut result = send(link);
+        // Nothing was posted, and the words are lost if they are given up now (#5363).
+        for &wait_ms in &self.inner.config.outbound_retry_ms {
+            let Err(error) = &result else { break };
+            if !(imessage && supports_idempotency && error.target_not_looked_up()) {
+                break;
+            }
+            self.emit(
+                "outbound_retry",
+                Level::Warn,
+                &[
+                    ("key", json!(idempotency_key)),
+                    ("error", json!(error.to_string())),
+                    ("wait_ms", json!(wait_ms)),
+                ],
+            );
+            std::thread::sleep(Duration::from_millis(wait_ms));
+            if self.inner.closed.load(Ordering::SeqCst) || self.check_unprompted(sense_id).is_err()
+            {
+                break;
+            }
+            // The sense may have reconnected during the wait, or still be on its way back.
+            let Ok(link) = self.link_for(sense_id) else {
+                continue;
+            };
+            result = send(&link);
+        }
         match result {
             Ok(v) => {
                 if let Err(error) = self.record_returned_receipt(idempotency_key, &v) {
@@ -7735,25 +7809,27 @@ impl Host {
                 if self.settle_ended_call(link, idempotency_key, None, &e, false) {
                     return Err(format!("sense `{sense_id}` failed to deliver: {e}"));
                 }
-                // The agent hears of the failure and decides what to do next, so recovery must
-                // never send this later on its own. It may have partly gone out: unknown.
-                if imessage {
-                    if e.imessage_refused() {
-                        if let Err(error) = store.record_refusal(idempotency_key, None, self.now())
-                        {
-                            self.alert(
-                                "outbound_refusal_not_saved",
-                                idempotency_key,
-                                &error.to_string(),
-                            );
+                let why = match &e {
+                    LinkError::Rejected(r) => r.message.clone(),
+                    _ => e.to_string(),
+                };
+                let detail = failure_detail(&self.inner.config.redactor, &why);
+                if attempt == 1
+                    && (e == LinkError::BeforeWrite || (imessage && e.imessage_refused()))
+                {
+                    match store.record_failed_send(idempotency_key, Some(attempt), &detail, self.now()) {
+                        Ok(true) => {
+                            return Err(format!("sense `{sense_id}` refused this send; nothing was sent: {detail}"));
                         }
-                        return Err(format!("iMessage refused this send: {e}"));
+                        Ok(false) => return Err("Another attempt may have sent this message. Check the chat before sending again.".into()),
+                        Err(error) => {
+                            self.alert("outbound_refusal_not_saved", idempotency_key, &error.to_string());
+                            return Err(format!("Could not save the refusal: {error}. Check the chat before sending again."));
+                        }
                     }
-                    let why = match &e {
-                        LinkError::Rejected(r) => r.message.clone(),
-                        _ => e.to_string(),
-                    };
-                    let detail = failure_detail(&self.inner.config.redactor, &why);
+                }
+                // An error after dispatch may have left some or all of the message in the chat.
+                if imessage {
                     let partial = e.partial().is_some();
                     let warning = if partial {
                         ""
@@ -7785,17 +7861,33 @@ impl Host {
                     }
                     return Err(message);
                 }
-                let _ = store.quarantine_side_effect(idempotency_key, self.now());
+                let message = format!(
+                    "Delivery unconfirmed through `{sense_id}`: {}. Check the chat before sending again.",
+                    detail.trim_end_matches('.')
+                );
                 self.emit(
                     "outbound_uncertain",
                     Level::Warn,
                     &[
                         ("sense_id", json!(sense_id)),
                         ("key", json!(idempotency_key)),
-                        ("error", json!(e.to_string())),
+                        ("error", json!(detail)),
                     ],
                 );
-                Err(format!("sense `{sense_id}` failed to deliver: {e}"))
+                if let Err(error) = store.unconfirmed_send(
+                    idempotency_key,
+                    &detail,
+                    e.partial().is_some(),
+                    self.now(),
+                ) {
+                    self.alert(
+                        "outbound_uncertainty_not_saved",
+                        idempotency_key,
+                        &error.to_string(),
+                    );
+                    return Err(format!("{message} Could not save the outcome: {error}"));
+                }
+                Err(message)
             }
         }
     }
@@ -7913,6 +8005,10 @@ impl Host {
                 break;
             }
             match link.imessage_receipt(&params, left) {
+                // A permanent ID proves acceptance, but the chat still lacks a delivery verdict.
+                Ok(receipt) if receipt["delivered_at"] == ouro_sense_sdk::DELIVERY_UNCONFIRMED => {
+                    continue;
+                }
                 Ok(receipt) => {
                     let recovered = self.record_returned_receipt_for(&record, &receipt)?;
                     if recovered && params.composed_ui.is_none() {
@@ -9547,6 +9643,8 @@ mod card_tests {
             SEND_TIMEOUT * 12
         );
         assert!(receipt_timeout("a2a", &files(1, 9)) >= SEND_TIMEOUT * 2);
+        assert_eq!(receipt_timeout("teams", &[]), SEND_TIMEOUT);
+        assert_eq!(receipt_timeout("teams", &files(2, 9)), SEND_TIMEOUT * 5);
         assert_eq!(receipt_timeout("telegram", &[]), SEND_TIMEOUT);
         // 20 MB at 2 Mbps takes 80 s, and a picture may go twice.
         let twice = Duration::from_secs(160);

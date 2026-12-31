@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod descendants;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerHandle {
     pub runtime: ContainerRuntime,
@@ -52,6 +55,8 @@ pub struct RunOutput {
     pub fell_back: bool,
     /// Full captured output when it exceeded the inline cap.
     pub overflow_artifact: Option<PathBuf>,
+    /// The streams that said more than `max_capture_bytes`, so their ends were not kept.
+    pub cut_streams: Vec<&'static str>,
 }
 
 pub struct Detached {
@@ -87,20 +92,22 @@ pub(crate) fn unsandboxed(cmd: &CommandSpec) -> Launch {
     }
 }
 
-/// Reads one stream of a command until it closes, or until `ended` is set and what was written
-/// by then is read. macOS can't make a pipe that new processes never inherit, so an unrelated one
-/// started at that moment can hold it open for as long as it lives.
+/// What `stream` said up to `cap` bytes, and whether it said more. Reads until it closes, or until
+/// `ended` is set and what was written by then is read. macOS can't make a pipe that new processes
+/// never inherit, so an unrelated one started at that moment can hold it open for as long as it
+/// lives.
 fn capture(
     #[cfg(unix)] mut stream: impl Read + std::os::fd::AsRawFd + Send + 'static,
     #[cfg(not(unix))] mut stream: impl Read + Send + 'static,
     cap: usize,
     turn: CancelToken,
     ended: Arc<AtomicBool>,
-) -> JoinHandle<Vec<u8>> {
+) -> JoinHandle<(Vec<u8>, bool)> {
     #[cfg(not(unix))]
     drop(ended);
     std::thread::spawn(move || {
         let mut kept = Vec::new();
+        let mut cut = false;
         let mut buf = [0u8; 8192];
         #[cfg(unix)]
         let mut left = None;
@@ -116,10 +123,14 @@ fn capture(
                     // Keep draining past the cap so the child never blocks on a full pipe.
                     let room = cap.saturating_sub(kept.len());
                     kept.extend_from_slice(&buf[..n.min(room)]);
+                    cut |= n > room;
                 }
             }
         }
-        kept
+        if cut {
+            kept.truncate(ouro_core::console::before_cut(&kept).len());
+        }
+        (kept, cut)
     })
 }
 
@@ -278,7 +289,17 @@ pub fn run(
     // The tool call is over: nothing it started may keep running.
     let interrupted = cancelled || timed_out;
     let output_open = || [&out, &err].into_iter().flatten().any(|r| !r.is_finished());
-    if let Err(e) = foreground.end(interrupted, output_open)
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let workers = (interrupted && !matches!(launch.backend, BackendKind::Container { .. }))
+        .then(|| descendants::Workers::stop(child.id()));
+    let stopped = foreground.end(interrupted, output_open, || {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(workers) = workers {
+            return workers.finish();
+        }
+        Ok(())
+    });
+    if let Err(e) = stopped
         && (interrupted || output_open())
     {
         // It still runs, so waiting for it or its output could take as long as it likes.
@@ -287,21 +308,40 @@ pub fn run(
         ended.store(true, Ordering::SeqCst);
         return Err(SandboxError::Cleanup(format!("process {pid}: {e}")));
     }
-    let status = child.wait().ok();
-    #[cfg(windows)]
-    foreground.finish()?;
     // `timeout` runs its command in another group, and ends it a moment after it is ended itself.
     // 2 s: slugger-mini-ouroboros-3590, 2026-12-29, an estimate, far more than that takes.
     let by = Instant::now() + Duration::from_secs(2);
+    #[cfg(unix)]
+    let status = loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < by => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let pid = child.id();
+                std::thread::spawn(move || child.wait());
+                ended.store(true, Ordering::SeqCst);
+                return Err(SandboxError::Cleanup(format!("process {pid} did not exit")));
+            }
+            status => break status.ok().flatten(),
+        }
+    };
+    #[cfg(not(unix))]
+    let status = child.wait().ok();
+    #[cfg(windows)]
+    foreground.finish()?;
     while interrupted && output_open() && Instant::now() < by {
         std::thread::sleep(Duration::from_millis(5));
     }
     // The command is over, so whoever still holds its output isn't part of it.
     ended.store(true, Ordering::SeqCst);
-    let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
-    let (out_bytes, err_bytes) = (join(out), join(err));
-    let out_full = String::from_utf8_lossy(&out_bytes).into_owned();
-    let err_full = String::from_utf8_lossy(&err_bytes).into_owned();
+    let join =
+        |h: Option<JoinHandle<(Vec<u8>, bool)>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let ((out_bytes, out_cut), (err_bytes, err_cut)) = (join(out), join(err));
+    let cut_streams = [("stdout", out_cut), ("stderr", err_cut)]
+        .into_iter()
+        .filter_map(|(name, cut)| cut.then_some(name))
+        .collect();
+    let out_full = ouro_core::console::read_lossy(&out_bytes);
+    let err_full = ouro_core::console::read_lossy(&err_bytes);
     let (stdout, stdout_truncated) = clip(&out_full, limits.max_output_chars);
     let (stderr, stderr_truncated) = clip(&err_full, limits.max_output_chars);
     let overflow_artifact = match overflow_dir {
@@ -321,6 +361,7 @@ pub fn run(
         backend: launch.backend.name(),
         fell_back,
         overflow_artifact,
+        cut_streams,
     })
 }
 
@@ -407,6 +448,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         !crate::is_alive(pid)
+    }
+
+    #[test]
+    fn output_past_the_limit_is_named_and_keeps_only_whole_letters() {
+        for (cap, kept, cut) in [(3, "aé", vec![]), (2, "a", vec!["stdout"])] {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", r"printf 'a\303\251'"]);
+            let launch = Launch {
+                command,
+                backend: BackendKind::Unsandboxed,
+                container: None,
+            };
+            let limits = Limits {
+                max_capture_bytes: cap,
+                ..Limits::default()
+            };
+            let out = run(launch, false, &limits, &CancelToken::new(), None).unwrap();
+            assert_eq!((out.stdout.as_str(), out.cut_streams), (kept, cut));
+        }
     }
 
     /// A command can join another group of its session, which stopping its own group misses.
@@ -517,6 +577,63 @@ mod tests {
         assert_eq!(out.exit_code, Some(3));
         assert_eq!(out.stdout.len(), 300_004);
         assert!(out.stdout.ends_with("last"));
+    }
+
+    /// Runs until its limit outside the sandbox, which would refuse `top`.
+    fn interrupted(script: &str) -> RunOutput {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        let launch = Launch {
+            command,
+            backend: BackendKind::Unsandboxed,
+            container: None,
+        };
+        let limits = Limits {
+            timeout_ms: 2_000,
+            ..Limits::default()
+        };
+        run(launch, false, &limits, &CancelToken::new(), None).unwrap()
+    }
+
+    /// A shell that is told to stop can run something else first, in a group of its own.
+    #[test]
+    fn what_a_command_starts_while_it_is_being_stopped_is_stopped_too() {
+        for script in [
+            // The shell's own cleanup.
+            r#"later='setpgrp(0, 0) or die $!; $|=1; print "$$ "; sleep 30'
+               trap '/usr/bin/perl -e "$later"' TERM
+               echo $$; /bin/sleep 20; /bin/sleep 20"#,
+            // The cleanup of a worker that had already left the group.
+            r#"/usr/bin/perl -e 'setpgrp(0, 0) or die $!; $|=1; print "$$ ";
+               $SIG{TERM} = sub { if (!fork) { print "$$ "; sleep 30; exit } wait };
+               sleep 20' ; :"#,
+        ] {
+            let out = interrupted(script);
+            assert!(out.timed_out, "{out:?}");
+            let pids: Vec<_> = out.stdout.split_whitespace().collect();
+            assert_eq!(pids.len(), 2, "its cleanup never started: {out:?}");
+            for pid in pids {
+                assert!(ends(pid), "{pid} survived: {out:?}");
+            }
+        }
+    }
+
+    /// `top` runs as root for everybody, and macOS tells others less about such a process.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_command_running_as_another_user_does_not_hide_the_others() {
+        let out = interrupted(
+            r#"/usr/bin/top -l 0 -s 5 >/dev/null 2>&1 & echo $!
+               /usr/bin/perl -e 'setpgrp(0, 0) or die $!; $|=1; print "$$\n"; sleep 30' &
+               /usr/bin/top -l 0 -s 5 >/dev/null 2>&1 & echo $!
+               wait"#,
+        );
+        assert!(out.timed_out, "{out:?}");
+        let pids: Vec<_> = out.stdout.split_whitespace().collect();
+        assert_eq!(pids.len(), 3, "{out:?}");
+        for pid in pids {
+            assert!(ends(pid), "{pid} survived: {out:?}");
+        }
     }
 
     #[test]

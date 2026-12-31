@@ -294,6 +294,29 @@ describe("ponder packets in runAgent", () => {
     runAgent = core.runAgent
   })
 
+  it.each([
+    ["saved", "- one", "settled"],
+    ["refused", "", "blocked"],
+  ])("when a repeated request asks for private work and the packet is %s, ends the turn as done only if it was saved", async (_what, criteria, outcome) => {
+    const packet = { action: "create", kind: "reflection", objective: "Think it over", summary: "Private work", success_criteria: criteria, payload_json: "{}" }
+    mockCreate.mockImplementation(() => makeStream(settleChunks("queued")))
+    mockCreate.mockReturnValueOnce(makeStream(ponderCreateChunks(packet)))
+    mockCreate.mockReturnValueOnce(makeStream(ponderCreateChunks(packet)))
+    const result = await runAgent([
+      { role: "user", content: "yes" },
+      { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "trip_ensure_ledger", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call_failed", content: "error: busy" },
+      { role: "assistant", content: "It failed." },
+      { role: "user", content: "yes" },
+    ], makeCallbacks(), "telegram", undefined, {
+      tools: [{ type: "function", function: { name: "trip_ensure_ledger", description: "Start a trip ledger", parameters: { type: "object", properties: {} } } }],
+      execTool: vi.fn(),
+      toolContext: { currentSession: { friendId: "ari", channel: "telegram", key: "chat" } },
+    })
+    expect(mockCreatePonderPacket).toHaveBeenCalledTimes(outcome === "settled" ? 1 : 0)
+    expect(result.outcome).toBe(outcome)
+  })
+
   it("creates a packet and keeps the turn alive until settle", async () => {
     mockRequestPrivateWake.mockResolvedValueOnce({
       ok: true,

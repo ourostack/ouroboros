@@ -71,7 +71,7 @@ pub fn sampling_request(params: &Value, model: &str) -> Result<ModelRequest, Rpc
     }
     if let Some(max) = params.get("maxTokens").and_then(Value::as_u64) {
         // The provider lowers this to what the model can write.
-        request.max_tokens = u32::try_from(max).unwrap_or(u32::MAX);
+        request.max_tokens = Some(u32::try_from(max).unwrap_or(u32::MAX));
     }
     let intelligence = params
         .pointer("/modelPreferences/intelligencePriority")
@@ -146,7 +146,7 @@ mod tests {
         let req = sampling_request(&ask(0.2), "inner-model").unwrap();
         assert_eq!(req.lane, "inner");
         assert_eq!(req.model, "inner-model");
-        assert_eq!(req.max_tokens, 1500);
+        assert_eq!(req.max_tokens, Some(1500));
         assert_eq!(req.effort, Some(Effort::Low));
         assert_eq!(req.system, vec![SystemBlock::plain("You read rooms.")]);
         assert_eq!(req.messages, vec![Message::user_text("what happened?")]);
@@ -162,7 +162,7 @@ mod tests {
         ]);
         let req = sampling_request(&params, "m").unwrap();
         assert_eq!(req.effort, None);
-        assert_eq!(req.max_tokens, 32_000);
+        assert_eq!(req.max_tokens, Some(32_000));
         assert_eq!(
             req.messages,
             vec![Message::user_text("a\nb"), Message::assistant_text("c")]

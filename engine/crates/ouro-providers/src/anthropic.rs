@@ -1,18 +1,18 @@
 //! Anthropic Messages API (`/v1/messages`) adapter: streaming SSE, lossless thinking replay,
 //! explicit cache breakpoints and `defer_loading`. The Copilot `messages` route reuses it.
 
-use crate::catalog::{self, clamp_max_tokens, negotiate_effort};
+use crate::catalog::{self, negotiate_effort, output_limit};
 use crate::media::{self, MediaRef};
 use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
-    DecodedStream, Decoder, ThinkingShape, anthropic_effort, anthropic_effort_levels,
-    anthropic_effort_needs_beta, anthropic_thinking_shape, call_input, effort_for, join_url,
-    map_stream_error, parse_json, send_to_model,
+    DecodedStream, Decoder, Refusal, ThinkingShape, anthropic_effort, anthropic_effort_levels,
+    anthropic_effort_needs_beta, anthropic_thinking_shape, ask_with_room, call_input, effort_for,
+    join_url, map_stream_error, parse_json, send_to_model,
 };
 use ouro_core::exec::{
-    CancelToken, Clock, Effort, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
-    StopReason, Usage,
+    CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, StopReason, Usage,
 };
 use ouro_core::message::{CacheControl, ContentBlock, Message, Role};
 use serde_json::{Value, json};
@@ -136,7 +136,7 @@ fn attempt(
     request: &ModelRequest,
     options: &AnthropicOptions,
     cancel: &CancelToken,
-) -> Result<ModelStream, ModelError> {
+) -> Result<ModelStream, Refusal> {
     let body = build_body_with_options(request, options)?;
     let mut h = headers.to_vec();
     if body.pointer("/output_config/effort").is_some()
@@ -200,7 +200,9 @@ pub(crate) fn run_with_options(
     if cancel.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
-    attempt(transport, url, headers, request, options, cancel)
+    ask_with_room(request, options.max_output_tokens_limit, |request| {
+        attempt(transport, url, headers, request, options, cancel)
+    })
 }
 
 fn cache_json(cc: &CacheControl) -> Value {
@@ -347,8 +349,7 @@ pub(crate) fn build_body_with_options(
     options: &AnthropicOptions,
 ) -> Result<Value, ModelError> {
     let req = &req.sendable();
-    let effective_max_tokens =
-        clamp_max_tokens(req.max_tokens, &req.model, options.max_output_tokens_limit);
+    let effective_max_tokens = output_limit(req, options.max_output_tokens_limit);
     let system_bps = req
         .system
         .iter()
@@ -435,9 +436,16 @@ pub(crate) fn build_body_with_options(
                 effort = Effort::parse(effort_for(t));
             }
         } else if effective_max_tokens > MIN_THINKING_BUDGET {
+            // Half of a limit the lane set. Without one, thinking keeps the share it had when every
+            // step's limit was the default, and what the model can write beyond that is for
+            // writing: a bigger budget is a cost the lane asks for with `budgetTokens`.
+            let half = match req.max_tokens {
+                Some(_) => effective_max_tokens / 2,
+                None => effective_max_tokens.min(DEFAULT_MAX_TOKENS) / 2,
+            };
             let budget = t
                 .budget_tokens
-                .unwrap_or(effective_max_tokens / 2)
+                .unwrap_or(half)
                 .clamp(MIN_THINKING_BUDGET, effective_max_tokens - 1);
             body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
         }
@@ -594,7 +602,8 @@ fn map_stop(reason: &str) -> StopReason {
     match reason {
         "end_turn" | "stop_sequence" => StopReason::EndTurn,
         "tool_use" => StopReason::ToolUse,
-        "max_tokens" => StopReason::MaxTokens,
+        // The window filled before the step's own limit, so the step was cut all the same.
+        "max_tokens" | "model_context_window_exceeded" => StopReason::MaxTokens,
         other => StopReason::Other(other.to_string()),
     }
 }

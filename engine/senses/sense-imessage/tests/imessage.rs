@@ -448,6 +448,103 @@ fn malformed_target_envelopes_do_not_break_the_next_call_on_the_same_sense() {
     sense.stop();
 }
 
+fn posted_texts(calls: &CallLog) -> Vec<Value> {
+    let calls = calls.lock().unwrap();
+    calls
+        .iter()
+        .filter(|(url, _)| url.starts_with("/api/v1/message/text?"))
+        .map(|(_, body)| body["selectedMessageGuid"].clone())
+        .collect()
+}
+
+#[test]
+fn a_reply_whose_first_lookup_takes_three_seconds_still_goes_out_once_in_its_thread() {
+    use ouro_sense_sdk::SenseHandler;
+    use sense_imessage::{BlueBubblesApi, BlueBubblesConfig, IMessageHandler, OutboundConfig};
+    let mut first = true;
+    let (addr, calls, _) = mock_with(move |path, _| {
+        if path == "/api/v1/message/query" && std::mem::take(&mut first) {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        None
+    })
+    .unwrap();
+    let api = BlueBubblesApi::new(BlueBubblesConfig {
+        base_url: format!("http://{addr}"),
+        password: "pass".into(),
+        allow_loopback_http: true,
+        timeout: sense_imessage::DEFAULT_REQUEST_TIMEOUT,
+    })
+    .unwrap();
+    let handler = IMessageHandler::new(
+        Arc::new(api),
+        OutboundConfig {
+            verdict_wait: Duration::ZERO,
+            ..OutboundConfig::default()
+        },
+        Arc::new(NullSink),
+        Arc::new(sense_imessage::ShutdownSignal::default()),
+    );
+    let sent = handler.outbound(garden_reply("slow-look", None)).unwrap();
+    assert_eq!(sent.external_message_id, "bb-sent-1");
+    assert_eq!(posted_texts(&calls), ["BLUEBIRD-one"]);
+}
+
+#[test]
+fn a_reply_whose_lookups_all_fail_says_so_and_goes_out_once_when_asked_again() {
+    use ouro_sense_sdk::SenseHandler;
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let stalled = Arc::clone(&down);
+    let (addr, calls, _) = mock_with(move |path, _| {
+        (path == "/api/v1/message/query" && stalled.load(std::sync::atomic::Ordering::SeqCst))
+            .then(|| json!({"status":504,"message":"Gateway timeout"}))
+    })
+    .unwrap();
+    let handler = stream_handler(addr).unwrap();
+    let p = garden_reply("stalled", None);
+    let unsent = |error: ouro_sense_sdk::RpcError| {
+        assert_eq!(error.code, code::RETRYABLE);
+        assert_eq!(
+            error.data,
+            Some(json!({"nothing_sent": true, "target_not_looked_up": true}))
+        );
+        assert!(error.message.contains("Nothing was sent"));
+        assert!(!error.message.contains("conversation_id"), "{error:?}");
+    };
+    unsent(handler.outbound(p.clone()).unwrap_err());
+    unsent(handler.recover_outbound(p.clone()).unwrap_err());
+    let looked = calls.lock().unwrap().len();
+    unsent(handler.outbound_receipt(p.clone()).unwrap_err());
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        looked,
+        "a check looks nothing up"
+    );
+    assert!(posted_texts(&calls).is_empty());
+
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let sent = handler.recover_outbound(p.clone()).unwrap();
+    assert_eq!(handler.recover_outbound(p).unwrap(), sent);
+    assert_eq!(posted_texts(&calls), ["BLUEBIRD-one"]);
+
+    let error = handler
+        .recover_outbound(garden_reply("never-seen", None))
+        .unwrap_err();
+    assert_eq!(error.code, code::UNCONFIRMED, "no record proves nothing");
+}
+
+#[test]
+fn a_message_id_that_is_not_in_the_chat_is_refused_after_one_lookup() {
+    use ouro_sense_sdk::SenseHandler;
+    let (addr, calls, _) = start_mock_bb().unwrap();
+    let mut p = garden_reply("missing", None);
+    p.in_reply_to = Some("missing".into());
+    let error = stream_handler(addr).unwrap().outbound(p).unwrap_err();
+    assert_eq!(error.code, code::TERMINAL);
+    assert!(error.message.contains("No message in this chat"));
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn an_explicit_crash_after_upload_keeps_the_file_and_stops_recovery_on_target_drift() {
     use ouro_sense_sdk::SenseHandler;
@@ -1872,6 +1969,9 @@ fn a_message_in_parts_says_which_did_not_go_out() {
         accepted("part-1"),
         accepted("part-error-22"),
         accepted("part-2-again"),
+        accepted("first-error-22"),
+        accepted("second"),
+        ScriptedReply::Status(500, helper_offline().to_string()),
     ])
     .unwrap();
     let handler = sense_imessage::IMessageHandler::new(
@@ -1912,6 +2012,18 @@ fn a_message_in_parts_says_which_did_not_go_out() {
         "{failed}"
     );
     assert_eq!(send().unwrap().external_message_id, "part-1");
+
+    let long = format!("{}\n\n{}", "a".repeat(1_500), "b".repeat(1_500));
+    let mut message = stream_frame(OutboundKind::Message, "earlier-part", &long);
+    message.stream_id = None;
+    let again = || handler.outbound(message.clone()).unwrap_err();
+    assert_eq!(again().data, Some(json!({"partial": true})));
+    let offline = again();
+    assert!(
+        offline.message.contains("Helper is not connected"),
+        "{offline}"
+    );
+    assert_eq!(offline.data, Some(json!({"partial": true})));
 }
 
 /// Messages fails the first part and takes the second, then refuses the first again.
@@ -1999,6 +2111,46 @@ fn a_late_verdict_counts_once_and_only_when_nothing_newer_got_through() {
     health.record_verdict("b", &failed);
     assert_eq!(failures(), 0);
     assert_eq!(health.snapshot().unproven_since_ms, None);
+}
+
+fn helper_offline() -> Value {
+    json!({
+        "status":500, "message":"Message Send Error",
+        "error":{"type":"iMessage Error","message":"iMessage Private API Helper is not connected!"}
+    })
+}
+
+#[test]
+fn only_the_helpers_refusal_before_handoff_proves_a_post_never_went() {
+    use ouro_sense_sdk::SenseHandler;
+    let refusal = helper_offline();
+    let mut conflicting = refusal.clone();
+    conflicting["data"] = json!({"guid":"already-sent","isSent":true});
+    let mut similar = refusal.clone();
+    similar["error"]["message"] = json!("iMessage Private API Helper is not connected! Timeout");
+    let (bb, _) = start_scripted_bb(vec![
+        ScriptedReply::Status(500, conflicting.to_string()),
+        ScriptedReply::Status(500, similar.to_string()),
+        ScriptedReply::Status(200, refusal.to_string()),
+        ScriptedReply::Status(500, refusal.to_string()),
+        ScriptedReply::Status(200, json!({"status":200,"data":{"guid":"one"}}).to_string()),
+        ScriptedReply::Status(500, refusal.to_string()),
+    ])
+    .unwrap();
+    let handler = stream_handler(bb).unwrap();
+    let send = |key, text: &str| {
+        let mut p = stream_frame(OutboundKind::Message, key, text);
+        p.stream_id = None;
+        handler.outbound(p).unwrap_err()
+    };
+    for key in ["conflicting", "similar", "wrong-status"] {
+        assert!(send(key, "hello").data.is_none(), "{key}");
+    }
+    let refused = send("refused", "hello");
+    assert!(refused.message.contains("Helper is not connected"));
+    assert_eq!(refused.data.unwrap()["nothing_sent"], true);
+    let long = format!("{}\n\n{}", "a".repeat(1_500), "b".repeat(1_500));
+    assert_eq!(send("partial", &long).data, Some(json!({"partial":true})));
 }
 
 /// A daemon restart starts this sense again: that proves nothing about sending.
@@ -2741,9 +2893,12 @@ fn rejected_webhooks_increment_health_counter_and_redact_secrets() {
     assert!(!body_str.contains(bb_password));
     assert!(!body_str.contains("wrong-legacy-401"));
 
+    // Without a secret, only the shape of a BlueBubbles event tells it from another program's.
+    let event = r#"{"type":"new-message","data":{}}"#;
+
     // 3. 404 when a registered secret appears directly inside the path segment still redacts it.
     let res_path_secret =
-        ureq::post(&format!("http://{listen}/wrong/{hook_secret}")).send_string("{}");
+        ureq::post(&format!("http://{listen}/wrong/{hook_secret}")).send_string(event);
     assert!(matches!(res_path_secret, Err(ureq::Error::Status(404, _))));
 
     let (status, body) = get_health(listen).unwrap();
@@ -2755,7 +2910,7 @@ fn rejected_webhooks_increment_health_counter_and_redact_secrets() {
     assert!(!body.to_string().contains(hook_secret));
 
     // 4. 401 when no secret is presented reports missing webhook secret.
-    let res_missing = ureq::post(&format!("http://{listen}/webhook")).send_string("{}");
+    let res_missing = ureq::post(&format!("http://{listen}/webhook")).send_string(event);
     assert!(matches!(res_missing, Err(ureq::Error::Status(401, _))));
 
     let (status, body) = get_health(listen).unwrap();

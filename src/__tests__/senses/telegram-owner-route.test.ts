@@ -22,7 +22,7 @@ import {
   ownerRouteDownText,
   ownerRouteFallbackPrefix,
   ownerRouteRetry,
-  ownerRouteWords,
+  ownerRoutePeerForAgent, ownerRouteWords,
 } from "../../senses/telegram-owner-route"
 
 const SLUGGER_DID = "did:key:z6MkppLXDVabJRdmx5bFg1W8SKxMLwbccrxW8Y5PhYmKkGKt"
@@ -33,6 +33,9 @@ const WORDS = { name: "the Butler", from: "the Butler (Ada's house server)", own
 describe("the names the owner route uses", () => {
   it("come from the agent's own name when no product introduces it and no peer is named", () => {
     expect(ownerRouteWords("scout")).toEqual({ name: "scout", from: "scout", owner: "the owner", peer: "your main agent", keyPrefix: "scout" })
+    // The agent reads the result, so an unnamed peer isn't "your" main agent there.
+    expect(ownerRoutePeerForAgent(ownerRouteWords("scout").peer)).toBe("the owner's main agent")
+    expect(ownerRoutePeerForAgent(ownerRouteWords("scout", "Maple").peer)).toBe("Maple, the owner's main agent")
   })
 
   it("come from the product, whose id keeps the dedupe keys the same under either name", () => {

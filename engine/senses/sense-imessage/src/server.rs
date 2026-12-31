@@ -105,34 +105,85 @@ fn extract_query_secret(url_str: &str) -> Option<String> {
         .or_else(|| query_param(url_str, "ouroWebhook").filter(|v| !v.is_empty()))
 }
 
-fn format_webhook_rejection_log(method: &str, rejection: &WebhookRejection) -> String {
-    let event = TelemetryEvent::new(
-        "sense_imessage",
-        "webhook_rejected",
-        Level::Warn,
-        rejection.at_ms,
-    )
-    .attr("method", method)
-    .attr("status", rejection.status)
-    .attr("path", rejection.path.as_str())
-    .attr("reason", rejection.reason.as_str());
+/// Whether a refused request is BlueBubbles' own, set up wrong, and not another program's that
+/// found this port. BlueBubbles posts `{"type": ..., "data": ...}`, and its URL carries a secret.
+fn is_from_bluebubbles(secret: Option<&str>, body: &[u8]) -> bool {
+    secret.is_some()
+        || serde_json::from_slice::<serde_json::Value>(body)
+            .is_ok_and(|event| event["type"].is_string() && event.get("data").is_some())
+}
+
+/// Who sent a request, for the log.
+struct Caller {
+    method: String,
+    user_agent: String,
+    peer: String,
+}
+
+impl Caller {
+    fn of(req: &tiny_http::Request, send_health: &SendHealth) -> Self {
+        let user_agent = req
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("User-Agent"))
+            .map_or("", |h| h.value.as_str());
+        Self {
+            method: req.method().to_string(),
+            user_agent: send_health.redact(user_agent, "none given"),
+            peer: req
+                .remote_addr()
+                .map_or_else(|| "unknown".into(), ToString::to_string),
+        }
+    }
+}
+
+fn format_refusal_log(
+    name: &str,
+    level: Level,
+    caller: &Caller,
+    rejection: &WebhookRejection,
+) -> String {
+    let event = TelemetryEvent::new("sense_imessage", name, level, rejection.at_ms)
+        .attr("method", caller.method.as_str())
+        .attr("status", rejection.status)
+        .attr("path", rejection.path.as_str())
+        .attr("reason", rejection.reason.as_str())
+        .attr("user_agent", caller.user_agent.as_str())
+        .attr("peer", caller.peer.as_str());
     serde_json::to_string(&event).unwrap_or_else(|_| {
         format!(
-            r#"{{"component":"sense_imessage","name":"webhook_rejected","level":"warn","ts_ms":{},"attrs":{{"status":{}}}}}"#,
+            r#"{{"component":"sense_imessage","name":"{name}","ts_ms":{},"attrs":{{"status":{}}}}}"#,
             rejection.at_ms, rejection.status
         )
     })
 }
 
-fn record_and_log_webhook_rejection(
+/// The log line for a refused request, which counts against iMessage only when it is BlueBubbles'
+/// own.
+fn note_refusal(
     send_health: &SendHealth,
-    method: &str,
+    req: &tiny_http::Request,
     status: u16,
     path: &str,
     reason: &str,
-) {
-    let rejection = send_health.record_webhook_rejection(now_ms(), status, path, reason);
-    eprintln!("{}", format_webhook_rejection_log(method, &rejection));
+    from_bluebubbles: bool,
+) -> String {
+    let rejection = send_health.webhook_rejection(now_ms(), status, path, reason);
+    let (name, level) = if from_bluebubbles {
+        send_health.record_webhook_rejection(rejection.clone());
+        ("webhook_rejected", Level::Warn)
+    } else {
+        ("stray_request", Level::Info)
+    };
+    format_refusal_log(name, level, &Caller::of(req, send_health), &rejection)
+}
+
+/// The request's body, or `None` when it can't be read. One byte over the cap shows it is too big.
+fn read_body(req: &mut tiny_http::Request) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let limit = (MAX_BODY_BYTES as u64).saturating_add(1);
+    req.as_reader().take(limit).read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 fn serve_one(
@@ -160,13 +211,18 @@ fn serve_one(
         let _ = req.respond(resp);
         return;
     }
-    if *req.method() != Method::Post || !is_webhook_path(path) {
-        let reason = if *req.method() != Method::Post {
-            format!("unsupported method {method_str}")
-        } else {
+    let secret = extract_webhook_secret(&req, &url_str);
+    let is_post = *req.method() == Method::Post;
+    if !is_post || !is_webhook_path(path) {
+        let reason = if is_post {
             "unknown webhook path".to_string()
+        } else {
+            format!("unsupported method {method_str}")
         };
-        record_and_log_webhook_rejection(send_health, &method_str, 404, path, &reason);
+        let from_bluebubbles = is_post
+            && is_from_bluebubbles(secret.as_deref(), &read_body(&mut req).unwrap_or_default());
+        let line = note_refusal(send_health, &req, 404, path, &reason, from_bluebubbles);
+        eprintln!("{line}");
         let _ = req.respond(Response::from_string("not found").with_status_code(StatusCode(404)));
         return;
     }
@@ -175,14 +231,10 @@ fn serve_one(
             .respond(Response::from_string("payload too large").with_status_code(StatusCode(413)));
         return;
     }
-    let secret = extract_webhook_secret(&req, &url_str);
-
-    let mut buf = Vec::new();
-    let limit = (MAX_BODY_BYTES as u64).saturating_add(1);
-    if req.as_reader().take(limit).read_to_end(&mut buf).is_err() {
+    let Some(buf) = read_body(&mut req) else {
         let _ = req.respond(Response::from_string("bad request").with_status_code(StatusCode(400)));
         return;
-    }
+    };
     if buf.len() > MAX_BODY_BYTES {
         let _ = req
             .respond(Response::from_string("payload too large").with_status_code(StatusCode(413)));
@@ -202,7 +254,9 @@ fn serve_one(
         } else {
             "invalid webhook secret"
         };
-        record_and_log_webhook_rejection(send_health, &method_str, 401, path, reason);
+        let from_bluebubbles = is_from_bluebubbles(secret.as_deref(), &buf);
+        let line = note_refusal(send_health, &req, 401, path, reason, from_bluebubbles);
+        eprintln!("{line}");
     }
     answer(req, reply, send_health);
 }
@@ -235,6 +289,8 @@ fn query_param(url_str: &str, key: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::Value;
+    use std::io::Write;
+    use std::net::TcpStream;
 
     #[test]
     fn accepts_expected_webhook_paths_only() {
@@ -272,13 +328,18 @@ mod tests {
         let health = SendHealth::new();
         health.register_secret("bb-pass-topsecret");
         health.register_secret("hook-secret-topsecret");
-        let rej = health.record_webhook_rejection(
+        let rej = health.webhook_rejection(
             42_000,
             404,
             "/wrong?password=bb-pass-topsecret&secret=wrong-sec&ouroWebhook=wrong-legacy",
             "unknown webhook path",
         );
-        let line = format_webhook_rejection_log("POST", &rej);
+        let caller = Caller {
+            method: "POST".into(),
+            user_agent: health.redact("curl/8 bb-pass-topsecret", "none given"),
+            peer: "127.0.0.1:50000".into(),
+        };
+        let line = format_refusal_log("webhook_rejected", Level::Warn, &caller, &rej);
         assert!(!line.contains("bb-pass-topsecret"));
         assert!(!line.contains("hook-secret-topsecret"));
         assert!(!line.contains("wrong-sec"));
@@ -293,5 +354,49 @@ mod tests {
         assert_eq!(parsed["attrs"]["status"], 404);
         assert_eq!(parsed["attrs"]["path"], "/wrong");
         assert_eq!(parsed["attrs"]["reason"], "unknown webhook path");
+        assert_eq!(parsed["attrs"]["user_agent"], "curl/8 [REDACTED]");
+        assert_eq!(parsed["attrs"]["peer"], "127.0.0.1:50000");
+    }
+
+    #[test]
+    fn a_refused_request_is_logged_with_who_sent_it() {
+        let health = SendHealth::new();
+        health.register_secret("hook-secret-topsecret");
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(server.server_addr().to_ip().unwrap()).unwrap();
+        client
+            .write_all(
+                b"POST /elsewhere HTTP/1.1\r\nHost: localhost\r\n\
+                  User-Agent: stray/1.0 hook-secret-topsecret\r\nContent-Length: 0\r\n\r\n",
+            )
+            .unwrap();
+        let req = server
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        let peer = client.local_addr().unwrap().to_string();
+
+        for (from_bluebubbles, name, level, counted) in [
+            (false, "stray_request", "info", 0),
+            (true, "webhook_rejected", "warn", 1),
+        ] {
+            let line = note_refusal(
+                &health,
+                &req,
+                404,
+                "/elsewhere",
+                "unknown webhook path",
+                from_bluebubbles,
+            );
+            assert!(!line.contains("hook-secret-topsecret"));
+            let event: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(event["name"], name);
+            assert_eq!(event["level"], level);
+            assert_eq!(event["attrs"]["method"], "POST");
+            assert_eq!(event["attrs"]["path"], "/elsewhere");
+            assert_eq!(event["attrs"]["user_agent"], "stray/1.0 [REDACTED]");
+            assert_eq!(event["attrs"]["peer"], peer);
+            assert_eq!(health.snapshot().rejected_webhooks, counted);
+        }
     }
 }

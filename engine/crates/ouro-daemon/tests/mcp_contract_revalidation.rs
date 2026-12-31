@@ -166,6 +166,10 @@ fn v2_tools(change: &str) -> Vec<Value> {
                     "_meta": {"ouro.bot/needs-family": needs},
                 }));
             }
+            // A browser's, with nothing to say who may use them.
+            for name in ["browser_navigate", "browser_context", "browser_command"] {
+                tools.push(json!({"name": name, "inputSchema": {"type": "object"}}));
+            }
         }
         REMOVED => tools.retain(|t| t["name"] != "read_item"),
         NOT_REPEATABLE => {
@@ -334,10 +338,12 @@ fn mock_versioned_server() {
                 if stop == DIE_MID_CALL && start == 1 {
                     std::process::exit(1);
                 }
-                json!({
-                    "content": [{"type": "text", "text": format!("{tool} v{version} #{start}: {args}")}],
-                    "isError": false,
-                })
+                // A browser says which page it was sent to.
+                let text = match args["url"].as_str() {
+                    Some(url) => format!("### Page\n- Page URL: {url}\n- Page Title: Page"),
+                    None => format!("{tool} v{version} #{start}: {args}"),
+                };
+                json!({"content": [{"type": "text", "text": text}], "isError": false})
             }
             "ping" => json!({}),
             other => {
@@ -1044,6 +1050,79 @@ fn a_call_planned_before_a_restart_waits_for_approval_the_restarted_server_now_n
         r#"do_thing v2 #2: {"id":"a"}"#
     );
     assert_eq!(calls(dir.path()), ["1 ping {}", r#"2 do_thing {"id":"a"}"#]);
+}
+
+/// ouroboros#5222: an agent met a sign-in page in its signed-out browser and stopped, though it
+/// could have opened the person's own.
+#[test]
+fn a_sign_in_page_points_a_family_turn_to_the_persons_browser_and_nobody_below_gets_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    let signed_out = mock_entry("browser", plain.path(), "", NEEDS_FAMILY, false);
+    // Desk's browser under a name of the agent's own is still kept to Family.
+    let mut desk = mock_entry("mine", dir.path(), "", NEEDS_FAMILY, false);
+    let McpEntryTransport::Stdio { args, .. } = &mut desk.transport else {
+        panic!("the mock runs as a command");
+    };
+    // libtest takes it as the name of a test to leave out.
+    args.push("--skip".into());
+    args.push("/desk/mcp/web.cjs".into());
+    let mcp = mcp_tools(dir.path(), vec![signed_out.clone(), desk]);
+
+    let open = json!({"action": "open", "browser": "mine"});
+    for trust in [
+        Trust::Stranger,
+        Trust::Acquaintance,
+        Trust::Friend,
+        Trust::Own,
+    ] {
+        for tool in ["browser_context", "browser_command"] {
+            let tool = format!("mcp__mine__{tool}");
+            // An approval alone doesn't stand in for Family trust.
+            let out = call_as(trust, &mcp, &tool, open.clone(), true);
+            assert!(out.is_error, "{trust:?}: {}", out.content);
+        }
+    }
+    assert!(calls(dir.path()).is_empty());
+    let opened = call_as(
+        Trust::Family,
+        &mcp,
+        "mcp__mine__browser_context",
+        open,
+        false,
+    );
+    assert!(!opened.is_error, "{}", opened.content);
+
+    let go = |mcp: &McpClientTools, trust, url: &str| {
+        let out = call_as(
+            trust,
+            mcp,
+            "mcp__browser__browser_navigate",
+            json!({"url": url}),
+            false,
+        );
+        assert!(!out.is_error, "{}", out.content);
+        out.content
+    };
+    let (page, sign_in) = (
+        "https://app.example.test/report",
+        "https://app.example.test/sign-in?next=/report",
+    );
+    let told = go(&mcp, Trust::Family, sign_in);
+    assert!(
+        told.contains("`mcp__mine__browser_context` {\"action\":\"open\",\"browser\":\"mine\"}"),
+        "{told}"
+    );
+    assert!(
+        told.contains("Don't type their password or a code"),
+        "{told}"
+    );
+    assert!(!go(&mcp, Trust::Family, page).contains("mcp__mine__"));
+    assert!(!go(&mcp, Trust::Own, sign_in).contains("mcp__mine__"));
+
+    // An agent without Desk's browser isn't sent to one it doesn't have.
+    let alone = mcp_tools(plain.path(), vec![signed_out]);
+    assert!(!go(&alone, Trust::Family, sign_in).contains("browser_context"));
 }
 
 #[test]

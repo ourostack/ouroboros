@@ -271,7 +271,7 @@ describe("automatic provider fallback within a turn", () => {
     expect(recovered).toMatchObject({ status: "ready" })
     expect(recovered?.error).toBeUndefined()
     expect(recovered?.backup).toBeUndefined()
-  }, 20_000)
+  })
 
   it.each(["outward", "inner"] as const)("uses refreshed credentials with empty optional secrets for %s readiness and redaction", async (lane) => {
     vi.useFakeTimers()
