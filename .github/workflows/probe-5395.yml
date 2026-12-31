@@ -1,0 +1,33 @@
+name: probe 5395
+on:
+  push:
+    branches: [probe/5395-tests]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev pkg-config
+      - name: With the fix
+        working-directory: engine
+        run: cargo test -p ouro-cli --lib doctor_
+      - name: Without it, the end-to-end case fails
+        working-directory: engine
+        run: |
+          python3 - <<'P'
+          p='crates/ouro-cli/src/doctor_report.rs'
+          s=open(p).read()
+          a='fn unlisted_servers(status: Option<&Value>, configured: &Value) -> Option<Value> {\n'
+          assert s.count(a)==1
+          open(p,'w').write(s.replace(a, a+'    if status.is_none() {\n        return None;\n    }\n'))
+          P
+          if cargo test -p ouro-cli --lib a_tool_servers_red_lines_outlast 2>&1 | tee out.txt; then echo "passed without the fix"; exit 1; fi
+          grep -q "a_tool_servers_red_lines_outlast_a_daemon_that_does_not_answer ... FAILED" out.txt
