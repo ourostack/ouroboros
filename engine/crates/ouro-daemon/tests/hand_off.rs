@@ -482,7 +482,11 @@ fn a_blank_job_is_asked_once_more_then_reports_no_result_and_why() {
 
         w.teams.take().unwrap().close(&w.daemon);
         (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
-        w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+        w.teams = Some(TeamsSense::connect_with_model(
+            &w.daemon,
+            &w.root,
+            w.model.clone(),
+        ));
         w.settle();
         assert!(w.sent().is_empty(), "a restart must not tell it twice");
         assert_eq!(calls.load(Ordering::SeqCst), 2 + usize::from(progress));
@@ -1332,11 +1336,12 @@ fn a_new_stretch_without_a_reply_does_not_report_the_previous_stretchs_answer() 
     std::fs::remove_file(w.root.join("hooks.json")).unwrap();
     w.clock.advance(MINUTE);
     w.settle();
-    let sent = w.sent();
-    assert_eq!(sent.len(), 2, "{sent:#?}");
-    assert!(sent[1].contains("It stopped early"), "{}", sent[1]);
-    assert!(!sent[1].contains("It finished"), "{}", sent[1]);
-    assert!(!sent[1].contains("The old comparison"), "{}", sent[1]);
+    // The hook also stops the chat's own turn, so look at what that turn was given to say.
+    let news = w.news();
+    assert_eq!(news.len(), 2, "{news:#?}");
+    assert!(news[1].contains("It stopped early"), "{}", news[1]);
+    assert!(!news[1].contains("It finished"), "{}", news[1]);
+    assert!(!news[1].contains("The old comparison"), "{}", news[1]);
 }
 
 #[test]
