@@ -211,8 +211,8 @@ struct Phone {
     unconfirmed: bool,
 }
 
-/// When each message from the agent landed in the chat, whichever machine sent it.
-type Chat = Arc<Mutex<Vec<u64>>>;
+/// Each message from the agent in the chat, whichever machine sent it, and when it landed.
+type Chat = Arc<Mutex<Vec<(u64, String)>>>;
 
 impl SenseHandler for Phone {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
@@ -220,9 +220,10 @@ impl SenseHandler for Phone {
             let held = std::fs::read_to_string(file.path.as_ref().unwrap()).unwrap();
             format!("{}: {held}", file.name.as_ref().unwrap())
         });
+        let landed = (self.clock.now_ms(), p.text.clone());
+        self.chat.lock().unwrap().push(landed);
         let said = files.chain(std::iter::once(p.text));
         self.sent.lock().unwrap().extend(said);
-        self.chat.lock().unwrap().push(self.clock.now_ms());
         if self.unconfirmed {
             return Err(RpcError::new(code::INTERNAL_ERROR, "the word was lost"));
         }
@@ -232,8 +233,10 @@ impl SenseHandler for Phone {
             other_message_ids: vec![],
         })
     }
-    fn answered(&self, _: &str, after_ms: u64) -> Result<bool, RpcError> {
-        Ok(self.chat.lock().unwrap().iter().any(|at| *at > after_ms))
+    fn said_after(&self, _: &str, after_ms: u64) -> Result<Vec<String>, RpcError> {
+        let chat = self.chat.lock().unwrap();
+        let since = chat.iter().filter(|(at, _)| *at > after_ms);
+        Ok(since.map(|(_, text)| text.clone()).collect())
     }
 }
 
@@ -2234,7 +2237,8 @@ fn a_good_morning_sent_meanwhile_does_not_swallow_the_answer() {
     }
     std::thread::sleep(Duration::from_millis(500));
     // A habit on one of the copies writes to the same chat.
-    w.chat.lock().unwrap().push(w.clock.now_ms() + 1);
+    let morning = (w.clock.now_ms() + 1, "good morning".into());
+    w.chat.lock().unwrap().push(morning);
     w.pass_for_chats_while_busy(MINUTE, &[&a, &b]);
     hangs.store(false, SeqCst);
     w.pass_for_chats(4 * MINUTE, &[&a, &b]);
@@ -4980,6 +4984,42 @@ fn conversation_is_not_crowded_out_by_other_work_or_busier_chats() {
     assert!(asked.contains("\"101: a long story"), "{asked}");
     assert!(!asked.contains("\"0: a long story"), "{asked}");
     assert!(asked.contains("history may be missing"), "{asked}");
+}
+
+#[test]
+fn conversation_shows_an_answer_whose_copy_stopped_before_it_could_tell_of_it() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    for c in [&a, &b] {
+        c.hear(w.message("one"));
+    }
+    w.clock.advance(1);
+    let up = [a, b];
+    let first = || up.iter().position(|c| c.sent() > 0);
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while first().is_none() {
+        assert!(std::time::Instant::now() < until, "nobody answered");
+        w.clock.advance(100);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let n = first().unwrap();
+    let said = up[n]
+        .host
+        .wait_idle(Duration::from_secs(30))
+        .then(|| up[n].sent.lock().unwrap()[0].clone());
+    let mut up = Vec::from(up);
+    drop(up.remove(n));
+    let other = &up[0];
+    w.pass_for_chats(6 * MINUTE, &[other]);
+    let asked = other.last_asked();
+    let words = json!(said.unwrap()).to_string().replace('"', "\\\"");
+    assert!(
+        asked.contains(&format!(
+            "the chat already shows this from you, sent by another copy: {words}"
+        )),
+        "{asked}"
+    );
 }
 
 #[test]

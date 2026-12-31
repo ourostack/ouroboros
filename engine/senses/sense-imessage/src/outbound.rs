@@ -1143,7 +1143,7 @@ impl SenseHandler for IMessageHandler {
         }
     }
 
-    fn answered(&self, conversation_id: &str, after_ms: u64) -> Result<bool, RpcError> {
+    fn said_after(&self, conversation_id: &str, after_ms: u64) -> Result<Vec<String>, RpcError> {
         self.api.sent_after(conversation_id, after_ms)
     }
 
@@ -1283,6 +1283,32 @@ mod tests {
         });
         let addresses = SenseHandler::addresses(&handler(&url));
         assert_eq!(addresses, ["ada@example.com", "+15550100000"]);
+    }
+
+    #[test]
+    fn the_chat_says_what_was_sent_from_any_machine_since() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        std::thread::spawn(move || {
+            let row = |mine: bool, at: u64, text: Value| json!({"isFromMe": mine, "dateCreated": at, "text": text});
+            let mut tapback = row(true, 60, json!("Loved “thanks”"));
+            tapback["associatedMessageGuid"] = json!("p:0/their-1");
+            // Newest first, as BlueBubbles sorts them.
+            let rows = [
+                tapback,
+                row(true, 50, json!("\u{fffc}")),
+                row(true, 40, json!("the van is at four")),
+                row(false, 30, json!("when?")),
+                row(true, 20, json!("good morning")),
+            ];
+            let reply = json!({"status": 200, "data": rows}).to_string();
+            for req in server.incoming_requests() {
+                let _ = req.respond(tiny_http::Response::from_string(&reply));
+            }
+        });
+        let said = |after| SenseHandler::said_after(&handler(&url), CHAT, after).unwrap();
+        assert_eq!(said(20), ["the van is at four", "(a picture or file)"]);
+        assert!(said(50).is_empty());
     }
 
     fn message(key: &str, text: &str, ui: Option<ComposedUi>) -> OutboundParams {

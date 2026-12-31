@@ -782,9 +782,9 @@ impl BlueBubblesApi {
         })
     }
 
-    /// Whether the chat has a message sent from this account after `after_ms`, by any of its
-    /// machines (`GET api/v1/chat/<guid>/message`).
-    pub fn sent_after(&self, chat_guid: &str, after_ms: u64) -> Result<bool, RpcError> {
+    /// The words of each message sent from this account to the chat after `after_ms`, by any of its
+    /// machines, oldest first (`GET api/v1/chat/<guid>/message`).
+    pub fn sent_after(&self, chat_guid: &str, after_ms: u64) -> Result<Vec<String>, RpcError> {
         let path = format!("api/v1/chat/{}/message", encode_segment(chat_guid));
         let url = format!(
             "{}&after={after_ms}&sort=DESC&limit=50",
@@ -792,11 +792,25 @@ impl BlueBubblesApi {
         );
         let body = handle_json_response(&path, self.agent.get(&url).call(), &self.password)?;
         // A tapback names the message it is on: it is no answer.
-        Ok(body["data"].as_array().into_iter().flatten().any(|m| {
+        let sent = body["data"].as_array().into_iter().flatten().filter(|m| {
             m["isFromMe"] == true
                 && m["associatedMessageGuid"].is_null()
                 && m["dateCreated"].as_u64().is_some_and(|at| at > after_ms)
-        }))
+        });
+        let words = |m: &Value| {
+            // Messages puts this character where a picture or file is.
+            let text = m["text"]
+                .as_str()
+                .unwrap_or_default()
+                .replace('\u{fffc}', "");
+            match text.trim() {
+                "" => "(a picture or file)".to_string(),
+                text => text.to_string(),
+            }
+        };
+        let mut sent: Vec<String> = sent.map(words).collect();
+        sent.reverse();
+        Ok(sent)
     }
 
     /// A full page cannot establish that the match is unique. Keep the same read bound
