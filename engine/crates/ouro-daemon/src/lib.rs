@@ -8587,6 +8587,13 @@ mod approval_durability_tests {
         outbound_record::keep_unsaved(&root, &arc, "s", Trust::Family, &unsaved, 1).unwrap();
         assert_eq!(held(), (Trust::Family, Some(Trust::Family)));
         assert_eq!(daemon.recorded_trust("other").unwrap(), None);
+
+        // A note from before notes said their trust.
+        let queue = outbound_record::pending_dir(&root, "s");
+        let note = std::fs::read_dir(queue).unwrap().next().unwrap().unwrap();
+        let text = std::fs::read_to_string(note.path()).unwrap();
+        std::fs::write(note.path(), text.replace("unsaved:family:", "unsaved:")).unwrap();
+        assert_eq!(held(), (Trust::Family, Some(Trust::Own)));
     }
 
     #[test]

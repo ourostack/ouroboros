@@ -69,8 +69,11 @@ impl Daemon {
         if history.is_empty() {
             return Ok(None);
         }
-        let held_at = crate::recent_exchange::highest_trust(&history);
-        let held_at = held_at.max(self.waiting_trust(session)?.unwrap_or(held_at));
+        // A waiting note counts as it will once it's in the history.
+        let notes = self.waiting_trusts(session)?.into_iter();
+        let held_at = notes
+            .map(|trust| trust.unwrap_or(Trust::Family))
+            .fold(crate::recent_exchange::highest_trust(&history), Trust::max);
         let mut said = Vec::new();
         if viewer >= held_at {
             said = crate::recent_exchange::as_said(viewer, &history);
@@ -98,11 +101,12 @@ impl Daemon {
     pub fn recorded_trust(&self, session: &str) -> Result<Option<Trust>> {
         let history = self.inspect_conversation(session)?;
         let saved = crate::recent_exchange::recorded_trust(&history);
-        Ok(saved.max(self.waiting_trust(session)?))
+        let notes = self.waiting_trusts(session)?.into_iter();
+        Ok(notes.fold(saved, Option::max))
     }
 
-    fn waiting_trust(&self, session: &str) -> Result<Option<Trust>> {
-        crate::outbound_record::waiting_trust(self.bundle().root(), session).map_err(|detail| {
+    fn waiting_trusts(&self, session: &str) -> Result<Vec<Option<Trust>>> {
+        crate::outbound_record::waiting_trusts(self.bundle().root(), session).map_err(|detail| {
             DaemonError::History {
                 path: self.history_path(session),
                 detail,
