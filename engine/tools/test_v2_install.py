@@ -35,7 +35,11 @@ class LocalInstall(unittest.TestCase):
                         GIT_CEILING_DIRECTORIES=str(self.root),
                         GIT_SSH=str(ssh), GIT_SSH_VARIANT="ssh", GIT_ALLOW_PROTOCOL="ssh:file",
                         GIT_CONFIG_NOSYSTEM="1", CARGO_HOME=os.getenv("CARGO_HOME", str(Path.home() / ".cargo")),
-                        RUSTUP_HOME=os.getenv("RUSTUP_HOME", str(Path.home() / ".rustup")))
+                        RUSTUP_HOME=os.getenv("RUSTUP_HOME", str(Path.home() / ".rustup")),
+                        # These tests need what gets installed, not its speed, and optimizing it took about half the job's
+                        # time (#6010). `rust-v2-sim` optimizes the engine's shared crates before a merge; ouro-v2 and the
+                        # senses are first optimized after it, by `rust-v2-release`, before anything is published.
+                        CARGO_PROFILE_RELEASE_OPT_LEVEL="0", CARGO_PROFILE_RELEASE_LTO="off")
         for var in ("OURO_AGENT_HOME", "OURO_V2_VERSION", "OURO_BUILD_COMMIT", "GIT_DIR", "GIT_WORK_TREE", "GIT_SSH_COMMAND"):
             self.env.pop(var, None)
         self.git("init", "--quiet", "-b", "main")
