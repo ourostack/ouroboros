@@ -40,8 +40,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub use handler::{
-    ActiveCallState, CallControlSink, CallLeg, ModelEvents, NO_MEDIA_ACTUATOR, PromptDelivery,
-    ShutdownSignal, TranscriptionRecovery, UnconfiguredCallControl, VoiceHandler,
+    ActiveCallState, CallControlSink, CallLeg, ModelEvents, NO_MEDIA_ACTUATOR, PAUSED_LINE,
+    PromptDelivery, ShutdownSignal, TranscriptionRecovery, UnconfiguredCallControl, VoiceHandler,
     media_unavailable,
 };
 pub use server::VoiceHttpServer;

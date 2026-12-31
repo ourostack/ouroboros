@@ -4,5 +4,6 @@
 mod keychain;
 mod media_actuator;
 mod media_plane;
+mod pause;
 mod support;
 mod voice_sense;
