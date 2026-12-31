@@ -1,0 +1,1 @@
+- Agents make all of what you asked for. When something in it worries them, such as other people's details, they ask you about it and carry on with the whole thing meanwhile. What can't be undone waits for your answer. Before, they could quietly leave part of it out, and a job they handed to another agent carried the cut along. How they get there is still up to them.
