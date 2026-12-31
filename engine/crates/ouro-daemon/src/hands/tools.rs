@@ -1344,6 +1344,32 @@ impl DaemonTools {
             }
         }
         let host = self.connected_host(sense)?;
+        // What a handed-off job has for a person's chat goes in that chat, for its turn to say.
+        // One an older version sent or handed over goes on as it began.
+        let unsent = || -> ouro_arc::Result<bool> {
+            Ok(host.store().get_side_effect(&idempotency_key)?.is_none()
+                && !host.was_handed(sense, &idempotency_key)?)
+        };
+        if attachments.is_empty()
+            && sense != receipts::PEERS
+            && crate::heart::hand_off::of_job(host.store(), &ctx.session_id)
+            && unsent().map_err(|e| e.to_string())?
+            && let Some(mut asked) = crate::heart::hand_off::asked_in(
+                host.store(),
+                &ctx.session_id,
+                sense,
+                conversation_id,
+            )
+            .or_else(|| host.person_in(sense, conversation_id))
+        {
+            if let Some(id) = to.in_reply_to {
+                asked.transport_meta["reply_to"] = json!({"message_id": id});
+            }
+            let (from, trust) = (&ctx.session_id, ctx.trust);
+            host.put_in_chat(sense, &asked, from, trust, &idempotency_key, text)?;
+            let note = "it goes in that chat, and what's said there is decided there";
+            return Ok(handed_over(sense, conversation_id, note));
+        }
         if sense == IMESSAGE_SENSE && made_here && ctx.subagent_depth == 0 && !ctx.approved {
             bind_imessage_call(
                 host.store(),

@@ -1071,9 +1071,10 @@ fn parse_task_record(rec: Record) -> Option<(ScheduledTask, u64)> {
         .map(|task| (task, rec.generation))
 }
 
-/// The index `inbound_activity` answers it.
+/// The index `inbound_activity` answers it. What another session put in a chat is nobody's message.
 const ACTIVITY_SQL: &str = "SELECT max(received_at_ms) FROM inbound_journal \
-     WHERE received_at_ms > ?1 AND json_type(payload, '$.sense_id') IS NOT NULL";
+     WHERE received_at_ms > ?1 AND json_type(payload, '$.sense_id') IS NOT NULL \
+     AND json_type(payload, '$.params.transport_meta.relay') IS NULL";
 
 fn parse_receipt_record(rec: Record) -> Option<HabitReceipt> {
     let mut receipt = serde_json::from_value::<HabitReceipt>(rec.body).ok()?;

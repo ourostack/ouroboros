@@ -71,11 +71,14 @@ pub trait Copies: Send + Sync {
 }
 
 impl Job {
+    /// Whether every copy that is up gets it. What a session here brought is only here.
+    fn is_heard_by_all(&self) -> bool {
+        HEARD_BY_EVERY_COPY.contains(&self.sense_id.as_str()) && !self.is_news()
+    }
+
     /// Whether another copy may do it instead.
     fn is_shared(&self) -> bool {
-        self.came_from.is_some()
-            || HEARD_BY_EVERY_COPY.contains(&self.sense_id.as_str())
-            || owed::is_owed_replay(&self.key)
+        self.came_from.is_some() || self.is_heard_by_all() || owed::is_owed_replay(&self.key)
     }
 }
 
@@ -107,8 +110,7 @@ impl Host {
         }
         let held = self.inner.copies.get().filter(|copies| {
             job.came_from.is_some()
-                || (HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
-                    || owed::is_owed_replay(&job.key))
+                || (job.is_heard_by_all() || owed::is_owed_replay(&job.key))
                     && (!copies.alone_for(&job.sense_id) || !lock(&self.inner.held).is_empty())
         });
         let Some(copies) = held else {
@@ -378,8 +380,7 @@ impl Host {
     /// makes an answer late or double, never lost.
     pub(super) fn answered_elsewhere(&self, job: &Job) -> bool {
         let Some(copies) = self.inner.copies.get().filter(|copies| {
-            (HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str()) || owed::is_owed_replay(&job.key))
-                && !copies.alone()
+            (job.is_heard_by_all() || owed::is_owed_replay(&job.key)) && !copies.alone()
         }) else {
             return false;
         };

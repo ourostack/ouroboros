@@ -323,8 +323,6 @@ pub struct Unheard {
     pub stopped: bool,
     /// The model refused it, so its brief isn't one to read again.
     pub refused: bool,
-    /// Whether its chat got a fixed line about it; `None` when that isn't known or it has none.
-    pub told: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,11 +595,6 @@ impl NowBoard {
                 (_, true) => "stopped before it was done",
                 (_, false) => "finished, and its result reached nobody",
             };
-            let told = match u.told {
-                Some(true) => "its chat got only a fixed line",
-                Some(false) => "its chat hasn't been told yet",
-                None => "whoever waits for it may not know",
-            };
             let id = clean(&u.id);
             let look = match u.refused {
                 true => {
@@ -615,7 +608,7 @@ impl NowBoard {
                 }
             };
             out.push(format!(
-                "- job {id} from {} {how} {} ago; {told}. {look} This stays until `hand_off` tells it to go on or \
+                "- job {id} from {} {how} {} ago; whoever waits for it may not know. {look} This stays until `hand_off` tells it to go on or \
                  `cancel_scheduled_task` ends it.",
                 clean(&u.chat.to_string()),
                 ago(u.ago_ms),

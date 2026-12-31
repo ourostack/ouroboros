@@ -520,9 +520,14 @@ impl TakenSends {
 
 /// Where the name of the session a harness line came from is in `text`, when it is one of those.
 fn session_named(text: &str) -> Option<std::ops::Range<usize>> {
-    if let Some(rest) = text.strip_prefix(relay::HEAD) {
-        let start = relay::HEAD.len();
-        return Some(start..start + rest.find(", for this chat")?);
+    // What was brought to a chat can have a heading of its own above it.
+    let brought = || {
+        text.find(relay::BROUGHT)
+            .filter(|_| relay::is_brought(text))
+    };
+    let head = text.starts_with(relay::HEAD).then_some(relay::HEAD.len());
+    if let Some(start) = head.or_else(|| Some(brought()? + relay::BROUGHT.len())) {
+        return Some(start..start + text[start..].find(", for this chat")?);
     }
     let header = &text[..text.find(']')?];
     let start = if header.starts_with(SENT_PREFIX) {

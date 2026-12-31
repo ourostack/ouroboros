@@ -2175,39 +2175,16 @@ fn a_habit_a_job_makes_says_who_asked_for_the_job() {
     );
 }
 
-const WAKE: &str = "[Scheduled Task: A job you handed off";
-
-/// A model that refuses every wake, and does the jobs with `job`.
-fn refuses_wakes(
-    job: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static,
-) -> Arc<ScriptedModel> {
-    ScriptedModel::new(move |_, request| {
-        let prompt = newest_prompt(request);
-        match prompt.contains(WAKE) {
-            true => Err(ModelError::Refused("safety".into())),
-            false => job(&prompt, request),
-        }
-    })
-}
-
 impl World {
     /// Lets the scheduler do all that is due for a while, whatever fails.
     fn run_on(&self) {
         for _ in 0..6 {
             self.clock.advance(MINUTE);
             self.scheduler.tick();
+            if let Some(teams) = &self.teams {
+                teams.idle();
+            }
         }
-    }
-
-    /// Hands `input` off from Nora's own chat.
-    fn hand_off_from_noras_chat(&self, trust: Trust, input: &Value) -> String {
-        let mut req = TurnRequest::new("teams:conv-nora", &format!("/tool hand_off {input}"));
-        req.trust = trust;
-        self.daemon
-            .run_turn_arc(&req, Arc::new(SyntheticModel))
-            .unwrap();
-        let jobs = self.arc().list(ouro_arc::KIND_HAND_OFFS).unwrap();
-        jobs.last().unwrap().id.clone()
     }
 
     /// What the next turn of the owner's own session reads before it starts.
@@ -2218,113 +2195,209 @@ impl World {
         self.daemon.run_turn_arc(&req, model.clone()).unwrap();
         newest_prompt(&model.requests()[0])
     }
+
+    fn teams(&self) -> &TeamsSense {
+        self.teams.as_ref().unwrap()
+    }
+
+    fn texts(&self) -> Vec<String> {
+        self.teams().sent().into_iter().map(|p| p.text).collect()
+    }
+
+    /// What the chats' turns were given to say.
+    fn news(&self) -> Vec<String> {
+        let requests = self.model.requests();
+        let opened = requests.iter().filter(|r| !has_result(r));
+        opened
+            .map(newest_prompt)
+            .filter(|prompt| prompt.contains(NEWS))
+            .collect()
+    }
+}
+
+const NEWS: &str = "[brought here by your session scheduled:";
+
+/// A world whose chats have a model, in which Nora asks for the trams and the chat hands that off.
+/// `job` does the jobs, and `tell` answers the turn that reads the news.
+fn nora_asked(
+    job: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static,
+    tell: impl Fn(&str) -> Reply + Send + Sync + 'static,
+) -> World {
+    let model = ScriptedModel::new(move |_, request| {
+        let prompt = newest_prompt(request);
+        let mut texts = request.messages.iter().map(Message::text);
+        if prompt.contains(NEWS) {
+            tell(&prompt)
+        } else if !texts.any(|t| t.contains("compare the trams")) {
+            job(&prompt, request)
+        } else if has_result(request) {
+            Ok(say("On it."))
+        } else {
+            let mut off = comparison();
+            off.as_object_mut().unwrap().remove("answer_to");
+            Ok(call("off", "hand_off", off))
+        }
+    });
+    let mut w = world(Arc::clone(&model));
+    let friend = json!({
+        "id": "nora", "name": "Nora", "kind": "human", "trustLevel": "family",
+        "externalIds": [{"provider": "teams", "externalId": "nora-ext"}],
+    });
+    std::fs::create_dir_all(w.root.join("friends")).unwrap();
+    std::fs::write(w.root.join("friends/nora.json"), friend.to_string()).unwrap();
+    w.teams.take().unwrap().close(&w.daemon);
+    w.teams = Some(TeamsSense::connect_with(&w.daemon, &w.root, model));
+    w.teams().nora_writes("msg-7", "compare the trams");
+    assert_eq!(w.texts(), ["On it."]);
+    w
+}
+
+fn no_reminders(w: &World) {
+    let tasks = w.arc().list_scheduled_tasks().unwrap();
+    assert!(tasks.iter().all(|t| !t.id.starts_with("wake-")));
 }
 
 #[test]
-fn a_refused_job_whose_wake_is_refused_too_still_reaches_its_chat() {
-    let w = world(refuses_wakes(|_, _| {
+fn a_chats_own_turn_says_what_came_of_the_job_it_handed_off() {
+    let mut w = nora_asked(
+        |_, _| Ok(say("Tram A is 2 euros cheaper.")),
+        |_| Ok(say("Tram A it is.")),
+    );
+    w.run_on();
+    assert_eq!(w.texts(), ["On it.", "Tram A it is."]);
+    let news = w.news();
+    assert_eq!(news.len(), 1, "{news:#?}");
+    assert!(news[0].contains("Tram A is 2 euros cheaper.") && news[0].contains("This was so at "));
+    assert!(!news[0].contains("Write to them with"), "{}", news[0]);
+    no_reminders(&w);
+
+    w.teams.take().unwrap().close(&w.daemon);
+    (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
+    w.teams = Some(TeamsSense::connect_with(
+        &w.daemon,
+        &w.root,
+        w.model.clone(),
+    ));
+    w.run_on();
+    assert_eq!(w.news().len(), 1, "a restart tells it no second time");
+}
+
+#[test]
+fn a_jobs_question_is_put_to_its_chat_once() {
+    let w = nora_asked(
+        |_, request| {
+            Ok(match has_result(request) {
+                true => say("Waiting."),
+                false => call("ask", "hand_off", json!({"ask": "Which day?"})),
+            })
+        },
+        |_| Ok(say("Which day do you travel?")),
+    );
+    w.run_on();
+    assert_eq!(w.texts(), ["On it.", "Which day do you travel?"]);
+    no_reminders(&w);
+}
+
+#[test]
+fn news_waits_for_its_sense_and_a_refused_turn_leaves_the_chat_told() {
+    let mut w = nora_asked(
+        |_, _| Err(ModelError::Refused("safety".into())),
+        |_| Err(ModelError::Refused("safety".into())),
+    );
+    w.teams.take().unwrap().close(&w.daemon);
+    w.run_on();
+    assert!(w.news().is_empty());
+    w.teams = Some(TeamsSense::connect_with(
+        &w.daemon,
+        &w.root,
+        w.model.clone(),
+    ));
+    w.run_on();
+    let news = w.news();
+    assert!(!news.is_empty());
+    assert!(
+        !news[0].contains("Compare tram A and tram B."),
+        "what was refused isn't put to a model again: {}",
+        news[0]
+    );
+    // The sense started anew, so this is all that was sent since.
+    assert_eq!(w.texts().len(), 1, "{:?}", w.texts());
+    no_reminders(&w);
+}
+
+#[test]
+fn a_job_from_a_terminal_and_one_of_an_older_version_reach_the_chat_they_answer_to() {
+    let w = nora_asked(
+        |_, _| Ok(say("Tram A is 2 euros cheaper.")),
+        |_| Ok(say("Tram A it is.")),
+    );
+    w.run_on();
+    let mut in_a_thread = comparison();
+    in_a_thread["answer_to"]["in_reply_to"] = json!("msg-2");
+    w.hand_off(&in_a_thread);
+    w.run_on();
+    let old = w.hand_off(&in_a_thread).remove(0);
+    let arc = w.arc();
+    let mut row = (arc.get_record(ouro_arc::KIND_HAND_OFFS, &old).unwrap()).unwrap();
+    assert!(row.body.as_object_mut().unwrap().remove("asked").is_some());
+    arc.cas_update(ouro_arc::KIND_HAND_OFFS, &old, row.generation, &row.body)
+        .unwrap();
+    w.run_on();
+    assert_eq!(w.news().len(), 3);
+    let sent = w.teams().sent();
+    assert_eq!(sent.len(), 4, "{sent:#?}");
+    for told in &sent[2..] {
+        assert_eq!(told.in_reply_to.as_deref(), Some("msg-2"));
+    }
+    no_reminders(&w);
+}
+
+#[test]
+fn what_a_job_writes_to_its_chat_is_said_by_the_chats_own_turn() {
+    let w = nora_asked(
+        |_, request| {
+            Ok(match has_result(request) {
+                true => say("Both fares are in the table."),
+                false => call(
+                    "send",
+                    "send_message",
+                    json!({"sense": "teams", "conversation_id": "conv-nora", "text": "Halfway."}),
+                ),
+            })
+        },
+        |prompt| {
+            Ok(say(match prompt.contains("Halfway.") {
+                true => "Half of it is done.",
+                false => "All of it is done.",
+            }))
+        },
+    );
+    w.run_on();
+    let texts = w.texts();
+    assert!(texts.iter().all(|t| !t.contains("Halfway.")), "{texts:?}");
+    assert_eq!(texts[1], "Half of it is done.");
+    assert_eq!(texts.last().unwrap(), "All of it is done.");
+}
+
+#[test]
+fn a_lost_reminder_of_an_asker_with_no_chat_is_on_the_board() {
+    let w = world(ScriptedModel::new(|_, _| {
         Err(ModelError::Refused("safety".into()))
     }));
-    let id = w.hand_off_from_noras_chat(Trust::Family, &comparison());
+    let id = w.hand_off(&comparison()).remove(0);
     w.run_on();
-    let sent = w.sent();
-    assert_eq!(sent.len(), 1, "told once: {sent:#?}");
-    assert_eq!(
-        sent[0],
-        "Something you asked me for stopped before it was done, and it isn't running now. You \
-         asked: \"Compare the two trams — \"really\" compare, fares too 🙂\""
-    );
-    let asked = w.model.requests();
-    assert_eq!(asked.len(), 2, "one try at the job and one at the wake");
-    let wake = newest_prompt(&asked[1]);
-    let (_, wake) = wake.split_once("[Scheduled Task: ").unwrap();
-    // The lines of the chat it shows are the chat's own.
-    let own = wake.lines().filter(|line| !line.starts_with("- "));
-    let own = own.collect::<Vec<_>>().join("\n");
-    assert!(
-        !own.contains("Compare tram A and tram B.") && own.contains(&id),
-        "what was refused isn't put to a model again: {own}"
-    );
-
+    assert_eq!(w.sent(), Vec::<String>::new());
     let board = w.board();
     let row = format!("- job {id} from ");
     let line = board.lines().find(|l| l.starts_with(&row)).unwrap();
     assert!(
         line.contains("stopped before it was done")
-            && line.contains("its chat got only a fixed line")
+            && line.contains("whoever waits for it may not know")
             && !line.contains("tram"),
         "{line}"
     );
-
-    let (text, is_error) = w.tool(Trust::Family, "cancel_scheduled_task", &json!({"id": id}));
-    assert!(!is_error, "{text}");
-    assert!(!w.board().contains(&row));
-    w.run_on();
-    assert_eq!(w.sent().len(), 1, "and never again");
-}
-
-#[test]
-fn a_result_whose_wake_is_refused_is_said_to_be_finished() {
-    let w = world(refuses_wakes(|_, _| Ok(say("Tram A is cheaper."))));
-    let id = w.hand_off(&comparison()).remove(0);
-    w.run_on();
-    // Handed off outside Nora's chat, so her words aren't said back there.
-    assert_eq!(
-        w.sent(),
-        [
-            "Something you asked me for has finished, but I couldn't write up the result. Ask me \
-             for it."
-        ]
-    );
-    let board = w.board();
-    let news = format!("Its news is in list_scheduled_tasks {{\"id\": \"wake-{id}-1\"}}");
-    assert!(board.contains(&news), "{board}");
     w.say(&id, "Add the night fares");
-    assert!(!w.board().contains(&format!("- job {id} from ")));
-}
-
-#[test]
-fn a_lost_question_is_told_and_a_lost_wake_waits_for_its_sense() {
-    let mut w = world(refuses_wakes(|_, request| {
-        Ok(match has_result(request) {
-            true => say("Waiting."),
-            false => call("ask", "hand_off", json!({"ask": "Which day?"})),
-        })
-    }));
-    let id = w.hand_off(&comparison()).remove(0);
-    w.teams.take().unwrap().close(&w.daemon);
-    w.run_on();
-    assert!(w.board().contains("its chat hasn't been told"));
-    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
-    w.run_on();
-    assert_eq!(
-        w.sent(),
-        [
-            "Something you asked me for is waiting on a question I couldn't pass on. Ask me what it is."
-        ]
-    );
-    assert!(w.board().contains(&format!("- job {id} from ")));
-}
-
-#[test]
-fn a_less_trusted_job_is_told_only_in_the_chat_it_came_from() {
-    let w = world(refuses_wakes(|_, _| {
-        Err(ModelError::Refused("safety".into()))
-    }));
-    let (text, is_error) = w.hand_off_as(Trust::Friend, &comparison());
-    assert!(!is_error, "{text}");
-    w.run_on();
-    assert_eq!(w.sent(), Vec::<String>::new());
-    let board = w.board();
-    assert!(
-        board.contains("whoever waits for it may not know"),
-        "{board}"
-    );
-    assert!(!board.contains("Its news is in"));
-
-    w.hand_off_from_noras_chat(Trust::Friend, &comparison());
-    w.run_on();
-    assert_eq!(w.sent().len(), 1);
+    assert!(!w.board().contains(&row));
 }
 
 #[test]

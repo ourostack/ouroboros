@@ -3,12 +3,12 @@
 //!
 //! A job is a one-shot scheduled task with no chat of its own to reach, so it runs in session
 //! `scheduled:<id>` with the trust it was handed off with, survives a restart and leaves receipts
-//! like any other. What it is for and what the asker hasn't heard yet is a [`HandOff`] record kept
+//! like any other. What it is for and what the asker hasn't been given yet is a [`HandOff`] record kept
 //! under the same id. The [`scan`] that reads job monitors reads these too, with no model turn: it
 //! starts a job, gives one that ended an answer that came late, and makes the wake, a reminder that
-//! is done once it reached the person. While a turn of the asking chat runs, that turn is told
-//! instead ([`InTurn`]) and no other starts. A wake whose own turn is refused or keeps failing is
-//! told of in fixed words, with no model turn ([`wake_lost`]).
+//! is done once it reached the person, for a session that is no chat. While a turn of that session
+//! runs, that turn is told instead ([`InTurn`]) and no other starts. A chat is given the news as a
+//! message of its own ([`Host::put_in_chat`]), and its turn decides what to say.
 
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
@@ -25,6 +25,7 @@ use ouro_hands::CompositeTools;
 use ouro_hands::alarms::brief;
 use ouro_mind::now::{NEWS_PREFIX, gist};
 use ouro_sense_host::host::Host;
+use ouro_sense_sdk::InboundParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -32,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// A job handed off, kept under the id of the scheduled task that runs it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct HandOff {
     /// The session to wake: the chat the job was handed off in.
@@ -40,6 +41,10 @@ pub(crate) struct HandOff {
     /// The `send_message` arguments that reach the person where they asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     answer_to: Option<Value>,
+    /// Who asked for it and where, with the sense they wrote through. `None` when no chat did, and
+    /// for a job an older version handed off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asked: Option<(String, InboundParams)>,
     job: String,
     done_when: String,
     /// What the person wrote, letter for letter.
@@ -95,18 +100,6 @@ pub(crate) struct HandOff {
     pub(crate) done: bool,
 }
 
-/// What came of the fixed line for a chat whose reminder was lost.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Plain {
-    /// Still to be sent.
-    #[default]
-    Owed,
-    Sent,
-    /// It went out and nobody confirmed that it arrived, or no chat may be told.
-    Unsure,
-}
-
 /// A reminder that tells the asker of a job. Making it isn't telling them: its own turn can be
 /// refused or fail like any other, and then this is what is left to say so.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,9 +115,6 @@ struct Wake {
     /// When its last try ended with nobody told; 0 while it may still tell them.
     #[serde(default)]
     lost_ms: u64,
-    /// What came of telling the chat without a model.
-    #[serde(default)]
-    plain: Plain,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,16 +223,25 @@ impl HandOff {
         if let Some(words) = &self.words {
             body.push_str(&format!("What they asked, in their words:\n{words}\n"));
         }
-        body.push_str(&match &self.answer_to {
+        // In the chat it was asked in, the turn that reads this answers there.
+        let there = |to: &&Value| {
+            self.asked.as_ref().is_none_or(|(sense, p)| {
+                to["sense"].as_str() != Some(sense)
+                    || to["conversation_id"].as_str() != Some(&p.conversation_id)
+            })
+        };
+        let line = match self.answer_to.as_ref().filter(there) {
             Some(to) => format!(
                 "Write to them with `send_message` and exactly these arguments, plus `text`: {to}\n"
             ),
+            None if self.asked.is_some() => String::new(),
             None => format!(
                 "It was handed off in session `{}`, which has no chat to answer in. If someone \
                  waits for this, `send_message` it to them where they talk with you.\n",
                 self.asker
             ),
-        });
+        };
+        body.push_str(&line);
         body.push_str(&match kind {
             Kind::Asks => format!(
                 "It waits for the answer. If you know it for certain, give it yourself; otherwise \
@@ -628,7 +627,7 @@ fn start(
     input: &Value,
     ctx: &ToolContext,
 ) -> Result<Value, String> {
-    if job_in(&ctx.session_id).is_some_and(|id| of(store, id).is_some()) {
+    if of_job(store, &ctx.session_id) {
         return Err(
             "you are in a job that was handed off, and nothing would come back to it from another; \
              use a sub-agent for a part of it"
@@ -663,6 +662,7 @@ fn start(
             .ok_or("`tries` is how many copies of the job run side by side, from 1")?,
     };
     let asker = ouro_hands::chat_of(Some(store), ctx);
+    let asked = host.and_then(|host| who_asked(host, &asker, answer_to.as_ref(), ctx.trust));
     let made = format!("{PREFIX}{now_ms}-{}", random_hex(&OsRng, 4));
     let mut ids = Vec::new();
     let mut rows = Vec::new();
@@ -713,6 +713,7 @@ fn start(
         let record = HandOff {
             asker: asker.clone(),
             answer_to: answer_to.clone(),
+            asked: asked.clone(),
             job: job.into(),
             done_when: done_when.into(),
             words: words.map(Into::into),
@@ -732,9 +733,10 @@ fn start(
         Ok(())
     });
     saved.map_err(|e| e.to_string())?;
-    let back = match &answer_to {
-        Some(_) => "to be told to the person where they asked",
-        None => "in a turn of your own, since `answer_to` names no chat",
+    let back = match (&asked, &answer_to) {
+        (Some(_), _) => "by a message in the chat that asked",
+        (None, Some(_)) => "to be told to the person where they asked",
+        (None, None) => "in a turn of your own, since `answer_to` names no chat",
     };
     let unplaced = match part_of {
         Some(_) => "",
@@ -750,6 +752,35 @@ fn start(
              quiet, {back}, so don't wait for it or look in on it. Tell the person you're on it.{unplaced}"
         ),
     }))
+}
+
+/// Who asked for what `asker` hands off at `trust`, and in which thread its answer goes.
+fn who_asked(
+    host: &Host,
+    asker: &str,
+    to: Option<&Value>,
+    trust: Trust,
+) -> Option<(String, InboundParams)> {
+    let field = |key| to.and_then(|to| text(to, key));
+    let named = field("sense").zip(field("conversation_id"));
+    let (sense, mut asked) = host.asked_by(asker, named, trust)?;
+    if named == Some((&sense, &asked.conversation_id))
+        && let Some(id) = field("in_reply_to")
+    {
+        asked.transport_meta["reply_to"] = json!({"message_id": id});
+    }
+    Some((sense, asked))
+}
+
+/// The chat that job `session` was asked for in, when it is `chat` on `sense`.
+pub(crate) fn asked_in(
+    store: &ArcStore,
+    session: &str,
+    sense: &str,
+    chat: &str,
+) -> Option<InboundParams> {
+    let (from, asked) = of(store, job_in(session)?)?.asked?;
+    (from == sense && asked.conversation_id == chat).then_some(asked)
 }
 
 fn say(store: &ArcStore, input: &Value, ctx: &ToolContext) -> Result<Value, String> {
@@ -831,6 +862,11 @@ fn ask(
         "asked": true,
         "next": "End your turn now, with a line on what is done so far. The answer starts you again here.",
     }))
+}
+
+/// Whether `session` is a handed-off job's, or a sub-agent's of one.
+pub(crate) fn of_job(store: &ArcStore, session: &str) -> bool {
+    job_in(session).is_some_and(|id| of(store, id).is_some())
 }
 
 /// The id of the task whose turn, or a sub-agent of it, runs in `session`.
@@ -1048,6 +1084,7 @@ fn cancel_left(arc: &ArcStore) -> ouro_arc::Result<()> {
 /// Starts the jobs that can go on, and wakes the chats that jobs have news for.
 pub(crate) fn scan(
     arc: &ArcStore,
+    host: Option<&Host>,
     redactor: &SecretRedactor,
     now_ms: u64,
     quiet_after_ms: u64,
@@ -1153,10 +1190,10 @@ pub(crate) fn scan(
         // Together, so no try is told of twice or lost.
         let rows: Vec<&Row> = rows.iter().filter(|r| r.job != r.kept).collect();
         save(arc, &rows, None)?;
-        return self::scan(arc, redactor, now_ms, quiet_after_ms, scan);
+        return self::scan(arc, host, redactor, now_ms, quiet_after_ms, scan);
     }
     for row in &mut rows {
-        if let Err(e) = wake(arc, row, now_ms, scan) {
+        if let Err(e) = wake(arc, host, redactor, row, now_ms, scan) {
             scan.errors.push(format!("job `{}`: {e}", row.id));
         }
     }
@@ -1359,21 +1396,55 @@ fn save(arc: &ArcStore, rows: &[&Row], wake: Option<&ScheduledTask>) -> ouro_arc
     })
 }
 
-/// Makes the reminder that tells the asker the job's news, unless a turn of theirs is running,
-/// which reads it itself.
-fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc::Result<()> {
+/// Puts the job's news in the chat that asked, or makes the reminder that tells an asker with no
+/// chat, unless a turn of theirs is running, which reads it itself.
+fn wake(
+    arc: &ArcStore,
+    host: Option<&Host>,
+    redactor: &SecretRedactor,
+    row: &mut Row,
+    now_ms: u64,
+    scan: &mut Scan,
+) -> ouro_arc::Result<()> {
     let (Some(news), Some(task)) = (row.job.news.clone(), &row.task) else {
         return Ok(());
     };
     let trust = resolve_task_trust(&task.body);
-    if turn_that_may_hear(arc, &row.job.asker, trust) {
-        return Ok(());
+    // A sense that was since removed leaves the reminder to say it.
+    let gone = |(sense, _): &mut (String, _)| host.is_some_and(|host| !host.has_sense(sense));
+    row.job.asked.take_if(gone);
+    if row.job.asked.is_none() {
+        if turn_that_may_hear(arc, &row.job.asker, trust) {
+            return Ok(());
+        }
+        let to = row.job.answer_to.as_ref();
+        row.job.asked = host.and_then(|host| who_asked(host, &row.job.asker, to, trust));
     }
     let what = match news.kind {
         Kind::Asks => "A job you handed off asks something",
         Kind::Quiet => "A job you handed off has gone quiet",
         Kind::Ended => "A job you handed off is over",
     };
+    let body = row.job.body(&row.id, trust, news.kind, &news.text);
+    if let Some((sense, asked)) = &row.job.asked {
+        // It waits here until the senses run. The key makes a second try of the same news harmless.
+        let Some(host) = host else { return Ok(()) };
+        let true_at = ouro_arc::format_iso8601_utc(match news.kind {
+            Kind::Asks => row.job.moved_ms.max(row.job.began_ms),
+            _ => now_ms,
+        });
+        let text = redactor.redact(&format!("{what}. This was so at {true_at}.\n{body}"));
+        let (from, key) = (
+            format!("scheduled:{}", row.id),
+            format!("job:{}:{}", row.id, row.job.news_n),
+        );
+        if let Err(e) = host.put_in_chat(sense, asked, &from, trust, &key, &text) {
+            scan.errors.push(format!("job `{}`: {e}", row.id));
+            return Ok(());
+        }
+        row.job.told();
+        return save(arc, &[row], None);
+    }
     let mut wake = arc.wake_task(
         format!("wake-{}-{}", row.id, row.job.news_n),
         match news.refused {
@@ -1381,10 +1452,7 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
             true => what.into(),
             false => format!("{what}: {}", task.body.title),
         },
-        format!(
-            "{what}.\n{}",
-            row.job.body(&row.id, trust, news.kind, &news.text)
-        ),
+        format!("{what}.\n{body}"),
         trust.as_str(),
         now_ms,
     );
@@ -1400,7 +1468,6 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
         // With a result to give, there is something to read.
         refused: news.refused && news.stopped,
         lost_ms: 0,
-        plain: Plain::Owed,
     });
     row.job.told();
     save(arc, &[row], Some(&wake))?;
@@ -1408,7 +1475,7 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
     Ok(())
 }
 
-/// Reminder `wake_id` won't run again and its chat wasn't told, so it is told without a model.
+/// Reminder `wake_id` won't run again and told nobody, which the board then shows.
 /// Kept before the reminder is settled, so a restart between the two loses nothing. A reminder of
 /// anything but a job of this machine's is left as it is.
 pub(crate) fn wake_lost(arc: &ArcStore, wake_id: &str, now_ms: u64) -> Result<(), String> {
@@ -1440,7 +1507,6 @@ pub(crate) struct Unheard {
     pub asks: bool,
     pub stopped: bool,
     pub refused: bool,
-    pub plain: Plain,
 }
 
 /// The jobs whose news was lost with the reminder that carried it, until each goes on or is
@@ -1467,87 +1533,9 @@ pub(crate) fn unheard(arc: &ArcStore) -> Vec<Unheard> {
             asks: wake.kind == Kind::Asks,
             stopped: wake.stopped,
             refused: wake.refused,
-            plain: wake.plain,
         })
     });
     jobs.collect()
-}
-
-/// What the chat is told of job `id` in fixed words, and where: none when no chat waits for it, or
-/// when its trust doesn't reach the one it names.
-pub(crate) fn plain_word(arc: &ArcStore, redactor: &SecretRedactor, id: &str) -> Option<PlainWord> {
-    let job = of(arc, id)?;
-    let wake = job.wake.as_ref()?;
-    let wake = Some(wake).filter(|w| w.lost_ms > 0 && w.plain == Plain::Owed)?;
-    let task = arc.get_scheduled_task(id).ok()??.body;
-    let to = job.answer_to.as_ref()?;
-    let (sense, chat) = (text(to, "sense")?, text(to, "conversation_id")?);
-    let asked_there = super::asks::chat_of(arc, &task)
-        .is_some_and(|(s, c)| (s.as_str(), c.as_str()) == (sense, chat));
-    if !asked_there && resolve_task_trust(&task) != Trust::Family {
-        return None;
-    }
-    let mut says = String::from(match (wake.kind, wake.stopped) {
-        (Kind::Asks, _) => {
-            "Something you asked me for is waiting on a question I couldn't pass on. Ask me what \
-             it is."
-        }
-        (_, true) => {
-            "Something you asked me for stopped before it was done, and it isn't running now."
-        }
-        (_, false) => {
-            "Something you asked me for has finished, but I couldn't write up the result. Ask me \
-             for it."
-        }
-    });
-    // Their own words, said back only where they said them.
-    if asked_there && let Some(words) = &job.words {
-        says.push_str(&format!(
-            " You asked: \"{}\"",
-            start_of(&redactor.redact(words))
-        ));
-    }
-    Some(PlainWord {
-        sense: sense.into(),
-        chat: chat.into(),
-        in_reply_to: text(to, "in_reply_to").map(Into::into),
-        text: says,
-        key: format!("job_unheard:{}", wake.id),
-    })
-}
-
-pub(crate) struct PlainWord {
-    pub sense: String,
-    pub chat: String,
-    pub in_reply_to: Option<String>,
-    pub text: String,
-    /// The same for every try, so nobody is told twice.
-    pub key: String,
-}
-
-/// What came of telling job `id`'s chat in fixed words, for the reminder that was lost.
-pub(crate) fn told_plainly(arc: &ArcStore, id: &str, how: Plain) -> Result<(), String> {
-    update(arc, id, |job, _| {
-        // One made since speaks for itself.
-        if let Some(wake) = job.wake.as_mut().filter(|w| w.lost_ms > 0) {
-            wake.plain = how;
-        }
-        Ok(())
-    })
-}
-
-/// The start of `words` on one line, enough to know them by.
-fn start_of(words: &str) -> String {
-    const MOST: usize = 140;
-    let flat = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= MOST {
-        return flat;
-    }
-    let cut: String = flat.chars().take(MOST).collect();
-    let cut = cut
-        .rsplit_once(' ')
-        .map_or(cut.as_str(), |(whole, _)| whole);
-    format!("{cut}…")
 }
 
 /// Whether the model has answered since `history` showed the text beginning with `head`; `None`
@@ -1724,12 +1712,13 @@ fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
     }
 }
 
-/// The unfinished jobs handed off in `session` that a turn with `trust` may hear of.
+/// The unfinished jobs handed off in `session`, which is no chat, that a turn with `trust` may hear
+/// of.
 fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandOff)> {
     let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
     let jobs = jobs.filter_map(|rec| {
         let job: HandOff = serde_json::from_value(rec.body).ok()?;
-        if job.done || job.asker != session {
+        if job.done || job.asker != session || job.asked.is_some() {
             return None;
         }
         let task = arc.get_scheduled_task(&rec.id).ok()??.body;
@@ -1827,7 +1816,7 @@ mod turn_tests {
         let newer = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Family);
         drop(older);
         let mut scan = Scan::default();
-        wake(&arc, &mut row, 2, &mut scan).unwrap();
+        wake(&arc, None, &redactor, &mut row, 2, &mut scan).unwrap();
         assert!(scan.fired.is_empty());
         assert!(
             newer
@@ -1836,7 +1825,7 @@ mod turn_tests {
                 .any(|text| text.contains("Which one?"))
         );
         drop(newer);
-        wake(&arc, &mut row, 3, &mut scan).unwrap();
+        wake(&arc, None, &redactor, &mut row, 3, &mut scan).unwrap();
         assert_eq!(scan.fired, ["wake-job-1"]);
         let wake = arc.get_scheduled_task("wake-job-1").unwrap().unwrap();
         assert!(wake.body.prompt.contains("Which one?"));
