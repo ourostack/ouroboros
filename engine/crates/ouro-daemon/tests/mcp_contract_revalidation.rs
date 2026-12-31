@@ -143,7 +143,24 @@ fn v2_tools(change: &str) -> Vec<Value> {
                 {"anyOf":[{"properties":{"id":{"type":ty}}}]}
             ]})
         };
+        let nested = |required: bool, ty: Value| {
+            let mut by_id =
+                json!({"properties":{"id":{"type":"string"}},"additionalProperties":false});
+            if required {
+                by_id["required"] = json!(["id"]);
+            }
+            json!({
+                "$defs":{"by_id":by_id},
+                "oneOf":[
+                    {"$ref":"#/$defs/by_id"},
+                    {"allOf":[{"properties":{"id":{"type":ty}},"additionalProperties":false}]}
+                ]
+            })
+        };
         for (name, schema) in [
+            ("restricted", nested(false, json!("integer"))),
+            ("omission", nested(true, json!("integer"))),
+            ("nullvalue", nested(false, json!(["integer", "null"]))),
             (
                 "closed",
                 json!({"oneOf":[
@@ -1199,6 +1216,7 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
         "itineraries",
         "exclusive",
         "closed",
+        "restricted",
     ] {
         let names = ["a", "b"].map(|server| format!("mcp__{server}__{name}"));
         let [a, b] = &names;
@@ -1242,6 +1260,8 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
         .is_error
     );
     for (name, args) in [
+        ("omission", json!({})),
+        ("nullvalue", json!({"id":null})),
         ("omittable", json!({})),
         ("nullok", json!({"id":null})),
         ("optional", json!({})),

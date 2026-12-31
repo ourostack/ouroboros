@@ -1381,15 +1381,8 @@ impl<'a> SchemaValidator<'a> {
             .iter()
             .copied()
             .filter(|&(branches, depth)| {
-                // If every alternative rejects extra fields, none of those
-                // fields can distinguish one otherwise matching branch.
-                let closed = branches.iter().all(|b| b["additionalProperties"] == false);
-                if closed {
-                    relevant.extend(choices.iter().map(|arg| arg.name.to_owned()));
-                }
-                branches.iter().all(|branch| {
-                    self.restricted_only(branch, choices, &mut relevant, closed, depth + 1)
-                })
+                self.same_extra_policy(branches, choices, &mut relevant, depth + 1)
+                    .is_some()
             })
             .collect();
         if self.steps >= MAX_VALIDATION_STEPS {
@@ -1431,27 +1424,48 @@ impl<'a> SchemaValidator<'a> {
         false
     }
 
-    /// True only when changing an unrestricted field cannot affect this branch.
-    fn restricted_only(
+    /// An extra field can distinguish an open alternative from a closed one.
+    /// If all reject it, the only possible match has no such field.
+    fn same_extra_policy(
+        &mut self,
+        branches: &[Value],
+        choices: &[RestrictedArgument<'_>],
+        relevant: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> Option<bool> {
+        let (first, rest) = branches.split_first()?;
+        let closed = self.rejects_extras(first, choices, relevant, depth)?;
+        for branch in rest {
+            if self.rejects_extras(branch, choices, relevant, depth)? != closed {
+                return None;
+            }
+        }
+        Some(closed)
+    }
+
+    /// `None` when unrestricted arguments can affect a match. A reference
+    /// and every allOf clause constrain the same object, so any can close it.
+    fn rejects_extras(
         &mut self,
         rule: &Value,
         choices: &[RestrictedArgument<'_>],
         relevant: &mut BTreeSet<String>,
-        closed: bool,
         depth: usize,
-    ) -> bool {
+    ) -> Option<bool> {
         if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
-            return false;
+            return None;
         }
         self.steps += 1;
-        if rule.get("const").is_some()
-            || rule.get("enum").is_some()
-            || !closed
-                && rule
-                    .get("additionalProperties")
-                    .is_some_and(|v| !matches!(v, Value::Bool(true)))
-        {
-            return false;
+        if rule.get("const").is_some() || rule.get("enum").is_some() {
+            return None;
+        }
+        let mut closed = match rule.get("additionalProperties") {
+            None | Some(Value::Bool(true)) => false,
+            Some(Value::Bool(false)) => true,
+            _ => return None,
+        };
+        if closed {
+            relevant.extend(choices.iter().map(|arg| arg.name.to_owned()));
         }
         let required = rule["required"]
             .as_array()
@@ -1464,27 +1478,25 @@ impl<'a> SchemaValidator<'a> {
             .flat_map(|p| p.keys().map(String::as_str));
         for key in required.chain(properties) {
             if !choices.iter().any(|arg| arg.name == key) {
-                return false;
+                return None;
             }
             relevant.insert(key.to_owned());
         }
-        if let Some(reference) = rule.get("$ref")
-            && !reference
-                .as_str()
-                .and_then(|r| resolve_local_ref(self.root, r))
-                .is_some_and(|target| {
-                    self.restricted_only(target, choices, relevant, closed, depth + 1)
-                })
-        {
-            return false;
+        if let Some(reference) = rule.get("$ref") {
+            let target = resolve_local_ref(self.root, reference.as_str()?)?;
+            closed |= self.rejects_extras(target, choices, relevant, depth + 1)?;
         }
-        ["allOf", "anyOf", "oneOf"].iter().all(|&key| {
-            rule[key].as_array().is_none_or(|parts| {
-                parts
-                    .iter()
-                    .all(|part| self.restricted_only(part, choices, relevant, closed, depth + 1))
-            })
-        })
+        if let Some(parts) = rule["allOf"].as_array() {
+            for part in parts {
+                closed |= self.rejects_extras(part, choices, relevant, depth + 1)?;
+            }
+        }
+        for key in ["anyOf", "oneOf"] {
+            if let Some(parts) = rule[key].as_array().filter(|parts| !parts.is_empty()) {
+                closed |= self.same_extra_policy(parts, choices, relevant, depth + 1)?;
+            }
+        }
+        Some(closed)
     }
 
     fn restrict_arguments(
@@ -3747,7 +3759,19 @@ mod tests {
             "$defs":{"by_id":{"properties":{"id":{"type":"string"}}}},
             "oneOf":[{"$ref":"#/$defs/by_id"},{"allOf":[{"properties":{"id":{"type":"integer"}}}]}]
         });
-        assert_eq!(rule(referenced), FamilyRequirement::Always);
+        assert_eq!(rule(referenced.clone()), FamilyRequirement::Always);
+        let mut mixed = referenced;
+        mixed["$defs"]["by_id"]["additionalProperties"] = json!(false);
+        assert!(argument_problems(&mixed, &json!({"alias":"sample"})).is_empty());
+        assert!(matches!(
+            rule(mixed.clone()),
+            FamilyRequirement::Arguments(_)
+        ));
+        mixed["oneOf"][1]["allOf"][0]["additionalProperties"] = json!(false);
+        for input in [json!({}), json!({"id":null}), json!({"alias":"sample"})] {
+            assert!(!argument_problems(&mixed, &input).is_empty());
+        }
+        assert_eq!(rule(mixed), FamilyRequirement::Always);
         let alternate = json!({"oneOf":[{"required":["alias"]}, mandatory]});
         assert!(argument_problems(&alternate, &json!({"alias":"example"})).is_empty());
         assert!(matches!(rule(alternate), FamilyRequirement::Arguments(_)));
