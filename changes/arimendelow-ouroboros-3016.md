@@ -1,0 +1,2 @@
+- When a Teams or A2A message reaches a second copy of an agent that already knows the first one answered it, the second copy no longer runs a turn for it, so its tools don't do the same work twice. A `/pause` or an answer to an approval card is still acted on where it arrives, and what comes of the approval is still told.
+- A message one copy held as a stranger's, or had no address to answer, no longer counts as answered: another copy that knows the sender still answers it.
