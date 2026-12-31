@@ -553,10 +553,7 @@ fn several_large_photos_go_out_even_when_bluebubbles_drops_idle_connections() {
 #[test]
 fn a_failed_upload_names_the_file_and_why() {
     // Nothing listens here once the listener is dropped, so the upload is refused by the OS.
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let addr = crate::catch_up::listen_on_own_port().local_addr().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let photo = dir.path().join("staged.png");
     std::fs::write(&photo, PNG).unwrap();
