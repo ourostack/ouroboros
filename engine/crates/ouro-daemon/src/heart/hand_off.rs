@@ -306,8 +306,17 @@ fn update<T>(
     id: &str,
     change: impl FnOnce(&mut HandOff, &ScheduledTask) -> Result<T, String>,
 ) -> Result<T, String> {
+    try_update(arc, id, change).map_err(|e| e.to_string())?
+}
+
+/// [`update`], with a store that couldn't be written kept apart from a change that was refused.
+fn try_update<T>(
+    arc: &ArcStore,
+    id: &str,
+    change: impl FnOnce(&mut HandOff, &ScheduledTask) -> Result<T, String>,
+) -> ouro_arc::Result<Result<T, String>> {
     let missing = || format!("no job `{id}` was handed off here; list_scheduled_tasks shows yours");
-    let changed = arc.transaction(|tx| {
+    arc.transaction(|tx| {
         let (Some(rec), Some(task)) = (
             tx.get_record(KIND_HAND_OFFS, id)?,
             tx.get_record(KIND_SCHEDULED_TASKS, id)?,
@@ -321,8 +330,7 @@ fn update<T>(
             tx.cas_update(KIND_HAND_OFFS, id, rec.generation, &body)?;
         }
         Ok(done)
-    });
-    changed.map_err(|e| e.to_string())?
+    })
 }
 
 /// `input[key]` as it was written, `None` when missing or blank.
@@ -702,11 +710,12 @@ fn doing(history: &[Message], redactor: &SecretRedactor) -> String {
 
 /// How a turn of a handed-off job went, kept before its task is settled so a restart between the
 /// two loses nothing.
-pub(crate) struct Went<'a> {
+#[derive(Clone)]
+pub(crate) struct Went {
     /// The occurrence whose history belongs to this result, including after a restart.
-    pub key: &'a str,
+    pub key: String,
     /// What it wrote, `None` when that is only in its history.
-    pub text: Option<&'a str>,
+    pub text: Option<String>,
     /// Why it stopped, `None` when it finished.
     pub stopped: Option<String>,
     /// It is tried again.
@@ -714,16 +723,19 @@ pub(crate) struct Went<'a> {
 }
 
 /// `read` is the job as it was when the turn's prompt was written.
-pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> Result<(), String> {
+pub(crate) fn went(
+    arc: &ArcStore,
+    id: &str,
+    read: &HandOff,
+    went: Went,
+) -> ouro_arc::Result<Result<(), String>> {
     let session = format!("scheduled:{id}");
-    let seen = arc
-        .session_history_generation(&session)
-        .map_err(|e| e.to_string())?;
+    let seen = arc.session_history_generation(&session)?;
     let history = saved_history(arc, &session);
-    let turn = crate::resume::span(&history, went.key)
+    let turn = crate::resume::span(&history, &went.key)
         .map(|(_, start, end)| &history[start..end])
         .unwrap_or_default();
-    update(arc, id, |job, _| {
+    try_update(arc, id, |job, _| {
         job.seen = seen;
         if went.again {
             job.stuck = went.stopped;
@@ -750,7 +762,7 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         for said in job.said.iter_mut().filter(|s| s.n <= known) {
             said.tried = true;
         }
-        job.ended = Some(ending(turn, went.text, stopped));
+        job.ended = Some(ending(turn, went.text.as_deref(), stopped));
         Ok(())
     })
 }

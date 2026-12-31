@@ -1042,6 +1042,9 @@ pub struct BackgroundScheduler {
     reconciled: AtomicBool,
     /// Claims whose release failed, tried again each pass: until then their tasks look running.
     unreleased: Mutex<Vec<ClaimedScheduledTask>>,
+    /// The writes that end a run and found the store locked, oldest first, tried again each pass:
+    /// until then the run looks like it's still going.
+    unclosed: Mutex<Vec<Closing>>,
     /// The due tasks and the due habits that wait for a credential.
     waiting: [Mutex<Option<CredentialWait>>; 2],
     /// When the last `state/` sweep ran ([`crate::heart::upkeep`]), in ms; 0 before the first.
@@ -1056,6 +1059,12 @@ pub struct BackgroundScheduler {
     pub(crate) github: fn(&str) -> std::result::Result<String, String>,
     /// Held while a check of the asks' waits runs: an older one must not write over a newer.
     checking_waits: Arc<Mutex<()>>,
+}
+
+/// A write that ends the run in `session`.
+struct Closing {
+    session: String,
+    write: Box<dyn Fn(&ArcStore) -> ouro_arc::Result<()> + Send>,
 }
 
 impl BackgroundScheduler {
@@ -1083,6 +1092,7 @@ impl BackgroundScheduler {
             events: None,
             reconciled: AtomicBool::new(false),
             unreleased: Mutex::default(),
+            unclosed: Mutex::default(),
             waiting: Default::default(),
             swept_at_ms: AtomicU64::new(0),
             held_back: AtomicBool::new(false),
@@ -1432,9 +1442,18 @@ impl BackgroundScheduler {
         start: Option<StartRun>,
         report: &mut TickReport,
     ) {
-        // Reconcile any tasks left in `"running"` by a prior crashed process once per instance.
-        if !self.reconciled.swap(true, Ordering::SeqCst) {
-            match arc.reconcile_interrupted_scheduled_tasks() {
+        // Reconcile any tasks left in `"running"` by a prior crashed process once per instance,
+        // before this one claims any.
+        if !self.reconciled.load(Ordering::SeqCst) {
+            let reconciled = arc.reconcile_interrupted_scheduled_tasks();
+            if let Err(e) = &reconciled
+                && e.is_busy()
+            {
+                report.errors.push(e.to_string());
+                return;
+            }
+            self.reconciled.store(true, Ordering::SeqCst);
+            match reconciled {
                 Ok(ids) if !ids.is_empty() => {
                     self.emit(
                         TelemetryEvent::new(
@@ -1455,6 +1474,7 @@ impl BackgroundScheduler {
         for claimed in &unreleased {
             self.release(arc, claimed, report);
         }
+        self.close_again(arc, report);
 
         let tasks = match arc.list_scheduled_tasks() {
             Ok(tasks) => tasks,
@@ -1711,6 +1731,67 @@ impl BackgroundScheduler {
         }
     }
 
+    fn unclosed(&self) -> std::sync::MutexGuard<'_, Vec<Closing>> {
+        self.unclosed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_unclosed(&self, session: &str) -> bool {
+        self.unclosed().iter().any(|c| c.session == session)
+    }
+
+    /// Does `write`, one of those that end the run in `session`. One that finds the store locked
+    /// is tried again each pass, and so are the ones after it, in order. `None` when it wasn't
+    /// done now.
+    fn close<T>(
+        &self,
+        arc: &ArcStore,
+        session: &str,
+        report: &mut TickReport,
+        write: impl Fn(&ArcStore) -> ouro_arc::Result<T> + Send + 'static,
+    ) -> Option<T> {
+        if !self.is_unclosed(session) {
+            match write(arc) {
+                Ok(done) => return Some(done),
+                Err(e) => {
+                    let error = e.to_string();
+                    if !e.is_busy() {
+                        report.errors.push(error);
+                        return None;
+                    }
+                    let now_ms = self.daemon.clock().now_ms();
+                    self.emit(
+                        TelemetryEvent::new("scheduler", "run_not_closed", Level::Warn, now_ms)
+                            .attr("session_id", session)
+                            .attr("error", error.as_str()),
+                    );
+                    report.errors.push(error);
+                }
+            }
+        }
+        self.unclosed().push(Closing {
+            session: session.to_string(),
+            write: Box::new(move |arc| write(arc).map(|_| ())),
+        });
+        None
+    }
+
+    /// Does the closing writes that found the store locked, until it's locked again.
+    fn close_again(&self, arc: &ArcStore, report: &mut TickReport) {
+        // Held throughout, so a run that is ending now can't get ahead of its own earlier write.
+        let mut unclosed = self.unclosed();
+        while let Some(next) = unclosed.first() {
+            match (next.write)(arc) {
+                Err(e) if e.is_busy() => {
+                    report.errors.push(e.to_string());
+                    return;
+                }
+                done => report.errors.extend(done.err().map(|e| e.to_string())),
+            }
+            unclosed.remove(0);
+            self.daemon.mark_snapshots_dirty();
+        }
+    }
+
     /// Says that the run in `session` waits for a later pass, because its history was busy.
     fn put_off(&self, session: &str, error: &DaemonError, report: &mut TickReport) {
         let error = self.daemon.redactor().redact(&error.to_string());
@@ -1841,10 +1922,11 @@ impl BackgroundScheduler {
                     .and_then(|a| a.get("tool"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                if r.status == "completed"
-                    && let Err(error) = crate::senses::peers::wake_finished(arc, &claimed.task)
-                {
-                    report.errors.push(error.to_string());
+                if r.status == "completed" {
+                    let task = claimed.task.clone();
+                    self.close(arc, &run_session, report, move |arc| {
+                        crate::senses::peers::wake_finished(arc, &task)
+                    });
                 }
                 // The daemon stopped after the turn finished and before the task was settled.
                 let status = match r.status.as_str() {
@@ -2043,12 +2125,18 @@ impl BackgroundScheduler {
             summary,
             paid_turn,
         );
-        if let Err(e) = arc.record_scheduled_receipt(&key, &receipt, finished) {
-            report.errors.push(e.to_string());
-            if handed {
+        if handed {
+            if let Err(e) = arc.record_scheduled_receipt(&key, &receipt, finished) {
+                report.errors.push(e.to_string());
                 self.release(arc, &claimed, report);
             }
+        } else {
+            let key = key.clone();
+            self.close(arc, &run_session, report, move |arc| {
+                arc.record_scheduled_receipt(&key, &receipt, finished)
+            });
         }
+        let (id, claim) = (claimed.task.id.clone(), claimed.claim_token.clone());
         let (target_sense, target_conv) = target.clone().unwrap_or_default();
         let mut retry_at_ms = None;
         let mut diagnostic = None;
@@ -2063,8 +2151,13 @@ impl BackgroundScheduler {
                 );
             }
             Some(ReminderVerdict::Retry { at_ms, why }) => {
-                match arc.retry_scheduled_task(&claimed.task.id, &claimed.claim_token, *at_ms) {
-                    Ok(true) => {
+                let again = *at_ms;
+                match self.close(arc, &run_session, report, move |arc| {
+                    arc.retry_scheduled_task(&id, &claim, again)
+                }) {
+                    // Cancelled between the check and the retry: nothing left to run.
+                    Some(false) => {}
+                    _ => {
                         retry_at_ms = Some(*at_ms);
                         self.emit(
                             TelemetryEvent::new(
@@ -2083,21 +2176,14 @@ impl BackgroundScheduler {
                             .attr("retry_at_ms", *at_ms),
                         );
                     }
-                    // Cancelled between the check and the retry: nothing left to run.
-                    Ok(false) => {}
-                    Err(e) => report.errors.push(e.to_string()),
                 }
             }
             Some(ReminderVerdict::Undelivered {
                 diagnostic: text, ..
             }) => {
-                if let Err(e) = arc.complete_scheduled_task(
-                    &claimed.task.id,
-                    &claimed.claim_token,
-                    "undelivered",
-                ) {
-                    report.errors.push(e.to_string());
-                }
+                self.close(arc, &run_session, report, move |arc| {
+                    arc.complete_scheduled_task(&id, &claim, "undelivered")
+                });
                 self.emit(
                     TelemetryEvent::new(
                         "scheduler",
@@ -2126,8 +2212,7 @@ impl BackgroundScheduler {
                 let again = out_wait_ms
                     .or(again)
                     .map(|wait_ms| finished_ms.saturating_add(wait_ms));
-                let (id, claim) = (&claimed.task.id, &claimed.claim_token);
-                if let Some(job) = &job {
+                if let Some(job) = job {
                     let stopped = match (failed, waiting_on, outcome_str.as_str()) {
                         (Some(why), ..) => Some(why),
                         (_, Some(tool), _) => Some(format!(
@@ -2137,25 +2222,26 @@ impl BackgroundScheduler {
                         (_, _, other) => Some(format!("its turn ended `{other}`")),
                     };
                     let went = Went {
-                        key: &key,
-                        text: wrote.as_deref(),
+                        key,
+                        text: wrote,
                         stopped,
                         again: again.is_some(),
                     };
+                    let id = id.clone();
+                    let told = self.close(arc, &run_session, report, move |arc| {
+                        hand_off::went(arc, &id, &job, went.clone())
+                    });
                     report
                         .errors
-                        .extend(hand_off::went(arc, id, job, went).err());
+                        .extend(told.and_then(std::result::Result::err));
                 }
-                let settled = match again {
-                    Some(at_ms) => arc.retry_scheduled_task(id, claim, at_ms).map(|_| ()),
+                self.close(arc, &run_session, report, move |arc| match again {
+                    Some(at_ms) => arc.retry_scheduled_task(&id, &claim, at_ms).map(|_| ()),
                     None => arc
-                        .complete_scheduled_task(id, claim, &task_outcome)
+                        .complete_scheduled_task(&id, &claim, &task_outcome)
                         .map(|_| ()),
-                };
+                });
                 retry_at_ms = again;
-                if let Err(e) = settled {
-                    report.errors.push(e.to_string());
-                }
             }
         }
         self.daemon.mark_snapshots_dirty();
@@ -2201,6 +2287,7 @@ impl BackgroundScheduler {
         report: &mut TickReport,
     ) -> Option<CredentialWait> {
         let (mut waiting, mut held) = (None, 0);
+        self.close_again(arc, report);
         // Every copy of the agent has the same habits: one of them runs each.
         let copies = self.daemon.copies();
         let max_runs = self.config.max_runs_per_tick.max(1);
@@ -2276,6 +2363,10 @@ impl BackgroundScheduler {
             };
 
             let run_session = format!("habit:{}", rec.id);
+            // Its last run is over, but the store doesn't say so yet.
+            if self.is_unclosed(&run_session) {
+                continue;
+            }
             if self.daemon.is_session_taken(&run_session) {
                 report.skipped_session_busy += 1;
                 self.emit(
@@ -2461,9 +2552,10 @@ impl BackgroundScheduler {
             summary,
             paid_turn,
         );
-        if let Err(e) = arc.record_habit_run(key, &receipt, finished) {
-            report.errors.push(e.to_string());
-        }
+        let key = key.to_string();
+        self.close(arc, &req.session, report, move |arc| {
+            arc.record_habit_run(&key, &receipt, finished)
+        });
         self.daemon.mark_snapshots_dirty();
         self.emit(
             TelemetryEvent::new("scheduler", "habit_ran", Level::Info, finished_ms)
@@ -3796,6 +3888,173 @@ mod tests {
         let receipts = store.list_habit_receipts(Some("answer-found")).unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].outcome, "completed");
+    }
+
+    /// Calls `lock` as the model starts to answer, before anything of the answer is saved.
+    struct LocksAsItAnswers(Mutex<Option<Box<dyn FnOnce() + Send>>>, AtomicUsize);
+
+    impl ModelExecutor for LocksAsItAnswers {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> std::result::Result<ModelStream, ModelError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            if let Some(lock) = self.0.lock().unwrap().take() {
+                lock();
+            }
+            SyntheticModel.complete(request, cancel)
+        }
+    }
+
+    /// Runs what is due with the store locked from before the answer is first saved until the pass
+    /// is over. Returns the daemon, its scheduler, its model and that pass.
+    fn answer_under_a_lock_that_outlasts_the_pass(
+        root: &std::path::Path,
+        clock: &Arc<ManualClock>,
+        task: Option<&ScheduledTask>,
+    ) -> (
+        Arc<Daemon>,
+        BackgroundScheduler,
+        Arc<LocksAsItAnswers>,
+        TickReport,
+    ) {
+        let (locked, held) = std::sync::mpsc::channel();
+        let path = ouro_arc::bundle_db_path(root);
+        let model = Arc::new(LocksAsItAnswers(
+            Mutex::new(Some(Box::new(move || {
+                let connection = rusqlite::Connection::open(path).unwrap();
+                connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+                locked.send(connection).unwrap();
+            }))),
+            AtomicUsize::new(0),
+        ));
+        let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
+        daemon.capture_test_telemetry();
+        if let Some(task) = task {
+            let store = daemon.arc_store().unwrap();
+            store.create_scheduled_task(task).unwrap();
+        }
+        let scheduler = BackgroundScheduler::new(
+            Arc::clone(&daemon),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+            SchedulerConfig::default(),
+        );
+        let ran = scheduler.tick();
+        held.recv().unwrap().execute_batch("COMMIT").unwrap();
+        (daemon, scheduler, model, ran)
+    }
+
+    #[test]
+    fn a_task_answered_under_a_lock_that_outlasts_its_pass_is_closed_by_the_next_and_not_run_again()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("long-lock.ouro");
+        bundle(&root, false);
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let task = task_due("long-lock", clock.now_ms(), "once", None);
+        let key = format!("scheduled:long-lock:{}", clock.now_ms());
+        let (daemon, scheduler, model, ran) =
+            answer_under_a_lock_that_outlasts_the_pass(&root, &clock, Some(&task));
+        assert_eq!(ran.tasks_ran, ["long-lock"]);
+        let store = daemon.arc_store().unwrap();
+        assert!(
+            store
+                .list_habit_receipts(Some("long-lock"))
+                .unwrap()
+                .is_empty(),
+            "the lock did not outlast the pass"
+        );
+
+        assert!(scheduler.tick().tasks_ran.is_empty());
+        let receipts = store.list_habit_receipts(Some("long-lock")).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].outcome, "completed");
+        let turn = store.turn_attempt(&key).unwrap().unwrap();
+        assert_eq!(turn.status, TurnStatus::Completed);
+        let settled = store.get_scheduled_task("long-lock").unwrap().unwrap().body;
+        assert_eq!(settled.status, "completed");
+
+        clock.advance(24 * 3_600_000);
+        assert!(scheduler.tick().tasks_ran.is_empty());
+        assert_eq!(model.1.load(Ordering::SeqCst), 1);
+
+        // Its answer never reached the history, so the session is told of it.
+        daemon.drain_outbound_records("scheduled:long-lock");
+        let kept = load_session_history_authoritative(&store, "scheduled:long-lock", &root)
+            .unwrap()
+            .messages;
+        let kept = serde_json::to_string(&kept).unwrap();
+        assert!(kept.contains("- you wrote: synthetic"), "{kept}");
+    }
+
+    #[test]
+    fn a_repeating_task_goes_on_after_a_lock_that_outlasts_its_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("long-repeat.ouro");
+        bundle(&root, false);
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let task = task_due("long-repeat", clock.now_ms(), "every 30m", None);
+        let (daemon, scheduler, model, _) =
+            answer_under_a_lock_that_outlasts_the_pass(&root, &clock, Some(&task));
+
+        assert!(scheduler.tick().tasks_ran.is_empty());
+        clock.advance(31 * 60_000);
+        assert_eq!(scheduler.tick().tasks_ran, ["long-repeat"]);
+        assert_eq!(model.1.load(Ordering::SeqCst), 2);
+        let store = daemon.arc_store().unwrap();
+        let receipts = store.list_habit_receipts(Some("long-repeat")).unwrap();
+        assert_eq!(receipts.len(), 2);
+    }
+
+    #[test]
+    fn a_habit_goes_on_after_a_lock_that_outlasts_its_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("long-habit.ouro");
+        bundle(&root, true);
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let (daemon, scheduler, model, ran) =
+            answer_under_a_lock_that_outlasts_the_pass(&root, &clock, None);
+        assert_eq!(ran.habits_ran, ["pulse"]);
+
+        assert!(scheduler.tick().habits_ran.is_empty());
+        clock.advance(31 * 60_000);
+        assert_eq!(scheduler.tick().habits_ran, ["pulse"]);
+        assert_eq!(model.1.load(Ordering::SeqCst), 2);
+        let store = daemon.arc_store().unwrap();
+        let receipts = store.list_habit_receipts(Some("pulse")).unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert!(receipts.iter().all(|r| r.outcome == "completed"));
+    }
+
+    #[test]
+    fn a_task_left_running_is_put_back_once_a_store_locked_at_the_start_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("start-lock.ouro");
+        bundle(&root, false);
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let store = daemon.arc_store().unwrap();
+        let now = clock.now_ms();
+        store
+            .create_scheduled_task(&task_due("start-lock", now, "once", None))
+            .unwrap();
+        store
+            .claim_due_scheduled_task(now, "an earlier process", false, &[])
+            .unwrap()
+            .unwrap();
+        let scheduler = BackgroundScheduler::new(
+            Arc::clone(&daemon),
+            Arc::new(SyntheticModel) as Arc<dyn ModelExecutor>,
+            SchedulerConfig::default(),
+        );
+
+        let connection = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(scheduler.tick().tasks_ran.is_empty());
+        connection.execute_batch("COMMIT").unwrap();
+
+        assert_eq!(scheduler.tick().tasks_ran, ["start-lock"]);
     }
 
     #[test]
