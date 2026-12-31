@@ -2163,6 +2163,56 @@ fn only_a_turn_still_wanted_goes_on_after_a_restart() {
     }
 }
 
+#[test]
+fn a_superseded_pause_question_cannot_resume_after_a_second_restart() {
+    for cancelled in [false, true] {
+        restart_after_pause_change(cancelled);
+    }
+}
+
+fn restart_after_pause_change(cancelled: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    std::fs::create_dir_all(root.join("habits")).unwrap();
+    let path = root.join("habits/walk.md");
+    std::fs::write(&path, "---\nstatus: paused\n---\nnote it\n").unwrap();
+    let key = {
+        let (daemon, model, store) = quiet(&root);
+        BackgroundScheduler::new(daemon, model, SchedulerConfig::default()).tick();
+        let task = store.list_scheduled_tasks().unwrap().remove(0);
+        let session = format!("scheduled:{}", task.id);
+        let key = format!("{session}:{}", task.next_run_ms.unwrap());
+        cut_off(&store, &session, &key, 1, false);
+        store.note_turn_step(&key).unwrap();
+        if cancelled {
+            store.cancel_scheduled_task(&task.id).unwrap();
+        }
+        key
+    };
+    std::fs::write(
+        &path,
+        "---\nstatus: paused\npause_reason: Replaced\npause_until: permanent\n---\nnote it\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let (daemon, model, store) = quiet(&root);
+        assert!(daemon.interrupted_turns().unwrap().is_empty());
+        let report = BackgroundScheduler::new(daemon, model, SchedulerConfig::default()).tick();
+        assert!(
+            report.tasks_ran.is_empty() && report.errors.is_empty(),
+            "{report:?}"
+        );
+        assert_eq!(
+            store.turn_attempt(&key).unwrap().unwrap().status,
+            if cancelled {
+                TurnStatus::Abandoned
+            } else {
+                TurnStatus::Completed
+            }
+        );
+    }
+}
+
 /// A turn gives its watch a new script by cancelling the watch and starting another. Cut off in
 /// between, it went unfinished and nobody was told (ouroboros#3553).
 #[test]

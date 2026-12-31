@@ -291,7 +291,7 @@ fn wants_files(tool: For, input: &Value) -> bool {
 
 /// `session` as another machine knows it, never taken for one of its own.
 fn abroad(session: &str) -> String {
-    format!("{session} on another machine")
+    format!("{session}{}", super::ABROAD_SUFFIX)
 }
 
 /// The same whichever machine asks, even after a different one takes over the turn.
@@ -610,6 +610,16 @@ impl Copies {
         let mut changed_on = Vec::new();
         for (name, result) in results {
             match result {
+                Ok(Ok(result))
+                    if input["status"] == "paused"
+                        && result["status"] == "paused"
+                        && result[crate::heart::schedule_tools::HABIT_STATUS_REVISION]
+                            != input[crate::heart::schedule_tools::HABIT_STATUS_REVISION] =>
+                {
+                    failures.push(format!(
+                        "{name} did not confirm this pause's reason and end"
+                    ));
+                }
                 Ok(Ok(result))
                     if result["status"]
                         .as_str()
