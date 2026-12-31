@@ -431,7 +431,11 @@ fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavaila
 fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playback_at_once() {
     let audio_dir = tempfile::tempdir().unwrap();
     let cfg = config(audio_dir.path());
-    let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+    let limits = Limits {
+        heartbeat_interval_ms: 200,
+        ..Limits::default()
+    };
+    let (host, connector) = MockHost::new("tok-voice", limits, true);
     let leg = Arc::new(RecordingCallControl::default());
     let sense = VoiceSense::start(
         cfg.clone(),
