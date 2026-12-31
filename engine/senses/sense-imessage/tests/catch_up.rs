@@ -16,7 +16,7 @@ use sense_imessage::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -751,15 +751,26 @@ fn an_unreadable_message_is_logged_and_does_not_hold_up_the_next() {
 
 #[test]
 fn bluebubbles_being_down_is_logged_once_per_outage() {
-    let nowhere = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
+    let nowhere = listen_on_own_port().local_addr().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut rig = sense(nowhere, &Arc::new(Host::default()), dir.path());
     rig.catch_up.pass();
     rig.catch_up.pass();
     assert_eq!(rig.logged("catch_up_failed"), 1);
+}
+
+/// A listener on a port no other test is given, even once this one lets go of it. A stand-in that
+/// asks for any free port could get that one, and would then answer as this test's BlueBubbles.
+/// Linux, macOS and Windows hand out ports from 32768 up.
+pub(crate) fn listen_on_own_port() -> std::net::TcpListener {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    (0..10_000)
+        .find_map(|_| {
+            let nth = std::process::id().wrapping_add(NEXT.fetch_add(1, Ordering::SeqCst));
+            let port = 20_000 + (nth % 10_000) as u16;
+            std::net::TcpListener::bind(("127.0.0.1", port)).ok()
+        })
+        .expect("a free port")
 }
 
 /// Answers every call well, and with 500 for a message list when `refuse_list`.
@@ -795,17 +806,19 @@ fn serve(
 /// The next heartbeat with this `status` whose detail, if any, contains `says`. None may show the password.
 fn health(host: &MockHost, status: &str, says: &str) -> Value {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut last = Value::Null;
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let frame = host
-            .recv_method(method::HEALTH, left)
-            .expect("health heartbeat");
+        let frame = host.recv_method(method::HEALTH, left).unwrap_or_else(|| {
+            panic!("no heartbeat said {status:?} with {says:?} in time; the last one said {last}")
+        });
         if let Frame::Notification { params, .. } = frame {
             let detail = params["detail"].as_str().unwrap_or_default();
             assert!(!detail.contains("bb-pass"), "{detail}");
             if params["status"] == status && detail.contains(says) {
                 return params;
             }
+            last = json!({"status": params["status"], "detail": params["detail"]});
         }
     }
 }
@@ -834,7 +847,7 @@ fn running(addr: std::net::SocketAddr, dir: &std::path::Path) -> (MockHost, IMes
 
 #[test]
 fn sense_reports_bluebubbles_down_and_recovers_when_it_returns() {
-    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let server = tiny_http::Server::from_listener(listen_on_own_port(), None).unwrap();
     let addr = server.server_addr().to_ip().unwrap();
     let (stop, thread) = serve(server, false, Arc::default());
     let dir = tempfile::tempdir().unwrap();
