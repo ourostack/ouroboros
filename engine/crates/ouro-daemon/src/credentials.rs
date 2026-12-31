@@ -203,6 +203,13 @@ pub trait KeychainBackend: Send + Sync {
     fn replace_with_copy(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
         self.set(service, account, secret)
     }
+    /// Whether this item is known to be absent, rather than out of reach for now.
+    fn surely_holds_none(&self, service: &str, account: &str) -> bool {
+        matches!(
+            self.get(service, account),
+            Ok(held) if held.as_deref().is_none_or(|held| held.trim().is_empty())
+        )
+    }
     fn delete(&self, service: &str, account: &str) -> Result<(), String>;
     /// Whether this item is in a file sealed to the machine because no keyring took it.
     fn is_sealed(&self, _service: &str, _account: &str) -> bool {
@@ -835,6 +842,11 @@ impl KeychainBackend for OsKeychain {
     #[cfg(target_os = "linux")]
     fn replace_with_copy(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
         LinuxKeyring::of_this_machine().replace_with_copy(service, account, secret)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn surely_holds_none(&self, service: &str, account: &str) -> bool {
+        LinuxKeyring::of_this_machine().surely_holds_none(service, account)
     }
 
     #[cfg(target_os = "linux")]
@@ -2000,10 +2012,7 @@ impl CredentialManager {
             // Lookups go on to the vault when the keychain is known to hold nothing. An older
             // credential there would win, and one that can't be read now may be readable later.
             let item = Self::item_path(provider);
-            let nothing_older = matches!(
-                self.keychain.get(&self.service_name(), &item),
-                Ok(old) if old.as_deref().is_none_or(|old| old.trim().is_empty())
-            );
+            let nothing_older = self.keychain.surely_holds_none(&self.service_name(), &item);
             if nothing_older && matches!(refused, CredentialError::Backend { .. }) {
                 self.cache_secret(provider, &secret, None);
                 return Ok(CredentialSource::Vault);

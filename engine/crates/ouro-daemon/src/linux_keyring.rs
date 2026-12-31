@@ -9,7 +9,7 @@ use ouro_core::ouro_cli::{output_by, output_fed_until};
 use ouro_vault::{LocalStore, Slot, StoreKind};
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Command;
 use std::time::Instant;
 use zeroize::Zeroizing;
 
@@ -17,6 +17,14 @@ pub(crate) struct LinuxKeyring {
     tool: PathBuf,
     /// `None` when this process has no home folder to keep a sealed file in.
     sealed: Option<LocalStore>,
+}
+
+/// Whether the keyring has an item, locked or not.
+#[derive(Debug, PartialEq, Eq)]
+enum Held {
+    No,
+    Yes,
+    Unknown(String),
 }
 
 fn slot(service: &str, account: &str) -> Slot {
@@ -62,13 +70,15 @@ impl LinuxKeyring {
         {
             return Ok(Some(secret.to_string()));
         }
-        let out = match self.look_up(service, account, deadline) {
+        let mut lookup = Command::new(&self.tool);
+        lookup.args(["lookup", "service", service, "account", account]);
+        let out = match output_by(&mut lookup, deadline) {
             Ok(out) => out,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("linux secret-tool unavailable: {e}")),
         };
         // A machine whose keyring never works must still reach its vault, so a failure isn't an error
-        // here. `surely_holds_none` tells the two apart before a write relies on it.
+        // here. `held` tells the two apart before a write or a delete relies on it.
         if !out.status.success() {
             return Ok(None);
         }
@@ -90,7 +100,7 @@ impl LinuxKeyring {
         secret: &str,
     ) -> Result<(), String> {
         let sealed = self.is_sealed(service, account);
-        if !sealed && !self.surely_holds_none(service, account) {
+        if !sealed && self.held(service, account) != Held::No {
             return Err("the Linux keyring may hold a newer credential".into());
         }
         self.keep(service, account, secret, sealed)
@@ -104,29 +114,34 @@ impl LinuxKeyring {
         account: &str,
         secret: &str,
     ) -> Result<(), String> {
-        let may_seal =
-            self.is_sealed(service, account) || !self.surely_holds_none(service, account);
+        let may_seal = !self.surely_holds_none(service, account);
         self.keep(service, account, secret, may_seal)
     }
 
-    /// Whether the keyring said it has no such item, or there is no keyring. A lookup that fails
-    /// says why, and one that finds nothing says nothing.
-    fn surely_holds_none(&self, service: &str, account: &str) -> bool {
-        match self.look_up(service, account, Some(Instant::now() + SAVE_WAIT)) {
-            Ok(out) => out.stdout.trim_ascii().is_empty() && out.stderr.trim_ascii().is_empty(),
-            Err(e) => e.kind() == ErrorKind::NotFound,
-        }
+    pub(crate) fn surely_holds_none(&self, service: &str, account: &str) -> bool {
+        !self.is_sealed(service, account) && self.held(service, account) == Held::No
     }
 
-    fn look_up(
-        &self,
-        service: &str,
-        account: &str,
-        deadline: Option<Instant>,
-    ) -> std::io::Result<Output> {
-        let mut lookup = Command::new(&self.tool);
-        lookup.args(["lookup", "service", service, "account", account]);
-        output_by(&mut lookup, deadline)
+    /// `lookup` and `clear` say nothing about a locked item, just as for one that isn't there.
+    /// `search` lists it, without asking anyone to unlock it.
+    fn held(&self, service: &str, account: &str) -> Held {
+        let mut search = Command::new(&self.tool);
+        search.args(["search", "--all", "service", service, "account", account]);
+        match output_by(&mut search, Some(Instant::now() + SAVE_WAIT)) {
+            Ok(out) => {
+                // An unlocked item is listed with its secret.
+                let listed = Zeroizing::new(out.stdout);
+                if !out.status.success() {
+                    Held::Unknown(String::from_utf8_lossy(&out.stderr).trim().to_string())
+                } else if listed.trim_ascii().is_empty() {
+                    Held::No
+                } else {
+                    Held::Yes
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Held::No,
+            Err(e) => Held::Unknown(e.to_string()),
+        }
     }
 
     fn keep(
@@ -191,19 +206,18 @@ impl LinuxKeyring {
     pub(crate) fn delete(&self, service: &str, account: &str) -> Result<(), String> {
         let mut clear = Command::new(&self.tool);
         clear.args(["clear", "service", service, "account", account]);
-        let cleared = output_by(&mut clear, Some(Instant::now() + SAVE_WAIT));
+        let _ = output_by(&mut clear, Some(Instant::now() + SAVE_WAIT));
         self.drop_sealed(service, account)?;
-        let why = match cleared {
-            Ok(out) if out.status.success() => return Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-            // With nothing to say, it had no such item.
-            Ok(out) if out.stderr.trim_ascii().is_empty() => return Ok(()),
-            Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            Err(e) => e.to_string(),
-        };
-        Err(format!(
-            "no copy is left in a file, but the Linux keyring couldn't be asked to remove one it may hold from before ({why}). If this machine never had a working keyring, nothing is left"
-        ))
+        match self.held(service, account) {
+            Held::No => Ok(()),
+            Held::Yes => Err(
+                "no copy is left in a file, but the Linux keyring still holds one, probably because it is locked. Unlock the keyring, then delete the credential again"
+                    .into(),
+            ),
+            Held::Unknown(why) => Err(format!(
+                "no copy is left in a file, but the Linux keyring couldn't be asked to remove one it may hold from before ({why}). If this machine never had a working keyring, nothing is left"
+            )),
+        }
     }
 }
 
@@ -228,6 +242,19 @@ mod tests {
             self.delete(service, account)
         }
 
+        fn replace_with_copy(
+            &self,
+            service: &str,
+            account: &str,
+            secret: &str,
+        ) -> Result<(), String> {
+            self.replace_with_copy(service, account, secret)
+        }
+
+        fn surely_holds_none(&self, service: &str, account: &str) -> bool {
+            self.surely_holds_none(service, account)
+        }
+
         fn is_sealed(&self, service: &str, account: &str) -> bool {
             self.is_sealed(service, account)
         }
@@ -240,15 +267,33 @@ mod tests {
     const SERVICE: &str = "ouroboros-v2.ada";
     const ACCOUNT: &str = "providers/anthropic";
 
-    /// A `secret-tool` that keeps one item in a file, and refuses everything while `refuse` exists.
+    /// A `secret-tool` that keeps one item in a file. While `refuse` exists it has no D-Bus, and
+    /// while `locked` exists it answers as gnome-keyring does when locked.
     fn keyring(dir: &Path) -> LinuxKeyring {
         let tool = dir.join("secret-tool");
         let held = dir.join("held");
         let refuse = dir.join("refuse");
+        let locked = dir.join("locked");
         let script = format!(
-            "#!/bin/sh\ncase \"$1\" in\nstore) [ -e '{1}' ] && {{ echo 'Cannot autolaunch D-Bus' >&2; exit 1; }}; cat > '{0}';;\nlookup) [ -e '{1}' ] && {{ echo 'Cannot autolaunch D-Bus' >&2; exit 1; }}; [ -e '{0}' ] && cat '{0}';;\nclear) [ -e '{1}' ] && {{ echo 'Cannot autolaunch D-Bus' >&2; exit 1; }}; rm -f '{0}';;\nesac\n",
-            held.display(),
-            refuse.display()
+            r#"#!/bin/sh
+[ -e '{refuse}' ] && {{ echo 'Cannot autolaunch D-Bus' >&2; exit 1; }}
+if [ -e '{locked}' ]; then
+  case "$1" in
+    store) echo 'Cannot create an item in a locked collection' >&2; exit 1;;
+    search) [ -e '{held}' ] && echo '[/1]'; exit 0;;
+    *) exit 1;;
+  esac
+fi
+case "$1" in
+  store) cat > '{held}';;
+  lookup) [ -e '{held}' ] && cat '{held}';;
+  search) [ -e '{held}' ] && {{ echo '[/1]'; cat '{held}'; }}; exit 0;;
+  clear) [ -e '{held}' ] && rm '{held}';;
+esac
+"#,
+            held = held.display(),
+            refuse = refuse.display(),
+            locked = locked.display()
         );
         // Written by a child: a file this process has open for writing can be inherited by another
         // test's child, and Linux then refuses to run it.
@@ -358,48 +403,66 @@ mod tests {
 
     #[test]
     fn the_vaults_key_taken_while_the_keyring_is_away_still_wins_when_it_returns() {
-        let dir = tempfile::tempdir().unwrap();
-        let keyring = keyring(dir.path());
-        keyring.set(SERVICE, ACCOUNT, "sk-old").unwrap();
-        let refuse = dir.path().join("refuse");
-        std::fs::write(&refuse, "").unwrap();
-        keyring
-            .replace_with_copy(SERVICE, ACCOUNT, "sk-vault")
-            .unwrap();
-        std::fs::remove_file(&refuse).unwrap();
-        let found = keyring.get(SERVICE, ACCOUNT, None).unwrap();
-        assert_eq!(found.as_deref(), Some("sk-vault"));
+        for away in ["refuse", "locked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let keyring = keyring(dir.path());
+            keyring.set(SERVICE, ACCOUNT, "sk-old").unwrap();
+            let away = dir.path().join(away);
+            std::fs::write(&away, "").unwrap();
+            keyring
+                .replace_with_copy(SERVICE, ACCOUNT, "sk-vault")
+                .unwrap();
+            std::fs::remove_file(&away).unwrap();
+            let found = keyring.get(SERVICE, ACCOUNT, None).unwrap();
+            assert_eq!(found.as_deref(), Some("sk-vault"), "{}", away.display());
+        }
 
         let bare = tempfile::tempdir().unwrap();
-        let bare_machine = none(bare.path());
+        let machine = none(bare.path());
         assert!(
-            bare_machine
+            machine
                 .replace_with_copy(SERVICE, ACCOUNT, "sk-vault")
                 .is_err()
         );
+        assert!(machine.surely_holds_none(SERVICE, ACCOUNT));
         assert!(sealed_files(bare.path()).is_empty());
     }
 
     #[test]
     fn a_copy_put_back_never_replaces_a_key_the_keyring_did_not_show() {
+        for away in ["refuse", "locked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let keyring = keyring(dir.path());
+            keyring.set(SERVICE, ACCOUNT, "sk-newer").unwrap();
+            let away = dir.path().join(away);
+            std::fs::write(&away, "").unwrap();
+            assert_eq!(keyring.get(SERVICE, ACCOUNT, None), Ok(None));
+            assert!(keyring.set_copy(SERVICE, ACCOUNT, "sk-vault").is_err());
+            assert!(sealed_files(dir.path()).is_empty());
+
+            std::fs::remove_file(&away).unwrap();
+            assert!(keyring.set_copy(SERVICE, ACCOUNT, "sk-vault").is_err());
+            let found = keyring.get(SERVICE, ACCOUNT, None).unwrap();
+            assert_eq!(found.as_deref(), Some("sk-newer"));
+
+            keyring.delete(SERVICE, ACCOUNT).unwrap();
+            keyring.set_copy(SERVICE, ACCOUNT, "sk-vault").unwrap();
+            let found = keyring.get(SERVICE, ACCOUNT, None).unwrap();
+            assert_eq!(found.as_deref(), Some("sk-vault"));
+        }
+    }
+
+    #[test]
+    fn a_key_in_a_locked_keyring_is_not_called_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let keyring = keyring(dir.path());
-        keyring.set(SERVICE, ACCOUNT, "sk-newer").unwrap();
-        let refuse = dir.path().join("refuse");
-        std::fs::write(&refuse, "").unwrap();
-        assert_eq!(keyring.get(SERVICE, ACCOUNT, None), Ok(None));
-        assert!(keyring.set_copy(SERVICE, ACCOUNT, "sk-vault").is_err());
-        assert!(sealed_files(dir.path()).is_empty());
-
-        std::fs::remove_file(&refuse).unwrap();
-        assert!(keyring.set_copy(SERVICE, ACCOUNT, "sk-vault").is_err());
-        let found = keyring.get(SERVICE, ACCOUNT, None).unwrap();
-        assert_eq!(found.as_deref(), Some("sk-newer"));
-
+        std::fs::write(dir.path().join("locked"), "").unwrap();
         keyring.delete(SERVICE, ACCOUNT).unwrap();
-        keyring.set_copy(SERVICE, ACCOUNT, "sk-vault").unwrap();
-        let found = keyring.get(SERVICE, ACCOUNT, None).unwrap();
-        assert_eq!(found.as_deref(), Some("sk-vault"));
+
+        std::fs::write(dir.path().join("held"), "sk-old").unwrap();
+        let why = keyring.delete(SERVICE, ACCOUNT).unwrap_err();
+        assert!(why.contains("Unlock the keyring"), "{why}");
+        assert!(!why.contains("sk-old"), "{why}");
     }
 
     #[test]
