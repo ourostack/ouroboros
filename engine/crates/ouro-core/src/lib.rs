@@ -28,3 +28,4 @@ pub use exec::*;
 pub use message::*;
 
 // Probe.
+const MAX_PROBE_ITEMS: usize = 7;
