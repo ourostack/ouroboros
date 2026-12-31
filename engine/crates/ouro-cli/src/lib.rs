@@ -2133,6 +2133,17 @@ fn ask_to_pause(client: &ControlClient, pause: bool) -> Result<(), String> {
 
 type Reach = (ouro_daemon::DaemonDescriptor, ControlClient);
 
+/// What `state/daemon.json` says, for reaching the daemon. On Windows a copied folder brings the
+/// original's along, so whatever talks to a daemon starts here and not at `read_descriptor`.
+fn contact_descriptor(root: &Path) -> Option<ouro_daemon::DaemonDescriptor> {
+    let desc = read_descriptor(root)?;
+    #[cfg(windows)]
+    if !desc.may_contact(root) {
+        return None;
+    }
+    Some(desc)
+}
+
 /// The daemon a bundle's `state/daemon.json` names.
 pub(crate) enum Reached {
     Live(Box<ouro_daemon::DaemonDescriptor>, ControlClient),
@@ -2145,13 +2156,9 @@ pub(crate) enum Reached {
 impl Reached {
     /// The daemon of the bundle at `root`, given `wait` to answer.
     pub(crate) fn look(root: &Path, wait: Duration) -> Self {
-        let Some(desc) = read_descriptor(root) else {
+        let Some(desc) = contact_descriptor(root) else {
             return Self::Gone;
         };
-        #[cfg(windows)]
-        if !desc.may_contact(root) {
-            return Self::Gone;
-        }
         let client = ControlClient::from_descriptor(&desc);
         match client.clone().with_read_timeout(wait).health() {
             Ok(_) => Self::Live(Box::new(desc), client),
@@ -3597,7 +3604,7 @@ impl ToldDaemon {
             said: String::new(),
             restart: Vec::new(),
         };
-        let Some(desc) = read_descriptor(root) else {
+        let Some(desc) = contact_descriptor(root) else {
             return not_running;
         };
         match ControlClient::from_descriptor(&desc).reload_credential(provider) {
@@ -7386,11 +7393,11 @@ fn record_cli_use(p: &Parsed, exit: i32) {
     let Some(root) = p.bundle.get() else {
         return;
     };
-    let Some(desc) = read_descriptor(root) else {
+    let Some(desc) = contact_descriptor(root) else {
         return;
     };
     #[cfg(windows)]
-    if !desc.may_contact(root) || (p.command == "down" && !desc.belongs_to_bundle(root)) {
+    if p.command == "down" && !desc.belongs_to_bundle(root) {
         return;
     }
     // A slow daemon counts it later; the person has their answer and shouldn't wait for that.
@@ -7407,6 +7414,45 @@ fn record_cli_use(p: &Parsed, exit: i32) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copied_daemon_record_is_not_used_for_credential_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("original.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            json!({
+                "name": "keeper",
+                "outward": {"provider": "synthetic", "model": "synthetic-1"},
+                "inner": {"provider": "synthetic", "model": "synthetic-1"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let server = ouro_daemon::ControlServer::start(
+            daemon,
+            Arc::new(ouro_daemon::SyntheticModel),
+            None,
+            ouro_daemon::ControlConfig::default(),
+        )
+        .unwrap();
+        let copy = dir.path().join("copy.ouro");
+        std::fs::create_dir_all(copy.join("state")).unwrap();
+        std::fs::copy(
+            root.join("state/daemon.json"),
+            copy.join("state/daemon.json"),
+        )
+        .unwrap();
+        assert!(contact_descriptor(&root).is_some());
+        assert!(contact_descriptor(&copy).is_none());
+        assert_eq!(ToldDaemon::tell(&copy, "anthropic").state, "not-running");
+        assert_eq!(restart_cli::turns_running(&copy), Some(0));
+        drop(server);
+    }
 
     #[test]
     fn node_does_not_stand_in_for_desk_and_a_slow_desk_does_not_stop_the_daemon() {

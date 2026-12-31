@@ -6,8 +6,8 @@
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState, Postcondition};
 use crate::backup_cli::reply;
 use crate::{
-    ControlClient, ExecResult, Parsed, TOOL_NAME, failure, flag, live_client_for, next_step,
-    read_descriptor,
+    ControlClient, ExecResult, Parsed, TOOL_NAME, contact_descriptor, failure, flag,
+    live_client_for, next_step, read_descriptor,
 };
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_core::{Clock, SystemClock};
@@ -47,7 +47,7 @@ pub(crate) fn nobody_there(error: &str) -> bool {
 
 /// How many turns the daemon at `bundle` is running, or `None` when it is up and won't say.
 pub(crate) fn turns_running(bundle: &Path) -> Option<usize> {
-    let Some(desc) = read_descriptor(bundle) else {
+    let Some(desc) = contact_descriptor(bundle) else {
         return Some(0);
     };
     match ControlClient::from_descriptor(&desc).status() {
@@ -63,7 +63,7 @@ pub(crate) const STOPS: Duration = Duration::from_secs(20);
 /// hand, and one would hold the socket the new daemon needs. The one `daemon.json` names is asked
 /// first, so it ends well.
 pub(crate) fn stop_leftover(run: Runner<'_>, bundle: &Path, limit: Duration, pause: Duration) {
-    let desc = read_descriptor(bundle);
+    let desc = contact_descriptor(bundle);
     let left = || launchd::daemons(run, bundle, desc.as_ref().map(|desc| desc.pid));
     let found = left();
     if found.is_empty() {
@@ -194,7 +194,7 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
 /// Restarts one sense's launchd job. The running daemon does it, since a sandboxed caller can't;
 /// with none running, or one too old to know how, this process does.
 fn restart_sense(bundle: &Path, id: &str) -> Result<(), String> {
-    if let Some(desc) = read_descriptor(bundle) {
+    if let Some(desc) = contact_descriptor(bundle) {
         match ControlClient::from_descriptor(&desc).ask_sense(id, "restart") {
             Ok(answer) if answer["ok"] == true => return Ok(()),
             Ok(answer) => return Err(answer["error"].as_str().unwrap_or("it failed").into()),
@@ -254,7 +254,7 @@ fn submit_with(
     local: impl FnOnce(u64) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut unreachable = None;
-    let old = if let Some(desc) = read_descriptor(bundle) {
+    let old = if let Some(desc) = contact_descriptor(bundle) {
         match ask(&desc) {
             Ok(()) => return Ok(()),
             Err(e) if e.starts_with("HTTP 404") || nobody_there(&e) => {}

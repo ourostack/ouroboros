@@ -6,7 +6,7 @@
 use crate::serve_v1::V1Link;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
-use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, DaemonMcpDriver, read_descriptor};
+use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, DaemonMcpDriver};
 use ouro_mcp::{
     AppView, CallContext, ChangeKind, DEFAULT_MAX_BODY, HttpServer, McpError, McpServer,
     OuroBackend, PromptInfo, PromptOutput, ResourceContent, ResourceInfo, ResourceTemplateInfo,
@@ -102,10 +102,10 @@ impl LiveMcpDriver {
             Err(e) => e,
         };
         // The daemon may have restarted on a new port or token: reread daemon.json once.
-        let Some(desc) = read_descriptor(&self.bundle_root) else {
+        let Some(desc) = crate::contact_descriptor(&self.bundle_root) else {
             if current.descriptor.is_none() {
                 return Err(format!(
-                    "no daemon is running for this bundle ({} has no state/daemon.json); start \
+                    "no daemon is running for this bundle ({} has no state/daemon.json of its own); start \
                      it with `ouro-v2 up`",
                     self.bundle_root.display()
                 ));
@@ -338,7 +338,7 @@ impl McpDriver {
             Self::Live(d) => {
                 let root = d.bundle_root.clone();
                 Box::new(move |tool, ok, session| {
-                    if let Some(desc) = read_descriptor(&root) {
+                    if let Some(desc) = crate::contact_descriptor(&root) {
                         let _ = ControlClient::from_descriptor(&desc)
                             .record_use("mcp", tool, ok, session);
                     }

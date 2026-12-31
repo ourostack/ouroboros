@@ -8,7 +8,7 @@ use ouro_core::exec::effective_trust;
 use ouro_core::friend_files::read_friends;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{OsRng, Trust, random_hex};
-use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, TrustSource, read_descriptor};
+use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, TrustSource};
 use ouro_mcp::{LinkError, ReadReply, TurnResult, V1Driver};
 use ouro_mind::LaneName;
 use ouro_mind::desk::{DeskKind, DeskRecord};
@@ -329,13 +329,13 @@ impl V1Link {
         };
         let mut waits = waits.iter();
         loop {
-            let Some(desc) = read_descriptor(&self.root) else {
+            let Some(desc) = crate::contact_descriptor(&self.root) else {
                 if let Some(wait) = waits.next() {
                     std::thread::sleep(*wait);
                     continue;
                 }
                 return Err(LinkError::DaemonDown(format!(
-                    "No daemon is running for {}: {} has no state/daemon.json.",
+                    "No daemon is running for {}: {} has no state/daemon.json of its own.",
                     self.agent,
                     self.root.display()
                 )));
@@ -357,7 +357,7 @@ impl V1Link {
             if error.starts_with("HTTP ") || !resend_to_replacement {
                 return Err(classify(error));
             }
-            return match read_descriptor(&self.root).filter(|now| *now != desc) {
+            return match crate::contact_descriptor(&self.root).filter(|now| *now != desc) {
                 Some(now) => f(&Self::client(&now)).map_err(classify),
                 None => Err(LinkError::Unknown(error)),
             };
@@ -1031,7 +1031,7 @@ mod tests {
         let lane = LaneName::Outward;
         let driver = crate::serve::make_live_mcp_driver(
             daemon.clone(),
-            read_descriptor(&root).unwrap(),
+            ouro_daemon::read_descriptor(&root).unwrap(),
             control.client(),
             lane,
             Trust::Own,

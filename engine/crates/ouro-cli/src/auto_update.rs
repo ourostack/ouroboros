@@ -938,7 +938,7 @@ impl Host for Mac {
     }
 
     fn live(&self, agent: &Agent) -> Live {
-        let Some(desc) = crate::read_descriptor(&agent.root) else {
+        let Some(desc) = crate::contact_descriptor(&agent.root) else {
             return Live::Down;
         };
         match ControlClient::from_descriptor(&desc).status() {

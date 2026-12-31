@@ -6,9 +6,11 @@ use crate::ax::{AxErrorShape, AxRef, EXIT_USAGE, OutcomeBuilder, Postcondition};
 use crate::backup_cli::reply;
 use crate::memory_cli::shell_word;
 use crate::restart_cli::nobody_there;
-use crate::{ExecResult, Parsed, Reached, SOON, TOOL_NAME, failure, flag, has, next_step};
+use crate::{
+    ExecResult, Parsed, Reached, SOON, TOOL_NAME, contact_descriptor, failure, flag, has, next_step,
+};
 use ouro_core::ouro_cli::agent_word;
-use ouro_daemon::control_api::{ControlClient, read_descriptor};
+use ouro_daemon::control_api::ControlClient;
 use ouro_daemon::credentials::SECOND_COPILOT;
 use ouro_daemon::models::{self, Moved, Newer, Switch, SwitchError, leave_it};
 use ouro_daemon::providers::{
@@ -72,7 +74,7 @@ fn test_second(p: &Parsed, daemon: &Daemon) -> ExecResult {
         return reply(OutcomeBuilder::failed("models", shape), String::new());
     }
     let root = daemon.bundle().root();
-    let asked = read_descriptor(root).map(|desc| {
+    let asked = contact_descriptor(root).map(|desc| {
         ControlClient::from_descriptor(&desc).action("test_second_sign_in", &json!({}))
     });
     let (tested, noted) = match asked {
