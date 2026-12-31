@@ -6489,10 +6489,16 @@ impl Daemon {
         .for_trust(cfg.trust)
     }
 
-    /// The saved steps of the work turn `key` goes on with: every attempt of it, and of each turn
-    /// that asked for an approval it answers or that answered one of theirs. `asked` is the turn it
-    /// answers for when the host doesn't know.
+    /// The saved steps of the work turn `key` goes on with, in every attempt [`Self::work_keys`]
+    /// knows of.
     fn earlier_steps(&self, history: &[Message], key: &str, asked: Option<&str>) -> Vec<Message> {
+        resume::steps_of(history, &self.work_keys(history, key, asked))
+    }
+
+    /// The turns whose steps are the work turn `key` goes on with: itself, and each turn that asked
+    /// for an approval it answers or that answered one of theirs. `asked` is the turn it answers
+    /// for when the host doesn't know. Empty when `history` holds none of their steps.
+    fn work_keys(&self, history: &[Message], key: &str, asked: Option<&str>) -> Vec<String> {
         let host = self.sense_host();
         let answered = |key: &str| host.as_ref().and_then(|host| host.answered_for(key));
         let mut keys = vec![key.to_string()];
@@ -6515,7 +6521,7 @@ impl Daemon {
         while let Some(at) = others.iter().position(|(_, asked)| keys.contains(asked)) {
             keys.push(others.swap_remove(at).0.into());
         }
-        resume::steps_of(history, &keys)
+        keys
     }
 
     /// What the work turn `key` goes on with delivered, in every attempt `history` keeps.
@@ -8358,6 +8364,10 @@ impl Daemon {
             None => history[opened..].to_vec(),
         };
         wrote_already(&mut cfg, &earlier);
+        cfg.own_end = asked_by.and_then(|asked| {
+            let keys = self.work_keys(&history, by.unwrap_or(asked), asked_by);
+            resume::end_of(&history, &keys)
+        });
         // The turn's own messages: a later turn may have opened, and sent, since it asked.
         let mine = |history: &[Message]| {
             let new = history.get(resumed_at..).unwrap_or_default();

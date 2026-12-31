@@ -3294,8 +3294,16 @@ fn an_approved_turn_that_goes_on_after_another_answers_for_its_own_sends_only() 
             vec![send("sam", "Jo is."), quiet_after(vec![])],
             vec![quiet_after(vec![sends("sam", "Jo is.")])],
             vec![send("sam", LOST), quiet_after(vec![])],
+            vec![Act::Say("Jo is.")],
+            // Its text comes after its own send, so it is handed back once and then held back.
+            vec![
+                send("sam", "Jo is."),
+                Act::Say("At four."),
+                Act::Say("As I said."),
+            ],
         ] {
             println!("own: {own:?}, other: {other:?}");
+            let others_send = usize::from(!format!("{other:?}").contains(LOST));
             let dir = tempfile::tempdir().unwrap();
             let root = chat_bundle(dir.path());
             let (asked, others) = (own.len(), other.len());
@@ -3338,6 +3346,10 @@ fn an_approved_turn_that_goes_on_after_another_answers_for_its_own_sends_only() 
             let went = outbox.0.lock().unwrap().clone();
             let answers = went.iter().filter(|text| *text == REPLY).count();
             assert_eq!(answers, replies, "{went:?}");
+            let jo = went.iter().filter(|text| *text == "Jo is.").count();
+            assert_eq!(jo, others_send, "{went:?}");
+            let held = |text: &String| text == "At four." || text == "As I said.";
+            assert!(!went.iter().any(held), "{went:?}");
             let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
             assert_eq!(notes.lines().count(), 1, "what they approved ran once");
             sense.shutdown();
