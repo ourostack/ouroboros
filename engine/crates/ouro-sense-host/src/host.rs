@@ -46,11 +46,11 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
-    ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
-    ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
-    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, ReactionParams,
-    RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, UploadTimes,
-    code, method,
+    A2aInboundStatusParams, A2aMessageState, A2aMessageStatus, A2aSubmission, ActionAuthorize,
+    ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn, ComposedUi,
+    ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult, HealthReport,
+    InboundAck, InboundParams, OutboundKind, OutboundParams, ReactionParams, RpcError,
+    SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, UploadTimes, code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -145,6 +145,14 @@ pub struct Alert {
     pub detail: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum A2aSentStatusError {
+    #[error("No matching A2A send receipt here")]
+    MissingReceipt,
+    #[error("{0}")]
+    Unavailable(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ActionError {
     #[error("sense `{0}` is not connected")]
@@ -189,6 +197,8 @@ struct Job {
     params: InboundParams,
     /// The words it steers a running turn with, when it asked to and its content can.
     steer: Option<String>,
+    /// The strongest A2A submission evidence already reported to an unread hand-off.
+    handoff_submission: Option<A2aSubmission>,
     /// How long ago it was sent, when a restart or an outage kept it waiting.
     waited: Option<String>,
     /// Whether the saved steps of the turn it joined are known to hold it.
@@ -1065,6 +1075,9 @@ const CLAIM_AGAIN_MS: u64 = 60_000;
 
 /// Picks the sends known to have arrived, for [`Host::recent_sends`].
 const LANDED: &str = "j.receipt IS NOT NULL";
+const LANDED_WITHOUT_RELAY: &str = "j.receipt IS NOT NULL \
+    AND coalesce(json_extract(j.receipt, '$.external_message_id'), '') NOT GLOB 'relay:*' \
+    AND coalesce(json_extract(j.receipt, '$.external_message_id'), '') NOT GLOB 'a2a-text-only:relay:*'";
 
 /// How much of the unanswered message, and of each recent send, a recovery turn is shown: an
 /// oversized message may be what failed, so the brief never carries it whole.
@@ -1975,6 +1988,7 @@ impl Host {
             sense_id: sense_id.to_string(),
             key: key.clone(),
             steer: self.steer_guidance(sense_id, &params),
+            handoff_submission: None,
             waited: None,
             saved: false,
             told: false,
@@ -2168,9 +2182,16 @@ impl Host {
         // Whoever hadn't read it can't have meant to say it, so only the same message counts,
         // answering the same one. A lost send is matched on its words all the same: that can't
         // settle it as said, only keep the host from sending a second copy.
-        let said = match turn {
-            Some(_) => says(&landed),
-            None => (self.sent_since(
+        let (said, submitted) = match turn {
+            Some(_) => {
+                let said = says(&landed);
+                let submitted = said
+                    && job.params.transport == "a2a"
+                    && handed.from.starts_with("scheduled:")
+                    && !says(&sent(LANDED_WITHOUT_RELAY));
+                (said, submitted)
+            }
+            None => match self.sent_since(
                 &format!(
                     "(SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = {})",
                     sql_text(&job.key)
@@ -2180,12 +2201,25 @@ impl Host {
                 handed.in_reply_to,
                 handed.text,
                 handed.key,
-            ))
-            .is_some(),
+            ) {
+                Some((id, _)) => (
+                    true,
+                    job.params.transport == "a2a"
+                        && matches!(
+                            A2aSubmission::from_receipt(&id),
+                            Some((A2aSubmission::Relay, _))
+                        ),
+                ),
+                None => (false, false),
+            },
         };
         if said {
             if handed.from.starts_with("scheduled:")
-                && let Err(error) = store.confirm_relay(&job.key, self.now())
+                && let Err(error) = if submitted {
+                    store.record_relay_submission(&job.key, self.now())
+                } else {
+                    store.confirm_relay(&job.key, self.now())
+                }
             {
                 self.alert("relay_receipt_failed", &job.key, &error.to_string());
                 let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
@@ -2982,6 +3016,17 @@ impl Host {
                 };
                 link.respond(&reply);
             }
+            Frame::Request {
+                id,
+                method: m,
+                params,
+            } if m == method::A2A_INBOUND_STATUS => {
+                let reply = match self.a2a_inbound_status(link, params) {
+                    Ok(status) => Frame::ok(id, &status),
+                    Err(e) => Frame::err(id, e),
+                };
+                link.respond(&reply);
+            }
             Frame::Request { id, .. } => {
                 link.respond(&Frame::err(
                     id,
@@ -3023,6 +3068,59 @@ impl Host {
     }
 
     // ---- inbound -------------------------------------------------------------------------
+
+    fn a2a_inbound_status(
+        &self,
+        link: &SenseLink,
+        params: Value,
+    ) -> Result<Option<A2aMessageStatus>, RpcError> {
+        if link.sense_id != "a2a" {
+            return Err(RpcError::new(
+                code::FORBIDDEN,
+                "only the A2A sense can read A2A status",
+            ));
+        }
+        let p: A2aInboundStatusParams = serde_json::from_value(params)
+            .map_err(|e| RpcError::new(code::INVALID_PARAMS, e.to_string()))?;
+        // The sense authenticates the current key. Only our saved handoffs can authorize
+        // reading a row under an old key; the old key itself is no longer a sender.
+        let friends = &self.inner.friends;
+        if friends.current_did(&p.sender_did).is_some() {
+            return Ok(None);
+        }
+        let aliases = friends.past_dids(&p.sender_did);
+        for sender in std::iter::once(&p.sender_did).chain(&aliases) {
+            let key = format!("a2a:a2a:a2a:mid:{sender}:{}", p.message_id);
+            let status = self
+                .inner
+                .store
+                .a2a_turn_status(&key, sender)
+                .map_err(|e| {
+                    self.emit(
+                        "a2a_status_unreadable",
+                        Level::Warn,
+                        &[("detail", json!(e.to_string()))],
+                    );
+                    RpcError::new(
+                        code::INTERNAL_ERROR,
+                        "the receiver could not read its message journal",
+                    )
+                })?;
+            if let Some((state, attempts, received)) = status {
+                return Ok(Some(A2aMessageStatus {
+                    state: match state {
+                        TurnStatus::Pending => A2aMessageState::Waiting,
+                        TurnStatus::Running => A2aMessageState::Running,
+                        TurnStatus::Completed => A2aMessageState::Completed,
+                        TurnStatus::Abandoned => A2aMessageState::Abandoned,
+                    },
+                    attempts,
+                    elapsed_since_received_ms: self.now().saturating_sub(received),
+                }));
+            }
+        }
+        Ok(None)
+    }
 
     fn handle_inbound(&self, link: &Arc<SenseLink>, params: Value) -> Result<InboundAck, RpcError> {
         let p: InboundParams = serde_json::from_value(params)
@@ -3183,6 +3281,7 @@ impl Host {
             at: Instant::now(),
             params: p,
             steer,
+            handoff_submission: None,
             waited,
             saved: false,
             told: false,
@@ -6920,7 +7019,15 @@ impl Host {
     /// Tells the runner that a turn's own words reached their chat. Goes by what the journal keeps
     /// of the message they answer, since a receipt can come after a restart.
     fn answer_arrived(&self, sense_id: &str, params: &OutboundParams, receipt: &Value) {
-        if hosts_words(&params.text) {
+        if hosts_words(&params.text)
+            || (params.transport == "a2a"
+                && matches!(
+                    receipt["external_message_id"]
+                        .as_str()
+                        .and_then(A2aSubmission::from_receipt),
+                    Some((A2aSubmission::Relay, _))
+                ))
+        {
             return;
         }
         let Some((turn, answered)) = answered_by(&params.idempotency_key) else {
@@ -7165,6 +7272,30 @@ impl Host {
         attachments: &[OutboundMedia],
         idempotency_key: &str,
     ) -> Result<(String, bool), String> {
+        self.send_proactive_with_receipt_in_chat(
+            sense_id,
+            conversation_id,
+            in_reply_to,
+            text,
+            attachments,
+            idempotency_key,
+            None,
+        )
+    }
+
+    /// Like the unprompted send, but binds A2A status to its originating chat in the same journal
+    /// transaction as the first send attempt. The sense never receives this local authorization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_proactive_with_receipt_in_chat(
+        &self,
+        sense_id: &str,
+        conversation_id: &str,
+        in_reply_to: Option<&str>,
+        text: &str,
+        attachments: &[OutboundMedia],
+        idempotency_key: &str,
+        sender_chat: Option<&str>,
+    ) -> Result<(String, bool), String> {
         if sense_id.trim().is_empty() {
             return Err("sense_id must not be empty".into());
         }
@@ -7183,9 +7314,10 @@ impl Host {
         let kept = self
             .inner
             .store
-            .get_side_effect_and_payload(idempotency_key);
-        let kept = kept.ok().and_then(|(_, sent)| sent);
-        let conversation_id = match kept {
+            .get_side_effect_and_payload(idempotency_key)
+            .map_err(|e| format!("could not read outbound journal: {e}"))?
+            .1;
+        let conversation_id = match &kept {
             Some(sent) if sent.payload["conversation_id"] == conversation_id => {
                 conversation_id.into()
             }
@@ -7217,7 +7349,11 @@ impl Host {
                 .map(OutboundMedia::attachment_ref)
                 .collect(),
         };
-        self.send_unprompted(&link, &params)
+        let sender_chat = match kept.as_ref() {
+            Some(sent) => sent.payload["a2a_sender_chat"].as_str(),
+            None => sender_chat.filter(|_| params.transport == "a2a"),
+        };
+        self.send_unprompted(&link, &params, sender_chat)
     }
 
     /// The message id of the same text delivered to the same chat, answering the same message
@@ -7441,6 +7577,7 @@ impl Host {
         &self,
         link: &SenseLink,
         params: &OutboundParams,
+        sender_chat: Option<&str>,
     ) -> Result<(String, bool), String> {
         let sense_id = link.sense_id.as_str();
         let idempotency_key = params.idempotency_key.as_str();
@@ -7450,7 +7587,10 @@ impl Host {
             .config
             .binding(sense_id)
             .is_some_and(|b| b.idempotent_outbound);
-        let payload = serde_json::to_value(params).unwrap_or(Value::Null);
+        let mut payload = serde_json::to_value(params).map_err(|e| e.to_string())?;
+        if let Some(chat) = sender_chat {
+            payload["a2a_sender_chat"] = json!(chat);
+        }
         let digest = digest_of(&payload);
         let store = &self.inner.store;
         let imessage = sense_id == "imessage" && params.transport == "imessage";
@@ -7570,8 +7710,15 @@ impl Host {
                     self.start_replay_thread();
                 }
                 let msg_id = receipt_message_id(&v, idempotency_key);
+                let submission = A2aSubmission::from_receipt(&msg_id)
+                    .filter(|_| params.transport == "a2a")
+                    .map(|(submission, _)| submission);
                 self.emit(
-                    "outbound_delivered",
+                    if submission.is_some() {
+                        "outbound_submitted"
+                    } else {
+                        "outbound_delivered"
+                    },
                     Level::Info,
                     &[
                         ("sense_id", json!(sense_id)),
@@ -7581,7 +7728,7 @@ impl Host {
                     ],
                 );
                 let ck = conv_key(&params.transport, conversation_id);
-                self.on_conv(&ck, |conv| conv.already_went(params));
+                self.on_conv(&ck, |conv| conv.already_went(params, submission));
                 Ok((msg_id, false))
             }
             Err(e) => {
@@ -8377,6 +8524,7 @@ impl Host {
             ask_again: !relay::is_relay(&params.transport_meta),
             key: t.inbound_key,
             steer,
+            handoff_submission: None,
             waited,
             saved: false,
             told: false,
@@ -8670,6 +8818,57 @@ impl Host {
             }
             Err(LinkError::Rejected(e)) => Err(e.message),
             Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Validates a saved receipt even while the sending sense is disconnected.
+    pub fn a2a_sent_receipt(
+        store: &ArcStore,
+        id: &str,
+        caller: &str,
+        legacy_sender: Option<&str>,
+    ) -> Result<OutboundParams, A2aSentStatusError> {
+        use A2aSentStatusError::MissingReceipt;
+        let (_, key) = A2aSubmission::from_receipt(id).ok_or(MissingReceipt)?;
+        let (record, payload) = store.get_side_effect_and_payload(key)
+            .map_err(|e| A2aSentStatusError::Unavailable(format!("Could not read the A2A send receipt: {e}. Check the sending daemon with `ouro-v2 doctor`.")))?;
+        let record = record
+            .filter(|r| r.action == method::OUTBOUND && r.status == SideEffectStatus::Receipt)
+            .ok_or(MissingReceipt)?;
+        if !record
+            .receipt
+            .is_some_and(|r| r["external_message_id"] == id)
+        {
+            return Err(MissingReceipt);
+        }
+        let payload = payload.ok_or(MissingReceipt)?.payload;
+        if payload["a2a_sender_chat"].as_str().or(legacy_sender) != Some(caller) {
+            return Err(MissingReceipt);
+        }
+        let params: OutboundParams = serde_json::from_value(payload)
+            .map_err(|_| A2aSentStatusError::Unavailable("The saved A2A receipt is unreadable. Check the sending daemon with `ouro-v2 doctor`.".into()))?;
+        if params.transport != "a2a" || params.idempotency_key != key {
+            return Err(MissingReceipt);
+        }
+        Ok(params)
+    }
+
+    pub fn a2a_sent_status(
+        &self,
+        params: OutboundParams,
+    ) -> Result<Option<A2aMessageStatus>, String> {
+        let link = self.link_for("a2a").map_err(|_| {
+            "The sending A2A sense is disconnected. Check it with `ouro-v2 doctor`, then run `sent_message_status` again."
+        })?;
+        match link.request(method::A2A_SENT_STATUS, &params, SEND_TIMEOUT) {
+            Ok(v) => serde_json::from_value(v).map_err(|_| {
+                "The sending A2A sense returned an invalid status. Check it with `ouro-v2 doctor`.".into()
+            }),
+            Err(LinkError::Rejected(e)) if e.code == code::METHOD_NOT_FOUND => Err(
+                "The sending A2A sense is too old for this lookup. Use a sending sense that supports `sent_message_status`.".into(),
+            ),
+            Err(LinkError::Rejected(e)) => Err(e.message),
+            Err(e) => Err(format!("The sending A2A sense could not finish the lookup: {e}. Run `sent_message_status` again when it is reachable.")),
         }
     }
 

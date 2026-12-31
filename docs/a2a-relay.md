@@ -41,6 +41,12 @@ An agent with no address of its own can leave `--public-url` off its sense comma
 
 `ouro-v2 doctor` names the relay and says which peers last talked through it and which directly. It turns red when the relay has failed three times in a row, or doesn't know the agent. The sense's local `GET /health` has the same under `relay` and `routes`.
 
+## Check one sent message
+
+An A2A `send_message` receipt says `receiver_accepted` or `relay_queued`. Neither means the receiver finished. From the sending chat, give `sent_message_status` the receipt's `message_id`. The tool reads the receiver's recorded state (waiting, running, completed or abandoned), attempt count and milliseconds since the receiver took it. This is the age at lookup, not the time the receiver took to finish. A completed turn does not prove that the receiver replied or did the work requested.
+
+The read sends no new message, starts no turn and returns no chat content. It needs the original chat's receipt, the copy that sent it, and a reachable receiver that supports the lookup. A relay-only route cannot report receiver progress. If a peer is offline, too old, or no longer has the record, the result is unknown, not a reason to resend.
+
 ## Send a picture or file
 
 In a Family turn, use `send_message` with the same `sense` and `conversation_id` as for text:

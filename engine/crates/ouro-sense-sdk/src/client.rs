@@ -3,10 +3,10 @@
 
 use crate::gate::{ActionGate, Admission, ReplayGuard};
 use crate::protocol::{
-    ActionAuthorize, ActionCancel, ActionRequest, ActionResult, BargeIn, Capabilities,
-    DeliveryReceipt, Frame, HandshakeParams, HandshakeResult, HealthReport, HealthStatus, HostMeta,
-    InboundAck, InboundParams, OutboundParams, PROTOCOL_VERSION, PauseParams, ReactionParams,
-    RpcError, TypingParams, code, method,
+    A2aInboundStatusParams, A2aMessageStatus, ActionAuthorize, ActionCancel, ActionRequest,
+    ActionResult, BargeIn, Capabilities, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
+    HealthReport, HealthStatus, HostMeta, InboundAck, InboundParams, OutboundParams,
+    PROTOCOL_VERSION, PauseParams, ReactionParams, RpcError, TypingParams, code, method,
 };
 use crate::transport::{Connection, Connector, FrameReader, FrameWriter, ReadError, lock};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -110,6 +110,16 @@ pub trait SenseHandler: Send + Sync + 'static {
     /// Look up an existing send, without sending anything (including an unstarted tail).
     fn outbound_receipt(&self, _params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         Err(RpcError::new(code::UNSUPPORTED, "cannot check a send"))
+    }
+
+    fn a2a_sent_status(
+        &self,
+        _params: OutboundParams,
+    ) -> Result<Option<A2aMessageStatus>, RpcError> {
+        Err(RpcError::new(
+            code::UNSUPPORTED,
+            "cannot check an A2A message",
+        ))
     }
 
     fn typing(&self, _params: TypingParams) {}
@@ -391,6 +401,20 @@ impl SenseClient {
         }
         self.shared.bump("inbound_sent");
         let value = outcome?;
+        serde_json::from_value(value).map_err(|e| ClientError::BadResponse(e.to_string()))
+    }
+
+    /// Reads the receiving daemon without spending inbound credit or admitting a turn.
+    pub fn a2a_inbound_status(
+        &self,
+        params: &A2aInboundStatusParams,
+        timeout: Duration,
+    ) -> Result<Option<A2aMessageStatus>, ClientError> {
+        let conn = lock(&self.shared.state)
+            .conn
+            .clone()
+            .ok_or(ClientError::NotConnected)?;
+        let value = request(&conn, method::A2A_INBOUND_STATUS, params, timeout)?;
         serde_json::from_value(value).map_err(|e| ClientError::BadResponse(e.to_string()))
     }
 
@@ -873,6 +897,13 @@ fn handle_request(shared: &Shared, name: &str, params: &Value) -> Result<Value, 
         }
         method::RECOVER_OUTBOUND => to_value(shared.handler.recover_outbound(parse(params)?)),
         method::OUTBOUND_RECEIPT => to_value(shared.handler.outbound_receipt(parse(params)?)),
+        method::A2A_SENT_STATUS => shared
+            .handler
+            .a2a_sent_status(parse(params)?)
+            .and_then(|v| {
+                serde_json::to_value(v)
+                    .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e.to_string()))
+            }),
         method::REACTION => {
             let p: ReactionParams = parse(params)?;
             if !shared.config.capabilities.reactions {

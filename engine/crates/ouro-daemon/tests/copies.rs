@@ -5119,6 +5119,15 @@ fn a_handed_reminder_on_another_copy_waits_past_takeover_and_settles_once() {
 
 #[test]
 fn a_handed_reminder_asked_about_before_the_other_copy_processes_it_waits() {
+    forwarded_reminder_status("synthetic", "completed");
+}
+
+#[test]
+fn a_forwarded_relay_submission_is_not_a_completed_reminder() {
+    forwarded_reminder_status("relay:synthetic", "submitted");
+}
+
+fn forwarded_reminder_status(message_id: &str, expected: &str) {
     let (w, first, second, _teams) = teams_on_the_first();
     let up = [&first, &second];
     w.pass(5 * MINUTE, &up);
@@ -5155,7 +5164,7 @@ fn a_handed_reminder_asked_about_before_the_other_copy_processes_it_waits() {
         .store
         .record_receipt(
             "early-send",
-            &json!({"external_message_id":"synthetic"}),
+            &json!({"external_message_id":message_id}),
             w.clock.now_ms(),
         )
         .unwrap();
@@ -5168,7 +5177,7 @@ fn a_handed_reminder_asked_about_before_the_other_copy_processes_it_waits() {
             .unwrap()
             .body
             .status,
-        "completed"
+        expected
     );
     assert_eq!(total(&up, "remember early"), 0);
 }
@@ -5354,6 +5363,226 @@ fn the_send_tool_and_the_control_api_reach_a_sense_on_another_machine() {
         *teams.sent.lock().unwrap(),
         ["from the tool", "from the api"]
     );
+}
+
+#[test]
+fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
+    use crate::sent_message_status::{Unavailable, call, sending_chat, start, value};
+    use ouro_daemon::hands::tools::DaemonTools;
+    let w = World::new();
+    w.bundle("third");
+    for machine in ["mini", "studio", "third"] {
+        std::fs::remove_file(w.root(machine).join("habits").join("pulse.md")).unwrap();
+    }
+    let a = w.start("mini");
+    let b = w.start("studio");
+    let c = w.start("third");
+    let up = [&a, &b, &c];
+    let temp = tempfile::tempdir().unwrap();
+    let sender = A2AIdentity::generate().unwrap();
+    let receiver = A2AIdentity::generate().unwrap();
+    let model = Arc::new(Unavailable::default());
+    let (_, receiver_host, receiver_sense, receiver_url) = start(
+        temp.path(),
+        &receiver,
+        &sender,
+        model.clone(),
+        Arc::new(ManualClock::new(T0)),
+    );
+    let (_, token) = ensure_sense_token(&w.root(b.machine), "a2a").unwrap();
+    let sense = A2ASense::start(
+        A2AConfig::new("studio", "127.0.0.1:0", ""),
+        &token,
+        sender,
+        Arc::new(MemorySeenLedger::default()),
+        None,
+        Arc::new(Wire(b.host.clone(), None)),
+        Arc::new(ouro_sense_sdk::NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(30)));
+    sense.handler().register_peer(PeerEndpoint {
+        peer_did: receiver.did.clone(),
+        direct_url: Some(receiver_url),
+        name: None,
+    });
+    w.pass(MINUTE, &up);
+    let tools = Arc::new(
+        DaemonTools::new(w.root(a.machine), w.clock.clone())
+            .with_store(Arc::new(a.store.clone()))
+            .with_sense_host(Arc::new(Mutex::new(Some(a.host.clone()))))
+            .with_copies(Arc::new(std::sync::OnceLock::from(a.copies.clone()))),
+    );
+    let ctx = sending_chat("cli:receipt-owner");
+    let receiving_did = receiver.did.clone();
+    let sent = {
+        let tools = tools.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            call(
+                &tools,
+                &ctx,
+                "send_message",
+                json!({
+                    "sense": "a2a", "conversation_id": receiving_did, "text": "From the other copy",
+                }),
+            )
+        })
+    };
+    let receipt = value(until_sent(&w, &up, sent));
+    assert_eq!(receipt["via"], "studio");
+    assert_eq!(receipt["submission"], "receiver_accepted");
+    assert!(receiver_host.wait_idle(Duration::from_secs(30)));
+    let input = json!({"message_id": receipt["message_id"]});
+    let denied = call(
+        &tools,
+        &sending_chat("cli:receipt-owner:elsewhere"),
+        "sent_message_status",
+        input.clone(),
+    );
+    assert!(denied.is_error);
+    let result = value(until_sent(&w, &up, {
+        let (tools, ctx, input) = (tools.clone(), ctx.clone(), input.clone());
+        std::thread::spawn(move || call(&tools, &ctx, "sent_message_status", input))
+    }));
+    assert_eq!(result["state"], "waiting");
+    assert_eq!(result["attempts"], 1);
+    let b_root = w.root(b.machine);
+    let resumed = DaemonTools::new(b_root.clone(), w.clock.clone())
+        .with_store(Arc::new(ArcStore::open_bundle(&b_root).unwrap()))
+        .with_sense_host(Arc::new(Mutex::new(Some(b.host.clone()))));
+    let before = b.store.list_side_effects(None).unwrap();
+    assert_eq!(
+        value(call(&resumed, &ctx, "sent_message_status", input.clone())),
+        result
+    );
+    assert!(
+        call(
+            &resumed,
+            &sending_chat("cli:receipt-owner:elsewhere"),
+            "sent_message_status",
+            input
+        )
+        .is_error
+    );
+    assert!(
+        call(
+            &resumed,
+            &sending_chat("cli:receipt-owner on another machine"),
+            "sent_message_status",
+            json!({"message_id":receipt["message_id"]})
+        )
+        .is_error
+    );
+    assert_eq!(b.store.list_side_effects(None).unwrap(), before);
+    let old_id = format!(
+        "{}:legacy",
+        receipt["message_id"]
+            .as_str()
+            .unwrap()
+            .rsplit_once(':')
+            .unwrap()
+            .0
+    );
+    a.store
+        .record_sent_elsewhere(
+            "tool:send_message:cli:receipt-owner:old:digest",
+            &json!({"sense":"a2a", "via":"third", "external_message_id":old_id}),
+            w.clock.now_ms(),
+        )
+        .unwrap();
+    let legacy = call(
+        &tools,
+        &ctx,
+        "sent_message_status",
+        json!({"message_id":old_id}),
+    );
+    assert!(
+        legacy.is_error
+            && legacy
+                .content
+                .contains("does not identify the sending copy"),
+        "{legacy:?}"
+    );
+    for copy in up {
+        assert!(copy.store.recent_turns(0, 10).unwrap().is_empty());
+    }
+    assert_eq!(model.0.load(SeqCst), 1);
+    let direct =
+        json!({"sense":"a2a", "conversation_id": receiver.did, "text":"Sent before takeover"});
+    let original = value(call(&resumed, &ctx, "send_message", direct.clone()));
+    assert!(receiver_host.wait_idle(Duration::from_secs(30)));
+    let attempts_before_read = model.0.load(SeqCst);
+    let replayed = value(until_sent(&w, &up, {
+        let (tools, ctx) = (tools.clone(), ctx.clone());
+        std::thread::spawn(move || call(&tools, &ctx, "send_message", direct))
+    }));
+    assert_eq!(replayed["message_id"], original["message_id"]);
+    assert_eq!(replayed["replayed"], true);
+    let id = json!({"message_id":original["message_id"]});
+    let local = value(call(&resumed, &ctx, "sent_message_status", id.clone()));
+    let after_takeover = value(until_sent(&w, &up, {
+        let ctx = ctx.clone();
+        std::thread::spawn(move || call(&tools, &ctx, "sent_message_status", id))
+    }));
+    assert_eq!(after_takeover, local);
+    assert_eq!(model.0.load(SeqCst), attempts_before_read);
+    let literal = sending_chat("cli:receipt-owner on another machine");
+    let owned = value(call(
+        &resumed,
+        &literal,
+        "send_message",
+        json!({"sense":"a2a", "conversation_id": receiver.did, "text":"From the literal chat"}),
+    ));
+    let request = json!({"message_id": owned["message_id"]});
+    assert_eq!(
+        value(call(
+            &resumed,
+            &literal,
+            "sent_message_status",
+            request.clone()
+        ))["message_id"],
+        owned["message_id"]
+    );
+    assert!(call(&resumed, &ctx, "sent_message_status", request).is_error);
+    // The host committed the send, but its caller stopped before returning a copy answer.
+    let interrupted = format!(
+        "tool:send_message:{}:interrupted:fixture",
+        literal.session_id
+    );
+    let (id, replayed) = b
+        .host
+        .send_proactive_with_receipt_in_chat(
+            "a2a",
+            &receiver.did,
+            None,
+            "Copy answer interrupted after submission",
+            &[],
+            &interrupted,
+            Some(&ctx.session_id),
+        )
+        .unwrap();
+    assert!(!replayed);
+    assert!(receiver_host.wait_idle(Duration::from_secs(30)));
+    let reopened = DaemonTools::new(b_root.clone(), w.clock.clone())
+        .with_store(Arc::new(ArcStore::open_bundle(&b_root).unwrap()))
+        .with_sense_host(Arc::new(Mutex::new(Some(b.host.clone()))));
+    let requests = model.0.load(SeqCst);
+    let request = json!({"message_id":id});
+    assert_eq!(
+        value(call(
+            &reopened,
+            &ctx,
+            "sent_message_status",
+            request.clone()
+        ))["message_id"],
+        id
+    );
+    assert!(call(&reopened, &literal, "sent_message_status", request).is_error);
+    assert_eq!(model.0.load(SeqCst), requests);
+    sense.stop();
+    receiver_sense.stop();
+    receiver_host.shutdown();
 }
 
 /// Has the remote refuse what is left under `refs/ouro/<what>/` until the file returned is gone.

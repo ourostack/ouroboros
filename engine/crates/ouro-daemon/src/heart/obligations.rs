@@ -199,6 +199,9 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
             ))
         }
         "completed" => Keeper::Told(format!("scheduled task {kept_by} delivered, run {}", ran())),
+        "submitted" => Keeper::Done(format!(
+            "scheduled task {kept_by} queued a relay message, but delivery is unconfirmed"
+        )),
         "rested" => gone("ran and chose to send nothing"),
         "active" | "running" if task.one_shot => Keeper::Working,
         "active" | "running" => gone("repeats, so it never completes"),
@@ -536,6 +539,7 @@ mod tests {
             arc.put_record("scheduled_tasks", id, &task).unwrap();
         };
         task("task-sent", "completed", true);
+        task("task-submitted", "submitted", true);
         task("task-waiting", "active", true);
         task("task-quiet", "completed", true);
         task("task-quiet-waiting", "active", true);
@@ -550,6 +554,7 @@ mod tests {
             ("p1", "site/launch"),
             ("p2", "site/art"),
             ("p3", "task-sent"),
+            ("submitted", "task-submitted"),
             ("busy", "site/busy"),
             ("waiting", "task-waiting"),
             ("cancelled", "old/gone"),
@@ -577,6 +582,7 @@ mod tests {
         );
         assert_eq!(diary(&root), format!("{}\n", swept.kept.join("\n")));
         let body = |id: &str| arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap().body;
+        assert_eq!(body("submitted")["status"], "pending");
         assert_eq!(body("p3")["status"], "kept");
         assert_eq!(
             body("p3")["latestNote"],

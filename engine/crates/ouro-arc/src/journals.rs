@@ -80,6 +80,24 @@ pub enum ReminderRelay {
     Waiting,
     Delivered,
     Unconfirmed,
+    Submitted,
+}
+
+impl ReminderRelay {
+    /// What an outbound journal receipt proves about a reminder.
+    pub fn from_receipt(receipt: &Value) -> Self {
+        match receipt["external_message_id"].as_str() {
+            Some(id)
+                if id
+                    .strip_prefix("a2a-text-only:")
+                    .unwrap_or(id)
+                    .starts_with("relay:") =>
+            {
+                Self::Submitted
+            }
+            _ => Self::Delivered,
+        }
+    }
 }
 
 /// Holding machine, send key and, for an unanswered call, its admission deadline.
@@ -99,6 +117,7 @@ impl ReminderHandoffs {
         self.outcome = Some(match (self.outcome, next) {
             (Some(Waiting), _) | (_, Waiting) => Waiting,
             (Some(Unconfirmed), _) | (_, Unconfirmed) => Unconfirmed,
+            (Some(Submitted), _) | (_, Submitted) => Submitted,
             _ => Delivered,
         });
     }
@@ -562,7 +581,19 @@ impl ArcStore {
 
     /// The chat said the handed words in its own answer, under a different send key.
     pub fn confirm_relay(&self, key: &str, now_ms: u64) -> Result<()> {
-        self.set_flag(&format!("relay-sent:{key}"), true, now_ms)
+        let evidence = if key
+            .split_once(':')
+            .is_some_and(|(_, rest)| rest.starts_with("a2a:relay:"))
+        {
+            "relay-delivered"
+        } else {
+            "relay-sent"
+        };
+        self.set_flag(&format!("{evidence}:{key}"), true, now_ms)
+    }
+
+    pub fn record_relay_submission(&self, key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("relay-submitted:{key}"), true, now_ms)
     }
 
     /// Retire a sender made replayable by recovery, never a live attempt that won the race.
@@ -658,12 +689,16 @@ impl ArcStore {
     /// the host's confirmation or the exact outbound receipt, even after a crash mid-send.
     pub fn reminder_handoffs(&self, run: &str) -> Result<ReminderHandoffs> {
         self.read_transaction(|tx| {
-            let sql = "SELECT t.status, coalesce(f.value, 0) OR j.receipt IS NOT NULL, \
+            let sql = "SELECT t.status, coalesce(f.value, 0), \
                  json_extract(r.value, '$.machine'), json_extract(r.value, '$.send'), a.body, \
-                 json_extract(r.value, '$.start_before') \
+                 json_extract(r.value, '$.start_before'), j.receipt, coalesce(s.value, 0), \
+                 coalesce(d.value, 0), substr(json_extract(r.value, '$.relay'), \
+                    instr(json_extract(r.value, '$.relay'), ':') + 1) GLOB 'a2a:relay:*' \
                  FROM runtime_blobs b, json_each(b.body) r \
                  LEFT JOIN turn_attempts t ON t.inbound_key = json_extract(r.value, '$.relay') \
                  LEFT JOIN control_flags f ON f.name = 'relay-sent:' || json_extract(r.value, '$.relay') \
+                 LEFT JOIN control_flags s ON s.name = 'relay-submitted:' || json_extract(r.value, '$.relay') \
+                 LEFT JOIN control_flags d ON d.name = 'relay-delivered:' || json_extract(r.value, '$.relay') \
                  LEFT JOIN side_effect_journal j ON j.idempotency_key = json_extract(r.value, '$.send') \
                    AND j.action = 'sense.outbound' AND j.status = 'receipt' \
                  LEFT JOIN runtime_blobs a ON a.key = 'relay-answer:' || \
@@ -684,10 +719,22 @@ impl ArcStore {
                 }
                 let status: Option<String> = row.get(0)?;
                 let sent: bool = row.get(1)?;
-                result.include(match (sent, status.as_deref()) {
-                    (true, _) => ReminderRelay::Delivered,
-                    (_, Some("running" | "pending")) => ReminderRelay::Waiting,
-                    _ => ReminderRelay::Unconfirmed,
+                let receipt: Option<String> = row.get(6)?;
+                let submitted: bool = row.get(7)?;
+                let delivered: bool = row.get(8)?;
+                let a2a: Option<bool> = row.get(9)?;
+                result.include(if delivered {
+                    ReminderRelay::Delivered
+                } else if let Some(receipt) = receipt {
+                    ReminderRelay::from_receipt(&serde_json::from_str(&receipt)?)
+                } else if submitted {
+                    ReminderRelay::Submitted
+                } else if sent && a2a == Some(false) {
+                    ReminderRelay::Delivered
+                } else if matches!(status.as_deref(), Some("running" | "pending")) {
+                    ReminderRelay::Waiting
+                } else {
+                    ReminderRelay::Unconfirmed
                 });
             }
             Ok(result)
@@ -1025,6 +1072,38 @@ impl ArcStore {
 
     pub fn turn_attempt(&self, inbound_key: &str) -> Result<Option<TurnAttempt>> {
         self.transaction(|tx| load_turn(tx, inbound_key))
+    }
+
+    /// A single A2A sender's turn snapshot, without reading its text, error or other chats.
+    pub fn a2a_turn_status(
+        &self,
+        key: &str,
+        sender: &str,
+    ) -> Result<Option<(TurnStatus, u32, u64)>> {
+        self.read_transaction(|tx| {
+            let row = tx
+                .conn()
+                .query_row(
+                    "SELECT t.status, t.attempts, i.received_at_ms
+                 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+                 WHERE i.idempotency_key = ?1 AND i.transport = 'a2a'
+                   AND json_extract(i.payload, '$.sense_id') = 'a2a'
+                   AND json_extract(i.payload, '$.params.sender_external_id') = ?2",
+                    params![key, sender],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, u32>(1)?,
+                            r.get::<_, u64>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            row.map(|(status, attempts, received)| {
+                Ok((TurnStatus::parse(&status, key)?, attempts, received))
+            })
+            .transpose()
+        })
     }
 
     /// Starts an attempt, enforcing the bound: after `max_attempts` in a row that finished no step,
@@ -1656,6 +1735,30 @@ impl ArcStore {
             let record = load_side_effect(tx, key)?;
             let payload = load_side_effect_payload_with_approval(tx, key)?;
             Ok((record, payload))
+        })
+    }
+
+    /// The copy that sent this exact receipt for this session, without reading its payload.
+    pub fn a2a_sent_elsewhere(&self, session: &str, id: &str) -> Result<Option<Value>> {
+        let lower = format!("tool:send_message:{session}:");
+        let upper = format!("tool:send_message:{session};");
+        self.read_transaction(|tx| {
+            let receipt: Option<String> = tx
+                .conn()
+                .query_row(
+                    "SELECT receipt FROM side_effect_journal
+                 WHERE idempotency_key >= ?1 AND idempotency_key < ?2
+                 AND action = ?3 AND status = 'receipt'
+                 AND length(substr(idempotency_key, length(?1) + 1))
+                     - length(replace(substr(idempotency_key, length(?1) + 1), ':', '')) = 1
+                 AND json_extract(receipt, '$.sense') = 'a2a'
+                 AND json_extract(receipt, '$.external_message_id') = ?4
+                 ORDER BY idempotency_key LIMIT 1",
+                    params![lower, upper, SENT_ELSEWHERE, id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(receipt.as_deref().map(serde_json::from_str).transpose()?)
         })
     }
 

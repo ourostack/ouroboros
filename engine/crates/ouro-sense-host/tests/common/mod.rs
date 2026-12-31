@@ -27,6 +27,7 @@ pub struct Recorder {
     pub during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub outbound: Mutex<Vec<OutboundParams>>,
     pub refusal: Mutex<Option<RpcError>>,
+    pub receipt_id: Mutex<Option<String>>,
     pub typing: Mutex<Vec<TypingState>>,
     pub paused: Mutex<Vec<bool>>,
     pub executed: Mutex<Vec<String>>,
@@ -53,7 +54,12 @@ impl SenseHandler for Recorder {
             return Err(error);
         }
         Ok(DeliveryReceipt {
-            external_message_id: "ext-1".into(),
+            external_message_id: self
+                .receipt_id
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "ext-1".into()),
             delivered_at: 1,
             other_message_ids: vec![],
         })

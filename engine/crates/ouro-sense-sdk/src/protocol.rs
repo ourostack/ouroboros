@@ -21,6 +21,8 @@ pub mod method {
     pub const RECOVER_OUTBOUND: &str = "sense.outbound.recover";
     /// Check the original send only. Unlike recovery this must never post a missing part.
     pub const OUTBOUND_RECEIPT: &str = "sense.outbound.receipt";
+    pub const A2A_INBOUND_STATUS: &str = "sense.a2a.inbound_status";
+    pub const A2A_SENT_STATUS: &str = "sense.a2a.sent_status";
     pub const TYPING: &str = "sense.typing";
     pub const REACTION: &str = "sense.reaction";
     pub const MEDIA_UPLOAD: &str = "sense.media.upload";
@@ -517,6 +519,61 @@ pub const DELIVERY_UNCONFIRMED: u64 = 0;
 /// A2A receipts name the route in the external id. Keep the text-only outcome there
 /// too so a journal replay returns the same answer, even after the peer upgrades.
 pub const A2A_TEXT_ONLY_PREFIX: &str = "a2a-text-only:";
+
+/// Which hop acknowledged an A2A send; neither hop reports that a turn finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum A2aSubmission {
+    Receiver,
+    Relay,
+}
+
+impl A2aSubmission {
+    pub fn from_receipt(id: &str) -> Option<(Self, &str)> {
+        let id = id.strip_prefix(A2A_TEXT_ONLY_PREFIX).unwrap_or(id);
+        let (route, key) = id.split_once(':')?;
+        if key.is_empty() {
+            return None;
+        }
+        let submission = match route {
+            "direct" => Self::Receiver,
+            "relay" => Self::Relay,
+            _ => return None,
+        };
+        Some((submission, key))
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Receiver => "receiver_accepted",
+            Self::Relay => "relay_queued",
+        }
+    }
+}
+
+/// One verified sender and the binding id of one received message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct A2aInboundStatusParams {
+    pub sender_did: String,
+    pub message_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum A2aMessageState {
+    Waiting,
+    Running,
+    Completed,
+    Abandoned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct A2aMessageStatus {
+    pub state: A2aMessageState,
+    pub attempts: u32,
+    /// Age at observation, by the receiving daemon's clock; not a time-to-completion.
+    pub elapsed_since_received_ms: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

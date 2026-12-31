@@ -495,7 +495,7 @@ fn another_daemon_starting_on_the_bundle_leaves_a_live_child_running() {
 }
 
 #[test]
-fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
+fn a_guest_child_spawned_without_allowed_tools_gets_the_guests_read_only_tools() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::open(synthetic_bundle(dir.path())).unwrap();
     let (_gate, model) = gated_model();
@@ -503,7 +503,7 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
         .tool_descriptors()
         .unwrap()
         .into_iter()
-        .filter(|d| d.effect == Effect::Read)
+        .filter(|d| d.effect == Effect::Read && !d.refuses_guests)
         .map(|d| d.name)
         .collect();
     // Each turn adds this one, for its own model.
@@ -512,6 +512,7 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
     read_only.dedup();
     assert!(read_only.iter().any(|name| name == "sense_status"));
     assert!(!read_only.iter().any(|name| name == "desk_record_write"));
+    assert!(read_only.iter().any(|name| name == "sent_message_status"));
 
     let spawned = call(
         &daemon,

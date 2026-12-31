@@ -29,8 +29,8 @@ use crate::{MAX_A2A_REQUEST_BYTES, SENSE_ID, TRANSPORT, attachments};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, DeliveryReceipt, HostMeta, OutboundKind, OutboundParams, RpcError,
-    SenseClient, SenseHandler, code, current_did, now_ms, past_dids,
+    A2aMessageStatus, Capabilities, ClientConfig, DeliveryReceipt, HostMeta, OutboundKind,
+    OutboundParams, RpcError, SenseClient, SenseHandler, code, current_did, now_ms, past_dids,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -92,7 +92,7 @@ fn never_sent(kind: ureq::ErrorKind) -> bool {
 
 /// The peer's JSON-RPC answer, when the body is one. On a success status it must answer this
 /// request; an error status may carry a `null` id, from a peer that could not read the request.
-fn json_rpc_answer(
+pub(crate) fn json_rpc_answer(
     status: u16,
     body: &str,
     id: &str,
@@ -676,6 +676,33 @@ impl SenseHandler for A2AHandler {
         delivered
     }
 
+    fn a2a_sent_status(&self, p: OutboundParams) -> Result<Option<A2aMessageStatus>, RpcError> {
+        let address = self.current_did(&p.conversation_id);
+        let peer = self
+            .peers()
+            .get(address.as_deref().unwrap_or(&p.conversation_id))
+            .cloned();
+        let Some(peer) = peer else {
+            return Err(RpcError::new(
+                code::RETRYABLE,
+                "The receiver is no longer in the peer directory. Check its address with `ouro a2a` before looking up status again.",
+            ));
+        };
+        let Some(url) = peer.direct_url else {
+            return Err(RpcError::new(
+                code::RETRYABLE,
+                "The receiver has no direct address for a live status read. The relay cannot report receiver progress. Check again once the peer has a direct address.",
+            ));
+        };
+        crate::status::lookup(
+            &self.agent,
+            &url,
+            &peer.peer_did,
+            &self.identity,
+            &self.binding_id(&p),
+        )
+    }
+
     fn pause(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
     }
@@ -729,6 +756,16 @@ impl A2AHandler {
     /// Seals a message for the peer `to` and delivers it directly, else through the relay. When
     /// the peer refuses it as one whose key has changed since, follows the change and, `once`,
     /// sends it to the new key.
+    fn binding_id(&self, p: &OutboundParams) -> String {
+        let first = self.own_handoffs().and_then(|h| h.first());
+        message_id(
+            first.map_or(&self.identity.did, |h| &h.old_did),
+            &p.conversation_id,
+            &p.idempotency_key,
+            &p.text,
+        )
+    }
+
     fn deliver(
         &self,
         p: &OutboundParams,
@@ -768,13 +805,7 @@ impl A2AHandler {
         }
         // The same for each try, whichever of the two agents changed its key in between: named by
         // this agent's first key and by the address the message was given.
-        let first = self.own_handoffs().and_then(|h| h.first());
-        let id = message_id(
-            first.map_or(&self.identity.did, |h| &h.old_did),
-            &p.conversation_id,
-            &p.idempotency_key,
-            &p.text,
-        );
+        let id = self.binding_id(p);
         let seal = |body: &Value| {
             seal_envelope_as(
                 body,

@@ -223,6 +223,35 @@ fn a_peer_refusal_receipt_cannot_start_a_reply_loop() {
 }
 
 #[test]
+fn a_relay_only_a2a_final_reply_is_not_observed_as_arrived() {
+    let runner = FnRunner::new(|_, _| TurnReply::Text("Synthetic reply".into()));
+    let rig = rig_with(runner.clone(), |config| {
+        config.senses.push(SenseBinding::new(
+            "a2a",
+            "tok-a2a",
+            vec![TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: Trust::Family,
+            }],
+            true,
+        ));
+    });
+    let (client, rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    let peer = "did:key:butler";
+    for (n, receipt_id, observed) in [("a1", "relay:queued", 0), ("a2", "direct:accepted", 1)] {
+        *rec.receipt_id.lock().unwrap() = Some(receipt_id.into());
+        let mut msg = inbound("a2a", peer, peer, n, "Synthetic question");
+        msg.transport_meta = json!({"peer":true});
+        assert!(client.send_inbound(&msg).unwrap().accepted);
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(runner.arrived.lock().unwrap().len(), observed);
+    }
+    assert_eq!(rec.texts(), ["Synthetic reply", "Synthetic reply"]);
+    client.shutdown();
+}
+
+#[test]
 fn an_a2a_sender_passes_friend_only_as_a_peer_the_sense_vouches_for() {
     let rig = rig_with(
         FnRunner::new(|req, _| TurnReply::Text(format!("{:?}", req.sender.effective))),

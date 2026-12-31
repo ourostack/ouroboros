@@ -608,6 +608,62 @@ mod tests {
     }
 
     #[test]
+    fn recovering_a_scheduled_send_preserves_the_a2a_submission_and_its_receipt() {
+        let (_dir, store) = store();
+        let session = "scheduler:synthetic";
+        let req = TurnRequest::new(session, "send it");
+        for (route, submission) in [("direct", "receiver_accepted"), ("relay", "relay_queued")] {
+            let input = json!({"sense":" a2a ","conversation_id":"peer","text":route});
+            let key = tools::sent_key(session, "call_0", &input).unwrap();
+            let message_id = format!("{route}:{key}");
+            store
+                .begin_side_effect(
+                    &SideEffectAttempt {
+                        idempotency_key: &key,
+                        action: "sense.outbound",
+                        digest: "fixture",
+                        supports_idempotency: true,
+                        can_reconcile: false,
+                    },
+                    1,
+                )
+                .unwrap();
+            store
+                .record_receipt(
+                    &key,
+                    &json!({"external_message_id":message_id,"delivered_at":2}),
+                    2,
+                )
+                .unwrap();
+            let mut history = vec![
+                opening("send it", "k"),
+                call("call_0", "send_message", input),
+            ];
+            assert!(matches!(
+                find(&store, &req, "k", &mut history).unwrap(),
+                Found::Steps { .. }
+            ));
+            let ContentBlock::ToolResult {
+                content,
+                is_error: false,
+                ..
+            } = &history[2].content[0]
+            else {
+                panic!("expected recovered send receipt");
+            };
+            let result: Value = serde_json::from_str(content).unwrap();
+            assert_eq!(result["sense"], "a2a");
+            assert_eq!(result["message_id"], message_id);
+            assert_eq!(result["submission"], submission);
+            assert_eq!(result["submitted_at"], 2);
+            assert!(result["delivered"].is_null());
+            let sends = delivered(&history, "k");
+            assert_eq!(sends.len(), 1);
+            assert_eq!(sends[0].relay_queued(), route == "relay");
+        }
+    }
+
+    #[test]
     fn a_message_another_copy_handed_to_a_turn_is_not_called_delivered() {
         let (_dir, store) = store();
         let send = json!({"sense": "teams", "conversation_id": "sam", "text": "On my way"});

@@ -1630,6 +1630,7 @@ mod observation_tests {
             message_id: Some("two".into()),
             text: "hello".into(),
             at_ms: None,
+            submission: None,
         });
         assert!(observe_answer(&req, &report));
         for status in ["cancelled", "awaiting_approval", "timed_out"] {

@@ -91,6 +91,7 @@ pub enum For {
     Whereabouts,
     ReadChat,
     ListScheduledTasks,
+    SentMessageStatus,
     /// No tool: [`texts`] answers it.
     TakeText,
     /// No tool: the host asks who is in a chat ([`crate::hands::contacts`]).
@@ -109,6 +110,7 @@ impl For {
             Self::Whereabouts => "whereabouts",
             Self::ReadChat => "read_chat",
             Self::ListScheduledTasks => "list_scheduled_tasks",
+            Self::SentMessageStatus => "sent_message_status",
             Self::TakeText => "take_text",
             Self::ContactCards => "contact_cards",
         }
@@ -296,8 +298,14 @@ fn wants_files(tool: For, input: &Value) -> bool {
 }
 
 /// `session` as another machine knows it, never taken for one of its own.
+const ABROAD: &str = " on another machine";
+
 pub(crate) fn abroad(session: &str) -> String {
-    format!("{session} on another machine")
+    format!("{session}{ABROAD}")
+}
+
+pub(crate) fn abroad_origin(session: &str) -> Option<&str> {
+    session.strip_suffix(ABROAD)
 }
 
 /// The same whichever machine asks, even after a different one takes over the turn.
@@ -372,6 +380,54 @@ impl Calls {
 }
 
 impl Copies {
+    /// Ask only the copy named by a recorded send, never broadcast the receipt.
+    pub(crate) fn sent_message_status(
+        &self,
+        receipt: &Value,
+        session: &str,
+        trust: Trust,
+        input: &Value,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let id = receipt["via_machine"].as_str().ok_or(
+            "This older receipt does not identify the sending copy. Look it up from its original sending machine.",
+        )?;
+        let machine = self
+            .session_machines()
+            .into_iter()
+            .find(|machine| machine.machine == id)
+            .ok_or("The copy that sent this message cannot be reached.")?;
+        let state = lock(&self.state);
+        let peer = state
+            .peers
+            .get(&machine.machine)
+            .ok_or("The copy that sent this message is not reachable.")?;
+        if let Some(why) = peer.quiet(self.clock.now_ms()) {
+            return Err(format!("{} cannot be reached: {why}", machine.name));
+        }
+        if !peer.note.answers.as_ref().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool == For::SentMessageStatus.tool())
+        }) {
+            return Err(format!(
+                "{} does not support this status lookup. Update that copy to check the message.",
+                machine.name
+            ));
+        }
+        drop(state);
+        self.ask_there(
+            For::SentMessageStatus,
+            (&machine.machine, &machine.name),
+            "",
+            session,
+            trust,
+            input,
+            cancel,
+        )
+        .map_err(|why| why.why)
+    }
+
     /// Ends the waits for other machines' answers, and making their calls.
     pub(crate) fn stop_calls(&self) {
         self.calls.stop.store(true, Ordering::SeqCst);
@@ -1282,6 +1338,7 @@ impl Copies {
     /// try's, so a turn that a restart starts over finds it.
     fn keep_receipt(&self, call: &Call, key: &str, receipt: &str) -> Result<String, NoReceipt> {
         let mut receipt: Value = serde_json::from_str(receipt).unwrap_or_else(|_| json!({}));
+        crate::hands::outbound_record::report_a2a_submission(&mut receipt);
         if receipt["handed"] == true
             && let Some(run) = &call.reminder
         {
@@ -1291,14 +1348,23 @@ impl Copies {
                 .forward_reminder(run, &call.to, &send, None)
                 .map_err(|e| call.tool.unknown(e))?;
         }
-        receipt["via"] = json!(call.to_name);
+        let first = receipt["via"].is_null();
+        if first {
+            receipt["via"] = json!(call.to_name);
+        }
         let mut kept = receipt.clone();
         // As a sense's own receipt names it.
         kept["external_message_id"] = receipt["message_id"].clone();
+        if receipt["sense"] == "a2a" && first && kept["via_machine"].is_null() {
+            kept["via_machine"] = json!(call.to);
+        }
         let now = self.clock.now_ms();
         let keep = |key: &str| self.store.record_sent_elsewhere(key, &kept, now).is_ok();
         if keep(key) && keep(&call.key) {
             self.forget(call);
+        }
+        if let Some(fields) = receipt.as_object_mut() {
+            fields.remove("via_machine");
         }
         Ok(receipt.to_string())
     }
@@ -1656,23 +1722,40 @@ impl Copies {
             let row = self.store.get_side_effect(&key).ok()?;
             Some(!was_handed && row.is_none())
         };
-        let said = said.map_err(|why| {
-            if again {
-                return NoReceipt {
-                    why,
-                    never_sent: false,
-                };
-            }
-            let why = why.trim_end_matches('.');
-            if untried() == Some(true) {
-                // Its sender takes it back, so the key still finds the message it was for.
-                call.tool.undone(why)
-            } else if made_before.is_some() && call.tool == For::SendMessage {
-                call.tool.blocked(why.into())
-            } else {
-                call.tool.unknown(why)
-            }
-        });
+        let said = said
+            .and_then(|said| {
+                if call.tool == For::SendMessage
+                    && let Ok(mut receipt) = serde_json::from_str::<Value>(&said)
+                    && receipt["sense"] == "a2a"
+                    && let Some(id) = receipt["message_id"].as_str()
+                    && let Some(session) = abroad_origin(&call.session)
+                    && let Some(saved) = self
+                        .store
+                        .a2a_sent_elsewhere(session, id)
+                        .map_err(|e| format!("could not read the sending copy's receipt: {e}"))?
+                {
+                    receipt["via_machine"] = saved["via_machine"].clone();
+                    return Ok(receipt.to_string());
+                }
+                Ok(said)
+            })
+            .map_err(|why| {
+                if again {
+                    return NoReceipt {
+                        why,
+                        never_sent: false,
+                    };
+                }
+                let why = why.trim_end_matches('.');
+                if untried() == Some(true) {
+                    // Its sender takes it back, so the key still finds the message it was for.
+                    call.tool.undone(why)
+                } else if made_before.is_some() && call.tool == For::SendMessage {
+                    call.tool.blocked(why.into())
+                } else {
+                    call.tool.unknown(why)
+                }
+            });
         if let Some((_, send)) = forwarded
             && said.as_ref().is_err_and(|error| error.never_sent)
             && let Err(e) = self.store.set_flag(
@@ -2272,6 +2355,59 @@ mod tests {
             copy.made_before(None, "teams", &call),
             Some(Err(_))
         ));
+    }
+
+    #[test]
+    fn old_relay_receipts_are_submissions_on_first_read_and_keep_the_actual_sending_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let mut call = message();
+        call.input["sense"] = json!("a2a");
+        std::fs::write(
+            dir.path().join("agent.json"),
+            json!({
+                "name":"synthetic",
+                "outward":{"provider":"synthetic","model":"fixture"},
+                "inner":{"provider":"synthetic","model":"fixture"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let daemon = Arc::new(Daemon::open(dir.path()).unwrap());
+        for owner in [None, Some("third-copy")] {
+            let key = sent_key("cli:test", owner.unwrap_or("first-copy"), &call.input).unwrap();
+            call.key = key.clone();
+            call.id = call_id("cli:test", &key);
+            let id = format!("relay:{key}");
+            let mut receipt = json!({
+                "sense":"a2a", "conversation_id":"test-chat", "delivered":true, "message_id":id,
+            });
+            if let Some(owner) = owner {
+                receipt["via"] = json!("Third copy");
+                receipt["via_machine"] = json!(owner);
+            }
+            let out: Value = serde_json::from_str(
+                &copy
+                    .keep_receipt(&call, &key, &receipt.to_string())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(out["submission"], "relay_queued");
+            assert!(out["delivered"].is_null());
+            assert!(out["via_machine"].is_null());
+            let saved = copy
+                .store
+                .get_side_effect(&key)
+                .unwrap()
+                .unwrap()
+                .receipt
+                .unwrap();
+            assert_eq!(saved["via_machine"], owner.unwrap_or(&call.to));
+            let replay = copy.make(&daemon, call.clone()).unwrap().said.unwrap();
+            let replay: Value = serde_json::from_str(&replay).unwrap();
+            assert_eq!(replay["via_machine"], saved["via_machine"]);
+            assert_eq!(replay["message_id"], id);
+        }
     }
 
     #[test]
