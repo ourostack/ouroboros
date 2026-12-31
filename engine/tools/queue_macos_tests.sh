@@ -24,6 +24,9 @@ export RUST_TEST_THREADS=12
 rustup show active-toolchain || rustup toolchain install
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --locked --workspace
+# Only this test uses SQLite's file layer that doesn't sync. A target of its own keeps that SQLite out of the other builds.
+cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"' test --locked -p ouro-arc --target-dir target/arc-opening-no-sync \
+  --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --ignored --exact
 # A daemon that starts after its login keychain was set aside. These replace the login keychain, so they go last.
 cargo test -p ouro-daemon --locked sign_ins -- --ignored
 cargo test -p ouro-vault --locked -- --ignored

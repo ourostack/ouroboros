@@ -1,7 +1,8 @@
 name: rust-v2
 
 # Ouroboros v2 engine (engine/): format, lint and test on every OS before a change to it merges. Pull requests
-# run Linux and Windows; the merge queue adds macOS.
+# run Linux and Windows. In the merge queue this does too, and rust-v2-macos.yml adds macOS; the required check
+# `rust-v2` is said there once both halves have passed.
 # Uses a fast path-detection job (`changes`) and a closing job (`rust-v2`),
 # so the check can be required on main without stalling non-engine PRs or merge-queue builds.
 
@@ -273,11 +274,11 @@ jobs:
       # still shows every failure.
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
-        # GitHub has too few Macs for every pull request (#3074), so there the macOS jobs wait for the merge
-        # queue, which still runs them all before a change to engine/ merges. A run by hand tests Linux unless it
+        # GitHub has too few Macs for every pull request (#3074), so there the macOS tests wait for the merge
+        # queue, which still runs them all before a change to engine/ merges: rust-v2-macos.yml. A run by hand tests Linux unless it
         # names another system. Ask for macOS only to find a fault that shows there: each such run takes a
         # Mac that the queue is waiting for. gh workflow run rust-v2-by-hand.yml --ref <branch> -f system=macos
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || inputs.system == 'linux' && '["ubuntu-latest"]' || inputs.system == 'windows' && '["windows-latest"]' || inputs.system == 'macos' && '["macos-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        os: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["ubuntu-latest", "windows-latest"]' || inputs.system == 'linux' && '["ubuntu-latest"]' || inputs.system == 'windows' && '["windows-latest"]' || inputs.system == 'macos' && '["macos-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
         # process is slow, they take longest, so Windows gives them three jobs of their own: the tests named
         # `copies::a_...`, the other `copies::` tests, and the rest. With those other `copies::` tests in it, the
@@ -486,16 +487,13 @@ jobs:
   # The required check for pull requests and the merge queue. Passes when `changes` reports nothing to test; otherwise
   # requires the cross-OS `rust` matrix, `install` and `audit` to succeed.
   gate:
-    # Skipped when everything passed: a merge queue takes a skipped required check as a pass, and there a machine for this job
-    # took 5 minutes to come, 25 at worst (#3074). Anything else runs it, and it fails. A skipped job's name isn't worked out,
-    # so keep it plain text, or the check never reports.
-    name: rust-v2
+    # In the merge queue it's one of two halves (see `whole`), so there it has a name of its own. A skipped `rust-v2` lets a change
+    # land, and this job hasn't seen a Mac. It runs every time, because a skipped job's name isn't worked out (#3074), so the check
+    # wouldn't report.
+    name: ${{ github.event_name == 'merge_group' && 'rust-v2 on Linux and Windows' || 'rust-v2' }}
     needs: [changes, rust, install, audit]
-    if: >-
-      always() && !(needs.changes.result == 'success' && (needs.changes.outputs.engine == 'false' ||
-      (needs.changes.outputs.engine == 'true' && needs.rust.result == 'success' &&
-      needs.install.result == 'success' && needs.audit.result == 'success')))
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    if: always()
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
     defaults:
       run:
@@ -534,3 +532,56 @@ jobs:
 
           echo "::error::rust-v2 gate failed: engine changes require rust (got ${RUST_RESULT}), install (got ${INSTALL_RESULT}) and audit (got ${AUDIT_RESULT}) to succeed."
           exit 1
+
+  # A Mac takes most of an hour to come, so it's asked for at once. It tests whichever build needs it by then: rust-v2-macos.yml.
+  ask:
+    name: rust-v2, ask for a Mac
+    if: github.event_name == 'merge_group'
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    # A build doesn't fail because this couldn't ask. The next one asks too, and rust-v2-macos.yml looks every 15 minutes.
+    continue-on-error: true
+    permissions:
+      contents: read
+      checks: write
+      actions: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          filter: blob:none
+          sparse-checkout: engine/tools
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ASK_FROM: main
+        run: python3 engine/tools/queue_macos.py ask
+
+  # Says `rust-v2` for this build when a Mac has passed the same engine already, or when it failed above. Otherwise the Mac
+  # that passes it says so, whichever build asked for that Mac.
+  whole:
+    name: rust-v2, both halves
+    needs: gate
+    if: ${{ always() && github.event_name == 'merge_group' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          filter: blob:none
+          sparse-checkout: engine/tools
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.event.merge_group.head_sha }}
+        run: python3 engine/tools/queue_macos.py settle --commit "$COMMIT"

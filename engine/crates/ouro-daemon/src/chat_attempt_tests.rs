@@ -173,7 +173,9 @@ fn an_unhedged_empty_chat_keeps_the_existing_empty_response_recovery() {
                 .send(Some(ModelEvent::Stop(StopReason::EndTurn)))
                 .unwrap();
         }
-        events.send(None).unwrap();
+        // After Stop the turn may close the stream before this end arrives.
+        let ended = events.send(None);
+        assert!(ended.is_ok() || ending == "stop");
         let report = outcome.recv_timeout(WATCHDOG).unwrap().unwrap();
         assert_eq!(report.status, "completed");
         assert_eq!(report.text, "one answer");

@@ -53,7 +53,7 @@ def landed(builds):
         near = [i for i in range(good + 1, min(good + LANDS, len(builds) - 1) + 1) if builds[i]["passed_at"] and not builds[i]["out"]]
         if near:
             good = near[-1]
-        elif good + 1 < len(builds) and builds[good + 1]["same"]:
+        elif good + 1 < len(builds) and builds[good + 1]["same"] and not builds[good + 1]["out"]:
             good += 1
         else:
             return good
@@ -70,15 +70,29 @@ def blamed(builds):
 def choose(builds):
     """The place of the build to test, or None. builds, main first and then the queue from its front: `same` (as the one ahead,
     for the Mac), `passed_at` (when, or ""), `mac_passed_at` (when a Mac last passed it), `failed` (how often), `failed_at` and
-    `failed_last` (when), `failed_lately`, `going` (a Mac has it) and `out` (another system failed it).
+    `failed_last` (when), `failed_lately`, `going` (a Mac has it) and `out` (it can't land, because another required check failed).
 
     After a failure it looks for the change that did it, halfway between what can land and the failure. It tries a failure
-    twice, then the build ahead of it, and then the failure once more, before it blames anybody."""
+    twice, then the build ahead of it, and then the failure once more, before it blames anybody. One that's `out` is blamed too:
+    everything behind it has the same fault.
+
+    Builds with the same engine need one pass between them. The first is tested, or where that one is `out`, one behind it that
+    can land."""
     good = landed(builds)
-    after = [i for i in range(good + 1, len(builds)) if not builds[i]["same"]]
-    bad = next((i for i in after if builds[i]["failed"] and not (builds[i]["passed_at"] or builds[i]["out"])), None)
+    engines = [[0]]
+    for i in range(1, len(builds)):
+        engines[-1].append(i) if builds[i]["same"] else engines.append([i])
+    left = [e for e in engines[1:] if e[-1] > good and not any(builds[i]["passed_at"] for i in e)]
+    stands_for = {}
+    for e in left:
+        if can := [i for i in e if i > good and not builds[i]["out"]]:
+            near = [i for i in can if i <= good + LANDS]
+            stands_for[e[0] if e[0] in can else near[-1] if near else can[0]] = e
+    bad = next((i for e in left for i in e if i > good and builds[i]["failed"]), None)
     if bad is not None and bad <= good + LANDS:
-        between = [i for i in after if i < bad and not (builds[i]["passed_at"] or builds[i]["out"])]
+        passed = max(i for i in range(bad) if not i or builds[i]["mac_passed_at"])
+        # First those that can land, and then the ones that can't, which may hold the fault as well.
+        between = [i for i in stands_for if i < bad] or [e[0] for e in left if passed < e[0] < bad]
         if between:
             tries = [between[(len(between) - 1) // 2], *between]
         elif builds[bad]["failed"] < 2 or builds[bad - 1]["mac_passed_at"] > builds[bad]["failed_last"]:
@@ -90,10 +104,10 @@ def choose(builds):
     # The last build in reach that brings a change of its own. Where a Mac has one already, the next five after it.
     from_here = good
     while from_here < len(builds) - 1:
-        reach = [i for i in after if from_here < i <= from_here + LANDS]
-        if going := [i for i in reach if builds[i]["going"]]:
+        reach = [i for i in stands_for if from_here < i <= from_here + LANDS]
+        if going := [i for i in reach if any(builds[k]["going"] for k in stands_for[i])]:
             from_here = going[-1]
-        elif can := [i for i in reach if not (builds[i]["out"] or builds[i]["passed_at"] or builds[i]["failed"])]:
+        elif can := [i for i in reach if not any(builds[k]["failed"] for k in stands_for[i])]:
             return can[-1]
         else:
             from_here += LANDS
@@ -139,18 +153,18 @@ def checks(commit):
     return {half: [c for _, c in sorted(of.items())] for half, of in found.items()}
 
 
-QUEUE = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{target{oid ... on Commit{oid %s}}} mergeQueue{entries(first:20){nodes{position headCommit{oid %s} pullRequest{number}}}}}}"
+QUEUE = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{target{oid ... on Commit{oid %s}}} mergeQueue{entries(first:20){nodes{position state headCommit{oid %s} pullRequest{number}}}}}}"
 
 
 def commits(just_places=False):
-    """main's commit and then each queued build's, front first, as {oid, number, mac, others, whole}, each with its checks, oldest first."""
+    """main's commit and then each queued build's, front first, as {commit, number, state, mac, others, whole}, each with its checks, oldest first."""
     owner, name = os.environ["GITHUB_REPOSITORY"].split("/")
     asked = "" if just_places else checks_query()
     found = api("graphql", "-f", f"query={QUEUE % (asked, asked)}", "-f", f"owner={owner}", "-f", f"name={name}")["data"]["repository"]
     entries = sorted((found["mergeQueue"] or {"entries": {"nodes": []}})["entries"]["nodes"], key=lambda e: e["position"])
     out = []
-    for number, commit in [(0, found["defaultBranchRef"]["target"]), *((e["pullRequest"]["number"], e["headCommit"]) for e in entries if e["headCommit"])]:
-        out.append({"number": number, "commit": commit["oid"], **checks(commit)})
+    for number, state, commit in [(0, "", found["defaultBranchRef"]["target"]), *((e["pullRequest"]["number"], e["state"], e["headCommit"]) for e in entries if e["headCommit"])]:
+        out.append({"number": number, "state": state, "commit": commit["oid"], **checks(commit)})
     return out
 
 
@@ -175,6 +189,12 @@ def fetch(*oids):
             time.sleep(pause)
 
 
+def cant_land(b):
+    """Whether another required check failed on this build. GitHub says only that it can't land, and it says so too when the newest
+    `rust-v2` is a failure. That one is this tool's own word, so it's left out here."""
+    return b["state"] == "UNMERGEABLE" and not any(c["conclusion"] == "FAILURE" for c in b["whole"][-1:])
+
+
 def read():
     builds, lately = commits(), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 30 * 60))
     fetch(*(b["commit"] for b in builds))
@@ -187,7 +207,7 @@ def read():
         last = max(failures, default="")
         b.update(passed_at=max(good), mac_passed_at=good[0], failed=len(failures), failed_at=min(failures, default=""), failed_last=last, failed_lately=last > lately,
                  going=any(c["status"] != "COMPLETED" and alive(c) for c in b["mac"]),
-                 out=any(c["conclusion"] not in (None, "SUCCESS") for c in b["others"][-1:]))
+                 out=any(c["conclusion"] not in (None, "SUCCESS") for c in b["others"][-1:]) or cant_land(b))
     return builds
 
 
@@ -322,7 +342,8 @@ def work(minutes, command):
             post(b["commit"], MAC, "completed", "success", "Passed", check=check, job=job)
         else:
             # Neutral, because it can be another build's fault, or chance. `reconcile` names the one that's to blame.
-            what = "\n".join(f"- `{t}`" for t in failed_tests(open(log, errors="replace").read()))
+            with open(log, errors="replace") as said:
+                what = "\n".join(f"- `{t}`" for t in failed_tests(said.read()))
             post(b["commit"], MAC, "completed", "neutral", "Failed, cause not known yet", what, check=check, job=job)
 
 
