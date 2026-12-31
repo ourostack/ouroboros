@@ -433,6 +433,27 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
     expect(call.journal.get("realtime-CAone-item-1")).toMatchObject({ spoke: false })
   })
 
+  it("gives the agent the product's note with a tool's result, and with its failure", async () => {
+    const call = await realtimeCall()
+    vi.spyOn(tools, "rejectionWithoutApprover").mockResolvedValue(null)
+    const heard = () => call.openai.received.filter((event) => event.type === "conversation.item.create")
+      .map((event) => (event.item as { output?: string }).output).filter((output) => output !== undefined)
+    const exec = vi.spyOn(tools, "execTool")
+    const ask = (id: string) => {
+      call.openai.send({ type: "response.created", response: { id: `resp-${id}` } })
+      call.openai.send({ type: "response.function_call_arguments.done", response_id: `resp-${id}`, call_id: `call-${id}`, name: "read_file", arguments: JSON.stringify({ path: "notes.md" }) })
+    }
+    await call.callerSays("item-1")
+    exec.mockImplementationOnce(async (_name, _args, ctx) => { ctx?.attachResultNote?.("The release owns it."); return "saved" })
+    ask("one")
+    await waitForVoice(() => expect(heard()).toHaveLength(1))
+    exec.mockImplementationOnce(async (_name, _args, ctx) => { ctx?.attachResultNote?.("The release owns it."); throw new Error("exit 1") })
+    ask("two")
+    await waitForVoice(() => expect(heard()).toHaveLength(2))
+    expect(heard()[0]).toBe("saved\n\nThe release owns it.")
+    expect(heard()[1]).toContain("exit 1\n\nThe release owns it.")
+  })
+
   it("records what the caller said as silent when the call hung up by choice without a spoken reply", async () => {
     const call = await realtimeCall()
     vi.spyOn(tools, "rejectionWithoutApprover").mockResolvedValue(null)
