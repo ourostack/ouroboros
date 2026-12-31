@@ -41,20 +41,17 @@ struct Orphan {
 }
 
 impl Group {
-    fn include(&mut self, id: &str, work: &MachineWork) {
+    fn include(&mut self, work: &MachineWork) {
         for watch in &work.watches {
-            let paused = watch.task.status == TASK_PAUSED;
-            // The task list goes on showing these after the expiry when it can't say whose they are.
-            let stays = id == UNKNOWN_MACHINE && (paused || watch.monitor.wake.is_some());
             self.watches.insert(
                 watch.task.id.clone(),
                 Orphan {
                     what: watch.task.prompt.clone(),
-                    paused,
+                    paused: watch.task.status == TASK_PAUSED,
                     turns: watch.turns.iter().cloned().collect(),
                     restart: monitors::restart(&watch.task, &watch.monitor),
                     remote_only: false,
-                    expires_at_ms: (!stays).then_some(watch.monitor.expires_at_ms),
+                    expires_at_ms: Some(watch.monitor.expires_at_ms),
                 },
             );
         }
@@ -85,7 +82,7 @@ fn groups(
     let local = store.machine_work()?;
     for (id, work) in &local {
         if Some(id) != here.as_ref() {
-            groups.entry(id.clone()).or_default().include(id, work);
+            groups.entry(id.clone()).or_default().include(work);
         }
     }
     let losses = store.machine_losses()?;
