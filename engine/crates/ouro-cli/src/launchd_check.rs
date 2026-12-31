@@ -139,7 +139,10 @@ fn killed_by_macos(
     dirs: &[PathBuf],
     since: i64,
 ) -> Option<String> {
-    let ours: Vec<&str> = ouro_core::build::release_binaries().collect();
+    // The main program may be installed as `ouro` too.
+    let ours: Vec<&str> = ouro_core::build::release_binaries()
+        .chain(["ouro"])
+        .collect();
     let files = dirs.iter().filter_map(|d| std::fs::read_dir(d).ok());
     let mut kills: Vec<_> = files
         .flatten()
@@ -585,11 +588,14 @@ mod tests {
         write(here, &kill("ouro-v2", job, daemon));
         let job = "bot.ouro.v2.ada.restart.7";
         write(
-            dir.path().join("ouro-v2-restart.ips"),
-            &kill("ouro-v2", job, teams),
+            dir.path().join("ouro-restart.ips"),
+            &kill("ouro", job, teams),
         );
         let says = says().unwrap();
-        assert!(says.contains("killed ouro-v2, sense-teams since"), "{says}");
+        assert!(
+            says.contains("killed ouro, ouro-v2, sense-teams since"),
+            "{says}"
+        );
         assert!(
             says.contains("(3 times, last at 2026-12-23 10:20)"),
             "{says}"
