@@ -285,27 +285,34 @@ pub fn hide_link_keys(text: &str) -> String {
             false => shown.to_string(),
         };
     }
-    let mut read = Unescaped::new(text);
-    hide_in_links(&mut read);
-    if read.escapes.is_empty() {
-        return read.text;
-    }
-    // An escape also parts what would read as one link without it, so read the text as it is too.
-    let mut read = Unescaped {
-        text: read.written(),
-        escapes: Vec::new(),
+    // An escape can also part what would read as one link without it, so the text is read both ways
+    // and what either hides is hidden.
+    let read = Reading::without_escapes(text);
+    let mut keys = match read.parts.is_empty() {
+        true => Vec::new(),
+        false => keys_of(read),
     };
-    hide_in_links(&mut read);
-    read.text
+    keys.extend(keys_of(Reading::as_written(text)));
+    keys.sort_by_key(|key| (key.start, key.end));
+    let mut shown = String::with_capacity(text.len());
+    let mut at = 0;
+    for key in keys {
+        if key.start >= at {
+            shown.push_str(&text[at..key.start]);
+            shown.push_str(LINK_KEY);
+        }
+        at = at.max(key.end);
+    }
+    shown + &text[at..]
 }
 
-/// Hides the keys of the links in `read`.
-fn hide_in_links(read: &mut Unescaped<'_>) {
+/// Where the text of `read`, as it was written, has the keys of its links.
+fn keys_of(mut read: Reading) -> Vec<Range<usize>> {
     let (Some(link), Some(after), Some(inside)) = (&*LINK, &*AFTER_QUERY, &*LINK_INSIDE) else {
-        return;
+        return Vec::new();
     };
     let (Some(slash), Some(slash_inside)) = (&*SLASH, &*SLASH_INSIDE) else {
-        return;
+        return Vec::new();
     };
     // Which group of a link is its path, and what parts it.
     for (links, path, slash) in [
@@ -335,6 +342,8 @@ fn hide_in_links(read: &mut Unescaped<'_>) {
         }
         read.hide(&keys);
     }
+    let keys = read.parts.into_iter().filter(|part| part.key);
+    keys.map(|part| part.written).collect()
 }
 
 /// A character as text inside other text can write it, however many times it was escaped: `\/`,
@@ -342,16 +351,31 @@ fn hide_in_links(read: &mut Unescaped<'_>) {
 static ESCAPE: LazyLock<Option<Regex>> =
     LazyLock::new(|| pattern(r"\\+(?:([/nrt])|u([0-9a-fA-F]{4}))"));
 
-/// Text read without its escapes, which knows how each was written.
-struct Unescaped<'a> {
+/// A text as it is read, and where each part of it that was written another way came from.
+struct Reading {
     text: String,
-    /// Where in `text` each character that was escaped is, and how it was written.
-    escapes: Vec<(usize, &'a str)>,
+    parts: Vec<Part>,
 }
 
-impl<'a> Unescaped<'a> {
-    fn new(written: &'a str) -> Self {
-        let (mut text, mut escapes) = (String::with_capacity(written.len()), Vec::new());
+/// An escaped character, or a key that [`LINK_KEY`] stands for.
+struct Part {
+    /// Where it is in the text as it is read.
+    read: Range<usize>,
+    /// Where it is in the text as it was written.
+    written: Range<usize>,
+    key: bool,
+}
+
+impl Reading {
+    fn as_written(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            parts: Vec::new(),
+        }
+    }
+
+    fn without_escapes(written: &str) -> Self {
+        let (mut text, mut parts) = (String::with_capacity(written.len()), Vec::new());
         let mut at = 0;
         let found = ESCAPE
             .iter()
@@ -371,12 +395,29 @@ impl<'a> Unescaped<'a> {
                 _ => '/',
             };
             text.push_str(&written[at..all.start()]);
-            escapes.push((text.len(), all.as_str()));
+            let start = text.len();
             text.push(c);
+            parts.push(Part {
+                read: start..text.len(),
+                written: all.range(),
+                key: false,
+            });
             at = all.end();
         }
         text.push_str(&written[at..]);
-        Self { text, escapes }
+        Self { text, parts }
+    }
+
+    /// Where `at` in the text as it is read is in the text as it was written.
+    fn written_at(&self, at: usize) -> usize {
+        let before = self.parts.partition_point(|part| part.read.end <= at);
+        if let Some(inside) = self.parts.get(before).filter(|part| part.read.start < at) {
+            return inside.written.end;
+        }
+        match self.parts[..before].last() {
+            Some(last) => last.written.end + at - last.read.end,
+            None => at,
+        }
     }
 
     /// Puts [`LINK_KEY`] in place of each of `keys`, which are in order and apart.
@@ -384,47 +425,47 @@ impl<'a> Unescaped<'a> {
         if keys.is_empty() {
             return;
         }
-        let (mut text, mut escapes) = (String::with_capacity(self.text.len()), Vec::new());
-        let mut left = self.escapes.iter().copied().peekable();
+        let written = keys.iter().map(|key| Part {
+            read: key.clone(),
+            written: self.written_at(key.start)..self.written_at(key.end),
+            key: true,
+        });
+        let new: Vec<Part> = written.collect();
+        let mut text = String::with_capacity(self.text.len());
+        let mut parts = Vec::with_capacity(self.parts.len() + new.len());
+        let mut left = std::mem::take(&mut self.parts).into_iter().peekable();
         let mut at = 0;
-        let end = self.text.len();
-        for key in keys.iter().cloned().chain(std::iter::once(end..end)) {
-            while let Some((place, written)) = left.next_if(|(place, _)| *place < key.start) {
-                escapes.push((text.len() + place - at, written));
+        for mut key in new {
+            while let Some(mut part) = left.next_if(|part| part.read.start < key.read.start) {
+                let start = text.len() + part.read.start - at;
+                part.read = start..start + part.read.len();
+                parts.push(part);
             }
-            while left.next_if(|(place, _)| *place < key.end).is_some() {}
-            text.push_str(&self.text[at..key.start]);
-            if !key.is_empty() {
-                text.push_str(LINK_KEY);
-            }
-            at = key.end;
+            while left
+                .next_if(|part| part.read.start < key.read.end)
+                .is_some()
+            {}
+            text.push_str(&self.text[at..key.read.start]);
+            at = key.read.end;
+            let start = text.len();
+            text.push_str(LINK_KEY);
+            key.read = start..text.len();
+            parts.push(key);
         }
-        (self.text, self.escapes) = (text, escapes);
-    }
-
-    /// The text with its escapes as they were.
-    fn written(&self) -> String {
-        let mut written = String::with_capacity(self.text.len());
-        let mut at = 0;
-        for (place, escape) in &self.escapes {
-            written.push_str(&self.text[at..*place]);
-            written.push_str(escape);
-            at = place + self.text[*place..].chars().next().map_or(0, char::len_utf8);
+        for mut part in left {
+            let start = text.len() + part.read.start - at;
+            part.read = start..start + part.read.len();
+            parts.push(part);
         }
-        written.push_str(&self.text[at..]);
-        written
+        text.push_str(&self.text[at..]);
+        (self.text, self.parts) = (text, parts);
     }
 
     /// Where the last link that has a scheme starts in the text as it was written.
     fn last_link(&self) -> Option<usize> {
         let before = &self.text[..self.text.rfind("://")?];
         let link = before.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-        let escapes = self.escapes.iter().take_while(|(at, _)| *at < link.len());
-        let added = escapes.map(|(at, written)| {
-            let read = self.text[*at..].chars().next().map_or(0, char::len_utf8);
-            written.len() - read
-        });
-        Some(link.len() + added.sum::<usize>())
+        Some(self.written_at(link.len()))
     }
 }
 
@@ -454,7 +495,7 @@ pub fn cut_before_key(text: &str, chars: usize) -> &str {
     let same = same.map(|(c, _)| c.len_utf8()).sum::<usize>();
     let left = kept.strip_suffix(&shown[same..]).map_or(0, str::len);
     // Links joined by commas read as one, so what follows the cut can change how earlier ones read.
-    let link = Unescaped::new(kept).last_link().unwrap_or(0);
+    let link = Reading::without_escapes(kept).last_link().unwrap_or(0);
     let left = left.max(link);
     &text[..at + left]
 }
@@ -1017,6 +1058,44 @@ mod link_key_tests {
                             assert_eq!(shown, format!("{first}{sign}{link}{LINK_KEY}"));
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Without its escapes, the first link's key runs on into the second link.
+    #[test]
+    fn a_key_hidden_in_one_link_never_shows_the_next_ones() {
+        for first in [
+            format!("https://gitlab.com/cb#state={KEY}%3D"),
+            format!("https://github.com/o/r/pull/5#{KEY}"),
+            format!("https://ci.example/commit/{KEY}"),
+            format!("https://ci.example/commit/{KEY}%20"),
+        ] {
+            for sign in [
+                r"\u0026u=",
+                r"\u003D",
+                r"\\u002B",
+                r"\u002D",
+                r"\\u3001",
+                r"\u2014",
+            ] {
+                for link in [
+                    "https://plans.example/s/",
+                    "plans.example/s/",
+                    "https://paste.example/raw/",
+                ] {
+                    let text = format!("{first}{sign}{link}{HEX_KEY}");
+                    for cut in (0..text.len()).step_by(7).chain([text.len()]) {
+                        let shown = hide_link_keys(&format!("{}…", cut_before_key(&text, cut)));
+                        for key in [KEY, HEX_KEY] {
+                            assert!(!shown.contains(&key[..6]), "{cut}: {shown}");
+                        }
+                    }
+                    let shown = hide_link_keys(&text);
+                    let place = link.split_once("example").unwrap().1;
+                    assert!(shown.ends_with(&format!("{place}{LINK_KEY}")), "{shown}");
+                    assert_eq!(hide_link_keys(&shown), shown);
                 }
             }
         }
