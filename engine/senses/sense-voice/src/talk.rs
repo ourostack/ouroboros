@@ -91,7 +91,7 @@ fn tools() -> Value {
     json!([
         tool(
             "ask",
-            "Ask the person you work for, or have something looked up. Takes a few seconds. Say \"One moment, let me check.\" first, so they aren't left in silence.",
+            "Put a question to whoever you work for, or have something looked up. Takes a few seconds. Say \"One moment, let me check.\" first, so they aren't left in silence.",
             json!({"question": {"type": "string"}})
         ),
         tool(
