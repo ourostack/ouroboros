@@ -25,6 +25,11 @@ const LIMIT: Duration = Duration::from_secs(30);
 
 /// `Hi, this is <Name>.` for the agent `agent_id`.
 pub fn greeting(agent_id: &str) -> String {
+    format!("Hi, this is {}.", name_of(agent_id))
+}
+
+/// What the agent `agent_id` calls itself on the phone.
+pub(crate) fn name_of(agent_id: &str) -> String {
     let name: Vec<String> = agent_id
         .split(['-', '_', ' '])
         .filter(|word| !word.is_empty())
@@ -34,7 +39,7 @@ pub fn greeting(agent_id: &str) -> String {
             first.chain(letters).collect()
         })
         .collect();
-    format!("Hi, this is {}.", name.join(" "))
+    name.join(" ")
 }
 
 /// Someone the agent called, and why.
@@ -158,6 +163,14 @@ impl Opening {
         self.talking.as_deref()
     }
 
+    /// Whether they heard it, once it is over.
+    pub fn is_over(&self) -> Option<bool> {
+        match self.state {
+            State::Over { said, .. } => Some(said),
+            State::Waiting(_) | State::Playing(_) => None,
+        }
+    }
+
     pub fn due(&mut self) -> Option<Due> {
         match self.state {
             State::Waiting(Some(at)) if at <= Instant::now() => {
@@ -218,7 +231,7 @@ impl Opening {
             (true, _) => " They've hung up, so nobody hears a reply.",
             (_, false) => " Speak now: say who you are and why.",
             _ if self.unclear => {
-                " They answered, but it couldn't be made out: ask them to say it again."
+                " They answered, but it couldn't be made out. What to say to that is up to you."
             }
             _ if self.answer.is_empty() => " They've said nothing since.",
             _ => " Go on from what they say.",

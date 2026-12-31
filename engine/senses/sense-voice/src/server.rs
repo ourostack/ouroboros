@@ -8,7 +8,7 @@ use crate::twilio::{
     admit_incoming_call, is_outbound, parse_form_urlencoded, stream_failure_twiml,
     verify_twilio_signature,
 };
-use crate::{TRANSPORT_PSTN, VoiceConfig, capabilities};
+use crate::{TRANSPORT_PSTN, VoiceConfig};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{HealthStatus, SenseClient, now_ms, random_token_hex};
 use ouro_voice_sense::auth::PendingCallRegistry;
@@ -182,7 +182,7 @@ fn route(req: &HttpRequest, st: &ServerState) -> HttpResponse {
 /// healthy host connection; otherwise 503.
 fn health(st: &ServerState) -> (u16, Value) {
     let actuator = st.handler.media_actuator();
-    let caps = capabilities(actuator.is_some());
+    let caps = st.handler.capabilities();
     let (status, detail) = if actuator.is_some() {
         st.client.health()
     } else {

@@ -7,7 +7,7 @@
 //!   notification.
 //! - Every `response.create` flows through `gate_response_create`; post-hangup or caller-floor
 //!   attempts are suppressed or delayed deterministically.
-//! - `transcription.failed` events are handled cleanly without dead-airing or hanging the call.
+//! - A `transcription.failed` frees the floor as a transcript does, so the agent can answer it.
 //! - `request_hangup` triggers immediate deterministic teardown (no 7.5 s fallback wait).
 
 use ouro_sense_sdk::BargeIn;
@@ -92,17 +92,6 @@ pub struct BargeInCancel {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum TranscriptionFailureOutcome {
-    /// Recoverable miss: keep the call alive and prompt the caller politely to repeat.
-    Recover {
-        consecutive_failures: u32,
-        recovery_prompt: &'static str,
-    },
-    /// Call already in terminal/hangup state: ignore silently.
-    IgnoredTerminal,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct HangupTeardown {
     /// Any in-flight response that must be cancelled immediately upon hangup.
     pub cancel_frame: Option<Value>,
@@ -136,7 +125,7 @@ pub fn mulaw_to_pcm16(byte: u8) -> i16 {
 }
 
 /// Deterministic single-call floor controller governing turn-taking, barge-in cancellation,
-/// transcription failure recovery, and immediate hangup teardown.
+/// and immediate hangup teardown.
 #[derive(Debug, Clone)]
 pub struct VoiceFloorController {
     call_id: String,
@@ -150,7 +139,6 @@ pub struct VoiceFloorController {
     pending_response_id: Option<String>,
     /// What the caller is saying, from when they start until it is transcribed.
     caller_item: Option<String>,
-    consecutive_transcription_failures: u32,
     speech_starts: u64,
 }
 
@@ -167,7 +155,6 @@ impl VoiceFloorController {
             active_response_id: None,
             pending_response_id: None,
             caller_item: None,
-            consecutive_transcription_failures: 0,
             speech_starts: 0,
         }
     }
@@ -313,14 +300,9 @@ impl VoiceFloorController {
         realtime_response_cancel_frame(target.as_deref())
     }
 
+    /// What the caller said as `item_id` was transcribed, or can't be. Frees the floor if it was the
+    /// last thing: an earlier one can be transcribed while they are already on their next sentence.
     pub fn on_caller_transcript_final(&mut self, item_id: &str) {
-        self.consecutive_transcription_failures = 0;
-        self.caller_item_over(item_id);
-    }
-
-    /// Frees the floor once what the caller said last is dealt with. An earlier item can be
-    /// transcribed while they are already on their next sentence.
-    fn caller_item_over(&mut self, item_id: &str) {
         if self.caller_item.as_deref() == Some(item_id) {
             self.on_caller_unheard();
         }
@@ -331,26 +313,6 @@ impl VoiceFloorController {
         if self.caller_item.take().is_some() && !self.is_terminal() {
             self.owner = VoiceFloorOwner::None;
             self.phase = VoiceFloorPhase::Listening;
-        }
-    }
-
-    /// Handles OpenAI Realtime `conversation.item.input_audio_transcription.failed` events so
-    /// the call recovers gracefully instead of hanging in silence.
-    pub fn on_transcription_failed(&mut self, item_id: &str) -> TranscriptionFailureOutcome {
-        if self.is_terminal() {
-            return TranscriptionFailureOutcome::IgnoredTerminal;
-        }
-        self.consecutive_transcription_failures =
-            self.consecutive_transcription_failures.saturating_add(1);
-        self.caller_item_over(item_id);
-        let recovery_prompt = if self.consecutive_transcription_failures >= 3 {
-            "I'm still having trouble hearing you clearly on this line. Could you repeat that slowly, or would you like me to transfer you?"
-        } else {
-            "Sorry, I didn't quite catch that — could you say it again?"
-        };
-        TranscriptionFailureOutcome::Recover {
-            consecutive_failures: self.consecutive_transcription_failures,
-            recovery_prompt,
         }
     }
 

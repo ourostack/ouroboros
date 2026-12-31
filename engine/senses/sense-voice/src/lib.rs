@@ -25,11 +25,12 @@ mod outbox;
 pub mod realtime;
 pub mod server;
 pub mod speech;
+mod talk;
 pub mod twilio;
 
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
-use ouro_sense_sdk::{Capabilities, ClientConfig, HealthStatus, SenseClient, now_ms};
+use ouro_sense_sdk::{ActionName, Capabilities, ClientConfig, HealthStatus, SenseClient, now_ms};
 use ouro_voice_sense::auth::PendingCallRegistry;
 use ouro_voice_sense::control::voice_action_capabilities;
 use ouro_voice_sense::reconnect::ReconnectConfig;
@@ -40,9 +41,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub use handler::{
-    ActiveCallState, CallControlSink, CallLeg, ModelEvents, NO_MEDIA_ACTUATOR, PromptDelivery,
-    ShutdownSignal, TranscriptionRecovery, UnconfiguredCallControl, VoiceHandler,
-    media_unavailable,
+    ActiveCallState, CallControlSink, CallLeg, ModelEvents, NO_MEDIA_ACTUATOR, ShutdownSignal,
+    UnconfiguredCallControl, VoiceHandler, media_unavailable,
 };
 pub use server::VoiceHttpServer;
 
@@ -72,6 +72,19 @@ pub fn capabilities(media_live: bool) -> Capabilities {
     }
 }
 
+/// [`capabilities`], with following a call when the model behind `control` may hold one by itself.
+pub(crate) fn capabilities_of(control: &dyn CallControlSink) -> Capabilities {
+    let mut can = capabilities(control.media_actuator().is_some());
+    if control.talks() {
+        can.actions.push(ActionName::VoiceFollow.as_str().into());
+    }
+    can
+}
+
+/// Twilio sends sound all through a call, so this long without any is unusual. Chosen by the agent
+/// on issue 5606 on 2026-12-31; a guess: long enough for a network to recover.
+const LINE_WAIT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone)]
 pub struct VoiceConfig {
     pub agent_id: String,
@@ -83,6 +96,9 @@ pub struct VoiceConfig {
     pub reconnect: ReconnectConfig,
     /// What a call to the agent is answered with, before any turn. Without it, a turn answers.
     pub greeting: Option<String>,
+    /// How long a call's stream can bring nothing before it is asked whether it is still there,
+    /// and then how long it has to answer.
+    pub line_wait: Duration,
 }
 
 impl VoiceConfig {
@@ -102,6 +118,7 @@ impl VoiceConfig {
             max_audio_bytes: 10 * 1024 * 1024,
             reconnect: ReconnectConfig::default(),
             greeting: None,
+            line_wait: LINE_WAIT,
         }
     }
 }
@@ -124,6 +141,7 @@ impl VoiceSense {
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<Self> {
         let media_live = control.media_actuator().is_some();
+        let can = capabilities_of(&*control);
         let pending = Arc::new(PendingCallRegistry::new(512));
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(VoiceHandler::new(
@@ -134,11 +152,12 @@ impl VoiceSense {
             Arc::clone(&shutdown),
         ));
         let client = Arc::new(SenseClient::start(
-            ClientConfig::new(SENSE_ID, sense_token, capabilities(media_live)),
+            ClientConfig::new(SENSE_ID, sense_token, can),
             host,
             Arc::clone(&handler) as Arc<dyn ouro_sense_sdk::SenseHandler>,
             Arc::clone(&telemetry),
         ));
+        handler.belongs_to(&cfg.agent_id);
         if let Some(greeting) = &cfg.greeting {
             handler.get_ready(greeting);
         }
