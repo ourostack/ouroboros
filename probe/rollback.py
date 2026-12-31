@@ -139,13 +139,27 @@ def sends():
 
 
 def notice_turns():
-    return db("SELECT i.idempotency_key k, t.status FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key=i.idempotency_key "
+    return db("SELECT i.idempotency_key k, t.status, t.attempts FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key=i.idempotency_key "
               "WHERE i.idempotency_key LIKE '%peer-undelivered-%'")
 
 
 def notices():
     return db("SELECT id, json_extract(body,'$.status') status, json_extract(body,'$.enabled') enabled, json_extract(body,'$.last_run_ms') ran, "
-              "json_extract(body,'$.next_run_ms') due FROM scheduled_tasks WHERE id LIKE 'peer-undelivered-%'")
+              "json_extract(body,'$.next_run_ms') due, json_extract(body,'$.prompt') prompt FROM scheduled_tasks WHERE id LIKE 'peer-undelivered-%'")
+
+
+def told_once(outcome):
+    turns, told = notice_turns(), notices()
+    assert [t["attempts"] for t in turns] == [1], f"the notice ran other than once: {turns}"
+    assert len(told) == 1, told
+    for part in (outcome, json.dumps("hello from the message that waits"), "You sent it from session `desk`."):
+        assert part in told[0]["prompt"], f"{part!r} is not in {told[0]['prompt']!r}"
+
+
+def nothing_after(due):
+    # A second for a try that left just before the deadline.
+    late = [round(at - due, 1) for at, _ in PEER.posts if at > due + 1]
+    assert not late, f"sent again after the deadline: {late}"
 
 
 def until(what, seconds, look):
@@ -200,6 +214,8 @@ try:
         assert "queued" in json.dumps(said), said
         until("the peer has refused it twice", 90, lambda: len(PEER.posts) >= 2)
         due = notices()[0]["due"] / 1000
+        old = PEER.posts[0][1]
+        assert {k for _, k in PEER.posts} == {old}, PEER.posts
         if CASE != "gives-up":
             a.down()
             sent = len(PEER.posts)
@@ -225,7 +241,8 @@ try:
         until("the agent is told privately, once", left + 240, lambda: any(t["status"] == "completed" for t in notice_turns()))
         time.sleep(90)
         state("after the deadline")
-        assert len(notice_turns()) == 1, notice_turns()
+        told_once("was not delivered")
+        nothing_after(due)
         if CASE != "gives-up":
             assert len(PEER.posts) == sent and not PEER.took, "it was sent again without a refusal"
         if CASE == "rollback":
@@ -234,19 +251,25 @@ try:
             time.sleep(120)
             state("back on the new build")
             assert len(PEER.posts) == sent and not PEER.took, "it was sent again on return"
-            assert len(notice_turns()) == 1
+            told_once("was not delivered")
+            nothing_after(due)
         # The chat is still usable afterwards.
         PEER.busy = False
         before = sum(PEER.took.values())
         a.tool("a new message after all that")
         until("a new message still goes out", 60, lambda: sum(PEER.took.values()) == before + 1)
+        time.sleep(90)
         state("end")
+        assert PEER.posts[-1][1] != old and old not in PEER.took, "the first message arrived after its deadline"
+        assert sorted(PEER.took.values()) == [1], PEER.took
+        told_once("was not delivered")
     elif CASE == "upgrade":
         # The old release drops it as unknown. The new build must not send it on a guess.
         a.up(OLD)
         say(a.tool("hello from the old release"))
         sent = len(PEER.posts)
         state("old")
+        assert sent == 1 and not PEER.took, f"wanted one busy refusal before the update: {PEER.posts}"
         a.down()
         PEER.busy = False
         a.up(NEW)
