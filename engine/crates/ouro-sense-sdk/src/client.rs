@@ -222,6 +222,8 @@ struct State {
     reported: Option<(HealthStatus, Option<String>)>,
     credits: u32,
     inflight: u32,
+    /// Refusals in the current uninterrupted spell without a credit, not the lifetime counter.
+    busy: Option<(u64, u64)>,
     paused: bool,
     handshake: Option<HandshakeResult>,
 }
@@ -284,6 +286,7 @@ impl SenseClient {
                 reported: None,
                 credits: 0,
                 inflight: 0,
+                busy: None,
                 paused: false,
                 handshake: None,
             }),
@@ -351,6 +354,8 @@ impl SenseClient {
             let mut st = lock(&self.shared.state);
             let conn = st.conn.clone().ok_or(ClientError::NotConnected)?;
             if st.credits == 0 {
+                let (_, refused) = st.busy.get_or_insert_with(|| (now_ms(), 0));
+                *refused = refused.saturating_add(1);
                 self.shared.bump("backpressure");
                 self.shared.emit(
                     "backpressure",
@@ -361,6 +366,9 @@ impl SenseClient {
             }
             st.credits -= 1;
             st.inflight += 1;
+            if st.credits == 0 {
+                st.busy = Some((now_ms(), 0));
+            }
             conn
         };
         let outcome = request(
@@ -371,8 +379,15 @@ impl SenseClient {
         );
         {
             let mut st = lock(&self.shared.state);
-            st.credits += 1;
-            st.inflight = st.inflight.saturating_sub(1);
+            if st
+                .conn
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &conn))
+            {
+                st.credits += 1;
+                st.inflight = st.inflight.saturating_sub(1);
+                st.busy = None;
+            }
         }
         self.shared.bump("inbound_sent");
         let value = outcome?;
@@ -585,6 +600,7 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
         }
         st.credits = shared.config.max_inflight.min(result.limits.max_inflight);
         st.inflight = 0;
+        st.busy = None;
         was_paused = std::mem::replace(&mut st.paused, paused);
         st.conn = Some(Arc::clone(&conn));
         st.handshake = Some(result);
@@ -666,11 +682,16 @@ fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), i
         let addresses = shared.handler.addresses();
         let report = {
             let st = lock(&shared.state);
+            let mut counters = lock(&shared.counters).clone();
+            if let Some((since, refused)) = st.busy {
+                counters.insert("inbound_busy_since_ms".into(), since);
+                counters.insert("inbound_refused".into(), refused);
+            }
             HealthReport {
                 status: st.health,
                 detail: st.detail.clone(),
                 inflight: st.inflight,
-                counters: lock(&shared.counters).clone(),
+                counters,
                 cannot,
                 addresses,
                 commit: ouro_core::build::commit().into(),
