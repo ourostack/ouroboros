@@ -1851,27 +1851,38 @@ fn a_model_that_cannot_be_reached_ends_the_call_instead_of_leaving_dead_air() {
 #[test]
 fn a_caller_the_host_cannot_be_told_of_hears_so_and_the_agent_learns_they_rang() {
     let (_cloud, cloud_addr) = FakeCloud::start();
-    let telemetry = Arc::new(MemorySink::default());
-    let bridge = TwilioRealtimeBridge::new(bridge_config(cloud_addr), Arc::clone(&telemetry) as _);
     let audio = tempfile::tempdir().unwrap();
-    let cfg = VoiceConfig::new(
-        "assistant",
-        "127.0.0.1:0",
-        BASE_URL,
-        TWILIO_TOKEN,
-        audio.path().to_path_buf(),
-    );
-    let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
-    let doors = connector.share();
-    let control = Arc::new(bridge);
-    let sense =
-        VoiceSense::start(cfg, "tok-voice", Arc::new(connector), control, telemetry).unwrap();
-    assert!(sense.client().wait_connected(WAIT));
+    let start = || {
+        let telemetry = Arc::new(MemorySink::default());
+        let bridge =
+            TwilioRealtimeBridge::new(bridge_config(cloud_addr), Arc::clone(&telemetry) as _);
+        let folder = audio.path().to_path_buf();
+        let cfg = VoiceConfig::new("assistant", "127.0.0.1:0", BASE_URL, TWILIO_TOKEN, folder);
+        let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+        let doors = connector.share();
+        let sense = VoiceSense::start(
+            cfg,
+            "tok-voice",
+            Arc::new(connector),
+            Arc::new(bridge),
+            telemetry,
+        )
+        .unwrap();
+        assert!(sense.client().wait_connected(WAIT));
+        (sense, host, doors)
+    };
+    let (sense, host, doors) = start();
     let listen = sense.local_addr().unwrap();
+    let hang_up = |refusals| {
+        MockHost::refuse_next(&doors, refusals);
+        host.drop_connection();
+        assert!(wait_until(WAIT, || !sense
+            .client()
+            .wait_connected(Duration::ZERO)));
+    };
 
     // The host is back before anyone would give up: the call goes on.
-    MockHost::refuse_next(&doors, 1);
-    host.drop_connection();
+    hang_up(3);
     let mut caller = dial_in(listen, "CA-BLIP");
     assert_eq!(inbound_text(&host), "[call connected]");
     assert!(!caller.closed_within(Duration::from_secs(6)));
@@ -1879,8 +1890,7 @@ fn a_caller_the_host_cannot_be_told_of_hears_so_and_the_agent_learns_they_rang()
     assert!(caller.closed());
 
     // The host stays away: the line ends with a word of why.
-    MockHost::refuse_next(&doors, 1000);
-    host.drop_connection();
+    hang_up(1000);
     let mut caller = dial_in(listen, "CA-DOWN");
     assert!(caller.closed_within(Duration::from_secs(10)));
     let ended = [("CallSid", "CA-DOWN"), ("CallStatus", "in-progress")];
@@ -1891,15 +1901,20 @@ fn a_caller_the_host_cannot_be_told_of_hears_so_and_the_agent_learns_they_rang()
         "{twiml}"
     );
 
-    // Once the host is back, it hears of the call and how it ended.
-    MockHost::refuse_next(&doors, 0);
-    assert!(wait_until(Duration::from_secs(40), || host.is_connected()));
+    // An update starts the sense again along with the host, which then hears of the call and
+    // how it ended, once.
+    sense.stop();
+    let (sense, host, _doors) = start();
     assert_eq!(inbound_text(&host), "[call connected]");
     let told = inbound_text(&host);
     assert!(
         told.contains("Sorry, I can't talk right now.") && told.contains("the line ended"),
         "{told}"
     );
+    sense.stop();
+    let (sense, host, _doors) = start();
+    let again = host.recv_method(method::INBOUND, Duration::from_millis(500));
+    assert!(again.is_none(), "{again:?}");
     sense.stop();
 }
 

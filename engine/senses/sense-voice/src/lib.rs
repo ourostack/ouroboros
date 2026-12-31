@@ -135,6 +135,8 @@ impl VoiceSense {
             Arc::clone(&handler) as Arc<dyn ouro_sense_sdk::SenseHandler>,
             Arc::clone(&telemetry),
         ));
+        // `/audio/` serves nothing but audio, and only by signed link.
+        handler.resume(&client, cfg.audio_root_dir.join("unreached"));
         let server = VoiceHttpServer::start(
             cfg,
             Arc::clone(&pending),

@@ -23,6 +23,7 @@ use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager,
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -397,6 +398,11 @@ impl VoiceHandler {
     /// back is to be delivered.
     pub(crate) fn give_up(&self, call_id: &str) -> Option<InboundParams> {
         self.outbox.give_up(call_id)
+    }
+
+    /// Sends what an earlier run of the sense couldn't, and keeps what this one can't in `folder`.
+    pub(crate) fn resume(&self, client: &Arc<SenseClient>, folder: PathBuf) {
+        self.outbox.resume(client, folder);
     }
 
     /// Waits until everything given to [`Self::deliver`] was taken by the host or logged.

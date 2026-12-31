@@ -8,7 +8,9 @@ use ouro_sense_sdk::{
     ClientError, ContentBlock, InboundParams, ReconnectPolicy, SenseClient, now_ms,
 };
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// How long a call can wait for the host to take it before the caller is told the agent can't talk
@@ -17,11 +19,17 @@ use std::time::{Duration, Instant};
 /// much longer.
 const HOST_WAIT: Duration = Duration::from_secs(5);
 
+/// Starts the key of the message that says a caller was told the agent can't talk.
+const UNREACHED: &str = "voice:unreached:";
+
 pub(crate) struct Outbox {
     /// Words not yet sent, by call. A call is here exactly while a thread is sending for it.
     waiting: Mutex<HashMap<String, VecDeque<InboundParams>>>,
     /// The first message of each call the host hasn't taken, and when it was given to us.
     untaken: Mutex<HashMap<String, (Instant, InboundParams)>>,
+    /// Where a call that was given up on waits, because an update that keeps the host away starts
+    /// the sense again too.
+    folder: OnceLock<PathBuf>,
     /// Woken when a call has nothing left to send.
     settled: Condvar,
     telemetry: Arc<dyn TelemetrySink>,
@@ -33,6 +41,7 @@ impl Outbox {
         Self {
             waiting: Mutex::new(HashMap::new()),
             untaken: Mutex::new(HashMap::new()),
+            folder: OnceLock::new(),
             settled: Condvar::new(),
             telemetry,
             shutdown,
@@ -42,8 +51,13 @@ impl Outbox {
     pub(crate) fn send(self: &Arc<Self>, client: &Arc<SenseClient>, params: InboundParams) {
         let call_id = params.conversation_id.clone();
         if opens_call(&params) {
-            lock(&self.untaken).insert(call_id.clone(), (Instant::now(), params.clone()));
+            lock(&self.untaken).insert(call_id, (Instant::now(), params.clone()));
         }
+        self.queue(client, params);
+    }
+
+    fn queue(self: &Arc<Self>, client: &Arc<SenseClient>, params: InboundParams) {
+        let call_id = params.conversation_id.clone();
         let mut waiting = lock(&self.waiting);
         if let Some(queue) = waiting.get_mut(&call_id) {
             queue.push_back(params);
@@ -63,7 +77,8 @@ impl Outbox {
             return None;
         }
         let (_, mut told) = untaken.remove(call_id)?;
-        told.idempotency_key = format!("voice:unreached:{call_id}");
+        let first = told.clone();
+        told.idempotency_key = format!("{UNREACHED}{call_id}");
         told.sent_at = now_ms();
         if let Some(meta) = told.transport_meta.as_object_mut() {
             meta.remove("direction");
@@ -74,7 +89,44 @@ impl Outbox {
                  \"{CANT_TALK_LINE}\" and the line ended. Nobody hears a reply on it.]"
             ),
         }];
+        if let Some(file) = self.file(call_id)
+            && let Err(e) = save(&file, &[&first, &told])
+        {
+            self.log("unreached_not_saved", Level::Error, &told, &e.to_string());
+        }
         Some(told)
+    }
+
+    /// Sends what an earlier run of the sense couldn't, and keeps what this one can't in `folder`.
+    pub(crate) fn resume(self: &Arc<Self>, client: &Arc<SenseClient>, folder: PathBuf) {
+        let folder = self.folder.get_or_init(|| folder);
+        let saved = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        for file in saved {
+            let messages = std::fs::read(file.path()).ok();
+            let messages: Option<Vec<InboundParams>> =
+                messages.and_then(|m| serde_json::from_slice(&m).ok());
+            for message in messages.into_iter().flatten() {
+                self.queue(client, message);
+            }
+        }
+    }
+
+    fn file(&self, call_id: &str) -> Option<PathBuf> {
+        let mut name: String = call_id
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        name.push_str(".json");
+        Some(self.folder.get()?.join(name))
+    }
+
+    /// The host has answered for this message, so nothing is kept for its call.
+    fn settle(&self, params: &InboundParams) {
+        if params.idempotency_key.starts_with(UNREACHED)
+            && let Some(file) = self.file(&params.conversation_id)
+        {
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     /// Waits until nothing is left to send. After a shutdown, that is once it is all logged.
@@ -100,7 +152,7 @@ impl Outbox {
                 return;
             };
             if let Err(error) = self.send_until_taken(client, &params) {
-                self.log("inbound_refused", Level::Error, &params, &error);
+                self.log("inbound_refused", Level::Error, &params, &error.to_string());
             }
         }
     }
@@ -119,6 +171,7 @@ impl Outbox {
                     if opens_call(params) {
                         lock(&self.untaken).remove(&params.conversation_id);
                     }
+                    self.settle(params);
                     return Ok(());
                 }
                 Some(Err(error)) => error,
@@ -133,11 +186,18 @@ impl Outbox {
                 | ClientError::Timeout => true,
             };
             if !passing {
+                self.settle(params);
                 return Err(error);
             }
             if !told {
-                self.log("inbound_waiting", Level::Warn, params, &error);
+                self.log("inbound_waiting", Level::Warn, params, &error.to_string());
                 told = true;
+            }
+            // The caller hears nothing until the host is back.
+            if lock(&self.untaken).contains_key(&params.conversation_id)
+                && let Some(client) = client.upgrade()
+            {
+                client.connect_now();
             }
             if self.shutdown.wait(ReconnectPolicy::default().base) {
                 return Err(error);
@@ -145,14 +205,31 @@ impl Outbox {
         }
     }
 
-    fn log(&self, event: &'static str, level: Level, params: &InboundParams, error: &ClientError) {
+    fn log(&self, event: &'static str, level: Level, params: &InboundParams, error: &str) {
         self.telemetry.emit(
             TelemetryEvent::new("sense_voice", event, level, now_ms())
                 .attr("call_id", params.conversation_id.as_str())
                 .attr("transport", params.transport.as_str())
-                .attr("error", error.to_string()),
+                .attr("error", error),
         );
     }
+}
+
+/// Only the person who runs the agent can read it: it has a caller's number in it.
+fn save(file: &Path, messages: &[&InboundParams]) -> std::io::Result<()> {
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options
+        .open(file)?
+        .write_all(&serde_json::to_vec(messages)?)
 }
 
 /// Whether this is a call's first message, the only one that says which way the call went.
