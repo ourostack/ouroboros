@@ -61,6 +61,7 @@ use ouro_arc::{
     KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
     import_v1_arc, update_bundle_runtime_version,
 };
+use ouro_core::exec::Answering;
 use ouro_core::hooks::Hooks;
 use ouro_core::message::{PendingTrim, media_note};
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
@@ -456,6 +457,10 @@ pub struct TurnRequest {
     /// A handed-off job owes a result; only its scheduler binds this, not the job's model.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     expects_result: bool,
+    /// The message whose request the turn carries on, when `inbound_key` is only the approval of
+    /// it (see `ouro_sense_host::runner::TurnRequest::answers`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<String>,
 }
 
 impl TurnRequest {
@@ -483,6 +488,7 @@ impl TurnRequest {
             habit_origin: None,
             clean_context: false,
             expects_result: false,
+            answers: None,
         }
     }
 }
@@ -5264,7 +5270,8 @@ impl Daemon {
         req.transport = Some("subagent".into());
         // A sub-agent works on its parent's task; the parent's turn carries the board.
         let evidence = self.turn_evidence(&req);
-        let cfg = self.subagent_turn_config(&req, &model_name, &evidence);
+        let turn = self.lane_turn_config(&req, &model_name);
+        let cfg = self.subagent_turn_config(&req, &turn, &evidence);
         let allowed_tools: Vec<String> = shared
             .base_tools
             .descriptors()
@@ -6667,9 +6674,17 @@ impl Daemon {
 
     /// The config sub-agents start from. A sub-agent's first message is its task, with no
     /// evidence on it, so the turn's `evidence` goes in an uncached second system block. Its
-    /// conversation is new, so its instructions list every skill there is now.
-    fn subagent_turn_config(&self, req: &TurnRequest, model: &str, evidence: &str) -> TurnConfig {
-        let mut cfg = self.lane_turn_config(req, model);
+    /// conversation is new, so its instructions list every skill there is now. It counts its calls
+    /// together with `turn`, its parent's: the same call from both is meant twice.
+    fn subagent_turn_config(
+        &self,
+        req: &TurnRequest,
+        turn: &TurnConfig,
+        evidence: &str,
+    ) -> TurnConfig {
+        let mut cfg = self.lane_turn_config(req, &turn.model);
+        cfg.cause.clone_from(&turn.cause);
+        cfg.message.clone_from(&turn.message);
         let instructions = instructions_for(&self.instructions, cfg.trust);
         let now = with_skills(instructions, &self.extensions().skills);
         let mut input = self.prompt_input(&cfg);
@@ -7485,6 +7500,13 @@ impl Daemon {
         let child_model = child_model.filter(|_| !hands_off(req));
         let mut cfg = self.conversation_turn_config(req, model_name);
         preparation.next(Phase::Tools);
+        // A clean turn isn't told what the failed one before it did or was shown.
+        let answers = req.answers.as_deref().unwrap_or(key);
+        cfg.message = Some(Arc::new(if req.clean_context {
+            Answering::afresh(answers, hands::unanswered::fresh_key())
+        } else {
+            Answering::new(answers)
+        }));
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
@@ -7503,7 +7525,7 @@ impl Daemon {
                             ),
                             shared,
                             &hooks,
-                            self.subagent_turn_config(req, model_name, &evidence),
+                            self.subagent_turn_config(req, &cfg, &evidence),
                             child_model,
                         ),
                     )),
@@ -7512,7 +7534,7 @@ impl Daemon {
             )
         };
         if cut_off.is_some() {
-            resume::restore_imessage_calls(&history, key, &cfg);
+            resume::restore_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
             if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
                 w.wait = wait;
@@ -7877,6 +7899,13 @@ impl Daemon {
                 .attr("overflow_retries", report.overflow_retries),
         );
         report.events = self.sink.names();
+        if let Some(message) = &cfg.message {
+            match report.status.as_str() {
+                "completed" => message.finish(),
+                "awaiting_approval" => message.pause(),
+                _ => {}
+            }
+        }
         report
     }
 
@@ -8287,14 +8316,27 @@ impl Daemon {
             Some(opened),
             &mut evidence,
         ));
+        // The resumed turn goes on under the evidence its own user message already carries.
+        let mut cfg = self.conversation_turn_config(req, &model_name);
+        // `req` is the approval's own message, which may be in another place than the question.
+        if let Some(w) = &mut cfg.waiting {
+            w.thread = None;
+        }
+        let answers = checkpoint.as_ref().and_then(|cp| cp.answers.clone());
+        cfg.message = match (answers, &original_key) {
+            (Some(answers), _) => Some(Arc::new(Answering::going_on(answers))),
+            (None, Some(key)) => Some(Arc::new(Answering::new(key))),
+            (None, None) => None,
+        };
         // The yes can come from anywhere, so the session says which chat goes on.
         let sense = req.session.split(':').next().unwrap_or_default();
+        cfg.hedge_silent_model |= ASKED_TWICE_IN.contains(&sense);
         let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
         let mut tools = self.tools_with_subagents(
             habit_origin,
             shared,
             &hooks,
-            self.subagent_turn_config(req, &model_name, &evidence),
+            self.subagent_turn_config(req, &cfg, &evidence),
             child_model.filter(|_| !in_chat),
         );
         if in_chat {
@@ -8306,13 +8348,6 @@ impl Daemon {
             &req.session,
             Arc::new(CompositeTools::new(vec![rest.clone(), rest.watch(tools)])),
         );
-        // The resumed turn goes on under the evidence its own user message already carries.
-        let mut cfg = self.conversation_turn_config(req, &model_name);
-        // `req` is the approval's own message, which may be in another place than the question.
-        if let Some(w) = &mut cfg.waiting {
-            w.thread = None;
-        }
-        cfg.hedge_silent_model |= ASKED_TWICE_IN.contains(&sense);
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
@@ -9468,6 +9503,19 @@ mod approval_durability_tests {
             ),
             "{again:?}"
         );
+    }
+
+    #[test]
+    fn a_subagent_and_its_parent_ordering_the_same_thing_use_two_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path())).unwrap();
+        let mut req = TurnRequest::new("s", "order a lamp for each of us");
+        req.inbound_key = Some("m1".into());
+        let parent = daemon.lane_turn_config(&req, "m");
+        let child = daemon.subagent_turn_config(&req, &parent, "");
+        let lamp = json!({"item": "lamp"});
+        let key = |cfg: &TurnConfig| cfg.cause.as_ref().unwrap().action_key("order", &lamp);
+        assert_ne!(key(&parent), key(&child));
     }
 
     #[test]

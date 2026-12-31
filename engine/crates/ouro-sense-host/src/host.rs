@@ -4174,6 +4174,7 @@ impl Host {
             group: self.group_of(job),
             reply_to: self.turn_reply_to(ctx, session_id),
             clean_context: ctx.recovering,
+            answers: Some(ctx.origin.key.clone()),
             inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();

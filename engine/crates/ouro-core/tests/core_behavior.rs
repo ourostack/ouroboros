@@ -1145,6 +1145,66 @@ fn cancellation_stops_the_turn() {
     assert_eq!(out, TurnOutcome::Cancelled);
 }
 
+/// Notes whether each call it runs is a guest's.
+struct Asked(Tools, Mutex<Vec<bool>>);
+
+impl ToolExecutor for Asked {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.0.descriptors()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.0.execute(call, ctx)
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        self.1.lock().unwrap().push(cancel.is_a_guests());
+        self.execute(call, ctx)
+    }
+}
+
+#[test]
+fn a_guests_call_is_still_a_guests_once_the_owner_approves_it() {
+    for (asker, guests) in [(Trust::Friend, true), (Trust::Family, false)] {
+        let rig = Rig::new(vec![
+            call("c1", "send_money", json!({"amount": 42})),
+            say("sent"),
+        ]);
+        let mut asked = cfg();
+        asked.trust = asker;
+        let mut history = Vec::new();
+        let message = Message::user_text("send money");
+        let TurnOutcome::AwaitingApproval(cp) =
+            run_turn(&rig.deps(), &asked, &mut history, message).unwrap()
+        else {
+            panic!("expected awaiting approval");
+        };
+        let answer = ApprovalAnswer {
+            checkpoint_id: cp.id.clone(),
+            digest: cp.digest.clone(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        // The owner's own answer starts a turn that knows only the checkpoint of who asked.
+        let tools = Asked(Tools::new(), Mutex::default());
+        let turn = CancelToken::new();
+        let deps = TurnDeps {
+            tools: &tools,
+            cancel: &turn,
+            ..rig.deps()
+        };
+        let mut owners = cfg();
+        owners.trust = Trust::Family;
+        resume_turn(&deps, &owners, &mut history, &answer).unwrap();
+        assert_eq!(*tools.1.lock().unwrap(), [guests], "{asker:?}");
+    }
+}
+
 #[test]
 fn resume_turn_with_wrong_session_does_not_burn_checkpoint() {
     let rig = Rig::new(vec![

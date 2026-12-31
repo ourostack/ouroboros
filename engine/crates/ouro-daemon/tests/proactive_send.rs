@@ -2395,6 +2395,7 @@ fn a_retry_that_finds_its_answer_saved_still_says_what_ran() {
                     in_reply_to: None,
                 }),
                 clean_context: false,
+                answers: None,
                 inbound_key: Some("a2a:twice".into()),
             },
             &mut |_| {},
