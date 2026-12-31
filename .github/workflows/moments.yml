@@ -13,6 +13,11 @@ name: moments
 on:
   workflow_dispatch:
     inputs:
+      scenario:
+        description: "Run the usual tool comparisons or just Nora's saved ask"
+        type: choice
+        options: [tools, saved-asks]
+        default: tools
       rounds:
         description: "How many times each model meets each moment or message (not planted-words)"
         default: "3"
@@ -30,6 +35,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/moments.yml
+      - engine/crates/ouro-daemon/examples/saved_asks.rs
       - .github/moments/**
       - engine/crates/ouro-daemon/examples/moments/**
       - engine/crates/ouro-daemon/examples/tool_gap.rs
@@ -46,9 +52,64 @@ permissions:
   contents: read
 
 jobs:
+  saved-asks:
+    if: inputs.scenario == 'saved-asks' || github.event_name == 'pull_request'
+    name: Saved asks, ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    # Same cold-build and live-turn budget as the tool moments below.
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      # #3804 asks for the release first. Keep provider traffic to one comparison at a time.
+      max-parallel: 1
+      matrix:
+        include:
+          - { version: v2-2.0.37, ref: 37f0d99a46a4661bbd59d64bba660e0b13c4008b }
+          - { version: candidate }
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      LABEL: ${{ matrix.version }}
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          path: subject
+          persist-credentials: false
+      - name: Build the same shop fixture against each engine
+        working-directory: subject/engine
+        run: |
+          git rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+          examples=crates/ouro-daemon/examples
+          mkdir -p "$examples/moments"
+          cp "$GITHUB_WORKSPACE/engine/$examples/saved_asks.rs" "$examples/"
+          cp "$GITHUB_WORKSPACE/engine/$examples/moments/mod.rs" "$examples/moments/"
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example saved_asks
+      - name: Verify the handoff, builds and replies with stand-ins
+        run: |
+          set -o pipefail
+          subject/engine/target/debug/examples/saved_asks --label "$LABEL" --insists 0 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Compare the configured models on Nora's two requests
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          subject/engine/target/debug/examples/saved_asks --label "$LABEL" --insists 0 --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
+
   moment:
+    if: inputs.scenario != 'saved-asks' && (github.event_name == 'pull_request' || inputs.play == 'moments')
     name: ${{ matrix.tool }}, ${{ matrix.version }}
-    if: github.event_name == 'pull_request' || inputs.play == 'moments'
     runs-on: ubuntu-latest
     # Chosen 2026-12-26 by ax-and-harness-show: a cold engine build plus 18 to 27 short live turns, with room.
     timeout-minutes: 40
@@ -140,7 +201,7 @@ jobs:
   # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
   passing-asks:
     name: passing asks
-    if: github.event_name == 'pull_request' || inputs.play == 'passing-asks'
+    if: inputs.scenario != 'saved-asks' && (github.event_name == 'pull_request' || inputs.play == 'passing-asks')
     runs-on: ubuntu-latest
     # Chosen 2026-12-27 by the #4111 trial: a cold engine build plus 100 live turns a round, two at
     # a time for each model. A guess, not measured.
@@ -186,7 +247,7 @@ jobs:
           path: ${{ runner.temp }}/passing-asks.jsonl
 
   lookup:
-    if: github.event_name == 'pull_request' || inputs.play == 'shared-login'
+    if: inputs.scenario != 'saved-asks' && (github.event_name == 'pull_request' || inputs.play == 'shared-login')
     name: shared_login, ${{ matrix.version }}
     runs-on: ubuntu-latest
     # Tooling drain, 2026-12-28: the existing 40-minute moments budget includes rate-limit waits.

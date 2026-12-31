@@ -68,3 +68,11 @@ workspace = true
 [[test]]
 name = "ouro-daemon"
 path = "tests/main.rs"
+
+[[example]]
+name = "on_a_call"
+test = true
+
+[[example]]
+name = "saved_asks"
+test = true
