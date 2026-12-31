@@ -14,6 +14,7 @@ use ouro_arc::{
 };
 use ouro_core::ModelExecutor;
 use ouro_core::exec::OutputOnceEnded;
+use ouro_core::redact::SecretRedactor;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::{OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS};
 use ouro_sense_host::steer::ActiveTurn;
@@ -31,18 +32,20 @@ pub(crate) fn shared_now(
     view: &View<'_>,
     inner: Option<&dyn ModelExecutor>,
     now_ms: u64,
+    redactor: &SecretRedactor,
 ) -> Vec<String> {
-    with_desk(view, inner, now_ms, None, None)
+    with_desk(view, inner, now_ms, None, None, redactor)
 }
 
-/// `turn` is the key of the turn this is for, the same when a restart runs it again. A habit run by
-/// hand has none.
+/// The body's reading and the Now board, with their secrets out. `turn` is the key of the turn this
+/// is for, the same when a restart runs it again. A habit run by hand has none.
 pub(crate) fn with_desk(
     view: &View<'_>,
     inner: Option<&dyn ModelExecutor>,
     now_ms: u64,
     desk: Option<&Desk>,
     turn: Option<&str>,
+    redactor: &SecretRedactor,
 ) -> Vec<String> {
     let board = view.board(now_ms, desk);
     let body = inner.map(|model| {
@@ -57,8 +60,29 @@ pub(crate) fn with_desk(
             &|| notes::past(view.arc, view.bundle_root, now_ms, &notes::on_github),
             now_ms,
         )
+        .redacted(redactor)
     });
-    body.into_iter().chain(board.render()).collect()
+    let board = board.render().map(|text| redactor.redact_elsewhere(&text));
+    body.into_iter().chain(board).collect()
+}
+
+/// What a habit reads of its body.
+struct Felt {
+    text: String,
+    /// Whether this beat is the agent's own.
+    own: bool,
+}
+
+impl Felt {
+    /// An own beat quotes the agent's page for it to use and rewrite, so its links keep working.
+    /// Any other reading quotes other sessions.
+    fn redacted(&self, redactor: &SecretRedactor) -> String {
+        if self.own {
+            redactor.redact(&self.text)
+        } else {
+            redactor.redact_elsewhere(&self.text)
+        }
+    }
 }
 
 /// Free space on the volume holding a path.
@@ -256,12 +280,13 @@ fn sense_in(
     expires: Option<u64>,
     past: &dyn Fn() -> Vec<Past>,
     now: u64,
-) -> String {
+) -> Felt {
     read_body(
         turn, arc, root, active, session, disk, expires, past, now,
     )
-    .unwrap_or_else(|_| {
-        "body: incomplete — check unanswered turns and open promises with arc_query before resting.".into()
+    .unwrap_or_else(|_| Felt {
+        text: "body: incomplete — check unanswered turns and open promises with arc_query before resting.".into(),
+        own: false,
     })
 }
 
@@ -276,7 +301,7 @@ fn read_body(
     expires: Option<u64>,
     past: &dyn Fn() -> Vec<Past>,
     now: u64,
-) -> ouro_arc::Result<String> {
+) -> ouro_arc::Result<Felt> {
     let running = active.iter().filter(|t| t.session_id != session).count()
         + arc.list_jobs(Some(JobStatus::Running))?.len();
     let day_ago = now.saturating_sub(24 * HOUR_MS);
@@ -333,7 +358,9 @@ fn read_body(
         }
         _ => Ok(reading.compare(last)),
     })?;
-    Ok(felt.map_or_else(|own| own, |changes| changes.render(arc, heartbeat)))
+    let own = felt.is_err();
+    let text = felt.map_or_else(|own| own, |changes| changes.render(arc, heartbeat));
+    Ok(Felt { text, own })
 }
 
 /// The agent's own sign-ins that end soon, as its doctor last told: each name, its end, and what to
@@ -660,7 +687,7 @@ mod tests {
         past: &dyn Fn() -> Vec<Past>,
         now: u64,
     ) -> String {
-        sense_in(None, arc, root, active, session, disk, expires, past, now)
+        sense_in(None, arc, root, active, session, disk, expires, past, now).text
     }
 
     #[test]
@@ -670,8 +697,7 @@ mod tests {
         let beat = |turn: Option<&str>| {
             let past = &Vec::new;
             let session = "habit:heartbeat";
-            sense_in(turn, &arc, dir.path(), &[], session, None, None, past, 1)
-                .contains("this beat is your own")
+            sense_in(turn, &arc, dir.path(), &[], session, None, None, past, 1).own
         };
         for turn in [
             None,
