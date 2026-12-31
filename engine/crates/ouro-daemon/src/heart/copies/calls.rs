@@ -2287,19 +2287,28 @@ impl Copies {
 
     /// Takes `call` and its route off the remote. Whether both are off.
     fn take_back_all(&self, call: &Call) -> bool {
-        let gone = self.take_back(&call.request_ref());
-        (call.tool != For::SendMessage || self.take_back(&call.route_ref())) && gone
+        let (request, route) = (call.request_ref(), call.route_ref());
+        match call.tool {
+            // Together, since either alone would answer for the same words said later.
+            For::SendMessage => self.take_back_each(&[&request, &route]),
+            _ => self.take_back(&request),
+        }
     }
 
     /// Takes the ref `at` off the remote. Whether it is off.
     fn take_back(&self, at: &str) -> bool {
-        let remote = &self.place.remote;
-        let gone = self
-            .calls_git(&["push", "-q", remote, &format!(":{at}")])
-            .is_ok()
-            || self
-                .calls_git(&["ls-remote", remote, at])
-                .is_ok_and(|refs| refs.is_empty());
+        self.take_back_each(&[at])
+    }
+
+    fn take_back_each(&self, refs: &[&str]) -> bool {
+        let remote = self.place.remote.as_str();
+        let off: Vec<_> = refs.iter().map(|at| format!(":{at}")).collect();
+        let mut push = vec!["push", "-q", remote];
+        push.extend(off.iter().map(String::as_str));
+        let mut list = vec!["ls-remote", remote];
+        list.extend(refs);
+        let gone = self.calls_git(&push).is_ok()
+            || self.calls_git(&list).is_ok_and(|refs| refs.is_empty());
         if !gone {
             self.calls.tidied.store(false, Ordering::SeqCst);
         }
@@ -2489,8 +2498,8 @@ impl Copies {
     }
 
     /// Every call on the remote, whoever it is for, by its id, and the route of each that was taken
-    /// back. `None` is a call that can't be read. An older build's route says nothing but its id,
-    /// which [`Self::left_before`] looks for.
+    /// back. `None` is one that can't be read, as an older build's route can't: it says nothing but
+    /// its id.
     fn calls_left(&self) -> Result<Vec<(String, Option<Call>)>, String> {
         let listed = self.fetch_listed(&[CALLS, UNCONFIRMED], "%(refname) %(contents:subject)")?;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
@@ -2500,7 +2509,7 @@ impl Copies {
             let call: Option<Call> = unseal(sealed, &key);
             if at.starts_with(CALLS) {
                 calls.push((id, call));
-            } else if call.is_some() {
+            } else {
                 routes.push((id, call));
             }
         }
@@ -2564,11 +2573,16 @@ impl Copies {
 }
 
 /// What `input` asks for. The same phone call with its first words put another way, or with none
-/// from an older machine, is still that call.
+/// from an older machine, is still that call, and so is a message whose chat is named another way.
 fn asked(input: &Value) -> Value {
     let mut asked = input.clone();
     if let Some(asked) = asked.as_object_mut() {
         asked.remove("opening");
+        if let Ok(to) = destination(input) {
+            asked.insert("sense".into(), json!(to.sense));
+            asked.insert("conversation_id".into(), json!(to.conversation_id));
+            asked.insert("in_reply_to".into(), json!(to.in_reply_to));
+        }
     }
     asked
 }
@@ -3203,6 +3217,10 @@ mod tests {
             let mut same = call.clone();
             same.from = "here".into();
             assert_eq!(look(&here, key, &call.input), Ok(Some(same)));
+            let mut spelled = call.input.clone();
+            spelled["conversation_id"] = json!("teams:test-chat");
+            spelled["in_reply_to"] = json!(" ");
+            assert_eq!(look(&here, key, &spelled).unwrap().unwrap().id, call.id);
 
             // Once its turn has the receipt here, the same words are new to every machine.
             let receipt = json!({"external_message_id": "test-id"});
@@ -3218,7 +3236,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let here = asked_by_studio(dir.path(), &[]);
         put(&here, &call.route_ref(), &"unconfirmed");
-        assert_eq!(look(&here, &call.key, &call.input), Ok(None));
+        let unreadable = look(&here, &call.key, &call.input).unwrap_err();
+        assert!(unreadable.contains("can't be read"), "{unreadable}");
+        assert_eq!(look(&here, "new", &call.input), Ok(None));
         let before = here.left_before(&call.id, false, &CancelToken::new());
         assert_eq!(before.unwrap().unwrap().0, "there");
     }

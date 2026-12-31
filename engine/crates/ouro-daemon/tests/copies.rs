@@ -5879,7 +5879,9 @@ fn a_later_turn_finds_what_was_sent_for_a_dead_machine_that_had_taken_its_call_b
     // Another chat was never told.
     until_sent(&w, &up, saying(&third, "turn-2", "chat-bo")).unwrap();
     assert_eq!((sent_by(&teams), sent_by(&there)), (1, 1));
-    assert_the_first_sent_it(until_sent(&w, &up, saying(&third, "turn-3", "chat-ari")));
+    // The later turn may name the chat as its session does.
+    let same = saying(&third, "turn-3", "teams:chat-ari");
+    assert_the_first_sent_it(until_sent(&w, &up, same));
     assert_eq!((sent_by(&teams), sent_by(&there)), (1, 1));
     // Now that it is known, the same words said again are new.
     until_sent(&w, &up, saying(&third, "turn-4", "chat-ari")).unwrap();
