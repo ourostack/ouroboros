@@ -2643,16 +2643,56 @@ fn background_turns_let_a_persons_turn_get_ready_first() {
     assert!(sense.send_inbound(&message).unwrap().accepted);
     let turn = turns.recv_timeout(Duration::from_secs(30)).unwrap();
 
-    let scheduler = BackgroundScheduler::new(
-        Arc::clone(&daemon),
-        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
-        SchedulerConfig::default(),
-    );
+    store
+        .put_record(
+            ouro_arc::KIND_OBLIGATIONS,
+            "fare",
+            &json!({
+                "status":"kept","told":false,"words":"Compare fares.",
+                "origin":{"key":"chat:another","friendId":"pat"},
+                "steps":[{"step":"compare","done":"Tram A is cheaper."}]
+            }),
+        )
+        .unwrap();
+    let arrivals = store.clone();
+    let model = crate::lanes_reminders_checkpoints::ScriptedModel::new(move |step, _| {
+        if step == 0 {
+            // A newly learned task was not in the scheduler's first due list.
+            arrivals
+                .create_scheduled_task(&due_task("arrived", now, true))
+                .unwrap();
+        }
+        Ok(crate::lanes_reminders_checkpoints::say("Checked."))
+    });
+    let scheduler =
+        BackgroundScheduler::new(Arc::clone(&daemon), model, SchedulerConfig::default());
     let status = |id: &str| store.get_scheduled_task(id).unwrap().unwrap().body.status;
     let beside = scheduler.tick();
     assert_eq!(beside.tasks_ran, ["late", "told"], "{beside:?}");
     assert_eq!(beside.habits_ran, ["new"], "{beside:?}");
     assert_eq!(status("soon"), "active");
+    assert_eq!(status("arrived"), "active");
+    let carry = store
+        .list_scheduled_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|task| task.id.starts_with("promise-carry-"))
+        .unwrap();
+    assert_eq!(carry.status, "active");
+    assert_eq!(carry.next_run_ms, Some(0));
+    let mut fare = store
+        .get_record(ouro_arc::KIND_OBLIGATIONS, "fare")
+        .unwrap()
+        .unwrap();
+    fare.body["told"] = json!("not needed");
+    store
+        .cas_update(
+            ouro_arc::KIND_OBLIGATIONS,
+            "fare",
+            fare.generation,
+            &fare.body,
+        )
+        .unwrap();
 
     // `look`, due at noon, waits on purpose. Doctor says it is late only once it would have
     // started all the same, in this process or in one that reads this one's status.
@@ -2722,6 +2762,7 @@ fn background_turns_let_a_persons_turn_get_ready_first() {
     assert_eq!(status("soon"), "active", "the turn still gets ready");
     turn.set_ready(true);
     finishes("soon");
+    finishes("arrived");
     drop(running);
     // Either scheduler may have been the one to run the habit.
     BackgroundScheduler::new(Arc::clone(&daemon), model, SchedulerConfig::default()).tick();

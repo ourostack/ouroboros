@@ -1301,6 +1301,25 @@ impl DaemonTools {
         );
         // One made for another machine (see `Daemon::call_for_another`) goes no further.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
+        if made_here
+            && !attachments.is_empty()
+            && let Some(id) = ctx.session_id.strip_prefix("scheduled:")
+            && id.starts_with("wake-handoff-")
+            && let Some(store) = &self.store
+            && let Some(record) = store.get_scheduled_task(id).map_err(|e| e.to_string())?
+            && record.body.status == "running"
+            && crate::heart::scheduler::reminder_target(&record.body)
+                == Some((sense, conversation_id))
+            && let Some(due) = record.body.next_run_ms
+        {
+            store
+                .bind_direct_reminder(
+                    &crate::heart::copies::task_run(id, due),
+                    &idempotency_key,
+                    (sense == receipts::PEERS).then_some(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX),
+                )
+                .map_err(|e| e.to_string())?;
+        }
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
             // One a turn here was given to say is said here, though a restart starts the call over.
             let host = self.host();
@@ -2283,6 +2302,7 @@ impl ToolExecutor for DaemonTools {
                     "required": [AS_SAID, "sense", "conversation_id"],
                     "properties": {
                         AS_SAID: {"type": "string", "description": "One line: how this fits what people here have said about it, and what they'd want now, as things are. If they asked how everything or the rest is, write that list here first; each one on it is in the text, if only by name."},
+                        "promise_step": {"type": "string", "description": "Only when delivering work for an assigned part: its Promise-Step id#number. A confirmed delivery counts as progress, not completion. Leave this out for requests for help and status updates."},
                         "sense": {"type": "string", "description": "Target sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
                         "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier (for a2a, the peer's did:key; an agent in Family also gets your board, which `ouro-v2 peer-board` shows). A session id (`<sense>:<conversation_id>`) works too."},
                         "in_reply_to": {"type": "string", "description": IN_REPLY_TO},
@@ -2443,7 +2463,30 @@ impl ToolExecutor for DaemonTools {
             "sense_status" => self.sense_status(ctx),
             "report_friction" => self.report_friction(&call.input, ctx),
             "resolve_friction" => self.resolve_friction(&call.input, ctx),
-            "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
+            "send_message" => self
+                .send_message(&call.input, &call.id, ctx, cancel)
+                .map(|result| {
+                    let Some(part) = call.input["promise_step"]
+                        .as_str()
+                        .filter(|_| !ctx.trust.is_guest())
+                    else {
+                        return result;
+                    };
+                    let Ok(mut receipt) = serde_json::from_str::<Value>(&result) else {
+                        return result;
+                    };
+                    if let Some(store) = &self.store {
+                        crate::heart::obligations::carry::record_delivery(
+                            store,
+                            &ctx.session_id,
+                            part,
+                            &mut receipt,
+                        );
+                    } else {
+                        receipt["promise_error"] = json!("No promise store is open. Check the delivery receipt before taking any further action.");
+                    }
+                    receipt.to_string()
+                }),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
@@ -3573,7 +3616,8 @@ mod web_search_wiring_tests {
             assert_eq!(said["confirmed"] == false, !confirmed, "{said}");
             assert_eq!(said["note"].is_string(), !confirmed, "{said}");
             assert_eq!(said["delivered_at"].as_u64(), confirmed.then_some(7));
-            assert!(crate::Delivered::from_receipt(&input, &said).is_some());
+            let sent = crate::Delivered::from_receipt(&input, &said).unwrap();
+            assert_eq!(sent.confirmed, confirmed);
         }
     }
 

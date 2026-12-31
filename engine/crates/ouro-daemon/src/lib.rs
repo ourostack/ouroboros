@@ -409,6 +409,9 @@ impl TrustSource {
 pub struct TurnRequest {
     pub session: String,
     pub message: String,
+    /// Step lines from the task itself, before adding watch output and chat history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheduled_steps: Option<Vec<String>>,
     pub lane: LaneName,
     pub trust: Trust,
     /// Older journal entries carry only the resulting level, not how it was chosen.
@@ -457,6 +460,7 @@ impl TurnRequest {
         Self {
             session: session.into(),
             message: message.into(),
+            scheduled_steps: None,
             lane: LaneName::Outward,
             trust: Trust::Friend,
             trust_source: None,
@@ -545,9 +549,19 @@ pub struct Delivered {
     pub text: String,
     /// When its sense delivered it, if the receipt says.
     pub at_ms: Option<u64>,
+    /// An unconfirmed send still prevents a duplicate, but cannot settle a report.
+    pub confirmed: bool,
+    /// The destination recorded by the machine that actually sent it.
+    pub session: Option<String>,
 }
 
 impl Delivered {
+    fn confirmed_receipt(receipt: &Value) -> bool {
+        receipt["confirmed"] != false
+            && !hands::outbound_record::is_unconfirmed(receipt)
+            && receipt["attachment_error"].is_null()
+    }
+
     fn from_receipt(input: &Value, receipt: &Value) -> Option<Self> {
         if receipt["delivered"] != true {
             return None;
@@ -572,6 +586,8 @@ impl Delivered {
                 .trim()
                 .to_string(),
             at_ms: receipt["delivered_at"].as_u64(),
+            confirmed: Self::confirmed_receipt(receipt),
+            session: receipt["session"].as_str().map(str::to_owned),
         })
     }
 
@@ -3366,6 +3382,7 @@ impl Daemon {
     /// ([`Self::flush_snapshots_if_due`]). In the daemon a turn leaves that: the export reads
     /// every record, and the turn's session would wait for it.
     fn after_turn(&self) {
+        self.carry_promises();
         self.refresh_bundle();
         if !self.serves.load(Ordering::SeqCst) {
             let _ = self.flush_snapshots_if_due();
@@ -6958,6 +6975,7 @@ impl Daemon {
                 let once = heart::scheduler::is_occurrence(&key);
                 let attempts = if once { 0 } else { MAX_TURN_ATTEMPTS };
                 arc.fail_turn(&key, &e.to_string(), attempts)?;
+                self.carry_promises();
                 Err(e)
             }
         }
@@ -8459,6 +8477,9 @@ impl Daemon {
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;
         let checkpoint_retired = resume.checkpoint_retired;
+        if checkpoint_retired && resume.result.is_err() {
+            self.carry_promises();
+        }
         if let Some(result) = refused {
             return DaemonResumeOutcome {
                 disposition,

@@ -473,6 +473,10 @@ impl DaemonTurnRunner {
 }
 
 impl TurnRunner for DaemonTurnRunner {
+    fn turn_finished(&self) {
+        self.daemon.carry_promises();
+    }
+
     fn recover_silent(&self, host: &Host, sense: &str, reconnected: std::sync::mpsc::Receiver<()>) {
         if cfg!(target_os = "macos") {
             crate::heart::launchd::recover_silent(&self.daemon, host, sense, &reconnected);
@@ -1535,6 +1539,8 @@ mod observation_tests {
             message_id: Some("two".into()),
             text: "hello".into(),
             at_ms: None,
+            confirmed: true,
+            session: None,
         });
         assert!(observe_answer(&req, &report));
         for status in ["cancelled", "awaiting_approval", "timed_out"] {

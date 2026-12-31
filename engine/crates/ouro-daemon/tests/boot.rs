@@ -644,13 +644,66 @@ fn a_consequential_tool_waits_for_a_digest_bound_approval_then_resumes() {
     assert!(d.resume(&req, &right, &Stopped).is_err());
     assert_eq!(ran.load(Ordering::SeqCst), 0, "a stopped turn runs nothing");
 
+    let arc = d.arc_store().unwrap();
+    arc.put_record(
+        ouro_arc::KIND_OBLIGATIONS,
+        "approval-report",
+        &json!({
+            "status":"kept", "told":false, "origin":{"key":"s3"},
+            "words":"Check the result.", "latestNote":"The synthetic result is ready."
+        }),
+    )
+    .unwrap();
     let done = d.resume(&req, &right, &SyntheticModel).unwrap();
     assert_eq!(done.status, "completed", "and its approval is still open");
+    let reports = arc.list_scheduled_tasks().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].prompt.contains("The synthetic result is ready."));
     assert_eq!(ran.load(Ordering::SeqCst), 1);
     assert!(
         d.resume(&req, &right, &SyntheticModel).is_err(),
         "single use"
     );
+}
+
+#[test]
+fn a_consequential_tool_waits_for_a_digest_bound_approval_then_resumes_into_an_outage() {
+    struct Outage;
+    impl ModelExecutor for Outage {
+        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            Err(ModelError::Unavailable("synthetic outage".into()))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_tools(Box::new(Danger(ran.clone())));
+    let req = TurnRequest::new("approval-helper", r#"/tool wire_money {"amount":5}"#);
+    let cp = d.run_turn(&req, &SyntheticModel).unwrap().approval.unwrap();
+    let arc = d.arc_store().unwrap();
+    arc.put_record(
+        ouro_arc::KIND_OBLIGATIONS,
+        "owed",
+        &json!({
+            "status":"kept", "told":false, "origin":{"key":"approval-helper"},
+            "words":"Check the result.", "latestNote":"The synthetic result is ready."
+        }),
+    )
+    .unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp["checkpoint_id"].as_str().unwrap().into(),
+        digest: cp["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    assert!(d.resume(&req, &answer, &Outage).is_err());
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert!(arc.list_approvals(None).unwrap().is_empty());
+    let reports = arc.list_scheduled_tasks().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].prompt.contains("Only tell them the result"));
 }
 
 /// The model of a turn stopped while it waited to start.

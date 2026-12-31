@@ -1,0 +1,1 @@
+When a helper stops or a wait expires, the agent picks up the part it already started, even after a restart. Copies coordinate one follow-up. If the work is finished, the agent only needs to tell the person. An unanswered request for help stays open, and repeated attempts without progress lead to a request for Family help and an issue with a review date.

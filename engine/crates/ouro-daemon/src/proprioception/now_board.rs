@@ -34,7 +34,7 @@ use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 /// How far back a running turn's message is looked for.
@@ -197,6 +197,9 @@ impl View<'_> {
             let work =
                 running.and_then(|rows| self.work(&mut board, since, open, &active, &rows, now_ms));
             board.work_unknown = work.is_err();
+        }
+        if crate::heart::obligations::carry::reconcile_board(arc, &mut board).is_err() {
+            board.work_unknown = true;
         }
         board
     }
@@ -459,6 +462,11 @@ impl View<'_> {
             *on
         };
         tasks.retain(|t| {
+            if crate::heart::hand_off::is_job(&t.id)
+                && self.arc.elsewhere()(t.machine_id.as_deref())
+            {
+                return false;
+            }
             let ours = |m: &JobMonitor| !m.done && monitors::kept_by(self.arc, t, m).is_none();
             let watch = watches.get(&t.id);
             if t.status == TASK_PAUSED && watch.is_some_and(ours) {
@@ -485,6 +493,15 @@ impl View<'_> {
                     if let Some(id) = mark(key, format!("session {}", s.id)) {
                         s.on.push(id);
                     }
+                }
+            }
+        }
+        let mut remote_jobs = BTreeMap::<_, BTreeSet<_>>::new();
+        if let Some(copies) = self.copies {
+            for (on, key) in copies.handoffs() {
+                let job = format!("job on {on}");
+                if let Some(id) = mark(&key, job.clone()) {
+                    remote_jobs.entry(id).or_default().insert(job);
                 }
             }
         }
@@ -571,6 +588,10 @@ impl View<'_> {
                 }
                 for (on, w) in there.iter().filter(|(_, w)| w.cards.contains(id)) {
                     work.wakes.push((place(on, &w.what), None));
+                }
+                if let Some(jobs) = remote_jobs.get(id) {
+                    work.wakes
+                        .extend(jobs.iter().map(|job| (job.clone(), None)));
                 }
                 for s in on {
                     if s.running {
@@ -705,6 +726,7 @@ impl View<'_> {
         let work =
             running.and_then(|rows| self.work(&mut board, since, &open, &active, &rows, now_ms));
         board.work_unknown = work.is_err();
+        crate::heart::obligations::carry::reconcile_board(self.arc, &mut board)?;
         if let Some(friend) = friend {
             board.asked.retain(|a| a.friend_id == friend);
             board.untold.retain(|u| u.friend_id == friend);
