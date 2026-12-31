@@ -3080,6 +3080,80 @@ fn a_job_whose_daemon_stopped_during_the_approved_call_goes_on() {
     assert!(world.job_said("dinner").contains("Done with the table."));
 }
 
+/// A job's turn went on after the yes, and its daemon stopped: while it ran when `running`, else
+/// once it had failed. The next daemon goes on with that same turn, whose model first fails
+/// `fails` more times, and nothing else runs or tells of it.
+fn check_stopped_as_it_went_on(running: bool, fails: usize) {
+    let (world, clock) = World::at_send_time();
+    let left = Arc::new(AtomicUsize::new(usize::MAX));
+    let scheduler = jobs_made_in("imessage:ari", &["dinner"], &world, &clock, left.clone());
+    let store = world.daemon.arc_store().unwrap();
+    let id = store.list_approvals(None).unwrap()[0].id.clone();
+    let turn = |round: u32| {
+        let turn = store.turn_attempt(&format!("asks_owed:{id}:{round}"));
+        turn.unwrap().map(|t| t.status)
+    };
+    world.ari_says("approve 101");
+    for _ in 0..4 {
+        if turn(0).is_none() {
+            scheduler.tick();
+            clock.advance(60 * 60 * 1000);
+        }
+    }
+    assert_eq!(turn(0), Some(ouro_arc::TurnStatus::Pending));
+
+    // As the daemon that ran it left it.
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root)).unwrap();
+    let gone = r#"{"boot": "gone", "owner_pid": 999999999, "owner_start": 0}"#;
+    let changed = db.execute(
+        "UPDATE inbound_journal SET payload = json_set(payload, '$.owner', json(?1), \
+         '$.command', json('false')) WHERE idempotency_key LIKE 'asks_owed:%'",
+        [gone],
+    );
+    assert_eq!(changed.unwrap(), 1);
+    if running {
+        let changed = db.execute(
+            "UPDATE turn_attempts SET status = 'running', last_error = NULL \
+             WHERE inbound_key LIKE 'asks_owed:%'",
+            [],
+        );
+        assert_eq!(changed.unwrap(), 1);
+    }
+
+    left.store(fails, Ordering::SeqCst);
+    let resumed = world.daemon.interrupted_turns().unwrap();
+    assert!(resumed.is_empty(), "run beside the scheduler: {resumed:?}");
+    assert_eq!(turn(0), Some(ouro_arc::TurnStatus::Pending));
+    for _ in 0..=fails {
+        assert!(!world.job_said("dinner").contains("Done with the table."));
+        scheduler.tick();
+        clock.advance(60 * 60 * 1000);
+    }
+    let said = world.job_said("dinner");
+    assert_eq!(said.matches("Done with the table.").count(), 1, "{said}");
+    assert_eq!(turn(0), Some(ouro_arc::TurnStatus::Completed));
+    assert_eq!(turn(1), None, "the job was run again");
+    assert!(store.counters_with_prefix("asks_owed:").unwrap().is_empty());
+    let tasks = store.list_scheduled_tasks().unwrap();
+    let told = |t: &ouro_arc::ScheduledTask| t.title == "Messages were left unanswered";
+    assert!(!tasks.iter().any(told), "{tasks:?}");
+}
+
+#[test]
+fn a_job_cut_off_as_it_went_on_is_finished_once() {
+    check_stopped_as_it_went_on(true, 0);
+}
+
+#[test]
+fn a_job_cut_off_as_it_went_on_that_then_fails_is_finished_once() {
+    check_stopped_as_it_went_on(true, 1);
+}
+
+#[test]
+fn a_job_that_failed_before_its_daemon_stopped_is_finished_once() {
+    check_stopped_as_it_went_on(false, 0);
+}
+
 #[test]
 fn a_job_nobody_could_be_asked_about_is_told_so() {
     let (world, clock, scheduler) = waiting_jobs(&["dinner"]);

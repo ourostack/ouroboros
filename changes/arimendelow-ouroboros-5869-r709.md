@@ -1,0 +1,1 @@
+If Ouro restarts while a scheduled job is going on after your yes or no, the job goes on once. Before, if that attempt failed, the agent could be told the job was over while the job was also run again.
