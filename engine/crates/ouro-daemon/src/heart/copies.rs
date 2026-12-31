@@ -62,6 +62,7 @@ pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 mod takeover;
 
 const REFS: &str = "refs/ouro/copies/";
+pub(super) const ABROAD_SUFFIX: &str = " on another machine";
 const MINUTE: u64 = 60_000;
 /// How often a copy with company publishes its note and reads the others'.
 const BEAT: u64 = 30_000;

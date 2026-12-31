@@ -291,7 +291,7 @@ fn wants_files(tool: For, input: &Value) -> bool {
 
 /// `session` as another machine knows it, never taken for one of its own.
 fn abroad(session: &str) -> String {
-    format!("{session} on another machine")
+    format!("{session}{}", super::ABROAD_SUFFIX)
 }
 
 /// The same whichever machine asks, even after a different one takes over the turn.

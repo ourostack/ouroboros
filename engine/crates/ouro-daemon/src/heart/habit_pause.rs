@@ -193,6 +193,13 @@ pub(super) fn save(
     before: Option<&str>,
     updated: &str,
 ) -> Result<(), String> {
+    let session = if forwarded {
+        session
+            .strip_suffix(super::copies::ABROAD_SUFFIX)
+            .unwrap_or(session)
+    } else {
+        session
+    };
     let question = session
         .strip_prefix("scheduled:")
         .filter(|id| id.starts_with(PREFIX));

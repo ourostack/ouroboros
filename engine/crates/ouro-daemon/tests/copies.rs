@@ -1017,6 +1017,43 @@ fn pausing_a_habit_on_one_copy_pauses_all_live_copies_before_their_next_run() {
 
 #[cfg(unix)]
 #[test]
+fn a_scheduled_answer_on_one_copy_applies_only_to_the_matching_pause_on_the_other() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let up = [&first, &second];
+    w.pass(3 * MINUTE, &up);
+    for copy in up {
+        std::fs::write(
+            w.root(copy.machine).join("habits/errand.md"),
+            "---\nstatus: paused\npause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nWait.\n",
+        ).unwrap();
+        assert!(copy.scheduler.tick().errors.is_empty());
+    }
+    let task = first.store.list_scheduled_tasks().unwrap().remove(0);
+    let answer = |input: Value| {
+        let copies = first.copies.clone();
+        let session = format!("scheduled:{}", task.id);
+        let send = std::thread::spawn(move || {
+            copies.tune_habit_on_others(&session, &input, Trust::Family, &CancelToken::new())
+        });
+        until_sent(&w, &up, send)
+    };
+    let keep = json!({"id":"errand","status":"paused","pause_reason":"Replaced","pause_until":"permanent",
+        "_ouro_status_revision":"00000000000000000001:aaaaaaaaaaaaaaaa"});
+    assert_eq!(answer(keep).unwrap(), ["studio"]);
+    let stale = json!({"id":"errand","status":"active","_ouro_status_revision":"00000000000000000002:bbbbbbbbbbbbbbbb"});
+    assert!(answer(stale).is_err());
+    let habit = second
+        .store
+        .get_record(ouro_arc::KIND_HABITS, "errand")
+        .unwrap()
+        .unwrap();
+    assert_eq!(extract_habit_status(&habit.body), "paused");
+    assert_eq!(habit.body["frontmatter"]["pause_until"], "permanent");
+}
+
+#[cfg(unix)]
+#[test]
 fn cancelling_a_habit_on_one_copy_cancels_all_live_copies() {
     cancelling_a_habit(None);
 }
