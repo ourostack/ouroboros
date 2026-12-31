@@ -143,10 +143,22 @@ enum Card {
     },
 }
 
+/// Where in its chat a message was written. Both are none in the main chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Place {
+    /// The message its thread hangs from.
+    pub thread: Option<String>,
+    /// The message its answer goes under.
+    pub under: Option<String>,
+}
+
 /// Approval changes who can authorize the tool, not whose message the turn answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ApprovalOrigin {
     pub key: String,
+    /// Where it was asked. None in a record from before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<Place>,
     pub friend_id: Option<String>,
     pub trust: Trust,
 }
@@ -519,6 +531,7 @@ mod tests {
         for trust in Trust::ALL {
             card.origin = Some(ApprovalOrigin {
                 key: "k".into(),
+                place: None,
                 friend_id: None,
                 trust,
             });

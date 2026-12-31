@@ -50,6 +50,10 @@ impl KeychainKind {
 
 /// Runs a keychain tool. [`SystemKeychainTool`] spawns the real one; tests script it.
 pub trait KeychainTool: Send + Sync {
+    fn mac_read(&self, args: &[&str]) -> std::io::Result<ToolOutput> {
+        self.run(SECURITY, args, None)
+    }
+
     /// Runs `program` with `args`, writing `stdin` to its standard input when given.
     fn run(
         &self,
@@ -71,6 +75,10 @@ pub trait KeychainTool: Send + Sync {
 pub struct SystemKeychainTool;
 
 impl KeychainTool for SystemKeychainTool {
+    fn mac_read(&self, args: &[&str]) -> std::io::Result<ToolOutput> {
+        mac::read_secret(args, std::time::Instant::now() + mac::READ_WAIT)
+    }
+
     fn mac_save_step(
         &self,
         args: &[&str],
@@ -164,11 +172,18 @@ impl OsKeychainKeyStore {
     // ---- macOS Keychain ------------------------------------------------------------------
 
     fn mac_load(&self, id: &str) -> Result<Option<Zeroizing<[u8; 32]>>, KeyStoreError> {
-        let out = self.run(
-            SECURITY,
-            &["find-generic-password", "-s", &self.service, "-a", id, "-w"],
-            None,
-        )?;
+        let out = self
+            .tool
+            .mac_read(&["find-generic-password", "-s", &self.service, "-a", id, "-w"])
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound && e.get_ref().is_none() {
+                    KeyStoreError::Unavailable {
+                        reason: format!("{SECURITY} is not installed"),
+                    }
+                } else {
+                    KeyStoreError::Backend(format!("cannot run {SECURITY}: {e}"))
+                }
+            })?;
         match out.code {
             Some(0) => decode_output(&out.stdout).map(Some),
             Some(MAC_NOT_FOUND) => Ok(None),

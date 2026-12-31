@@ -4,6 +4,101 @@ This runbook covers migrating an existing Ouroboros v1 (TypeScript) `.ouro` agen
 
 Authoritative architecture reference: [`docs/rfc/0001-ouroboros-v2-rust-engine.md`](../rfc/0001-ouroboros-v2-rust-engine.md). How the shipped engine works today: [`docs/architecture/rust-v2-architecture.md`](../architecture/rust-v2-architecture.md).
 
+## One-command migration: checked inventory and open work
+
+The command catalogs for [#3238](https://github.com/ourostack/ouroboros/issues/3238) were checked against main `7e992d60c95a82d37dd7a5c9d77aabc47c5ec448` on 2026-12-29, not re-verified against subsequent main revisions. Caller sites below were checked on branch commit `a6db057`; cancellation and concurrency were independently read through `8645a51c` on 2026-12-30. Differences from the catalog's main snapshot are stated explicitly. **Exhaustive caller coverage and end-to-end command/flag/output compatibility remain unchecked**. This is not a removal list or a proposal to rewrite every operation in Rust. No command, installed setup, or cutover is changed here.
+
+### Complete declared command-name catalogs
+
+The `ouro` catalog has **251 names on that main snapshot** (parent groups included). The branch at `a6db057` has 250: main adds `time-turns`. Sources below are relative to `src/heart/daemon/cli-commands/` unless stated otherwise.
+
+| Declaration source | All registered names |
+|---|---|
+| `lifecycle.ts` | `clone`, `dev`, `doctor`, `down`, `hatch`, `logs`, `repair`, `rollback`, `status`, `stop`, `sync`, `version`, `whoami`, `changelog`, `help`, `up`, `logs prune`, `update`, `self-update`, `self-update enable`, `self-update disable`, `self-update status`, `migrate-to-desk`, `service`, `service install`, `service uninstall`, `git`, `git status`, `git install`, `setup`, `hook`, `plugin`, `plugin install`, `plugin list`, `plugin remove` |
+| `providers.ts` | `auth`, `auth verify`, `account ensure`, `check`, `connect`, `provider refresh`, `use`, `provider`, `account` |
+| `vault.ts` | `vault config set`, `vault config status`, `vault copies-key`, `vault share`, `vault shared-login`, `vault provider-credential`, `vault a2a-key`, `vault create`, `vault item list`, `vault item set`, `vault item get`, `vault item status`, `vault ops porkbun set`, `vault ops porkbun status`, `vault recover`, `vault replace`, `vault escrow`, `vault status`, `vault unlock`, `vault`, `vault config`, `vault item`, `vault ops`, `vault ops porkbun` |
+| `friends.ts` | `friend create`, `friend link`, `friend list`, `friend show`, `friend unlink`, `friend update`, `link`, `session list`, `friend`, `friend merge`, `friend dedupe`, `session` |
+| `habits.ts` | `habit cancel`, `habit create`, `habit inspect`, `habit list`, `habit probe`, `habit runs`, `habit summary`, `poke`, `habit` |
+| `mind.ts` | `chat`, `event submit`, `msg`, `nerves-review`, `private decisions`, `private status`, `thoughts`, `work card`, `work sentinel`, `event`, `event repair`, `private`, `work`, `work sentinel refresh`, `attention`, `attention show`, `attention history` |
+| `mail.ts` | `mail backfill-indexes`, `mail sweep-orphans`, `mail`, `mail sync-cache` |
+| `coding-tools.ts` | `mcp call`, `mcp doctor`, `mcp list`, `mcp`, `mcp canary`, `mcp-serve`, `acp-serve` |
+| `a2a.ts` | `gateway serve`, `a2a card`, `a2a delegated-commands grant`, `a2a delegated-commands list`, `a2a delegated-commands revoke`, `a2a escalation grant`, `a2a escalation list`, `a2a escalation revoke`, `a2a identity`, `a2a message`, `a2a onboard`, `a2a outbox ack`, `a2a outbox list`, `a2a outbox resolve`, `a2a serve`, `a2a`, `a2a outbox`, `a2a escalation`, `a2a delegated-commands`, `gateway` |
+| `desk.ts` | `desk task list`, `desk task new`, `desk task done`, `desk task archive`, `desk task show`, `desk`, `desk task`, `desk track`, `desk track new`, `desk track show`, `desk friction`, `desk friction add`, `desk lesson`, `desk lesson add`, `desk search`, `desk recall`, `desk status`, `desk doctor`, `desk reindex`, `desk invite`, `desk access`, `desk delete-account` |
+| `presence.ts` | `voice join`, `voice leave`, `voice status`, `bluebubbles context-smoke`, `bluebubbles host`, `bluebubbles replay`, `presence`, `presence join`, `presence handoff`, `presence status`, `presence failover`, `presence failover take`, `presence failover release`, `presence location`, `move`, `voice`, `bluebubbles`, `bluebubbles host install`, `bluebubbles host status`, `bluebubbles host repair`, `bluebubbles host remove`, `bluebubbles host collect` |
+| `shepherd.ts` | `shepherd`, `shepherd chat`, `shepherd status`, `shepherd inspect`, `shepherd pause`, `shepherd resume`, `shepherd mandate`, `shepherd mandate.grant`, `shepherd mandate.revoke`, `shepherd reconcile`, `shepherd maintenance` |
+| `rsvp.ts` | `rsvp`, `rsvp doctor`, `rsvp incident`, `rsvp cutover`, `rsvp legacy-render`, `rsvp replay`, `rsvp config`, `rsvp config import-legacy`, `rsvp import-legacy`, `rsvp habit`, `rsvp habit stage`, `rsvp refresh`, `rsvp compare`, `rsvp smoke` |
+| `dns.ts` | `dns backup`, `dns plan`, `dns apply`, `dns verify`, `dns rollback`, `dns certificate`, `dns` |
+| `v2.ts` | `sessions`, `obligations`, `memory search`, `ax usage`, `bundle inspect`, `flight`, `peer-board`, `backup list`, `backup verify`, `memory`, `ax`, `bundle`, `backup`, `restart`, `mind`, `cancel`, `models`, `senses`, `approvals`, `approvals decide`, `run-turn`, `time-turns` (main only), `friction add`, `db compact`, `migrate-arc`, `mcp updates`, `connect-messages`, `friction`, `db` |
+| `actions/generated/mailbox/commands.json` and `src/heart/letters/doors.ts:386–415` | `mailbox send`, `mailbox list`, `mailbox read`, `mailbox wait`, `mailbox withdraw`, `mailbox deliver`, `mailbox` |
+| `mailbox-handle.ts` | `mailbox handle`, `mailbox handle set` |
+
+`CLI_COMMANDS` in `src/heart/daemon/cli-manifest.ts:80–102` assembles these declarations. `entry-points.ts` is deliberately excluded: its programs are exposed separately as `CLI_ENTRY_POINTS`, not words following `ouro`. `mailbox answer` is not a CLI declaration in the generated commands file.
+
+Native `ouro-v2` has **37 canonical names on the same main snapshot**, declared in `COMMANDS` in `engine/crates/ouro-cli/src/lib.rs` (36 on this branch, which lacks `time-turns`):
+
+```text
+status, up, down, restart, mind, hatch, connect-messages, cancel, flight, peer-board,
+doctor, auth, models, bundle inspect, migrate-arc, ax usage, db compact, senses,
+approvals, mcp-serve, acp-serve, run-turn, time-turns, chat, memory search,
+obligations, sessions, mcp list, mcp updates, mcp call, friction add, backup,
+backup list, backup verify, update, rollback, help
+```
+
+Native aliases are `approve` for `approvals` and `promises` for `obligations`. They are not registered `ouro` names. Ouro declares `down` as an alias of `stop` as well as a catalog name, so it is counted once. Flags such as `--version` are not counted as command names.
+
+To reproduce the catalogs, read only the arrays spread into `CLI_COMMANDS`, add the six generated mailbox names, its parent from `mailboxCliDeclarations()`, and the two handle names; compare with the `name` and `aliases` fields of native `COMMANDS`. Do not count every `name:` in the directory: that also counts non-command entry points.
+
+### Per-name migration disposition
+
+The following rules assign every catalog name a disposition; runtime parity is explicitly separate from source routing:
+
+| Names | Checked disposition | Still unchecked |
+|---|---|---|
+| Every native canonical name above except `help` | **Same operation routed under `ouro`, by source inspection**, not a blanket compatibility claim. On main there are 36 such names; this branch has 35. `v2.ts` declares 23 main pass-throughs (22 here, excluding the additional `approvals decide` adapter); dedicated dispatch handles `auth`, `chat`, `doctor`, `down`, `hatch`, `mcp call`, `mcp list`, `mcp-serve`, `acp-serve`, `rollback`, `status`, `up`, `update`. | Live parity of every flag, output, error, signal and exit code; main-only `time-turns` is not implemented by this branch. |
+| `approvals decide` | **Already adapted under `ouro`** to native `approvals` by `parseV2Command` in `cli-parse.ts`. It is an `ouro`-only command entry, not a native alias. | Live approval round trip. |
+| `help` | **Still to move/unify**: the catalogs and their help representation remain separate. | One complete help contract. |
+| Every other `ouro` name in the table (213 names) | **Still to audit for migration**: absent from native `COMMANDS`. This does not imply it must move to Rust; the `ouro` implementation remains available. | Command-specific v2 behavior, callers and intended destination, except the checked sites below. |
+| Native aliases `approve`, `promises` | **Still to reconcile** with the `ouro` spelling contract. | Alias compatibility; canonical `approvals` and `obligations` are routed. |
+| No names | **No user: not established for any command.** | External scripts and people cannot be ruled out by repository searches. |
+
+The canonical arithmetic on main is 251 `ouro` names = 36 shared operation routes + 1 `help` + 1 approval adapter + 213 remaining names. On this branch it is 250 = 35 + 1 + 1 + 213.
+
+### Checked repository callers (partial)
+
+This table records source-read dispatchers, argument builders and executable configuration, not help strings or suggested repair commands. Searches covered `src/heart/daemon`, the native CLI lifecycle files listed below, `scripts/`, `.github/workflows/`, `plugins/`, and `engine/tools/`, using executable names, `runV2Command`/`captureV2Command`, process argument builders, and scheduled `ouro poke` strings. **It is not a complete data-flow audit of the repository.** Unless a caller is listed here, its command/caller relationship is unchecked, not absent.
+
+| Checked caller | Command / call shape | Migration significance |
+|---|---|---|
+| `src/heart/daemon/ouro-entry.ts`, `cli-parse.ts`, `cli-exec.ts` | Parse and dispatch all registered `ouro` names; `handToV2` calls the generic v2 runner. | Every declaration is reachable through the CLI; this does not rule out external users. |
+| `src/heart/daemon/v2-daemon.ts:153–240`, `v2-lifecycle.ts:60–69` | Native `chat`; generic inherited/captured argv; lifecycle verbs with `--bundle`. | Keep native executable compatibility while `ouro` wraps it. |
+| `src/heart/daemon/cli-exec.ts:1219–1279,1358–1366,7128,7788`; `connect-v2.ts:160` | Native MCP/ACP serve, generic v2 command forwarding, `models`, `doctor`, and dynamically assembled connection commands. | Literal routes checked; full dynamic argument combinations unchecked. |
+| `src/heart/daemon/update-everything.ts:40`, `versions-here.ts:37,135` | Native `update`, `--version --json`, and rollback argv. | `ouro update` and version/rollback reporting still call v2. |
+| `src/heart/daemon/cli-exec.ts:9832–9834,9870–9915` | Writes `ouro hook session-start`, `stop`, `post-tool-use`; builds MCP server registrations/canary arguments. | Setup has durable callers; live Claude registration remains unchecked. |
+| `src/heart/daemon/task-scheduler.ts:269,283`; `src/heart/habits/habit-scheduler.ts:430`; `src/heart/awaiting/await-scheduler.ts:400` | Task scheduler emits `ouro poke … --task`; habit/await cron verification recognizes `ouro poke … --habit/--await`. | Keep old scheduled command compatibility; verification strings are not proof those forms are newly emitted. |
+| `engine/crates/ouro-cli/src/ouro_update.rs:232–233` | Installed `ouro self-update --unattended`. | Explicit v2-to-v1 command dependency. |
+| `engine/crates/ouro-cli/src/startup.rs:79,111`; `engine/tools/Register-OuroStartup.ps1:61` | Native `up` in startup jobs. | Do not remove or rewrite installed jobs during this work. |
+| `engine/crates/ouro-cli/src/restart_cli.rs:313`; `minder.rs:609`; `auto_update.rs:926`; `sense_connect.rs:1107` | Native `restart --bundle … --replacing …`, `mind --bundle …`, `doctor --bundle … --json`, `up --bundle … --check`. | Recovery callers remain native. No `update --at-lull` invocation is inferred from comments in these files. |
+| `plugins/ouroboros-agent/mcp.json` | Declares native `mcp-serve --agent default`. | Executable plugin configuration, not proof of a live connection. |
+| `scripts/package-e2e.cjs:85–98,286–317` | Runs installed `ouro --version` and `ouro help` through a dynamic binary path. | Checked argument builders, not a claim that package E2E was run in this audit. |
+| `scripts/release-smoke.cjs:168–189,244–253` | Published-package asset checks and `ouro --version` (also `ouro.bot --version`). | Release checks, not `help` or `self-update` callers. |
+| `scripts/self-update-package-e2e.cjs:99` | Installed `ouro self-update`. | Packed-package update consumer. |
+| `.github/workflows/ax-xray.yml:127–128,154–155`; `rust-v2-release.yml:128–130,194–200,460–461,549–552` | Built `ouro` entry point and `mcp-serve`; native `--version` and `help --json` release probes. | CI and release consumers; no workflow started by this audit. |
+| `engine/tools/installed_a2a.py:149`; `engine/tools/test_v2_install.py:302,343` | Native `up --synthetic --foreground`, `doctor`, and `up` through built/installed paths. | Disposable integration consumers. |
+| `engine/tools/lived-in/run_lived_in.py:4307`; `engine/tools/lived-in/windows_startup.ps1:99,194,208` | Dynamic native argv runner; Windows scenarios invoke `down`. | Harness callsites checked; exhaustive scenario argv enumeration unchecked. |
+| `src/__tests__/heart/daemon/v2-commands.test.ts` | Stub-runner coverage of forwarding declarations and approval argument adaptation. | Source-read tests, not live parity. All other test callers remain unchecked. |
+
+**Remaining inventory audit:** enumerate every test invocation, other source directories, generated startup arguments, indirect wrappers, and every lived-in scenario's argv. Check main-only `engine/crates/ouro-cli/src/time_turns.rs` callers separately. No completeness or “no caller” claim is made for those areas.
+
+### Habit cancellation and remaining setup/script gaps
+
+On this branch (`a6db057`), native v2 accepts `tune_habit` with `{"id":"<habit>","status":"cancelled"}`. This is a terminal state: `tune_habit` refuses reactivation, and `run_habit_now` refuses a manual run. Status changes are passed to connected copies; a copy that cannot confirm is reported rather than silently assumed stopped. `engine/crates/ouro-daemon/tests/copies.rs` contains isolated Git-backed two-copy pause, cancellation, and concurrent-status tests. The cancellation test checks both copies' state and that neither starts the next scheduled run. The main snapshot above does not yet include terminal cancellation.
+
+This does **not** make the v1 evidence-grounded lifecycle workflow available on v2: `src/heart/habits/habit-cancel.ts` grounds cancellation and writes its receipt; `cli-exec.ts` still gates `habit.cancel` through `HABIT_RUNS`. There is no native `habit cancel` CLI command. Offline-copy convergence, cancellation of an already running habit, and the v1 evidence/receipt workflow on v2 remain unchecked.
+
+- **Handle closed stdout pipes without panicking:** preserve script behavior when a reader closes stdout early. The native panic-policy test needs an independent panic trigger before broken-pipe behavior can change.
+- **Coordinate sync between v1 and v2:** verify manual `ouro sync` alongside a running v2 daemon; they use different sync implementations and locks. This shared-state case remains untested.
+- **Verify live Claude Code setup:** prove registration reaches a running v2 agent. Unlike Codex setup, the Claude branch does not run an MCP canary after registration; live setup remains untested.
+
 ## Actor Labels
 
 Every step below names who runs it, consistent with Ouroboros's repair-actor contract:

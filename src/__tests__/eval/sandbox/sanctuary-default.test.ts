@@ -2,8 +2,7 @@
  * The Butler stays the sandbox's default agent, byte for byte. Each recording under `fixtures/` was taken from
  * `runSandboxed` before agent profiles existed (origin/main 3245e9b92): every `docker` command line of a run, and
  * every file the agent container could read with its write and run bits and sha256. A run that names no agent, and
- * one that names the Butler's profile, must hand Docker exactly the same, for the replay eval's Telegram guest and for
- * the interviews' guest. Another agent's run differs only where its name and writable paths do.
+ * one that names the Butler's profile, must hand Docker exactly the same. Another agent's run differs only where its name and writable paths do.
  */
 import fs from "node:fs"
 import os from "node:os"
@@ -81,16 +80,9 @@ describe("the Butler as the sandbox's default agent", () => {
     expect(await record({})).toBe(golden("sanctuary-telegram-run.txt"))
   })
 
-  it("hands Docker the same commands and files for an interview guest", async () => {
-    const guest = { entry: "interview-guest-entry.js" as const, turn: { prefix: [], userText: "job" } }
-    expect(await record({ guest })).toBe(golden("sanctuary-interview-run.txt"))
-  })
-
   it("hands Docker the same when the Butler's profile is named", async () => {
     const profile = sanctuaryProfile({ bundleDir, seedBundleDir })
     expect(await record({ profile })).toBe(golden("sanctuary-telegram-run.txt"))
-    const guest = { entry: "interview-guest-entry.js" as const, turn: { prefix: [], userText: "job" } }
-    expect(await record({ profile, guest })).toBe(golden("sanctuary-interview-run.txt"))
   })
 
   it("puts another agent's bundle at its own path, with only its own writable paths, and starts it by name", async () => {

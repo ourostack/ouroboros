@@ -5,11 +5,14 @@
 //! "One answer per message").
 
 use crate::copy_repos::{git, init_bundle, init_remote};
+#[cfg(unix)]
+use ouro_arc::extract_habit_status;
 use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason, Trust,
+    CancelToken, Clock, Effect, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    Trust,
 };
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
@@ -17,13 +20,15 @@ use ouro_daemon::heart::copies::{
     AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
     report_at, turn_of,
 };
+use ouro_daemon::sense_bridge::{DaemonTurnRunner, host_config_from_daemon};
 use ouro_daemon::senses::peers;
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
     TurnRequest, build_sense_host, ensure_sense_token,
 };
 use ouro_mind::LaneName;
-use ouro_sense_host::host::{Copies as _, Host};
+use ouro_sense_host::friends::BundleFriends;
+use ouro_sense_host::host::{Copies as _, Host, HostParts};
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
@@ -46,7 +51,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -65,8 +70,32 @@ struct Model {
     /// The next call on any copy hangs while this is set, and takes it.
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
+    /// Asked this, it calls [`LookUp`] before it answers.
+    looks_up: Option<&'static str>,
     /// Its provider refuses this copy's sign-in.
     refused: AtomicBool,
+}
+
+/// Counts its calls on every copy.
+struct LookUp(Arc<AtomicUsize>);
+
+impl ToolExecutor for LookUp {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let tool = ToolDescriptor::new("look_up", "Looks it up.", json!({"type": "object"}));
+        vec![tool.with_effect(Effect::Read, false).in_chat()]
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        self.0.fetch_add(1, SeqCst);
+        ToolOutcome::ok("found")
+    }
+}
+
+/// Whether `message` says `what`, apart from the harness's own words before it.
+fn says(message: &ouro_core::Message, what: &str) -> bool {
+    let skip = usize::from(ouro_mind::prompt::turn_context_of(message).is_some());
+    let mut blocks = message.content.iter().skip(skip);
+    blocks.any(|b| matches!(b, ouro_core::ContentBlock::Text { text, .. } if text.contains(what)))
 }
 
 struct ModelCall {
@@ -114,7 +143,11 @@ impl ModelExecutor for Model {
         while hang.as_ref().is_some_and(|h| h.load(SeqCst)) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        if let Some((tool, input)) = self.tool.lock().unwrap().take() {
+        let last = request.messages.last();
+        let looks_up = (self.looks_up)
+            .filter(|what| last.is_some_and(|m| says(m, what)))
+            .map(|_| ("look_up", json!({})));
+        if let Some((tool, input)) = self.tool.lock().unwrap().take().or(looks_up) {
             let call = ouro_core::ContentBlock::tool_use("call-1", tool, input);
             let events = [
                 ModelEvent::Block(call),
@@ -192,6 +225,11 @@ struct World {
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// The tool call the next model call on any copy makes; it takes it.
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
+    /// What the copies' models look up first, and how often they did.
+    looks_up: Option<&'static str>,
+    looked_up: Arc<AtomicUsize>,
+    /// The machine that has room for one turn at a time.
+    one_turn: Option<&'static str>,
     /// Gives each copy [`mock_mcp_server`]'s tools, and calls to it this limit.
     mcp_limit: Option<Duration>,
     /// What the copies' schedulers still do.
@@ -221,6 +259,9 @@ impl World {
             chat: Arc::default(),
             hang: Arc::default(),
             tool: Arc::default(),
+            looks_up: None,
+            looked_up: Arc::default(),
+            one_turn: None,
             mcp_limit: None,
             ticks: Mutex::default(),
             vault: None,
@@ -310,6 +351,9 @@ impl World {
         if let Some(limit) = self.mcp_limit {
             daemon = daemon.with_tools(Box::new(slow_mcp(&root, limit)));
         }
+        if self.looks_up.is_some() {
+            daemon = daemon.with_tools(Box::new(LookUp(Arc::clone(&self.looked_up))));
+        }
         let daemon = Arc::new(daemon);
         let model = Arc::new(Model {
             machine,
@@ -317,11 +361,29 @@ impl World {
             trace_turns: Default::default(),
             hang: Arc::clone(&self.hang),
             tool: Arc::clone(&self.tool),
+            looks_up: self.looks_up,
             refused: AtomicBool::new(false),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
-        let host =
-            build_sense_host(daemon.clone(), executor.clone(), LaneName::Outward, vec![]).unwrap();
+        let host = if self.one_turn == Some(machine) {
+            let mut config = host_config_from_daemon(&daemon, vec![]);
+            config.max_queued_turns = 1;
+            let lane = LaneName::Outward;
+            Host::new(HostParts {
+                config,
+                store: daemon.arc_store().unwrap(),
+                friends: Arc::new(BundleFriends::new(daemon.bundle().root())),
+                runner: Arc::new(DaemonTurnRunner::new(
+                    daemon.clone(),
+                    executor.clone(),
+                    lane,
+                )),
+                clock: daemon.clock(),
+                telemetry: daemon.telemetry_sink(),
+            })
+        } else {
+            build_sense_host(daemon.clone(), executor.clone(), LaneName::Outward, vec![]).unwrap()
+        };
         let (seen, asked) = (host.clone(), Arc::downgrade(&daemon));
         let place = self.place(machine, id, on);
         let store = daemon.arc_store().unwrap();
@@ -949,6 +1011,225 @@ fn a_reminder_and_a_watch_set_in_a_chat_say_so_privately() {
     for shown in [remind, watch, list] {
         assert!(!shown.to_string().contains("said_by"), "{shown}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn pausing_a_habit_on_one_copy_pauses_all_live_copies_before_their_next_run() {
+    let w = World::new();
+    let first = w.start("mini");
+    let second = w.start("studio");
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+
+    w.clock.advance(60 * MINUTE);
+    second.copies.beat();
+    first.copies.beat();
+    let daemon = Arc::clone(&first.daemon);
+    let pause = std::thread::spawn(move || {
+        tool_by(
+            &daemon,
+            "tune_habit",
+            &json!({"id": "pulse", "status": "paused"}),
+        )
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while !pause.is_finished() {
+        assert!(
+            std::time::Instant::now() < until,
+            "habit pause did not reach both copies"
+        );
+        first.copies.make_calls();
+        second.copies.make_calls();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let result = pause.join().unwrap().unwrap();
+    assert_eq!(result["status"], "paused");
+    assert_eq!(result["also_on"], json!(["studio"]));
+    for copy in up {
+        let habit = copy
+            .store
+            .get_record(ouro_arc::KIND_HABITS, "pulse")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            extract_habit_status(&habit.body),
+            "paused",
+            "{}",
+            copy.machine
+        );
+    }
+
+    w.pass(2 * 60 * MINUTE, &up);
+    for copy in up {
+        assert!(
+            copy.store.latest_habit_receipt("pulse").unwrap().is_none(),
+            "{} started the paused habit again",
+            copy.machine
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_habit_on_one_copy_cancels_all_live_copies() {
+    cancelling_a_habit(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_overrides_a_newer_active_revision_on_another_copy() {
+    cancelling_a_habit(Some(("18446744073709551614:aaaaaaaaaaaaaaaa", "active")));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_an_already_cancelled_copy_is_idempotent() {
+    cancelling_a_habit(Some(("18446744073709551614:aaaaaaaaaaaaaaaa", "Cancelled")));
+    cancelling_a_habit(Some(("18446744073709551614:aaaaaaaaaaaaaaaa", "Canceled")));
+}
+
+#[cfg(unix)]
+fn cancelling_a_habit(remote_revision: Option<(&str, &str)>) {
+    let w = World::new();
+    let first = w.start("mini");
+    let second = w.start("studio");
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+
+    w.clock.advance(60 * MINUTE);
+    second.copies.beat();
+    first.copies.beat();
+    if let Some((revision, status)) = remote_revision {
+        let path = w.root("studio").join("habits/pulse.md");
+        let text = std::fs::read_to_string(&path).unwrap().replacen(
+            "status: active\n",
+            &format!("status: {status}\n_ouro_status_revision: {revision}\n"),
+            1,
+        );
+        std::fs::write(path, text).unwrap();
+    }
+    let daemon = Arc::clone(&first.daemon);
+    let cancel = std::thread::spawn(move || {
+        tool_by(
+            &daemon,
+            "tune_habit",
+            &json!({"id": "pulse", "status": "cancelled"}),
+        )
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while !cancel.is_finished() {
+        assert!(
+            std::time::Instant::now() < until,
+            "habit cancellation did not reach both copies"
+        );
+        first.copies.make_calls();
+        second.copies.make_calls();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let result = cancel.join().unwrap().unwrap();
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(result["also_on"], json!(["studio"]));
+    for copy in up {
+        let habit = copy
+            .store
+            .get_record(ouro_arc::KIND_HABITS, "pulse")
+            .unwrap()
+            .unwrap();
+        assert!(
+            extract_habit_status(&habit.body).eq_ignore_ascii_case("cancelled"),
+            "{}",
+            copy.machine
+        );
+    }
+
+    let path = w.root("mini").join("habits/pulse.md");
+    let mixed_case = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("status: cancelled", "status: Cancelled");
+    std::fs::write(path, mixed_case).unwrap();
+    let resume = tool_by(
+        &first.daemon,
+        "tune_habit",
+        &json!({"id": "pulse", "status": "active"}),
+    )
+    .unwrap_err();
+    assert!(
+        resume.contains("cancelled and cannot be resumed"),
+        "{resume}"
+    );
+    let run = tool_by(&first.daemon, "run_habit_now", &json!({"id": "pulse"})).unwrap_err();
+    assert!(run.contains("was cancelled and can't run"), "{run}");
+
+    w.pass(2 * 60 * MINUTE, &up);
+    for copy in up {
+        assert!(
+            copy.store.latest_habit_receipt("pulse").unwrap().is_none(),
+            "{} started the cancelled habit again",
+            copy.machine
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_habit_status_changes_converge_on_both_copies() {
+    let w = World::new();
+    let first = w.start("mini");
+    let second = w.start("studio");
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    w.clock.advance(SECOND);
+    second.copies.beat();
+    first.copies.beat();
+
+    let first_daemon = Arc::clone(&first.daemon);
+    let second_daemon = Arc::clone(&second.daemon);
+    let pause = std::thread::spawn(move || {
+        tool_by(
+            &first_daemon,
+            "tune_habit",
+            &json!({"id": "pulse", "status": "paused"}),
+        )
+    });
+    let resume = std::thread::spawn(move || {
+        tool_by(
+            &second_daemon,
+            "tune_habit",
+            &json!({"id": "pulse", "status": "active"}),
+        )
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while !pause.is_finished() || !resume.is_finished() {
+        assert!(
+            std::time::Instant::now() < until,
+            "concurrent habit status changes did not settle"
+        );
+        first.copies.make_calls();
+        second.copies.make_calls();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = pause.join().unwrap();
+    let _ = resume.join().unwrap();
+
+    let first_habit = first
+        .store
+        .get_record(ouro_arc::KIND_HABITS, "pulse")
+        .unwrap()
+        .unwrap();
+    let second_habit = second
+        .store
+        .get_record(ouro_arc::KIND_HABITS, "pulse")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        extract_habit_status(&first_habit.body),
+        extract_habit_status(&second_habit.body)
+    );
+    assert_eq!(
+        first_habit.body["frontmatter"]["_ouro_status_revision"],
+        second_habit.body["frontmatter"]["_ouro_status_revision"]
+    );
 }
 
 #[test]
@@ -1777,6 +2058,116 @@ fn an_answer_that_hangs_is_given_by_the_other_copy_and_sent_once() {
     hangs.store(false, SeqCst);
     w.pass_for_chats(MINUTE, &[&a, &b]);
     assert_eq!(a.sent() + b.sent(), 1);
+}
+
+/// The first in line for the text chat has room for one turn, and a Teams chat only it hears has
+/// that until the flag is cleared.
+fn first_in_line_is_full() -> (World, [Copy; 2], Chatting, Arc<AtomicBool>) {
+    let mut w = World::new();
+    (w.one_turn, w.looks_up) = (Some("mini"), Some("question two"));
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let teams = w.teams_on(&a);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let hangs = w.hang_next();
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while a.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (w, [a, b], teams, hangs)
+}
+
+/// How often each copy was asked question two, how often it was looked up, and the texts sent.
+fn work_on_two(w: &World, [a, b]: &[Copy; 2]) -> ([usize; 2], usize, usize) {
+    let asked = [a, b].map(|c| c.asked("question two"));
+    (asked, w.looked_up.load(SeqCst), a.sent() + b.sent())
+}
+
+/// The other copy answers a text that waits here for longer than a stuck turn is left alone, and
+/// then this one has room.
+fn waits_here_until_answered_there(hear: impl Fn(&World, &Copy)) {
+    let (w, copies, teams, hangs) = first_in_line_is_full();
+    let [a, b] = &copies;
+    for c in [a, b] {
+        hear(&w, c);
+    }
+    w.pass_for_chats_while_busy(5 * MINUTE, &[a, b]);
+    assert_eq!(work_on_two(&w, &copies), ([0, 1], 1, 1));
+    assert_eq!(sent_by(&teams), 0, "the first in line is still full");
+    hangs.store(false, SeqCst);
+    w.pass_for_chats(2 * MINUTE, &[a, b]);
+    assert_eq!(sent_by(&teams), 1);
+    assert_eq!(work_on_two(&w, &copies), ([0, 1], 1, 1));
+}
+
+#[test]
+fn a_text_that_waits_for_a_place_is_worked_on_by_one_copy() {
+    waits_here_until_answered_there(|w, copy| copy.hear(w.message("two")));
+}
+
+#[test]
+fn a_retried_text_that_waits_for_a_place_is_worked_on_by_one_copy() {
+    waits_here_until_answered_there(|w, copy| {
+        let message = w.message("two");
+        let event = ouro_arc::InboundEvent {
+            transport: "imessage",
+            idempotency_key: &message.idempotency_key,
+            payload: &json!({"sense_id": "imessage", "params": message}),
+        };
+        (copy.store)
+            .record_inbound(&event, w.clock.now_ms())
+            .unwrap();
+        (copy.store)
+            .fail_turn(&message.idempotency_key, "down", 0)
+            .unwrap();
+        assert_eq!(copy.host.replay_owed("imessage"), 1);
+    });
+}
+
+/// It needn't find out that the first in line gets nowhere.
+#[test]
+fn a_copy_with_room_answers_what_waits_for_a_place_elsewhere() {
+    let (w, copies, _teams, hangs) = first_in_line_is_full();
+    let [a, b] = &copies;
+    for c in [a, b] {
+        c.hear(w.message("two"));
+    }
+    w.pass_for_chats_while_busy(150 * SECOND, &[a, b]);
+    assert_eq!(work_on_two(&w, &copies), ([0, 1], 1, 1));
+    hangs.store(false, SeqCst);
+}
+
+#[test]
+fn a_text_only_one_copy_heard_is_answered_there_once_it_has_a_place() {
+    let (w, copies, _teams, hangs) = first_in_line_is_full();
+    let [a, b] = &copies;
+    a.hear(w.message("two"));
+    w.pass_for_chats_while_busy(4 * MINUTE, &[a, b]);
+    assert_eq!(work_on_two(&w, &copies), ([0, 0], 0, 0));
+    hangs.store(false, SeqCst);
+    w.pass_for_chats(2 * MINUTE, &[a, b]);
+    assert_eq!(work_on_two(&w, &copies), ([1, 0], 1, 1));
+}
+
+/// The copy with room began it and then stops. The first in line got its place meanwhile and left
+/// it alone.
+#[test]
+fn a_text_taken_from_a_full_copy_goes_back_to_it_when_the_other_stops() {
+    let (w, [a, b], teams, hangs) = first_in_line_is_full();
+    let hangs_too = w.hang_next();
+    for c in [&a, &b] {
+        c.hear(w.message("two"));
+    }
+    w.pass_for_chats_while_busy(2 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("question two"), 1);
+    hangs.store(false, SeqCst);
+    w.pass_for_chats_while_busy(MINUTE, &[&a, &b]);
+    assert_eq!((sent_by(&teams), a.asked("question two")), (1, 0));
+    drop(b);
+    w.pass_for_chats(5 * MINUTE, &[&a]);
+    assert_eq!((a.asked("question two"), a.sent()), (1, 1));
+    hangs_too.store(false, SeqCst);
 }
 
 #[test]
@@ -4406,6 +4797,11 @@ mod reconnect {
         w.clock.advance(SECOND);
         mini.copies.beat();
         studio.copies.beat();
+        // It tells the others before it begins, which takes one more exchange of notes.
+        wait_for("Studio did not take the text at expiry", || {
+            studio.copies.beat();
+            studio.asked("question one") == 1
+        });
         until_answered(&[&studio]);
         assert!(studio.host.wait_idle(Duration::from_secs(30)));
         w.clock.advance(SECOND);
@@ -5510,7 +5906,12 @@ fn a_task_held_back_here_lets_the_next_one_run() {
 /// The result of `tool` called on `daemon` from a Family turn.
 #[cfg(unix)]
 fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
-    let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+    tool_in("cli", daemon, tool, input)
+}
+
+#[cfg(unix)]
+fn tool_in(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
+    let mut req = TurnRequest::new(chat, &format!("/tool {tool} {input}"));
     req.trust = Trust::Family;
     // Named here, for Windows builds none of this.
     use std::sync::atomic::AtomicUsize;
@@ -5518,7 +5919,7 @@ fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, Str
     req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, SeqCst)));
     daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
     let store = daemon.arc_store().unwrap();
-    let session = daemon.canonical_session("cli");
+    let session = daemon.canonical_session(chat);
     let history = store.session_history_blob(&session).unwrap().unwrap();
     let history: Vec<Value> = serde_json::from_str(&history).unwrap();
     let blocks = history.iter().rev().filter_map(|m| m["content"].as_array());
@@ -5559,6 +5960,26 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let (here, here_job) = watch("sleep 601");
     let (older, older_job) = watch("sleep 602");
     let (early, early_job) = watch("sleep 603");
+    let lines = |command: &str| {
+        let input = json!({"command": command, "wake_on": "line", "match": "^READY",
+                           "debounce_seconds": 3600});
+        let made = tool_on(&first, "shell", input).unwrap();
+        let printed = || {
+            let job = tool_on(&first, "job_status", json!({"job_id": made["job_id"]})).unwrap();
+            job["log_tail"].as_str().unwrap().contains("READY")
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !printed() {
+            assert!(std::time::Instant::now() < until, "it never printed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        made["watch_id"].as_str().unwrap().to_string()
+    };
+    let unsent = lines("echo READY copied; sleep 605");
+    let left = lines("echo READY left; sleep 606");
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let linked = lines(&format!("echo READY {link}; sleep 607"));
     let to = w.root("studio").join("state/ouro.db");
     let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini"))).unwrap();
     db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
@@ -5603,6 +6024,9 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     assert!(done["job"].as_str().unwrap().contains("not confirmed"));
     assert_eq!(listed(&second, &early).0, "cancelled");
     assert!(runs(&early_job));
+    let done = tool_on(&second, "cancel_scheduled_task", json!({"id": left})).unwrap();
+    let job = done["job"].as_str().unwrap();
+    assert!(job.contains("cancel it again after that"), "{job}");
 
     w.pass(MINUTE, &up);
     assert!(!runs(&early_job));
@@ -5629,6 +6053,49 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     };
     let done = until_sent(&w, &up, cancel(&second, &kept)).unwrap();
     assert_eq!(done["job"], "stopped on mini");
+    assert!(done.get("unsent_lines").is_none(), "{done}");
+    // Its matched lines come back too, whether or not this machine has a record of it.
+    let unknown = lines("echo READY unknown; sleep 604");
+    // So do those an earlier run of its command had printed too.
+    let mut monitor = first.store.get_record("job_monitors", &unsent).unwrap();
+    let monitor = monitor.as_mut().unwrap();
+    monitor.body["repeats"] = json!(["READY before"]);
+    first
+        .store
+        .cas_update("job_monitors", &unsent, monitor.generation, &monitor.body)
+        .unwrap();
+    for (id, line) in [(&unsent, "READY copied"), (&unknown, "READY unknown")] {
+        let done = until_sent(&w, &up, cancel(&second, id)).unwrap();
+        assert_eq!(done["job"], "stopped on mini");
+        assert_eq!(done["unsent_lines"], json!([line]), "{done}");
+        assert_eq!(
+            done.get("unsent_repeats").is_some(),
+            id == &unsent,
+            "{done}"
+        );
+    }
+    // One whose cancel was left for that machine has them once it is cancelled again.
+    let after = until_sent(&w, &up, cancel(&second, &left)).unwrap();
+    assert_eq!(after["job"], "had already ended on mini");
+    assert_eq!(after["unsent_lines"], json!(["READY left"]), "{after}");
+    // The answer may have been lost, so asking again gives them again.
+    let again = until_sent(&w, &up, cancel(&second, &unsent)).unwrap();
+    assert_eq!(again["unsent_lines"], json!(["READY copied"]), "{again}");
+    assert_eq!(again["unsent_repeats"], json!(["READY before"]), "{again}");
+    // A private link's key goes to the chat that set the watch, and to no other.
+    let (daemon, input) = (Arc::clone(&second.daemon), json!({"id": linked}));
+    let other =
+        std::thread::spawn(move || tool_in("other", &daemon, "cancel_scheduled_task", &input));
+    let other = until_sent(&w, &up, other).unwrap();
+    let hidden = "READY https://plans.example/s/[REDACTED:link-key]";
+    assert_eq!(other["unsent_lines"], json!([hidden]), "{other}");
+    assert_eq!(other["task"]["created_by_session"], "cli", "{other}");
+    let how = other["hidden"].as_str().unwrap();
+    assert!(how.contains("cancelling this again from the chat"), "{how}");
+    let own = until_sent(&w, &up, cancel(&second, &linked)).unwrap();
+    let whole = json!([format!("READY {link}")]);
+    assert_eq!(own["unsent_lines"], whole, "{own}");
+    assert!(own.get("hidden").is_none(), "{own}");
     w.pass(15 * SECOND, &up);
     assert!(!runs(&kept_job));
     assert_eq!(listed(&second, &kept).0, "cancelled");
@@ -5663,7 +6130,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
         listed(&second, &ends),
         (json!("ended"), mini.clone(), json!(true))
     );
-    let over = tool_on(&second, "cancel_scheduled_task", json!({"id": ends})).unwrap();
+    let over = until_sent(&w, &up, cancel(&second, &ends)).unwrap();
     assert_eq!(over["job"], "had already ended on mini");
 
     // Its machine doesn't get the call, but reads the note.
@@ -5671,6 +6138,18 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let done = until_sent(&w, &up, cancel(&second, &here)).unwrap();
     let job = done["job"].as_str().unwrap();
     assert!(job.starts_with("not confirmed stopped: mini"), "{job}");
+    // One known to be over there says so, and that its lines are still to be had.
+    let over = until_sent(&w, &up, cancel(&second, &ends)).unwrap();
+    let said = over["job"].as_str().unwrap();
+    assert!(
+        said.starts_with("had already ended on mini. ")
+            && said.contains("lines you hadn't had are still there")
+            && !said.contains("Not cancelled"),
+        "{said}"
+    );
+    // An id only that machine could know may still be there.
+    let said = until_sent(&w, &up, cancel(&second, "watch-unheard")).unwrap_err();
+    assert!(said.contains("so it may be there"), "{said}");
     std::fs::remove_file(&hook).unwrap();
     w.pass(MINUTE, &up);
     assert!(!runs(&here_job));
@@ -5772,6 +6251,73 @@ fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
         (&done["status"], &done["job"]),
         (&json!("cancelled"), &Value::Null)
     );
+}
+
+/// A cancel that waited for its machine gives the lines of a wake that a restart there cut off,
+/// unless its turn had finished a step: that one goes on with them.
+#[cfg(unix)]
+#[test]
+fn a_cancel_left_for_a_machine_keeps_the_lines_of_a_wake_it_was_cut_off_from() {
+    for stepped in [false, true] {
+        assert_eq!(lines_of_a_wake_cut_off(stepped).is_null(), stepped);
+    }
+}
+
+/// What asking again gives of a wake's one line, when a restart cut its turn off.
+#[cfg(unix)]
+fn lines_of_a_wake_cut_off(stepped: bool) -> Value {
+    let w = World::new();
+    let gone = w.start("mini");
+    w.pass(MINUTE, &[&gone]);
+    let input = json!({"command": "sleep 600", "wake_on": "line", "match": "^READY",
+        "expires_in_minutes": 600});
+    let made = tool_on(&gone, "shell", input).unwrap();
+    let id = made["watch_id"].as_str().unwrap();
+    w.copy_database();
+    let copied = w.start("studio");
+    w.pass(2 * MINUTE, &[&gone, &copied]);
+    let change = |kind: &str, fields: Value| {
+        let mut row = gone.store.get_record(kind, id).unwrap().unwrap();
+        for (key, value) in fields.as_object().unwrap() {
+            row.body[key] = value.clone();
+        }
+        let done = gone.store.cas_update(kind, id, row.generation, &row.body);
+        done.unwrap();
+    };
+    let now = w.clock.now_ms();
+    let wake =
+        json!({"reason": "matched", "at_ms": now, "last": false, "lines": ["READY cut off"]});
+    change("job_monitors", json!({"wake": wake}));
+    change(
+        "scheduled_tasks",
+        json!({"status": "running", "claimed_at_ms": now, "next_run_ms": now}),
+    );
+    let run = format!("scheduled:{id}:{now}");
+    cut_off_in(&gone.store, &format!("scheduled:{id}"), &run, now);
+    if stepped {
+        gone.store.note_turn_step(&run).unwrap();
+    }
+    drop(gone);
+
+    w.pass(5 * MINUTE, &[&copied]);
+    let done = tool_on(&copied, "cancel_scheduled_task", json!({"id": id})).unwrap();
+    let job = done["job"].as_str().unwrap();
+    assert!(job.starts_with("not confirmed stopped: mini"), "{job}");
+    w.pass(MINUTE, &[&copied]);
+
+    let back = w.start("mini");
+    let up = [&back, &copied];
+    w.pass(2 * MINUTE, &up);
+    let (daemon, input) = (Arc::clone(&copied.daemon), json!({"id": id}));
+    let again = std::thread::spawn(move || tool_by(&daemon, "cancel_scheduled_task", &input));
+    let done = until_sent(&w, &up, again).unwrap();
+    assert_eq!(done["job"], "had already ended on mini");
+    let lines = done["unsent_lines"].clone();
+    assert!(
+        lines.is_null() || lines == json!(["READY cut off"]),
+        "{done}"
+    );
+    lines
 }
 
 /// Work on a wake goes on past the watch's expiry, for as long as its machine can be heard.
@@ -7176,11 +7722,12 @@ mod only_one_has {
             );
         }
         assert!(home.host.wait_idle(Duration::from_secs(30)));
-        // Nothing of it stays on the way.
+        // Nothing of it stays on the way, nor of asking the other machine who the sender is.
         let until = std::time::Instant::now() + Duration::from_secs(30);
         while !left_of_calls(&w).is_empty() {
             assert!(std::time::Instant::now() < until, "{}", left_of_calls(&w));
             home.copies.make_calls();
+            other.copies.make_calls();
             std::thread::sleep(Duration::from_millis(100));
         }
 
@@ -7324,6 +7871,55 @@ mod only_one_has {
         let both = timed("text-2", &first);
         w.clock.advance(2 * 24 * 60 * MINUTE);
         timed("text-3", &both[1..]);
+    }
+
+    #[test]
+    fn a_friend_texting_from_a_new_number_is_known_by_a_card_on_the_other_machine() {
+        let w = World::new();
+        let kit = json!({"id": "kit", "name": "Kit", "trustLevel": "friend", "externalIds": [
+            {"provider": "imessage-handle", "externalId": "kit@example.test"}]});
+        for machine in ["mini", "studio"] {
+            std::fs::write(w.root(machine).join("friends/kit.json"), kit.to_string()).unwrap();
+        }
+        let home = w.home("mini");
+        std::fs::create_dir_all(home.join(".ouro-cli/imsg")).unwrap();
+        std::fs::write(home.join(".ouro-cli/imsg/imsg.sock"), "").unwrap();
+        let book = home.join("Library/Application Support/AddressBook");
+        std::fs::create_dir_all(&book).unwrap();
+        let book = rusqlite::Connection::open(book.join("AddressBook-v22.abcddb")).unwrap();
+        book.execute_batch(
+            "CREATE TABLE ZABCDRECORD (Z_PK INTEGER PRIMARY KEY, ZFIRSTNAME TEXT, ZLASTNAME TEXT,
+                 ZNICKNAME TEXT, ZORGANIZATION TEXT);
+             CREATE TABLE ZABCDPHONENUMBER (ZOWNER INTEGER, ZFULLNUMBER TEXT);
+             CREATE TABLE ZABCDEMAILADDRESS (ZOWNER INTEGER, ZADDRESS TEXT);
+             INSERT INTO ZABCDRECORD (Z_PK, ZFIRSTNAME) VALUES (1, 'Kit');
+             INSERT INTO ZABCDPHONENUMBER VALUES (1, '(555) 010-0001');
+             INSERT INTO ZABCDEMAILADDRESS VALUES (1, 'kit@example.test');",
+        )
+        .unwrap();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+
+        let from = |number: &str, id: &str| {
+            let mut message = w.message(id);
+            message.sender_external_id = number.into();
+            message.conversation_id = format!("iMessage;-;{number}");
+            message
+        };
+        // A stranger until the turn has read the card.
+        let ack = second.sense.send_inbound(&from("+15550100001", "from-kit"));
+        assert!(!ack.unwrap().accepted);
+        let until = std::time::Instant::now() + Duration::from_secs(120);
+        while total(&up, "question from-kit") == 0 {
+            assert!(std::time::Instant::now() < until, "Kit was never answered");
+            w.pass(15 * SECOND, &up);
+            for copy in up {
+                copy.copies.make_calls();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(total(&up, "question from-kit"), 1);
     }
 
     #[test]

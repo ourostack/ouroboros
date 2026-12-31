@@ -1,0 +1,2 @@
+- On Linux, `ouro-v2 down` now also stops an agent whose service has just failed and is waiting for systemd to start it again. Before, `down` left it alone and the agent came back by itself.
+- On Linux, `ouro-v2 down` now also stops an agent's service when you run it from cron or `su`, give the agent's folder by a link, or use another copy of `ouro-v2`. Before, it could say the agent was stopped while systemd was about to start it again.

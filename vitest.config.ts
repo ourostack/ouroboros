@@ -51,8 +51,6 @@ export default defineConfig({
       "src/__tests__/integration/**",
       // Need Docker; `npm run test:eval-sandbox` runs them.
       "src/__tests__/eval/e2e.integration.test.ts",
-      "src/__tests__/eval/profile.integration.test.ts",
-      "src/__tests__/eval/u-e2e.integration.test.ts",
       "src/__tests__/senses/cli/*.tsx",
     ],
     maxWorkers: 1,
@@ -68,8 +66,6 @@ export default defineConfig({
         "src/senses/cli/**",
         "src/senses/*-entry.ts",
         "src/eval/*-entry.ts",
-        // Ouro AX v1.3.445, vendored unchanged and tested upstream; the X arm built on it is tested here.
-        "src/eval/interviews/guest/ax/**",
         // The Ouro AX kit, vendored from Ouro UI through upstream-sources.lock.json and tested there.
         "src/ouro-ax/**",
         "src/senses/voice/index.ts",

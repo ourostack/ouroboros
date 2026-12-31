@@ -140,6 +140,19 @@ describe("getSettleRetryError with obligation and truth checks", () => {
     expect(result).toBe(OBLIGATION_MSG)
   })
 
+  it("doesn't hold a turn that wasn't offered ponder to the agent's pending work", () => {
+    const pending = {
+      status: "queued" as const, content: null, origin: null, mode: "reflect" as const, obligationStatus: "pending" as const,
+      surfacedResult: null, queuedAt: null, startedAt: null, surfacedAt: null,
+    }
+    const settleWith = (offersPonder: boolean, mustResolve = false) =>
+      getSettleRetryError(mustResolve, undefined, false, undefined, false, false, false, undefined, pending, false, offersPonder)
+    expect(settleWith(false)).toBeNull()
+    expect(settleWith(true)).toBe(OBLIGATION_MSG)
+    // The other settle checks still apply to it.
+    expect(settleWith(false, true)).toContain("missing required intent")
+  })
+
   it("allows pending obligation when sawPonder", () => {
     const innerJob = {
       status: "queued" as const,

@@ -67,7 +67,7 @@ use ouro_daemon::credentials::{
 };
 use ouro_daemon::heart::launchd;
 use ouro_daemon::nerves::surface_usage::{
-    Surface, ledger_since, usage_from_counters, usage_report,
+    Surface, dropped_usage, ledger_since, usage_from_counters, usage_report,
 };
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
@@ -610,14 +610,18 @@ const COMMANDS: &[Command] = &[
                 "check",
                 "Check whether a credential is configured without exposing it",
             ),
-            Flag::bool_opt("delete", "Remove the stored credential for this provider"),
+            Flag::bool_opt("delete", "Remove a local credential or a second Copilot sign-in, not a shared vault credential"),
             Flag::bool_opt(
                 "second",
                 "With github-copilot: act on the agent's second sign-in, which it uses while GitHub refuses the first. Use one from another app or account, so that one cancelled approval can't end both",
             ),
             Flag::bool_opt(
                 "from-vault",
-                "Replace this machine's github-copilot credential with the one in the agent's vault",
+                "Use the provider credential now in the agent's vault on this machine",
+            ),
+            Flag::bool_opt(
+                "replace",
+                "With --from-vault: take the vault's API key even when this machine holds a different one, which is then gone",
             ),
             CRED_STDIN,
             CRED_FILE,
@@ -1321,7 +1325,7 @@ const COMMANDS: &[Command] = &[
             BUNDLE,
             Flag::bool_opt(
                 "at-lull",
-                "Set by the launchd job a daemon starts hourly while autoUpdate is on: wait up to an hour for a lull in every agent this install starts, install the latest release, restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
+                "Set by the launchd job a daemon starts while autoUpdate is on: look for a newer release every minute, install it at a lull in every agent this install starts (at once when it is urgent, and after 24 hours anyway), restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
             ),
         ],
         refusals: &["unsupported_target", "rate_limited", "checksum_mismatch", "update_failed"],
@@ -3702,6 +3706,7 @@ fn auth_from_vault(
     creds: &CredentialManager,
     root: &Path,
     agent: &str,
+    replace: bool,
 ) -> ExecResult {
     if !creds.vault_reads_provider(provider) {
         let store = format!(
@@ -3709,7 +3714,7 @@ fn auth_from_vault(
             named(provider),
             memory_cli::shell_word(&root.display().to_string())
         );
-        return if matches!(provider, "github-copilot" | SECOND_COPILOT) {
+        return if ouro_daemon::credentials::vault_provider(provider).is_some() {
             auth_refused(
                 "this agent has no vault to read: `agent.json` names none, or its folder isn't in `~/AgentBundles`".into(),
                 store,
@@ -3717,15 +3722,13 @@ fn auth_from_vault(
             )
         } else {
             auth_refused(
-                format!(
-                    "`--from-vault` reads only github-copilot's credential, not `{provider}`'s"
-                ),
+                format!("`--from-vault` doesn't support `{provider}`"),
                 store,
                 "agent-runnable",
             )
         };
     }
-    let source = match creds.store_from_provider_vault(provider) {
+    let source = match creds.store_from_provider_vault(provider, replace) {
         Ok(source) => source,
         Err(CredentialError::Missing { .. }) => {
             return auth_refused(
@@ -3735,6 +3738,20 @@ fn auth_from_vault(
                     ouro_daemon::providers::sign_in(&memory_cli::shell_word(agent), provider)
                 ),
                 "human-required",
+            );
+        }
+        Err(e @ CredentialError::Differs { .. }) => {
+            let auth = format!(
+                "{TOOL_NAME} auth --provider {} --bundle {}",
+                named(provider),
+                memory_cli::shell_word(&root.display().to_string())
+            );
+            return auth_refused(
+                format!("{e}, so nothing was changed"),
+                format!(
+                    "to use the vault's and lose this machine's, run `{auth} --from-vault --replace`; if this machine's is newer, pipe it into `{auth} --credential-stdin` to save it in the vault too"
+                ),
+                "agent-runnable",
             );
         }
         Err(e) => {
@@ -3820,10 +3837,48 @@ fn run_auth(
                 "agent-runnable",
             );
         }
-        return auth_from_vault(provider, creds, root, agent);
+        return auth_from_vault(provider, creds, root, agent, has(p, "replace"));
+    }
+    if has(p, "replace") {
+        return auth_refused(
+            "`--replace` only goes with `--from-vault`".into(),
+            "leave `--replace` out".into(),
+            "agent-runnable",
+        );
     }
 
     if has(p, "delete") {
+        // Don't remove a local copy only to restore it on the very next lookup. The shared
+        // provider item belongs to `ouro` too; only the second Copilot sign-in is v2's alone.
+        // A vault that can't be read doesn't keep a credential on a machine it should leave.
+        let mut unchecked = String::new();
+        if provider != SECOND_COPILOT
+            && !creds.vault_connected()
+            && creds.vault_reads_provider(provider)
+        {
+            let why = match creds.provider_has_vault_copy(provider) {
+                Ok(false) => None,
+                Ok(true) => Some("the agent's vault would supply it again".to_owned()),
+                Err(error) => {
+                    unchecked = format!(
+                        " Couldn't check the agent's vault, and a copy there would be used once it opens: {error}."
+                    );
+                    None
+                }
+            };
+            if let Some(why) = why {
+                return auth_refused(
+                    format!(
+                        "`{provider}` is unchanged: {why}. `--delete` can't remove a shared vault copy"
+                    ),
+                    format!(
+                        "to replace it, run `{TOOL_NAME} auth --provider {named} --credential-stdin --bundle {}`",
+                        memory_cli::shell_word(&root.display().to_string())
+                    ),
+                    "agent-runnable",
+                );
+            }
+        }
         let deleted = creds.delete(provider);
         // The keychain's own refusal isn't in that answer.
         let kept = || creds.status(provider, false).configured;
@@ -3845,7 +3900,10 @@ fn run_auth(
         let told = ToldDaemon::tell(root, provider);
         let mut out = OutcomeBuilder::done(
             "auth",
-            format!("Removed stored credential for `{provider}`.{}", told.said),
+            format!(
+                "Removed stored credential for `{provider}`.{unchecked}{}",
+                told.said
+            ),
         );
         out.target = Some(AxRef {
             kind: "provider".into(),
@@ -3859,7 +3917,10 @@ fn run_auth(
         )];
         told.on(&mut out);
         return ExecResult::Outcome {
-            text: format!("auth {provider}: deleted{}", after(&told.said)),
+            text: format!(
+                "auth {provider}: deleted{}",
+                after(&format!("{unchecked}{}", told.said))
+            ),
             outcome: Box::new(out),
         };
     }
@@ -4092,7 +4153,15 @@ fn rate_limit_fix(again: &str, repo: &str, problem: &str) -> String {
     let sign_in = if !problem.contains(updater::ANONYMOUS) {
         ""
     } else if repo == updater::DEFAULT_REPO {
-        ". To go on now, sign in to GitHub first: `gh auth login`, or set `GITHUB_TOKEN` or `GH_TOKEN`"
+        // `gh` was asked first, so the problem says so when a sign-in is what's missing. One that
+        // is there and failed gives way to waiting: another token of that account shares its limit.
+        if problem.contains("install `gh`") {
+            ". To go on now, sign in to GitHub first: install `gh` and run `gh auth login`, or set `GITHUB_TOKEN` or `GH_TOKEN`"
+        } else if problem.contains("gh auth login") {
+            ". To go on now, sign in to GitHub first: `gh auth login`, or set `GITHUB_TOKEN` or `GH_TOKEN`"
+        } else {
+            ""
+        }
     } else {
         ". To go on now, set `GITHUB_TOKEN` or `GH_TOKEN` first"
     };
@@ -4981,7 +5050,7 @@ fn execute(
                 let binary = ins.install_dir.join(target.main_binary_name());
                 let again = runnable_command(&update_command(p, None), &binary);
                 let mut text = format!(
-                    "installed ouro-v2 {} in {} ({} programs), the release unpacked in {}. Whether a newer one is out couldn't be checked: {}. To check later, run `{again}`",
+                    "installed ouro-v2 {} in {} ({} programs), the release unpacked in {}. A newer one couldn't be looked for or downloaded: {}. To check later, run `{again}`",
                     ins.version,
                     ins.install_dir.display(),
                     ins.installed_binaries.len(),
@@ -5284,6 +5353,27 @@ fn execute_for_bundle(
                         lines.push(line);
                     }
                     if live {
+                        if let Some(files) = data["process_files"].as_object() {
+                            let limit = |key| {
+                                files
+                                    .get(key)
+                                    .and_then(Value::as_u64)
+                                    .map_or_else(|| "unlimited".to_string(), |n| n.to_string())
+                            };
+                            let open = files
+                                .get("open")
+                                .and_then(Value::as_u64)
+                                .map_or_else(|| "unavailable".to_string(), |n| n.to_string());
+                            lines.push(format!(
+                                "  files: {open} open; soft limit {}, hard limit {} (daemon pid {})",
+                                limit("soft_limit"),
+                                limit("hard_limit"),
+                                files.get("pid").unwrap_or(&Value::Null)
+                            ));
+                            if let Some(error) = files.get("error").and_then(Value::as_str) {
+                                lines.push(format!("    {error}"));
+                            }
+                        }
                         let restarting = auto_update::restarting_now(user_home_dir().as_deref());
                         let build = doctor_build::report(Some(&data), None, restarting.as_ref());
                         lines.push(format!(
@@ -5632,19 +5722,21 @@ fn execute_for_bundle(
                     Ok((
                         usage_report(&store, now_ms, days, &declared)?,
                         ledger_since(&store)?,
+                        dropped_usage(&store, now_ms, days)?,
                     ))
                 })
             } else {
                 Ok((
                     usage_from_counters(Vec::new(), now_ms, days, &declared),
                     None,
+                    Vec::new(),
                 ))
             };
             match report {
-                Ok((surfaces, since)) => {
+                Ok((surfaces, since, dropped)) => {
                     let unused = surfaces.iter().filter(|u| u.calls == 0).count();
                     let failing = surfaces.iter().filter(|u| u.errors > 0).count();
-                    let text = format!(
+                    let mut text = format!(
                         "ax usage {agent}: {} surface(s) over {days} day(s), counted since {}; {unused} unused, {failing} with errors",
                         surfaces.len(),
                         since.as_deref().unwrap_or("never")
@@ -5660,7 +5752,28 @@ fn execute_for_bundle(
                         holds: Some(true),
                         how: "read the usage ledger in state/ouro.db and joined it with the declared tools and commands".into(),
                     };
-                    out.data = Some(json!({ "days": days, "since": since, "surfaces": surfaces }));
+                    for used in &dropped {
+                        text.push_str(&format!(
+                            "\ndropped requests to {}: {} input, {} output, {} cache read and {} cache write tokens",
+                            used.model,
+                            used.input_tokens,
+                            used.output_tokens,
+                            used.cache_read_tokens,
+                            used.cache_write_tokens
+                        ));
+                        if used.requests_not_fully_counted > 0 {
+                            text.push_str(&format!(
+                                "; {} not fully counted",
+                                used.requests_not_fully_counted
+                            ));
+                        }
+                    }
+                    out.data = Some(json!({
+                        "days": days,
+                        "since": since,
+                        "surfaces": surfaces,
+                        "dropped_model_requests": dropped,
+                    }));
                     ExecResult::Outcome {
                         outcome: Box::new(out),
                         text,
@@ -7113,8 +7226,36 @@ fn usage_output(u: Usage, json_mode: bool) -> Output {
 
 /// Runs the CLI over `args` (without the program name); `stdin` is read only for
 /// `--credential-stdin`.
+///
+/// The binary calls [`prepare_process`] first; embedded CLI readers leave their
+/// host process's limits alone.
 pub fn run(args: &[String], stdin: &mut dyn Read) -> Output {
     run_with(args, stdin, None)
+}
+
+/// Pre-thread setup for a real foreground daemon, including old LaunchAgent argv.
+pub fn prepare_process(args: &[String]) -> Result<(), Output> {
+    let Ok(parsed) = parse(args) else {
+        return Ok(());
+    };
+    if parsed.command == "up" && has(&parsed, "foreground") && !has(&parsed, "check") {
+        ouro_daemon::process_files::raise_soft_limit()
+            .map_err(|why| process_startup_error(&parsed, why))?;
+    }
+    Ok(())
+}
+
+fn process_startup_error(parsed: &Parsed, why: String) -> Output {
+    let outcome = failure(
+        "up",
+        "control_api_error",
+        why,
+        "check the process's open-file limits, then retry `ouro-v2 up --foreground`".into(),
+    );
+    if let (Ok(root), Some(error)) = (resolve_bundle_dir(parsed), outcome.error.as_ref()) {
+        early_end::leave(&root, error);
+    }
+    render_outcome(&outcome, String::new(), parsed.json)
 }
 
 /// Like [`run`], with the writer the `mcp-serve` and `acp-serve` commands speak their protocol
@@ -7410,6 +7551,32 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn a_file_limit_startup_failure_keeps_its_reason_for_a_background_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files.ouro");
+        std::fs::create_dir(&root).unwrap();
+        let args = [
+            "up",
+            "--foreground",
+            "--bundle",
+            root.to_str().unwrap(),
+            "--json",
+        ]
+        .map(str::to_string);
+        let parsed = parse(&args).ok().unwrap();
+        let why = "cannot raise the daemon's open-file soft limit: permission denied";
+        let output = process_startup_error(&parsed, why.into());
+        let answer: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(answer["error"]["problem"], why, "{answer}");
+        assert_eq!(output.exit, EXIT_ERROR);
+        let mut reader = early_end::Watch::new(&root, 0, None);
+        assert!(
+            matches!(reader.ended(), Some(early_end::Ended::Because(error)) if error.problem == why)
+        );
+        assert!(root.join("state/daemon.start-failed.json").exists());
+    }
+
+    #[test]
     fn node_does_not_stand_in_for_desk_and_a_slow_desk_does_not_stop_the_daemon() {
         let (node_done, node) = mpsc::channel();
         let (_held, fetched) = mpsc::channel();
@@ -7478,8 +7645,15 @@ pub(crate) mod tests {
     #[test]
     fn a_rate_limit_only_suggests_a_sign_in_the_update_can_use() {
         let problem = format!("{} {}", updater::RATE_LIMITED, updater::ANONYMOUS);
-        let ours = rate_limit_fix("x", updater::DEFAULT_REPO, &problem);
+        let signed_out = format!("{problem}; to sign in, run `gh auth login`");
+        let ours = rate_limit_fix("x", updater::DEFAULT_REPO, &signed_out);
         assert!(ours.contains("gh auth login"), "{ours}");
+        let missing = format!("{problem}; to sign in, install `gh`, then run `gh auth login`");
+        let missing = rate_limit_fix("x", updater::DEFAULT_REPO, &missing);
+        assert!(missing.contains("install `gh`"), "{missing}");
+        // `gh` is signed in and its own limit is used up.
+        let spent = rate_limit_fix("x", updater::DEFAULT_REPO, &problem);
+        assert_eq!(spent, "run `x` again after that");
         let other = rate_limit_fix("x", "someone/else", &problem);
         assert!(
             other.contains("GH_TOKEN") && !other.contains("gh auth"),
@@ -7539,16 +7713,130 @@ pub(crate) mod tests {
             panic!("{raw:?} parses")
         };
         let mut stdin = Cursor::new(stdin.to_string());
-        let ExecResult::Outcome { outcome, .. } = run_auth(&parsed, creds, root, "ada", &mut stdin)
+        let ExecResult::Outcome { outcome, text } =
+            run_auth(&parsed, creds, root, "ada", &mut stdin)
         else {
             panic!("auth answers with an outcome")
         };
-        json!({"data": outcome.data, "error": outcome.error, "next": outcome.next})
+        let out = render_outcome(&outcome, text, false);
+        let mut answer = outcome.to_json();
+        answer["text"] = json!(format!("{}{}", out.stdout, out.stderr));
+        answer["exit"] = json!(out.exit);
+        answer
     }
 
     pub(crate) fn keychain_only() -> CredentialManager {
         CredentialManager::new("ada", Arc::new(ouro_core::redact::SecretRedactor::new()))
             .with_keychain(Arc::new(ouro_daemon::MemoryKeychain::new()))
+    }
+
+    #[test]
+    fn api_key_auth_recovers_each_provider_and_reports_a_local_only_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = ouro_vault::stand_in::StandIn::start("fixture@example.invalid", "stand-in");
+        let vault = server.vault(dir.path(), "ada");
+        let local = || keychain_only().with_agent_vault(vault.clone());
+        let creds = local();
+        for provider in [
+            "anthropic",
+            "openai-codex",
+            "minimax",
+            "openai",
+            "openai-compat",
+        ] {
+            let key = format!("dummy-{provider}");
+            let saved = auth(&creds, dir.path(), &[provider, "--credential-stdin"], &key);
+            assert_eq!(saved["data"]["source"], "keychain");
+            assert_eq!(saved["data"]["vault"], "saved");
+            assert!(!saved.to_string().contains(&key));
+            let empty = local();
+            let lookup = || {
+                empty
+                    .resolve(provider, &CredentialLookup::default())
+                    .unwrap()
+            };
+            assert_eq!(lookup().source, CredentialSource::Vault);
+            empty.forget(provider);
+            assert_eq!(lookup().source, CredentialSource::Keychain);
+            assert_eq!(lookup().secret.as_str(), key);
+            vault
+                .save_provider_api_key(provider, "dummy-replacement")
+                .unwrap();
+            // The key here may be the newer one, so it goes only when that is asked for.
+            let kept = auth(&empty, dir.path(), &[provider, "--from-vault"], "");
+            assert_eq!(kept["exit"], EXIT_ERROR);
+            assert!(kept["text"].as_str().unwrap().contains("--replace"));
+            assert!(!kept.to_string().contains("dummy-"));
+            assert_eq!(lookup().secret.as_str(), key);
+            empty.forget(provider);
+            assert_eq!(lookup().secret.as_str(), key);
+            let replace = [provider, "--from-vault", "--replace"];
+            let taken = auth(&empty, dir.path(), &replace, "");
+            assert_eq!(taken["data"]["from"], "vault");
+            // The same key on both sides needs no such say.
+            let same = auth(&empty, dir.path(), &[provider, "--from-vault"], "");
+            assert_eq!(same["data"]["from"], "vault");
+            assert_eq!(lookup().secret.as_str(), "dummy-replacement");
+        }
+        server.account().instead = vec![("/api/ciphers", 403, json!({"message":"dummy-local"}))];
+        let answer = auth(
+            &creds,
+            dir.path(),
+            &["anthropic", "--credential-stdin"],
+            "dummy-local",
+        );
+        assert_eq!(answer["exit"], EXIT_DONE);
+        assert_eq!(answer["data"]["source"], "keychain");
+        assert_eq!(answer["data"]["vault"], "not-saved");
+        assert!(answer["text"].as_str().unwrap().contains("couldn't save"));
+        assert!(!answer.to_string().contains("dummy-local"));
+        server.account().instead = vec![("/api/sync", 403, json!({}))];
+        let failed = auth(&creds, dir.path(), &["anthropic", "--from-vault"], "");
+        assert_eq!(failed["exit"], EXIT_ERROR);
+        let retained = creds
+            .resolve("anthropic", &CredentialLookup::default())
+            .unwrap();
+        assert_eq!(retained.secret.as_str(), "dummy-local");
+        let alone = auth(&creds, dir.path(), &["anthropic", "--replace"], "");
+        assert!(alone["text"].as_str().unwrap().contains("--from-vault"));
+    }
+
+    #[test]
+    fn a_vault_that_cant_be_read_stops_neither_the_environment_nor_a_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let shut = || {
+            keychain_only().with_provider_vault(Arc::new(|_: &str| Err("fixture refusal".into())))
+        };
+        let lookup = |allow_env_fallback| CredentialLookup {
+            allow_env_fallback,
+            env_override: Some([("ANTHROPIC_API_KEY".into(), "dummy-env".into())].into()),
+            ..Default::default()
+        };
+        let kept = Arc::new(ouro_daemon::MemoryKeychain::new());
+        let creds = shut().with_keychain(kept.clone());
+        let refused = creds.resolve("anthropic", &lookup(false)).unwrap_err();
+        assert!(refused.to_string().contains("fixture refusal"));
+        let found = creds.resolve("anthropic", &lookup(true)).unwrap();
+        assert_eq!(found.source, CredentialSource::Env);
+        assert_eq!(found.secret.as_str(), "dummy-env");
+        // It isn't remembered: once a store can be read, its own key is used.
+        let item = ("ouroboros-v2.ada", "providers/anthropic");
+        ouro_daemon::KeychainBackend::set(&*kept, item.0, item.1, "dummy-kept").unwrap();
+        let found = creds.resolve("anthropic", &lookup(true)).unwrap();
+        assert_eq!(found.source, CredentialSource::Keychain);
+
+        let creds = shut();
+        creds.store("anthropic", "dummy-here").unwrap();
+        let deleted = auth(&creds, dir.path(), &["anthropic", "--delete"], "");
+        assert_eq!(deleted["exit"], EXIT_DONE);
+        let said = deleted["text"].as_str().unwrap();
+        assert!(
+            said.contains("deleted. Couldn't check the agent's vault"),
+            "{said}"
+        );
+        assert!(said.contains("fixture refusal"), "{said}");
+        assert!(!deleted.to_string().contains("dummy-here"));
+        assert!(creds.resolve("anthropic", &lookup(false)).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -7783,8 +8071,8 @@ pub(crate) mod tests {
         assert!(locked.contains("the vault is locked"), "{locked}");
         let none = refused(&keychain_only(), &take);
         assert!(none.contains("no vault to read"), "{none}");
-        let other = refused(&creds, &["anthropic", "--from-vault"]);
-        assert!(other.contains("only github-copilot"), "{other}");
+        let other = refused(&creds, &["unsupported", "--from-vault"]);
+        assert!(other.contains("doesn't support"), "{other}");
         let both = refused(&creds, &["github-copilot", "--from-vault", "--delete"]);
         assert!(both.contains("--delete"), "{both}");
         assert!(creds.status("github-copilot", false).configured);

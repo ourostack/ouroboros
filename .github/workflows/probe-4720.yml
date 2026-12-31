@@ -15,7 +15,7 @@ jobs:
       - run: |
           set +e
           npm run build > /tmp/b.txt 2>&1; echo "RESULT build $?"
-          git worktree add -q /tmp/base 35484d91c0bbbfb2fb658b68b1c6232c5c96c5cc && ln -s "$PWD/node_modules" /tmp/base/node_modules
+          git worktree add -q /tmp/base a337d268a3913609efe81f67286fed6c13747efb && ln -s "$PWD/node_modules" /tmp/base/node_modules
           (cd /tmp/base && npm run build > /tmp/b2.txt 2>&1; echo "RESULT build-base $?")
           for which in fix base; do
             pkg="$PWD"; [ $which = base ] && pkg=/tmp/base

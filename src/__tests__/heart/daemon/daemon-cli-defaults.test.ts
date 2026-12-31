@@ -5,6 +5,9 @@ import { createRequire } from "module"
 import * as os from "os"
 import * as path from "path"
 
+// Otherwise a start here would leave its file in the real home.
+vi.mock("../../../repertoire/running-commands", () => ({ markReplacingOuro: vi.fn() }))
+
 // This suite tests the REAL default sendCommand transport with mocked net.
 // Disable the socket-client vitest guard for the duration so the guard's
 // no-op short circuit doesn't bypass the actual code paths under test.
@@ -75,6 +78,24 @@ async function countFriendStoreDiskSyncs(onTestFinished: (fn: () => void) => voi
 
 // These tests replace all of `net`, which this module calls as it loads.
 vi.mock("../../../heart/connect-time", () => ({}))
+
+describe("ouro service uninstall", () => {
+  it("says it is stopping the daemon first, so the command it runs in is left alone", async () => {
+    const markReplacingOuro = vi.fn()
+    const uninstallLinuxService = vi.fn(() => { expect(markReplacingOuro).toHaveBeenCalledOnce(); return null })
+    vi.resetModules()
+    vi.doMock("../../../repertoire/running-commands", () => ({ markReplacingOuro }))
+    vi.doMock("../../../heart/daemon/linux-service", async (importOriginal) => ({ ...await importOriginal<object>(), uninstallLinuxService }))
+    try {
+      const { createDefaultOuroCliDeps } = await import("../../../heart/daemon/cli-defaults")
+      await createDefaultOuroCliDeps("/tmp/service.sock").linuxService!.uninstall()
+      expect(uninstallLinuxService).toHaveBeenCalledOnce()
+    } finally {
+      vi.doUnmock("../../../heart/daemon/linux-service")
+      vi.resetModules()
+    }
+  })
+})
 
 describe("daemon CLI default dependency branches", () => {
   it("constructs the Shepherd service lazily and requests quiescence on the configured daemon socket", async () => {
@@ -220,12 +241,17 @@ describe("daemon CLI default dependency branches", () => {
         bootoutLaunchAgentByLabel,
       }))
 
+      const markReplacingOuro = vi.fn(() => expect(spawn).not.toHaveBeenCalled())
+      vi.doMock("../../../repertoire/running-commands", () => ({ markReplacingOuro }))
       const { defaultStartDaemonForFrontend } = await import("../../../heart/daemon/cli-defaults")
       await expect(defaultStartDaemonForFrontend("/tmp/frontend.sock", "../boss"))
         .rejects.toThrow("safe agent name")
       await expect(defaultStartDaemonForFrontend("/tmp/frontend.sock", "boss"))
         .resolves.toEqual({ pid: 54321 })
       expect(bootoutLaunchAgentByLabel).toHaveBeenCalledOnce()
+
+      expect(markReplacingOuro).toHaveBeenCalledOnce()
+      markReplacingOuro.mockImplementation(() => undefined)
 
       restorePlatform()
       restorePlatform = withProcessPlatform("linux")

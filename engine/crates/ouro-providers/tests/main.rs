@@ -12,4 +12,5 @@ mod openai_chat;
 mod provider_contract;
 mod provider_resilience;
 mod responses;
+mod silent_chat;
 mod ureq_loopback;

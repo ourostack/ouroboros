@@ -260,10 +260,19 @@ impl ArcStore {
                         receipt.inserted += 1;
                     }
                     Some(existing) => {
+                        let existing_body = serde_json::from_str::<Value>(&existing.body).ok();
+                        let cancelled = |body: &Value| {
+                            let status = crate::schedule::extract_habit_status(body);
+                            status.eq_ignore_ascii_case("cancelled")
+                                || status.eq_ignore_ascii_case("canceled")
+                        };
+                        // A file scan started before cancellation must not reactivate the habit.
+                        if existing_body.as_ref().is_some_and(cancelled) && !cancelled(&body) {
+                            receipt.unchanged += 1;
+                            continue;
+                        }
                         let same_sha = existing.source_sha.as_deref() == Some(sha.as_str());
-                        let same_body = serde_json::from_str::<Value>(&existing.body)
-                            .ok()
-                            .is_some_and(|v| v == body);
+                        let same_body = existing_body.is_some_and(|v| v == body);
                         if same_sha || same_body {
                             receipt.unchanged += 1;
                         } else {

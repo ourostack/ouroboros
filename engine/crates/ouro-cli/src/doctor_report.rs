@@ -256,6 +256,19 @@ pub(super) fn report_with(
     }
     data["copies"] = copies;
     // An agent on the stand-in model has no work to be missing anything for.
+    if cfg!(target_os = "linux") && real && agent_cfg.senses.values().any(|s| s.enabled) {
+        use ouro_daemon::sense_bridge::Ffmpeg;
+        let (tools, missing) = crate::doctor_tools::photo_report(
+            status.as_ref(),
+            Ffmpeg::missing_for_photos,
+            Ffmpeg::photo_download,
+        );
+        if !tools.ok {
+            data["ok"] = json!(false);
+        }
+        data["tools"] = tools.to_json();
+        data["tools"]["missing"] = missing;
+    }
     if cfg!(target_os = "macos") && real {
         let missing = crate::doctor_tools::missing(daemon, home);
         let one_mac =
@@ -2513,13 +2526,21 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     // Quiet proves nothing, so it isn't green; it isn't a fault either, so it isn't red.
     if let Some(quiet) = data["self_healing"]["imessage_probe"]["unproven_for_ms"].as_u64() {
+        let unanswered = data["self_healing"]["imessage_probe"]["unanswered_sends"]
+            .as_u64()
+            .is_some_and(|n| n > 0);
+        let ago = imessage_health::age_text(quiet);
         for l in out.iter_mut().filter(|l| l.area == "imessage") {
             l.unread = true;
-            if l.ok {
+            if l.ok && unanswered {
                 l.says = format!(
-                    "{}; not proven yet: since it last failed or started, {} ago, no text has come in and none has a delivery receipt",
-                    l.says,
-                    imessage_health::age_text(quiet)
+                    "{}; not proven yet: a text got no answer in time, and nothing in the last {ago} shows whether it arrived. Look in the chat before sending it again",
+                    l.says
+                );
+            } else if l.ok {
+                l.says = format!(
+                    "{}; not proven yet: since it last failed or started, {ago} ago, no text has come in and none has a delivery receipt",
+                    l.says
                 );
             }
         }
@@ -4611,6 +4632,10 @@ for line in sys.stdin:
             "{printed:?}"
         );
         assert!(unproven.iter().all(|l| l.ok), "quiet wakes no one");
+        d["self_healing"]["imessage_probe"]["unanswered_sends"] = json!(1);
+        let unanswered = render("a", &lines(&d));
+        assert_eq!(unanswered[0], "a: nothing red, 1 unproven");
+        assert!(unanswered[1].contains("Look in the chat"), "{unanswered:?}");
         d["self_healing"]["imessage_probe"]["unproven_for_ms"] = Value::Null;
         assert_eq!(render("a", &lines(&d))[0], "a: all green");
     }

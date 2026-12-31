@@ -1,10 +1,12 @@
 //! BlueBubbles REST client: sends text, replies, edits, tapbacks, typing state, and downloads
 //! attachments. Never leaks the server password in error strings.
 
+use crate::delivery::hash;
 use crate::event::normalize_handle;
 use crate::format::{Bubble, StyleRange};
-use crate::health::{SendHealth, Verdict, sanitize_error_message};
+use crate::health::{SendHealth, Unanswered, Verdict, sanitize_error_message};
 use crate::outbound::lock;
+use crate::sent_row::Content;
 use ouro_sense_sdk::{RpcError, code, now_ms};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -97,6 +99,30 @@ pub(crate) struct SendTo<'a> {
     chat: &'a str,
     reply: Option<&'a ReplyTarget>,
     post_by: Instant,
+}
+
+/// A post that gave no message. One that only ran out of time may still have sent it.
+struct Unsent {
+    error: RpcError,
+    unanswered: bool,
+    /// Whether BlueBubbles got it, so the chat may hold a message of it.
+    reached: bool,
+}
+
+impl From<RpcError> for Unsent {
+    fn from(error: RpcError) -> Self {
+        Self {
+            error,
+            unanswered: false,
+            reached: false,
+        }
+    }
+}
+
+impl From<Unsent> for RpcError {
+    fn from(unsent: Unsent) -> Self {
+        unsent.error
+    }
 }
 
 impl<'a> SendTo<'a> {
@@ -220,12 +246,7 @@ impl BlueBubblesApi {
         Ok(u.to_string())
     }
 
-    fn post_json(
-        &self,
-        path: &str,
-        body: &Value,
-        to: Option<SendTo<'_>>,
-    ) -> Result<Value, RpcError> {
+    fn post_json(&self, path: &str, body: &Value, to: Option<SendTo<'_>>) -> Result<Value, Unsent> {
         let url = self.endpoint(path)?;
         let payload = body.to_string();
         let limit = match to {
@@ -242,7 +263,7 @@ impl BlueBubblesApi {
             .send_string(&payload);
         match to {
             Some(to) => self.message_response(path, resp, to, body["tempGuid"].as_str()),
-            None => handle_json_response(path, resp, &self.password),
+            None => Ok(handle_json_response(path, resp, &self.password)?),
         }
     }
 
@@ -258,7 +279,7 @@ impl BlueBubblesApi {
         resp: Result<ureq::Response, ureq::Error>,
         to: SendTo<'_>,
         temp: Option<&str>,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<Value, Unsent> {
         message_response(path, resp, &self.password, to, temp, || {
             self.read("api/v1/server/info", Some(self.lookup_budget()))
         })
@@ -384,6 +405,7 @@ impl BlueBubblesApi {
         bubble: &Bubble,
         temp_guid: &str,
     ) -> Result<String, RpcError> {
+        let began = now_ms();
         let send =
             |formatting: &[StyleRange]| self.post_text(to, &bubble.text, formatting, temp_guid);
         let outcome = if bubble.formatting.is_empty()
@@ -392,8 +414,9 @@ impl BlueBubblesApi {
             send(&[])
         } else {
             send(&bubble.formatting).or_else(|refused| {
-                if refused.code == code::TERMINAL
+                if refused.error.code == code::TERMINAL
                     && refused
+                        .error
                         .data
                         .as_ref()
                         .is_some_and(|meta| meta["not_sent"] == true)
@@ -404,12 +427,66 @@ impl BlueBubblesApi {
                 }
             })
         };
+        self.note_outcome(outcome, to, temp_guid, began, || {
+            Content::text(&bubble.text)
+        })
+    }
+
+    /// Keeps what a post came to in the send health.
+    fn note_outcome(
+        &self,
+        outcome: Result<String, Unsent>,
+        to: SendTo<'_>,
+        temp_guid: &str,
+        began: u64,
+        content: impl FnOnce() -> Content,
+    ) -> Result<String, RpcError> {
         let now = now_ms();
-        match &outcome {
-            Ok(guid) => self.send_health.record_accepted(now, guid),
-            Err(err) => self.send_health.record_failure(now, &err.message),
+        let reply = to.reply.map(ReplyTarget::guid);
+        let content = (outcome.is_err() || self.send_health.has_unanswered()).then(content);
+        let reached = outcome.as_ref().err().is_none_or(|unsent| unsent.reached);
+        if let Some(content) = content.as_ref().filter(|_| reached) {
+            self.send_health.sent_again(to.chat, reply, content, began);
         }
-        outcome
+        match outcome {
+            Ok(guid) => {
+                self.send_health.record_accepted(now, &guid);
+                Ok(guid)
+            }
+            Err(Unsent {
+                error,
+                unanswered: false,
+                ..
+            }) => {
+                self.send_health.record_failure(now, &error.message);
+                Err(error)
+            }
+            Err(Unsent { error, .. }) => {
+                if let Some(content) = content {
+                    self.send_health.record_unanswered(Unanswered::new(
+                        to.chat,
+                        reply,
+                        content,
+                        temp_guid,
+                        began..=now,
+                    ));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Looks in Messages for what became of a send that got no answer.
+    pub(crate) fn look_for_unanswered(&self, send: &Unanswered) {
+        let Ok(row) = send.sought().find(self, Instant::now() + self.timeout) else {
+            return;
+        };
+        let verdict = verdict_of(&row);
+        if let Some(guid) = row["guid"].as_str()
+            && (verdict.is_some() || row["isSent"] == true)
+        {
+            self.send_health.record_found(send, guid, verdict.as_ref());
+        }
     }
 
     /// Whether a chat is iMessage, which shows rich text and gives receipts. Since macOS 26 a chat's guid says
@@ -436,7 +513,7 @@ impl BlueBubblesApi {
         text: &str,
         formatting: &[StyleRange],
         temp_guid: &str,
-    ) -> Result<String, RpcError> {
+    ) -> Result<String, Unsent> {
         let mut payload = json!({
             "chatGuid": to.chat,
             "tempGuid": temp_guid,
@@ -532,6 +609,7 @@ impl BlueBubblesApi {
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
+        let began = now_ms();
         let resp = self
             .agent_for(Some(to.remaining(self.timeout)?))
             .post(&url)
@@ -540,19 +618,14 @@ impl BlueBubblesApi {
                 &format!("multipart/form-data; boundary={boundary}"),
             )
             .send_bytes(&body);
-        let outcome = self.message_response(path, resp, to, Some(temp_guid));
-        let now = now_ms();
-        match outcome {
-            Ok(parsed) => {
-                let guid = extract_guid(&parsed).unwrap_or_else(|| temp_guid.to_string());
-                self.send_health.record_accepted(now, &guid);
-                Ok(guid)
-            }
-            Err(err) => {
-                self.send_health.record_failure(now, &err.message);
-                Err(err)
-            }
-        }
+        let outcome = self
+            .message_response(path, resp, to, Some(temp_guid))
+            .map(|parsed| extract_guid(&parsed).unwrap_or_else(|| temp_guid.to_string()));
+        self.note_outcome(outcome, to, temp_guid, began, || Content::File {
+            name: safe_name.clone(),
+            bytes: bytes.len() as u64,
+            digest: hash(bytes),
+        })
     }
 
     /// Edits an already-sent message via the BlueBubbles private API. Counts toward send
@@ -571,9 +644,9 @@ impl BlueBubblesApi {
                 self.send_health.record_ok(now);
                 Ok(())
             }
-            Err(err) => {
-                self.send_health.record_failure(now, &err.message);
-                Err(err)
+            Err(Unsent { error, .. }) => {
+                self.send_health.record_failure(now, &error.message);
+                Err(error)
             }
         }
     }
@@ -924,8 +997,8 @@ impl BlueBubblesApi {
             "api/v1/webhook",
             &json!({"url": url, "events": ["*"]}),
             None,
-        )
-        .map(drop)
+        )?;
+        Ok(())
     }
 
     /// What Messages says of a text it was given, kept in the send health; `None` while it has
@@ -1075,14 +1148,19 @@ fn message_response(
     to: SendTo<'_>,
     temp: Option<&str>,
     server_info: impl FnOnce() -> Result<Value, RpcError>,
-) -> Result<Value, RpcError> {
+) -> Result<Value, Unsent> {
     let send = temp.map(|temp| (to.chat, temp));
     let mut timed_out = false;
+    let reached = !matches!(&resp, Err(ureq::Error::Transport(t)) if never_connected(t));
     json_response(path, resp, password, send, || timed_out = true).map_err(|mut error| {
         let message_post = matches!(path, "api/v1/message/text" | "api/v1/message/attachment");
         let uncertain = timed_out || ((message_post || to.reply.is_some()) && error.is_retryable());
         if !uncertain || error.data.as_ref().is_some_and(|d| d["not_sent"] == true) {
-            return error;
+            return Unsent {
+                error,
+                unanswered: false,
+                reached,
+            };
         }
         // Only report what the service said. A disconnected helper is
         // not proof of a crash, and neither proves non-delivery.
@@ -1099,7 +1177,11 @@ fn message_response(
         error
             .message
             .push_str(". Delivery is unknown. Check the chat before sending again.");
-        error
+        Unsent {
+            error,
+            unanswered: timed_out,
+            reached,
+        }
     })
 }
 
@@ -1258,12 +1340,16 @@ fn transport_cause(t: &ureq::Transport) -> Option<String> {
     cause.map(|c| sanitize_error_message(&c, &[]))
 }
 
-fn classify_transport(path: &str, t: &ureq::Transport) -> RpcError {
-    let mut err = classify_transport_kind(path, t);
-    if matches!(
+fn never_connected(t: &ureq::Transport) -> bool {
+    matches!(
         t.kind(),
         ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed
-    ) {
+    )
+}
+
+fn classify_transport(path: &str, t: &ureq::Transport) -> RpcError {
+    let mut err = classify_transport_kind(path, t);
+    if never_connected(t) {
         err.data = Some(json!({"not_sent": true}));
     }
     if let Some(cause) = transport_cause(t) {
@@ -1383,6 +1469,8 @@ mod tests {
                 },
             )
             .unwrap_err();
+            assert!(timeout.unanswered);
+            let timeout = timeout.error;
             assert!(looked_up);
             assert_eq!(timeout.code, code::UNCONFIRMED);
             assert_eq!(
@@ -1406,6 +1494,8 @@ mod tests {
             || panic!("an explicit error must not be called a timeout"),
         )
         .unwrap_err();
+        assert!(!crash.unanswered);
+        let crash = crash.error;
         assert!(crash.message.contains("Messages crashed"));
         assert_eq!(crash.data, None);
     }

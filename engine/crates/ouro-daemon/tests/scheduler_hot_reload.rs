@@ -545,6 +545,32 @@ fn doctor_reports_a_bad_status_without_suggesting_a_cancelled_habit_run_again() 
 }
 
 #[test]
+fn doctor_accepts_a_cancelled_habit_without_suggesting_reactivation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        &habit("Cancelled", "30m", "Beat."),
+    );
+    write_file(
+        &root,
+        "habits/checkin.md",
+        &habit("cancelled", "30m", CHECKIN),
+    );
+    let (_, daemon) = open(&root, at("2026-12-10T08:30:00Z"));
+    assert!(
+        scheduler_for(&daemon, &Recorder::new())
+            .tick()
+            .habits_ran
+            .is_empty()
+    );
+    let (heartbeat, faults) = doctor_habits(&daemon);
+    assert!(faults.is_empty(), "{faults:?}");
+    assert!(heartbeat.is_empty(), "{heartbeat}");
+}
+
+#[test]
 fn an_agent_with_other_habits_and_no_heartbeat_file_has_a_heartbeat() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path());

@@ -31,6 +31,7 @@ vi.mock("../../heart/daemon/socket-client", () => ({
 vi.mock("child_process", () => ({
   exec: vi.fn(),
   spawnSync: vi.fn(),
+  spawn: vi.fn(),
 }))
 
 vi.mock("../../repertoire/skills", () => ({
@@ -86,7 +87,8 @@ vi.mock("../../heart/identity", () => {
 })
 
 import * as fs from "fs"
-import { exec, spawnSync } from "child_process"
+import { exec, spawn, spawnSync } from "child_process"
+import { EventEmitter } from "events"
 import { listSkills, loadSkill } from "../../repertoire/skills"
 import type { ToolContext } from "../../repertoire/tools-base"
 import generatedMailboxTools from "../../../actions/generated/mailbox-tools/tools.json"
@@ -94,7 +96,20 @@ import generatedMailboxTools from "../../../actions/generated/mailbox-tools/tool
 // Every ordinary turn also offers the mailbox group's generated tools.
 const MAILBOX_TOOL_COUNT = generatedMailboxTools.tools.length
 
+/** The shell a call with a context starts: it prints what `output` makes of the command, and ends well. */
+function spawnPrinting(output: (command: string) => string) {
+  vi.mocked(spawn).mockImplementation(((_file: string, args: string[]) => {
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() })
+    queueMicrotask(() => {
+      child.stdout.emit("data", Buffer.from(output(args.at(-1)!)))
+      child.emit("close", 0, null)
+    })
+    return child
+  }) as never)
+}
+
 function mockShellOutput(output: string | ((command: string) => string)) {
+  spawnPrinting((command) => typeof output === "string" ? output : output(command))
   vi.mocked(exec).mockImplementation(((command, _options, callback) => {
     queueMicrotask(() => callback(null, typeof output === "string" ? output : output(command), ""))
     return {}
@@ -136,6 +151,7 @@ describe("execTool", () => {
     vi.mocked(fs.readdirSync).mockReset()
     vi.mocked(fs.rmSync).mockReset()
     vi.mocked(exec).mockReset()
+    vi.mocked(spawn).mockReset()
     vi.mocked(spawnSync).mockReset()
     vi.mocked(listSkills).mockReset()
     vi.mocked(loadSkill).mockReset()
@@ -256,6 +272,7 @@ describe("execTool", () => {
 
     expect(fs.writeFileSync).not.toHaveBeenCalled()
     expect(exec).not.toHaveBeenCalled()
+    expect(spawn).not.toHaveBeenCalled()
   })
 
   it("an advisory hold (family speaker) lets the requested mutation run", async () => {
@@ -418,6 +435,7 @@ describe("execTool", () => {
 
     await expect(execTool("shell", { command: "rm -rf /tmp/ouro-test" }, ctx)).resolves.toContain("orientation hold")
     expect(exec).not.toHaveBeenCalled()
+    expect(spawn).not.toHaveBeenCalled()
 
     mockShellOutput("repo status\n")
     await expect(execTool("shell", { command: "cd /mock/repo && git status --short" }, ctx)).resolves.toBe("repo status\n")
@@ -433,6 +451,7 @@ describe("execTool", () => {
     expect(result).toContain("orientation hold")
     expect(result).toContain("restart_runtime tool")
     expect(exec).not.toHaveBeenCalled()
+    expect(spawn).not.toHaveBeenCalled()
   })
 
   it("orientation hold blocks risky Ouro lifecycle/config shell commands", async () => {
@@ -448,6 +467,7 @@ describe("execTool", () => {
       await expect(execTool("shell", { command }, ctx)).resolves.toContain("orientation hold")
     }
     expect(exec).not.toHaveBeenCalled()
+    expect(spawn).not.toHaveBeenCalled()
   })
 
   it("orientation hold allows read-only Ouro shell inspection commands", async () => {

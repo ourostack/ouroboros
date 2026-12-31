@@ -7,7 +7,7 @@ use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
     DecodedStream, Decoder, call_input, join_url, map_stream_error, parse_json,
-    resolved_openai_effort, send_checked, usage_with_cache,
+    resolved_openai_effort, send_to_model, usage_with_cache,
 };
 use ouro_core::exec::{
     CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
@@ -229,7 +229,7 @@ pub(crate) fn run(
     let body = build_body(request, &options)?;
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
-    let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
+    let resp = send_to_model(transport, HttpRequest::post_json(url, h, &body), cancel)?;
     Ok(DecodedStream::boxed(
         resp.body,
         ChatDecoder::default(),
@@ -567,5 +567,9 @@ impl Decoder for ChatDecoder {
 
     fn done(&self) -> bool {
         self.done
+    }
+
+    fn interrupted_usage(&mut self) -> ouro_core::exec::Usage {
+        self.usage.take().unwrap_or_default()
     }
 }

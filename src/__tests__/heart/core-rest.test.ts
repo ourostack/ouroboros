@@ -1195,6 +1195,22 @@ describe("rest tool in runAgent", () => {
     expect(heard).toBe(claim)
   })
 
+  it("out of steps in a turn that never had ponder, says once that nothing was queued and then sends what the agent stands by", async () => {
+    const answer = "I looked once, and I can't return to it later."
+    const { result, execTool } = await outOfSteps([toSelf(), makeStream(settleChunks(answer)), makeStream(settleChunks(answer))], {}, {
+      tools: [named("probe", ["value"]), messageTool, named("await_condition", ["name", "condition"])],
+      toolContext: { signin: async () => undefined, allowedEngineTools: ["settle"] },
+    })
+
+    expect(ran(execTool, "send_message")).toBe(0)
+    expect(requestAt(-2)).toContain("this turn can't queue private work")
+    // Its steps are used up, so it isn't pointed at a tool that has closed.
+    expect(requestAt(-2)).not.toContain("or file await_condition")
+    expect(requestAt(-1)).not.toContain("ponder is closed")
+    expect(mockCreate).toHaveBeenCalledTimes((await import("../../heart/core")).MAX_PROVIDER_ITERATIONS + 2)
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer } })
+  })
+
   it("asks about private work on a last report's third try without costing the person the answer", async () => {
     const answer = "Sam's call is booked for Tuesday at 3, and the private pass from this morning is still queued."
     const { result } = await outOfSteps([

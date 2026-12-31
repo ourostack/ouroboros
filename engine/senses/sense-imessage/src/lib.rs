@@ -25,6 +25,7 @@ mod late_files;
 pub mod outbound;
 #[cfg(unix)]
 mod push;
+mod sent_row;
 pub mod server;
 pub mod webhook;
 
@@ -101,8 +102,9 @@ impl IMessageConfig {
             // A minute of iPhone video is tens of megabytes.
             max_attachment_bytes: 100 * 1024 * 1024,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            // BlueBubbles logs every request: faster would push its own history out of its log.
-            catch_up_every: Duration::from_secs(10),
+            // #5198, 2026-12-29: 500 ms discovery plus the existing 1 s confirmation
+            // leaves 500 ms of the 2 s arrival budget for requests and scheduling; estimate.
+            catch_up_every: Duration::from_millis(500),
             outbound: OutboundConfig::default(),
         }
     }

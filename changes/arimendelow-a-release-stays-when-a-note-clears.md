@@ -1,0 +1,1 @@
+An automatic update no longer puts a good release back because one of `doctor`'s passing notes cleared, such as the one about texts that arrived late once iMessage is healthy again. A line that turns red still puts the release back, and so does one that should be there and is gone.

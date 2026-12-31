@@ -650,3 +650,208 @@ describe("github owner browser, shared sign-in", () => {
     await expect(gh.check({ owner: owner(), launch: edge.launch, drive: { ...quiet(), looks: 1 } })).rejects.toThrow("had gone by the time the key was ready")
   })
 })
+
+describe("github owner browser, copilot-token", () => {
+  const TOKEN = "github_pat_madeUpForThisTest"
+  type Site = { repoSecrets?: Record<string, string[]>; orgSecrets?: string[]; tokens?: string[][]; grants?: string; shows?: boolean; type?: string; offered?: number[]; saves?: (repo: string) => { ok: boolean; keeps: boolean; error?: string }; orgSays?: string; copilot?: number; scriptAfter?: number; appears?: "before the token" | "after it"; unread?: string; stumbles?: boolean }
+
+  // GitHub's own pages, cut down to the markup the command acts on (read on 2026-12-29), and gh, both on one made-up account.
+  function site({ repoSecrets = {}, orgSecrets = [], tokens = [["old-one"], ["older-one"]], grants = "1 account permission: Copilot Requests Read-only", shows = true, type = "Organization", offered = [11, 12, 13], saves = () => ({ ok: true, keeps: true }), orgSays = "", copilot = 200, scriptAfter = 0, appears, unread = "", stumbles = false }: Site = {}) {
+    const dom = new JSDOM("", { url: "https://github.com/login", runScripts: "outside-only" })
+    const { document, HTMLElement } = dom.window
+    const hidden = (e: Element) => !!e.closest("[hidden]")
+    const textOf = (e: Element): string => [...e.childNodes].map((n) => (n.nodeType === 3 ? n.textContent : hidden(n as Element) ? "" : textOf(n as Element))).join(" ")
+    Object.defineProperty(HTMLElement.prototype, "innerText", { get(this: HTMLElement) { return textOf(this) } })
+    Object.defineProperty(HTMLElement.prototype, "offsetParent", { get(this: HTMLElement) { return hidden(this) ? null : document.body } })
+    Object.defineProperty(HTMLElement.prototype, "checkVisibility", { value(this: HTMLElement) { return !hidden(this) } })
+    const ids: Record<string, number> = { "made-up/one": 11, "made-up/two": 12 }
+    const seen = { made: [] as string[], ghCalls: [] as string[][], saved: {} as Record<string, string>, orgChose: [] as string[], launches: 0 }
+    const on = (selector: string, act: () => void) => document.querySelector(selector)!.addEventListener("click", act)
+
+    const go = (address: string) => {
+      const url = new URL(address)
+      dom.reconfigure({ url: url.pathname === "/login" ? "https://github.com/" : address })
+      document.head.innerHTML = '<meta name="user-login" content="owner">'
+      const page = Number(url.searchParams.get("page"))
+      if (url.pathname === "/settings/personal-access-tokens") {
+        document.body.innerHTML = `<h2>Fine-grained personal access tokens</h2>${tokens[page - 1].map((name, i) => `<h3><a href="/settings/personal-access-tokens/${page}${i}">${name}</a></h3>`).join("")}${page < tokens.length ? '<a rel="next">Next</a>' : '<span class="next_page disabled">Next</span>'}`
+      } else if (url.pathname === "/settings/personal-access-tokens/new") {
+        const name = url.searchParams.get("name")
+        document.body.innerHTML = `<input id="user_programmatic_access_name" name="user_programmatic_access[name]" value="${name}">
+          <button id="resource-owner-select-panel-button"> ${url.searchParams.get("target_name")} </button>
+          <input type="radio" id="install_target_none" checked>
+          <button type="button" class="js-integrations-install-form-submit">Generate token</button>
+          <dialog id="fgpat-confirmation-dialog"><p>Your new personal access token ${name} will be ready for use immediately. It will expire on Wednesday, December 29, 2027. </p>
+          <p>${name} grants you ${grants}</p><button type="button">Cancel</button><button type="submit">Generate token</button></dialog>`
+        on(".js-integrations-install-form-submit", () => {
+          if (scriptAfter-- > 0) return
+          if (appears === "before the token") repoSecrets["made-up/one"] = ["COPILOT_KEY"]
+          document.querySelector("dialog")!.setAttribute("open", "")
+        })
+        on("dialog button[type=submit]", () => {
+          seen.made.push(address)
+          if (appears === "after it") repoSecrets["made-up/one"] = ["COPILOT_KEY"]
+          document.body.innerHTML = shows ? `<input id="new-access-token" value="${TOKEN}"><p>${TOKEN}</p>` : "<p>Something went wrong</p>"
+        })
+      } else if (url.pathname.endsWith("/secrets/actions")) {
+        document.body.innerHTML = `<h2>Organization secrets</h2>${orgSecrets.map((name) => `<code data-testid="${name}-name">${name}</code>`).join("")}`
+      } else if (url.pathname.endsWith("/secrets/actions/new")) {
+        document.body.innerHTML = `<form class="js-encrypt-submit"><input id="name" name="name"><textarea id="secret_value" name="secret_value"></textarea>
+          <label role="menuitemradio"><input type="radio" name="visibility" value="VISIBILITY_ALL_REPOSITORIES" checked></label>
+          <label role="menuitemradio"><input type="radio" name="visibility" value="VISIBILITY_SELECTED_REPOSITORIES"></label>
+          <div class="js-repository-items-dialog" hidden><details><summary id="selected-repos-summary">0 selected</summary>
+          ${offered.map((id) => `<input type="checkbox" name="repository_ids[]" id="actions--${id}" value="R_${id}">`).join("")}
+          <button type="button" class="js-btn-select-repositories" disabled>Update selection</button></details></div>
+          <button type="submit">Add secret</button></form>`
+        on('[value="VISIBILITY_SELECTED_REPOSITORIES"]', () => document.querySelector(".js-repository-items-dialog")!.removeAttribute("hidden"))
+        document.querySelectorAll("[name='repository_ids[]']").forEach((box) => box.addEventListener("click", () => document.querySelector(".js-btn-select-repositories")!.removeAttribute("disabled")))
+        document.querySelector("form")!.addEventListener("submit", (event) => {
+          event.preventDefault()
+          if (orgSays) { document.body.insertAdjacentHTML("beforeend", `<div class="flash-error">${orgSays}</div>`); return }
+          seen.orgChose = [...document.querySelectorAll<HTMLInputElement>("[name='repository_ids[]']")].filter((b) => b.checked).map((b) => b.id)
+          const secret = document.querySelector<HTMLInputElement>("#name")!.value
+          seen.saved[secret] = document.querySelector<HTMLTextAreaElement>("#secret_value")!.value
+          orgSecrets.push(secret)
+          go(address.replace("/new", ""))
+        })
+      } else document.body.innerHTML = "<p>Home</p>"
+    }
+    const send = async (method: string, params: Record<string, any> = {}) => {
+      if (method === "Target.createBrowserContext") return { browserContextId: "disposable" }
+      if (method === "Target.createTarget") return { targetId: "target" }
+      if (method === "Target.attachToTarget") return { sessionId: "session" }
+      if (method === "WebAuthn.addVirtualAuthenticator") return { authenticatorId: "key" }
+      if (method === "WebAuthn.getCredentials") return { credentials: [] }
+      if (method === "Page.navigate") go(params.url)
+      if (stumbles && seen.made.length && method === "Runtime.evaluate") { stumbles = false; throw new Error("Cannot find context with specified id") }
+      return method === "Runtime.evaluate" ? { result: { value: dom.window.eval(params.expression) } } : {}
+    }
+    const runGh = async (args: string[], input = "") => {
+      seen.ghCalls.push(args)
+      const ok = (out: string) => ({ ok: true, out, error: "" })
+      if (args[0] === "secret") {
+        const repo = args[args.indexOf("--repo") + 1]
+        const answer = saves(repo)
+        if (answer.keeps) { (repoSecrets[repo] ??= []).push(args[2]); seen.saved[repo] = input }
+        return { ok: answer.ok, out: "", error: answer.error ?? "" }
+      }
+      const asked = args.find((arg) => arg.startsWith("repos/"))!
+      const [, account, repo, , kind] = asked.split("/")
+      const full = `${account}/${repo}`
+      if (kind && full === unread && seen.made.length) return { ok: false, out: "", error: "HTTP 502" }
+      if (kind === "secrets") return ok((repoSecrets[full] ?? []).join("\n"))
+      if (kind === "organization-secrets") return ok((seen.orgChose.length || !seen.launches ? orgSecrets : []).join("\n"))
+      return ids[full] ? ok(JSON.stringify({ id: ids[full], full_name: full, admin: true, owner: account, type })) : { ok: false, out: "", error: "HTTP 404: Not Found" }
+    }
+    const fetch = vi.fn(async (_url: string, _options: { headers: Record<string, string> }) => ({ ok: copilot === 200, status: copilot }))
+    const options = { gh: runGh, fetch, sharedPasskey: sharedResolver(), launch: async () => { seen.launches++; return { send, close: async () => {} } }, drive: { ...quiet(), looks: 2 } }
+    return { seen, options, fetch, run: (...args: string[]) => gh.copilotToken(args, options) }
+  }
+  const failed = async (running: Promise<unknown>) => {
+    const error = await running.then(() => { throw new Error("it did not stop") }, (e: Error & { page?: unknown }) => e)
+    expect(JSON.stringify([error.message, error.page])).not.toContain(TOKEN)
+    return error.message
+  }
+
+  it("makes one token that can only use Copilot, saves it in each repository, and says so without the token", async () => {
+    const { seen, fetch, run } = site()
+    const said = await run("my-ci", "copilot_key", "made-up/one", "made-up/two", "made-up/one")
+    expect(said).toBe('Made the token "my-ci", which can only use Copilot and ends on Wednesday, December 29, 2027. It is saved as the secret COPILOT_KEY, and made-up/one and made-up/two list it.')
+    expect(seen.made).toHaveLength(1)
+    expect(Object.fromEntries(new URL(seen.made[0]).searchParams)).toEqual({ name: "my-ci", description: "Copilot only. For the Actions secret COPILOT_KEY of made-up/one and made-up/two.", target_name: "owner", expires_in: "365", user_copilot_requests: "read" })
+    expect(seen.saved).toEqual({ "made-up/one": TOKEN, "made-up/two": TOKEN })
+    expect(seen.ghCalls.flat().join(" ")).not.toContain(TOKEN)
+    expect(fetch.mock.calls[0][1].headers.Authorization).toBe(`Bearer ${TOKEN}`)
+  })
+
+  it("saves one organization secret that only the chosen repositories can use", async () => {
+    const { seen, run } = site()
+    expect(await run("my-ci", "COPILOT_KEY", "made-up/one", "made-up/two", "--org")).toContain("It is saved as made-up's organization secret COPILOT_KEY, and made-up/one and made-up/two list it.")
+    expect(seen.orgChose).toEqual(["actions--11", "actions--12"])
+    expect(seen.saved).toEqual({ COPILOT_KEY: TOKEN })
+  })
+
+  it("opens no browser when the arguments are wrong or a repository can't take the secret", async () => {
+    const cases: Array<[Site, string[], string]> = [
+      [{}, ["my-ci", "GITHUB_KEY", "made-up/one"], "usage:"],
+      [{}, ["my-ci", "COPILOT_KEY"], "usage:"],
+      [{}, ["my-ci", "COPILOT_KEY", "made-up/one", "--days"], "usage:"],
+      [{}, ["my-ci", "COPILOT_KEY", "made-up/none"], "made-up/none can't be read: HTTP 404"],
+      [{ type: "User" }, ["my-ci", "COPILOT_KEY", "made-up/one", "--org"], "repositories of one organization"],
+      [{ repoSecrets: { "made-up/one": ["COPILOT_KEY"] } }, ["my-ci", "copilot_key", "made-up/one"], "made-up/one already has the secret COPILOT_KEY"],
+      [{ orgSecrets: ["COPILOT_KEY"] }, ["my-ci", "COPILOT_KEY", "made-up/one"], "already has the organization secret COPILOT_KEY"],
+    ]
+    for (const [given, args, message] of cases) {
+      const { seen, run } = site(given)
+      expect(await failed(run(...args))).toContain(message)
+      expect(seen.launches).toBe(0)
+    }
+  })
+
+  it("makes nothing when the name is taken on a later page, the dialog grants more, or the organization's page lacks a repository", async () => {
+    const cases: Array<[Site, string[], string]> = [
+      [{ tokens: [["old-one"], ["my-ci"]] }, [], 'already has a token called "my-ci"'],
+      [{ grants: "2 account permissions: Copilot Requests Read-only Gists Read and write" }, [], "doesn't say the token can only use Copilot"],
+      [{ offered: [11, 13] }, ["--org"], "doesn't offer 1 of the chosen repositories"],
+    ]
+    for (const [given, more, message] of cases) {
+      const { seen, run } = site(given)
+      const said = await failed(run("my-ci", "COPILOT_KEY", "made-up/one", "made-up/two", ...more))
+      expect(said).toMatch(/^Nothing was made: /)
+      expect(said).toContain(message)
+      expect(seen.made).toEqual([])
+    }
+  })
+
+  it("says exactly what exists when the token was made and not saved everywhere", async () => {
+    const partly = await failed(site({ saves: (repo) => (repo.endsWith("two") ? { ok: false, keeps: false, error: `HTTP 500 ${TOKEN}` } : { ok: true, keeps: true }) }).run("my-ci", "COPILOT_KEY", "made-up/one", "made-up/two"))
+    expect(partly).toMatch(/^Made the token "my-ci".*It is NOT saved as COPILOT_KEY in made-up\/two\. It is saved in made-up\/one\. Why: made-up\/two: HTTP 500 <token>\./)
+    expect(partly).not.toContain("delete")
+    expect(await failed(site({ orgSays: "Name is taken" }).run("my-ci", "COPILOT_KEY", "made-up/one", "--org"))).toMatch(/NOT saved as COPILOT_KEY in made-up\/one\. Why: "Add secret" was pressed, and GitHub said "Name is taken"\..*delete "my-ci" at/)
+    expect(await failed(site({ copilot: 401 }).run("my-ci", "COPILOT_KEY", "made-up/one"))).toMatch(/was made, but it was not saved.*Copilot didn't take the token \(401\).*delete "my-ci"/)
+    expect(await failed(site({ shows: false }).run("my-ci", "COPILOT_KEY", "made-up/one"))).toContain("The token may exist: look at")
+  })
+
+  it("believes the repository's own list over a save that said it failed", async () => {
+    expect(await site({ saves: () => ({ ok: false, keeps: true, error: "timed out" }) }).run("my-ci", "COPILOT_KEY", "made-up/one")).toContain("made-up/one lists it")
+  })
+
+  it("leaves alone a secret someone else saves while it signs in or makes the token", async () => {
+    const before = site({ appears: "before the token" })
+    expect(await failed(before.run("my-ci", "COPILOT_KEY", "made-up/one"))).toMatch(/^Nothing was made: made-up\/one already has the secret COPILOT_KEY/)
+    expect(before.seen.made).toEqual([])
+    const after = site({ appears: "after it" })
+    expect(await failed(after.run("my-ci", "COPILOT_KEY", "made-up/one", "made-up/two"))).toMatch(/NOT saved as COPILOT_KEY in made-up\/one\. It is saved in made-up\/two\. Why: someone else saved the secret/)
+    expect(after.seen.saved).toEqual({ "made-up/two": TOKEN })
+  })
+
+  it("waits for the script behind the first button, and for a page that is changing", async () => {
+    const { seen, run } = site({ scriptAfter: 3, stumbles: true })
+    expect(await run("my-ci", "COPILOT_KEY", "made-up/one")).toContain("made-up/one lists it")
+    expect(seen.made).toHaveLength(1)
+  })
+
+  it("says to look at the organization's secret when a repository can't be read", async () => {
+    const said = await failed(site({ unread: "made-up/two" }).run("my-ci", "COPILOT_KEY", "made-up/one", "made-up/two", "--org"))
+    expect(said).toMatch(/in made-up\/two could not be read\. It is saved in made-up\/one\..*look at its repositories at https:\/\/github\.com\/organizations\/made-up\/settings\/secrets\/actions/)
+    expect(said).not.toContain("run this again")
+  })
+
+  it("still says what it saved when only closing the sign-in failed", async () => {
+    const { options } = site()
+    const sharedPasskey = sharedResolver({ next: async () => 42, settle: async () => { throw new Error("vault refused the settle") } })
+    const launch = async () => { const browser = await options.launch(); return { ...browser, close: async () => {}, send: async (method: string, params?: Record<string, any>) => (method === "WebAuthn.getCredentials" ? { credentials: [{ signCount: 42 }] } : browser.send(method, params)) } }
+    expect(await gh.copilotToken(["my-ci", "COPILOT_KEY", "made-up/one"], { ...options, launch, sharedPasskey }).catch((e: Error) => e.message)).toMatch(/^Made the token "my-ci".*made-up\/one lists it\./)
+  })
+
+  it("asks the vault again when it can't be reached, and not when it refuses", async () => {
+    let reads = 0
+    const flaky = (message: string, times: number) => () => async () => { if (reads++ < times) throw new Error(message); return sharedResolver()()() }
+    const { options } = site()
+    expect(await gh.withSharedTab(async () => "ran", { ...options, sharedPasskey: flaky("vault request to https://vault.example failed: timed out", 4) })).toBe("ran")
+    expect(reads).toBe(5)
+    reads = 0
+    await expect(gh.withSharedTab(async () => "ran", { ...options, sharedPasskey: flaky("vault is locked", 1) })).rejects.toThrow("vault is locked")
+    expect(reads).toBe(1)
+  })
+})

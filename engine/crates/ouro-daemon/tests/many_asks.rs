@@ -237,10 +237,12 @@ fn a_chat_somebody_below_family_reads_cannot_list_everyones_promises() {
             Participant {
                 handle: "+15550100100".into(),
                 friend: Some(("Pat".into(), "pat".into())),
+                saved: None,
             },
             Participant {
                 handle: "+15550100300".into(),
                 friend: None,
+                saved: None,
             },
         ],
     };

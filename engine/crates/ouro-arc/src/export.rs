@@ -14,6 +14,7 @@
 use crate::bundle::assert_state_ignored;
 use crate::error::{Result, io_err};
 use crate::import::{ImportReceipt, import_v1_arc};
+use crate::schedule::parse_iso8601_utc_ms;
 use crate::store::{
     ArcStore, KIND_CARES, KIND_CONTEXT_LOSS_SENTINEL, KIND_EPISODES, KIND_EVOLUTION_CASES,
     KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS,
@@ -66,10 +67,69 @@ pub struct ExportReceipt {
     pub skipped_modified: Vec<String>,
 }
 
+#[derive(Clone)]
 enum Content {
     Json(Value),
     Lines(Vec<Value>),
     Text(String),
+}
+
+fn merge_habit_last_run(rel: &str, path: &Path, content: &mut Content) {
+    if !rel.starts_with("habits/") || !rel.ends_with(".json") {
+        return;
+    }
+    let Content::Json(store) = content else {
+        return;
+    };
+    let Some(existing) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    else {
+        return;
+    };
+    let merge = |store_object: &mut serde_json::Map<String, Value>,
+                 existing_object: &serde_json::Map<String, Value>| {
+        for key in ["lastRun", "last_run"] {
+            let Some(store_time) = store_object.get(key) else {
+                continue;
+            };
+            let Some(existing_time) = existing_object.get(key) else {
+                continue;
+            };
+            let (Some(store_ms), Some(existing_ms)) =
+                (run_time_ms(store_time), run_time_ms(existing_time))
+            else {
+                continue;
+            };
+            if existing_ms > store_ms {
+                store_object.insert(key.to_string(), existing_time.clone());
+            }
+        }
+    };
+
+    let Some(store_object) = store.as_object_mut() else {
+        return;
+    };
+    let Some(existing_object) = existing.as_object() else {
+        return;
+    };
+    merge(store_object, existing_object);
+    if let (Some(store_frontmatter), Some(existing_frontmatter)) = (
+        store_object
+            .get_mut("frontmatter")
+            .and_then(Value::as_object_mut),
+        existing_object
+            .get("frontmatter")
+            .and_then(Value::as_object),
+    ) {
+        merge(store_frontmatter, existing_frontmatter);
+    }
+}
+
+fn run_time_ms(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| parse_iso8601_utc_ms(s).ok()))
 }
 
 fn headline(body: &Value) -> String {
@@ -273,8 +333,10 @@ pub fn export_snapshots_with_options(
     let mut receipt = ExportReceipt::default();
     for (rel, content) in &files {
         let path: PathBuf = arc.join(rel.split('/').collect::<PathBuf>());
-        let rendered = render(content)?;
-        if same_on_disk(&path, content, &rendered) {
+        let mut content = content.clone();
+        merge_habit_last_run(rel, &path, &mut content);
+        let rendered = render(&content)?;
+        if same_on_disk(&path, &content, &rendered) {
             receipt.unchanged.push(rel.clone());
             // Keep ownership only if we already owned this path in a prior export; untouched
             // v1 originals are never added to the prune manifest.

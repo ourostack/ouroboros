@@ -17,7 +17,7 @@ About 281.4k lines of non-test TypeScript source against 573.9k lines of tests a
 | `src/heart` | 122.4k (of which `heart/daemon` is 64.7k) | Too big. `cli-exec.ts` is 10,391 lines, `core.ts` 3,833, `cli-parse.ts` 3,154, `daemon.ts` 3,053. |
 | `src/senses` | 68.4k | `twilio-phone.ts` is 6,253 lines and `bluebubbles/index.ts` is 5,767 lines as single files. `telegram.ts` is 2,866 lines (plus helper modules). |
 | `src/repertoire` | 35.7k | Tools, MCP client, vault, coding agents. |
-| `src/eval` | 11.4k | Sandbox, interviews, billing guard. |
+| `src/eval` | 11.4k | Sandbox, billing guard. |
 | `src/ouro-ax` | 8.3k | Vendored UI/AX kit, excluded from coverage. |
 | `src/mind` | 7.5k | Prompt, session context, diary. |
 | `src/a2a` | 6.8k | Agent-to-agent protocol, identity, delegation. |
@@ -188,7 +188,7 @@ Legend: ✅ present, 🟡 partial, ❌ absent or not found. All four columns are
 | Memory | 🟡 diary, notes, friends, psyche; no automatic pre-trim extraction | 🟡 cross-session store & session memory | 🟡 session history and custom extension entries (`appendEntry`) | ✅ Markdown daily/long-term files + semantic vector search (local GGUF or remote) + automatic `memoryFlush` |
 | Scheduling | ✅ habits, OS cron, task scheduler (scheduler excluded from coverage) | 🟡 session-scoped `/every` and `/after` prompts (fires only while session runs; no headless system daemon) | ❌ external/extension only | ✅ persistent Gateway cron (one-shot, cron expressions, webhooks) + periodic Heartbeat turns |
 | Observability | 🟡 local structured events, flight recorder, playback; no OTel | 🟡 structured telemetry events, offline task analytics, usage/billing metrics | 🟡 raw `provider_stream_event` / HTTP hooks, usage/cost tracking; no built-in OTel | ✅ full OpenTelemetry export (OTLP traces, metrics, logs with sampling and content-capture controls) + audit logs |
-| Evals | ✅ sandboxed eval, interviews, spend ledger | 🟡 offline trajectory analytics (`task-analytics.md`); no bundled harness eval runner | ❌ external | ❌ no built-in eval harness documented |
+| Evals | ✅ sandboxed eval, spend ledger | 🟡 offline trajectory analytics (`task-analytics.md`); no bundled harness eval runner | ❌ external | ❌ no built-in eval harness documented |
 | Multi-channel senses | ✅ CLI, Teams, iMessage, Telegram, mail, voice, A2A, MCP, ACP | ❌ terminal, IDE, GitHub web/mobile, SDK apps | ❌ terminal, RPC, SDK | ✅ 22+ channel plugins (WhatsApp, Telegram, Slack, Discord, Signal, iMessage, Teams, Matrix, IRC, etc.) + native companion apps |
 | Identity / psyche / friends / trust | ✅ portable bundle psyche, friend graph, provenance/scrutiny | ❌ custom instructions / agent personas only | ❌ `AGENTS.md` / `SYSTEM.md` only | 🟡 workspace `AGENTS.md`/`SOUL.md` + per-channel pairing and multiplayer routing |
 | Agent-to-agent | ✅ signed DID/Ed25519 A2A with replay protection and sealed chat | 🟡 cross-session messaging in app, dynamic workflows, experimental AHP | ❌ extension-built | 🟡 multi-agent routing, subagent announce, ACP bridge |

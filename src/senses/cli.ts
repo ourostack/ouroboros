@@ -32,6 +32,7 @@ import { resolveImageContent } from "./cli/image-paste"
 import { ImperativeSpinner } from "./cli/spinner-imperative"
 import { writeToolEnd } from "./cli/tool-display"
 import { claimTerminal } from "./terminal-handoff"
+import { endCommands, endCommandsOnTerm } from "../repertoire/running-commands"
 
 export { formatEchoedInputSummary, wrapCliText, StreamingWordWrapper } from "./cli-layout"
 
@@ -1056,10 +1057,13 @@ export async function main(agentName?: string, options?: {
   let sigintCount = 0
   const sigintHandler = () => {
     sigintCount++
-    if (sigintCount >= 2) process.exit(1)
+    // A third press doesn't wait for the commands to end.
+    if (sigintCount === 2) void endCommands().finally(() => process.exit(1))
+    if (sigintCount > 2) process.exit(1)
   }
   if (!options?._testInputSource) {
     process.on("SIGINT", sigintHandler)
+    endCommandsOnTerm()
   }
   /* v8 ignore stop */
 
@@ -1251,6 +1255,6 @@ export async function main(agentName?: string, options?: {
   // event loop alive after the interactive session ends. This is safe because all
   // session persistence has already completed in the finally block above.
   /* v8 ignore next -- process.exit not callable in vitest @preserve */
-  if (!options?._testInputSource) process.exit(0)
+  if (!options?._testInputSource) await endCommands().finally(() => process.exit(0))
 }
 // CI trigger

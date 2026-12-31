@@ -1,6 +1,7 @@
 use crate::common::{bundle, store_in, synthetic_v1, tree, write, write_json};
 use ouro_arc::*;
 use serde_json::{Value, json};
+use std::fs;
 
 fn read_json(path: std::path::PathBuf) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
@@ -551,6 +552,74 @@ fn state_must_be_git_ignored() {
         std::fs::write(b.path().join(".gitignore"), text).unwrap();
         assert_eq!(assert_state_ignored(b.path()).is_ok(), *ok, "{text:?}");
     }
+}
+
+#[test]
+fn habit_exports_never_replace_a_newer_synced_last_run_with_an_older_store_time() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.habits()
+        .put(
+            "heartbeat",
+            &json!({
+                "id": "heartbeat",
+                "file": "heartbeat.md",
+                "source": "habits/heartbeat.md",
+                "title": "Heartbeat",
+                "cadence": "30m",
+                "lastRun": "2026-01-01T00:00:36Z",
+                "status": null,
+                "frontmatter": {"cadence": "30m", "title": "Heartbeat", "lastRun": "2026-01-01T00:00:36Z"},
+                "body": "Check in."
+            }),
+        )
+        .unwrap();
+    fs::create_dir_all(b.path().join("arc/habits")).unwrap();
+    fs::write(
+        b.path().join("arc/habits/heartbeat.json"),
+        serde_json::to_vec_pretty(&json!({
+            "id": "heartbeat",
+            "file": "heartbeat.md",
+            "source": "habits/heartbeat.md",
+            "title": "Heartbeat",
+            "cadence": "30m",
+            "lastRun": "2026-01-01T00:00:37Z",
+            "status": null,
+            "frontmatter": {"cadence": "30m", "title": "Heartbeat", "lastRun": "2026-01-01T00:00:37Z"},
+            "body": "Check in."
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    export_snapshots(&s, b.path()).unwrap();
+    let exported: Value = read_json(b.path().join("arc/habits/heartbeat.json"));
+    assert_eq!(exported["lastRun"], "2026-01-01T00:00:37Z");
+    assert_eq!(exported["frontmatter"]["lastRun"], "2026-01-01T00:00:37Z");
+
+    // A newer machine-local store must advance a file that contains an older run time.
+    let record = s.habits().get::<Value>("heartbeat").unwrap().unwrap();
+    s.habits()
+        .update(
+            "heartbeat",
+            record.generation,
+            &json!({
+                "id": "heartbeat",
+                "file": "heartbeat.md",
+                "source": "habits/heartbeat.md",
+                "title": "Heartbeat",
+                "cadence": "30m",
+                "lastRun": "2026-01-01T00:00:38Z",
+                "status": null,
+                "frontmatter": {"cadence": "30m", "title": "Heartbeat", "lastRun": "2026-01-01T00:00:38Z"},
+                "body": "Check in."
+            }),
+        )
+        .unwrap();
+    export_snapshots(&s, b.path()).unwrap();
+    let exported: Value = read_json(b.path().join("arc/habits/heartbeat.json"));
+    assert_eq!(exported["lastRun"], "2026-01-01T00:00:38Z");
+    assert_eq!(exported["frontmatter"]["lastRun"], "2026-01-01T00:00:38Z");
 }
 
 #[test]

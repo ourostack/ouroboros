@@ -18,6 +18,7 @@
 //!   [`OWED_ORIENT_AFTER_MS`] ([`owed_orientation`]).
 
 use super::{APART_META, Ctx, Host, conv_key, lock, reply_target};
+use crate::friends::FriendDirectory;
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
     ReplayTurn, TurnStatus,
@@ -53,6 +54,9 @@ pub fn next_try_ms(received_ms: u64, last_ms: u64) -> u64 {
     let waited = last_ms.saturating_sub(received_ms);
     last_ms.saturating_add((waited / 4).clamp(*RETRY_WAIT_MS.start(), *RETRY_WAIT_MS.end()))
 }
+
+/// Starts the error of a try that ended because nothing could tell who the sender is.
+pub(super) const UNPLACED: &str = "couldn't tell who wrote: ";
 
 /// Starts the key of the booking that has the host look for owed messages of one sense.
 const LOOK: &str = "owed-look:";
@@ -554,9 +558,50 @@ impl Host {
                     .unwrap_or(false)
                     || store.turn_attempt(&key).ok().flatten().is_some_and(ended)
             };
-            let Some(at) = chat.messages.iter().rposition(|m| !over(m)) else {
+            let due = |at: usize| {
+                let newest = &chat.messages[at];
+                let key = format!("{OWED_REPLAY_PREFIX}{build}:{}", newest.inbound_key);
+                let keys = chat.messages[..=at].iter().map(|m| m.inbound_key.as_str());
+                let last = (keys.chain([key.as_str()]))
+                    .filter_map(|key| store.last_try_ms(build, key).ok().flatten())
+                    .max()
+                    .unwrap_or(newest.received_at_ms);
+                next_try_ms(newest.received_at_ms, last)
+            };
+            // While one whose sender couldn't be told waits for its next try, an older one has its
+            // own. One that may have been answered already holds the older ones back as ever.
+            let waits_unplaced = |at: usize| {
+                let key = &chat.messages[at].inbound_key;
+                let key = format!("{OWED_REPLAY_PREFIX}{build}:{key}");
+                let unplaced = |t: ouro_arc::TurnAttempt| {
+                    t.status == TurnStatus::Abandoned
+                        && t.last_error.is_some_and(|e| e.starts_with(UNPLACED))
+                };
+                now < due(at)
+                    && store
+                        .turn_attempt(&key)
+                        .ok()
+                        .flatten()
+                        .is_some_and(unplaced)
+                    && !self.answered(&key)
+                    && !self.has_unresolved_approval_outbound(&key)
+            };
+            let mut open = (0..chat.messages.len())
+                .rev()
+                .filter(|at| !over(&chat.messages[*at]));
+            let Some(mut at) = open.next() else {
                 continue;
             };
+            if waits_unplaced(at)
+                // What the same person wrote before is answered with what they wrote last.
+                && let Some(older) = open.find(|older| {
+                    let from = |at: usize| &chat.messages[at].payload["params"]["sender_external_id"];
+                    from(*older) != from(at) && !waits_unplaced(*older)
+                })
+            {
+                look(due(at));
+                at = older;
+            }
             let (newest, owed) = (&chat.messages[at], &chat.messages[..=at]);
             if newest.payload["sense_id"].as_str() != Some(sense_id) {
                 continue;
@@ -568,7 +613,11 @@ impl Host {
                 conv_key(&job.params.transport, &job.params.conversation_id) == ck
             };
             let key = format!("{OWED_REPLAY_PREFIX}{build}:{}", newest.inbound_key);
-            if lock(&self.inner.convs).contains_key(&ck)
+            let scheduled = {
+                let convs = lock(&self.inner.convs);
+                convs.running.contains_key(&ck) || convs.waiting.contains_key(&ck)
+            };
+            if scheduled
                 || lock(&self.inner.held).iter().any(waits)
                 // Its last try is still being put away: `start` would drop it.
                 || lock(&self.inner.active_keys).contains(&key)
@@ -623,12 +672,7 @@ impl Host {
                 if tried.is_none() && newest.last_error.as_deref() == Some(REPLY_UNCONFIRMED) {
                     continue;
                 }
-                let keys = owed.iter().map(|m| m.inbound_key.as_str());
-                let last = (keys.chain([key.as_str()]))
-                    .filter_map(|key| store.last_try_ms(build, key).ok().flatten())
-                    .max()
-                    .unwrap_or(newest.received_at_ms);
-                let due = next_try_ms(newest.received_at_ms, last);
+                let due = due(at);
                 if now < due {
                     look(due);
                     continue;

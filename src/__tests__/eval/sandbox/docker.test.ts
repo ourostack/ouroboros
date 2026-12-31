@@ -2,13 +2,12 @@ import crypto from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { DECLARED_GAPS } from "../../../eval/sandbox/declared-gaps"
 import { PassThrough } from "node:stream"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { ProviderRuntime } from "../../../heart/core"
 import type { Case } from "../../../eval/domain/case"
-import { buildSandboxImage, dockerCli, EVAL_LABEL, HOUSEHOLD_IMAGE, INTERVIEW_GUEST_ENTRIES, runSandboxed, SANDBOX_IMAGE, splitTurns, type Docker, type DockerProcess } from "../../../eval/sandbox/docker"
-import { agentImageOf, parseSandboxImages } from "../../../eval/sandbox/images"
+import { DECLARED_GAPS } from "../../../eval/sandbox/declared-gaps"
+import { buildSandboxImage, dockerCli, EVAL_LABEL, HOUSEHOLD_IMAGE, runSandboxed, SANDBOX_IMAGE, type Docker, type DockerProcess } from "../../../eval/sandbox/docker"
 import { runGuest } from "../../../eval/sandbox/guest"
 import type { runTelegramTurn } from "../../../eval/transport/telegram-turn"
 
@@ -71,8 +70,6 @@ type Behaviour = {
   /** The containers on the host that match the ps filter, as `docker ps --format {{.Names}}` prints them. */
   butler?: string
   failPs?: boolean
-  /** Sees the projected bundle as the agent container would mount it. */
-  onAgentStart?: (bundle: string) => void
 }
 
 /**
@@ -136,7 +133,6 @@ function fakeDocker(behaviour: Behaviour = {}) {
       }
       if (behaviour.agent === "throw") throw new Error("docker is not installed")
       work.bundle = at.get(BUNDLE)!
-      behaviour.onAgentStart?.(work.bundle)
       ends.set(name, exit)
       if (behaviour.agent === "exit") setImmediate(() => exit(1))
       else if (behaviour.agent === "null-result") stdout.write(`${JSON.stringify({ type: "done", outcome: { ok: true, result: null } })}\n`)
@@ -365,172 +361,6 @@ describe("runSandboxed", () => {
     expect((await runSandboxed(input(docker, { turnTimeoutMs: 2000 }))).outcome).toBe("sandbox-error: the guest's result is malformed")
   })
 
-  it("runs another guest with its own turn file, scores its first turn and returns the later turns", async () => {
-    const turn = { prefix: [], userText: "job", followUps: ["debrief"] }
-    let written: unknown
-    const { docker, calls } = fakeDocker({
-      runTurn: async (t) => {
-        written = { prefix: t.prefix, userText: t.userText }
-        const first = await t.providerRuntime.streamTurn({ messages: [], activeTools: [], callbacks: {} } as never)
-        const second = await t.providerRuntime.streamTurn({ messages: [], activeTools: [], callbacks: {} } as never)
-        const call = (id: string, args: string) => ({ kind: "call" as const, name: "shell", args, result: id })
-        return {
-          timeline: [call("a", first.toolCalls[0]!.arguments), { kind: "reply", text: "Done." }, call("b", second.toolCalls[0]!.arguments), { kind: "reply", text: "6\nfine" }],
-          finalReply: "Done.", outcome: "settled", steps: 2,
-          turns: [{ start: 0, finalReply: "Done.", outcome: "settled", calls: 2 }, { start: 2, finalReply: "6\nfine", outcome: "settled", calls: 1 }],
-        } as never
-      },
-    })
-    const obs = await runSandboxed(input(docker, { guest: { entry: "interview-guest-entry.js", turn } }))
-    expect(calls.find((args) => args.includes("--name") && args[args.indexOf("--name") + 1]!.endsWith("-agent"))!.slice(-3)).toEqual([SANDBOX_IMAGE, "node", "/opt/ouro/dist/eval/interview-guest-entry.js"])
-    expect(written).toEqual({ prefix: [], userText: "job" })
-    expect(obs.outcome).toBe("settled")
-    expect(obs.finalReply).toBe("Done.")
-    expect(obs.timeline).toHaveLength(2)
-    expect(obs.followUps).toEqual([{ finalReply: "6\nfine", outcome: "settled", calls: 1, toolCalls: 1 }])
-    expect(obs.gaps).not.toEqual(expect.arrayContaining([...DECLARED_GAPS]))
-  })
-
-  describe("an interview's bundle", () => {
-    const vendorAgent = {
-      version: 2, humanFacing: { provider: "anthropic", model: "claude-opus-5-5" }, agentFacing: { provider: "anthropic", model: "claude-sonnet-5-5" },
-      providerFallback: [{ provider: "minimax", model: "MiniMax-M3" }], senses: { telegram: { enabled: true } },
-    }
-    const vendorReadiness = { version: 1, selectionPolicy: "explicit-same-lane-only", providers: [{ provider: "minimax", model: "MiniMax-M3", vaultItem: "providers/minimax" }] }
-    const reply = { timeline: [], finalReply: "", outcome: "settled", steps: 0, turns: [{ start: 0, finalReply: "", outcome: "settled", calls: 0 }] }
-    const guest = { entry: "h-guest-entry.js" as const, turn: { prefix: [], userText: "x" } }
-    const json = (dir: string, file: string): unknown => JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"))
-
-    beforeEach(() => {
-      fs.writeFileSync(path.join(bundleDir, "agent.json"), JSON.stringify(vendorAgent))
-      fs.writeFileSync(path.join(seedBundleDir, "provider-readiness.json"), JSON.stringify(vendorReadiness))
-    })
-
-    it("names a neutral provider in both files, and every report lists each rewritten file", async () => {
-      const seen: Record<string, unknown> = {}
-      const { docker } = fakeDocker({ runTurn: async () => reply as never, onAgentStart: (bundle) => {
-        seen.agent = json(bundle, "agent.json")
-        seen.readiness = json(bundle, "provider-readiness.json")
-      } })
-      const obs = await runSandboxed(input(docker, { guest }))
-      expect(obs.outcome).toBe("settled")
-      expect(seen.agent).toEqual({
-        version: 2, humanFacing: { provider: "github-copilot", model: "model" }, agentFacing: { provider: "github-copilot", model: "model" }, senses: { telegram: { enabled: true } },
-      })
-      expect(seen.readiness).toEqual({ version: 1, selectionPolicy: "explicit-same-lane-only", providers: [] })
-      expect(obs.gaps).toEqual(expect.arrayContaining([expect.stringMatching(/^agent\.json: .*github-copilot/), expect.stringMatching(/^provider-readiness\.json: /)]))
-    })
-
-    it("leaves the replay eval's bundle as it is projected today", async () => {
-      const seen: Record<string, unknown> = {}
-      const { docker } = fakeDocker({ onAgentStart: (bundle) => {
-        seen.agent = json(bundle, "agent.json")
-        seen.readiness = json(bundle, "provider-readiness.json")
-      } })
-      const obs = await runSandboxed(input(docker))
-      expect(obs.outcome).toBe("settled")
-      expect(seen).toEqual({ agent: vendorAgent, readiness: vendorReadiness })
-      expect(obs.gaps.filter((gap) => /^(agent|provider-readiness)\.json: .*(github-copilot|empty)/.test(gap))).toEqual([])
-    })
-
-    it("refuses a bundle that still names a vendor before any Docker call, naming the file and its count", async () => {
-      fs.mkdirSync(path.join(bundleDir, "psyche"), { recursive: true })
-      fs.writeFileSync(path.join(bundleDir, "psyche", "SOUL.md"), "I am Claude, a helpful butler.")
-      const { docker, calls } = fakeDocker({ runTurn: async () => reply as never })
-      const c = testCase({ bundle: { include: ["agent.json", "books", "psyche"] } })
-      const refusal = runSandboxed({ ...input(docker, { guest }), case: c })
-      await expect(refusal).rejects.toThrow(/psyche\/SOUL\.md \(1\)/)
-      await expect(refusal).rejects.not.toThrow(/helpful butler/)
-      // Not a container, and not even the Butler check.
-      expect(calls).toEqual([])
-      expect(fs.readdirSync(root).filter((entry) => entry.startsWith("eval-sandbox-"))).toEqual([])
-    })
-  })
-
-  it("reads --images as the agent's and household's tags, then any named agent images as name=tag", () => {
-    expect(parseSandboxImages("ouro-eval-a:1,ouro-eval-h:1")).toEqual({ agent: "ouro-eval-a:1", household: "ouro-eval-h:1" })
-    expect(parseSandboxImages("ouro-eval-a:1,ouro-eval-h:1,arm-a=ouro-eval-arm-a:1,arm-b=ouro-eval-arm-b:1")).toEqual({
-      agent: "ouro-eval-a:1", household: "ouro-eval-h:1", named: { "arm-a": "ouro-eval-arm-a:1", "arm-b": "ouro-eval-arm-b:1" },
-    })
-    const usage = "--images must be <agent image>,<household image>, then any <name>=<agent image>"
-    for (const bad of ["ouro-eval-a:1", "ouro-eval-a:1,", "a,h,arm-a", "a,h,=t", "a,h,arm-a=", "a,h,x=t,x=u", "a,h,arm-a=t,plain", "a,h,__proto__=t", "a,h,a b=t"]) expect(() => parseSandboxImages(bad)).toThrow(usage)
-    expect(parseSandboxImages(" a , h , constructor=t ")).toEqual({ agent: "a", household: "h", named: { constructor: "t" } })
-    expect(() => agentImageOf({ agent: "a", household: "h", named: { x: "t" } }, "toString")).toThrow("no agent image named toString: the run's images name x")
-  })
-
-  it("runs a guest that names an image in the agent image the run's images give that name, and refuses a name it lacks", async () => {
-    const reply = { timeline: [], finalReply: "", outcome: "settled", steps: 0, turns: [{ start: 0, finalReply: "", outcome: "settled", calls: 0 }] }
-    const named = fakeDocker({ runTurn: async () => reply as never })
-    const images = { agent: SANDBOX_IMAGE, household: HOUSEHOLD_IMAGE, named: { "arm-a": "ouro-eval-arm-a:1" } }
-    const guest = { entry: "interview-guest-entry.js" as const, turn: { prefix: [], userText: "x" }, image: "arm-a" }
-    expect((await runSandboxed(input(named.docker, { images, guest }))).outcome).toBe("settled")
-    const agentRun = named.calls.find((args) => args.includes("--name") && args[args.indexOf("--name") + 1]!.endsWith("-agent"))!
-    expect(agentRun.slice(-3)).toEqual(["ouro-eval-arm-a:1", "node", "/opt/ouro/dist/eval/interview-guest-entry.js"])
-    // The household still runs from its own image.
-    expect(named.calls.some((args) => args.includes(HOUSEHOLD_IMAGE))).toBe(true)
-    const missing = fakeDocker({ runTurn: async () => reply as never })
-    await expect(runSandboxed(input(missing.docker, { images, guest: { ...guest, image: "arm-b" } }))).rejects.toThrow("no agent image named arm-b")
-    // Nothing ran for a refused guest, not even the Butler check that comes first.
-    expect(missing.calls).toEqual([])
-    expect(() => agentImageOf({ agent: SANDBOX_IMAGE, household: HOUSEHOLD_IMAGE }, "arm-a")).toThrow("no agent image named arm-a: the run's images name none")
-    expect(agentImageOf(images, undefined)).toBe(SANDBOX_IMAGE)
-  })
-
-  it("gives the agent container the memory a guest names, 2g otherwise, and refuses a malformed amount before any run", async () => {
-    const reply = { timeline: [], finalReply: "", outcome: "settled", steps: 0, turns: [{ start: 0, finalReply: "", outcome: "settled", calls: 0 }] }
-    const memoryOf = (args: string[]): string[] => [args[args.indexOf("--memory") + 1]!, args[args.indexOf("--memory-swap") + 1]!]
-    const agentOf = (calls: string[][]): string[] => calls.find((args) => args.includes("--name") && args[args.indexOf("--name") + 1]!.endsWith("-agent"))!
-    const guest = { entry: "interview-guest-entry.js" as const, turn: { prefix: [], userText: "x" } }
-    const big = fakeDocker({ runTurn: async () => reply as never })
-    expect((await runSandboxed(input(big.docker, { guest: { ...guest, memory: "4g" } }))).outcome).toBe("settled")
-    expect(memoryOf(agentOf(big.calls))).toEqual(["4g", "4g"])
-    // Only the agent container takes the guest's memory; the household and the helpers keep 2g.
-    for (const args of big.calls.filter((call) => call.includes("--memory") && call !== agentOf(big.calls))) expect(memoryOf(args)).toEqual(["2g", "2g"])
-    const plain = fakeDocker({ runTurn: async () => reply as never })
-    await runSandboxed(input(plain.docker, { guest }))
-    expect(memoryOf(agentOf(plain.calls))).toEqual(["2g", "2g"])
-    for (const bad of ["4", "0g", "4 g", "4g --privileged", "4k", "-1g"]) {
-      const refused = fakeDocker({ runTurn: async () => reply as never })
-      await expect(runSandboxed(input(refused.docker, { guest: { ...guest, memory: bad } }))).rejects.toThrow(`a guest's memory is a whole number of m or g, such as 4g, not ${bad}`)
-      expect(refused.calls).toEqual([])
-    }
-  })
-
-  it("reports another guest's malformed turns as a sandbox error, and a single turn as no follow-ups", async () => {
-    const reply = { timeline: [], finalReply: "", outcome: "settled", steps: 0 }
-    const bad = fakeDocker({ runTurn: async () => ({ ...reply, turns: [{ start: "0" }] }) as never })
-    expect((await runSandboxed(input(bad.docker, { guest: { entry: "interview-guest-entry.js", turn: { prefix: [], userText: "x" } } }))).outcome).toBe("sandbox-error: the guest's result is malformed")
-    const one = fakeDocker({ runTurn: async () => ({ ...reply, turns: [{ start: 0, finalReply: "", outcome: "settled", calls: 0 }] }) as never })
-    expect((await runSandboxed(input(one.docker, { guest: { entry: "interview-guest-entry.js", turn: { prefix: [], userText: "x" } } }))).followUps).toEqual([])
-  })
-
-  it("passes another guest's own grade back as it came, and nothing of the kind from the Telegram turn", async () => {
-    const reply = { timeline: [], finalReply: "", outcome: "settled", steps: 0, grade: { typecheck: true, axe: 0 } }
-    const guest = { entry: "interview-guest-entry.js" as const, turn: { prefix: [], userText: "x" } }
-    const graded = fakeDocker({ runTurn: async () => reply as never })
-    expect((await runSandboxed(input(graded.docker, { guest }))).grade).toEqual({ typecheck: true, axe: 0 })
-    const plain = fakeDocker({ runTurn: async () => ({ ...reply, grade: undefined }) as never })
-    expect(await runSandboxed(input(plain.docker, { guest }))).not.toHaveProperty("grade")
-    const telegram = fakeDocker({ runTurn: async () => reply as never })
-    expect(await runSandboxed(input(telegram.docker))).not.toHaveProperty("grade")
-  })
-
-  it("splits a job that ended on a turn-ending call, with no reply of its own, from its debrief", () => {
-    const call = (name: string) => ({ kind: "call" as const, name, args: "{}", result: "r" })
-    const observation = { timeline: [call("write_file"), call("finish"), call("read_file"), { kind: "reply" as const, text: "6\nok" }], finalReply: "Finished", outcome: "settled", steps: 4 }
-    const turns = [{ start: 0, finalReply: "Finished", outcome: "settled", calls: 2 }, { start: 2, finalReply: "6\nok", outcome: "settled", calls: 2 }]
-    expect(splitTurns(observation, turns)).toEqual({
-      observation: { ...observation, timeline: [call("write_file"), call("finish")] },
-      followUps: [{ finalReply: "6\nok", outcome: "settled", calls: 2, toolCalls: 1 }],
-    })
-  })
-
-  it("splits no follow-ups out of a timeline the guest's turn starts no longer index", () => {
-    const observation = { timeline: [{ kind: "reply" as const, text: "a" }], finalReply: "a", outcome: "trace-mismatch", steps: 1 }
-    const turns = [{ start: 0, finalReply: "a", outcome: "settled", calls: 1 }, { start: 1, finalReply: "b", outcome: "settled", calls: 1 }]
-    expect(splitTurns(observation, turns)).toEqual({ observation, followUps: [] })
-  })
-
   it("keeps the host's calls when the guest's trace disagrees with them", async () => {
     const { docker } = fakeDocker({
       runTurn: async () => ({ timeline: [{ kind: "call", name: "shell", args: "{\"command\":\"books check x\"}", result: "" }], finalReply: "", outcome: "settled", steps: 1 }),
@@ -675,20 +505,16 @@ describe("dockerCli", () => {
     for (const stage of stages) expect(stage).toMatch(new RegExp(`^LABEL ${EVAL_LABEL}$`, "m"))
   })
 
+  it("keeps the guest entry in the agent image", () => {
+    const dockerfile = fs.readFileSync(path.resolve(__dirname, "../../../../deploy/eval/Dockerfile"), "utf8")
+    expect(dockerfile).toContain("find dist/eval -mindepth 1 -maxdepth 1 ! -name guest-entry.js ")
+  })
+
   it("names the household's product in the agent image, where the agent can't change it", () => {
     // Without the policy the turn loads no product, and the eval grades an agent no product knows.
     const read = (file: string) => fs.readFileSync(path.resolve(__dirname, "../../../../", file), "utf8")
     expect(read("deploy/eval/Dockerfile")).toMatch(/^COPY --chown=root:root --chmod=0444 deploy\/eval\/container-runtime\.json \.\/container-runtime\.json$/m)
     expect(read("deploy/eval/Dockerfile.dockerignore")).toMatch(/^!deploy\/eval\/container-runtime\.json$/m)
     expect(JSON.parse(read("deploy/eval/container-runtime.json")).product).toBe("/opt/ouro/dist/eval/house/product.js")
-  })
-
-  it("keeps every interview guest entry, and the folders their code is in, in the agent image", () => {
-    // The image removes every file of dist/eval it does not name, so an entry missing here fails in the container
-    // with "Cannot find module" and never in a unit test; the scripted sandbox runs check what each entry loads.
-    const dockerfile = fs.readFileSync(path.resolve(__dirname, "../../../../deploy/eval/Dockerfile"), "utf8")
-    expect(INTERVIEW_GUEST_ENTRIES).toEqual(["interview-guest-entry.js", "h-guest-entry.js"])
-    for (const entry of ["guest-entry.js", ...INTERVIEW_GUEST_ENTRIES]) expect(dockerfile).toContain(`! -name ${entry} `)
-    expect(dockerfile).toMatch(/find dist\/eval\/interviews -mindepth 1 -maxdepth 1 ! -name guest /)
   })
 })

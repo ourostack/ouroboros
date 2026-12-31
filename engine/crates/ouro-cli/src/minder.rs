@@ -705,6 +705,15 @@ fn not_anothers(job: &str, theirs: Option<PathBuf>, bundle: &Path) -> Result<(),
     }
 }
 
+struct MinderJobLock(std::fs::File);
+
+impl Drop for MinderJobLock {
+    fn drop(&mut self) {
+        // A fork can retain a copy of the description after this scope ends.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Writes and loads the job that runs `mind` for `bundle` every minute: a LaunchAgent on a Mac,
 /// a systemd user timer elsewhere. `Ok(None)` when it was in place already.
 pub(crate) fn keep(
@@ -726,6 +735,9 @@ pub(crate) fn keep(
         .map_err(|e| io(&path, e))?;
     lock.lock()
         .map_err(|e| format!("can't lock {}: {e}", path.display()))?;
+    let _lock = MinderJobLock(lock);
+    #[cfg(all(test, unix))]
+    tests::copy_job_lock(&_lock.0);
     if mac {
         let label = format!("{}.minder", launchd::label_for(agent));
         let plist = home.join(format!("Library/LaunchAgents/{label}.plist"));
@@ -820,6 +832,76 @@ pub(crate) fn keep(
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static JOB_LOCK_COPY: RefCell<Option<std::sync::mpsc::Sender<std::fs::File>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn copy_job_lock(file: &std::fs::File) {
+        JOB_LOCK_COPY.with_borrow(|sender| {
+            if let Some(sender) = sender {
+                sender.send(file.try_clone().unwrap()).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn minder_job_lock_releases_with_a_copied_file_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, bundle) = (dir.path().join("home"), dir.path().join("me.ouro"));
+        std::fs::create_dir_all(bundle.join("state")).unwrap();
+        let path = bundle.join("state/minder-job.lock");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        struct ResetCopy;
+        impl Drop for ResetCopy {
+            fn drop(&mut self) {
+                JOB_LOCK_COPY.with_borrow_mut(|sender| *sender = None);
+            }
+        }
+        JOB_LOCK_COPY.with_borrow_mut(|slot| *slot = Some(sender));
+        let reset = ResetCopy;
+        let copy = RefCell::new(None);
+        let calls = Cell::new(0);
+        let systemd = |_: &str, args: &[&str]| {
+            calls.set(calls.get() + 1);
+            if copy.borrow().is_none() {
+                *copy.borrow_mut() = Some(receiver.try_recv().unwrap());
+            }
+            let observer = std::fs::File::open(&path).unwrap();
+            assert!(matches!(
+                observer.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            Ok(fragment(&home, args))
+        };
+        assert!(
+            keep(
+                &systemd,
+                &home,
+                "me",
+                &bundle,
+                Path::new("/opt/ouro-v2"),
+                false,
+            )
+            .unwrap()
+            .is_some()
+        );
+        drop(reset);
+        assert!(calls.get() > 0);
+        let copy = copy.into_inner().unwrap();
+        let successor = std::fs::File::open(&path).unwrap();
+        successor.try_lock().unwrap();
+        drop(copy);
+        let observer = std::fs::File::open(&path).unwrap();
+        assert!(matches!(
+            observer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        successor.unlock().unwrap();
+        observer.try_lock().unwrap();
+        observer.unlock().unwrap();
+    }
 
     /// A daemon that answers as told, a minute between looks, and what was done to it.
     #[derive(Default)]

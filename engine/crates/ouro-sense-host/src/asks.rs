@@ -301,7 +301,7 @@ impl Host {
         let (number, summary) = (ask.number, &ask.summary);
         // A sense's word for a stranger lets them talk, never approve.
         let trust = (self.inner.config.binding(sense))
-            .and_then(|b| identity::bind_inbound(b, self.inner.friends.as_ref(), p, || false).ok())
+            .and_then(|b| identity::bind_inbound(b, &self.inner.friends, p, || false).ok())
             .map_or(Trust::Stranger, |sender| sender.effective);
         if trust < ask.min_trust {
             return AskReading {

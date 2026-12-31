@@ -26,9 +26,6 @@
  * It refuses to run on a host that has any of the live Butler's containers: on 2026-11-23 an eval container vanishing mid-upgrade broke the Butler's
  * upgrade and its rollback on the host they shared (#1760). It checks once the bundle is projected, before it starts
  * any container.
- *
- * An interview run's bundle (one with a `guest`) names no vendor: its provider fields are made neutral, and a vendor
- * or model word left in any of its text files refuses the run before anything reaches Docker (`neutral-bundle.ts`).
  */
 import { spawn } from "node:child_process"
 import crypto from "node:crypto"
@@ -42,8 +39,6 @@ import type { Case, Observation, TraceCall } from "../domain/case"
 import { createStreamChannel, serveProxyRuntime, type GuestOutcome } from "../transport/provider-proxy"
 import { recordModelTraffic } from "../transport/telegram-turn"
 import { DECLARED_GAPS } from "./declared-gaps"
-import { checkVendorWords, neutralProviders } from "./neutral-bundle"
-import { agentImageOf, type SandboxImages } from "./images"
 import { type AgentProfile, bundleMounts, checkProfile, sanctuaryProfile } from "./agent-profile"
 import { assembleObservation, createdSince, readHouseholdState, SNAPSHOT_LIMITS, snapshotFiles, type GuestTurn, type HouseholdState } from "./readback"
 
@@ -55,21 +50,15 @@ export const EVAL_RUN_PREFIX = "eval-sandbox-"
 export const EVAL_LABEL = "ouro.eval=1"
 /** The live Butler's containers (sanctuary-deployment-target.mjs CANONICAL_NAMES); a host that has any of them is the Butler's. */
 export const BUTLER_CONTAINERS = "^/?ouro-butler(-staging|-rollback)?$"
-export type { SandboxImages } from "./images"
+/** The images a run's two containers start from. */
+export type SandboxImages = { agent: string; household: string }
 export const LIBGEN_MIRRORS = ["libgen.li", "libgen.bz", "libgen.gl", "libgen.la", "libgen.vg"]
 export const POCKETBOOK_ADDRESS = "pocketbook@example.invalid"
 const ALIASES = ["calibre-web", "smtp", ...LIBGEN_MIRRORS]
-/** Every container's limits; `memory` is the agent container's when its guest names one (`guest.memory`), 2g otherwise. */
-function hardening(memory = "2g"): string[] {
-  return [
-    "--log-driver", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "512",
-    "--memory", memory, "--memory-swap", memory, "--cpus", "2", "--ulimit", `fsize=${SNAPSHOT_LIMITS.bytes}`,
-  ]
-}
-const HARDENING = hardening()
-/** A guest's memory goes to `docker run` as one argument, so it is only ever a whole number of megabytes or gigabytes. */
-const GUEST_MEMORY = /^[1-9]\d*[mg]$/
-
+const HARDENING = [
+  "--log-driver", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "512",
+  "--memory", "2g", "--memory-swap", "2g", "--cpus", "2", "--ulimit", `fsize=${SNAPSHOT_LIMITS.bytes}`,
+]
 
 export type DockerProcess = { stdin: Writable; stdout: Readable; exited: Promise<number>; stderr(): string }
 export type Docker = {
@@ -150,27 +139,11 @@ export type SandboxInput = {
   /** How long to wait for a removed container's `docker run` to end before going on without it; 30 s by default. */
   exitGraceMs?: number
   /**
-   * Another guest than the real Telegram turn: the blind interviews' neutral loop, with the turn file it reads. Its
-   * answer may have several user turns; the first is the job, scored as any run, and the rest come back as `followUps`.
-   * `memory` is its container's memory and swap (such as `4g`), for a guest whose own work needs more than 2g.
-   */
-  guest?: { entry: InterviewGuestEntry; turn: unknown; image?: string; memory?: string }
-  /**
    * The agent the container runs: its name, its bundle and what the turn may write (`agent-profile.ts`). The Butler's
    * by default, its bundle projected from `bundleDir` over `seedBundleDir`.
    */
   profile?: AgentProfile
 }
-
-/**
- * The guest entries the agent image keeps besides the Telegram turn's: the neutral loop's for U and X, and H's, which
- * runs each arm's own agent loop. `deploy/eval/Dockerfile` keeps each of these and removes every other file.
- */
-export const INTERVIEW_GUEST_ENTRIES = ["interview-guest-entry.js", "h-guest-entry.js"] as const
-export type InterviewGuestEntry = typeof INTERVIEW_GUEST_ENTRIES[number]
-
-/** A later user turn in the same conversation (the interviews' debrief): its answer and how it ended. */
-export type FollowUp = { finalReply: string; outcome: string; calls: number; toolCalls?: number }
 
 /** Synthetic settings for the books CLI, pointing at the fake household and nothing else. */
 function booksSettings(): object {
@@ -244,43 +217,18 @@ const settle = (exited: Promise<number>, graceMs: number): Promise<boolean> => n
   void exited.then(() => { clearTimeout(timer); resolve(true) })
 })
 
-type GuestTurns = Array<{ start: number } & FollowUp>
-
-const isTurns = (value: unknown): value is GuestTurns => Array.isArray(value) && value.every((turn: Record<string, unknown> | null) => typeof turn === "object" && turn !== null
-  && Number.isInteger(turn.start) && typeof turn.finalReply === "string" && typeof turn.outcome === "string" && Number.isInteger(turn.calls))
-
-function guestTurn(outcome: GuestOutcome): GuestTurn & { turns?: GuestTurns; grade?: unknown } {
+function guestTurn(outcome: GuestOutcome): GuestTurn {
   if (!outcome.ok) return { timeline: [], finalReply: "", outcome: `sandbox-error: ${outcome.error}` }
-  const result = outcome.result as Partial<GuestTurn> & { turns?: unknown; grade?: unknown } | null
-  if (!result || !Array.isArray(result.timeline) || typeof result.finalReply !== "string" || typeof result.outcome !== "string" || (result.turns !== undefined && !isTurns(result.turns))) {
+  const result = outcome.result as Partial<GuestTurn> | null
+  if (!result || !Array.isArray(result.timeline) || typeof result.finalReply !== "string" || typeof result.outcome !== "string") {
     return { timeline: [], finalReply: "", outcome: "sandbox-error: the guest's result is malformed" }
   }
-  return {
-    timeline: result.timeline, finalReply: result.finalReply, outcome: result.outcome, ...(result.turns ? { turns: result.turns } : {}),
-    ...(result.grade !== undefined ? { grade: result.grade } : {}),
-  }
+  return { timeline: result.timeline, finalReply: result.finalReply, outcome: result.outcome }
 }
 
-/** The job's part of a merged timeline and the later turns, by where the guest said each turn starts. */
-export function splitTurns(observation: Observation, turns: GuestTurns | undefined): { observation: Observation; followUps: FollowUp[] } {
-  // After a trace mismatch the timeline is the host's calls, not the guest's, so the guest's turn starts don't index it.
-  if (!turns || turns.length < 2 || observation.outcome === "trace-mismatch") return { observation, followUps: [] }
-  const end = turns[1]!.start
-  return {
-    observation: { ...observation, timeline: observation.timeline.slice(0, end) },
-    followUps: turns.slice(1).map(({ start, finalReply, outcome, calls }, i) => ({
-      finalReply, outcome, calls, toolCalls: observation.timeline.slice(start, turns[i + 2]?.start).filter((entry) => entry.kind === "call").length,
-    })),
-  }
-}
-
-export async function runSandboxed(input: SandboxInput): Promise<Observation & { gaps: string[]; followUps?: FollowUp[]; grade?: unknown }> {
+export async function runSandboxed(input: SandboxInput): Promise<Observation & { gaps: string[] }> {
   const docker = input.docker ?? dockerCli()
   const images: SandboxImages = input.images ?? { agent: SANDBOX_IMAGE, household: HOUSEHOLD_IMAGE }
-  const agentImage = agentImageOf(images, input.guest?.image)
-  const memory = input.guest?.memory
-  if (memory !== undefined && !GUEST_MEMORY.test(memory)) throw new Error(`a guest's memory is a whole number of m or g, such as 4g, not ${memory}`)
-  if (memory !== undefined) emitNervesEvent({ component: "eval", event: "eval.sandbox_guest_memory", message: "the guest's container takes its own memory", meta: { memory } })
   const profile = input.profile ?? sanctuaryProfile({ bundleDir: input.bundleDir, seedBundleDir: input.seedBundleDir })
   checkProfile(profile)
   const runId = `${EVAL_RUN_PREFIX}${crypto.randomBytes(4).toString("hex")}`
@@ -311,11 +259,6 @@ export async function runSandboxed(input: SandboxInput): Promise<Observation & {
   try {
     // Every case is a books case, so the bundle source must make `books/` and each writable path, as the projection does.
     const { gaps } = profile.bundleSource({ include: input.case.bundle.include, out: bundle })
-    // An interview's bundle names no vendor: its provider fields are neutral, and any vendor word left refuses the run.
-    if (input.guest) {
-      gaps.push(...neutralProviders(bundle))
-      checkVendorWords(bundle)
-    }
     // Docker matches the filter against the name with its leading slash; any container it lists makes this the Butler's host.
     const butler = (await docker.run(["ps", "--all", "--filter", `name=${BUTLER_CONTAINERS}`, "--format", "{{.Names}}"])).trim()
     if (butler !== "") {
@@ -340,7 +283,7 @@ export async function runSandboxed(input: SandboxInput): Promise<Observation & {
     const seedFile = path.join(work, "seed.json")
     fs.writeFileSync(seedFile, JSON.stringify({ ...input.case.seed, calibreWeb: { username: "butler", password: "eval-password" }, smtp: { user: "eval", password: "eval-password" } }))
     const turnFile = path.join(work, "turn.json")
-    fs.writeFileSync(turnFile, JSON.stringify(input.guest ? input.guest.turn : { prefix: input.case.prefix.slice(0, -1), userText: last.content }))
+    fs.writeFileSync(turnFile, JSON.stringify({ prefix: input.case.prefix.slice(0, -1), userText: last.content }))
     fs.chmodSync(household, 0o777)
     for (const entry of profile.writable) openUp(path.join(bundle, entry))
 
@@ -362,11 +305,11 @@ export async function runSandboxed(input: SandboxInput): Promise<Observation & {
     const before = snapshotFiles(bundle, [...profile.writable])
     started.push(agentName)
     const agent = docker.start([
-      "run", "-i", "--rm", "--name", agentName, ...runLabels, "--network", runId, "--user", "10001:10001", ...hardening(memory),
+      "run", "-i", "--rm", "--name", agentName, ...runLabels, "--network", runId, "--user", "10001:10001", ...HARDENING,
       "--tmpfs", "/tmp:rw,mode=1777,size=256m", "--tmpfs", "/home/ouro:rw,uid=10001,gid=10001,mode=0700,size=256m", "--env", "HOME=/home/ouro",
       ...bundleMounts(profile, bundle),
       "-v", `${tls}/ca.pem:/etc/ssl/certs/ca-certificates.crt:ro`, "-v", `${turnFile}:/eval/turn.json:ro`,
-      agentImage, "node", ...(input.guest ? [`/opt/ouro/dist/eval/${input.guest.entry}`] : ["/opt/ouro/dist/eval/guest-entry.js", "--agent", profile.agent]),
+      images.agent, "node", "/opt/ouro/dist/eval/guest-entry.js", "--agent", profile.agent,
     ])
     const hostCalls: TraceCall[] = []
     const recorded = recordModelTraffic(input.host, hostCalls)
@@ -399,17 +342,12 @@ export async function runSandboxed(input: SandboxInput): Promise<Observation & {
       for (const file of created) bytes.set(file.sha256, path.join(bundle, file.path))
       for (const book of state.library) bytes.set(book.sha256, path.join(household, "library", `${book.id}.epub`))
     }
-    const assembled = await assembleObservation({
+    const observation = await assembleObservation({
       seed: input.case.seed, turn, hostCalls, steps: recorded.steps(), household: state, created, bytes,
       ...(input.oracle ? { oracle: input.oracle } : {}),
     })
-    const { observation, followUps } = splitTurns(assembled, turn.turns)
     emitNervesEvent({ component: "eval", event: "eval.sandbox_run_end", message: "finished a sandboxed eval run", meta: { caseId: input.case.id, runId, outcome: observation.outcome } })
-    // A guest's own grade (a product scored in the container) goes back as it came, only from a turn read back whole.
-    return {
-      ...observation, gaps: [...gaps, ...(input.guest ? [] : DECLARED_GAPS)], ...(input.guest ? { followUps } : {}),
-      ...(input.guest && turn.grade !== undefined ? { grade: turn.grade } : {}),
-    }
+    return { ...observation, gaps: [...gaps, ...DECLARED_GAPS] }
   } catch (error) {
     emitNervesEvent({ component: "eval", level: "error", event: "eval.sandbox_run_error", message: "a sandboxed eval run failed", meta: { caseId: input.case.id, runId, error: (error as Error).message } })
     throw error

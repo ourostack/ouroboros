@@ -191,6 +191,25 @@ jobs:
             --checksums "$DRY_DIST/SHA256SUMS.txt" \
             "${EXPECT_ARGS[@]}"
 
+      - name: Check the installed package with missing and old FFmpeg
+        run: |
+          docker run --rm --init \
+            -v "$RUNNER_TEMP/dryrun-dist:/dist:ro" \
+            -v "$PWD/engine/tools/lived-in:/engine/tools/lived-in:ro" \
+            -v "$PWD/engine/crates/ouro-sense-host/tests/fixtures:/engine/crates/ouro-sense-host/tests/fixtures:ro" \
+            ubuntu:24.04 bash -euc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends ca-certificates curl python3 xz-utils
+              mkdir /opt/ouro
+              tar -xzf /dist/*.tar.gz --strip-components=1 -C /opt/ouro
+              check() { python3 -B /engine/tools/lived-in/check_linux_photos.py /opt/ouro "$1"; }
+              check blocked
+              check missing
+              apt-get install -y -qq --no-install-recommends ffmpeg
+              check stock
+            '
+
       - name: Build and verify distroless engine/Dockerfile.v2
         run: |
           docker build \

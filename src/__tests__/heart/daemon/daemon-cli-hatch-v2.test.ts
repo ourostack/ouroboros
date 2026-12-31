@@ -59,6 +59,9 @@ function run(args: string[], over: Partial<OuroCliDeps> = {}) {
   return { done: runOuroCli(args, deps), deps, out, setExitCode, createVault, root: path.join(bundlesRoot, "Ada.ouro") }
 }
 
+/** `run`, for a describe that gives its own. */
+const make = run
+
 const read = (root: string, file: string) => JSON.parse(fs.readFileSync(path.join(root, file), "utf-8"))
 
 describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
@@ -266,6 +269,113 @@ describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
   })
 })
 
+describe("ouro hatch with a file of answers only ouro-v2 understands", () => {
+  const FULL = { ...ANSWERS, helpWith: "school emails", manner: "short", computer: "sams-mac", talk: { on: "telegram", token: "t-1", id: "5" } }
+
+  const HELP = { exitCode: 0, stdout: '{"commands":[{"name":"hatch"}]}', stderr: "" }
+  const run = (args: string[], over: Partial<OuroCliDeps> = {}) => make(args, { captureV2Command: vi.fn(async () => HELP), installOuroCommand: vi.fn(), ...over })
+
+  it("hands ouro-v2 the whole file, and leaves the rest to it", async () => {
+    const file = answersFile(FULL)
+    const { done, deps, setExitCode, out } = run(["hatch", "--answers", file], { canAskPerson: () => true })
+    expect(await done).toBe("")
+    expect((deps.runV2Command as ReturnType<typeof vi.fn>).mock.calls).toEqual([["hatch", ["hatch", "--answers", file], { aboutAgent: "Ada" }]])
+    // ouro-v2 also ends well when it made no agent, such as with no account for a model.
+    expect(deps.installOuroCommand).not.toHaveBeenCalled()
+    expect(deps.startV2Chat).not.toHaveBeenCalled()
+    expect(fs.readdirSync(bundlesRoot)).toEqual([])
+    expect(setExitCode).not.toHaveBeenCalled()
+    expect(out.join("\n")).not.toContain("sk-ant-api-1")
+  })
+
+  it.each(["helpWith", "manner", "computer", "model", "talk"])("does so for %s alone, even beside an agent on v1", async (key) => {
+    agentHere("bob", {})
+    const { done, deps } = run(["hatch", "--answers", answersFile({ humanName: "Sam", [key]: "x" }), "--no-chat"])
+    await done
+    expect(deps.runV2Command).toHaveBeenCalledWith("hatch", expect.anything(), { aboutAgent: "" })
+  })
+
+  it("passes on how ouro-v2 ended", async () => {
+    const { done, setExitCode } = run(["hatch", "--answers", answersFile(FULL)], { runV2Command: async () => 2 })
+    await done
+    expect(setExitCode).toHaveBeenCalledWith(2)
+  })
+
+  it("says to update an ouro-v2 from before it could hatch, and doesn't run it", async () => {
+    const { done, deps } = run(["hatch", "--answers", answersFile(FULL)], { captureV2Command: async () => ({ exitCode: 0, stdout: '{"commands":[{"name":"up"}]}', stderr: "" }) })
+    await expect(done).rejects.toMatchObject({ code: "v2-too-old", message: expect.stringContaining("Nothing was changed. Run ouro update, then run this again.") })
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it.each([["the four older answers", ANSWERS], ["all of them", FULL]])("refuses an answer nobody knows beside %s, before anything is made", async (_which, answers) => {
+    const { done, deps } = run(["hatch", "--answers", answersFile({ ...answers, helpwith: "x", telegram: {} })])
+    await expect(done).rejects.toMatchObject({ code: "usage", message: expect.stringMatching(/"helpwith", "telegram" in .* aren't answers.*Nothing was changed.*helpWith/) })
+    const one = run(["hatch", "--answers", answersFile({ ...answers, helpwith: "x" })])
+    await expect(one.done).rejects.toThrow("isn't an answer")
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+    expect(fs.readdirSync(bundlesRoot)).toEqual([])
+  })
+
+  it.each([["missing", { captureV2Command: async () => null }], ["gone since", { runV2Command: async () => null }]])("says what to install where ouro-v2 is %s", async (_how, over) => {
+    const { done } = run(["hatch", "--answers", answersFile(FULL)], over)
+    await expect(done).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining("no agent was made. Nothing was changed.") })
+    expect(fs.readdirSync(bundlesRoot)).toEqual([])
+  })
+
+  it("refuses flags that would be dropped, and says where each goes", async () => {
+    const file = answersFile(FULL)
+    const named = run(["hatch", "--answers", file, "--agent", "Bo", "--human", "Al", "--provider", "minimax", "--api-key", "sk-9"])
+    await expect(named.done).rejects.toMatchObject({ code: "usage", message: expect.stringContaining("so --agent, --human, --provider, a credential can't go beside it. Nothing was changed.") })
+    const vault = run(["hatch", "--answers", file, "--secret-file", "s", "--migration-path", "m"])
+    await expect(vault.done).rejects.toMatchObject({ code: "usage", message: expect.stringMatching(/--secret-file, --migration-path can't.*ouro vault create --agent <name> --secret-file <path>/) })
+    for (const { deps } of [named, vault]) expect(deps.runV2Command).not.toHaveBeenCalled()
+    await expect(named.done).rejects.toThrow(expect.not.stringContaining("sk-9"))
+  })
+
+  it.each([
+    [{ provider: "openai-codex", credentials: { oauthAccessToken: "s-1" } }, '"oauthAccessToken"', "Give apiKey for openai-codex"],
+    [{ credentials: { apiKey: "s-1", setupToken: "s-2" } }, '"setupToken"', "Give apiKey for anthropic"],
+    [{ provider: "github-copilot", credentials: { apiKey: "s-1", githubToken: "s-2", baseUrl: "https://example.com" } }, '"apiKey"', "Give githubToken for github-copilot"],
+  ])("names a credential ouro-v2 would leave out: %j", async (over, named, fix) => {
+    const { done, deps } = run(["hatch", "--answers", answersFile({ ...FULL, ...over })])
+    const error = await done.catch((e: Error) => e) as Error
+    expect(error).toMatchObject({ code: "usage", message: expect.stringContaining(`can't use ${named} in the credentials`) })
+    expect(error.message).toContain(fix)
+    expect(error.message).not.toMatch(/s-[12]/)
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["GitHub Copilot's two fields", { provider: "github-copilot ", credentials: { githubToken: "g", baseUrl: "https://example.com" } }],
+    ["no credentials", { credentials: undefined }],
+    ["no provider", { provider: undefined, credentials: { githubToken: "g" } }],
+    ["a provider only it can refuse", { provider: "azure", credentials: { apiKey: "k", endpoint: "e" } }],
+  ])("leaves %s to ouro-v2", async (_what, over) => {
+    const { done, deps } = run(["hatch", "--answers", answersFile({ ...FULL, ...over })])
+    await done
+    expect(deps.runV2Command).toHaveBeenCalledTimes(1)
+  })
+
+  it.skipIf(process.platform === "win32")("asks for an ordinary file where ouro-v2 couldn't open what it was given", async () => {
+    const fd = fs.openSync(answersFile(FULL), "r")
+    try {
+      const { done, deps } = run(["hatch", "--answers", `/dev/fd/${fd}`])
+      await expect(done).rejects.toMatchObject({ code: "usage", message: expect.stringContaining("Save them in a file only you can read, run ouro hatch --answers <path>") })
+      expect(deps.runV2Command).not.toHaveBeenCalled()
+    } finally {
+      fs.closeSync(fd)
+    }
+  })
+
+  it("reads a file Windows PowerShell saved", async () => {
+    const file = path.join(home, "hatch.json")
+    fs.writeFileSync(file, Buffer.from(`\ufeff${JSON.stringify(FULL)}\r\n`, "utf16le"))
+    const { done, deps } = run(["hatch", "--answers", file])
+    await done
+    expect(deps.runV2Command).toHaveBeenCalledWith("hatch", ["hatch", "--answers", file], { aboutAgent: "Ada" })
+  })
+})
+
 describe("which engine a new agent gets", () => {
   const onV1 = async (over: Partial<OuroCliDeps>) => {
     const hatched = vi.fn(async () => { throw new Error("stop here") })
@@ -340,6 +450,32 @@ describe("hatching with the guide on ouro-v2", () => {
     expect(deps.captureV2Command).toHaveBeenCalledWith(["up", "--bundle", root])
     expect(deps.startV2Chat).toHaveBeenCalledWith("Ada", root)
     expect(deps.startDaemonProcess).not.toHaveBeenCalled()
+  })
+
+  const guideWithKey = () => vi.fn(async (forV2?: { keep: (agent: string, provider: "openai-codex", credentials: object) => Promise<void> }) => {
+    agentHere("Ada", { engine: "rust-v2" })
+    await forV2!.keep("Ada", "openai-codex", { apiKey: "sk-made-up" })
+    return "Ada"
+  }) as unknown as OuroCliDeps["runSerpentGuide"]
+
+  it("has ouro-v2 take the guide's OpenAI API key from the new vault, over any older copy", async () => {
+    const storeAuthCredentials = vi.fn()
+    const { done, deps, root } = run(["hatch"], { canAskPerson: () => true, runSerpentGuide: guideWithKey(), storeAuthCredentials })
+    await done
+    expect(storeAuthCredentials).not.toHaveBeenCalled()
+    expect(deps.runV2Command).toHaveBeenCalledTimes(1)
+    expect(deps.runV2Command).toHaveBeenCalledWith("auth", ["auth", "--provider", "openai-codex", "--from-vault", "--replace", "--bundle", root])
+    expect(deps.startV2Chat).toHaveBeenCalledWith("Ada", root)
+  })
+
+  it("gives ouro-v2 the guide's OpenAI API key directly when it can't use the vault's copy, and never prints it", async () => {
+    const runV2Command = vi.fn().mockResolvedValueOnce(1).mockResolvedValue(0)
+    const { done, deps, out, setExitCode, root } = run(["hatch"], { canAskPerson: () => true, runSerpentGuide: guideWithKey(), runV2Command })
+    await done
+    expect(runV2Command).toHaveBeenNthCalledWith(2, "auth", ["auth", "--provider", "openai-codex", "--credential-stdin", "--bundle", root], { input: "sk-made-up" })
+    expect(setExitCode).not.toHaveBeenCalled()
+    expect(out.join("\n")).not.toContain("sk-made-up")
+    expect(deps.startV2Chat).toHaveBeenCalledWith("Ada", root)
   })
 
   it.each([[["hatch"]], [[]]])("leaves %j without a terminal to v1's guide where ouro-v2 isn't installed", async (args) => {

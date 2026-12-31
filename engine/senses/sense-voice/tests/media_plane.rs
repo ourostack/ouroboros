@@ -68,7 +68,7 @@ enum Said {
     BrokenOff,
     /// An outage, once the test says so.
     LateOutage(Receiver<()>),
-    /// A few samples now and then, for as long as anyone listens.
+    /// An audible opening, then a few samples now and then while anyone listens.
     Trickle,
     /// Sent on to this address.
     Elsewhere(String),
@@ -292,6 +292,8 @@ impl FakeCloud {
             }
             Some(Said::Trickle) => {
                 stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                // This case tests falling behind after speech, not retrying before any is heard.
+                stream.write_all(now).unwrap();
                 while stream.write_all(&[0, 64, 0, 64, 0, 64]).is_ok() {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -563,6 +565,96 @@ fn bridge_config(cloud: SocketAddr) -> BridgeConfig {
         ..ReconnectConfig::default()
     };
     cfg
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "child fixture, run by a_short_pause_preserves_the_call_and_its_model_connection"]
+fn paused_voice_subject() {
+    use crate::paused_process::{input, report};
+    let cloud = input().parse().unwrap();
+    let telemetry = Arc::new(MemorySink::default());
+    let bridge = Arc::new(TwilioRealtimeBridge::new(
+        bridge_config(cloud),
+        Arc::clone(&telemetry) as _,
+    ));
+    let (host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
+    report(sense.local_addr().unwrap());
+    assert_eq!(input(), "reply");
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA-PAUSE", "pause-reply", "Still here."),
+        Some(1)
+    ));
+    assert_eq!(
+        recv_response(&host, 1, WAIT).unwrap()["external_message_id"],
+        "resp:pause-reply"
+    );
+    report("reply");
+    assert_eq!(input(), "closed");
+    assert!(wait_until(WAIT, || {
+        sense.handler().active_calls() == 0
+            && telemetry
+                .events()
+                .iter()
+                .any(|e| e.name == "call_ended" && e.attrs["reason"] == "stream_closed")
+    }));
+    report("closed");
+    assert_eq!(input(), "quit");
+    sense.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_short_pause_preserves_the_call_and_its_model_connection() {
+    use crate::paused_process::Subject;
+    let (cloud, addr) = FakeCloud::start();
+    let mut subject = Subject::start("media_plane::paused_voice_subject", &addr.to_string());
+    let listen = subject.receive().parse().unwrap();
+    let mut caller = dial_in(listen, "CA-PAUSE");
+    assert!(wait_until(WAIT, || cloud.sessions.load(Ordering::SeqCst) == 1));
+    for paused in [false, true] {
+        // A quiet read is more likely to be interrupted than one carrying audio continuously.
+        // Twelve 5 ms pauses exercise both independently scheduled polling loops (#5441).
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(20));
+            if paused {
+                subject.pause();
+            }
+            let before = cloud.frames_of("input_audio_buffer.append").len();
+            caller.send(&json!({"event": "media", "streamSid": "MZ1",
+                "media": {"payload": STANDARD.encode([0xff; 160])}}));
+            assert!(
+                wait_until(WAIT, || cloud.frames_of("input_audio_buffer.append").len()
+                    > before),
+                "caller audio stopped reaching the model (paused={paused})"
+            );
+            assert_eq!(
+                cloud.sessions.load(Ordering::SeqCst),
+                1,
+                "model reconnected"
+            );
+            assert_eq!(cloud.closed_sessions.load(Ordering::SeqCst), 0);
+        }
+    }
+    subject.send("reply");
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:pause-reply")));
+    assert_eq!(
+        of_event(&caller.heard, "media")[0]["media"]["payload"],
+        reply_audio(1)
+    );
+    assert_eq!(subject.receive(), "reply");
+    assert_eq!(cloud.sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(cloud.closed_sessions.load(Ordering::SeqCst), 0);
+    caller.ws.close(None).unwrap();
+    let _ = caller.ws.flush();
+    subject.send("closed");
+    assert_eq!(subject.receive(), "closed");
+    assert!(wait_until(WAIT, || cloud
+        .closed_sessions
+        .load(Ordering::SeqCst)
+        == 1));
+    subject.finish();
 }
 
 fn start_sense(
@@ -1566,6 +1658,90 @@ fn a_late_host_receipt_does_not_delay_stopping_an_unheard_speech_reply() {
 #[test]
 fn a_retry_before_interruption_does_not_retry_afterwards() {
     speech_model_readback(false, true);
+}
+
+#[test]
+fn a_late_first_sound_retries_only_the_next_reply_not_the_stopped_one() {
+    let (cloud, addr) = FakeCloud::start();
+    let telemetry = Arc::new(MemorySink::default());
+    let mut cfg = bridge_config(addr);
+    cfg.on_azure(&format!("http://{addr}"));
+    cfg.realtime_model = "rt".into();
+    cfg.speech_model = Some("tts".into());
+    let bridge = Arc::new(TwilioRealtimeBridge::new(cfg, Arc::clone(&telemetry) as _));
+    let (host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
+    let mut caller = dial_in(sense.local_addr().unwrap(), "CA-LATE");
+    assert_eq!(inbound_text(&host), "[call connected]");
+
+    let (arrived, arrivals) = mpsc::channel();
+    let (receipt, delayed_receipt) = mpsc::channel();
+    *cloud.held_speech.lock().unwrap() = Some(HeldSpeech {
+        arrived,
+        release: delayed_receipt,
+    });
+    let (finish_stopped, stopped) = mpsc::channel();
+    cloud
+        .speech_answers
+        .lock()
+        .unwrap()
+        .push_back(Said::LateOutage(stopped));
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA-LATE", "stopped", "One more thing."),
+        Some(1),
+    ));
+    arrivals.recv_timeout(WAIT).unwrap();
+    let interrupted = Instant::now();
+    cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "interrupt"}));
+    assert!(host.recv_response(1, WAIT).unwrap().is_ok());
+    assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+    assert!(interrupted.elapsed() < WAIT);
+    assert!(
+        telemetry
+            .events()
+            .iter()
+            .any(|e| { e.name == "reply_stopped" && e.attrs["response_id"] == "resp:stopped" })
+    );
+    cloud.push(
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "interrupt", "transcript": "Yes?"}),
+    );
+    assert_eq!(inbound_text(&host), "Yes?");
+
+    // Keep the next reply silent through the real speech timeout. Its retry is legitimate;
+    // neither that request nor its answer may be mistaken for a retry of the stopped reply.
+    let (finish_late, late) = mpsc::channel();
+    cloud
+        .speech_answers
+        .lock()
+        .unwrap()
+        .extend([Said::LateOutage(late), Said::Whole]);
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA-LATE", "next", "Nearly done."),
+        Some(2),
+    ));
+    assert!(wait_until(WAIT, || cloud.speech.lock().unwrap().len() >= 2));
+    receipt.send(()).unwrap();
+    finish_stopped.send(()).unwrap();
+    assert!(recv_response(&host, 2, WAIT).is_ok());
+    assert!(caller.hear_within(2 * WAIT, |h| heard_mark(h, "resp:next")));
+    assert_eq!(played(&caller.heard), spoken().len() / 2 / 3);
+    assert!(!heard_mark(&caller.heard, "resp:stopped"));
+    caller.acknowledge_mark(&host);
+    finish_late.send(()).unwrap();
+    let requests: Vec<_> = cloud
+        .speech
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r["input"].clone())
+        .collect();
+    assert_eq!(
+        requests,
+        ["One more thing.", "Nearly done.", "Nearly done."]
+    );
+    sense.stop();
 }
 
 #[test]

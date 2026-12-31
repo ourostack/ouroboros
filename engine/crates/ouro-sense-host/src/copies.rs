@@ -16,6 +16,9 @@ use ouro_arc::HEARD_BY_EVERY_COPY;
 /// How often held messages are judged again.
 const JUDGE_EVERY: Duration = Duration::from_secs(2);
 
+/// How often a chat that got a place asks whether the other copies have been told.
+const TAKE_EVERY: Duration = Duration::from_millis(100);
+
 /// How long an answer is held, at most, while a message newer than the question may be another
 /// copy's answer to it.
 const HELD_BACK: u64 = 180_000;
@@ -49,9 +52,31 @@ pub trait Copies: Send + Sync {
     /// is on it. Only copies with `sense` connected come first. A message that came in on the
     /// machine `home` is that machine's while `sense` is connected there.
     fn say(&self, key: &str, chat: &str, sense: &str, home: Option<&str>) -> Say;
+    /// The same for a message this copy was given before and may have let go of since: another copy
+    /// may have it now.
+    fn say_again(&self, key: &str, chat: &str, sense: &str, home: Option<&str>) -> Say {
+        self.say(key, chat, sense, home)
+    }
+    /// Whether the work `key`, which waited here for a place, starts now that it has one. `None`
+    /// while the other copies are being told: ask again at once.
+    fn take(&self, key: &str, chat: &str, sense: &str, home: Option<&str>) -> Option<Say> {
+        Some(self.say_again(key, chat, sense, home))
+    }
+    /// The work `key` waits here for a place, so any copy with room may do it. Called with the
+    /// host's chats locked, so it must not call the host.
+    fn let_go(&self, _key: &str) {}
     /// Whether every other copy that is up has said since `since_ms` what it is on, and none is
     /// on the work `key`.
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
+}
+
+impl Job {
+    /// Whether another copy may do it instead.
+    fn is_shared(&self) -> bool {
+        self.came_from.is_some()
+            || HEARD_BY_EVERY_COPY.contains(&self.sense_id.as_str())
+            || owed::is_owed_replay(&self.key)
+    }
 }
 
 impl Host {
@@ -117,16 +142,17 @@ impl Host {
                     continue;
                 }
                 if say == Say::Act {
-                    self.start(job.clone());
+                    self.start(Job {
+                        ask_again: false,
+                        ..job.clone()
+                    });
                 } else {
-                    let _ = self.inner.store.complete_turn(&job.key);
-                    self.emit(
-                        "answered_by_another_copy",
-                        Level::Info,
-                        &[("key", json!(job.key))],
-                    );
+                    self.leave_to_other(&job.key);
                 }
-                lock(&self.inner.held).retain(|held| held.key != job.key);
+                // A reconnect may have planned to bring it back in too.
+                lock(&self.inner.returning).settled(&job.key);
+                // Its chat may have put it back here already, as one held since.
+                lock(&self.inner.held).retain(|held| held.key != job.key || held.at != job.at);
             }
             // Checked and left under one lock, so a message held now starts its own round.
             if lock(&self.inner.held).is_empty() || self.inner.closed.load(Ordering::SeqCst) {
@@ -137,6 +163,29 @@ impl Host {
     }
 
     fn judge(&self, copies: &dyn Copies, job: &Job, chat: &str) -> Say {
+        if self.owed_elsewhere(copies, job) {
+            return Say::Done;
+        }
+        let home = job.came_from.as_deref();
+        if job.ask_again {
+            copies.say_again(&job.key, chat, &job.sense_id, home)
+        } else {
+            copies.say(&job.key, chat, &job.sense_id, home)
+        }
+    }
+
+    fn leave_to_other(&self, key: &str) {
+        let _ = self.inner.store.complete_turn(key);
+        self.emit(
+            "answered_by_another_copy",
+            Level::Info,
+            &[("key", json!(key))],
+        );
+    }
+
+    /// Settles what another copy answered of the owed messages in `job`'s chat, and tells whether
+    /// that leaves `job` nothing to answer.
+    fn owed_elsewhere(&self, copies: &dyn Copies, job: &Job) -> bool {
         let p = &job.params;
         // What this copy failed to answer may have been answered by another one since.
         let since = self.now().saturating_sub(owed::OWED_WINDOW_MS);
@@ -144,7 +193,7 @@ impl Host {
             .inner
             .store
             .owed_in_chat(&p.transport, &p.conversation_id, since);
-        if let Ok(mut owed) = owed {
+        owed.is_ok_and(|mut owed| {
             owed.retain(|m| {
                 let done = copies.done(&m.inbound_key);
                 if done {
@@ -152,11 +201,140 @@ impl Host {
                 }
                 !done
             });
-            if owed::is_owed_replay(&job.key) && owed.is_empty() {
-                return Say::Done;
-            }
+            owed::is_owed_replay(&job.key) && owed.is_empty()
+        })
+    }
+
+    /// Lets the other copies have `jobs`, which wait here for a place; this one asks again before
+    /// it starts them. Called with the chats locked, so none starts in between.
+    pub(super) fn let_go<'a>(&self, jobs: impl IntoIterator<Item = &'a mut Job>) {
+        let Some(copies) = self.inner.copies.get() else {
+            return;
+        };
+        for job in jobs.into_iter().filter(|job| job.is_shared()) {
+            job.ask_again = !job.is_handed();
+            copies.let_go(&job.key);
         }
-        copies.say(&job.key, chat, &job.sense_id, job.came_from.as_deref())
+    }
+
+    /// Asks the other copies about the messages of the chat `ck`, which just got a place, that
+    /// waited or were tried before. One another copy answered is over, and one another copy is on
+    /// is held again with what came after it. Returns the chat and message that go on: the next
+    /// chat's when nothing is left of this one.
+    pub(super) fn take_up(&self, mut ck: String, mut first: Job) -> Option<(String, Job)> {
+        let Some(copies) = self.inner.copies.get() else {
+            return Some((ck, first));
+        };
+        loop {
+            let asked = {
+                let mut convs = lock(&self.inner.convs);
+                let Some(conv) = convs.running.get_mut(&ck) else {
+                    return Some((ck, first));
+                };
+                first = conv.turn.opening.clone();
+                conv.jobs()
+                    .find(|job| job.ask_again && job.is_shared())
+                    .cloned()
+            };
+            let Some(job) = asked else {
+                return Some((ck, first));
+            };
+            let say = self.may_take(copies.as_ref(), &job, &ck);
+            if say == Say::Act {
+                if let Some(conv) = lock(&self.inner.convs).running.get_mut(&ck) {
+                    for taken in conv.jobs().filter(|j| j.key == job.key) {
+                        taken.ask_again = false;
+                    }
+                }
+                continue;
+            }
+            if say == Say::Done {
+                self.leave_to_other(&job.key);
+                lock(&self.inner.returning).settled(&job.key);
+            }
+            (ck, first) = self.hand_back(copies, ck, first, &job.key, say)?;
+        }
+    }
+
+    fn may_take(&self, copies: &dyn Copies, job: &Job, chat: &str) -> Say {
+        if self.owed_elsewhere(copies, job) || copies.done(&job.key) {
+            return Say::Done;
+        }
+        if job.came_from.is_none() && copies.alone_for(&job.sense_id) {
+            return Say::Act;
+        }
+        loop {
+            let home = job.came_from.as_deref();
+            if let Some(say) = copies.take(&job.key, chat, &job.sense_id, home) {
+                return say;
+            }
+            if self.inner.closed.load(Ordering::SeqCst) {
+                return Say::Wait;
+            }
+            std::thread::sleep(TAKE_EVERY);
+        }
+    }
+
+    /// Takes `key` out of the running chat `ck`, whose turn hasn't begun: for good when it is
+    /// `Done`, else back to the held ones, with the shared messages after it. Returns what holds
+    /// the place now.
+    fn hand_back(
+        &self,
+        copies: &Arc<dyn Copies>,
+        ck: String,
+        first: Job,
+        key: &str,
+        say: Say,
+    ) -> Option<(String, Job)> {
+        let now = self.now();
+        let mut wakes = Vec::new();
+        // In the order `load` takes them, so each message is always counted somewhere.
+        let mut held = lock(&self.inner.held);
+        let mut convs = lock(&self.inner.convs);
+        let Some(conv) = convs.running.get_mut(&ck) else {
+            return Some((ck, first));
+        };
+        let mut after = false;
+        let (mut out, left) = conv.take_out(&ck, now, |job| {
+            after |= job.key == key;
+            job.key == key || say == Say::Wait && after && job.is_shared() && !job.is_handed()
+        });
+        if !left || !conv.turn.opening.is_handed() {
+            wakes = std::mem::take(&mut conv.left_out);
+        }
+        let going_on = if left {
+            let first = conv.turn.opening.clone();
+            Some((ck, first))
+        } else {
+            convs.running.remove(&ck);
+            convs.next(now)
+        };
+        let keys: Vec<String> = out.iter().map(|job| job.key.clone()).collect();
+        if say == Say::Wait {
+            self.let_go(&mut out);
+            for job in &mut out {
+                job.at = Instant::now();
+            }
+            if held.is_empty() {
+                let (host, copies) = (self.clone(), Arc::clone(copies));
+                std::thread::spawn(move || host.judge_held(copies.as_ref()));
+            }
+            held.splice(0..0, out);
+            // Free to come in again before anyone can see it held.
+            let mut active = lock(&self.inner.active_keys);
+            active.retain(|key| !keys.contains(key));
+        }
+        drop(convs);
+        drop(held);
+        for wake in wakes {
+            self.flush_left_out(wake);
+        }
+        if say == Say::Wait {
+            self.no_longer_queued(keys.len());
+        } else {
+            keys.iter().for_each(|key| self.release(key));
+        }
+        going_on
     }
 
     /// Whether the unconfirmed answer `key` may be sent again: not once another copy has answered
@@ -200,12 +378,25 @@ impl Host {
     /// makes an answer late or double, never lost.
     pub(super) fn answered_elsewhere(&self, job: &Job) -> bool {
         let Some(copies) = self.inner.copies.get().filter(|copies| {
-            HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
-                && !owed::is_owed_replay(&job.key)
+            (HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str()) || owed::is_owed_replay(&job.key))
                 && !copies.alone()
         }) else {
             return false;
         };
+        // What came after an owed message is no answer to it, so nothing holds this one back.
+        if owed::is_owed_replay(&job.key) {
+            let done = copies.done(&job.key);
+            if done {
+                let message = ouro_arc::answers(&job.key);
+                let _ = self.inner.store.settle_owed(message, self.now());
+                self.emit(
+                    "answered_by_another_copy",
+                    Level::Info,
+                    &[("key", json!(job.key))],
+                );
+            }
+            return done;
+        }
         let p = &job.params;
         let own = self.inner.store.last_sent(&p.conversation_id, p.sent_at);
         let after = p.sent_at.max(own.ok().flatten().unwrap_or(0));

@@ -661,7 +661,7 @@ impl SenseHandler for TelegramHandler {
         }
         let opens_new = matches!(p.kind, OutboundKind::Message | OutboundKind::StreamStart);
         if opens_new && self.paused.load(Ordering::SeqCst) {
-            return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
+            return Err(RpcError::paused("sense is paused"));
         }
         match p.kind {
             OutboundKind::Message => self.send_message(&p),
@@ -893,6 +893,9 @@ mod tests {
 
     type Script = Arc<Mutex<VecDeque<(u16, Value)>>>;
 
+    /// A message id the stand-in says is deleted.
+    const GONE: i64 = 404;
+
     /// A Bot API stand-in: `editMessageText`, `sendMessage` and uploads each answer from a script (then
     /// succeed), every other method succeeds. Records each method called, with the text it carried.
     struct MockApi {
@@ -961,6 +964,7 @@ mod tests {
                     let sent: Value = serde_json::from_slice(&body)
                         .unwrap_or_else(|_| multipart(&content_type, &body));
                     let text = sent["text"].as_str().unwrap_or_default().to_string();
+                    let gone = sent["reply_parameters"]["message_id"] == GONE;
                     lock(&log).push((method.clone(), text));
                     lock(&body_log).push((method.clone(), sent));
                     let scripted = match method.as_str() {
@@ -970,6 +974,13 @@ mod tests {
                         _ => None,
                     };
                     let (status, reply) = scripted.unwrap_or_else(|| match method.as_str() {
+                        "sendMessage" if gone => (
+                            400,
+                            json!({
+                                "ok": false, "error_code": 400,
+                                "description": "Bad Request: message to be replied not found",
+                            }),
+                        ),
                         "sendMessage" | "sendPhoto" | "sendDocument" => (
                             200,
                             json!({"ok": true, "result": {"message_id": ids.next()}}),
@@ -1132,6 +1143,24 @@ mod tests {
                 (json!(9), Value::Null)
             ]
         );
+    }
+
+    /// Which lets the host send its answer without the quote.
+    #[test]
+    fn a_reply_to_a_deleted_message_says_nothing_was_sent() {
+        let api = MockApi::start();
+        let (h, _) = handler(&api);
+        for kind in [
+            OutboundKind::Message,
+            OutboundKind::StreamStart,
+            OutboundKind::StreamFinal,
+        ] {
+            let mut quoting = params(kind, &format!("{kind:?}"), "s", "hi");
+            quoting.in_reply_to = Some(GONE.to_string());
+            let error = h.outbound(quoting).unwrap_err();
+            assert_eq!(error.code, code::TERMINAL, "{kind:?}");
+            assert_eq!(error.data, Some(json!({"nothing_sent": true})), "{kind:?}");
+        }
     }
 
     #[test]

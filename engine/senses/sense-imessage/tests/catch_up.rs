@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Rows = Arc<Mutex<Vec<Value>>>;
 
@@ -150,7 +150,6 @@ impl QueryServer {
                 let Some(mut req) = server.recv_timeout(Duration::from_millis(20)).unwrap() else {
                     continue;
                 };
-                count.fetch_add(1, Ordering::SeqCst);
                 let mut body = String::new();
                 req.as_reader().read_to_string(&mut body).unwrap();
                 let ask: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
@@ -170,6 +169,7 @@ impl QueryServer {
                         )
                         .with_status_code(400),
                     );
+                    count.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 let Some((row, end, legacy_limit)) = filter else {
@@ -210,6 +210,8 @@ impl QueryServer {
                     "offset": 0, "limit": limit, "total": total, "count": found.len()
                 }, "data": found});
                 let _ = req.respond(tiny_http::Response::from_string(reply.to_string()));
+                // Readiness must mean the empty response can no longer include a later insertion.
+                count.fetch_add(1, Ordering::SeqCst);
             }
         });
         Self {
@@ -293,6 +295,7 @@ pub(crate) struct Rig {
     pub(crate) webhook: Arc<Webhook>,
     log: Arc<MemorySink>,
     catch_up: CatchUp,
+    now: u64,
 }
 
 /// A sense process on `dir`: a second one on the same folder is that sense after a restart.
@@ -320,10 +323,16 @@ pub(crate) fn sense(bb: std::net::SocketAddr, host: &Arc<Host>, dir: &Path) -> R
         webhook,
         log,
         catch_up,
+        now: ouro_sense_sdk::now_ms(),
     }
 }
 
 impl Rig {
+    fn pass(&mut self) {
+        self.now += 1_000;
+        self.catch_up.poll(self.now, Duration::ZERO, false);
+    }
+
     pub(crate) fn post(&self, row: &Value) -> u16 {
         let body = json!({"type": "new-message", "data": row}).to_string();
         self.webhook.handle(Some("s"), body.as_bytes()).status
@@ -342,7 +351,7 @@ fn catch_up_works_on_both_versions_across_sparse_rows_and_dates() {
         let host = Arc::new(Host::default());
         let dir = tempfile::tempdir().unwrap();
         let mut rig = sense(bb.addr, &host, dir.path());
-        rig.catch_up.pass();
+        rig.pass();
         assert_eq!(rig.logged("catch_up_failed"), 0, "initial query refused");
         let place = std::fs::read_to_string(dir.path().join("catch-up.json")).unwrap();
         assert!(place.contains("\"next_row\":21,"), "{place}");
@@ -353,7 +362,7 @@ fn catch_up_works_on_both_versions_across_sparse_rows_and_dates() {
         missed.push(row(2_000_000, 1_000, "backdated high row"));
         rows.lock().unwrap().extend(missed);
         for _ in 0..10 {
-            rig.catch_up.pass();
+            rig.pass();
         }
         let expected: Vec<String> = (0..220)
             .map(|n| format!("m{n}"))
@@ -376,7 +385,7 @@ fn refusal_partial_pages_and_duplicate_rows_hold_the_cursor_and_recover_after_re
     let host = Arc::new(Host::default());
     let dir = tempfile::tempdir().unwrap();
     let mut rig = sense(bb.addr, &host, dir.path());
-    rig.catch_up.pass();
+    rig.pass();
     rows.lock()
         .unwrap()
         .extend([row(1_000, 2_000, "first"), row(1_001, 1_000, "second")]);
@@ -384,8 +393,8 @@ fn refusal_partial_pages_and_duplicate_rows_hold_the_cursor_and_recover_after_re
     let before = std::fs::read_to_string(&path).unwrap();
 
     bb.refuse.store(true, Ordering::SeqCst);
-    rig.catch_up.pass();
-    rig.catch_up.pass();
+    rig.pass();
+    rig.pass();
     let problem = rig.catch_up.problem().unwrap();
     assert!(problem.contains("BlueBubbles could not return its messages"));
     assert!(!problem.contains("cannot be reached"));
@@ -397,24 +406,24 @@ fn refusal_partial_pages_and_duplicate_rows_hold_the_cursor_and_recover_after_re
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     bb.refuse.store(false, Ordering::SeqCst);
     bb.partial.store(true, Ordering::SeqCst);
-    rig.catch_up.pass();
+    rig.pass();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     bb.duplicate.store(true, Ordering::SeqCst);
-    rig.catch_up.pass();
+    rig.pass();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     assert!(host.texts().is_empty());
 
     host.down.store(true, Ordering::SeqCst);
-    rig.catch_up.pass();
+    rig.pass();
     assert!(rig.catch_up.problem().is_none());
     let waiting = std::fs::read_to_string(&path).unwrap();
-    rig.catch_up.pass();
+    rig.pass();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), waiting);
     assert!(host.texts().is_empty());
     host.down.store(false, Ordering::SeqCst);
     let mut restarted = sense(bb.addr, &host, dir.path());
     for _ in 0..4 {
-        restarted.catch_up.pass();
+        restarted.pass();
     }
     assert_eq!(host.texts(), ["first", "second"]);
 }
@@ -427,17 +436,17 @@ fn restart_only_rewinds_when_the_database_has_started_over() {
     let host = Arc::new(Host::default());
     let dir = tempfile::tempdir().unwrap();
     let mut rig = sense(bb.addr, &host, dir.path());
-    rig.catch_up.pass();
+    rig.pass();
 
     *rows.lock().unwrap() = vec![row(70, -5_000, "still nearby")];
     let mut restarted = sense(bb.addr, &host, dir.path());
-    restarted.catch_up.pass();
+    restarted.pass();
     let place = std::fs::read_to_string(dir.path().join("catch-up.json")).unwrap();
     assert!(place.contains("\"next_row\":100,"), "{place}");
 
     *rows.lock().unwrap() = vec![row(10, -5_000, "rebuilt")];
     let mut rebuilt = sense(bb.addr, &host, dir.path());
-    rebuilt.catch_up.pass();
+    rebuilt.pass();
     let place = std::fs::read_to_string(dir.path().join("catch-up.json")).unwrap();
     assert!(place.contains("\"next_row\":11,"), "{place}");
 }
@@ -450,7 +459,7 @@ fn a_late_link_survives_a_sparse_jump_and_an_immediate_restart() {
         let host = Arc::new(Host::default());
         let dir = tempfile::tempdir().unwrap();
         let mut rig = sense(bb.addr, &host, dir.path());
-        rig.catch_up.pass();
+        rig.pass();
 
         let linked = row(1, 1_000, "linked late");
         let mut unlinked = linked.clone();
@@ -459,7 +468,7 @@ fn a_late_link_survives_a_sparse_jump_and_an_immediate_restart() {
             .unwrap()
             .extend([unlinked, row(2, 2_000, "second")]);
         for _ in 0..3 {
-            rig.catch_up.pass();
+            rig.pass();
         }
         assert_eq!(host.texts(), ["second"]);
         let path = dir.path().join("catch-up.json");
@@ -474,7 +483,7 @@ fn a_late_link_survives_a_sparse_jump_and_an_immediate_restart() {
             rows[0] = linked;
             rows.push(row(1_000_000, 3_000, "far ahead"));
         }
-        rig.catch_up.pass();
+        rig.pass();
         assert_eq!(
             host.texts(),
             ["second"],
@@ -487,7 +496,7 @@ fn a_late_link_survives_a_sparse_jump_and_an_immediate_restart() {
             rig = sense(bb.addr, &host, dir.path());
         }
         for _ in 0..4 {
-            rig.catch_up.pass();
+            rig.pass();
         }
         assert_eq!(host.texts(), ["second", "linked late", "far ahead"]);
     }
@@ -571,7 +580,7 @@ fn a_single_mac_catches_a_text_visible_at_54_seconds_after_the_path_recovers() {
     assert!((54_000..60_000).contains(&elapsed));
     assert_eq!(host.texts(), ["still there?"]);
     assert_eq!(rig.post(&late), 200);
-    rig.catch_up.pass();
+    rig.pass();
     assert_eq!(host.texts(), ["still there?"]);
     assert_eq!(rig.logged("inbound_caught_up"), 1);
     assert_eq!(rig.catch_up.poll(sent + 80_000, interval, false), interval);
@@ -590,7 +599,7 @@ fn a_captioned_photo_bluebubbles_never_announced_reaches_the_host_once() {
     let host = Arc::new(Host::default());
     let dir = tempfile::tempdir().unwrap();
     let mut rig = sense(bb, &host, dir.path());
-    rig.catch_up.pass();
+    rig.pass();
     assert!(host.texts().is_empty(), "a first start replays no history");
 
     // It lands after a newer-dated message: only its row number says it is new.
@@ -601,14 +610,14 @@ fn a_captioned_photo_bluebubbles_never_announced_reaches_the_host_once() {
     assert_eq!(rig.post(&newer), 200);
     rows.lock().unwrap().extend([newer, photo]);
 
-    rig.catch_up.pass();
+    rig.pass();
     assert_eq!(
         host.texts(),
         ["newer"],
         "the webhook gets a pass's head start"
     );
-    rig.catch_up.pass();
-    rig.catch_up.pass();
+    rig.pass();
+    rig.pass();
     assert_eq!(host.texts(), ["newer", "i selected but it still did this!"]);
     assert_eq!(
         host.got.lock().unwrap()[1].attachments[0].mime,
@@ -625,7 +634,7 @@ fn messages_refused_while_the_daemon_restarts_arrive_in_order_even_if_the_sense_
     let host = Arc::new(Host::default());
     let dir = tempfile::tempdir().unwrap();
     let mut rig = sense(bb, &host, dir.path());
-    rig.catch_up.pass();
+    rig.pass();
 
     host.down.store(true, Ordering::SeqCst);
     // More than one read, so nothing hides past the first.
@@ -634,14 +643,14 @@ fn messages_refused_while_the_daemon_restarts_arrive_in_order_even_if_the_sense_
         .collect();
     assert_eq!(rig.post(&missed[0]), 503);
     rows.lock().unwrap().extend(missed);
-    rig.catch_up.pass();
-    rig.catch_up.pass();
+    rig.pass();
+    rig.pass();
     assert!(host.texts().is_empty());
 
     host.down.store(false, Ordering::SeqCst);
     let mut rig = sense(bb, &host, dir.path());
     for _ in 0..8 {
-        rig.catch_up.pass();
+        rig.pass();
     }
     let want: Vec<String> = (2..450).map(|i| format!("m{i}")).collect();
     assert_eq!(host.texts(), want);
@@ -654,12 +663,12 @@ fn history_a_new_mac_syncs_in_starts_no_turn() {
     let host = Arc::new(Host::default());
     let dir = tempfile::tempdir().unwrap();
     let mut rig = sense(bb, &host, dir.path());
-    rig.catch_up.pass();
+    rig.pass();
     rows.lock()
         .unwrap()
         .extend([row(1, -86_400_000, "yesterday"), row(2, 1_000, "now")]);
-    rig.catch_up.pass();
-    rig.catch_up.pass();
+    rig.pass();
+    rig.pass();
     assert_eq!(host.texts(), ["now"]);
 }
 
@@ -677,12 +686,12 @@ fn a_message_linked_to_its_chat_after_a_newer_row_was_handled_still_arrives() {
         .unwrap()
         .extend([unlinked, row(2, 2_000, "newer")]);
     for _ in 0..3 {
-        rig.catch_up.pass();
+        rig.pass();
     }
     assert_eq!(host.texts(), ["newer"]);
     rows.lock().unwrap()[0] = linked;
     for _ in 0..3 {
-        rig.catch_up.pass();
+        rig.pass();
     }
     assert_eq!(host.texts(), ["newer", "linked late"]);
 }
@@ -699,13 +708,13 @@ fn a_message_still_arrives_after_many_passes_over_a_long_history() {
         .extend((1..=1_000).map(|i| row(i, -86_400_000, "history")));
     let mut rig = sense(bb, &host, dir.path());
     for _ in 0..10 {
-        rig.catch_up.pass();
+        rig.pass();
     }
     let place = std::fs::read_to_string(dir.path().join("catch-up.json")).unwrap();
     assert!(place.contains("\"next_row\":1001,"), "{place}");
     rows.lock().unwrap().push(row(1_001, 1_000, "missed"));
-    rig.catch_up.pass();
-    rig.catch_up.pass();
+    rig.pass();
+    rig.pass();
     assert_eq!(host.texts(), ["missed"]);
 }
 
@@ -735,7 +744,7 @@ fn an_unreadable_message_is_logged_and_does_not_hold_up_the_next() {
     // A corrupt place file says so and starts from now.
     std::fs::write(dir.path().join("catch-up.json"), "{nope").unwrap();
     let mut rig = sense(bb, &host, dir.path());
-    rig.catch_up.pass();
+    rig.pass();
     assert_eq!(rig.logged("catch_up_failed"), 1);
 
     let mut nobody = row(1, 1_000, "from nobody");
@@ -743,8 +752,8 @@ fn an_unreadable_message_is_logged_and_does_not_hold_up_the_next() {
     rows.lock()
         .unwrap()
         .extend([nobody, row(2, 2_000, "hello")]);
-    rig.catch_up.pass();
-    rig.catch_up.pass();
+    rig.pass();
+    rig.pass();
     assert_eq!(host.texts(), ["hello"]);
     assert_eq!(rig.logged("inbound_unreadable"), 1);
 }
@@ -754,8 +763,8 @@ fn bluebubbles_being_down_is_logged_once_per_outage() {
     let nowhere = listen_on_own_port().local_addr().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut rig = sense(nowhere, &Arc::new(Host::default()), dir.path());
-    rig.catch_up.pass();
-    rig.catch_up.pass();
+    rig.pass();
+    rig.pass();
     assert_eq!(rig.logged("catch_up_failed"), 1);
 }
 
@@ -945,4 +954,152 @@ fn a_running_sense_delivers_a_message_no_webhook_announced() {
     let frame = host.recv_method(method::INBOUND, Duration::from_secs(10));
     assert!(format!("{frame:?}").contains("no webhook for this one"));
     sense.stop();
+}
+
+#[test]
+fn a_three_minute_late_eventless_text_reaches_the_host_within_two_seconds() {
+    let rows: Rows = Arc::default();
+    rows.lock().unwrap().push(row(0, -300_000, "history"));
+    let bb = QueryServer::new(&rows, true);
+    let (host, connector) = MockHost::new("tok", Limits::default(), true);
+    let dir = tempfile::tempdir().unwrap();
+    let sent = ouro_sense_sdk::now_ms() - 180_000;
+    std::fs::write(
+        dir.path().join("catch-up.json"),
+        json!({"next_row":1, "since_ms":sent-1}).to_string(),
+    )
+    .unwrap();
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{}", bb.addr),
+        "bb-pass",
+        "s",
+        dir.path().to_path_buf(),
+    );
+    let sense = IMessageSense::start(cfg, "tok", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(10)));
+    // Allow the old 10 s default its first empty pass, so only post-insertion delay is measured.
+    let ready_by = Instant::now() + Duration::from_secs(15);
+    while bb.requests.load(Ordering::SeqCst) < 4 && Instant::now() < ready_by {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        bb.requests.load(Ordering::SeqCst) >= 4,
+        "initial pass did not finish"
+    );
+    let mut late = row(1, 0, "synthetic late text");
+    late["dateCreated"] = json!(ouro_sense_sdk::now_ms() - 180_000);
+    let inserted = {
+        let mut rows = rows.lock().unwrap();
+        let inserted = Instant::now();
+        rows.push(late);
+        inserted
+    };
+    // #5198's acceptance budget starts at insertion, not at the message's sent time.
+    let budget = Duration::from_secs(2);
+    let frame = host.recv_method(method::INBOUND, budget);
+    let elapsed = inserted.elapsed();
+    sense.stop();
+    assert!(
+        elapsed <= budget,
+        "insertion-to-host delay was {elapsed:?}; received {frame:?}"
+    );
+    let Some(Frame::Request { params, .. }) = frame else {
+        panic!("no inbound frame within {budget:?}");
+    };
+    assert_eq!(params["idempotency_key"], "bb:msg:guid-1");
+    assert_eq!(params["content_blocks"][0]["text"], "synthetic late text");
+    eprintln!("synthetic eventless text: insertion-to-host {elapsed:?}, sent 180 s earlier");
+}
+
+#[test]
+fn a_row_keeps_its_confirmation_wait_until_its_text_is_present() {
+    for age in [0, 180_000] {
+        let rows: Rows = Arc::default();
+        let bb = QueryServer::new(&rows, true);
+        let host = Arc::new(Host::default());
+        let dir = tempfile::tempdir().unwrap();
+        let now = ouro_sense_sdk::now_ms();
+        let mut late = row(1, 0, "");
+        late["dateCreated"] = json!(now - age);
+        rows.lock().unwrap().push(late.clone());
+        std::fs::write(
+            dir.path().join("catch-up.json"),
+            json!({"next_row":1, "since_ms":now-180_001}).to_string(),
+        )
+        .unwrap();
+        let interval = IMessageConfig::new(
+            "127.0.0.1:0",
+            &format!("http://{}", bb.addr),
+            "bb-pass",
+            "s",
+            dir.path().to_path_buf(),
+        )
+        .catch_up_every;
+        let mut rig = sense(bb.addr, &host, dir.path());
+        let mut elapsed = Duration::ZERO;
+        // The row finishes 750 ms after discovery, within the pre-existing 1 s confirmation wait.
+        while elapsed < Duration::from_secs(2) && host.texts().is_empty() {
+            if elapsed >= Duration::from_millis(750) {
+                late["text"] = json!("synthetic completed text");
+                rows.lock().unwrap()[0] = late.clone();
+            }
+            let delay = rig
+                .catch_up
+                .poll(now + elapsed.as_millis() as u64, interval, false);
+            assert!(!delay.is_zero());
+            elapsed += delay;
+        }
+        assert_eq!(host.texts(), ["synthetic completed text"]);
+        assert_eq!(rig.post(&late), 200);
+        rig.pass();
+        rig.pass();
+        assert_eq!(host.texts(), ["synthetic completed text"]);
+    }
+}
+
+#[test]
+fn late_rows_keep_being_discovered_while_another_row_is_settling() {
+    let rows: Rows = Arc::default();
+    let bb = QueryServer::new(&rows, true);
+    let host = Arc::new(Host::default());
+    let dir = tempfile::tempdir().unwrap();
+    let now = ouro_sense_sdk::now_ms();
+    let mut first = row(1, 0, "first synthetic text");
+    first["dateCreated"] = json!(now - 180_000);
+    rows.lock().unwrap().push(first);
+    std::fs::write(
+        dir.path().join("catch-up.json"),
+        json!({"next_row":1, "since_ms":now-180_001}).to_string(),
+    )
+    .unwrap();
+    let interval = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{}", bb.addr),
+        "bb-pass",
+        "s",
+        dir.path().to_path_buf(),
+    )
+    .catch_up_every;
+    let mut rig = sense(bb.addr, &host, dir.path());
+    let mut delay = rig.catch_up.poll(now, interval, false);
+    let mut second = row(2, 0, "second synthetic text");
+    second["dateCreated"] = json!(now - 180_000);
+    rows.lock().unwrap().push(second);
+    // #5198: insert 1 ms after a scan; allow 10 ms of work per scan, not a pressure test.
+    let inserted_at = 1;
+    let mut elapsed = 0;
+    while elapsed < 2_000 && host.texts().len() < 2 {
+        elapsed += delay.as_millis() as u64 + 10;
+        delay = rig.catch_up.poll(now + elapsed, interval, false);
+    }
+    assert_eq!(
+        host.texts(),
+        ["first synthetic text", "second synthetic text"]
+    );
+    assert!(
+        elapsed - inserted_at < 2_000,
+        "insertion-to-host: {} ms",
+        elapsed - inserted_at
+    );
 }

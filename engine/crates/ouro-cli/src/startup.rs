@@ -338,7 +338,23 @@ fn other_job(_: &str, _: &Path, _: &Path) -> Result<String, String> {
     Ok(String::new())
 }
 
-/// Only the unit we installed for this exact bundle. Leave it enabled for the next boot.
+/// The bundle a unit written from [`definition`] runs, whichever copy of `ouro-v2` wrote it.
+fn unit_bundle(text: &str) -> Option<PathBuf> {
+    let (_, rest) = text.split_once("\" up --foreground --bundle \"")?;
+    let (escaped, _) = rest.split_once("\" --lane outward\n")?;
+    let mut path = String::new();
+    let mut chars = escaped.chars();
+    while let Some(c) = chars.next() {
+        // `unit_path` puts one of these before each character it escapes.
+        path.push(match c {
+            '\\' | '%' | '$' => chars.next()?,
+            c => c,
+        });
+    }
+    Some(path.into())
+}
+
+/// Only the unit we installed for this bundle. Leave it enabled for the next boot.
 pub(crate) fn stop(agent: &str, bundle: &Path) -> Result<Option<String>, String> {
     if !cfg!(target_os = "linux") || !valid_name(agent) {
         return Ok(None);
@@ -350,18 +366,56 @@ pub(crate) fn stop(agent: &str, bundle: &Path) -> Result<Option<String>, String>
     if !file.try_exists().map_err(|e| e.to_string())? {
         return Ok(None);
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    if fs::read_to_string(&file).map_err(|e| e.to_string())? != definition(bundle, &exe)? {
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+    if unit_bundle(&text).is_none_or(|theirs| real(&theirs) != real(bundle)) {
         return Ok(None);
     }
-    let run = &launchd::system;
-    if run("systemctl", &["--user", "is-active", &name]).is_err() {
-        // An interrupted install may have left only a file and a detached daemon.
-        return Ok(None);
+    stop_unit(&launchd::system, &name, &file)
+}
+
+/// The unit, if it was running or on its way to. One that failed waits a moment before systemd
+/// starts it again, and that wait isn't `active`.
+fn stop_unit(run: Runner<'_>, name: &str, file: &Path) -> Result<Option<String>, String> {
+    let show = ["--user", "show", "--property=ActiveState", "--value", name];
+    let state = match run("systemctl", &show) {
+        Ok(state) => state,
+        Err(_) => {
+            // A shell from `su` or cron may not know where this user's systemd is.
+            let folder = format!("/run/user/{}", run("id", &["-u"])?.trim());
+            if !Path::new(&folder).join("systemd/private").exists() {
+                // An interrupted install may have left only a file and a detached daemon.
+                return Ok(None);
+            }
+            let there = format!("XDG_RUNTIME_DIR={folder}");
+            let run = |program: &str, args: &[&str]| {
+                run("env", &[&[there.as_str(), program][..], args].concat())
+            };
+            let state = run("systemctl", &show).map_err(|why| {
+                format!(
+                    "nothing was stopped, because systemd, which runs {name}, didn't answer: {why}"
+                )
+            })?;
+            return stop_known(&run, name, file, &state);
+        }
+    };
+    stop_known(run, name, file, &state)
+}
+
+fn stop_known(
+    run: Runner<'_>,
+    name: &str,
+    file: &Path,
+    state: &str,
+) -> Result<Option<String>, String> {
+    let idle = matches!(state.trim(), "" | "inactive" | "failed");
+    match check_unit(run, name, file) {
+        Err(_) if idle => return Ok(None),
+        checked => checked?,
     }
-    check_unit(run, &name, &file)?;
-    run("systemctl", &["--user", "stop", &name])?;
-    Ok(Some(name))
+    // Even an idle one: it may have been between two tries when it was asked.
+    run("systemctl", &["--user", "stop", name])?;
+    Ok((!idle).then(|| name.to_string()))
 }
 
 /// The installed systemd unit, if any, and what to tell the caller. `launchd::start` loads

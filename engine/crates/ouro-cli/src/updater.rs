@@ -9,13 +9,15 @@
 //!   atomically with `.bak` rollback on error.
 
 use crate::previous::{self, Hold};
+use ouro_core::redact::SecretRedactor;
 use ouro_core::{Clock, OsRng, SystemClock, random_hex};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -34,6 +36,9 @@ const MAX_API_BYTES: usize = 4 * 1024 * 1024;
 /// How a page of a long GitHub comparison is asked for, before its number.
 const PAGE: &str = "?per_page=100&page=";
 const MAX_API_REDIRECTS: usize = 5;
+// 4 KiB: agent on issue 4272 12-27, room for any one line `gh` prints when it fails; guess, not
+// measured.
+const MAX_GH_LINE_BYTES: u64 = 4 * 1024;
 const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
@@ -510,6 +515,62 @@ const NOT_THERE: &str = "(HTTP 404)";
 pub trait ReleaseTransport {
     fn get_json(&self, url: &str) -> Result<Value, String>;
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String>;
+    /// git's own list of `repo`'s `v2-*` tags.
+    fn tag_list(&self, repo: &str) -> Result<Vec<u8>, String> {
+        self.get_bytes(&tag_list_url(repo), MAX_API_BYTES)
+    }
+}
+
+fn tag_list_url(repo: &str) -> String {
+    format!("https://github.com/{repo}.git/git-upload-pack")
+}
+
+/// Asks git's protocol version 2 for the refs under `refs/tags/v2-`. The list without that prefix
+/// has every pull request in it: 606 KB against 12 KB (measured 2026-12-31), too much to read
+/// every minute.
+const LIST_V2_TAGS: &[u8] = b"0014command=ls-refs\n0001001dref-prefix refs/tags/v2-\n0000";
+
+/// Why `gh` gave no answer.
+#[derive(Debug)]
+struct GhFailure {
+    why: String,
+    /// How to sign in, when `gh` isn't here or isn't signed in. A token set in a shell wouldn't
+    /// reach an automatic update; this does.
+    advice: &'static str,
+}
+
+impl GhFailure {
+    fn other(why: String) -> Self {
+        Self { why, advice: "" }
+    }
+
+    fn not_started(e: &std::io::Error) -> Self {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Self {
+                why: "`gh` isn't installed".into(),
+                advice: "; to sign in, install `gh`, then run `gh auth login`",
+            };
+        }
+        Self::other(format!("`gh` couldn't start: {e}"))
+    }
+
+    /// `line` is the first one `gh` printed on stderr. It exits with 4 when it has no sign-in, and
+    /// GitHub answers 401 to one it no longer accepts.
+    fn exited(status: ExitStatus, line: &str) -> Self {
+        let mut why = format!("`gh` failed ({status})");
+        if !line.is_empty() {
+            why += &format!(": {}", SecretRedactor::new().redact(line));
+        }
+        let signed_out = status.code() == Some(4) || line.contains("(HTTP 401)");
+        Self {
+            why,
+            advice: if signed_out {
+                "; to sign in, run `gh auth login`"
+            } else {
+                ""
+            },
+        }
+    }
 }
 
 pub struct HttpsReleaseTransport {
@@ -517,6 +578,7 @@ pub struct HttpsReleaseTransport {
     api_agent: ureq::Agent,
     user_agent: String,
     github_token: Option<Zeroizing<String>>,
+    gh_wait: Duration,
     #[cfg(test)]
     allow_http_in_tests: bool,
     #[cfg(test)]
@@ -541,6 +603,7 @@ impl HttpsReleaseTransport {
             api_agent,
             user_agent: format!("ouro-v2/{current_version}"),
             github_token: env_github_token(),
+            gh_wait: GH_LIMIT,
             #[cfg(test)]
             allow_http_in_tests: false,
             #[cfg(test)]
@@ -587,8 +650,8 @@ impl HttpsReleaseTransport {
     }
 
     // Keep credentials with gh. Only delegate the original official metadata request,
-    // never a redirect, a custom repository or an asset download.
-    fn gh_release(&self, url: &str) -> Option<Value> {
+    // never a redirect, a custom repository or an asset download. `None` when gh wasn't asked.
+    fn gh_release(&self, url: &str) -> Option<Result<Value, GhFailure>> {
         if self.github_token.is_some() || !self.should_attach_github_token(url) {
             return None;
         }
@@ -616,54 +679,100 @@ impl HttpsReleaseTransport {
             .env_remove("GH_HOST")
             .env_remove("GITHUB_TOKEN")
             .env_remove("GH_TOKEN")
+            // Its request log would come before the reason on stderr.
+            .env_remove("GH_DEBUG")
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1");
         ouro_core::exec::find_program(&mut gh);
-        Self::gh_json(gh, GH_LIMIT)
+        Some(Self::gh_json(gh, self.gh_wait))
     }
 
-    pub(super) fn gh_json(mut gh: Command, limit: Duration) -> Option<Value> {
+    fn gh_json(mut gh: Command, limit: Duration) -> Result<Value, GhFailure> {
         let mut child = gh
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .ok()?;
-        let stdout = child.stdout.take()?;
-        // Drain while gh runs so a full pipe can't stall it. Bound both the process
-        // and the read: a descendant might keep the pipe open after gh exits.
-        let reader =
-            std::thread::Builder::new().spawn(move || Self::read_capped(stdout, MAX_API_BYTES));
-        if let Ok(reader) = reader {
-            let started = Instant::now();
-            while started.elapsed() < limit {
-                match child.try_wait() {
-                    Ok(Some(status)) if reader.is_finished() => {
-                        let body = reader.join().ok()?.ok()?;
-                        let body: Value = serde_json::from_slice(&body).ok()?;
-                        // `gh` fails on a 404 too, and prints GitHub's answer.
-                        let answered = status.success() || body["status"] == "404";
-                        return answered.then_some(body);
-                    }
-                    Ok(_) => std::thread::sleep(Duration::from_millis(10)),
-                    Err(_) => break,
-                }
+            .map_err(|e| GhFailure::not_started(&e))?;
+        let answer = Self::gh_answer(&mut child, limit);
+        if answer.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        answer
+    }
+
+    fn gh_answer(child: &mut Child, limit: Duration) -> Result<Value, GhFailure> {
+        let unread =
+            |e: std::io::Error| GhFailure::other(format!("`gh` ran but couldn't be read: {e}"));
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(GhFailure::other("`gh` ran with no output to read".into()));
+        };
+        // Drain both while gh runs so a full pipe can't stall it. Bound the process and the
+        // reads: a descendant might keep a pipe open after gh exits.
+        let (tell, first_line) = mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let mut stderr = BufReader::new(stderr);
+                let _ = tell.send(Self::first_line(&mut stderr));
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            })
+            .map_err(unread)?;
+        let body = std::thread::Builder::new()
+            .spawn(move || Self::read_capped(stdout, MAX_API_BYTES))
+            .map_err(unread)?;
+        let started = Instant::now();
+        let mut exited = None;
+        while started.elapsed() < limit {
+            exited = child.try_wait().map_err(unread)?;
+            if exited.is_some() && body.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let answer = body.is_finished().then(|| {
+            let body = body
+                .join()
+                .unwrap_or_else(|_| Err("reading it stopped".into()))?;
+            serde_json::from_slice::<Value>(&body).map_err(|e| e.to_string())
+        });
+        match (exited, answer) {
+            // `gh` fails on a 404 too, and prints GitHub's answer.
+            (Some(status), Some(Ok(answer))) if status.success() || answer["status"] == "404" => {
+                Ok(answer)
+            }
+            (Some(status), _) if !status.success() => {
+                let left = limit.saturating_sub(started.elapsed());
+                let line = first_line.recv_timeout(left).unwrap_or_default();
+                Err(GhFailure::exited(status, &line))
+            }
+            (Some(_), Some(Err(e))) => Err(GhFailure::other(format!(
+                "`gh` gave an answer that can't be used: {e}"
+            ))),
+            _ => Err(GhFailure::other(format!(
+                "`gh` didn't answer within {limit:?}"
+            ))),
+        }
+    }
+
+    /// The first line that isn't blank, or nothing.
+    fn first_line(from: &mut impl BufRead) -> String {
+        let mut line = Vec::new();
+        while line.trim_ascii().is_empty() {
+            line.clear();
+            let read = from
+                .by_ref()
+                .take(MAX_GH_LINE_BYTES)
+                .read_until(b'\n', &mut line);
+            if !matches!(read, Ok(1..)) {
+                break;
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        None
+        String::from_utf8_lossy(&line).trim().to_string()
     }
-}
 
-impl ReleaseTransport for HttpsReleaseTransport {
-    fn get_json(&self, url: &str) -> Result<Value, String> {
-        let missing = |url: &str| format!("GitHub has nothing at `{url}` {NOT_THERE}");
-        match self.gh_release(url) {
-            Some(answer) if answer["status"] == "404" => return Err(missing(url)),
-            Some(answer) => return Ok(answer),
-            None => {}
-        }
+    /// Asks GitHub itself, with the token when there is one.
+    fn ask_github(&self, url: &str) -> Result<Value, String> {
         let mut current = url.to_string();
         for hop in 0..=MAX_API_REDIRECTS {
             self.validate_url(&current)?;
@@ -725,6 +834,27 @@ impl ReleaseTransport for HttpsReleaseTransport {
             "too many redirects (exceeded limit of {MAX_API_REDIRECTS}) for `{url}`"
         ))
     }
+}
+
+fn missing(url: &str) -> String {
+    format!("GitHub has nothing at `{url}` {NOT_THERE}")
+}
+
+impl ReleaseTransport for HttpsReleaseTransport {
+    fn get_json(&self, url: &str) -> Result<Value, String> {
+        match self.gh_release(url) {
+            Some(Ok(answer)) if answer["status"] == "404" => Err(missing(url)),
+            Some(Ok(answer)) => Ok(answer),
+            None => self.ask_github(url),
+            // The refusal stays first and a 404 stays last: callers look for each there.
+            Some(Err(GhFailure { why, advice })) => self.ask_github(url).map_err(|e| {
+                if e.ends_with(NOT_THERE) {
+                    return e;
+                }
+                format!("{e}. No sign-in was used, because {why}{advice}")
+            }),
+        }
+    }
 
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         self.validate_url(url)?;
@@ -735,6 +865,26 @@ impl ReleaseTransport for HttpsReleaseTransport {
             .call()
             .map_err(|e| format!("download failed for `{url}`: {e}"))?;
         Self::read_capped(resp.into_reader(), max_bytes)
+    }
+
+    fn tag_list(&self, repo: &str) -> Result<Vec<u8>, String> {
+        self.ask_for_tags(&tag_list_url(repo))
+    }
+}
+
+impl HttpsReleaseTransport {
+    fn ask_for_tags(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.validate_url(url)?;
+        let resp = self
+            .agent
+            .post(url)
+            .set("User-Agent", &self.user_agent)
+            .set("Git-Protocol", "version=2")
+            .set("Content-Type", "application/x-git-upload-pack-request")
+            .set("Accept", "application/x-git-upload-pack-result")
+            .send_bytes(LIST_V2_TAGS)
+            .map_err(|e| format!("could not read the tags at `{url}`: {e}"))?;
+        Self::read_capped(resp.into_reader(), MAX_API_BYTES)
     }
 }
 
@@ -1513,25 +1663,137 @@ pub(crate) fn newest_first<'a>(refs: impl Iterator<Item = &'a str>) -> Vec<&'a s
     tags.into_iter().map(|(_, tag)| tag).collect()
 }
 
-/// The newest published `v2-*` release: that of the newest tag, or of the next one down while a
-/// tag's release isn't published yet. A release that couldn't be read is an error, so an older
-/// one is never taken for the newest.
+const NO_RELEASES: &str = "no published `v2-*` GitHub Releases found";
+
+/// The newest published `v2-*` release, from GitHub's API or, when that can't say, from the files
+/// GitHub serves without counting requests.
 fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<ReleaseMeta, String> {
     let api = format!("https://api.github.com/repos/{repo}");
-    let refs = transport.get_json(&format!("{api}/git/matching-refs/tags/v2-"))?;
-    let refs = refs.as_array().into_iter().flatten();
-    for tag in newest_first(refs.filter_map(|r| r["ref"].as_str())) {
-        match transport.get_json(&format!("{api}/releases/tags/{tag}")) {
-            Ok(json) => {
-                if let Ok(release) = published_release(&json, tag) {
-                    return Ok(release);
+    let listed = transport
+        .get_json(&format!("{api}/git/matching-refs/tags/v2-"))
+        .and_then(|refs| {
+            let refs = refs.as_array().into_iter().flatten();
+            let tags = newest_first(refs.filter_map(|r| r["ref"].as_str()));
+            newest_published(&tags, |tag| {
+                match transport.get_json(&format!("{api}/releases/tags/{tag}")) {
+                    Ok(json) => Ok(published_release(&json, tag).ok()),
+                    Err(e) if e.ends_with(NOT_THERE) => Ok(None),
+                    Err(e) => Err(e),
                 }
-            }
-            Err(e) if e.ends_with(NOT_THERE) => {}
-            Err(e) => return Err(e),
+            })
+        });
+    match listed {
+        Ok(found) => found.ok_or_else(|| NO_RELEASES.into()),
+        Err(refused) => newest_tagged_release(transport, repo, |_| true)
+            .and_then(|found| found.ok_or_else(|| NO_RELEASES.into()))
+            .map_err(|e| format!("{refused}; its tag list didn't help either: {e}")),
+    }
+}
+
+/// The release of the first of `tags`, newest first, or of the next one down while a tag's release
+/// isn't published yet. A release that couldn't be read is an error, so an older one is never taken
+/// for the newest.
+fn newest_published(
+    tags: &[&str],
+    release: impl Fn(&str) -> Result<Option<ReleaseMeta>, String>,
+) -> Result<Option<ReleaseMeta>, String> {
+    for tag in tags {
+        if let Some(release) = release(tag)? {
+            return Ok(Some(release));
         }
     }
-    Err("no published `v2-*` GitHub Releases found".into())
+    Ok(None)
+}
+
+/// The release GitHub's API has for `tag`, or the one its files show when the API won't answer.
+fn release_for(
+    transport: &dyn ReleaseTransport,
+    repo: &str,
+    tag: &str,
+) -> Result<ReleaseMeta, String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
+    match transport.get_json(&url) {
+        Ok(json) => published_release(&json, tag),
+        Err(e) if e.ends_with(NOT_THERE) => Err(e),
+        Err(refused) => match tagged_release(transport, repo, tag) {
+            Ok(Some(release)) => Ok(release),
+            Ok(None) => Err(refused),
+            Err(e) => Err(format!("{refused}; its files didn't help either: {e}")),
+        },
+    }
+}
+
+/// The newest published `v2-*` release that `wanted` accepts, by the list every `git fetch` reads.
+/// GitHub gives anyone 60 API requests an hour per internet address, shared by every program behind
+/// it; this list and release files are outside that count and need no sign-in.
+fn newest_tagged_release(
+    transport: &dyn ReleaseTransport,
+    repo: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Option<ReleaseMeta>, String> {
+    let list = transport.tag_list(repo)?;
+    let list = String::from_utf8_lossy(&list);
+    // git ends the list with this, so one without it was cut short or is an error.
+    if !list.ends_with("0000") {
+        return Err("GitHub's tag list was incomplete".into());
+    }
+    let mut tags = newest_first(
+        list.lines()
+            .filter_map(|line| line.split_once(' ').map(|(_, name)| name)),
+    );
+    tags.retain(|tag| wanted(tag));
+    newest_published(&tags, |tag| tagged_release(transport, repo, tag))
+}
+
+/// The newest published release, when it is newer than `installed` and has files for `target`. It
+/// asks GitHub's API nothing, so it can be asked every minute. A build without a release's version
+/// never updates by itself.
+pub(crate) fn newer_release(
+    transport: &dyn ReleaseTransport,
+    installed: Option<&str>,
+    target: ReleaseTarget,
+) -> Result<Option<String>, String> {
+    let Some(installed) = installed.filter(|tag| parse_version(tag).is_some()) else {
+        return Ok(None);
+    };
+    let newer = |tag: &str| is_newer(installed, tag);
+    let Some(release) = newest_tagged_release(transport, DEFAULT_REPO, newer)? else {
+        return Ok(None);
+    };
+    select_assets(&release, target)?;
+    Ok(Some(release.tag_name))
+}
+
+/// `tag`'s release, by the addresses GitHub gives its files. `None` when it has no published
+/// checksums, so a tag without a release is passed over; any other failure ends the look.
+fn tagged_release(
+    transport: &dyn ReleaseTransport,
+    repo: &str,
+    tag: &str,
+) -> Result<Option<ReleaseMeta>, String> {
+    let file = |name: String| ReleaseAsset {
+        download_url: format!("https://github.com/{repo}/releases/download/{tag}/{name}"),
+        name,
+    };
+    let checksums = file(CHECKSUMS_ASSET_NAME.into());
+    let sums = match transport.get_bytes(&checksums.download_url, MAX_CHECKSUMS_BYTES) {
+        Ok(sums) => String::from_utf8(sums)
+            .map_err(|_| format!("{CHECKSUMS_ASSET_NAME} is not valid UTF-8"))?,
+        Err(e) if e.contains(": status code 404") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // Every published file has a line there, so a target the release lacks is still noticed.
+    let mut assets: Vec<ReleaseAsset> = sums
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .map(|name| file(name.trim_start_matches('*').trim_start_matches("./").into()))
+        .collect();
+    assets.push(checksums);
+    Ok(Some(ReleaseMeta {
+        tag_name: tag.into(),
+        prerelease: parse_version(tag).is_some_and(|v| !v.prerelease.is_empty()),
+        assets,
+    }))
 }
 
 /// A first install must not overwrite a partial installation or a file that appeared while it ran.
@@ -1682,40 +1944,41 @@ fn run_update_beside(
     }
     let current_version = current.as_deref().unwrap_or("unverified");
 
+    // A first install has a release at hand already: the one this program came in.
+    let unpacked_instead = |problem: String| {
+        if opts.requested_version.is_none()
+            && pinned.is_none()
+            && let Some(dir) = &install_dir
+            && current_version == NOT_INSTALLED
+            && !opts.check_only
+            && opts.repo == DEFAULT_REPO
+            && let Some(from) = beside
+            && let Some(version) = unpacked_release(from, opts.target)
+        {
+            return install_unpacked(from, version, dir, opts.target, problem);
+        }
+        Err(problem)
+    };
+
     let release = match &opts.requested_version {
-        Some(tag) => published_release(
-            &transport.get_json(&format!(
-                "https://api.github.com/repos/{}/releases/tags/{tag}",
-                opts.repo
-            ))?,
-            tag,
-        )?,
+        Some(tag) => release_for(transport, &opts.repo, tag)?,
         None => match latest_release(transport, &opts.repo) {
             Ok(release) => release,
-            Err(problem) => {
-                // A first install has a release at hand already: the one this program came in.
-                if let Some(dir) = &install_dir
-                    && pinned.is_none()
-                    && current_version == NOT_INSTALLED
-                    && !opts.check_only
-                    && opts.repo == DEFAULT_REPO
-                    && let Some(from) = beside
-                    && let Some(version) = unpacked_release(from, opts.target)
-                {
-                    return install_unpacked(from, version, dir, opts.target, problem);
-                }
-                return Err(problem);
-            }
+            Err(problem) => return unpacked_instead(problem),
         },
     };
     if pinned.is_some_and(|(tag, _)| tag != release.tag_name) {
-        return Err(
-            "the waiting release changed; its priority will be checked on the next run".into(),
-        );
+        return Err("the waiting release changed; its priority is checked at the next look".into());
     }
-    let (archive_asset, checksums_asset) = select_assets(&release, opts.target)?;
+    let (archive_asset, checksums_asset) = match select_assets(&release, opts.target) {
+        Ok(assets) => assets,
+        Err(problem) => return unpacked_instead(problem),
+    };
 
-    let sums_bytes = transport.get_bytes(&checksums_asset.download_url, MAX_CHECKSUMS_BYTES)?;
+    let sums_bytes = match transport.get_bytes(&checksums_asset.download_url, MAX_CHECKSUMS_BYTES) {
+        Ok(bytes) => bytes,
+        Err(problem) => return unpacked_instead(problem),
+    };
     let sums_text = String::from_utf8(sums_bytes)
         .map_err(|_| format!("{CHECKSUMS_ASSET_NAME} is not valid UTF-8"))?;
     let expected_sha256 = parse_sha256sums(&sums_text, &archive_asset.name)?;
@@ -1754,7 +2017,10 @@ fn run_update_beside(
         return Ok(UpdateResult::UpToDate(check_report));
     }
 
-    let archive_bytes = transport.get_bytes(&archive_asset.download_url, MAX_ARCHIVE_BYTES)?;
+    let archive_bytes = match transport.get_bytes(&archive_asset.download_url, MAX_ARCHIVE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(problem) => return unpacked_instead(problem),
+    };
     let verified_sha256 = verify_sha256(&archive_bytes, &expected_sha256)?;
 
     let staging = staging_dir(&install_dir)?;
@@ -1885,7 +2151,7 @@ mod tests {
                 .bytes_map
                 .get(url)
                 .cloned()
-                .ok_or_else(|| format!("unexpected bytes URL in test: {url}"))?;
+                .ok_or_else(|| format!("no such file in test: {url}: status code 404"))?;
             if data.len() > max_bytes {
                 return Err("exceeded max_bytes".into());
             }
@@ -1956,7 +2222,7 @@ mod tests {
             Err(format!("{RATE_LIMITED} is used up"))
         }
         fn get_bytes(&self, _: &str, _: usize) -> Result<Vec<u8>, String> {
-            unreachable!()
+            Err("connection reset".into())
         }
     }
 
@@ -2047,6 +2313,23 @@ mod tests {
         );
         // An install that is there already isn't a first one.
         assert!(run(&opts).is_err());
+
+        // A newer release that is found and then can't be downloaded doesn't stop a first install.
+        let mut files = tagged_files(&["v2-alpha.8"], "v2-alpha.8", b"");
+        files.retain(|url, _| !url.ends_with(&target.archive_name("v2-alpha.8")));
+        let cut_off = Refusing {
+            files,
+            down: true,
+            asked: Default::default(),
+        };
+        opts.install_dir = Some(dir.path().join("other"));
+        let UpdateResult::InstalledUnpacked(done) =
+            run_update_beside(&opts, &cut_off, Some(&unpacked), None).unwrap()
+        else {
+            panic!("the unpacked release should be installed");
+        };
+        assert_eq!(done.version, "v2-alpha.7");
+        assert!(done.lookup_problem.ends_with("status code 503"));
     }
 
     #[test]
@@ -2205,6 +2488,209 @@ mod tests {
         );
     }
 
+    /// What GitHub serves outside its API: every tag in git's own list, and the files of the one
+    /// published release.
+    fn tagged_files(tags: &[&str], published: &str, archive: &[u8]) -> BTreeMap<String, Vec<u8>> {
+        let sha = "1".repeat(40);
+        let mut refs = String::new();
+        for tag in tags {
+            refs += &format!("0041{sha} refs/tags/{tag}\n");
+        }
+        refs += "0000";
+        let site = format!("https://github.com/{DEFAULT_REPO}");
+        let files = format!("{site}/releases/download/{published}");
+        let name = current_target().unwrap().archive_name(published);
+        let sums = format!("{}  {name}\n", sha256_hex(archive));
+        BTreeMap::from([
+            (tag_list_url(DEFAULT_REPO), refs.into_bytes()),
+            (format!("{files}/{CHECKSUMS_ASSET_NAME}"), sums.into_bytes()),
+            (format!("{files}/{name}"), archive.to_vec()),
+        ])
+    }
+
+    /// The API refuses every request, as it does once this internet address has used its 60 an
+    /// hour, and a missing file is a 404 unless `down`.
+    struct Refusing {
+        files: BTreeMap<String, Vec<u8>>,
+        down: bool,
+        asked: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl ReleaseTransport for Refusing {
+        fn get_json(&self, url: &str) -> Result<Value, String> {
+            Err(format!("HTTP 403 for `{url}`"))
+        }
+
+        fn get_bytes(&self, url: &str, _: usize) -> Result<Vec<u8>, String> {
+            self.asked.borrow_mut().push(url.into());
+            let status = if self.down { 503 } else { 404 };
+            self.files
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("download failed for `{url}`: {url}: status code {status}"))
+        }
+    }
+
+    #[test]
+    fn a_look_reads_only_the_tags_and_the_files_of_newer_ones() {
+        let target = current_target().unwrap();
+        let look = |tags: &[&str], installed: Option<&str>| {
+            let github = Refusing {
+                files: tagged_files(tags, "v2-2.0.10", b"archive"),
+                down: false,
+                asked: Default::default(),
+            };
+            let found = newer_release(&github, installed, target);
+            (found, github.asked.into_inner())
+        };
+        // 2.0.11 is tagged and its files aren't up yet.
+        let tags = ["v2-2.0.9", "v2-2.0.11", "v2-2.0.10"];
+        let (found, asked) = look(&tags, Some("v2-2.0.9"));
+        assert_eq!(found, Ok(Some("v2-2.0.10".into())));
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        let (found, asked) = look(&tags[..1], Some("v2-2.0.9"));
+        assert_eq!((found, asked.len()), (Ok(None), 1));
+        assert_eq!(look(&tags, None), (Ok(None), vec![]));
+
+        let mut files = tagged_files(&tags, "v2-2.0.10", b"archive");
+        let list = files.get_mut(&tag_list_url(DEFAULT_REPO)).unwrap();
+        list.truncate(90);
+        let cut = Refusing {
+            files,
+            down: false,
+            asked: Default::default(),
+        };
+        let err = newer_release(&cut, Some("v2-2.0.9"), target).unwrap_err();
+        assert!(err.contains("incomplete"), "{err}");
+    }
+
+    #[test]
+    fn git_answers_the_tag_request_with_only_the_v2_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_path_buf();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=a", "-c", "user.email=a@example.invalid"])
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "a"]);
+        for tag in ["v1-9.0.0", "v2-2.0.9", "v2-2.0.10"] {
+            git(&["tag", tag]);
+        }
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/git-upload-pack", server.server_addr());
+        let served = repo.clone();
+        let answers = std::thread::spawn(move || {
+            let mut req = server.recv().unwrap();
+            let protocol = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Git-Protocol"))
+                .map(|h| h.value.to_string())
+                .unwrap_or_default();
+            let mut child = Command::new("git")
+                .args(["upload-pack", "--stateless-rpc"])
+                .arg(&served)
+                .env("GIT_PROTOCOL", protocol)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::copy(req.as_reader(), &mut child.stdin.take().unwrap()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            req.respond(tiny_http::Response::from_data(out.stdout))
+                .unwrap();
+        });
+        let mut transport = HttpsReleaseTransport::new("v2-2.0.9").with_github_token(None);
+        transport.allow_http_in_tests = true;
+        let list = transport.ask_for_tags(&url).unwrap();
+        answers.join().unwrap();
+        assert!(!String::from_utf8_lossy(&list).contains("v1-"));
+
+        let mut files = tagged_files(&["v2-2.0.10"], "v2-2.0.10", b"archive");
+        files.insert(tag_list_url(DEFAULT_REPO), list);
+        let github = Refusing {
+            files,
+            down: false,
+            asked: Default::default(),
+        };
+        let found = newer_release(&github, Some("v2-2.0.9"), current_target().unwrap());
+        assert_eq!(found, Ok(Some("v2-2.0.10".into())));
+    }
+
+    #[test]
+    #[ignore = "asks GitHub"]
+    fn github_lists_the_v2_tags_to_someone_who_is_not_signed_in() {
+        let transport = HttpsReleaseTransport::new("v2-2.0.0").with_github_token(None);
+        let list = transport.tag_list(DEFAULT_REPO).unwrap();
+        assert!(list.len() < 100_000, "{} bytes", list.len());
+        let found = newer_release(&transport, Some("v2-2.0.0"), current_target().unwrap());
+        assert!(found.unwrap().is_some());
+    }
+
+    #[test]
+    fn a_release_is_found_and_installed_while_the_api_refuses() {
+        let target = current_target().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(target.main_binary_name());
+        let tag = "v2-2.0.10";
+        let new = release_bytes(tag);
+        let archive = build_mock_archive(target, tag, &[("ouro-v2", &new)]);
+        // 2.0.11 is tagged with no published release.
+        let tags = ["v2-2.0.9", "v2-2.0.11", tag, "v2-dryrun"];
+        let mut github = Refusing {
+            files: tagged_files(&tags, tag, &archive),
+            down: false,
+            asked: Default::default(),
+        };
+        let mut opts = UpdateOptions {
+            current_version: "v2-2.0.9".into(),
+            repo: DEFAULT_REPO.into(),
+            requested_version: None,
+            check_only: false,
+            install_dir: Some(dir.path().to_path_buf()),
+            target,
+        };
+        for asked_for in [None, Some(tag.to_string())] {
+            std::fs::write(&bin, release_bytes("v2-2.0.9")).unwrap();
+            opts.requested_version = asked_for;
+            run_update(&opts, &github).unwrap();
+            assert_eq!(std::fs::read(&bin).unwrap(), new);
+        }
+
+        // A tag nobody released keeps GitHub's own answer.
+        opts.requested_version = Some("v2-2.0.11".into());
+        let err = run_update(&opts, &github).unwrap_err();
+        assert!(err.starts_with("HTTP 403 for"), "{err}");
+        assert!(!err.contains("either"), "{err}");
+
+        // Finding no release doesn't hide why the API couldn't be asked.
+        opts.requested_version = None;
+        let bare = Refusing {
+            files: tagged_files(&["v2-2.0.11"], tag, &archive),
+            down: false,
+            asked: Default::default(),
+        };
+        let err = run_update(&opts, &bare).unwrap_err();
+        assert!(err.starts_with("HTTP 403 for"), "{err}");
+        assert!(err.ends_with(NO_RELEASES), "{err}");
+
+        // A network that fails isn't a missing release: it ends the look at the first file.
+        github.down = true;
+        github.asked.borrow_mut().clear();
+        let err = run_update(&opts, &github).unwrap_err();
+        assert!(err.starts_with("HTTP 403 for"), "{err}");
+        assert!(err.ends_with("status code 503"), "{err}");
+        assert_eq!(github.asked.borrow().len(), 2);
+    }
+
     /// What GitHub answers about these releases: every tag's name, and each release under its tag.
     fn published(releases: &[Value]) -> BTreeMap<String, Value> {
         let api = format!("https://api.github.com/repos/{DEFAULT_REPO}");
@@ -2287,7 +2773,7 @@ mod tests {
 
         // A release that can't be read now isn't one that isn't there.
         let err = run_update(&check, &Offline(&transport, "tags/v2-2.0.23")).unwrap_err();
-        assert_eq!(err, "connection reset");
+        assert!(err.starts_with("connection reset; its tag"), "{err}");
     }
 
     #[test]
@@ -2821,12 +3307,20 @@ mod tests {
         let mut slow = Command::new("sleep");
         slow.arg("10");
         let started = Instant::now();
-        assert!(HttpsReleaseTransport::gh_json(slow, Duration::from_millis(50)).is_none());
+        assert!(HttpsReleaseTransport::gh_json(slow, Duration::from_millis(50)).is_err());
         assert!(started.elapsed() < Duration::from_secs(5));
 
         let mut large = Command::new("sh");
         large.args(["-c", &format!("printf '%{}s{{}}' ''", MAX_API_BYTES)]);
-        assert!(HttpsReleaseTransport::gh_json(large, Duration::from_secs(5)).is_none());
+        assert!(HttpsReleaseTransport::gh_json(large, Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn a_missing_gh_is_a_missing_sign_in() {
+        let gone = Command::new("ouro-test-no-such-program");
+        let failure = HttpsReleaseTransport::gh_json(gone, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(failure.why, "`gh` isn't installed");
+        assert!(failure.advice.contains("install `gh`"));
     }
 
     #[cfg(unix)]
@@ -2848,6 +3342,17 @@ if [ "$OURO_TEST_GH" = signed-out ]; then
   echo '{"tag_name":"v2-ignored"}'
   exit 4
 fi
+case "$OURO_TEST_GH" in
+  slow) exec sleep 30 ;;
+  spent)
+    echo '{"message":"API rate limit exceeded","status":"403"}'
+    echo >&2
+    echo 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' >&2
+    echo 'a second line' >&2
+    exit 1 ;;
+  refused-sign-in) echo 'gh: Bad credentials ghp_abcdefghijklmnopqrstuvwxyz (HTTP 401)' >&2; exit 1 ;;
+  no-sign-in) echo 'To get started with GitHub CLI, please run:  gh auth login' >&2; exit 4 ;;
+esac
 case "$*" in
   'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.29') echo '{"tag_name":"v2-alpha.29"}' ;;
   'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.30') echo '{"message":"Not Found","status":"404"}'; exit 1 ;;
@@ -2859,7 +3364,17 @@ esac
             )
             .unwrap();
             std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
-            for mode in ["signed-in", "signed-out", "both", "secondary", "missing"] {
+            for mode in [
+                "signed-in",
+                "signed-out",
+                "both",
+                "secondary",
+                "slow",
+                "spent",
+                "refused-sign-in",
+                "no-sign-in",
+                "missing",
+            ] {
                 let mut child = Command::new(std::env::current_exe().unwrap());
                 child
                     .args([
@@ -2898,7 +3413,24 @@ esac
             "secondary" => Some("Bearer second"),
             _ => None,
         };
-        let rate_limited = mode == "signed-in";
+        // What the error says of `gh`, and whether it says how to sign in.
+        let both_fail = match mode.as_str() {
+            "slow" => Some(("because `gh` didn't answer within 300ms", false)),
+            "spent" => Some((
+                "because `gh` failed (exit status: 1): gh: API rate limit exceeded for user ID 1. (HTTP 403)",
+                false,
+            )),
+            "refused-sign-in" => Some((
+                "because `gh` failed (exit status: 1): gh: Bad credentials [REDACTED:github] (HTTP 401)",
+                true,
+            )),
+            "no-sign-in" => Some((
+                "because `gh` failed (exit status: 4): To get started with GitHub CLI, please run:  gh auth login",
+                true,
+            )),
+            _ => None,
+        };
+        let rate_limited = mode == "signed-in" || both_fail.is_some();
         std::thread::spawn(move || {
             for req in server.incoming_requests() {
                 let auth = req
@@ -2906,7 +3438,8 @@ esac
                     .iter()
                     .find(|h| h.field.equiv("Authorization"));
                 if rate_limited || auth.map(|h| h.value.as_str()) != expected {
-                    req.respond(Response::empty(403)).unwrap();
+                    let limit = Response::from_string("API rate limit exceeded");
+                    req.respond(limit.with_status_code(403)).unwrap();
                 } else {
                     req.respond(Response::from_string(r#"{"tag_name":"v2-native"}"#))
                         .unwrap();
@@ -2922,6 +3455,31 @@ esac
                 .get_json(&format!("{releases}/tags/v2-alpha.29"))
                 .unwrap();
             assert_eq!(json["tag_name"], "v2-native");
+            return;
+        }
+        if let Some((gh, sign_in)) = both_fail {
+            if mode == "slow" {
+                transport.gh_wait = Duration::from_millis(300);
+            }
+            let err = transport
+                .get_json(&format!("{releases}/tags/v2-alpha.29"))
+                .unwrap_err();
+            assert!(err.starts_with(RATE_LIMITED), "{err}");
+            assert!(err.contains(gh), "{err}");
+            assert_eq!(
+                err.ends_with("; to sign in, run `gh auth login`"),
+                sign_in,
+                "{err}"
+            );
+            assert!(!err.contains("_TOKEN"), "{err}");
+            // The priority check stops there: this server's refusal would show it asked anyway.
+            let err = priority::SignedIn(&transport)
+                .get_json(&format!("{releases}/tags/v2-alpha.29"))
+                .unwrap_err();
+            assert!(
+                err.starts_with("GitHub priority metadata is unavailable"),
+                "{err}"
+            );
             return;
         }
         let custom = format!("{origin}/repos/example/fork/releases/tags/v2-alpha.29");

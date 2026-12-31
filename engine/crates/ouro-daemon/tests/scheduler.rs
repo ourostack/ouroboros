@@ -58,6 +58,7 @@ struct RecordingModel {
     lanes: Mutex<Vec<String>>,
     prompts: Mutex<Vec<String>>,
     evidence: Mutex<Vec<String>>,
+    systems: Mutex<Vec<String>>,
 }
 
 impl RecordingModel {
@@ -67,6 +68,7 @@ impl RecordingModel {
             lanes: Mutex::new(Vec::new()),
             prompts: Mutex::new(Vec::new()),
             evidence: Mutex::new(Vec::new()),
+            systems: Mutex::new(Vec::new()),
         }
     }
 
@@ -110,6 +112,13 @@ impl ModelExecutor for RecordingModel {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.systems.lock().unwrap().push(
+            request
+                .system
+                .iter()
+                .map(|block| block.text.as_str())
+                .collect(),
+        );
         self.lanes.lock().unwrap().push(request.lane.clone());
         let last_user = request
             .messages
@@ -560,6 +569,59 @@ fn due_task(id: &str, at: u64, one_shot: bool) -> ScheduledTask {
         trust: Some("friend".into()),
         machine_id: None,
         peer_warnings: Default::default(),
+    }
+}
+
+#[test]
+fn recipient_delivery_authority_reaches_typed_and_untargeted_scheduled_results() {
+    let mut system = None;
+    for sense in [
+        Some("imessage"),
+        Some("teams"),
+        Some("telegram"),
+        Some("ahp"),
+        None,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "delivery", json!({}));
+        let clock = Arc::new(ManualClock::new(1_000));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+        let mut task = due_task("result", 1_000, true);
+        task.target_sense = sense.map(str::to_owned);
+        task.target_conversation_id = sense.map(|_| "synthetic-chat".into());
+        task.prompt =
+            "Finish the Desk card, then send the result to Nora's iMessage conversation.".into();
+        daemon
+            .arc_store()
+            .unwrap()
+            .create_scheduled_task(&task)
+            .unwrap();
+        let model = Arc::new(RecordingModel::new());
+        let scheduler = BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
+        let report = scheduler.tick();
+        assert_eq!(report.tasks_ran, ["result"]);
+        let systems = model.systems.lock().unwrap();
+        assert_eq!(systems.len(), 1);
+        let text = &systems[0];
+        assert!(
+            text.contains("Every delivery follows its recipient"),
+            "{sense:?}"
+        );
+        assert!(
+            text.contains("Keep Desk's required delivery form"),
+            "{sense:?}"
+        );
+        assert!(
+            !model
+                .prompts()
+                .join("\n")
+                .contains("Writing to this personal chat")
+        );
+        if let Some(before) = &system {
+            assert_eq!(before, text, "{sense:?}");
+        } else {
+            system = Some(text.clone());
+        }
     }
 }
 
@@ -1393,40 +1455,48 @@ fn a_refused_or_lower_trust_heartbeat_does_not_authorize_a_fix() {
 
 #[test]
 fn a_cancelled_habit_cannot_be_triggered_even_from_a_family_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), "stopped", json!({}));
-    let file = "---\ncadence: daily\nstatus: cancelled\n---\nCheck in.\n";
-    write_file(&root, "habits/checkin.md", file);
-    let now = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
-    let daemon = Daemon::open(&root)
-        .unwrap()
-        .with_clock(Arc::new(ManualClock::new(now)));
-    let model = Arc::new(RecordingModel::new());
-    for (session, trust, tool, reason) in [
-        (
-            "own",
-            Trust::Own,
-            r#"/tool tune_habit {"id":"checkin","status":"active"}"#,
-            "needs Family trust",
-        ),
-        (
-            "owner",
-            Trust::Family,
-            r#"/tool run_habit_now {"id":"checkin"}"#,
-            "cancelled",
-        ),
-    ] {
-        let mut req = TurnRequest::new(session, tool);
-        req.trust = trust;
-        daemon.run_turn_arc(&req, model.clone()).unwrap();
-        let (raw, err) = last_tool_result_for_session(&root, session);
-        assert!(err && raw.contains(reason), "{raw}");
+    for status in ["cancelled", "Canceled"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "stopped", json!({}));
+        let file = format!("---\ncadence: daily\nstatus: {status}\n---\nCheck in.\n");
+        write_file(&root, "habits/checkin.md", &file);
+        let now = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::new(ManualClock::new(now)));
+        let model = Arc::new(RecordingModel::new());
+        for (session, trust, tool, reason) in [
+            (
+                "own",
+                Trust::Own,
+                r#"/tool tune_habit {"id":"checkin","status":"active"}"#,
+                "needs Family trust",
+            ),
+            (
+                "owner",
+                Trust::Family,
+                r#"/tool tune_habit {"id":"checkin","status":"active"}"#,
+                "cancelled and cannot be resumed",
+            ),
+            (
+                "owner",
+                Trust::Family,
+                r#"/tool run_habit_now {"id":"checkin"}"#,
+                "cancelled",
+            ),
+        ] {
+            let mut req = TurnRequest::new(session, tool);
+            req.trust = trust;
+            daemon.run_turn_arc(&req, model.clone()).unwrap();
+            let (raw, err) = last_tool_result_for_session(&root, session);
+            assert!(err && raw.contains(reason), "{raw}");
+        }
+        assert!(model.habit_trusts().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("habits/checkin.md")).unwrap(),
+            file
+        );
     }
-    assert!(model.habit_trusts().is_empty());
-    assert_eq!(
-        std::fs::read_to_string(root.join("habits/checkin.md")).unwrap(),
-        file
-    );
 }
 
 #[test]
@@ -1822,13 +1892,6 @@ fn the_agent_tunes_its_own_habits_rhythm() {
         Trust::Family,
     );
     assert!(raw.contains("\"next_run\":\"paused"), "{raw}");
-    // Ending it, as doctor suggests for a status it can't read, holds through a new rhythm.
-    for change in [json!({"status": "cancelled"}), json!({"cadence": "2h"})] {
-        let mut input = change;
-        input["id"] = json!("heartbeat");
-        let (raw, err) = tune(input, Trust::Family);
-        assert!(!err && raw.contains("\"next_run\":\"cancelled"), "{raw}");
-    }
     // The owner's messages here come over the CLI, so only one in a chat is activity.
     for next_run in [
         "after the next conversation settles",
@@ -1882,6 +1945,22 @@ fn the_agent_tunes_its_own_habits_rhythm() {
         Trust::Friend,
     );
     assert!(err && raw.contains("needs Family trust"), "{raw}");
+
+    // Ending it holds through a new rhythm and cannot be undone by resuming it.
+    for change in [json!({"status": "cancelled"}), json!({"cadence": "2h"})] {
+        let mut input = change;
+        input["id"] = json!("heartbeat");
+        let (raw, err) = tune(input, Trust::Family);
+        assert!(!err && raw.contains("\"next_run\":\"cancelled"), "{raw}");
+    }
+    let (raw, err) = tune(
+        json!({"id": "heartbeat", "status": "active"}),
+        Trust::Family,
+    );
+    assert!(
+        err && raw.contains("cancelled and cannot be resumed"),
+        "{raw}"
+    );
 }
 
 /// Such a task still runs, so nothing else tells the agent that it now opens less.

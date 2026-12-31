@@ -18,7 +18,7 @@ use std::time::Duration;
 /// threads, and a thread that forks while this process holds the script open for writing hands
 /// that descriptor to its child until the child execs, so running the script then fails on Linux
 /// with "Text file busy" (ETXTBSY).
-fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+pub(crate) fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     let mut writer = Command::new("/bin/sh")
         .arg("-c")

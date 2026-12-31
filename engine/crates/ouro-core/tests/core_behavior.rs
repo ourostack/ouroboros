@@ -885,6 +885,25 @@ fn parent_ctx() -> ToolContext {
     }
 }
 
+#[test]
+fn own_trust_gate_names_the_effective_trust_without_calling_a_friend_a_guest() {
+    let mut ctx = parent_ctx();
+    for trust in [Trust::Stranger, Trust::Acquaintance, Trust::Friend] {
+        ctx.trust = trust;
+        let error = ctx.needs_own("recall_memory").unwrap_err();
+        assert!(error.contains("needs Own or Family trust"), "{error}");
+        assert!(
+            error.contains(&format!("this turn has {trust:?} trust")),
+            "{error}"
+        );
+        assert!(!error.contains("guest"), "{error}");
+    }
+    for trust in [Trust::Own, Trust::Family] {
+        ctx.trust = trust;
+        assert!(ctx.needs_own("recall_memory").is_ok());
+    }
+}
+
 fn spec(task: &str, allowed: &[&str]) -> SubagentSpec {
     SubagentSpec {
         task: task.into(),
@@ -1719,6 +1738,7 @@ fn resume_turn_recovers_executed_checkpoint_without_rerunning_tool() {
             on_delta: None,
             on_step_complete: Some(&mut save),
             news: None,
+            turn_id: None,
         };
         let _ = resume_turn_observed(&deps, &cfg(), &mut h, &answer, observer);
     }));

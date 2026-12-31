@@ -98,11 +98,11 @@ describe("daemon frontend socket lifecycle", () => {
 
   it("cancels active frontend turns before stopping the socket", async () => {
     const { OuroDaemon } = await import("../../../heart/daemon/daemon")
-    const { commandsAreLeftRunning } = await import("../../../repertoire/stop-process-tree")
+    const { commandsHaveEnded } = await import("../../../repertoire/running-commands")
     const socketPath = tmpSocketPath("daemon-frontend-cancel")
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-frontend-"))
-    const leftRunning: boolean[] = []
-    const cancelAllTurns = vi.fn(() => { leftRunning.push(commandsAreLeftRunning()); return 2 })
+    const ending: boolean[] = []
+    const cancelAllTurns = vi.fn(() => { ending.push(commandsHaveEnded()); return 2 })
     const closeFrontend = vi.fn()
     const stop = vi.fn(async () => undefined)
     const daemon = new OuroDaemon({
@@ -116,8 +116,8 @@ describe("daemon frontend socket lifecycle", () => {
     await daemon.start()
     await daemon.stop()
     expect(cancelAllTurns).toHaveBeenCalledOnce()
-    // An `ouro up` running in one of those turns is what stops this daemon, and has to outlive it.
-    expect(leftRunning).toEqual([true])
+    // An `ouro up` running in one of those turns is what stops this daemon, and has to be known before they end.
+    expect(ending).toEqual([true])
     expect(stop).toHaveBeenCalledOnce()
     expect(closeFrontend).toHaveBeenCalledOnce()
     expect(cancelAllTurns.mock.invocationCallOrder[0]).toBeLessThan(stop.mock.invocationCallOrder[0])

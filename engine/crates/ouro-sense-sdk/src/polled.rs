@@ -1,17 +1,20 @@
 //! A TCP stream that is safe to read with a short timeout, over and over.
 
+#![deny(clippy::disallowed_methods)]
+
 use std::io::{Read, Result, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 
 /// Windows can answer a read that times out just as data arrives with `WSA_IO_PENDING`
 /// ("Overlapped I/O operation is in progress"), and the data is gone: seen on `windows-latest`
 /// and `windows-2022` (#3590). So this waits first, and reads only what is already there.
 #[derive(Debug)]
-pub struct PolledStream(TcpStream);
+pub struct PolledStream(Arc<TcpStream>);
 
 impl PolledStream {
-    pub fn new(stream: TcpStream) -> Self {
-        Self(stream)
+    pub fn new(stream: impl Into<Arc<TcpStream>>) -> Self {
+        Self(stream.into())
     }
 
     /// The stream itself, to set timeouts or shut it down. Reading from it directly can lose data.
@@ -23,6 +26,7 @@ impl PolledStream {
 /// Waits, for as long as the stream's read timeout, until it has something to read: `true` for
 /// data, `false` for its end. It takes nothing. "Nothing yet" is `WouldBlock` or `TimedOut`,
 /// and on Windows so is a stream whose own receiving half this process has shut down.
+/// `Interrupted` is passed to the caller, not turned into an end of stream.
 pub fn wait(stream: &TcpStream) -> Result<bool> {
     #[cfg(windows)]
     until_ready(stream)?;
@@ -48,17 +52,24 @@ fn until_ready(stream: &TcpStream) -> Result<()> {
 impl Read for PolledStream {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         wait(&self.0)?;
-        self.0.read(buf)
+        (&*self.0).read(buf)
     }
 }
 
 impl Write for PolledStream {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        self.0.write(buf)
+        // WebSocket writers retain buffered frames on an error, but their callers may
+        // disconnect. Retry an interrupted syscall here, before it looks like a lost link.
+        loop {
+            match (&*self.0).write(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
     }
 
     fn flush(&mut self) -> Result<()> {
-        self.0.flush()
+        (&*self.0).flush()
     }
 }
 

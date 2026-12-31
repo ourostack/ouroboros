@@ -277,7 +277,7 @@ pub(crate) fn report(
         says.push_str(&if r.back {
             format!("; the update job put {} back at {at} and restarts each agent here onto it once it has no turn running (or at once, if the newer build failed)", r.tag)
         } else {
-            format!("; the update job installed {} at {at} and restarts each agent here onto it once it has no turn running (or at once, if the release had waited a day), or puts the old build back if one is busy for an hour", r.tag)
+            format!("; the update job installed {} at {at} and restarts each agent here onto it once it has no turn running (or at once, if the release is urgent or had waited a day), or puts the old build back if one is busy for an hour", r.tag)
         });
         out["restarting"] = json!(r);
     }

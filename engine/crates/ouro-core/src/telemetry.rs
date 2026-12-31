@@ -36,6 +36,83 @@ pub struct TelemetryEvent {
     pub attrs: BTreeMap<String, Value>,
 }
 
+#[derive(Clone, Copy)]
+pub enum PreparationPhase {
+    /// What the sense host does first: waiting for a model, checking the sender and reading
+    /// attachments. On Windows it also waits for a foreground command to leave the session.
+    Host,
+    /// Telling the `friends` server what the turn opens with, and waiting for the MCP servers to
+    /// start when they aren't running.
+    Friends,
+    Refresh,
+    Ready,
+    State,
+    Journal,
+    ModelWait,
+    /// Waiting for whatever else has the session, and claiming it.
+    SessionAdmission,
+    History,
+    /// Waiting for word of what became of a text an earlier attempt sent.
+    EarlierSend,
+    Evidence,
+    Desk,
+    Board,
+    HooksLoad,
+    Tools,
+    SessionStartHooks,
+    DeskContext,
+    TurnStartHooks,
+    Context,
+}
+
+impl PreparationPhase {
+    pub const ALL: [Self; 19] = [
+        Self::Host,
+        Self::Friends,
+        Self::Refresh,
+        Self::Ready,
+        Self::State,
+        Self::Journal,
+        Self::ModelWait,
+        Self::SessionAdmission,
+        Self::History,
+        Self::EarlierSend,
+        Self::Evidence,
+        Self::Desk,
+        Self::Board,
+        Self::HooksLoad,
+        Self::Tools,
+        Self::SessionStartHooks,
+        Self::DeskContext,
+        Self::TurnStartHooks,
+        Self::Context,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Friends => "friends",
+            Self::Refresh => "refresh",
+            Self::Ready => "ready",
+            Self::State => "state",
+            Self::Journal => "journal",
+            Self::ModelWait => "model_wait",
+            Self::SessionAdmission => "session_admission",
+            Self::History => "history",
+            Self::EarlierSend => "earlier_send",
+            Self::Evidence => "evidence",
+            Self::Desk => "desk",
+            Self::Board => "board",
+            Self::HooksLoad => "hooks_load",
+            Self::Tools => "tools",
+            Self::SessionStartHooks => "session_start_hooks",
+            Self::DeskContext => "desk_context",
+            Self::TurnStartHooks => "turn_start_hooks",
+            Self::Context => "context",
+        }
+    }
+}
+
 impl TelemetryEvent {
     pub fn new(component: &str, name: &str, level: Level, ts_ms: u64) -> Self {
         Self {
@@ -50,6 +127,35 @@ impl TelemetryEvent {
     pub fn attr(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.attrs.insert(key.into(), value.into());
         self
+    }
+
+    /// Only fixed numeric startup measurements and flags, never account or message attributes.
+    pub fn preparation_summary(&self) -> Option<Self> {
+        if self.component != "daemon" || self.name != "turn_preparation" {
+            return None;
+        }
+        let mut safe = Self::new("daemon", "turn_preparation", Level::Info, self.ts_ms);
+        if let Some(id) = self.attrs.get("turn_id").and_then(Value::as_i64) {
+            safe = safe.attr("turn_id", id);
+        }
+        if let Some(value) = self.attrs.get("elapsed_ms").and_then(Value::as_u64) {
+            safe = safe.attr("elapsed_ms", value);
+        }
+        if let Some(value) = self.attrs.get("finished").and_then(Value::as_bool) {
+            safe = safe.attr("finished", value);
+        }
+        let mut phases = BTreeMap::new();
+        for phase in PreparationPhase::ALL {
+            if let Some(value) = self
+                .attrs
+                .get("phases_ms")
+                .and_then(|phases| phases.get(phase.name()))
+                .and_then(Value::as_u64)
+            {
+                phases.insert(phase.name(), value);
+            }
+        }
+        Some(safe.attr("phases_ms", json!(phases)))
     }
 
     /// OTLP/JSON `LogRecord` shape, ready for an exporter.

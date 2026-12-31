@@ -10,6 +10,8 @@ python3 engine/tools/lived-in/run_lived_in.py --mode audit     # measure a build
 python3 engine/tools/lived-in/run_lived_in.py --scenario A,C --keep-artifacts
 ```
 
+The Linux packaging dry-run also checks the installed archive in an isolated Ubuntu 24.04 container. [`check_linux_photos.py`](check_linux_photos.py) uses fresh homes and mock messages and model requests, with the real decoder setup enabled. It checks doctor's explanation when a stand-in `curl` refuses the download. With no system FFmpeg and then with Ubuntu's 6.1, it checks the same synthetic [portrait](../../crates/ouro-sense-host/tests/fixtures/portrait-in-tiles.heic) and the four corner colours of the rotated test photo in the JPEGs the model received.
+
 | Flag | Meaning |
 | --- | --- |
 | `--scenario` | A scenario ID from the table below, a comma list, or `all` (default); repeatable. |

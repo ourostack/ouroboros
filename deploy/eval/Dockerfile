@@ -20,10 +20,8 @@ COPY dist ./dist
 # Names the eval's household product, as a product's image does; without it the turn would run as no product's agent.
 # Root owns it, so the agent (10001) can't change which code loads.
 COPY --chown=root:root --chmod=0444 deploy/eval/container-runtime.json ./container-runtime.json
-RUN find dist/eval -mindepth 1 -maxdepth 1 ! -name guest-entry.js ! -name interview-guest-entry.js ! -name h-guest-entry.js ! -name sandbox ! -name transport ! -name domain ! -name house ! -name interviews -exec rm -rf {} + \
+RUN find dist/eval -mindepth 1 -maxdepth 1 ! -name guest-entry.js ! -name sandbox ! -name transport ! -name domain ! -name house -exec rm -rf {} + \
   && find dist/eval/sandbox -mindepth 1 ! -name 'guest.js' -exec rm -rf {} + \
-  # The interviews' neutral loop keeps only its guest and the protocol's brand scrub; the runner and grader stay out.
-  && find dist/eval/interviews -mindepth 1 -maxdepth 1 ! -name guest ! -name 'protocol.js' -exec rm -rf {} + \
   && find dist/eval -name '*.map' -delete \
   # node is execute-only, so its process is not dumpable: the shell the model runs cannot open the guest's
   # stdio under /proc/1/fd, read its memory or trace it, and so cannot write into the provider channel.

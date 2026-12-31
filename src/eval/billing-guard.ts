@@ -1,7 +1,6 @@
 /**
- * The billing guard. Shadow, the blind interviews and live Slugger all bill and rate-limit on one Copilot login, so
- * before each eval run (`npm run eval`; the interviews keep their own pre-registered caps and don't consult it) the
- * eval reads that account's quota and refuses unless at least `MIN_LEFT_PCT` of it is left. A
+ * The billing guard. Shadow, the evals and live Slugger all bill and rate-limit on one Copilot login, so
+ * before each eval run (`npm run eval`) the eval reads that account's quota and refuses unless at least `MIN_LEFT_PCT` of it is left. A
  * token-billed account with unlimited premium interactions reads as 100% left. A missing reading refuses, since an
  * account the eval can't read could be one Slugger is about to run dry (design finding 9).
  */

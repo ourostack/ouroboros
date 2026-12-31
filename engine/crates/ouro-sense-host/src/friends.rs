@@ -61,6 +61,28 @@ fn handles_match_phone_or_ci(stored: &str, incoming: &str) -> bool {
     stored_t.eq_ignore_ascii_case(incoming_t)
 }
 
+/// Whether two iMessage addresses are the same number or email, however each is written.
+pub fn same_address(a: &str, b: &str) -> bool {
+    handles_match_phone_or_ci(a, b)
+}
+
+/// `raw` from a contact card the way iMessage writes an address, or `None` when it isn't a whole
+/// number or an email. A number without its country code is taken for one only at the 10 digits
+/// [`same_address`] reads as North American.
+pub fn reachable_address(raw: &str) -> Option<String> {
+    // Contacts puts invisible marks and no-break spaces in numbers.
+    let plain: String = raw.chars().filter(char::is_ascii).collect();
+    let plain = plain.trim();
+    if raw.contains('@') {
+        return (!raw.trim().contains(char::is_whitespace)).then(|| raw.trim().to_lowercase());
+    }
+    let digits = normalize_phone_handle(plain)?;
+    // No North American area code starts with 0 or 1.
+    let whole = plain.starts_with('+')
+        || (digits.len() == 11 && digits.starts_with('1') && digits.as_bytes()[1] >= b'2');
+    whole.then(|| format!("+{digits}"))
+}
+
 fn is_email(id: &str) -> bool {
     let plain = |s: &str| !s.is_empty() && !s.contains([':', ';', '/', '@']);
     !id.contains(char::is_whitespace)
@@ -174,6 +196,25 @@ impl FriendRecord {
         self.admission_state.as_deref() == Some("revoked")
     }
 
+    /// Whether being in a group together is all that is known of them. The first engine gave
+    /// everybody in a group a record as an acquaintance, and answered one only there, with a
+    /// family member present. `active` is a person's word for them, `revoked` one against.
+    pub fn only_from_a_group(&self) -> bool {
+        let grouped = |id: &ExternalId| id.external_id.starts_with("group:");
+        self.trust_level == Trust::Acquaintance
+            && !matches!(self.admission_state.as_deref(), Some("active" | "revoked"))
+            && self.external_ids.iter().any(grouped)
+    }
+
+    /// The trust their messages have by themselves: none for someone shut out, whatever trust they
+    /// had, or for someone known only from a group, whom nobody has vouched for.
+    pub fn standing(&self) -> Trust {
+        match self.revoked() || self.only_from_a_group() {
+            true => Trust::Stranger,
+            false => self.trust_level,
+        }
+    }
+
     /// Whether this record can be the owner: a Family human with an id on this machine's own
     /// account (provider `local`).
     fn could_own(&self) -> bool {
@@ -191,18 +232,44 @@ pub fn owner_of(records: impl IntoIterator<Item = FriendRecord>) -> Option<Frien
     owners.all(|o| o.id == first.id).then_some(first)
 }
 
+/// What a family member's contacts say of an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedAs {
+    /// `saved as Kit in Pat's contacts`, or empty when only ambiguity is known.
+    pub name: String,
+    /// Which friend records the card fits, when that is more than one.
+    pub unsure: Option<String>,
+}
+
+impl std::fmt::Display for SavedAs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)?;
+        match &self.unsure {
+            Some(unsure) if self.name.is_empty() => f.write_str(unsure),
+            Some(unsure) => write!(f, "; {unsure}"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// The one of `records` that `claims` a sender. Several can, since a sync brings in whole files:
-/// then it is the one with the lowest access, and it has none if any of them was shut out.
+/// then it is the one with the lowest access, and it has none if any of them was shut out. One that
+/// only says they were in a group ([`FriendRecord::only_from_a_group`]) holds the others to its
+/// access, but doesn't make a stranger of someone another of them vouches for.
 fn claimant(
     records: impl IntoIterator<Item = FriendRecord>,
     claims: impl Fn(&FriendRecord) -> bool,
 ) -> Option<FriendRecord> {
     let mut found: Vec<_> = records.into_iter().filter(claims).collect();
     let shared = found.len() > 1;
+    let vouched = found.iter().any(|f| f.standing() > Trust::Stranger);
     found.sort_by_key(|f| (!f.revoked(), f.trust_level));
     let mut lowest = found.into_iter().next()?;
     if shared && lowest.revoked() {
         lowest.trust_level = Trust::Stranger;
+    }
+    if vouched && lowest.only_from_a_group() {
+        lowest.admission_state = Some("active".into());
     }
     Some(lowest)
 }
@@ -292,6 +359,11 @@ pub trait FriendDirectory: Send + Sync {
     ) -> Option<FriendRecord> {
         self.lookup_in_tenant(transport, external_id, tenant)
             .or_else(|| self.lookup(transport, &self.current_did(external_id)?))
+    }
+
+    /// What the family member saved whoever has this address as. It says nothing of trust.
+    fn saved_as(&self, _transport: &str, _external_id: &str) -> Option<SavedAs> {
+        None
     }
 
     /// Every record the directory holds.

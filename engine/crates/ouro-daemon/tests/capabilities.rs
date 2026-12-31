@@ -219,7 +219,7 @@ fn mcp_client_stdio_roundtrip_vault_env_redaction_trust_and_drop() {
             &tool_ctx(low),
         );
         assert!(refused.is_error, "expected trust refusal for {low:?}");
-        assert!(refused.content.contains("can show other people's"));
+        assert!(refused.content.contains("needs Own or Family trust"));
     }
 
     // The agent's own work executes over real stdio JSON-RPC with resolved vault:/vault?: env & cwd.
@@ -544,7 +544,11 @@ fn mcp_tool_effect_classification_and_per_server_require_approval() {
     // its trust gate so Stranger cannot invoke MCP tools.
     let stranger_health = mcp.execute(&call("mcp__browser__health"), &tool_ctx(Trust::Stranger));
     assert!(stranger_health.is_error);
-    assert!(stranger_health.content.contains("can show other people's"));
+    assert!(
+        stranger_health
+            .content
+            .contains("needs Own or Family trust")
+    );
     let own_health = mcp.execute(&call("mcp__browser__health"), &tool_ctx(Trust::Own));
     assert!(!own_health.is_error, "{}", own_health.content);
     assert_eq!(own_health.content, "ok");
@@ -869,7 +873,7 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
     low_req.trust = Trust::Stranger;
     let low_arc = d.run_turn(&low_req, &SyntheticModel).unwrap();
     assert!(
-        low_arc.text.contains("can show other people's"),
+        low_arc.text.contains("needs Own or Family trust"),
         "{}",
         low_arc.text
     );

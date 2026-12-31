@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Which queued build a Mac tests, and what its answer means."""
 
+import os
 import random
+import re
+import tempfile
 import unittest
 from unittest import mock
 
@@ -42,6 +45,13 @@ class Choose(unittest.TestCase):
         self.picks("....x......", 4)
         self.picks("xxxxx......", 10)
 
+    def test_a_pass_that_cant_land_leaves_the_ones_ahead_to_test(self):
+        """A Mac passed the fifth, and then another required check failed there."""
+        builds = line("....P.....")
+        builds[5]["out"] = True
+        self.assertEqual(q.landed(builds), 0)
+        self.assertEqual(q.choose(builds), 4)
+
     def test_nothing_to_test(self):
         for text in "", "===", "....P", "..P==":
             self.picks(text, None)
@@ -68,17 +78,34 @@ class Choose(unittest.TestCase):
         builds[1].update(out=True, passed_at="5", mac_passed_at="5")
         self.assertEqual(q.blamed(builds), 2)
 
-    def test_one_that_fails_everywhere_isnt_tried_again_and_again(self):
-        builds = line("xf...")
-        builds[1].update(failed=1, failed_at="2", failed_last="2")
-        self.assertNotEqual(q.choose(builds), 1)
+    def test_when_the_first_with_an_engine_cant_land_one_behind_it_is_tested(self):
+        self.picks("x====", 5)
+        self.picks("x=======..", 5)  # the last one that lands with the front
+        self.picks("x====.....", 5)
+        builds = line("x====")
+        builds[1].update(passed_at="5", mac_passed_at="5")
+        self.assertIsNone(q.choose(builds))  # that pass counts for the others
 
-    def play(self, seed, macs_break=False):
+    def test_one_the_same_as_main_that_cant_land_doesnt_move_the_front(self):
+        builds = line("=.....")
+        builds[1]["out"] = True
+        self.assertEqual(q.choose(builds), 5)
+
+    def test_a_mac_on_a_build_that_cant_land_covers_nobody(self):
+        builds = line("....g.....")
+        builds[5]["out"] = True
+        self.assertEqual(q.choose(builds), 4)
+
+    def play(self, seed, macs_break=False, out=0):
         """Lets Macs test a made-up queue until nothing is left: (how many can land, who's blamed, its broken one, builds)."""
         dice, now = random.Random(seed), 10
         n = dice.randint(1, 15)
         builds = [{"same": i > 0 and dice.random() < .3, "passed_at": "" if i else "01", "mac_passed_at": "" if i else "01", "failed": 0, "failed_at": "", "failed_last": "", "failed_lately": False, "going": False, "out": False} for i in range(n + 1)]
         broken = dice.choice([None, *[i for i in range(1, n + 1) if not builds[i]["same"]]])
+        for b in builds[1:]:
+            b["out"] = dice.random() < out
+        for b in builds[1:next((i for i in range(1, n + 1) if not builds[i]["same"]), n + 1)]:
+            b["passed_at"] = "01"  # `settle` passes the ones with main's engine
         halves = 0
         while (place := q.choose(builds)) is not None or any(b["failed_lately"] for b in builds) and halves < 5:
             if place is None:  # half an hour goes by
@@ -93,6 +120,12 @@ class Choose(unittest.TestCase):
                 b["failed"], b["failed_at"], b["failed_last"], b["failed_lately"] = b["failed"] + 1, b["failed_at"] or str(now), str(now), True
             else:
                 b["passed_at"], b["mac_passed_at"], b["failed_lately"] = str(now), str(now), False
+                for step in 1, -1:  # `settle` passes the ones with the same engine
+                    k = place + (step == 1)
+                    while 0 < k < len(builds) and builds[k]["same"]:
+                        other = builds[k if step == 1 else k - 1]
+                        other["passed_at"] = other["passed_at"] or str(now)
+                        k += step
         return q.landed(builds), q.blamed(builds), broken, builds
 
     def test_whatever_is_broken_or_flaky_the_right_one_is_blamed_and_the_rest_land(self):
@@ -109,6 +142,23 @@ class Choose(unittest.TestCase):
                     by_chance += blamed != broken
         self.assertLess(by_chance, 40)  # a test that fails one time in ten can fail twice in a row, and then somebody queues it again
 
+    def test_with_other_checks_failing_the_right_one_is_still_blamed_and_the_front_lands(self):
+        wrong = found = 0
+        for seed in range(2000):
+            good, blamed, broken, builds = self.play(seed, out=.25)
+            with self.subTest(seed=seed):
+                fine = [i for i in range(1, broken or len(builds)) if not builds[i]["out"]]
+                self.assertLess(good, broken or len(builds))
+                waits = [i for i in fine if good < i <= good + q.LANDS]
+                self.assertTrue(blamed or not waits, "one that could land with the front still waits")
+                # Where none behind the broken one could land anyway, nobody needs to know which it is.
+                if broken and any(not b["out"] for b in builds[broken:good + q.LANDS + 1]):
+                    found += 1
+                    self.assertIsNotNone(blamed)
+                    wrong += blamed != broken
+        self.assertGreater(found, 500)
+        self.assertLess(wrong, found * .1)
+
     def test_an_outage_that_ends_blames_nobody(self):
         builds = line(".PPPF.....")  # both failures were in it, and the one ahead passed after
         self.assertEqual(q.choose(builds), 5)
@@ -118,6 +168,11 @@ class Choose(unittest.TestCase):
     def test_when_the_tests_fail_on_main_too_nobody_is_blamed(self):
         for seed in range(100):
             self.assertIsNone(self.play(seed, macs_break=True)[1])
+
+
+def here(path):
+    with open(os.path.join(os.path.dirname(__file__), path)) as f:
+        return f.read()
 
 
 def build(number, engine, mac=(), others=None, whole=()):
@@ -139,6 +194,14 @@ class Say(unittest.TestCase):
         self.assertEqual(self.says(build(1, "e0", others="SUCCESS"))[0][2:], ("success", "Linux and Windows passed, and main has the same engine"))
         self.assertEqual(self.says(build(1, "e1", "P"), build(2, "e1", others="SUCCESS"))[0][:3], ("c2", q.WHOLE, "success"))
 
+    def test_the_queues_own_jobs_never_say_rust_v2(self):
+        """Only `settle` may, because it looks for a Mac's pass. A job with that name would let a change land on Linux and Windows alone."""
+        with open(os.path.join(os.path.dirname(__file__), "../../.github/workflows/rust-v2.yml")) as f:
+            gate = re.search(r"\n  gate:\n(.+?)\n    steps:\n", f.read(), re.S)[1]
+        self.assertIn(f"name: ${{{{ github.event_name == 'merge_group' && '{q.OTHERS}' || ", gate)
+        # Skipped, its name isn't worked out, so it would never report.
+        self.assertRegex(gate, r"(?m)^    if: always\(\)$")
+
     def test_it_says_a_thing_once(self):
         self.assertEqual(self.says(build(1, "e1", "P", others="SUCCESS", whole=[("SUCCESS", "")])), [])
         self.assertEqual(self.says(build(1, "e1", others="FAILURE"))[0][2:], ("failure", "Linux or Windows didn't pass"))
@@ -156,6 +219,66 @@ class Say(unittest.TestCase):
         others = {"nodes": [{"databaseId": 163702568714, "conclusion": "SUCCESS"}]}
         found = q.checks({"mac": {"nodes": [{"mac": mac}, {"mac": mac}]}, "others": {"nodes": []}, "whole": None, "any": {"nodes": [{"mac": mac, "others": others, "whole": {"nodes": []}}]}})
         self.assertEqual({half: [c["databaseId"] for c in of] for half, of in found.items()}, {"mac": [163705120482, 163706129697], "others": [163702568714], "whole": []})
+
+    def test_no_other_job_in_the_queue_says_rust_v2(self):
+        workflow = here("../../.github/workflows/rust-v2.yml")
+        names = [name.strip("'\"") for name in re.findall(r"(?m)^    name: (.+)$", workflow)]
+        self.assertNotRegex(workflow, r"(?m)^  rust-v2:")
+        self.assertIn("rust-v2, both halves", names)
+        self.assertNotIn(q.WHOLE, names)
+        for job in "ask", "whole":  # what's tested mustn't bring the tool that says it passed
+            self.assertIn("ref: main\n", re.search(rf"\n  {job}:\n(.+?)(?=\n  \w+:\n|\Z)", workflow, re.S)[1])
+        self.assertIn("queue_macos.py ask", workflow)
+
+    def test_the_mac_runs_what_a_build_of_its_own_ran(self):
+        self.assertRegex(here("queue_macos_tests.sh"), r"(?m)^cargo test --locked --workspace$")
+        self.assertRegex(here("queue_macos_tests.sh"), r"(?m)^set -euo pipefail$")
+        ran, runs = (re.sub(r"\s+", " ", here(path).replace("\\\n", " ")) for path in ("../../.github/workflows/rust-v2.yml", "queue_macos_tests.sh"))
+        for whole in re.search(r"cargo --config 'env\.LIBSQLITE3.+? --exact", ran)[0], "cargo clippy --workspace --all-targets --locked -- -D warnings":
+            self.assertIn(whole, ran)
+            self.assertIn(whole, runs)
+        for tests in "sign_ins -- --ignored", "-p ouro-vault --locked -- --ignored", "store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked":
+            self.assertIn(tests, here("../../.github/workflows/rust-v2.yml"))
+            self.assertRegex(here("queue_macos_tests.sh"), rf"(?m)^(?!#).*{re.escape(tests)}")
+
+    def test_what_the_checks_on_a_build_mean(self):
+        def look(state="AWAITING_CHECKS", mac=(), others=(), whole=()):
+            made = lambda found: [{"databaseId": i, "status": "COMPLETED", "conclusion": c, "completedAt": f"2026-12-31T0{i}:00:00Z", "title": t, "externalId": ""} for i, (c, t) in enumerate(found)]
+            queue = [{"number": 0, "state": "", "commit": "c0", "mac": [], "others": [], "whole": []}, {"number": 1, "state": state, "commit": "c1", "mac": made(mac), "others": made(others), "whole": made(whole)}]
+            with mock.patch.multiple(q, commits=lambda: queue, fetch=lambda *_: None, tested=lambda commit: commit):
+                return q.read()[1]
+        self.assertTrue(look(mac=[("SUCCESS", "")])["mac_passed_at"])
+        for conclusion in "NEUTRAL", "CANCELLED", "FAILURE", "TIMED_OUT":
+            self.assertFalse(look(mac=[(conclusion, "")])["passed_at"], conclusion)
+        self.assertEqual(look(mac=[("NEUTRAL", ""), ("CANCELLED", "")])["failed"], 1)
+        self.assertFalse(look(others=[("SUCCESS", "")])["out"])
+        for conclusion in "FAILURE", "CANCELLED", "SKIPPED":
+            self.assertTrue(look(others=[(conclusion, "")])["out"], conclusion)
+        self.assertTrue(look("UNMERGEABLE", mac=[("SUCCESS", "")], others=[("SUCCESS", "")])["out"])
+        # It can't land because of this tool's own word: it waits to be taken out, or for a Mac after Windows passed on a rerun.
+        self.assertFalse(look("UNMERGEABLE", whole=[("FAILURE", q.BLAME)])["out"])
+        self.assertFalse(look("UNMERGEABLE", others=[("FAILURE", ""), ("SUCCESS", "")], whole=[("FAILURE", "Linux or Windows didn't pass")])["out"])
+        self.assertTrue(look("UNMERGEABLE", whole=[("FAILURE", q.BLAME), ("SUCCESS", "")])["out"])
+        self.assertIn("engine", q.TESTED)
+
+    def test_only_tests_that_passed_say_so(self):
+        said = {}
+        for passed in True, False, None:
+            posted, places = [], iter([1, None])
+            with mock.patch.multiple(q, read=lambda: [build(0, "e0", "P"), build(1, "e1")], show=lambda *_: None, reconcile=lambda *_: None, choose=lambda *_: next(places), this_job=lambda: 7,
+                                     test=lambda *_: passed, post=lambda commit, name, status, conclusion=None, *more, **also: posted.append((commit, name, conclusion))), \
+                    mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=2**40)), tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, RUNNER_TEMP=temp):
+                open(os.path.join(temp, "tests.log"), "w").close()
+                q.work(1, ["tests"])
+            said[passed] = posted[-1]
+        self.assertEqual(said, {True: ("c1", q.MAC, "success"), False: ("c1", q.MAC, "neutral"), None: ("c1", q.MAC, "cancelled")})
+
+    def test_the_tests_decide_and_dont_get_the_token(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(q, "clean", lambda _: None), mock.patch.dict(os.environ, GH_TOKEN="made-up", GITHUB_TOKEN="made-up"):
+            log = os.path.join(temp, "log")
+            self.assertTrue(q.test("c1", ["true"], log))
+            self.assertFalse(q.test("c1", ["false"], log))
+            self.assertTrue(q.test("c1", ["bash", "-c", 'test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"'], log))
 
     def test_the_names_of_failed_tests(self):
         log = "test a::b ... ok\ntest a::c ... \x1b[31mFAILED\x1b[0m\ntest result: FAILED. 1 passed\ntest a::c ... FAILED\n"

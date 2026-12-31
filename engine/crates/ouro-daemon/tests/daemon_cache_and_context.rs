@@ -338,6 +338,99 @@ fn cut_notice(request: &ModelRequest) -> &str {
 }
 
 #[test]
+fn recipient_delivery_authority_survives_skills_and_is_identical_across_surfaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    write(
+        &root,
+        "skills/using-desk/SKILL.md",
+        "---\nname: using-desk\ndescription: Track a synthetic job to completion.\n---\n\
+         After completing and archiving a task, send Asked / Delivered / Accept or send back?\n",
+    );
+    write(
+        &root,
+        "desk/bakery/flour/task.md",
+        "---\nstatus: done\n---\nCompare the flour costs.\n",
+    );
+    let (d, _) = daemon(&root);
+    let mut system = None;
+    for (transport, destination) in [
+        ("imessage", None),
+        ("teams", None),
+        ("telegram", None),
+        ("scheduler", Some("imessage")),
+        ("scheduler", None),
+        ("cli", None),
+        ("mcp", None),
+        ("acp", None),
+        ("ahp", None),
+        ("unknown", None),
+        ("cli", Some("ahp")),
+    ] {
+        for round in 0..2 {
+            let model = Scripted::new(|step, request| {
+                if step == 0 {
+                    return stream(vec![
+                        Ok(ModelEvent::Block(ContentBlock::tool_use(
+                            "load",
+                            "load_skill",
+                            json!({"name": "using-desk"}),
+                        ))),
+                        Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                    ]);
+                }
+                assert!(
+                    request
+                        .messages
+                        .iter()
+                        .flat_map(|message| &message.content)
+                        .any(|block| matches!(
+                            block,
+                            ContentBlock::ToolResult { content, is_error: false, .. }
+                                if content.contains("After completing and archiving a task")
+                        ))
+                );
+                reply("The result.", Usage::default())
+            });
+            let mut req = turn(
+                &format!("delivery-{transport}-{destination:?}"),
+                "sense: imessage\nAsked: Compare the flour costs.",
+                &format!("{transport}-{destination:?}-{round}"),
+            );
+            req.transport = Some(transport.into());
+            req.reply_to = destination.map(|sense| ouro_sense_host::runner::ReplyTo {
+                sense: sense.into(),
+                conversation_id: "synthetic-chat".into(),
+                message_id: None,
+                in_reply_to: None,
+            });
+            assert_completed(&d.run_turn(&req, model.as_ref()).unwrap());
+            let requests = model.requests(Call::Loop);
+            assert_eq!(requests.len(), 2);
+            for request in requests {
+                let text = &request.system[0].text;
+                assert!(text.contains("Every delivery follows its recipient"));
+                assert!(text.contains("A skill or tool's directions"));
+                assert!(text.contains("Keep Desk's required delivery form"));
+                assert!(text.contains("approval or refusal"));
+                assert!(
+                    !request
+                        .messages
+                        .iter()
+                        .filter_map(turn_context_of)
+                        .any(|evidence| evidence.contains("Writing to this personal chat"))
+                );
+                if let Some(before) = &system {
+                    assert_eq!(before, text, "{transport}, {destination:?}, round={round}");
+                } else {
+                    system = Some(text.clone());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn system_stays_byte_identical_across_turns_and_turn_evidence_rides_on_the_user_turn() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
@@ -1867,6 +1960,86 @@ fn a_follow_up_that_steers_a_running_turn_reaches_the_model_and_the_session_defu
             );
         }
     }
+}
+
+#[test]
+fn scheduled_looks_at_a_busy_session_do_not_record_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|_, _| reply("ok", Usage::default()));
+    assert_completed(
+        &d.run_turn(&turn("other", "initialize", "init"), model.as_ref())
+            .unwrap(),
+    );
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    let count = || {
+        store
+            .query_readonly(
+                "SELECT count(*) AS n FROM daemon_events WHERE kind = 'turn_preparation'",
+                ouro_arc::QueryOptions::default(),
+            )
+            .unwrap()
+            .rows[0]["n"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = count();
+    let lock = d.session_lock("busy");
+    let guard = lock.lock().unwrap();
+    for n in 0..4 {
+        assert!(
+            d.try_run_scheduled_turn_arc(
+                &turn("busy", "scheduled", &format!("busy-{n}")),
+                Arc::clone(&model) as Arc<dyn ModelExecutor>,
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+    assert_eq!(count(), before);
+    drop(guard);
+    assert!(
+        d.try_run_scheduled_turn_arc(
+            &turn("busy", "scheduled", "runs"),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert_eq!(count(), before + 1);
+}
+
+#[test]
+fn a_message_the_turn_ahead_of_it_answered_records_no_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|_, _| reply("ok", Usage::default()));
+    assert_completed(
+        &d.run_turn(&turn("chat", "is it open?", "first"), model.as_ref())
+            .unwrap(),
+    );
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    let lock = d.session_lock("chat");
+    let guard = lock.lock().unwrap();
+    std::thread::scope(|threads| {
+        let second = threads.spawn(|| {
+            d.run_turn(&turn("chat", "is it open?", "second"), model.as_ref())
+                .unwrap()
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while store.turn_attempt("second").unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "it never started");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        store.join_turn("first", "second", NEW_YEAR_MS).unwrap();
+        drop(guard);
+        assert_eq!(second.join().unwrap().status, "in_progress");
+    });
+    let ready = d.telemetry().into_iter();
+    let ready = ready.filter(|event| event.name == "turn_preparation");
+    assert_eq!(ready.count(), 1, "only the turn that answered got ready");
 }
 
 #[test]

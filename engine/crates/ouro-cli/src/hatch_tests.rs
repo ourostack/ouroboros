@@ -362,6 +362,45 @@ fn a_key_kept_from_before_is_put_back() {
 }
 
 #[test]
+fn hatch_turn_releases_with_a_copied_file_retained() {
+    let bundles = tempfile::tempdir().unwrap();
+    let first = take_turn(bundles.path()).unwrap();
+    let copy = first.0.try_clone().unwrap();
+    let open = || {
+        std::fs::File::options()
+            .write(true)
+            .open(bundles.path().join(".hatching.lock"))
+            .unwrap()
+    };
+    let observer = open();
+    assert!(matches!(
+        observer.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let independent = tempfile::tempdir().unwrap();
+    let other = take_turn(independent.path()).unwrap();
+    drop(other);
+    drop(first);
+    observer.try_lock().unwrap();
+    drop(copy);
+    let contender = open();
+    assert!(matches!(
+        contender.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    observer.unlock().unwrap();
+    // The nonblocking observer proved release before another blocking acquisition.
+    let next = take_turn(bundles.path()).unwrap();
+    assert!(matches!(
+        contender.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(next);
+    contender.try_lock().unwrap();
+    contender.unlock().unwrap();
+}
+
+#[test]
 fn a_second_run_at_once_waits_for_the_first() {
     let here = Here::new();
     let bundles = here.home.path().join("AgentBundles");

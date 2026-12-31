@@ -8,11 +8,14 @@ use ouro_core::telemetry::NullSink;
 use ouro_providers::catalog::{DEFAULT_TTL_MS, FAILURE_BACKOFF_MS};
 use ouro_providers::{
     BuildContext, CopilotConfig, CopilotProvider, EndpointFamily, FakeResponse, FakeTransport,
-    FieldSource, ModelCatalog, ProviderSettings, RecordingSleeper, RetryPolicy, RetryingExecutor,
-    model_catalog, retry_after_hint_ms,
+    FieldSource, HttpRequest, HttpResponse, HttpTransport, ModelCatalog, ProviderSettings,
+    RecordingSleeper, RetryPolicy, RetryingExecutor, TransportError, model_catalog,
+    retry_after_hint_ms,
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 const MODELS: &str = include_str!("fixtures/copilot_models.json");
 const CHAT_SSE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"via chat\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
@@ -1389,4 +1392,160 @@ fn the_effort_an_agent_is_told_is_the_one_sent() {
     // Copilot's levels for a model are not another provider's.
     let codex = effort_taken("openai-codex", "told-tiers", Effort::Max);
     assert_eq!(codex.as_deref(), Ok("xhigh"));
+}
+
+/// Its first `/models` says nothing until its test lets it.
+struct StuckListing {
+    fake: FakeTransport,
+    stuck: AtomicBool,
+    asked: mpsc::Sender<()>,
+    let_go: Mutex<mpsc::Receiver<()>>,
+    /// What that one comes to then.
+    late: FakeTransport,
+}
+
+impl HttpTransport for StuckListing {
+    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        if request.url.ends_with("/models") && self.stuck.swap(false, Ordering::SeqCst) {
+            self.asked.send(()).unwrap();
+            let _ = self.let_go.lock().unwrap().recv();
+            return self.late.send(request);
+        }
+        self.fake.send(request)
+    }
+}
+
+#[test]
+fn a_stuck_listing_holds_up_neither_a_chats_second_request_nor_the_next_one() {
+    for (expired, late_lists) in [(false, false), (false, true), (true, false)] {
+        let (asked, listing_asked) = mpsc::channel();
+        let late = FakeTransport::new();
+        if late_lists {
+            late.route("/models", FakeResponse::json(200, &json!({"data":[]})));
+        }
+        let (release, let_go) = mpsc::channel();
+        let fake = FakeTransport::new();
+        fake.route("/models", FakeResponse::new(200, MODELS));
+        fake.route("/responses", FakeResponse::sse(RESP_SSE));
+        let t = Arc::new(StuckListing {
+            fake,
+            stuck: AtomicBool::new(!expired),
+            asked,
+            let_go: Mutex::new(let_go),
+            late,
+        });
+        let clock = Arc::new(ManualClock::new(1_000));
+        let copilot = Arc::new(CopilotProvider::new(
+            CopilotConfig::new("test-key"),
+            t.clone(),
+            clock.clone(),
+        ));
+        if expired {
+            copilot.catalog().refresh().unwrap();
+            clock.advance(DEFAULT_TTL_MS);
+            t.stuck.store(true, Ordering::SeqCst);
+        }
+        let executor = RetryingExecutor::new(
+            copilot.clone(),
+            RetryPolicy::default(),
+            clock.clone(),
+            Arc::new(SeqRng::default()),
+            Arc::new(RecordingSleeper::new()),
+            Arc::new(NullSink),
+        );
+        let (answer, answered) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut request = req("gpt-5");
+            request.silent_chat = Some("synthetic-chat".into());
+            let _ = answer.send(text_of(&events(&executor, &request)));
+        });
+        let watchdog = Duration::from_secs(5);
+        listing_asked.recv_timeout(watchdog).unwrap();
+        let reads = || {
+            let asked = t.fake.requests();
+            asked.iter().filter(|r| r.url.ends_with("/models")).count()
+        };
+        let before = reads();
+        clock.advance(29_000);
+        assert!(answered.recv_timeout(Duration::from_millis(100)).is_err());
+        assert_eq!(reads(), before);
+        clock.advance(1_000);
+        assert_eq!(answered.recv_timeout(watchdog).unwrap(), "via responses");
+        assert_eq!(
+            text_of(&events(copilot.as_ref(), &req("gpt-5"))),
+            "via responses"
+        );
+        // The last listing still says where the model is, so nobody reads another beside the stuck one.
+        assert_eq!(reads(), before + usize::from(!expired));
+
+        // What the stuck one comes to at last takes nothing from the newest listing.
+        release.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(copilot.catalog().status().last_error.is_some(), expired);
+        assert_eq!(
+            copilot.route("gpt-5").endpoint.source,
+            FieldSource::Discovered
+        );
+    }
+}
+
+/// Whichever request the listing holds up, and whether it was read before or not.
+#[test]
+fn a_request_beside_another_reads_no_listing_for_a_route_that_is_known() {
+    for (model, read_before) in [("gpt-5", true), ("gpt-5-codex", false)] {
+        let (t, clock, copilot) = setup();
+        if read_before {
+            copilot.catalog().refresh().unwrap();
+            clock.advance(DEFAULT_TTL_MS);
+        }
+        let before = t.requests().len();
+        let mut request = req(model);
+        request.beside_another = true;
+        assert_eq!(text_of(&events(&copilot, &request)), "via responses");
+        assert_eq!(t.requests().len(), before + 1);
+    }
+}
+
+#[test]
+fn a_listing_somebody_is_reading_is_waited_for_and_used() {
+    let (asked, listing_asked) = mpsc::channel();
+    let (release, let_go) = mpsc::channel();
+    let (fake, late) = (FakeTransport::new(), FakeTransport::new());
+    fake.route("/models", FakeResponse::new(200, MODELS));
+    fake.route("/responses", FakeResponse::sse(RESP_SSE));
+    fake.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+    let moved = json!({"data":[{"id":"gpt-5","supported_endpoints":["/chat/completions"]}]});
+    late.route("/models", FakeResponse::json(200, &moved));
+    let t = Arc::new(StuckListing {
+        fake,
+        stuck: AtomicBool::new(false),
+        asked,
+        let_go: Mutex::new(let_go),
+        late,
+    });
+    let clock = Arc::new(ManualClock::new(1_000));
+    let copilot = Arc::new(CopilotProvider::new(
+        CopilotConfig::new("test-key"),
+        t.clone(),
+        clock.clone(),
+    ));
+    copilot.catalog().refresh().unwrap();
+    clock.advance(DEFAULT_TTL_MS);
+    t.stuck.store(true, Ordering::SeqCst);
+    let (answer, answered) = mpsc::channel();
+    let ask = || {
+        let (copilot, answer) = (Arc::clone(&copilot), answer.clone());
+        std::thread::spawn(move || {
+            let _ = answer.send(text_of(&events(copilot.as_ref(), &req("gpt-5"))));
+        });
+    };
+    let watchdog = Duration::from_secs(5);
+    ask();
+    listing_asked.recv_timeout(watchdog).unwrap();
+    ask();
+    assert!(answered.recv_timeout(Duration::from_millis(100)).is_err());
+    release.send(()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(answered.recv_timeout(watchdog).unwrap(), "via chat");
+    }
 }

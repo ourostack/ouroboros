@@ -60,7 +60,11 @@ describe("signing an ouro-v2 agent in", () => {
     const lane = (provider: string) => ({ provider, model: "m" })
     fs.writeFileSync(path.join(bundlesRoot, "slugger.ouro", "agent.json"), JSON.stringify({ ...LANES, outward: lane(outward), inner: lane(inner), ...more }))
   }
-  const fromVault = (bundlesRoot: string) => ["auth", ["auth", "--provider", "github-copilot", "--from-vault", ...bundle(bundlesRoot)]]
+  const refreshed = (bundlesRoot: string, provider: string) => ["auth", ["auth", "--provider", provider, "--from-vault", ...bundle(bundlesRoot)]]
+  // A key ouro has just saved in the vault is the newest, so it replaces the one ouro-v2 holds.
+  const fromVault = (bundlesRoot: string, provider = "github-copilot") => provider === "github-copilot"
+    ? refreshed(bundlesRoot, provider)
+    : ["auth", ["auth", "--provider", provider, "--from-vault", "--replace", ...bundle(bundlesRoot)]]
 
   it("saves a Copilot sign-in in the vault whole, then has ouro-v2 take it from there", async () => {
     const bundlesRoot = home({ slugger: "v2" })
@@ -83,14 +87,14 @@ describe("signing an ouro-v2 agent in", () => {
     ["anthropic", { apiKey: "k" }],
     ["openai-codex", { apiKey: "k" }],
     ["minimax", { apiKey: "k" }],
-  ])("saves the %s key in the vault and hands it to ouro-v2, which can't read it there", async (provider, saved) => {
+  ])("saves the %s key once and has ouro-v2 read it without a second write", async (provider, saved) => {
     const bundlesRoot = home({ slugger: "v2" })
     setLanes(bundlesRoot, provider, provider, VAULT)
     const storeAuthCredentials = vi.fn(async () => undefined)
     const { deps, run } = cli(bundlesRoot, { storeAuthCredentials, promptSecret: async () => "k", canAskPerson: () => true })
     await run("auth", "--agent", "slugger")
     expect(storeAuthCredentials.mock.calls).toEqual([["slugger", provider, saved]])
-    expect(deps.runV2Command.mock.calls).toEqual([stored(provider, bundlesRoot, "k")])
+    expect(deps.runV2Command.mock.calls).toEqual([fromVault(bundlesRoot, provider)])
     expect(deps.writeStdout).not.toHaveBeenCalled()
   })
 
@@ -117,6 +121,24 @@ describe("signing an ouro-v2 agent in", () => {
     await run("auth", "--agent", "slugger")
     expect(setExitCode).toHaveBeenCalledWith(1)
     expect(deps.writeStdout).toHaveBeenLastCalledWith(expect.stringMatching(said))
+  })
+
+  it.each([
+    ["minimax", { apiKey: "k" }, "k"],
+    ["github-copilot", { githubToken: "gho_synthetic" }, JSON.stringify({ githubToken: "gho_synthetic" })],
+  ])("hands %s over directly when ouro-v2 can't read the vault ouro saved it in", async (provider, credentials, input) => {
+    const bundlesRoot = home({ slugger: "v2" })
+    setLanes(bundlesRoot, provider, provider, VAULT)
+    const setExitCode = vi.fn()
+    const { deps, run } = cli(bundlesRoot, {
+      storeAuthCredentials: async () => undefined, setExitCode, promptSecret: async () => "k", canAskPerson: () => true,
+      collectAuthCredentials: vi.fn(async () => credentials),
+      runV2Command: vi.fn(async (_name: string, args: string[]) => args.includes("--from-vault") ? 1 : 0),
+    })
+    await run("auth", "--agent", "slugger")
+    expect(deps.runV2Command.mock.calls).toEqual([fromVault(bundlesRoot, provider), stored(provider, bundlesRoot, input)])
+    expect(setExitCode).not.toHaveBeenCalled()
+    expect(deps.writeStdout).toHaveBeenLastCalledWith("ouro-v2 couldn't use the copy in slugger's vault, so ouro is giving it the credential directly.")
   })
 
   it("counts a credential the vault took but couldn't read back as saved", async () => {
@@ -238,24 +260,52 @@ describe("signing an ouro-v2 agent in", () => {
     expect(deps.runV2Command).not.toHaveBeenCalled()
   })
 
-  it("refreshes a Copilot lane from the vault once, and says there is nothing to refresh for the others", async () => {
+  it("refreshes each lane and active fallback provider once, only with a vault", async () => {
     const bundlesRoot = home({ slugger: "v2" })
     const { deps, run } = cli(bundlesRoot)
 
     expect(await run("provider", "refresh", "--agent", "slugger")).toBe([
-      "Nothing to refresh: slugger runs on ouro-v2, which uses this machine's own copy of the anthropic credential.",
-      "To replace it, run: ouro auth --agent slugger --provider anthropic",
+      "Nothing to refresh: slugger has no vault configured in agent.json.",
+      "To replace it, run: ouro-v2 auth --agent slugger --provider anthropic --credential-stdin",
     ].join("\n"))
     expect(deps.runV2Command).not.toHaveBeenCalled()
 
-    setLanes(bundlesRoot, "anthropic", "github-copilot")
+    setLanes(bundlesRoot, "anthropic", "github-copilot", VAULT)
     expect(await run("provider", "refresh", "--agent", "slugger")).toBe("")
-    expect(deps.runV2Command.mock.calls).toEqual([fromVault(bundlesRoot)])
+    expect(deps.runV2Command.mock.calls).toEqual([refreshed(bundlesRoot, "anthropic"), refreshed(bundlesRoot, "github-copilot")])
     expect(deps.sendCommand).not.toHaveBeenCalled()
 
-    // A lane's fallback uses the credential too.
-    setLanes(bundlesRoot, "anthropic", "anthropic", { providerFallback: { inner: [{ provider: "github-copilot", model: "m" }] } })
+    deps.runV2Command.mockClear()
+    const inner = [{ provider: "minimax", model: "m" }, { provider: "anthropic", model: "n" }]
+    setLanes(bundlesRoot, "anthropic", "anthropic", { ...VAULT, providerFallback: { inner, chains: { outward: [{ provider: "openai-codex", model: "o" }] } } })
     await run("provider", "refresh", "--agent", "slugger")
-    expect(deps.runV2Command.mock.calls).toEqual([fromVault(bundlesRoot), fromVault(bundlesRoot)])
+    expect(deps.runV2Command.mock.calls).toEqual(["anthropic", "openai-codex", "minimax"].map(p => refreshed(bundlesRoot, p)))
+
+    deps.runV2Command.mockClear()
+    setLanes(bundlesRoot, "anthropic", "anthropic", { ...VAULT, providerFallback: { enabled: false, inner } })
+    await run("provider", "refresh", "--agent", "slugger")
+    expect(deps.runV2Command.mock.calls).toEqual([refreshed(bundlesRoot, "anthropic")])
+  })
+
+  it("refreshes nothing for a synthetic lane, a missing inner lane or a fallback entry without a model", async () => {
+    const bundlesRoot = home({ slugger: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    const inner = [{ provider: "minimax" }, { provider: "minimax", model: " " }, "minimax", { provider: "openai-codex", model: "o" }]
+    setLanes(bundlesRoot, "synthetic", "anthropic", { ...VAULT, inner: undefined, providerFallback: { inner } })
+    expect(await run("provider", "refresh", "--agent", "slugger")).toBe("")
+    expect(deps.runV2Command.mock.calls).toEqual([refreshed(bundlesRoot, "openai-codex")])
+  })
+
+  it("refreshes engine-only names without offering them for interactive sign-in", async () => {
+    const bundlesRoot = home({ slugger: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    const refresh = () => run("provider", "refresh", "--agent", "slugger")
+    setLanes(bundlesRoot, "openai", "copilot", { ...VAULT, providerFallback: { inner: [{ provider: "openai-compat", model: "m" }] } })
+    await refresh()
+    expect(deps.runV2Command.mock.calls).toEqual(["openai", "copilot", "openai-compat"].map(p => refreshed(bundlesRoot, p)))
+    deps.runV2Command.mockClear()
+    setLanes(bundlesRoot, "anthropic", "unsupported", VAULT)
+    await expect(refresh()).rejects.toMatchObject({ code: "provider-not-on-v2" })
+    expect(deps.runV2Command).not.toHaveBeenCalled()
   })
 })
