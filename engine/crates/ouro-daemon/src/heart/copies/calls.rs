@@ -2867,9 +2867,10 @@ mod tests {
                 );
                 let resumed: Value = serde_json::from_str(&resumed.unwrap().unwrap()).unwrap();
                 assert_eq!(note(&resumed), OF_AN_EARLIER);
-                // Asked again it is a new message, which only the pause holds here.
+                // Asked again it is a new message, which the pause holds here. No remote can say
+                // that another machine never left it.
                 let new = said(&next, &key_of("turn-4")).unwrap_err();
-                assert!(new.never_sent && new.why.contains("paused"), "{new:?}");
+                assert!(!new.never_sent && new.why.contains("paused"), "{new:?}");
             }
         }
     }
