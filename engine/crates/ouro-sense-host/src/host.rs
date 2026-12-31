@@ -4174,11 +4174,11 @@ impl Host {
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         self.note_unshown(p, &ctx.job.key, true);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
-        self.note_shown(&ctx.job.key, &earlier);
         let mut shown: Vec<String> = earlier.iter().map(|m| m.inbound_key.clone()).collect();
         // What it read later settles with it, so this turn has to know of it (ouroboros#5463).
         let later = self.on_conv(&ck, |conv| conv.turn.read_later());
         let later = later.unwrap_or_default();
+        self.note_shown(&ctx.job.key, &earlier);
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
         // Side words about the first of the messages the turn took in say nothing of the rest.
         let joined = self.inner.store.joined_to(&ctx.job.key).unwrap_or_default();

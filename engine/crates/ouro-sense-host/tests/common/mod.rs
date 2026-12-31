@@ -362,6 +362,8 @@ pub type LeftOut = (String, Vec<String>, bool);
 pub struct FnRunner {
     pub run: Box<RunFn>,
     pub resume: Box<ResumeFn>,
+    /// Whether its retried turns go on from saved steps.
+    pub goes_on: std::sync::atomic::AtomicBool,
     /// What the host recorded as friction.
     pub friction: Mutex<Vec<FrictionNote>>,
     pub left_out: Mutex<Vec<LeftOut>>,
@@ -373,8 +375,6 @@ pub struct FnRunner {
     pub wrote: std::sync::atomic::AtomicBool,
     /// The one turn that did, when it matters which.
     pub wrote_as: Mutex<Option<String>>,
-    /// Whether its retried turns go on from saved steps.
-    pub goes_on: std::sync::atomic::AtomicBool,
 }
 
 impl FnRunner {
@@ -384,18 +384,21 @@ impl FnRunner {
         Arc::new(Self {
             run: Box::new(run),
             resume: Box::new(|_| TurnReply::Silent),
+            goes_on: false.into(),
             friction: Mutex::default(),
             left_out: Mutex::default(),
             arrived: Mutex::default(),
             arrived_read: Mutex::default(),
             wrote: false.into(),
             wrote_as: Mutex::default(),
-            goes_on: false.into(),
         })
     }
 }
 
 impl TurnRunner for FnRunner {
+    fn goes_on(&self, _: &str, _: &str) -> Result<bool, String> {
+        Ok(self.goes_on.load(std::sync::atomic::Ordering::SeqCst))
+    }
     fn already_sent(
         &self,
         _: &str,
@@ -405,9 +408,6 @@ impl TurnRunner for FnRunner {
         let which = self.wrote_as.lock().unwrap();
         let this = which.as_ref().is_none_or(|which| which == key);
         Ok(this && self.wrote.load(std::sync::atomic::Ordering::SeqCst))
-    }
-    fn goes_on(&self, _: &str, _: &str) -> Result<bool, String> {
-        Ok(self.goes_on.load(std::sync::atomic::Ordering::SeqCst))
     }
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         (self.run)(req, on_delta)
