@@ -18,7 +18,24 @@ import time
 def standins(source):
     """Reuse only the report's pinned fictional-peer definitions, not its runner."""
     names = {"say", "until", "WS", "http", "Twilio", "Model", "Sense", "Call"}
-    tree = ast.parse(Path(source).read_text())
+    peer = Path(source).read_text()
+    # The pinned model leaves replies open. Finish only the greeting after its last
+    # audio delta so the caller can echo the playback mark and release the inbound.
+    done = "    def done(self, w, i, status, meta=None):"
+    connected = '"[call connected]" in json.dumps(p)'
+    assert peer.count(done) == peer.count(connected) == 1, "unexpected pinned peer"
+    peer = peer.replace(
+        done,
+        '                if (meta or {}).get("ouro_response_id", "").startswith("open:"):\n'
+        '                    self.done(w, i, "completed", meta)\n' + done,
+    )
+    # A quiet call keeps the same connection key even when the greeting changes its text.
+    peer = peer.replace(
+        connected,
+        'p.get("conversation_id") == self.sid and '
+        'p.get("idempotency_key") == f"voice:connected:{self.sid}"',
+    )
+    tree = ast.parse(peer)
     nodes = [
         node for node in tree.body
         if isinstance(node, (ast.Import, ast.ImportFrom))
