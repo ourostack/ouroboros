@@ -2047,6 +2047,8 @@ pub enum SpawnError {
     DepthLimit,
     #[error("unknown sub-agent `{0}`")]
     Unknown(String),
+    #[error("the sub-agent did not start because its checkpoint could not be saved: {0}. Repair the bundle's storage, then call subagent_spawn again")]
+    Persistence(String),
 }
 
 /// Where a sub-agent stands. `Finished` is terminal; `Unknown` means the id was never issued

@@ -7,13 +7,15 @@
 //! model replies with that tool's whole result, so each check reads what the tool returned.
 
 use ouro_core::{
-    CancelToken, ContentBlock, Effect, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, Role, StopReason, Usage,
+    CancelToken, ContentBlock, Effect, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, Role, StopReason, Trust, Usage,
 };
 use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
-use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use ouro_daemon::{BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -178,11 +180,17 @@ fn call(
     tool: &str,
     input: Value,
 ) -> Value {
+    call_as(daemon, model, session, tool, input, Trust::Friend)
+}
+
+fn call_as(
+    daemon: &Daemon, model: &Arc<dyn ModelExecutor>, session: &str, tool: &str,
+    input: Value, trust: Trust,
+) -> Value {
+    let mut req = TurnRequest::new(session, &format!("/tool {tool} {input}"));
+    req.trust = trust;
     let report = daemon
-        .run_turn_arc(
-            &TurnRequest::new(session, &format!("/tool {tool} {input}")),
-            Arc::clone(model),
-        )
+        .run_turn_arc(&req, Arc::clone(model))
         .unwrap();
     assert_eq!(report.status, "completed", "{report:?}");
     assert_eq!(report.steps, 2, "one tool call, then the reply: {report:?}");
@@ -216,6 +224,190 @@ fn record(daemon: &Daemon, id: &str) -> Value {
         .unwrap()
         .unwrap_or_else(|| panic!("no record for {id}"))
         .body
+}
+
+struct ResumableModel {
+    gate: Option<Arc<Gate>>,
+    job_root: Option<PathBuf>,
+}
+
+impl ModelExecutor for ResumableModel {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        if let Some(root) = &self.job_root {
+            std::fs::write(root.join("job-request.json"), serde_json::to_string(&request.messages).unwrap()).unwrap();
+        }
+        if request.messages.iter().any(|m| m.text().starts_with("/tool append_file"))
+            && request.messages.iter().any(Message::has_tool_use)
+        {
+            if let Some(gate) = &self.gate {
+                gate.hold(cancel)?;
+            }
+            return Ok(reply("the saved child finished".into()));
+        }
+        if let Some(root) = &self.job_root
+            && request.messages.iter().any(|m|
+                m.text().starts_with("[Scheduled Task:") && m.text().contains("checkpointed child job"))
+        {
+            let results: Vec<Value> = request.messages.iter().flat_map(|m| &m.content)
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult { content, .. } => serde_json::from_str(content).ok(),
+                    _ => None,
+                }).collect();
+            if results.iter().any(|r| r["summary"] == "the saved child finished") {
+                return Ok(reply("the waiting job got its child's result".into()));
+            }
+            let call = match results.iter().find(|r| r["id"].as_str().is_some_and(|id| id.starts_with("sub-"))) {
+                Some(spawned) => {
+                    std::fs::write(root.join("child-id.json"), spawned.to_string()).unwrap();
+                    ContentBlock::tool_use("wait-child", "subagent_wait",
+                        json!({"id": spawned["id"], "timeout_ms": 10_000}))
+                }
+                None => ContentBlock::tool_use("spawn-child", "subagent_spawn", json!({
+                    "task": format!("/tool append_file {}", json!({"path": root.join("effect.txt"), "content": "acted once"})),
+                    "allowed_tools": ["append_file"],
+                })),
+            };
+            return Ok(Box::new(vec![
+                Ok(ModelEvent::Block(call)), Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ].into_iter()));
+        }
+        GatedModel(Arc::default()).complete(request, cancel)
+    }
+}
+
+#[test]
+#[ignore = "test-owned process helper"]
+fn child_daemon_that_dies() {
+    let mut root = String::new();
+    std::io::stdin().read_line(&mut root).unwrap();
+    if root.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(root.trim());
+    let daemon = Daemon::open(root).unwrap();
+    let gate = Arc::new(Gate::default());
+    let model: Arc<dyn ModelExecutor> = Arc::new(ResumableModel {
+        gate: Some(Arc::clone(&gate)),
+        job_root: root.join("handoff").exists().then(|| root.to_path_buf()),
+    });
+    if root.join("handoff").exists() {
+        let job = call_as(&daemon, &model, "waiting-chat", "hand_off", json!({
+            "job": "checkpointed child job", "done_when": "the child result reaches this job",
+            "words": "Finish the synthetic child once.",
+        }), Trust::Family);
+        assert!(job["handed_off"][0].is_string(), "{job}");
+        std::fs::write(root.join("job-id.json"), job.to_string()).unwrap();
+        let scheduler = BackgroundScheduler::new(Arc::new(daemon), model, SchedulerConfig::default());
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let tick = scheduler.tick();
+                assert!(tick.errors.is_empty(), "{tick:?}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+    } else {
+        let spawned = call_as(
+            &daemon, &model, "waiting-job", "subagent_spawn",
+            json!({
+                "task": format!("/tool append_file {}", json!({"path": root.join("effect.txt"), "content": "acted once"})),
+                "allowed_tools": ["append_file"],
+            }), Trust::Family,
+        );
+        std::fs::write(root.join("child-id.json"), spawned.to_string()).unwrap();
+    }
+    gate.wait_until_holding(1);
+    println!("child has acted and is waiting");
+    std::io::stdout().flush().unwrap();
+    std::thread::sleep(PATIENCE);
+}
+
+#[test]
+fn a_restarted_child_keeps_its_id_and_does_not_repeat_a_completed_effect() {
+    restart_child(false, false);
+}
+
+#[test]
+fn startup_resumes_a_child_even_when_no_parent_turn_is_waiting() {
+    restart_child(true, false);
+}
+
+#[test]
+fn a_handed_off_job_gets_its_restarted_childs_result() {
+    restart_child(true, true);
+}
+
+fn restart_child(at_startup: bool, handoff: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    if handoff {
+        std::fs::write(root.join("handoff"), "").unwrap();
+    }
+    let mut dying = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored", "--exact", "child_registry::child_daemon_that_dies", "--nocapture",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(dying.stdin.as_mut().unwrap(), "{}", root.display()).unwrap();
+    let ready = BufReader::new(dying.stdout.take().unwrap())
+        .lines()
+        .any(|line| line.unwrap().contains("child has acted and is waiting"));
+    dying.kill().unwrap();
+    dying.wait().unwrap();
+    assert!(ready, "the test-owned daemon never reached the interrupted step; last request: {}; job: {}",
+        std::fs::read_to_string(root.join("job-request.json")).unwrap_or_default(),
+        std::fs::read_to_string(root.join("job-id.json")).unwrap_or_default());
+    let spawned: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("child-id.json")).unwrap(),
+    ).unwrap();
+    let id = spawned["id"].as_str().unwrap();
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    assert!(root.join("effect.txt").exists(), "{}", record(&daemon, id));
+    let model: Arc<dyn ModelExecutor> = Arc::new(ResumableModel {
+        gate: None, job_root: handoff.then(|| root.clone()),
+    });
+    let mut server = at_startup.then(||
+        ControlServer::start(Arc::clone(&daemon), Arc::clone(&model), None, ControlConfig::default()).unwrap());
+    if at_startup {
+        let deadline = Instant::now() + PATIENCE;
+        while record(&daemon, id)["state"] != "finished" {
+            assert!(Instant::now() < deadline, "startup did not resume {id}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let parent = record(&daemon, id)["parent_session"].as_str().unwrap().to_string();
+    let result = call(
+        &daemon, &model, &parent, "subagent_wait",
+        json!({"id": id, "timeout_ms": 10_000}),
+    );
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["summary"], "the saved child finished");
+    assert_eq!(std::fs::read_to_string(root.join("effect.txt")).unwrap().trim(), "acted once");
+    assert_eq!(record(&daemon, id)["result"], result);
+    if handoff {
+        let job: Value = serde_json::from_str(&std::fs::read_to_string(root.join("job-id.json")).unwrap()).unwrap();
+        let job_id = job["handed_off"][0].as_str().unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let task = daemon.arc_store().unwrap().get_scheduled_task(job_id).unwrap().unwrap();
+            if task.body.status == "completed" { break; }
+            assert!(Instant::now() < deadline, "the handed-off job did not finish: {task:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let saved = daemon.arc_store().unwrap().session_history_blob(&parent).unwrap().unwrap();
+        assert!(saved.contains("the waiting job got its child's result"), "{saved}");
+    }
+    println!("synthetic walk: spawned {id}; killed only its test process after the effect; recovered the same id; subagent_wait returned {result}; effect count: 1; handed-off job: {handoff}");
+    if let Some(server) = &mut server {
+        server.shutdown();
+        assert!(server.is_stopped());
+    }
 }
 
 #[test]

@@ -215,6 +215,7 @@ impl ChildRegistry {
 
     /// Holds a new child of `session` as running, then saves its record, before its thread
     /// starts. `record` says what the child is; this adds whose it is and where it stands.
+    #[cfg(test)]
     pub(crate) fn start(&self, id: &str, session: &str, cancel: CancelToken, mut record: Value) {
         if let Some(fields) = record.as_object_mut() {
             fields.insert("parent_session".into(), json!(session));
@@ -241,22 +242,93 @@ impl ChildRegistry {
         self.save(id, &record);
     }
 
+    /// Saves the opening contract before publishing a new child to its caller.
+    pub(crate) fn start_checked(
+        &self, id: &str, session: &str, cancel: CancelToken, mut record: Value,
+    ) -> Result<(), String> {
+        record["parent_session"] = json!(session);
+        record["state"] = json!("running");
+        if let Some(fields) = record.as_object_mut() {
+            fields.extend(owner().as_object().cloned().unwrap_or_default());
+        }
+        let mut children = self.lock();
+        self.store.put_record(SUBAGENT_ARC_KIND, id, &record).map_err(|e| e.to_string())?;
+        children.insert(id.into(), Child {
+            session: session.into(), cancel, idle: None, record, result: None, saved: false,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn recoverable(&self, session: Option<&str>) -> Result<Vec<Record>, String> {
+        Ok(self.store.list(SUBAGENT_ARC_KIND).map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|r| r.body["state"] == "running" && r.body.get("checkpoint").is_some())
+            .filter(|r| session.is_none_or(|s| r.body["parent_session"] == s))
+            .filter(|r| owner_gone(&r.body, true))
+            .collect())
+    }
+
+    pub(crate) fn in_doubt(&self) -> Result<bool, String> {
+        let children = self.lock();
+        Ok(self.store.list(SUBAGENT_ARC_KIND).map_err(|e| e.to_string())?.iter()
+            .any(|r| r.body["state"] == "running" && r.body.get("checkpoint").is_some()
+                && !children.contains_key(&r.id)))
+    }
+
+    /// Only one process can take a stopped owner's child. Hold it before releasing this lock.
+    pub(crate) fn claim(&self, record: &Record, cancel: CancelToken) -> Result<bool, String> {
+        let session = record.body["parent_session"].as_str().ok_or("the child has no parent conversation")?;
+        let mut children = self.lock();
+        if children.contains_key(&record.id) {
+            return Ok(false);
+        }
+        let mut body = record.body.clone();
+        if let Some(fields) = body.as_object_mut() {
+            fields.extend(owner().as_object().cloned().unwrap_or_default());
+        }
+        match self.store.cas_update(SUBAGENT_ARC_KIND, &record.id, record.generation, &body) {
+            Err(ouro_arc::ArcError::Conflict { .. }) => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+            Ok(_) => {}
+        }
+        children.insert(record.id.clone(), Child {
+            session: session.into(), cancel, idle: None, record: body, result: None, saved: false,
+        });
+        Ok(true)
+    }
+
+    /// A failed checkpoint stops the turn before its next tool can run.
+    pub(crate) fn checkpoint(&self, id: &str, checkpoint: &Value) -> Result<(), String> {
+        let mut children = self.lock();
+        let child = children.get_mut(id).ok_or("the child is no longer held")?;
+        if child.result.is_some() {
+            return Err("the child has already ended".into());
+        }
+        let mut body = child.record.clone();
+        body["checkpoint"] = checkpoint.clone();
+        self.store.transaction(|tx| {
+            let saved = tx.get_record(SUBAGENT_ARC_KIND, id)?
+                .ok_or_else(|| ouro_arc::ArcError::Invalid { what: "child checkpoint", detail: "the child's record is missing".into() })?;
+            if saved.body["boot"] != body["boot"] || saved.body["state"] != "running" {
+                return Err(ouro_arc::ArcError::Invalid { what: "child checkpoint", detail: "the child's record has another owner or has ended".into() });
+            }
+            tx.cas_update(SUBAGENT_ARC_KIND, id, saved.generation, &body)
+        }).map_err(|e| e.to_string())?;
+        child.record = body;
+        Ok(())
+    }
+
     /// Records a child's result: saves it, then wakes everyone waiting. The first result is
     /// final; a later one is ignored.
     pub(crate) fn finish(&self, id: &str, result: SubagentResult, finished_at_ms: u64) {
-        let record = match self.lock().get(id) {
-            Some(child) if child.result.is_none() => {
-                finished(&child.record, &result, finished_at_ms)
-            }
-            _ => return,
-        };
+        let mut children = self.lock();
+        let Some(child) = children.get_mut(id).filter(|child| child.result.is_none()) else { return };
+        let record = finished(&child.record, &result, finished_at_ms);
         let saved = self.save(id, &record);
-        if let Some(child) = self.lock().get_mut(id)
-            && child.result.is_none()
-        {
-            child.result = Some(result);
-            child.saved = saved;
-        }
+        child.record = record;
+        child.result = Some(result);
+        child.saved = saved;
+        drop(children);
         self.reported.notify_all();
     }
 
@@ -378,6 +450,7 @@ impl ChildRegistry {
         records
             .iter()
             .filter(|record| record.body["state"].as_str() == Some("running"))
+            .filter(|record| record.body.get("checkpoint").is_none())
             .filter(|record| owner_gone(&record.body, true))
             .filter(|record| self.interrupt_unheld(record))
             .map(|record| record.id.clone())
@@ -406,7 +479,7 @@ impl ChildRegistry {
         } else {
             record.body["boot"].as_str() == Some(boot_id())
         };
-        if gone && self.interrupt_unheld(&record) {
+        if gone && record.body.get("checkpoint").is_none() && self.interrupt_unheld(&record) {
             // No process holds it any more: it ended without its result reaching the store.
             return SubagentState::Finished(ended(SubagentStatus::Interrupted, INTERRUPTED));
         }
