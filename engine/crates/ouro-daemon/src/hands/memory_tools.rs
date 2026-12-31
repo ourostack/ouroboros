@@ -737,17 +737,16 @@ impl MemoryTools {
         let left = |s: &Value| s["done"].is_null();
         let number = step_number(input, &id, steps)?;
         let step = &steps[number - 1];
-        let (wanted, compared) = (step["step"].clone(), &step["compared"]);
+        let wanted = step["step"].clone();
         // Up to when this session has compared what they were told.
-        let seen = compared["newest"].as_u64();
-        let seen = seen.filter(|_| compared["in"] == ctx.session_id.as_str());
+        let seen = step["compared"][ctx.session_id.as_str()].as_u64();
         let now = format_iso8601_utc(self.clock.now_ms());
         let told_since = self.told_about(&body, &wanted, seen)?;
         if let Some(told) = &told_since
             && seen.is_none()
         {
-            body["steps"][number - 1]["compared"] =
-                json!({"in": ctx.session_id, "newest": told.newest});
+            // Each session has its own, so one doesn't start another's comparison over.
+            body["steps"][number - 1]["compared"][ctx.session_id.as_str()] = json!(told.newest);
             body["updatedAt"] = json!(now);
             let named = self.name_parts(&id, &mut body, false)?;
             self.store

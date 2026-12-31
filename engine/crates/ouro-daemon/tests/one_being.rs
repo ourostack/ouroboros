@@ -2183,6 +2183,8 @@ fn a_step_they_were_told_about_stays_open_until_that_is_compared() {
     send("less", OWNER_CHAT, less);
     let held = texts(&step_in("later", 1)["you_told_them"]);
     assert_eq!((held.len(), held[4].as_str()), (5, less));
+    // A third session's comparison doesn't start that one's over.
+    assert_eq!(texts(&step_in("third", 1)["you_told_them"]).len(), 5);
 
     // They are texted about it again before the second call. That finishes the step all the same
     // and says what was sent meanwhile, or a busy chat would keep it open for good.
