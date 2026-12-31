@@ -51,7 +51,7 @@ fn make_bundle(dir: &Path, extra_agent: Value) -> PathBuf {
     write_file(
         &root,
         "habits/heartbeat.md",
-        "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+        "---\ncadence: 30m\nstatus: paused\npause_reason: Testing tasks alone\npause_until: permanent\n---\nBeat.\n",
     );
     write_file(
         &root,
@@ -187,6 +187,244 @@ fn next_run(daemon: &Daemon, id: &str) -> Option<u64> {
         .unwrap()
         .body
         .next_run_ms
+}
+
+#[test]
+fn a_habit_pause_asks_once_at_its_end_even_with_the_heartbeat_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), json!({}));
+    let start = at("2026-12-10T08:00:00Z");
+    let end = "2026-12-10T08:03:00Z";
+    let reason = r#"Wait for Pat's "backup": batch #3 https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ"#;
+    let brief = r#"Wait for Pat's "backup": batch #3 https://plans.example/s/[REDACTED:link-key]"#;
+    let model = Recorder::new();
+    {
+        let (clock, daemon) = open(&root, start);
+        let tune = |input: Value| call_tool(&daemon, &root, &clock, "tune_habit", &input);
+        let pause =
+            json!({"id":"ax-review", "status":"paused", "pause_reason":reason, "pause_until":end});
+        let out: Value = serde_json::from_str(&tune(pause).unwrap()).unwrap();
+        assert_eq!(out["pause_reason"], reason);
+        assert_eq!(out["pause_until"], end);
+        let edited = tune(json!({"id":"ax-review", "cadence":"1m", "pause_reason":"", "pause_until":" ", "review_at":""})).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&edited).unwrap()["pause_reason"],
+            brief
+        );
+        let file = std::fs::read_to_string(root.join("habits/ax-review.md")).unwrap();
+        assert!(
+            file.contains(&json!(reason).to_string()) && file.contains(end),
+            "{file}"
+        );
+        for input in [json!({}), json!({"id":"ax-review"})] {
+            let raw = call_tool(&daemon, &root, &clock, "list_scheduled_tasks", &input).unwrap();
+            let list: Value = serde_json::from_str(&raw).unwrap();
+            let habits = list["habits"].as_array().unwrap();
+            let h = habits.iter().find(|h| h["id"] == "ax-review").unwrap();
+            assert_eq!(h["status"], "paused");
+            assert_eq!(
+                h["pause_reason"],
+                if input.get("id").is_some() {
+                    reason
+                } else {
+                    brief
+                }
+            );
+            assert_eq!(h["pause_until"], end);
+            assert!(h["next_run_utc"].is_null());
+            if input.get("id").is_none() {
+                let beat = habits.iter().find(|h| h["id"] == "heartbeat").unwrap();
+                assert_eq!(beat["pause_until"], "permanent");
+            }
+        }
+        let scheduler = make_scheduler(&daemon, &model, SchedulerConfig::default());
+        advance_to(&clock, at(end) - 1);
+        scheduler.tick();
+        assert!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .list_scheduled_tasks()
+                .unwrap()
+                .is_empty()
+        );
+        clock.advance(1);
+        scheduler.tick();
+    }
+    for _ in 0..2 {
+        let (_, daemon) = open(&root, at(end) + 60_000);
+        let scheduler = make_scheduler(&daemon, &model, SchedulerConfig::default());
+        for _ in 0..2 {
+            let report = scheduler.tick();
+            assert!(
+                report.errors.is_empty() && report.habits_ran.is_empty(),
+                "{report:?}"
+            );
+        }
+    }
+    let prompts = model.prompts();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(!prompts[0].contains("q7Zt"), "{prompts:?}");
+    for part in ["ax-review", brief, end, "tune_habit", "active"] {
+        assert!(prompts[0].contains(part), "{prompts:?}");
+    }
+    let file = std::fs::read_to_string(root.join("habits/ax-review.md")).unwrap();
+    assert!(file.contains("status: paused"), "{file}");
+}
+
+#[test]
+fn cancelling_a_pause_question_keeps_the_whole_reason_available_by_task_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), json!({}));
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    write_file(
+        &root,
+        "habits/walk.md",
+        &format!(
+            "---\nstatus: paused\npause_reason: See {link}\npause_until: 2026-12-10T08:00:00Z\n---\nWalk.\n"
+        ),
+    );
+    let (clock, daemon) = open(&root, at("2026-12-10T08:00:00Z"));
+    let model = Recorder::new();
+    let scheduler = make_scheduler(&daemon, &model, SchedulerConfig::default());
+    assert!(scheduler.tick().errors.is_empty());
+    let task = daemon
+        .arc_store()
+        .unwrap()
+        .list_scheduled_tasks()
+        .unwrap()
+        .remove(0);
+    let by_id = json!({"id": task.id});
+    let cancelled = call_tool(&daemon, &root, &clock, "cancel_scheduled_task", &by_id).unwrap();
+    assert!(
+        cancelled.contains("shows it whole") && !cancelled.contains(link),
+        "{cancelled}"
+    );
+    let detail = call_tool(&daemon, &root, &clock, "list_scheduled_tasks", &by_id).unwrap();
+    assert!(detail.contains(link), "{detail}");
+    assert!(scheduler.tick().errors.is_empty());
+    assert!(model.prompts().is_empty());
+}
+
+#[test]
+fn an_old_pause_is_named_once_and_a_replacement_survives_a_queued_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), json!({}));
+    let old = "---\r\nstatus: paused\r\ncadence: 1m\r\n---\r\nNever run this body.\r\n";
+    write_file(&root, "habits/old.md", old);
+    write_file(&root, "habits/replaced.md", old);
+    write_file(&root, "habits/ended.md", old);
+    let now = at("2026-12-10T08:00:00Z");
+    let model = Recorder::new();
+    {
+        let (_, daemon) = open(&root, now);
+        make_scheduler(&daemon, &model, SchedulerConfig::default()).tick();
+        assert_eq!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .list_scheduled_tasks()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+    let (clock, daemon) = open(&root, now + 60_000);
+    let tune = |input: Value| call_tool(&daemon, &root, &clock, "tune_habit", &input);
+    tune(json!({"id":"replaced", "status":"paused", "pause_reason":"New routine", "pause_until":"permanent"})).unwrap();
+    tune(json!({"id":"ended", "status":"cancelled"})).unwrap();
+    let scheduler = make_scheduler(&daemon, &model, SchedulerConfig::default());
+    for _ in 0..3 {
+        let report = scheduler.tick();
+        assert!(
+            report.errors.is_empty() && report.habits_ran.is_empty(),
+            "{report:?}"
+        );
+    }
+    let prompts = model.prompts();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(
+        prompts[0].contains("old") && prompts[0].contains("reason"),
+        "{prompts:?}"
+    );
+    assert!(!prompts[0].contains("Never run this body"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("habits/ended.md")).unwrap(),
+        old.replace("paused", "cancelled")
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("habits/old.md")).unwrap(),
+        old
+    );
+    tune(json!({"id":"replaced", "status":"active"})).unwrap();
+    let file = std::fs::read_to_string(root.join("habits/replaced.md")).unwrap();
+    assert_eq!(file, old.replace("paused", "active"));
+}
+
+#[test]
+fn a_habit_pause_needs_a_reason_and_a_specific_end_before_it_edits_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), json!({}));
+    let (clock, daemon) = open(&root, at("2026-12-10T08:00:00Z"));
+    let tune = |input: Value| call_tool(&daemon, &root, &clock, "tune_habit", &input);
+    for (reason, until) in [
+        (" ", "permanent"),
+        ("yes\nstatus: active", "permanent"),
+        ("waiting", "2026-12-10T08:03"),
+        ("waiting", "2026-12-09T08:00:00Z"),
+        ("waiting", "#1"),
+        ("waiting", "https://example.org/a/b/issues/1"),
+    ] {
+        let input =
+            json!({"id":"ax-review","status":"paused","pause_reason":reason,"pause_until":until});
+        assert!(tune(input).unwrap_err().contains("pause_"));
+    }
+    assert!(tune(json!({"id":"ax-review","status":"paused","pause_reason":"waiting"})).is_err());
+    assert!(tune(json!({"id":"ax-review","pause_until":"permanent"})).is_err());
+    assert!(!root.join("habits/ax-review.md").exists());
+    let mut input = json!({"id":"ax-review","status":"paused","pause_reason":"waiting","pause_until":"a/tool#12","review_at":" "});
+    let reply: Value = serde_json::from_str(&tune(input.clone()).unwrap()).unwrap();
+    assert_eq!(reply["review_at"], "2026-12-10T20:00:00Z");
+    clock.advance(60_000);
+    let renewed: Value = serde_json::from_str(&tune(input.clone()).unwrap()).unwrap();
+    assert_eq!(renewed["review_at"], "2026-12-10T20:01:00Z");
+    input["review_at"] = json!(false);
+    assert!(tune(input.clone()).unwrap_err().contains("review_at"));
+    input["pause_until"] = json!("https://github.com/a/tool/pull/15");
+    input["review_at"] = json!("2026-12-10T07:00:00Z");
+    assert!(tune(input.clone()).unwrap_err().contains("review_at"));
+    input["review_at"] = json!("2026-12-10T08:03:00Z");
+    let out: Value = serde_json::from_str(&tune(input.clone()).unwrap()).unwrap();
+    assert_eq!(out["review_at"], input["review_at"]);
+    let file = std::fs::read_to_string(root.join("habits/ax-review.md")).unwrap();
+    assert!(file.contains("review_at: 2026-12-10T08:03:00Z"), "{file}");
+    for query in [json!({}), json!({"id":"ax-review"})] {
+        let raw = call_tool(&daemon, &root, &clock, "list_scheduled_tasks", &query).unwrap();
+        let list: Value = serde_json::from_str(&raw).unwrap();
+        let h = list["habits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["id"] == "ax-review")
+            .unwrap();
+        assert_eq!(h["pause_until"], input["pause_until"]);
+        assert_eq!(h["review_at"], input["review_at"]);
+    }
+    tune(json!({"id":"ax-review","status":"paused","pause_reason":"Replaced","pause_until":"permanent"})).unwrap();
+    let file = std::fs::read_to_string(root.join("habits/ax-review.md")).unwrap();
+    assert!(!file.contains("review_at:"), "{file}");
+    tune(input).unwrap();
+    tune(json!({"id":"ax-review","status":"cancelled"})).unwrap();
+    let file = std::fs::read_to_string(root.join("habits/ax-review.md")).unwrap();
+    assert!(file.contains("status: cancelled"), "{file}");
+    for key in [
+        "pause_reason:",
+        "pause_until:",
+        "review_at:",
+        "paused_at_ms:",
+    ] {
+        assert!(!file.contains(key), "{file}");
+    }
 }
 
 #[test]

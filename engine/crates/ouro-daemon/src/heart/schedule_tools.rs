@@ -7,6 +7,7 @@
 use super::hand_off;
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
+use crate::heart::habit_pause;
 use crate::heart::obligations::is_card;
 use crate::heart::scheduler::{
     habit_cancelled, manual_habit_trust, resolve_task_trust, will_run_as_guest,
@@ -120,7 +121,7 @@ fn said(mut fields: Value) -> Value {
 }
 
 /// `input[key]` as trimmed text, `None` when missing or blank.
-fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input
         .get(key)
         .and_then(Value::as_str)
@@ -487,6 +488,7 @@ impl ScheduleTools {
             .map_err(|e| e.to_string())?;
         all_tasks.retain(|task| self.is_shown(task, ctx));
         all_tasks.retain(|task| hand_off::is_shown(task, ctx.trust));
+        all_tasks.retain(|task| !habit_pause::awaiting_file(task));
         let machines = self.machines();
         // One no copy goes by is shown as it was given.
         let machine = |home: &str| home_name(home, &machines).unwrap_or(home).to_string();
@@ -697,8 +699,8 @@ impl ScheduleTools {
             let next_run_utc = next_run_ms.map(format_iso8601_utc);
             let machine = rec.body["frontmatter"]["machine"].as_str().map(machine);
             let after_activity_minutes = due.after_activity_ms.map(|ms| ms / 60_000);
-            if asked.is_none() {
-                habits.push(said(json!({
+            let mut habit = if asked.is_none() {
+                said(json!({
                     "id": rec.id,
                     "title": self.brief(&title),
                     "status": status,
@@ -708,22 +710,24 @@ impl ScheduleTools {
                     "last_run_utc": last_run_utc,
                     "last_outcome": last_receipt.map(|r| r.outcome),
                     "next_run_utc": next_run_utc,
-                })));
-                continue;
-            }
-            habits.push(json!({
-                "id": rec.id,
-                "title": title,
-                "status": status,
-                "cadence": cadence,
-                "machine": machine,
-                "after_activity_minutes": after_activity_minutes,
-                "last_run_ms": effective_last,
-                "last_run_utc": last_run_utc,
-                "next_run_ms": next_run_ms,
-                "next_run_utc": next_run_utc,
-                "last_receipt": last_receipt,
-            }));
+                }))
+            } else {
+                json!({
+                    "id": rec.id,
+                    "title": title,
+                    "status": status,
+                    "cadence": cadence,
+                    "machine": machine,
+                    "after_activity_minutes": after_activity_minutes,
+                    "last_run_ms": effective_last,
+                    "last_run_utc": last_run_utc,
+                    "next_run_ms": next_run_ms,
+                    "next_run_utc": next_run_utc,
+                    "last_receipt": last_receipt,
+                })
+            };
+            habit_pause::describe(&rec.body, &mut habit, asked.is_some());
+            habits.push(habit);
         }
 
         if let Some(id) = asked {
@@ -1053,9 +1057,8 @@ impl ScheduleTools {
 
     /// A built-in habit (one with no file of its own, such as the AX review or friends' reflect
     /// habits) is written out to `habits/<id>.md` the first time the agent tunes it, so the
-    /// change is the agent's to keep and the file replaces the built-in from then on. Returns
-    /// the file's text, or `None` when there is no such habit or the file can't be written.
-    fn write_out_builtin_habit(&self, id: &str, path: &std::path::Path) -> Option<String> {
+    /// change is the agent's to keep. Prepare the text without writing until validation passes.
+    fn builtin_habit_text(&self, id: &str) -> Option<String> {
         let rec = self.store.get_record(KIND_HABITS, id).ok().flatten()?;
         let mut frontmatter: std::collections::BTreeMap<String, String> = rec
             .body
@@ -1074,10 +1077,7 @@ impl ScheduleTools {
             .iter()
             .map(|(k, v)| format!("{k}: {v}\n"))
             .collect();
-        let text = format!("---\n{head}---\n{body}");
-        std::fs::create_dir_all(path.parent()?).ok()?;
-        std::fs::write(path, &text).ok()?;
-        Some(text)
+        Some(format!("---\n{head}---\n{body}"))
     }
 
     fn tune_habit(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -1107,6 +1107,9 @@ impl ScheduleTools {
                 ("cadence" | "after_activity" | "machine", "none") => String::new(),
                 (_, v) => v.to_string(),
             };
+            if v.contains(['\n', '\r']) {
+                return Err(format!("`{key}` must fit on one line"));
+            }
             match key {
                 "cadence" if !v.is_empty() => {
                     ScheduleExpr::parse(&v).map_err(|e| {
@@ -1137,6 +1140,7 @@ impl ScheduleTools {
             }
             changes.push((key, v));
         }
+        changes.extend(habit_pause::changes(input, self.clock.now_ms())?);
         if changes.is_empty() {
             return Err(
                 "pass at least one of `cadence`, `after_activity`, `status` or `machine`; `none` drops \
@@ -1144,25 +1148,40 @@ impl ScheduleTools {
                     .into(),
             );
         }
-        let text = std::fs::read_to_string(&path)
-            .ok()
-            .or_else(|| self.write_out_builtin_habit(id, &path))
-            .ok_or_else(|| {
-                let known: Vec<String> = self
-                    .store
-                    .list(KIND_HABITS)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|r| r.id)
-                    .collect();
-                format!(
-                    "no habit `{id}` (habits/{id}.md); your habits: {}",
-                    known.join(", ")
-                )
-            })?;
-        let updated = set_frontmatter(&text, &changes)
+        let before = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot read habits/{id}.md: {e}")),
+        };
+        let builtin = before
+            .is_none()
+            .then(|| self.builtin_habit_text(id))
+            .flatten();
+        let original = before.as_ref().or(builtin.as_ref()).ok_or_else(|| {
+            let known: Vec<String> = self
+                .store
+                .list(KIND_HABITS)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            format!(
+                "no habit `{id}` (habits/{id}.md); your habits: {}",
+                known.join(", ")
+            )
+        })?;
+        let updated = set_frontmatter(original, &changes)
             .ok_or_else(|| format!("habits/{id}.md has no `---` frontmatter to change"))?;
-        std::fs::write(&path, updated).map_err(|e| format!("cannot write habits/{id}.md: {e}"))?;
+        std::fs::create_dir_all(root.join("habits"))
+            .map_err(|e| format!("cannot create habits/: {e}"))?;
+        habit_pause::save(
+            &self.store,
+            ctx.starting_session(),
+            id,
+            &path,
+            before.as_deref(),
+            &updated,
+        )?;
         sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
         if let Some(hook) = &self.on_arc_write {
             hook();
@@ -1177,27 +1196,42 @@ impl ScheduleTools {
             })?;
         let due = self.store.habit_due(&rec, now_ms);
         let next = match (extract_habit_status(&rec.body), due.next_ms) {
-            ("paused", _) => {
-                "paused: it runs only with run_habit_now until you set status active".into()
-            }
             (status, _) if habit_cancelled(status) => {
                 "cancelled: it never runs, not even with run_habit_now, until you set status active"
                     .into()
             }
+            ("paused", _) => match rec.body["frontmatter"]["pause_until"].as_str() {
+                Some("permanent") => "paused for good: no reminder".into(),
+                Some(until) if rec.body["frontmatter"]["review_at"].is_string() => format!(
+                    "paused: I'll ask once when {until} closes or at {}, whichever comes first. Only `status: active` resumes it.",
+                    rec.body["frontmatter"]["review_at"]
+                        .as_str()
+                        .unwrap_or_default()
+                ),
+                Some(until) => format!(
+                    "paused: I'll ask once at the end ({until}). Only `status: active` resumes it."
+                ),
+                None => "paused without a recorded end: I'll ask once whether to resume it".into(),
+            },
             (_, Some(at)) => format_iso8601_utc(at.max(now_ms)),
             (_, None) if due.after_activity_ms.is_some() => {
                 "after the next conversation settles".into()
             }
             (_, None) => "never on its own: it has no cadence or after_activity".to_string(),
         };
-        Ok(json!({
+        let mut result = json!({
             "id": id,
-            "changed": changes.iter().map(|(k, v)| json!({*k: v})).collect::<Vec<_>>(),
+            "changed": changes.iter().filter(|(k, _)| input.get(*k).and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty())).map(|(k, v)| json!({*k: v})).collect::<Vec<_>>(),
             "rhythm": due.rhythm(),
             "status": extract_habit_status(&rec.body),
             "next_run": next,
-        })
-        .to_string())
+        });
+        habit_pause::describe(
+            &rec.body,
+            &mut result,
+            text(input, "pause_reason").is_some(),
+        );
+        Ok(self.scrub(&result))
     }
 
     /// A local `ouro event submit` adapter can still feed the watch without a relay.
@@ -1418,7 +1452,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause, resume or end it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                "Change a habit's rhythm (`cadence`, `after_activity`), pause, resume or end it (`status`), or set its `machine` in `habits/<id>.md`. To pause, give `pause_reason` and `pause_until`. You'll be asked once at the time or GitHub closure, whichever comes first. Nothing resumes automatically. `none` drops a rhythm, and a blank one leaves it unchanged. Returns the rhythm and next run. To run one now, use `run_habit_now`.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -1426,7 +1460,10 @@ impl ToolExecutor for ScheduleTools {
                         "id": {"type": "string", "description": "Habit identifier (stem of `habits/<id>.md`)."},
                         "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). `none` drops it."},
                         "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you in a chat (`10m`; MCP and CLI sessions don't count), at most once per conversation. `none` drops it."},
-                        "status": {"type": "string", "enum": ["active", "paused", "cancelled"], "description": "`paused` stops it until you set `active` again; run_habit_now still works. `cancelled` ends it: it never runs."},
+                        "status": {"type": "string", "enum": ["active", "paused", "cancelled"], "description": "`paused` stops scheduled runs but still allows `run_habit_now`. `active` resumes the habit. `cancelled` ends it and prevents even manual runs. Both clear any previous pause."},
+                        "pause_reason": {"type": "string", "description": "Required with `paused`: why you stopped it, in one line."},
+                        "pause_until": {"type": "string", "description": "Required with `paused`: a future time with a zone (2027-01-04T12:00:00Z), a GitHub issue or pull request (owner/repo#12 or URL, checked for closure or merge), or `permanent` for no reminder."},
+                        "review_at": {"type": "string", "description": "Only for a GitHub wait: when to ask even if it is still open. A future time with a zone, default 12 hours from now. Pausing again sets a new time."},
                         "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. `none` lets any copy run it."}
                     }
                 }),
@@ -1503,24 +1540,28 @@ impl ToolExecutor for ScheduleTools {
 /// where the key is, added where it isn't, removed when the value is empty. `None` without
 /// frontmatter.
 fn set_frontmatter(text: &str, changes: &[(&str, String)]) -> Option<String> {
-    let rest = text.strip_prefix("---\n")?;
-    let end = rest.find("\n---")?;
+    let (head, rest) = text.split_once('\n')?;
+    if head.trim_start_matches('\u{feff}').trim_end() != "---" {
+        return None;
+    }
+    let newline = if head.ends_with('\r') { "\r\n" } else { "\n" };
+    let end = rest.find(&format!("{newline}---"))?;
     let (fm, tail) = rest.split_at(end);
     let mut lines: Vec<String> = fm.lines().map(str::to_string).collect();
     for (key, value) in changes {
-        let at = lines
-            .iter()
-            .position(|l| l.split_once(':').is_some_and(|(k, _)| k.trim() == *key));
-        match (at, value.is_empty()) {
-            (Some(i), true) => {
-                lines.remove(i);
-            }
-            (Some(i), false) => lines[i] = format!("{key}: {value}"),
-            (None, false) => lines.push(format!("{key}: {value}")),
-            (None, true) => {}
+        let matches = |l: &String| l.split_once(':').is_some_and(|(k, _)| k.trim() == *key);
+        let at = lines.iter().position(matches).unwrap_or(lines.len());
+        lines.retain(|l| !matches(l));
+        if !value.is_empty() {
+            let line = if *key == "pause_reason" {
+                format!("{key}: {}", json!(value))
+            } else {
+                format!("{key}: {value}")
+            };
+            lines.insert(at, line);
         }
     }
-    Some(format!("---\n{}{tail}", lines.join("\n")))
+    Some(format!("{head}\n{}{tail}", lines.join(newline)))
 }
 
 #[cfg(test)]

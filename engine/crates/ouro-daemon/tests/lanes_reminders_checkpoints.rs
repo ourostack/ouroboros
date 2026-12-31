@@ -64,7 +64,7 @@ pub(crate) fn make_bundle(dir: &Path, name: &str, extra_agent: Value) -> PathBuf
     write_file(
         &root,
         "habits/heartbeat.md",
-        "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+        "---\ncadence: 30m\nstatus: paused\npause_reason: Testing reminders alone\npause_until: permanent\n---\nBeat.\n",
     );
     root
 }

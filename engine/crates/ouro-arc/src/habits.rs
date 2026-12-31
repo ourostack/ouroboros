@@ -113,8 +113,13 @@ fn stem_id(file: &str) -> Option<&str> {
     }
 }
 
-fn unquote(s: &str) -> String {
+fn unquote(key: &str, s: &str) -> String {
     let s = s.trim();
+    if key == "pause_reason"
+        && let Ok(reason) = serde_json::from_str::<String>(s)
+    {
+        return reason;
+    }
     for q in ['"', '\''] {
         if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
             return s[1..s.len() - 1].to_string();
@@ -207,7 +212,7 @@ fn split_frontmatter(text: &str) -> Option<(BTreeMap<String, String>, String)> {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
             if !key.is_empty() {
-                fm.insert(key.to_string(), unquote(v));
+                fm.insert(key.to_string(), unquote(key, v));
             }
         }
     }

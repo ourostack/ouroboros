@@ -1423,7 +1423,8 @@ HABIT_FILE = (
 def habit_note(title: str, cadence: str, status: str) -> str:
     """A habit file as the owner writes one: frontmatter with its title, cadence and status, and
     a body asking only for a one-line report, so its run needs no tool."""
-    return (f"---\ntitle: {title}\ncadence: {cadence}\nstatus: {status}\n---\n"
+    pause = "pause_reason: Replaced\npause_until: permanent\n" if status == "paused" else ""
+    return (f"---\ntitle: {title}\ncadence: {cadence}\nstatus: {status}\n{pause}---\n"
             f"Reply with one line saying the {title.lower()} ran.\n")
 
 
