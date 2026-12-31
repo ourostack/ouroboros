@@ -342,7 +342,7 @@ describe("nobody is left on read (keep in touch)", () => {
     expect(work.filter(({ name }) => name === "send_message")).toHaveLength(1)
     expect(visible.filter(({ text }) => text === ACK)).toHaveLength(holds)
     const afterMessage = JSON.stringify(mockCreate.mock.calls[sendAt]![0].messages)
-    expect(afterMessage.includes("speak-first")).toBe(holds > 0)
+    expect(afterMessage.includes("so nothing in this batch ran")).toBe(holds > 0)
     expect(afterMessage.includes("no more messages go through this turn")).toBe(holds === 0)
   })
 
