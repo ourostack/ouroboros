@@ -807,3 +807,23 @@ fn a_title_shows_no_part_of_a_secret() {
         assert_eq!(titled("friends/f-1.json", &friend), title);
     }
 }
+
+/// Joined into one line, the scheme's name hides the header's instead of the token.
+#[test]
+fn a_records_fields_hide_a_token_that_only_shows_on_its_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+    let text = "lantern Bearer\nAuthorization=Bearer Zq7Zq7Zq7Zq7Zq7";
+    let body = json!({"title": text, "status": text, "person": text});
+    store.put_record(KIND_OBLIGATIONS, "lamp", &body).unwrap();
+    store.sync_memory_index(None, 0).unwrap();
+    for query in [Some("lantern"), None] {
+        let options = MemorySearchOptions::default();
+        let mut hits = store.recall_memory(query, &options, &|_| true).unwrap();
+        assert!(texts(&hits[0]).iter().any(|text| text.contains("Zq7")));
+        ouro_arc::hide_secrets(&mut hits, &knows_the_passphrase());
+        for text in texts(&hits[0]) {
+            assert!(!text.contains("Zq7"), "{text}");
+        }
+    }
+}
