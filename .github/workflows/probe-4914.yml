@@ -1,0 +1,16 @@
+name: probe 4914
+on: push
+permissions: { contents: read }
+jobs:
+  t:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, macos-latest] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults: { run: { working-directory: engine } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: cargo fmt --all --check
+      - run: cargo test -p sense-imessage
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: cargo clippy -p sense-imessage --all-targets -- -D warnings
