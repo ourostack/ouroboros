@@ -121,6 +121,15 @@ describe("ask_owner through the real A2A owner deliverer", () => {
     })
   })
 
+  it("keeps a release test's question out of the owner's chat when its own file can't be written", async () => {
+    openReplayWindow()
+    fs.writeFileSync(path.join(path.dirname(replayWindowPath(agentRoot)), "identities.json"), JSON.stringify({ friends: { peer: {} } }))
+    fs.mkdirSync(replaySinkPath(agentRoot), { recursive: true })
+    expect(parse(await resolveAwaitDef.handler(ASK, a2aCtx))).toMatchObject({ code: "owner-unreachable", error: expect.stringContaining("release test's own file") })
+    expect(telegram.messages).toEqual([])
+    expect(fs.existsSync(path.join(agentRoot, "awaiting", "chef_show_s2_landed.md"))).toBe(true)
+  })
+
   it("sends exactly one Telegram message when a crash between send and archive is retried", async () => {
     const unlink = vi.spyOn(fs, "unlinkSync").mockImplementationOnce(() => { throw new Error("crash before the await was archived") })
     await expect(resolveAwaitDef.handler(ASK, a2aCtx)).rejects.toThrow(/crash/u)

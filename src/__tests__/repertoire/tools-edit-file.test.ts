@@ -201,6 +201,13 @@ describe("file tools note a change to the agent's own psyche", () => {
     expect(result).not.toContain("psyche edit:")
   })
 
+  it("says whose words a TACIT write on a person's turn came from", async () => {
+    const tacit = path.join(agentRoot, "psyche", "TACIT.md")
+    const ctx = { agentRoot, context: { friend: { id: "f1", name: "Robin" } } } as never
+    expect(await handler("edit_file")({ path: tacit, old_string: "closet", new_string: "hall" }, ctx)).toContain("This turn's words came from Robin")
+    expect(await handler("write_file")({ path: tacit, content: "x" }, ctx)).toContain("This turn's words came from Robin")
+  })
+
   it("ends a write_file on a new identity file with the note naming it, and leaves files outside psyche alone", async () => {
     const lore = path.join(agentRoot, "psyche", "LORE.md")
     expect(await handler("write_file")({ path: lore, content: "x" }, { agentRoot } as never)).toContain("psyche edit: I changed psyche/LORE.md.")

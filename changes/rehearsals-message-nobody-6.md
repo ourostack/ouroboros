@@ -1,0 +1,2 @@
+- A release test's turn can no longer message a real person or agent with his message, mail, Microsoft 365, app-session, Shepherd, Azure DevOps, bug-report or coding tools, or through the `ouro` and `shepherd` commands. Nor can it restart the Copilot app or close a reminder a real person set. The agent is told nothing was sent and answers as it would for its owner.
+- When the agent writes down a rule somebody asked for, it names who said it, so a guest's wish no longer turns into its owner's.

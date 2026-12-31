@@ -82,9 +82,14 @@ function callerFriend(ctx: ToolContext | undefined): { id: string | undefined; n
   return { id: friend?.id ?? ctx?.relationshipAuthorization?.actor?.friendId, name: friend?.name }
 }
 
-function ticksReplayAwait(ctx: ToolContext | undefined): boolean {
-  return Boolean(ctx?.autonomousAwaitName) && tickedReplayFriend(ctx!.agentRoot ?? getAgentRoot(), ctx!.autonomousAwaitName) !== null
+/** The replay identity whose turn this is, its own or that of a reminder filed for it, or null in a real turn. */
+export function rehearsalFriend(ctx: ToolContext | undefined): string | null {
+  const { id } = callerFriend(ctx)
+  if (id && ctx?.agentRoot && isReplayIdentity(ctx.agentRoot, id)) return id
+  return ctx?.autonomousAwaitName ? tickedReplayFriend(ctx.agentRoot ?? getAgentRoot(), ctx.autonomousAwaitName) : null
 }
+
+export const isRehearsalTurn = (ctx: ToolContext | undefined): boolean => rehearsalFriend(ctx) !== null
 
 /** What the guard needs to know about the turn a call belongs to. */
 interface TurnCaller {
@@ -113,7 +118,7 @@ function turnCaller(ctx: ToolContext | undefined): TurnCaller {
     rung, id, name,
     relayed: relationship?.relayed,
     tools: relationship?.advertisedToolNames,
-    replay: Boolean(id && ctx?.agentRoot && isReplayIdentity(ctx.agentRoot, id)) || ticksReplayAwait(ctx),
+    replay: isRehearsalTurn(ctx),
     group: ctx?.context && "isGroupChat" in ctx.context ? ctx.context.isGroupChat === true : undefined,
   }
 }
@@ -199,7 +204,7 @@ export function canSendCodingInput(ctx: ToolContext | undefined, turn: string | 
   const relationship = ctx.relationshipAuthorization
   const rung = callerRung(ctx)
   const group = ctx.context && "isGroupChat" in ctx.context && ctx.context.isGroupChat === true
-  const replay = Boolean(id && ctx.agentRoot && isReplayIdentity(ctx.agentRoot, id)) || ticksReplayAwait(ctx)
+  const replay = isRehearsalTurn(ctx)
   if (rung === "family" && !relationship && !group && !replay) {
     return Boolean(id) || !ctx.currentSession || ctx.currentSession.channel === "inner"
   }

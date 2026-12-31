@@ -317,6 +317,20 @@ describe("ponder packets in runAgent", () => {
     expect(result.outcome).toBe(outcome)
   })
 
+  it("starts no private turn for a rehearsal (ourostack/butler#202)", async () => {
+    vi.mocked(fs.readFileSync).mockImplementation(((file: any) => String(file).endsWith("replay/identities.json") ? JSON.stringify({ friends: { "replay-1": {} } }) : defaultReadFileSync(file)) as any)
+    mockCreate.mockReturnValueOnce(makeStream(ponderCreateChunks({ action: "create", kind: "research", objective: "o", summary: "s", success_criteria: "- c", payload_json: "{}" })))
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("handled")))
+    const messages: any[] = [{ role: "user", content: "hi" }]
+    const friend = { id: "replay-1", name: "Friend", trustLevel: "family" }
+    await runAgent(messages, makeCallbacks(), "cli", undefined, {
+      toolContext: { agentRoot: "/mock/repo/testagent", context: { friend }, currentSession: { friendId: "replay-1", channel: "a2a", key: "k" } },
+    })
+    expect(messages.find((message) => message.role === "tool" && message.tool_call_id === "call_ponder").content).toContain("this is a rehearsal, so nothing was sent")
+    expect(mockCreatePonderPacket).not.toHaveBeenCalled()
+    expectNoPonderWake()
+  })
+
   it("creates a packet and keeps the turn alive until settle", async () => {
     mockRequestPrivateWake.mockResolvedValueOnce({
       ok: true,
