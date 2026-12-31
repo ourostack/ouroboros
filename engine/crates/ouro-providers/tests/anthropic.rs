@@ -353,6 +353,7 @@ fn cache_control_placement() {
         Message::user(vec![ContentBlock::ToolResult {
             tool_use_id: "t".into(),
             content: "ok".into(),
+            tool_search: false,
             is_error: true,
             cache_control: Some(CacheControl::ephemeral()),
             media: Vec::new(),
@@ -403,6 +404,128 @@ fn breakpoints_are_capped_at_four_oldest_dropped_first() {
 }
 
 #[test]
+fn a_previous_call_keeps_its_schema_after_its_search_is_trimmed() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("claude-test");
+    r.tools = vec![
+        ToolDescriptor::new("find_tools", "Search", json!({"type":"object"})),
+        ToolDescriptor::new("queue", "Progress", json!({"type":"object"})).deferred(),
+        ToolDescriptor::new("other", "Unrelated", json!({})).deferred(),
+    ];
+    r.messages = vec![
+        Message::assistant(vec![ContentBlock::tool_use("q", "queue", json!({}))]),
+        Message::user(vec![ContentBlock::tool_result("q", "done", false)]),
+        Message::user_text("check again"),
+    ];
+    events(&provider(&t), &r);
+    let tools = &body(&t, 0)["tools"];
+    assert!(tools[1].get("defer_loading").is_none());
+    assert_eq!(tools[1]["cache_control"]["type"], "ephemeral");
+    assert_eq!(tools[2]["defer_loading"], true);
+
+    // Searching for it afterwards leaves the tools as they were, so the cached prefix still holds.
+    t.push(FakeResponse::sse(STREAM));
+    r.messages.extend([
+        Message::assistant(vec![ContentBlock::tool_use(
+            "f",
+            "find_tools",
+            json!({"names":["queue"]}),
+        )]),
+        Message::user(vec![ContentBlock::tool_result_with_media(
+            "f",
+            "found",
+            false,
+            vec![ContentBlock::ToolReference {
+                tool_name: "queue".into(),
+            }],
+        )]),
+    ]);
+    events(&provider(&t), &r);
+    assert_eq!(&body(&t, 1)["tools"], tools);
+}
+
+#[test]
+fn the_cache_mark_sits_on_the_last_visible_tool() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("claude-test");
+    r.tools = vec![
+        ToolDescriptor::new("find_tools", "Search", json!({"type":"object"})),
+        ToolDescriptor::new("queue", "Check progress", json!({"type":"object"})).deferred(),
+    ];
+    r.messages = vec![
+        Message::assistant(vec![ContentBlock::tool_use(
+            "f",
+            "find_tools",
+            json!({"need":"queue"}),
+        )]),
+        Message::user(vec![ContentBlock::tool_result_with_media(
+            "f",
+            "found",
+            false,
+            vec![
+                ContentBlock::ToolReference {
+                    tool_name: "queue".into(),
+                },
+                ContentBlock::ToolReference {
+                    tool_name: "removed".into(),
+                },
+            ],
+        )]),
+    ];
+    events(&provider(&t), &r);
+    let b = body(&t, 0);
+    assert_eq!(b["tools"][0]["cache_control"]["type"], "ephemeral");
+    assert!(b["tools"][1].get("cache_control").is_none());
+    assert_eq!(
+        b["messages"][1]["content"][0]["content"],
+        json!([{"type":"tool_reference","tool_name":"queue"}])
+    );
+}
+
+/// Anthropic refuses a result that has a reference and anything else ("cannot be mixed with other
+/// content"), and wants a message's results before its other blocks.
+#[test]
+fn a_search_result_is_only_references_and_its_words_follow_every_result() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(STREAM));
+    let mut r = req("claude-test");
+    r.tools = vec![
+        ToolDescriptor::new("find_tools", "Search", json!({"type":"object"})),
+        ToolDescriptor::new("queue", "Check progress", json!({"type":"object"})).deferred(),
+    ];
+    let reference = ContentBlock::ToolReference {
+        tool_name: "queue".into(),
+    };
+    r.messages = vec![
+        Message::assistant(vec![
+            ContentBlock::tool_use("f", "find_tools", json!({"need":"queue"})),
+            ContentBlock::tool_use("g", "find_tools", json!({"need":"x"})),
+        ]),
+        Message::user(vec![
+            ContentBlock::tool_result_with_media("f", "found", false, vec![reference]),
+            ContentBlock::tool_result("g", "nothing", false),
+            ContentBlock::Text {
+                text: "and hurry".into(),
+                cache_control: None,
+            },
+        ]),
+    ];
+    events(&provider(&t), &r);
+    assert_eq!(
+        body(&t, 0)["messages"][1]["content"],
+        json!([
+            {"type":"tool_result","tool_use_id":"f",
+             "content":[{"type":"tool_reference","tool_name":"queue"}]},
+            {"type":"tool_result","tool_use_id":"g","content":"nothing"},
+            {"type":"text","text":"found"},
+            {"type":"text","text":"and hurry"}
+        ])
+    );
+}
+
+#[test]
 fn defer_loading_and_tool_reference_and_more_than_eight_tools() {
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::sse(STREAM));
@@ -431,10 +554,7 @@ fn defer_loading_and_tool_reference_and_more_than_eight_tools() {
     assert_eq!(tools[3]["defer_loading"], json!(true));
     assert_eq!(
         b["messages"][2]["content"][0]["content"],
-        json!([
-            {"type":"text","text":"found 1"},
-            {"type":"tool_reference","tool_name":"tool_7"}
-        ])
+        json!([{"type":"tool_reference","tool_name":"tool_7"}])
     );
 }
 

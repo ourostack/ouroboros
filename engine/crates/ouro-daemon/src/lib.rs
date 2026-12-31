@@ -82,7 +82,8 @@ use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
 use ouro_mind::bundle::{BundleReload, BundleWatcher};
 use ouro_mind::context::{
-    SESSION_MEDIA_SCHEME, drop_tool_outputs, estimate_sent_tokens, session_media_path, trim_report,
+    OutputCuts, SESSION_MEDIA_SCHEME, estimate_sent_tokens, replayed_schema_tokens,
+    session_media_path, trim_report_with_tools,
 };
 use ouro_mind::prompt::{
     TURN_CONTEXT_CLOSE, attach_turn_context, neutralize_turn_context_tags, render_turn_context,
@@ -908,6 +909,55 @@ impl BundleVersion {
             .skill_tools
             .get_or_init(|| Arc::new(SkillTools::new(Arc::new(self.extensions.skills.clone()))));
         Arc::clone(tools)
+    }
+
+    fn discovery(&self, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
+        let agent = &self.bundle.agent;
+        let mut catalog = ouro_hands::toolset::Hidden::new(tools, agent.front_tools.as_deref())
+            .with_skills(self.skill_tools());
+        for (name, job, needs) in [
+            (
+                "mail",
+                "Send and receive email in the agent's mailbox.",
+                "the mail service token and who the agent may write to",
+            ),
+            (
+                "telegram",
+                "Chat through a Telegram bot.",
+                "a bot token from @BotFather",
+            ),
+            (
+                "teams",
+                "Chat on Microsoft Teams.",
+                "a bot app ID, tenant ID, client secret and public HTTPS endpoint",
+            ),
+            (
+                "imessage",
+                "Exchange iMessage texts with Messages on a Mac.",
+                "BlueBubbles with its Private API enabled and its password",
+            ),
+            (
+                "a2a",
+                "Exchange messages with other agents.",
+                "a public HTTPS address for access from another machine",
+            ),
+            (
+                "voice",
+                "Make and receive phone calls.",
+                "a Twilio number, account SID and token, an OpenAI key and a public HTTPS address",
+            ),
+        ] {
+            let enabled = |id: &str| agent.senses.get(id).is_some_and(|s| s.enabled);
+            let configured = enabled(name) || (name == "imessage" && enabled("bluebubbles"));
+            let setup = (!configured).then(|| {
+                format!(
+                    "On a Mac, run `ouro connect {name} --agent {}`. You'll need {needs}.",
+                    agent.name
+                )
+            });
+            catalog.connector(name, job, setup.as_deref());
+        }
+        Arc::new(catalog)
     }
 
     /// [`instructions_for`] a turn at `trust`, then what the agent's skills are and when each is for.
@@ -2131,8 +2181,9 @@ fn request_overhead_tokens(system: &[SystemBlock], tools: &[ouro_core::ToolDescr
         .map(|s| s.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    let visible: Vec<_> = tools.iter().filter(|t| !t.defer_loading).collect();
     estimate_tokens(&[Message::user_text(system_text)])
-        + serde_json::to_string(tools).map_or(0, |s| s.len().div_ceil(4))
+        + serde_json::to_string(&visible).map_or(0, |s| s.len().div_ceil(4))
 }
 
 /// What a provider counted a request as, and what it was estimated at. The two say how many of
@@ -2311,6 +2362,7 @@ struct TrimState {
     dropped: usize,
     /// Where in the loop's history the tool results that still have their output start.
     outputs_before: usize,
+    outputs: OutputCuts,
     overflow_retries: u32,
     /// What this turn tells of cuts, including any made before the loop started.
     notice: Option<TrimNotice>,
@@ -2473,8 +2525,9 @@ impl<'a> TrimmingExecutor<'a> {
     /// The loop's `history` without what its steps trimmed.
     fn trimmed(&self, state: &TrimState, history: &[Message]) -> Vec<Message> {
         let mut kept = history.get(state.dropped..).unwrap_or_default().to_vec();
-        let outputs_before = state.outputs_before.saturating_sub(state.dropped);
-        drop_tool_outputs(&mut kept, outputs_before, self.inner.bundle_root);
+        state
+            .outputs
+            .apply(&mut kept, state.dropped, self.inner.bundle_root);
         kept
     }
 
@@ -2558,7 +2611,9 @@ impl<'a> TrimmingExecutor<'a> {
         // An older model that takes over a blocked turn counts for itself, not for the session.
         let own = request.fallback.is_none();
         let estimate = (own && !state.partial && !carried.iter().any(thinks)).then(|| {
-            request_overhead_tokens(&request.system, &request.tools) + estimate_sent_tokens(carried)
+            request_overhead_tokens(&request.system, &request.tools)
+                + estimate_sent_tokens(carried)
+                + replayed_schema_tokens(carried, &request.tools)
         });
         let stream = match (messages, &mut state.notice) {
             (None, None) => self.inner.complete(request, cancel)?,
@@ -2661,7 +2716,14 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             .map(|m| {
                 let scaled = |estimate: usize| (estimate as f64 * m.scale()) as usize;
                 let fixed = scaled(overhead);
-                (fixed, fixed + scaled(estimate_sent_tokens(&working)))
+                (
+                    fixed,
+                    fixed
+                        + scaled(
+                            estimate_sent_tokens(&working)
+                                + replayed_schema_tokens(&working, &request.tools),
+                        ),
+                )
             })
             .filter(|(_, size)| budget.explains_refusal(*size))
             .map(|(fixed, size)| {
@@ -2674,20 +2736,23 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             // The cut is made in the saved history too, so it is chosen where every call is in
             // sight.
             let whole = self.trimmed(&state, &guarded);
-            let trim = trim_report(
+            let trim = trim_report_with_tools(
                 &whole,
                 &working,
                 &budget,
                 budget.refused_tokens(size),
                 self.keep_from.saturating_sub(state.dropped),
                 self.own_before(&guarded).saturating_sub(state.dropped),
+                &request.tools,
             );
             if !trim.trimmed() {
                 continue;
             }
             state.note_cut(&working[..trim.messages_dropped]);
-            drop_tool_outputs(&mut working, trim.outputs_before, self.inner.bundle_root);
+            trim.outputs.apply(&mut working, 0, self.inner.bundle_root);
             working.drain(..trim.messages_dropped);
+            let offset = state.dropped;
+            state.outputs.extend(trim.outputs, offset);
             state.outputs_before = (state.outputs_before).max(state.dropped + trim.outputs_before);
             state.dropped += trim.messages_dropped;
             state.overflow_retries += 1;
@@ -3565,7 +3630,7 @@ impl Daemon {
         }
     }
 
-    /// Returns the sorted tool descriptors available to turns in this daemon.
+    /// The base tools a child can be given, without turn-local tools like rest and find_tools.
     pub fn tool_descriptors(&self) -> Result<Vec<ouro_core::ToolDescriptor>> {
         let mut descs = self.ensure_state()?.base_tools.descriptors();
         sort_tool_descriptors(&mut descs);
@@ -6338,7 +6403,8 @@ impl Daemon {
         };
         let scaled = |estimate: usize| (estimate as f64 * scale) as usize;
         let fixed = request_overhead_tokens(&cfg.system, tools);
-        let measured = scaled(fixed + estimate_sent_tokens(sent));
+        let measured =
+            scaled(fixed + estimate_sent_tokens(sent) + replayed_schema_tokens(sent, tools));
         (measured, by, self.budget(cfg).with_fixed(scaled(fixed)))
     }
 
@@ -7721,7 +7787,7 @@ impl Daemon {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
         } else {
-            self.with_experiments(
+            self.turn_tools(
                 shared,
                 &req.session,
                 Arc::new(CompositeTools::new(vec![
@@ -7848,12 +7914,26 @@ impl Daemon {
         };
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, history_trust);
-        let mut sent = without_thinking(&history);
-        let tools = offered_tools(active_tools.as_ref(), cfg.trust);
+        let answers = recent_exchange::room_of(req);
+        let attempts = if history_trust < req.trust && own < history.len() {
+            TurnGuard::attempts(&history, key)
+        } else {
+            Vec::new()
+        };
+        let mut sent = without_thinking(&recent_exchange::left_in(
+            history_trust,
+            answers.as_ref(),
+            &history,
+            history.len(),
+            &outbound_record::TakenSends::of(&history),
+            &attempts,
+        ));
+        let offered = offered_tools(active_tools.as_ref(), cfg.trust);
         let mut trim_for = |opening: &Message| {
             sent.push(opening.clone());
-            let (measured, by, budget) = self.measure(&cfg, &tools, &sent);
-            let trim = trim_report(&history, &sent, &budget, measured, own, own);
+            let (measured, by, budget) = self.measure(&cfg, &offered, &sent);
+            let trim =
+                trim_report_with_tools(&history, &sent, &budget, measured, own, own, &offered);
             sent.pop();
             (trim, by, budget)
         };
@@ -7872,7 +7952,7 @@ impl Daemon {
                 if !cycles && !req.clean_context {
                     visible.clone_from(&history);
                     if trim.trimmed() {
-                        drop_tool_outputs(&mut visible, trim.outputs_before, self.bundle().root());
+                        trim.outputs.apply(&mut visible, 0, self.bundle().root());
                         visible.drain(..trim.messages_dropped);
                     }
                     visible.retain(|message| message.removed.is_none());
@@ -7890,7 +7970,7 @@ impl Daemon {
             }
         }
         if trim.trimmed() {
-            drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
+            trim.outputs.apply(&mut history, 0, self.bundle().root());
             history.drain(..trim.messages_dropped);
             // The trim may have dropped the message that told of the late skills.
             base_evidence = with_late_skills(&history);
@@ -7922,7 +8002,6 @@ impl Daemon {
             cfg.goes_on = self.goes_on(&history, key, None, mine);
         }
         let turn_start = history.len();
-        let answers = recent_exchange::room_of(req);
         let mut looped = TrimmingExecutor::new(
             &model,
             budget,
@@ -7931,11 +8010,10 @@ impl Daemon {
             self.clock.as_ref(),
             TurnGuard {
                 start: turn_start,
-                attempts: if history_trust < req.trust && mine < turn_start {
-                    TurnGuard::attempts(&history, key)
-                } else {
-                    Vec::new()
-                },
+                attempts: attempts
+                    .into_iter()
+                    .filter_map(|at| at.checked_sub(trim.messages_dropped))
+                    .collect(),
                 evidence_first: true,
             },
             (
@@ -8333,11 +8411,8 @@ impl Daemon {
         with_subagents(base, spawner)
     }
 
-    /// The daemon's tools, answering `list_skills` and `load_skill` from the newest bundle
-    /// version when its skills changed after the tools were built.
-    /// `tools` with the arms of the bundle's experiments `session` gets
-    /// ([`experiments::ExperimentTools`]); `tools` itself when the bundle runs none.
-    fn with_experiments(
+    /// Search only the tools left after narrowing and applying this session's experiments.
+    fn turn_tools(
         &self,
         shared: &SharedState,
         session: &str,
@@ -8356,15 +8431,17 @@ impl Daemon {
             );
         }
         let picks = experiments::picks(declared, session, &shared.arc, self.clock.now_ms());
-        if picks.is_empty() {
-            return tools;
-        }
-        Arc::new(experiments::ExperimentTools {
-            inner: tools,
-            picks,
-            sink: Arc::clone(&self.sink),
-            clock: Arc::clone(&self.clock),
-        })
+        let tools: Arc<dyn ToolExecutor> = if picks.is_empty() {
+            tools
+        } else {
+            Arc::new(experiments::ExperimentTools {
+                inner: tools,
+                picks,
+                sink: Arc::clone(&self.sink),
+                clock: Arc::clone(&self.clock),
+            })
+        };
+        self.versions.latest().discovery(tools)
     }
 
     fn live_tools(&self, shared: &SharedState) -> Arc<dyn ToolExecutor> {
@@ -8616,7 +8693,7 @@ impl Daemon {
             let approved = checkpoint.as_ref().map(|cp| cp.tool_call.name.as_str());
             tools = held_in_chat(tools, approved);
         }
-        let active_tools = self.with_experiments(
+        let active_tools = self.turn_tools(
             shared,
             &req.session,
             Arc::new(CompositeTools::new(vec![rest.clone(), rest.watch(tools)])),

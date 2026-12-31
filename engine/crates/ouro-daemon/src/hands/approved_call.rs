@@ -76,6 +76,14 @@ impl ToolExecutor for NotStarted {
         self.tools.descriptors()
     }
 
+    fn describe_offered(&self, tools: &mut [ToolDescriptor]) {
+        self.tools.describe_offered(tools);
+    }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        self.tools.why_missing(tool)
+    }
+
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         self.execute_cancellable(call, ctx, &CancelToken::new())
     }
@@ -124,8 +132,12 @@ mod tests {
             action_key: None,
         };
         let going = CancelToken::new();
-        let tools =
-            once_started(servers, servers.clone(), &call("approved"), &going, &going).unwrap();
+        let version = daemon.versions.latest();
+        let catalog = version.discovery(Arc::new(ouro_hands::CompositeTools::new(vec![
+            servers.clone(),
+            version.skill_tools(),
+        ])));
+        let tools = once_started(servers, catalog, &call("approved"), &going, &going).unwrap();
 
         let refused = tools.execute(&call("approved"), &ctx);
         let error = servers.status_snapshot()["servers"][0]["error"].clone();
@@ -139,5 +151,15 @@ mod tests {
         );
         let later = tools.execute(&call("later"), &ctx);
         assert!(!later.content.contains("did not start"), "{later:?}");
+        let offered = ouro_core::offered_tools(tools.as_ref(), ctx.trust);
+        let tool = |name: &str| offered.iter().find(|t| t.name == name).unwrap();
+        assert!(tool("list_skills").defer_loading);
+        assert!(tool("find_tools").description.contains("list_skills"));
+        assert!(
+            tools
+                .why_missing("mcp__gone__poke")
+                .unwrap()
+                .contains("mcpServers.gone")
+        );
     }
 }

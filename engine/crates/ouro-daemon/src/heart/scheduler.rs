@@ -3063,6 +3063,7 @@ impl HabitRunner for LiveHabitRunner {
             )),
             tools,
         ]));
+        let tools = version.discovery(tools);
         let lock = self.lock_for(&session);
         let Ok(_guard) = lock.try_lock() else {
             return Err(format!("habit `{habit_id}` is already running"));

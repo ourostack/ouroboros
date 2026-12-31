@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "record": { "type": "string", "description": "Reference of the record in the fictional workspace." },
+    "workspace": { "type": "string", "description": "Workspace name if the reference is shared across workspaces." },
+    "as_of": { "type": "string", "format": "date-time", "description": "Use the version current at this time. Omit for the latest version." },
+    "include_history": { "type": "boolean", "description": "Include earlier revisions with their dates and authors." }
+  },
+  "required": ["record"]
+}

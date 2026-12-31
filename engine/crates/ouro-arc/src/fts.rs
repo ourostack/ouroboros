@@ -14,7 +14,7 @@
 //! Every hit carries provenance read from the canonical record at query time, never from the
 //! index: lifecycle status, whether a promise-like record is still open, when it is due, and
 //! the friends and people it names. A hit whose canonical record no longer exists is dropped, so
-//! recall never cites a memory that is gone. [`ArcStore::recall_memory`] filters candidates on
+//! recall never cites a memory that is gone. [`ArcStore::look_up`] filters candidates on
 //! that provenance *before* ranking and truncation, so narrow questions ("what did I promise
 //! Jordan?") never lose matches that rank below the limit.
 
@@ -54,7 +54,7 @@ pub const MEMORY_INDEXED_SQLITE_KINDS: &[&str] = &[
     KIND_HABITS,
 ];
 
-/// Every memory kind supported by `memory_fts` and `recall_memory`.
+/// Every memory kind supported by `memory_fts` and `look_up`.
 pub const MEMORY_KINDS: &[&str] = &[
     KIND_EPISODES,
     KIND_OBLIGATIONS,
@@ -2044,7 +2044,7 @@ impl ArcStore {
         if build_fts_query_candidates(query).is_empty() {
             return Ok(Vec::new());
         }
-        self.recall_memory(Some(query), options, &|_| true)
+        self.look_up(Some(query), options, &|_| true)
     }
 
     /// Recalls memories with provenance, keeping only hits `keep` accepts.
@@ -2058,18 +2058,18 @@ impl ArcStore {
     /// index. `keep` sees each hit's provenance before truncation to `options.limit`, and a hit
     /// whose canonical record is gone or unreadable is dropped. Call
     /// [`ArcStore::sync_memory_index`] first when ranked recall should see the latest writes.
-    pub fn recall_memory(
+    pub fn look_up(
         &self,
         query: Option<&str>,
         options: &MemorySearchOptions,
         keep: &dyn Fn(&MemoryHit) -> bool,
     ) -> Result<Vec<MemoryHit>> {
-        self.recall_memory_worded(query, &[], options, keep)
+        self.look_up_worded(query, &[], options, keep)
     }
 
-    /// [`ArcStore::recall_memory`], where `also` is other words the memory may have been written in.
+    /// [`ArcStore::look_up`], where `also` is other words the memory may have been written in.
     /// They find warnings and close lines, and never count as words of the query itself.
-    pub fn recall_memory_worded(
+    pub fn look_up_worded(
         &self,
         query: Option<&str>,
         also: &[String],
@@ -2085,7 +2085,7 @@ impl ArcStore {
         self.read_transaction(|tx| listed_recall(tx, &kinds, limit, keep))
     }
 
-    /// [`ArcStore::recall_memory_worded`] for a query, saying whether `options.limit` left any
+    /// [`ArcStore::look_up_worded`] for a query, saying whether `options.limit` left any
     /// match out.
     pub fn recall_closest(
         &self,
@@ -2103,7 +2103,7 @@ impl ArcStore {
         })
     }
 
-    /// The hits [`ArcStore::recall_memory_worded`] would choose from, in its order: far more than
+    /// The hits [`ArcStore::look_up_worded`] would choose from, in its order: far more than
     /// anybody should be shown, for a model to read and pick from. `options.limit` is ignored.
     pub fn recall_candidates(
         &self,
@@ -2364,7 +2364,7 @@ mod tests {
 
         let for_jordan = |h: &MemoryHit| h.friend_ids.iter().any(|f| f == "friend-jordan");
         let hits = store
-            .recall_memory(Some("coffee"), &options(&[], 5), &for_jordan)
+            .look_up(Some("coffee"), &options(&[], 5), &for_jordan)
             .unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
         let hit = &hits[0];
@@ -2392,12 +2392,12 @@ mod tests {
         let open_for_jordan = |h: &MemoryHit| for_jordan(h) && h.open == Some(true);
         assert!(
             store
-                .recall_memory(Some("coffee"), &options(&[], 5), &open_for_jordan)
+                .look_up(Some("coffee"), &options(&[], 5), &open_for_jordan)
                 .unwrap()
                 .is_empty()
         );
         let closed = store
-            .recall_memory(Some("coffee"), &options(&[], 5), &for_jordan)
+            .look_up(Some("coffee"), &options(&[], 5), &for_jordan)
             .unwrap();
         assert_eq!(closed[0].status.as_deref(), Some("fulfilled"));
         assert_eq!(closed[0].open, Some(false));
@@ -2447,7 +2447,7 @@ mod tests {
                 .unwrap();
         }
         let hits = store
-            .recall_memory(None, &options(&[KIND_EPISODES], 2), &|_| true)
+            .look_up(None, &options(&[KIND_EPISODES], 2), &|_| true)
             .unwrap();
         let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(ids, vec!["ep-new", "ep-mid"]);
@@ -2462,7 +2462,7 @@ mod tests {
         // Blank queries list; punctuation-only searches find nothing; unknown kinds fail.
         assert_eq!(
             store
-                .recall_memory(Some("   "), &options(&[KIND_EPISODES], 5), &|_| true)
+                .look_up(Some("   "), &options(&[KIND_EPISODES], 5), &|_| true)
                 .unwrap()
                 .len(),
             3
@@ -2475,7 +2475,7 @@ mod tests {
         );
         assert!(
             store
-                .recall_memory(None, &options(&["gossip"], 5), &|_| true)
+                .look_up(None, &options(&["gossip"], 5), &|_| true)
                 .is_err()
         );
     }

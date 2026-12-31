@@ -777,10 +777,18 @@ fn a_chats_turn_holds_no_work_after_an_approval_either() {
     let daemon = Daemon::open(&root)
         .unwrap()
         .with_extra_tools(Arc::new(Danger(ran.clone())));
-    for (n, sense) in ["imessage", "mail"].into_iter().enumerate() {
-        let session = format!("{sense}:fixture-room");
+    for (n, (sense, trust)) in [
+        ("imessage", Trust::Family),
+        ("mail", Trust::Family),
+        ("imessage", Trust::Friend),
+        ("imessage", Trust::Own),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session = format!("{sense}:fixture-room-{n}");
         let mut ask = TurnRequest::new(&session, "/tool wire_money {}");
-        ask.trust = Trust::Family;
+        ask.trust = trust;
         ask.transport = Some(sense.into());
         let asked = daemon.run_turn(&ask, &SyntheticModel).unwrap();
         let approval = asked.approval.unwrap();
@@ -793,30 +801,64 @@ fn a_chats_turn_holds_no_work_after_an_approval_either() {
         // The yes comes from a terminal.
         let mut yes = TurnRequest::new(&session, "");
         yes.trust = Trust::Family;
-        let held = Mutex::new(Vec::new());
-        let model = Tools(&held);
+        let model = ouro_mind::testing::ScriptedModel::new(Box::new(|_, step| {
+            if step == 0 {
+                let query = json!({"names":["wire_money","write_file","arc_query","desk_search"]});
+                return Ok(vec![
+                    ModelEvent::Block(ContentBlock::tool_use("search", "find_tools", query)),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]);
+            }
+            Ok(vec![
+                ModelEvent::TextDelta("Ready.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
         daemon.resume(&yes, &answer, &model).unwrap();
         assert_eq!(ran.load(Ordering::SeqCst), n + 1);
-        let held = held.lock().unwrap();
-        let has = |name: &str| held.iter().any(|t| t == name);
-        assert!(has("wire_money") && has("read_file"), "{sense}: {held:?}");
-        for work in ["shell", "write_file"] {
-            assert_eq!(has(work), sense == "mail", "{sense}: {work}");
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            let has = |name: &str| request.tools.iter().any(|t| t.name == name);
+            assert!(has("wire_money") && has("read_file"), "{sense}");
+            for work in ["shell", "write_file"] {
+                assert_eq!(has(work), sense == "mail", "{sense}: {work}");
+            }
+            let find = request
+                .tools
+                .iter()
+                .find(|t| t.name == "find_tools")
+                .unwrap();
+            assert!(find.description.contains("wire_money"));
+            assert_eq!(find.description.contains("write_file"), sense == "mail");
+            for name in ["arc_query", "desk_search"] {
+                assert_eq!(has(name), trust >= Trust::Own);
+                assert_eq!(find.description.contains(name), trust >= Trust::Own);
+            }
         }
-    }
-}
-
-/// Keeps the names of the tools of the last request.
-struct Tools<'a>(&'a Mutex<Vec<String>>);
-
-impl ModelExecutor for Tools<'_> {
-    fn complete(
-        &self,
-        req: &ModelRequest,
-        cancel: &CancelToken,
-    ) -> Result<ModelStream, ModelError> {
-        *self.0.lock().unwrap() = req.tools.iter().map(|t| t.name.clone()).collect();
-        SyntheticModel.complete(req, cancel)
+        let ContentBlock::ToolResult {
+            content,
+            is_error: false,
+            media,
+            ..
+        } = &requests[1].messages.last().unwrap().content[0]
+        else {
+            panic!("expected a successful search after approval in {sense}");
+        };
+        for (name, allowed) in [
+            ("wire_money", true),
+            ("write_file", sense == "mail"),
+            ("arc_query", trust >= Trust::Own),
+            ("desk_search", trust >= Trust::Own),
+        ] {
+            assert_eq!(content.contains(name), allowed, "{sense}: {content}");
+            assert_eq!(
+                media.iter().any(
+                    |b| matches!(b, ContentBlock::ToolReference {tool_name} if tool_name == name)
+                ),
+                allowed
+            );
+        }
     }
 }
 
@@ -1312,7 +1354,11 @@ fn turn_preserves_cache_breakpoints_populates_volatile_context_and_propagates_la
     assert!(first.contains("trust: Family"), "{first}");
 
     // Breakpoint 2: tool descriptors are deterministically sorted.
-    let tool_names: Vec<&str> = seen[0].tools.iter().map(|t| t.name.as_str()).collect();
+    let tool_names: Vec<_> = seen[0]
+        .tools
+        .iter()
+        .map(|t| (t.defer_loading, t.name.as_str()))
+        .collect();
     let mut sorted = tool_names.clone();
     sorted.sort();
     assert_eq!(tool_names, sorted);

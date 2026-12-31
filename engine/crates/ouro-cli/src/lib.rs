@@ -731,7 +731,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "ax usage",
         aliases: &[],
-        summary: "Show how this agent used each of its surfaces (tools, MCP tools, CLI commands, skills, prompt sections): calls, errors, retries, abandonments and time to success, least-used first; and how long its steps take",
+        summary: "Show tool searches and what the agent used afterward, plus calls, errors, retries, abandonments and time to success for tools, commands, skills and prompt sections, least-used first; and how long its steps take",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -1012,7 +1012,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "memory search",
         aliases: &[],
-        summary: "Search what the agent remembers by its words, as its recall_memory tool does before a model reads the closest: every word newest first, then warnings and close matches, cited, secrets redacted",
+        summary: "Search what the agent remembers by its words, as its look_up tool does before a model reads the closest: every word newest first, then warnings and close matches, cited, secrets redacted",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -6146,15 +6146,19 @@ fn execute_for_bundle(
                         valid: vec!["7".into(), "30".into(), "90".into()],
                     })?,
             };
-            let mut declared: Vec<Surface> = daemon
-                .tool_descriptors()
-                .unwrap_or_default()
+            let tools = daemon.tool_descriptors().unwrap_or_default();
+            let search = ouro_core::available_tool_name("find_tools", &tools);
+            let mut declared: Vec<Surface> = tools
                 .into_iter()
                 .map(|d| Surface {
                     kind: "tool".into(),
                     name: d.name,
                 })
                 .collect();
+            declared.push(Surface {
+                kind: "tool".into(),
+                name: search,
+            });
             declared.extend(COMMANDS.iter().map(|c| Surface {
                 kind: "cli".into(),
                 name: c.name.into(),
@@ -6209,8 +6213,10 @@ fn execute_for_bundle(
                 Ok((surfaces, since, dropped, (steps, steps_since))) => {
                     let unused = surfaces.iter().filter(|u| u.calls == 0).count();
                     let failing = surfaces.iter().filter(|u| u.errors > 0).count();
+                    let searches: u64 = surfaces.iter().map(|u| u.searches).sum();
+                    let uses: u64 = surfaces.iter().map(|u| u.after_search).sum();
                     let mut text = format!(
-                        "ax usage {agent}: {} surface(s) over {days} day(s), counted since {}; {unused} unused, {failing} with errors",
+                        "ax usage {agent}: {} surface(s) over {days} day(s), counted since {}; {unused} unused, {failing} with errors; searches: {searches}, tools used after search: {uses}",
                         surfaces.len(),
                         since.as_deref().unwrap_or("never")
                     );
@@ -6265,6 +6271,8 @@ fn execute_for_bundle(
                         "step_times_note": STEP_TIMES_NOTE,
                         "surfaces": surfaces,
                         "dropped_model_requests": dropped,
+                        "searches": searches,
+                        "uses_after_search": uses,
                     }));
                     ExecResult::Outcome {
                         outcome: Box::new(out),

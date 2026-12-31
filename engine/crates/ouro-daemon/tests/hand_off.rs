@@ -2479,12 +2479,18 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
             let (tools, told) = holds(sense, trust);
             assert!(told, "{sense}");
             assert_eq!(tools, everywhere, "{sense}");
+            for name in ["look_up", "track_promise"] {
+                assert_eq!(
+                    tools.iter().any(|t| t == name),
+                    trust == Trust::Family,
+                    "{sense} {trust:?}: {name}"
+                );
+            }
             for name in [
                 "hand_off",
                 "cancel_scheduled_task",
                 "send_message",
                 "rest",
-                "track_promise",
                 "schedule_task",
                 "read_file",
                 "grep",
