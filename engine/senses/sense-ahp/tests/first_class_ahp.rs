@@ -113,10 +113,19 @@ impl Ws {
 }
 
 fn start(state_file: Option<&Path>) -> (AhpSense, MockHost, MockConnector) {
-    let (host, connector) = MockHost::new("ahp-token", Limits::default(), true);
+    start_with_timeout(state_file, true, Duration::from_secs(15))
+}
+
+fn start_with_timeout(
+    state_file: Option<&Path>,
+    auto_ack: bool,
+    delivery_timeout: Duration,
+) -> (AhpSense, MockHost, MockConnector) {
+    let (host, connector) = MockHost::new("ahp-token", Limits::default(), auto_ack);
     let shared = connector.share();
     let mut cfg = AhpSenseConfig::new("ahp-token", "127.0.0.1:0".parse().unwrap());
     cfg.heartbeat_override = Some(Duration::from_millis(50));
+    cfg.delivery_timeout = delivery_timeout;
     cfg.hub.state_file = state_file.map(Path::to_path_buf);
     let sense = AhpSense::start(cfg, Arc::new(connector), Arc::new(NullSink)).unwrap();
     assert!(sense.client().wait_connected(T));
@@ -268,7 +277,7 @@ fn streamed_text_arrives_as_parts_clients_render() {
     next_inbound(&host);
     sense
         .hub()
-        .delivery_failed(PRIMARY_CHAT, "t2", "synthetic failure");
+        .delivery_failed(PRIMARY_CHAT, "t2", None, "synthetic failure");
     let err = a.action("chat/error");
     assert_eq!(
         err["action"]["part"]["error"]["message"],
@@ -387,6 +396,113 @@ fn an_approval_card_is_answered_from_the_app_even_after_a_reconnect() {
     let denied = &snap["snapshot"]["state"]["turns"][1]["responseParts"][0];
     assert_known_part(denied);
     assert_eq!(denied["toolCall"]["status"], "cancelled");
+    sense.shutdown();
+}
+
+#[test]
+fn an_approval_answer_waits_for_the_host_to_return() {
+    let (sense, host, connector) = start_with_timeout(None, true, Duration::from_millis(50));
+    let addr = sense.local_addr();
+    let mut app = Ws::client(addr, "app");
+    app.dispatch(1, prompt("t1", "Deploy the demo"));
+    next_inbound(&host);
+    host_push(
+        &host,
+        1,
+        approval_card(
+            "ck1",
+            json!([
+                {"id": "approve", "label": "Approve", "style": "primary", "approval_digest": "digest-ck1"},
+                {"id": "deny", "label": "Deny", "style": "destructive", "approval_digest": "digest-ck1"}
+            ]),
+        ),
+    );
+    let ready = app.action("chat/toolCallReady")["action"].clone();
+
+    MockHost::refuse_next(&connector, 3);
+    host.drop_connection();
+    let deadline = Instant::now() + T;
+    while sense.client().wait_connected(Duration::ZERO) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!sense.client().wait_connected(Duration::ZERO));
+    let response = app.dispatch(
+        2,
+        json!({"type": "chat/toolCallConfirmed", "turnId": ready["turnId"],
+            "toolCallId": ready["toolCallId"], "approved": true, "selectedOptionId": "approve"}),
+    );
+    assert!(response.get("error").is_none(), "{response}");
+    let state = app.ok("subscribe", json!({"channel": PRIMARY_CHAT}))["snapshot"]["state"].clone();
+    let call = state["activeTurn"]["responseParts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["toolCall"]["toolCallId"] == ready["toolCallId"])
+        .unwrap();
+    assert_eq!(
+        call["toolCall"]["status"], "pending-confirmation",
+        "the app must not show an approval as given before the host accepts it"
+    );
+
+    assert!(
+        sense.client().wait_connected(T),
+        "the host should return after the temporary connection failures"
+    );
+    let Some(Frame::Request { params, .. }) = host.recv_method(method::INBOUND, T) else {
+        panic!("the approval answer must still reach the host after it returns")
+    };
+    let answer: InboundParams = serde_json::from_value(params).unwrap();
+    assert!(matches!(
+        answer.content_blocks.as_slice(),
+        [ContentBlock::ApprovalAnswer { request_id, digest, decision: Decision::Granted }]
+            if request_id == ready["toolCallId"].as_str().unwrap()
+                && digest == "digest-ck1"
+    ));
+    sense.shutdown();
+}
+
+#[test]
+fn a_refused_approval_answer_stays_pending_in_the_app() {
+    let (sense, host, _) = start(None);
+    let mut app = Ws::client(sense.local_addr(), "app");
+    app.dispatch(1, prompt("t1", "Deploy the demo"));
+    next_inbound(&host);
+    host_push(
+        &host,
+        1,
+        approval_card(
+            "ck1",
+            json!([
+                {"id": "approve", "label": "Approve", "style": "primary", "approval_digest": "digest-ck1"},
+                {"id": "deny", "label": "Deny", "style": "destructive", "approval_digest": "digest-ck1"}
+            ]),
+        ),
+    );
+    let ready = app.action("chat/toolCallReady")["action"].clone();
+    host.accepts
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let response = app.dispatch(
+        2,
+        json!({"type": "chat/toolCallConfirmed", "turnId": ready["turnId"],
+            "toolCallId": ready["toolCallId"], "approved": true, "selectedOptionId": "approve"}),
+    );
+    assert!(response.get("error").is_none(), "{response}");
+    let notification = app.action("chat/responsePart")["action"]["part"].clone();
+    assert_eq!(notification["kind"], "systemNotification");
+    assert!(
+        notification["content"]
+            .as_str()
+            .unwrap()
+            .contains("still pending")
+    );
+    let state = app.ok("subscribe", json!({"channel": PRIMARY_CHAT}))["snapshot"]["state"].clone();
+    let call = state["activeTurn"]["responseParts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["toolCall"]["toolCallId"] == ready["toolCallId"])
+        .unwrap();
+    assert_eq!(call["toolCall"]["status"], "pending-confirmation");
     sense.shutdown();
 }
 

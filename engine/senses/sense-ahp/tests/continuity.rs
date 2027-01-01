@@ -89,14 +89,26 @@ impl Ws {
 }
 
 fn start(host_token: &str, state_file: Option<&Path>) -> (AhpSense, MockHost) {
-    let (host, connector) = MockHost::new(host_token, Limits::default(), true);
+    let (sense, host, _) = start_with(host_token, state_file, true, Duration::from_secs(15));
+    (sense, host)
+}
+
+fn start_with(
+    host_token: &str,
+    state_file: Option<&Path>,
+    auto_ack: bool,
+    delivery_timeout: Duration,
+) -> (AhpSense, MockHost, ouro_sense_sdk::testing::MockConnector) {
+    let (host, connector) = MockHost::new(host_token, Limits::default(), auto_ack);
     let mut cfg = AhpSenseConfig::new(host_token, "127.0.0.1:0".parse().unwrap());
     cfg.hub.working_directories = vec!["/work/demo".into()];
     cfg.hub.state_file = state_file.map(Path::to_path_buf);
+    cfg.delivery_timeout = delivery_timeout;
     cfg.heartbeat_override = Some(Duration::from_millis(50));
+    let shared = connector.share();
     let sense = AhpSense::start(cfg, Arc::new(connector), Arc::new(NullSink)).unwrap();
     assert!(sense.client().wait_connected(T));
-    (sense, host)
+    (sense, host, shared)
 }
 
 fn turn(id: &str, text: &str) -> Value {
@@ -109,6 +121,13 @@ fn next_inbound(host: &MockHost) -> InboundParams {
         panic!("expected sense.inbound")
     };
     serde_json::from_value(params).unwrap()
+}
+
+fn next_inbound_request(host: &MockHost) -> (u64, InboundParams) {
+    let Some(Frame::Request { id, params, .. }) = host.recv_method(method::INBOUND, T) else {
+        panic!("expected sense.inbound")
+    };
+    (id, serde_json::from_value(params).unwrap())
 }
 
 /// Sends an outbound frame as the host and waits for the plugin's successful answer.
@@ -241,6 +260,138 @@ fn a_restart_keeps_every_session_and_chat_bound_to_its_conversation() {
             .unwrap()
             .len(),
         2
+    );
+    sense.shutdown();
+}
+
+#[test]
+fn a_queued_message_survives_a_restart_and_reaches_the_host_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state/ahp.json");
+    let (sense, host) = start("tok-1", Some(&state));
+    let chat = sense.hub().primary_chat_uri().to_string();
+    let mut app = Ws::connect(&sense, "client-a");
+    app.chat_snapshot(&chat);
+
+    app.dispatch(&chat, 1, turn("running", "Keep working"));
+    assert_eq!(
+        next_inbound(&host).idempotency_key,
+        format!("ahp:{chat}:running")
+    );
+    app.dispatch(
+        &chat,
+        2,
+        json!({"type": "chat/pendingMessageSet", "kind": "queued", "id": "queued-1",
+            "message": {"text": "keep this for later", "origin": {"kind": "user"}}}),
+    );
+
+    sense.shutdown();
+    drop(app);
+    drop(host);
+
+    let (sense, host) = start("tok-2", Some(&state));
+    let inbound = next_inbound(&host);
+    assert_eq!(
+        inbound.idempotency_key,
+        format!("ahp:{chat}:pending:queued-1")
+    );
+    assert_eq!(
+        inbound.content_blocks[0],
+        ouro_sense_sdk::ContentBlock::Text {
+            text: "keep this for later".into()
+        }
+    );
+    assert!(
+        host.recv_method(method::INBOUND, Duration::from_millis(100))
+            .is_none(),
+        "the same pending message must not be delivered twice"
+    );
+    sense.shutdown();
+}
+
+#[test]
+fn a_pending_message_inflight_at_restart_is_retried_with_its_original_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state/ahp.json");
+    let (sense, host, _) = start_with("tok-1", Some(&state), false, T);
+    let chat = sense.hub().primary_chat_uri().to_string();
+    let mut app = Ws::connect(&sense, "client-a");
+    app.chat_snapshot(&chat);
+    app.dispatch(
+        &chat,
+        1,
+        json!({"type": "chat/pendingMessageSet", "kind": "queued", "id": "queued-inflight",
+            "message": {"text": "finish after restart", "origin": {"kind": "user"}}}),
+    );
+    let (_, first) = next_inbound_request(&host);
+    let key = first.idempotency_key;
+
+    sense.shutdown();
+    drop(app);
+    drop(host);
+
+    let (sense, host) = start("tok-2", Some(&state));
+    let retried = next_inbound(&host);
+    assert_eq!(retried.idempotency_key, key);
+    assert_eq!(
+        retried.content_blocks[0],
+        ouro_sense_sdk::ContentBlock::Text {
+            text: "finish after restart".into()
+        }
+    );
+    assert!(
+        host.recv_method(method::INBOUND, Duration::from_millis(100))
+            .is_none(),
+        "the retried pending message must be delivered only once"
+    );
+    sense.shutdown();
+}
+
+#[test]
+fn a_steering_message_survives_a_restart_and_reaches_the_host_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state/ahp.json");
+    let (sense, host, _) = start_with("tok-1", Some(&state), false, Duration::from_secs(15));
+    let chat = sense.hub().primary_chat_uri().to_string();
+    let mut app = Ws::connect(&sense, "client-a");
+    app.chat_snapshot(&chat);
+
+    app.dispatch(&chat, 1, turn("running", "Keep working"));
+    let (id, inbound) = next_inbound_request(&host);
+    assert_eq!(inbound.idempotency_key, format!("ahp:{chat}:running"));
+    assert!(host.answer(id, &json!({"accepted": true, "duplicate": false, "seq": 1})));
+    app.dispatch(
+        &chat,
+        2,
+        json!({"type": "chat/pendingMessageSet", "kind": "steering", "id": "steer-1",
+            "message": {"text": "keep this too", "origin": {"kind": "user"}}}),
+    );
+    let (_, inbound) = next_inbound_request(&host);
+    assert_eq!(
+        inbound.idempotency_key,
+        format!("ahp:{chat}:pending:steer-1")
+    );
+
+    sense.shutdown();
+    drop(app);
+    drop(host);
+
+    let (sense, host) = start("tok-2", Some(&state));
+    let inbound = next_inbound(&host);
+    assert_eq!(
+        inbound.idempotency_key,
+        format!("ahp:{chat}:pending:steer-1")
+    );
+    assert_eq!(
+        inbound.content_blocks[0],
+        ouro_sense_sdk::ContentBlock::Text {
+            text: "keep this too".into()
+        }
+    );
+    assert!(
+        host.recv_method(method::INBOUND, Duration::from_millis(100))
+            .is_none(),
+        "the same steering message must not be delivered twice"
     );
     sense.shutdown();
 }
