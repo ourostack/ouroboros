@@ -1222,7 +1222,9 @@ pub struct ChildIdentity {
 
 pub fn child_identity(child: &Child) -> std::io::Result<ChildIdentity> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    return crate::process_tree::child_identity(child).map(|inner| ChildIdentity { inner });
+    {
+        crate::process_tree::child_identity(child).map(|inner| ChildIdentity { inner })
+    }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = child;
@@ -1241,7 +1243,6 @@ pub fn stop_process_group(child: &mut Child, _identity: &ChildIdentity) {
             let _ = child.kill();
         }
         let _ = child.wait();
-        return;
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -1253,9 +1254,13 @@ pub fn stop_process_group(child: &mut Child, _identity: &ChildIdentity) {
 
 pub fn peek_child(child: &mut Child) -> std::io::Result<Option<std::process::ExitStatus>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    return crate::process_tree::try_wait(child);
+    {
+        crate::process_tree::try_wait(child)
+    }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    child.try_wait()
+    {
+        child.try_wait()
+    }
 }
 
 #[cfg(unix)]
@@ -1273,7 +1278,6 @@ pub fn kill_group(pid: u32) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let _ = crate::process_tree::Workers::stop(pid).finish_tree();
-        return;
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
