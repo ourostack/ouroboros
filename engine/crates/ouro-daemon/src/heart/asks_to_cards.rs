@@ -29,9 +29,10 @@ const HEADER: &str = "| Step | Depends on | Repo | State | Evidence |\n|---|---|
 /// Desk's row names go up to this.
 const NAME_CHARS: usize = 40;
 
-/// The files an unfinished try was writing: each one's desk, its path there and the text's hash. One
-/// that says anything else by now is its author's to commit.
-type Written = BTreeSet<(PathBuf, PathBuf, String)>;
+/// The files an unfinished try was writing: each one's desk, its path there, the text's hash and the
+/// path it was moved from, if it was. One that says anything else by now is its author's to commit,
+/// old place and new.
+type Written = BTreeSet<(PathBuf, PathBuf, String, Option<PathBuf>)>;
 
 impl Daemon {
     /// Moves what older versions kept as promises to where it is read now, and says how many
@@ -97,10 +98,13 @@ fn run(
         None => place(arc, bundle, redactor, now_ms, &mut written)?,
     };
     let mut by_desk: BTreeMap<&Path, BTreeSet<&Path>> = BTreeMap::new();
-    for (desk, path, was) in &written {
-        let text = std::fs::read_to_string(desk.join(path)).unwrap_or_default();
-        if hash(&text) == *was {
-            by_desk.entry(desk).or_default().insert(path);
+    for (desk, path, was, from) in &written {
+        let file = desk.join(path);
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        if file.exists() && hash(&text) == *was {
+            let paths = by_desk.entry(desk).or_default();
+            paths.insert(path);
+            paths.extend(from.as_deref());
         }
     }
     let commits = by_desk.into_iter();
@@ -183,7 +187,10 @@ fn place(
             "done" if ask.open => false,
             _ => !ask.to_do() || !card.archived || (ask.untold && live_file(card).is_some()),
         };
-        if let Some(card) = kept.iter().chain(named).find(takes) {
+        // The one that got the step to tell them has the ask, whatever became of it since.
+        let got = |card: &&&Card| ask.untold && !ask.to_tell(&card.text);
+        let got = named.iter().find(got).copied();
+        if let Some(card) = got.or_else(|| kept.iter().chain(named).find(takes)) {
             if has_id(&card.text, &record.id) {
                 ask.leave_out_what_is_on(&card.text);
             }
@@ -191,7 +198,7 @@ fn place(
                 .entry(card.file.clone())
                 .or_insert_with(|| (card.text.clone(), card.text.clone()));
             page.1 = ask.onto(&page.1);
-            if ask.untold {
+            if ask.to_tell(&card.text) {
                 page.1 = reopened(&page.1);
                 if let Some(live) = live_file(card).filter(|_| card.archived) {
                     back.insert(card.file.clone(), live);
@@ -238,7 +245,7 @@ fn place(
                 })
         {
             let Some(live) = back.get(file) else {
-                written.insert((desk.clone(), path.to_path_buf(), hash(after)));
+                written.insert((desk.clone(), path.to_path_buf(), hash(after), None));
                 continue;
             };
             if let Ok(Some(edits)) = &edits[&desk] {
@@ -300,8 +307,7 @@ fn moved(
             true => after.to_string(),
             false => std::fs::read_to_string(desk.join(old)).unwrap_or_default(),
         };
-        written.insert((desk.into(), to.join(name), hash(&text)));
-        written.insert((desk.into(), old.into(), hash("")));
+        written.insert((desk.into(), to.join(name), hash(&text), Some(old.into())));
     }
     Ok(written)
 }
@@ -541,6 +547,12 @@ impl Ask {
         self.open || self.untold
     }
 
+    /// Whether `card` has yet to get the step to tell them. One that got it may be told by now.
+    fn to_tell(&self, card: &str) -> bool {
+        let mut parts = self.parts.iter().filter(|part| part.row == TELL);
+        parts.any(|part| !has_id(card, &self.id) || !part.is_on(card))
+    }
+
     /// Whether `card` has its words, every part, what came of it and that it is over.
     fn is_on(&self, card: &str) -> bool {
         let mut came = self.more.iter().filter(|(label, _)| *label == CAME_OF_IT);
@@ -602,7 +614,8 @@ impl Ask {
         let end = line_end(card);
         // Asks on one card share the step to tell them, so one told earlier is to do again.
         let told = format!("| {TELL} |");
-        let told = |l: &&str| self.untold && l.starts_with(&told);
+        let again = self.to_tell(card);
+        let told = |l: &&str| again && l.starts_with(&told);
         let card: String = card.split_inclusive('\n').filter(|l| !told(l)).collect();
         let card = with_rows(&card, &self.parts);
         let added = format!("\n\n## Asked earlier: {}\n\n{}", self.title, self.telling());
@@ -809,9 +822,18 @@ fn commit(desk: &Path, paths: &BTreeSet<&Path>, agent: &str) -> Result<(), Strin
         return Ok(());
     }
     // They go in on stdin, since hundreds don't fit on a command line on Windows.
-    let changed = changed.join("\0");
     let listed = ["--pathspec-from-file=-", "--pathspec-file-nul"];
-    git(desk, &[&["add"], &listed[..]].concat(), Some(&changed))?;
+    // Git refuses to add one that is gone once it has been told so, and commits it all the same.
+    let there = changed.iter().filter(|path| desk.join(path).exists());
+    let there: Vec<&str> = there.map(String::as_str).collect();
+    if !there.is_empty() {
+        git(
+            desk,
+            &[&["add"], &listed[..]].concat(),
+            Some(&there.join("\0")),
+        )?;
+    }
+    let changed = changed.join("\0");
     let name = format!("user.name={agent}");
     let email = address(|args| git(desk, args, None), agent, "HEAD");
     let email = format!("user.email={email}");
@@ -1424,5 +1446,81 @@ mod tests {
         put(&file, &card.replace("status: processing", "status: done"));
         keep(&agent.arc, json!({})).unwrap();
         assert_eq!(agent.run(), Ok(Some(0)));
+    }
+
+    /// A card in the archive that Git has, and an ask it kept that nobody was told about.
+    fn with_an_archived_card(id: &str) -> Agent {
+        let agent = Agent::with_desk(true);
+        let old = agent.desk().join("trips/_archive/old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("task.md"), DONE).unwrap();
+        agent.git(&["add", "."]);
+        agent.git(&["commit", "-qm", "cards"]);
+        let mut ask = untold_ask(json!([]));
+        ask["keptBy"] = "trips/old".into();
+        agent.ask(id, ask);
+        agent
+    }
+
+    #[test]
+    fn a_card_brought_back_is_committed_whole_or_left_whole() {
+        let id = "1764579600001-aa";
+        let agent = with_an_archived_card(id);
+        let lock = agent.desk().join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        assert!(agent.run().is_err());
+        std::fs::remove_file(&lock).unwrap();
+        // The first try got as far as staging what it moved.
+        agent.git(&["add", "-A"]);
+        assert_eq!(agent.run(), Ok(Some(1)));
+        assert_eq!(agent.git(&["status", "--porcelain"]), "");
+
+        // One that changed before its commit is left to who changed it, old place and new.
+        let agent = with_an_archived_card(id);
+        let lock = agent.desk().join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        assert!(agent.run().is_err());
+        std::fs::remove_file(&lock).unwrap();
+        let (file, card) = agent.card(id);
+        std::fs::write(agent.desk().join(&file), card + "\nTold her.\n").unwrap();
+        assert_eq!(agent.run(), Ok(Some(1)));
+        assert_eq!(
+            agent.git(&["status", "--porcelain", "-uall"]),
+            " D trips/_archive/old/task.md\n?? trips/old/task.md\n"
+        );
+    }
+
+    #[test]
+    fn a_tidied_card_keeps_its_step_to_tell_them_and_stays_finished_once_told() {
+        let id = "1764579600001-aa";
+        let agent = with_an_archived_card(id);
+        assert_eq!(agent.run(), Ok(Some(1)));
+        let (file, card) = agent.card(id);
+        let lines = card.split_inclusive('\n');
+        let tidied: String = lines.filter(|l| !l.contains(CAME_OF_IT)).collect();
+        assert_ne!(tidied, card);
+        let again = |at: &str, text: &str| {
+            let to = agent.desk().join(at);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(to, text).unwrap();
+            // Another machine has its own receipt.
+            keep(&agent.arc, json!({})).unwrap();
+            agent.run().unwrap();
+            agent.card(id)
+        };
+        tell_row(&again(&file, &tidied).1);
+
+        let told = tidied.replace("| pending |", "| delivered |");
+        let told = told.replace("status: processing", "status: done");
+        let stays = |(at, card): (String, String), file: &str| {
+            assert_eq!(at, file);
+            assert!(card.contains("\nstatus: done\n"), "{card}");
+            assert!(card.contains("| tell-the-person | — | — | delivered |"));
+        };
+        stays(again(&file, &told), &file);
+        // In the archive again, with something else in its old place.
+        std::fs::write(agent.desk().join(&file), "---\ntitle: New\n---\n").unwrap();
+        let archived = "trips/_archive/old/task.md";
+        stays(again(archived, &told), archived);
     }
 }
