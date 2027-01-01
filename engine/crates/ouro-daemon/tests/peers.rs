@@ -1793,9 +1793,9 @@ fn doctor_places_a_peer_by_its_card_not_its_url() {
     let card = |did: &str, machine: &str| {
         serve_once(json!({"did": did, "metadata": {"ouro": {"machineId": machine}}}))
     };
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let gone = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let gone = format!("http://{}", near.local_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
     let daemon = a2a_daemon(
         dir.path(),

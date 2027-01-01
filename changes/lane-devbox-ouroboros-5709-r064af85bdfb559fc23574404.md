@@ -1,0 +1,1 @@
+- Make mail's panic test use a socket with no peer, matching the CLI, and keep all six unreachable-service test ports reserved instead of depending on inherited pipe ends or reusable ports.
