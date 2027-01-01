@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Takes its first order and exits before answering.
@@ -1311,8 +1312,12 @@ fn a_chat_is_told_what_its_sub_agent_got_until_that_reports() {
     }
 }
 
-/// Calls the tool its message names, and replies with that tool's whole result.
-struct Echoes;
+/// Calls the tool its message names, and replies with that tool's whole result, or while it `fails`
+/// not at all.
+#[derive(Default)]
+struct Echoes {
+    fails: AtomicBool,
+}
 
 impl ModelExecutor for Echoes {
     fn complete(
@@ -1328,6 +1333,9 @@ impl ModelExecutor for Echoes {
         let Some(result) = result else {
             return SyntheticModel.complete(request, cancel);
         };
+        if self.fails.load(Ordering::SeqCst) {
+            return Err(ModelError::Unavailable("the model is gone".into()));
+        }
         let said = [
             Ok(ModelEvent::TextDelta(result)),
             Ok(ModelEvent::Stop(StopReason::EndTurn)),
@@ -1340,16 +1348,22 @@ impl ModelExecutor for Echoes {
 /// order itself.
 #[test]
 fn a_chat_is_told_what_a_sub_agent_ordered_unless_it_read_the_result() {
-    for reads in [false, true] {
+    for (reads, fails) in [(false, false), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let daemon = Daemon::open(shop_agent(dir.path())).unwrap();
-        let model: Arc<dyn ModelExecutor> = Arc::new(Echoes);
+        let echoes = Arc::new(Echoes::default());
+        let model: Arc<dyn ModelExecutor> = Arc::clone(&echoes) as _;
         let turn = |key: &str, tool: &str, input: Value| {
             let mut req = TurnRequest::new("cli:shop", &format!("/tool {tool} {input}"));
             req.trust = Trust::Family;
             req.inbound_key = Some(key.into());
             req.answers = vec![key.into()];
-            let report = daemon.run_turn_arc(&req, Arc::clone(&model)).unwrap();
+            let report = daemon.run_turn_arc(&req, Arc::clone(&model));
+            if echoes.fails.load(Ordering::SeqCst) {
+                report.unwrap_err();
+                return String::new();
+            }
+            let report = report.unwrap();
             assert_eq!(report.status, "completed", "{report:?}");
             report.text
         };
@@ -1371,11 +1385,14 @@ fn a_chat_is_told_what_a_sub_agent_ordered_unless_it_read_the_result() {
         }
         assert_eq!(orders(dir.path()).len(), 1);
         if reads {
+            // A turn that fails has told nobody what it read.
+            echoes.fails.store(fails, Ordering::SeqCst);
             let result = turn("m2", "subagent_wait", json!({"id": id}));
-            assert!(result.contains("ordered #1"), "{result}");
+            assert!(fails || result.contains("ordered #1"), "{result}");
+            echoes.fails.store(false, Ordering::SeqCst);
         }
         let said = turn("m3", order, json!({"item": "lamp"}));
-        if reads {
+        if reads && !fails {
             assert_eq!(said, "ordered #2");
         } else {
             assert!(said.contains("was answered since"), "{said}");
@@ -1622,6 +1639,24 @@ fn a_guest_in_a_group_is_not_shown_the_details_of_what_somebody_else_ordered() {
     }
 }
 
+/// No turn will answer that message again, so nobody else would strike it off.
+#[test]
+fn what_a_sub_agent_got_after_its_turn_replied_is_told_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let main = on(Answering::new("m1"));
+    main.message().unwrap().starts("s/sub-1");
+    completes(&shop, main.clone());
+    orders_in(&shop, &main, "s/sub-1", "k1", "lamp");
+    let next = on(Answering::new("m2"));
+    let out = orders_in(&shop, &next, "s", "k2", "lamp");
+    says(&out, true, &["was answered since", "order #1"]);
+    completes(&shop, next);
+    let afresh = on(Answering::afresh("m3", "f3".into()));
+    let made = orders_in(&shop, &afresh, "s", "k3", "lamp");
+    says(&made, false, &["ordered #2"]);
+}
+
 /// A guest's turn in the group `cli:group`. `others` wrote some of the messages it answers.
 fn in_group(answering: Answering, who: &str, others: &[&str]) -> CancelToken {
     let mut askers: Vec<String> = others.iter().map(|other| (*other).into()).collect();
@@ -1667,6 +1702,22 @@ fn whoever_asked_learns_of_their_order_whoever_heard_of_it_first() {
         let made = group_orders(&shop, &nora, "k4", lamp());
         says(&made, false, &["ordered #2"]);
     }
+}
+
+/// What it writes goes to the others too.
+#[test]
+fn a_turn_that_answers_others_too_is_not_shown_what_one_of_them_ordered() {
+    let m2 = ["m2".to_string()];
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let lamp = || json!({"item": "lamp"});
+    let first = in_group(Answering::new("m1"), "nora", &[]);
+    group_orders(&shop, &first, "k1", lamp());
+    drop(first);
+    let both = in_group(Answering::new("m3").along_with(&m2), "nora", &["bob"]);
+    let shown = group_orders(&shop, &both, "k2", lamp());
+    says(&shown, true, &[HIDDEN]);
+    assert!(!shown.content.contains("order #1"), "{}", shown.content);
 }
 
 #[test]

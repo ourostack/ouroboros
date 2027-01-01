@@ -365,6 +365,9 @@ impl std::fmt::Debug for Unread {
 pub struct Answering {
     who: Answers,
     ending: Ending,
+    /// The reports it read of sub-agents an earlier turn started, each as the session that read it
+    /// and the sub-agent's.
+    read: Mutex<Vec<(String, String)>>,
 }
 
 /// What an [`Answering`] is told apart by, saved with an approval for the turn that goes on.
@@ -441,6 +444,7 @@ impl Answering {
         Self {
             who,
             ending: Ending::default(),
+            read: Mutex::default(),
         }
     }
 
@@ -499,6 +503,21 @@ impl Answering {
     /// The turn completed and is saved, so no other turn will answer the message.
     pub fn finish(&self) {
         self.ending.end(COMPLETED);
+        for (_, sub_agent) in self.read().drain(..) {
+            heard_from(|session| session == sub_agent);
+        }
+    }
+
+    fn read(&self) -> MutexGuard<'_, Vec<(String, String)>> {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `session` read, in this turn, the report of the sub-agent that `other` is or works
+    /// for, which an earlier turn started.
+    pub fn has_read(&self, session: &str, other: &str) -> bool {
+        let read = self.read();
+        read.iter()
+            .any(|(by, of)| by == session && within(other, of))
     }
 
     /// Another attempt has taken the turn's place, though this one may never end.
@@ -544,10 +563,29 @@ fn unheard() -> MutexGuard<'static, Unheard> {
     UNHEARD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The report of the sub-agent with this `id`, the last part of its session, was read by whoever it
-/// works for.
-pub(crate) fn report_read(id: &str) {
+/// `reader`, in the turn on `message`, read the report of the sub-agent with this `id`, the last
+/// part of its session. When an earlier turn started it, that counts once this one is saved: if it
+/// fails instead, nobody in the conversation knows what the sub-agent did.
+pub(crate) fn report_read(id: &str, reader: &str, message: Option<&Answering>) {
     let is_it = |session: &str| session.rsplit('/').next() == Some(id);
+    if let Some(message) = message {
+        let unheard = unheard();
+        let earlier = unheard.iter().filter(|(session, running)| {
+            is_it(session) && running.as_ptr() != Arc::as_ptr(&message.ending.running)
+        });
+        let earlier = earlier.map(|(session, _)| (reader.to_string(), session.clone()));
+        let earlier: Vec<_> = earlier.collect();
+        drop(unheard);
+        if !earlier.is_empty() {
+            message.read().extend(earlier);
+            return;
+        }
+    }
+    heard_from(is_it);
+}
+
+/// Nobody waits any more to hear from the sub-agents whose session `is_it`.
+fn heard_from(is_it: impl Fn(&str) -> bool) {
     let read: Vec<_> = (unheard().extract_if(.., |(session, _)| is_it(session))).collect();
     for (session, running) in read {
         if let Some(running) = running.upgrade() {

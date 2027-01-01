@@ -279,7 +279,8 @@ impl Unanswered {
                 let theirs = |who: &String| self.askers.contains(who);
                 self.asked_in.iter().all(|key| m.is_on(key)) && m.askers().iter().all(theirs)
             }),
-            asker => asker != message.and_then(|m| m.asker()),
+            // A turn that answers others too writes to them as well.
+            asker => asker != message.and_then(|m| m.asked_by()),
         };
         let asked =
             |m: &Arc<Answering>| self.was_for(m) || self.asked_in.iter().any(|key| m.is_on(key));
@@ -302,10 +303,15 @@ impl Unanswered {
         (self.saw.iter()).filter(move |s| *s == session || *s == top(session))
     }
 
-    /// A turn in `session` on `message` reads in its conversation that it was answered. A sub-agent
+    /// A turn in `session` on `message` reads in its conversation, or has read in the report of the
+    /// sub-agent that got the answer, that it was answered. A sub-agent
     /// that placed it or was shown it may have been at work since before that.
     fn is_known_to(&self, session: &str, message: Option<&Arc<Answering>>) -> bool {
         let chat = top(session);
+        let by = self.heard.as_ref().map(|by| &by.session);
+        if message.is_some_and(|m| by.is_some_and(|by| m.has_read(session, by))) {
+            return true;
+        }
         message.is_some_and(|m| !m.is_afresh())
             && self.known.iter().any(|known| known == chat)
             && (session == chat || !self.saw.iter().any(|s| s == session))
@@ -789,7 +795,10 @@ impl Book {
         let _turn = self.turn();
         self.forget_heard();
         if let Some(message) = message.filter(|m| m.ending().awaits(session)) {
-            self.at_work().push((session.into(), message.ending()));
+            let mut at_work = self.at_work();
+            if !at_work.iter().any(|(at, _)| at == session) {
+                at_work.push((session.into(), message.ending()));
+            }
         }
         let (same, mut others): (Vec<_>, Vec<_>) = self
             .all(server, tool)
@@ -1048,6 +1057,8 @@ impl Book {
                 afresh: turn.is_afresh(),
             });
             now.with = turn.also().to_vec();
+            // A sub-agent's turn may have replied before it got this.
+            now.passed = turn.ending().completed();
             self.heard().push(Heard {
                 path: now.path.clone(),
                 session: sent.session.clone(),
