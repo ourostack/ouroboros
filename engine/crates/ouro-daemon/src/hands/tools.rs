@@ -3404,6 +3404,7 @@ pub fn build_base_tools_with_credentials(
     .with_reader(spec.reader);
     let skill_tools = SkillTools::new(spec.skills);
     let cards = cards_of(Arc::clone(&spec.store), spec.bundle_root.to_path_buf());
+    let wakes = crate::heart::hand_off::wakes_of(Arc::clone(&spec.store));
     let store = Arc::clone(&spec.store);
     let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
     let fs = FsTools::new(place.clone());
@@ -3417,7 +3418,8 @@ pub fn build_base_tools_with_credentials(
     .with_overflow_dir(overflow_dir)
     .with_redactor(Arc::clone(&spec.redactor))
     .with_clock(Arc::clone(&spec.clock))
-    .with_cards(cards);
+    .with_cards(cards)
+    .with_wakes(wakes);
     let web = WebTools::new().with_agent_name(&agent_name);
     let mut web_search = WebSearchTools::new()
         .with_agent_name(&agent_name)

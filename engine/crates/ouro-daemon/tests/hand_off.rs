@@ -1227,6 +1227,107 @@ fn a_friends_job_waits_for_its_one_time_task_too() {
     assert!(resumed.is_some(), "it goes on in the job");
 }
 
+/// What each list says that the job's task "Look" wakes, to a turn of the chat with `trust`: the
+/// task list, its whole entry, and the alarms related to one more about the same issue.
+#[cfg(unix)]
+fn said_to_wake(w: &World, trust: Trust) -> [Value; 3] {
+    let list = |input: Value| {
+        let (text, is_error) = w.tool(trust, "list_scheduled_tasks", &input);
+        assert!(!is_error, "{text}");
+        let listed: Value = serde_json::from_str(&text).unwrap();
+        let tasks = listed["scheduled_tasks"].as_array().unwrap();
+        tasks.iter().find(|t| t["title"] == "Look").unwrap().clone()
+    };
+    let brief = list(json!({}));
+    let whole = list(json!({"id": brief["id"]}));
+    let mut said = [brief["wakes"].clone(), whole["wakes"].clone(), Value::Null];
+    if trust >= Trust::Friend {
+        let more = json!({"title": "More", "prompt": "boats/dock#7", "in_minutes": 600});
+        let (text, _) = w.tool(trust, "schedule_task", &more);
+        let set: Value = serde_json::from_str(&text).unwrap();
+        let related = set["related_alarms"].as_array().unwrap();
+        let task = related.iter().find(|t| t["id"] == brief["id"]).unwrap();
+        said[2] = task["wakes"].clone();
+    }
+    said
+}
+
+#[cfg(unix)]
+#[test]
+fn a_task_that_only_wakes_its_job_says_so_in_every_list() {
+    let once = json!({"title": "Look", "prompt": "Fix boats/dock#7.", "in_minutes": 60});
+    let w = world(waiter("schedule_task", once.clone(), "nothing says this"));
+    w.arc().set_machine("mini").unwrap();
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let job = format!("only handed-off job `{id}`, which goes on");
+    for said in said_to_wake(&w, Trust::Family) {
+        assert!(said.as_str().is_some_and(|s| s.contains(&job)), "{said}");
+    }
+    // Another machine has the tasks and no record of the job.
+    w.arc().set_machine("laptop").unwrap();
+    for said in said_to_wake(&w, Trust::Family) {
+        assert!(said.as_str().is_some_and(|s| s.contains(&job)), "{said}");
+    }
+
+    let mut repeats = once.clone();
+    repeats["in_minutes"] = Value::Null;
+    repeats["every_minutes"] = json!(60);
+    let mut reports = once;
+    reports["target_sense"] = json!("teams");
+    reports["target_conversation_id"] = json!("conv-nora");
+    for input in [repeats, reports] {
+        let w = world(waiter("schedule_task", input, "nothing says this"));
+        w.hand_off(&comparison());
+        w.settle();
+        assert_eq!(
+            said_to_wake(&w, Trust::Family),
+            [Value::Null, Value::Null, Value::Null],
+            "it runs a turn of its own"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_task_whose_job_stopped_early_is_not_said_to_wake_it() {
+    let once = json!({"title": "Look", "prompt": "Fix boats/dock#7.", "in_minutes": 600});
+    let w = world(model(move |_, request| {
+        if has_result(request) {
+            return Err(ModelError::Invalid("the tram site is down".into()));
+        }
+        Ok(call("wait", "schedule_task", once.clone()))
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    for _ in 0..5 {
+        w.settle();
+        w.clock.advance(30 * MINUTE);
+    }
+    assert_eq!(w.status(&id), "failed");
+    let none = [Value::Null, Value::Null, Value::Null];
+    assert_eq!(said_to_wake(&w, Trust::Family), none);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_guest_is_told_which_job_a_task_wakes_only_when_it_may_see_the_job() {
+    let once = json!({"title": "Look", "prompt": "Fix boats/dock#7.", "in_minutes": 60});
+    let w = world(waiter("schedule_task", once, "nothing says this"));
+    let (made, is_error) = w.hand_off_as(Trust::Friend, &comparison());
+    assert!(!is_error, "{made}");
+    let made: Value = serde_json::from_str(&made).unwrap();
+    let id = made["handed_off"][0].as_str().unwrap();
+    w.settle();
+    for said in said_to_wake(&w, Trust::Friend) {
+        assert!(said.as_str().is_some_and(|s| s.contains(id)), "{said}");
+    }
+    for said in &said_to_wake(&w, Trust::Acquaintance)[..2] {
+        let said = said.as_str().unwrap();
+        assert!(said.starts_with("only the handed-off job that set it"));
+        assert!(!said.contains("handoff-"), "{said}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_job_with_a_task_that_repeats_is_over_when_its_turn_ends() {

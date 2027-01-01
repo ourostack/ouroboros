@@ -3,7 +3,7 @@
 //! Everyone else's run in `ouro-sandbox`; when the host cannot enforce the profile the tool returns
 //! the typed refusal and runs nothing.
 
-use crate::alarms::Names;
+use crate::alarms::{Names, Wakes};
 use crate::fs::{Access, Place, contain, reach};
 use crate::jobs::{JobError, JobManager, mode};
 use ouro_arc::JobRecord;
@@ -123,6 +123,7 @@ pub struct ShellTools {
     cancel: CancelToken,
     clock: Arc<dyn Clock>,
     is_card: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    wakes: Arc<Wakes>,
 }
 
 impl ShellTools {
@@ -144,6 +145,7 @@ impl ShellTools {
             cancel: CancelToken::new(),
             clock: Arc::new(SystemClock),
             is_card: Arc::new(|_| false),
+            wakes: Arc::new(|_, _| None),
         }
     }
 
@@ -169,6 +171,12 @@ impl ShellTools {
     /// Says which `track/slug`s are cards on the agent's desks, to find other alarms for one.
     pub fn with_cards(mut self, is_card: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> Self {
         self.is_card = is_card;
+        self
+    }
+
+    /// Says which other alarms only wake the job that set them.
+    pub fn with_wakes(mut self, wakes: Arc<Wakes>) -> Self {
+        self.wakes = wakes;
         self
     }
 
@@ -242,6 +250,7 @@ impl ShellTools {
                 &Names {
                     redactor: &self.redactor,
                     is_card: &*self.is_card,
+                    wakes: &*self.wakes,
                 },
                 now_ms,
                 &id,

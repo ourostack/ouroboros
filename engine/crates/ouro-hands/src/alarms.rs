@@ -47,11 +47,15 @@ pub fn made_here(store: &ArcStore, task: &ScheduledTask, ctx: &ToolContext) -> b
         .is_some_and(|by| *by == ctx.session_id || *by == crate::chat_of(Some(store), ctx))
 }
 
-/// Reads which work an alarm is for. Whether a `track/slug` is a card is for the caller to say,
+/// Says whom an alarm wakes, for the turn that asks, when it only wakes the job that set it.
+pub type Wakes = dyn Fn(&ScheduledTask, &ToolContext) -> Option<String> + Send + Sync;
+
+/// Reads which work an alarm is for, and whom it wakes. Whether a `track/slug` is a card is for the caller to say,
 /// because `and/or`, `src/main.rs` and a repository's name look the same.
 pub struct Names<'a> {
     pub redactor: &'a SecretRedactor,
     pub is_card: &'a dyn Fn(&str) -> bool,
+    pub wakes: &'a Wakes,
 }
 
 /// The GitHub items that `gh pr` and `gh issue` commands in `text` name as a number and a `-R`.
@@ -211,6 +215,9 @@ pub fn add_related(
                 entry["target_sense"] = json!(redactor.redact(sense));
                 entry["target_conversation_id"] = json!(redactor.redact(chat));
             }
+            if let Some(whom) = (names.wakes)(&other, ctx) {
+                entry["wakes"] = json!(whom);
+            }
             // The turns another machine ran are recorded there, so a count here would say 0.
             let cost = if elsewhere(other.machine_id.as_deref()) {
                 entry["counts"] = json!("not known here: another of your machines runs it");
@@ -236,7 +243,7 @@ pub fn add_related(
         Ok(others) => {
             reply["related_alarms"] = Value::Array(others);
             reply["related_alarms_note"] = json!(
-                "These other alarms of yours, set earlier for the same card or GitHub item as the new one, are still set. Counts are turns started in the last 24 hours and how many ended in rest. If the new alarm does all that one of them does, cancel that one now: pass its id to cancel_scheduled_task. Keep any that does something else or reports to another chat. list_scheduled_tasks with an id shows a cut prompt whole."
+                "These other alarms of yours, set earlier for the same card or GitHub item as the new one, are still set. Counts are turns started in the last 24 hours and how many ended in rest. If the new alarm does all that one of them does, cancel that one now: pass its id to cancel_scheduled_task. Keep any that does something else, reports to another chat or, by its `wakes`, only wakes another job: that job waits for it. list_scheduled_tasks with an id shows a cut prompt whole."
             );
         }
         Err(_) => {
