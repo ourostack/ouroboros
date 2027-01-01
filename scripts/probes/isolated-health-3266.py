@@ -334,6 +334,9 @@ def main() -> int:
         if not fault.wait_closed(OBSERVE_SECONDS):
             raise RuntimeError("The old control stream did not close after its owned daemon exited.")
         refused.save_turn("refused-fault-before-restart", fault)
+        wait_for("original journal completion after disposable restart", lambda: (
+            rows if (rows := refused.journal("refused-fault")) and rows[0][0] == "completed" else None
+        ))
         calls_before_replay = len(refused.model.requests)
         resumed = refused.turn("refused-fault")
         refused.save_turn("refused-fault-recovered", resumed)
