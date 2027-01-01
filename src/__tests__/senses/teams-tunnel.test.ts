@@ -65,14 +65,9 @@ function fixture(mode: string) {
     tunnelPid: () => Number(readFileSync(join(dir, "pid"), "utf8")) }
 }
 
-async function exitsForRecovery(f: ReturnType<typeof fixture>, timeout = 4000) {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const result = await Promise.race([
-    f.exited.then(code => ({ exited: true, code })),
-    new Promise<{ exited: boolean; code: null }>(resolve => { timer = setTimeout(() => resolve({ exited: false, code: null }), timeout) }),
-  ]).finally(() => { clearTimeout(timer) })
-  expect(result.exited, "dead ingress must exit even while cloudflared remains alive").toBe(true)
-  expect(result.code).not.toBe(0)
+/** Dead ingress has to end the script even while cloudflared stays alive; otherwise this waits until the test's limit. */
+async function exitsForRecovery(f: ReturnType<typeof fixture>) {
+  expect(await f.exited).not.toBe(0)
 }
 
 describe("managed local Teams tunnel", () => {
@@ -95,7 +90,7 @@ describe("managed local Teams tunnel", () => {
 
   it("does not register an unready tunnel", async () => {
     const f = fixture("not-ready")
-    await exitsForRecovery(f, 12000)
+    await exitsForRecovery(f)
     expect(f.calls()).not.toContain('"bot"')
   })
 

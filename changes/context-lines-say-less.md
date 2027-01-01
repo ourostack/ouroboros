@@ -1,0 +1,2 @@
+- An agent's picture of now gives its standing backlog (problem reports, open cards with nothing running, notes waiting in other chats) in one line with the counts and the calls that read them, where it took three.
+- A scheduled task shown as in flight starts at its own title.

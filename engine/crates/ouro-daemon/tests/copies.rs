@@ -5480,6 +5480,34 @@ fn doctor_counts_one_machine_once_whatever_its_copies_are_called() {
     }
 }
 
+/// The updater takes a note that isn't out yet for the sign that a new build writes and reads them.
+#[test]
+fn doctor_finds_this_copys_last_note_also_while_it_cannot_get_out() {
+    let mut w = World::with_remote();
+    // Git dates a note by the real clock, so the test's stays behind it.
+    w.clock = Arc::new(ManualClock::new(now_ms() - 10 * MINUTE));
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let place = w.place("mini", "mini", "host-mini");
+    let out = place.own_note(0);
+    assert_eq!(out["sent"], true, "{out}");
+
+    let since = w.clock.now_ms() + 1;
+    assert_eq!(place.own_note(since), Value::Null, "none since then");
+    w.lose_remote();
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let held = place.own_note(since);
+    assert_eq!(held["sent"], false, "{held}");
+    assert!(held["at_ms"].as_u64().unwrap() >= since, "{held}");
+
+    // One that says it stops shows nothing of the daemon that comes after it.
+    w.find_remote();
+    w.pass(2 * MINUTE, &[&a, &b]);
+    assert_eq!(place.own_note(since)["sent"], true);
+    drop(a.copies.start());
+    assert_eq!(place.own_note(since), Value::Null);
+}
+
 /// Two copies hold the same sign-in: once one was told it ends, the other's doctor leaves it.
 #[test]
 fn a_sign_in_that_ends_is_left_to_the_copy_that_was_told() {
@@ -7555,16 +7583,20 @@ fn asked_after_an_unsure_send(
         assert!(phone.send_inbound(&message(id)).unwrap().accepted);
         // Both copies can hear an iMessage, so one lets the other go first for a while.
         let question = format!("question {id}");
-        for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(500));
+        caught_up(&[&a, &b]);
+        for _ in 0..7 {
             if copy.asked(&question) > 0 {
                 break;
             }
-            w.clock.advance(15 * SECOND);
-            publish();
+            // As long as one lets the other go first, with their notes going on meanwhile.
+            for _ in 0..3 {
+                w.clock.advance(15 * SECOND);
+                publish();
+            }
+            caught_up(&[&a, &b]);
         }
         assert!(copy.asked(&question) > 0, "{question} was never answered");
-        assert!(copy.host.wait_idle(Duration::from_secs(60)));
+        assert!(copy.host.wait_idle(crate::patience::PATIENCE));
         copy.last_asked()
     };
     let chat = message("one").conversation_id;
@@ -8466,6 +8498,9 @@ fn a_text_cut_off_by_a_restart_is_answered_within_seconds_when_no_other_copy_has
 fn a_text_cut_off_by_a_restart_is_answered_once_when_the_other_copy_has_imessage_too() {
     assert_eq!(restarted_while_answering_a_text(true, false).1, 1);
 }
+
+#[cfg(unix)]
+mod slow_remote;
 
 mod reconnect {
     use super::*;
@@ -11790,8 +11825,7 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         let id = made["watch_id"].as_str();
         id.unwrap_or_else(|| panic!("{made}")).to_string()
     };
-    let idle =
-        |n: usize| format!("nothing I can see running on them or set to wake me: {n} (a lane");
+    let idle = |n: usize| format!("nothing I can see running on them or set to wake me: {n} (");
     let board = || {
         w.pass(MINUTE, &up);
         let mut req = TurnRequest::new("cli:board", "what is open?");
@@ -11812,7 +11846,7 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         "max_wakes": 100, "prompt": "A lane needs a move."});
     let ids = [watch(named), watch(lanes)];
     let seen = board();
-    let unsure = "me: 1 (a lane elsewhere shows only once a watch names its card, and 1 watch names no card and may cover some: `list_scheduled_tasks {}`)";
+    let unsure = "me: 1 (`desk_ready {\"limit\":100}` lists those not blocked, waiting or paused; 1 watch names no card and may cover some: `list_scheduled_tasks {}`)";
     assert!(seen.contains(unsure), "{seen}");
 
     // Once they are over, nothing is.

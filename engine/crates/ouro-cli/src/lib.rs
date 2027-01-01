@@ -44,6 +44,7 @@ mod minder;
 mod models_cli;
 mod no_roster;
 mod ouro_update;
+mod passing_reds;
 #[cfg(test)]
 #[path = "../../../test-support/patience.rs"]
 mod patience;
@@ -651,7 +652,7 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::str_opt(
                 "tell",
-                "Tell this local v2 agent when its own lines turn red or clear, or the fleet's with --all. Reminders after 6 hours skip fixes that need a person or have an open owner in fleet.json. Its bundle keeps state/doctor-said.json",
+                "Tell this local v2 agent when its own lines turn red or have stayed green for 3 hours, or the fleet's with --all. One red again sooner for the same problem is counted until the next reminder, unless it is about messages. Reminders after 6 hours skip fixes that need a person or have an open owner in fleet.json. Its bundle keeps state/doctor-said.json",
             ),
             Flag::str_opt(
                 "in-hand",
@@ -3217,8 +3218,13 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 }
             }
         }
-        // Before any turn runs, so a stop leaves none of their commands behind.
+        // Before any turn runs, so a stop leaves none of their commands behind, except those the next
+        // daemon waits for.
         ouro_daemon::watch_for_stop();
+        #[cfg(unix)]
+        if let Ok(program) = std::env::current_exe() {
+            daemon.start_commands_with(program);
+        }
         let bind_addr = flag(p, "addr").unwrap_or("127.0.0.1:0").to_string();
         let server = match ControlServer::start(
             Arc::clone(&daemon),
@@ -3292,6 +3298,9 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 ouro_daemon::stop_self();
             }
             ouro_daemon::stop_if_told(|| {
+                if ouro_daemon::told_by_hand() {
+                    daemon.end_commands();
+                }
                 daemon.finish_run();
                 drop(daemon.flush_snapshots_now());
             });
@@ -3302,6 +3311,8 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             phase_error = starting.set_phase(DaemonPhase::Stopping).err();
         }
         daemon.finish_run();
+        // Before what may take a while, so that no turn goes on meanwhile.
+        daemon.end_commands();
         if let Some(mut srv) = sense_socket_server {
             srv.stop();
         }

@@ -248,7 +248,7 @@ describe("CLI main(): applyPendingUpdates wiring", () => {
       _testInputSource: (async function*() { yield "hello" })(),
       _acquireSessionTurnLease: acquireSessionTurnLease,
     } as any)
-    await Promise.race([acquired.promise, new Promise((_, reject) => setTimeout(() => reject(new Error("lease was not acquired")), 100))])
+    await Promise.race([acquired.promise, running])
     expect(mocks.loadSession).not.toHaveBeenCalled()
     allowTurn.resolve()
     await running

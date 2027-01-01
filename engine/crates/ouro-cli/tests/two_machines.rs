@@ -867,6 +867,35 @@ fn a_clone_never_makes_two_that_answer_and_takes_a_new_sign_in() {
 /// `cargo test -p ouro-cli --test ouro-cli two_machines -- --ignored --nocapture`
 ///
 /// `ouro-daemon`'s `copies` tests check the same on a simulated clock in every pull request.
+/// The updater goes by these when it decides whether a red line is the new build's doing.
+#[test]
+fn doctor_says_when_the_daemon_started_and_last_wrote_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
+    let mut only = Machine::new(dir.path(), "mac", "mac");
+    only.start();
+    let started = read_descriptor(&only.root()).unwrap().started_at_ms;
+    let data = wait_for("doctor finds a note", Duration::from_secs(60), || {
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["doctor", "--json", "--bundle"])
+            .arg(only.root())
+            .env("HOME", &only.home)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let data = report["data"].clone();
+        data["own_note"].is_object().then_some(data)
+    });
+    assert_eq!(data["started_ms"], started);
+    let own = &data["own_note"];
+    assert!(own["at_ms"].as_u64().unwrap() >= started, "{own}");
+    assert!(own["age_ms"].as_u64().unwrap() < 5 * 60_000, "{own}");
+    assert!(own["sent"].is_boolean(), "{own}");
+}
+
 #[test]
 #[ignore = "takes about 13 minutes of real time"]
 fn a_task_and_a_habit_stay_on_their_machine_until_it_stops() {

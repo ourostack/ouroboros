@@ -890,6 +890,22 @@ impl ArcStore {
         })
     }
 
+    /// When a model last refused a turn on a message of this chat, if one ever did.
+    pub fn last_refusal(&self, transport: &str, conversation_id: &str) -> Result<Option<u64>> {
+        self.read_transaction(|tx| {
+            let at: Option<i64> = tx.conn().query_row(
+                "SELECT max(f.changed_at_ms) FROM control_flags f \
+                 CROSS JOIN inbound_journal i ON i.idempotency_key = substr(f.name, 14) \
+                 WHERE f.name > 'turn-refused:' AND f.name < 'turn-refused;' AND f.value = 1 \
+                 AND i.transport = ?1 \
+                 AND json_extract(i.payload, '$.params.conversation_id') = ?2",
+                [transport, conversation_id],
+                |r| r.get(0),
+            )?;
+            Ok(at.and_then(|at| u64::try_from(at).ok()))
+        })
+    }
+
     /// A caller which lost its connection reads the same receipt from the terminal marker.
     /// Messages read together share one receipt, acknowledged by any of their callers.
     pub fn take_refusal_receipts(
@@ -3507,5 +3523,29 @@ mod tests {
             let turn = reader.poll_turn_attempt(key).unwrap().unwrap();
             assert_eq!(turn.last_error.as_deref(), Some("stopped"));
         }
+    }
+
+    #[test]
+    fn a_chats_last_refusal_is_its_own_and_its_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for (key, chat) in [("a1", "a"), ("a2", "a"), ("a3", "a"), ("b1", "b")] {
+            let payload = json!({ "params": { "conversation_id": chat } });
+            let event = InboundEvent {
+                transport: "teams",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            store.record_inbound(&event, 1).unwrap();
+        }
+        for (key, at) in [("a1", 5), ("a2", 9)] {
+            store.begin_turn(key, 3, at).unwrap();
+            store
+                .refuse_turn(key, "safety", None, &[], &Default::default(), at)
+                .unwrap();
+        }
+        assert_eq!(store.last_refusal("teams", "a").unwrap(), Some(9));
+        assert_eq!(store.last_refusal("teams", "b").unwrap(), None);
+        assert_eq!(store.last_refusal("imessage", "a").unwrap(), None);
     }
 }

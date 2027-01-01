@@ -323,11 +323,22 @@ fn last_step<'h>(req: &TurnRequest, key: &str, history: &'h [Message]) -> Option
     history[latest + 1..end].iter().rev().find(own)
 }
 
-/// The ids of the calls in the step turn `key` was cut off in.
-pub(crate) fn cut_calls(req: &TurnRequest, key: &str, history: &[Message]) -> Vec<String> {
-    let calls = last_step(req, key, history).map(Message::tool_uses);
+/// The id and tool of each call in the step turn `key` was cut off in, in order.
+pub(crate) fn cut_calls(
+    req: &TurnRequest,
+    key: &str,
+    history: &[Message],
+) -> Vec<(String, String)> {
+    let calls = last_step(req, key, history).map(Message::tool_uses_in_execution_order);
     let ids = calls.into_iter().flatten();
-    ids.map(|(id, ..)| id.to_string()).collect()
+    ids.map(|(id, name, _)| (id.into(), name.into())).collect()
+}
+
+/// Whether a kept `result` is of a call that didn't get to its end, a command stopped with the
+/// daemon that ran it among them.
+fn was_cut_off(result: &str) -> bool {
+    let ended = serde_json::from_str::<serde_json::Value>(result);
+    result.starts_with("interrupted:") || ended.is_ok_and(|ended| ended["cancelled"] == true)
 }
 
 /// The ids of the calls of turn `key` that have a result in `history`.
@@ -567,6 +578,8 @@ pub(crate) fn find(
         return Ok(Found::Nothing);
     };
     let mut added = None;
+    // Whether the restart cut nothing off.
+    let mut whole = let_go;
     let last = history[..end].iter().rposition(|m| !m.proactive_outbound);
     if let Some(at) = last.filter(|at| *at > latest && history[*at].has_tool_use()) {
         let calls = history[at].tool_uses_in_execution_order();
@@ -583,10 +596,13 @@ pub(crate) fn find(
             .collect();
         let of = |b: &ContentBlock, call: &str| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == call);
         let mut results = Vec::new();
+        let mut known = true;
         for (id, name, input) in calls {
             // It had ended, and only a later call of its step was cut off.
             if let Some(at) = kept.iter().position(|b| of(b, id)) {
-                results.push(kept.remove(at));
+                let result = kept.remove(at);
+                known &= !matches!(&result, ContentBlock::ToolResult { content, .. } if was_cut_off(content));
+                results.push(result);
                 continue;
             }
             let receipt = match name {
@@ -608,10 +624,12 @@ pub(crate) fn find(
             results.push(match receipt {
                 Some(receipt) => ContentBlock::tool_result(id, receipt, false),
                 None if name == ouro_core::effort::SET_EFFORT => {
+                    known = false;
                     let why = "interrupted: your effort didn't change. Call it again if you still want it to.";
                     ContentBlock::tool_result(id, why, true)
                 }
                 None => {
+                    known = false;
                     let why = cut_off_call(input).unwrap_or_else(|| OUTCOME_UNKNOWN.into());
                     ContentBlock::tool_result(id, why, true)
                 }
@@ -619,13 +637,12 @@ pub(crate) fn find(
         }
         history.insert(at + 1, Message::user(results));
         added = Some(at + 1);
+        whole = known;
         end += 1;
     }
     if let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end]) {
         return Ok(Found::Reply(reply));
     }
-    // A call answered just above was cut off, whatever the last attempt noted.
-    let whole = let_go && added.is_none();
     let mut ask = String::from(if whole { LET_GO } else { GO_ON });
     // Only this line depends on it, so a turn goes on without it when it can't be read.
     let ran_on = store.turn_ran_on(key).ok().flatten();
@@ -663,6 +680,36 @@ pub(crate) fn find(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_command_that_was_cancelled_is_told_as_cut_off() {
+        let (_dir, store) = store();
+        store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "cli",
+                    idempotency_key: "k",
+                    payload: &json!({}),
+                },
+                1,
+            )
+            .unwrap();
+        store.begin_turn("k", 1, 1).unwrap();
+        for cancelled in [false, true] {
+            let mut history = vec![opening("book it", "k"), call("t1", "shell", json!({}))];
+            store.note_turn_step("k", crate::ENGINE_VERSION).unwrap();
+            let out = json!({"cancelled": cancelled, "exit_code": null}).to_string();
+            let result = ContentBlock::tool_result("t1", out, cancelled);
+            store
+                .keep_call_result("k", 1, &serde_json::to_value(result).unwrap())
+                .unwrap();
+            let Found::Steps { ask, .. } = found(&store, &mut history) else {
+                panic!("it goes on")
+            };
+            assert_eq!(ask.contains(LET_GO), !cancelled);
+            assert_eq!(ask.contains(GO_ON), cancelled);
+        }
+    }
 
     #[test]
     fn a_turn_hears_of_another_version_only_when_it_moved_to_one() {

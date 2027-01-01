@@ -520,11 +520,11 @@ impl Copies {
     }
 
     /// Keeps what was said in the chats here as one encrypted blob under [`WORDS`], and returns
-    /// its id for the note. A failed projection must not stop the heartbeat.
-    pub(super) fn keep_words(&self, now: u64, key: &XChaCha20Poly1305) -> Option<String> {
+    /// what the note says of it. A failed projection must not stop the heartbeat.
+    pub(super) fn keep_words(&self, now: u64, key: &XChaCha20Poly1305) -> Option<remote::Kept> {
         let daemon = self.calls.daemon()?;
         match self.conversation_blob(&daemon, key) {
-            Ok(id) => Some(id),
+            Ok(kept) => Some(kept),
             Err(reason) => {
                 self.log.emit(
                     TelemetryEvent::new("copies", "conversation_unavailable", Level::Warn, now)
@@ -532,7 +532,10 @@ impl Copies {
                 );
                 lock(&self.state).told_cards = self.cards_seen();
                 // No blob has this id, so the others say that something may be missing.
-                Some(String::new())
+                Some(remote::Kept {
+                    id: String::new(),
+                    commit: None,
+                })
             }
         }
     }
@@ -541,7 +544,7 @@ impl Copies {
         &self,
         daemon: &Daemon,
         key: &XChaCha20Poly1305,
-    ) -> Result<String, &'static str> {
+    ) -> Result<remote::Kept, &'static str> {
         let mut words = self
             .snapshot(daemon)
             .map_err(|_| "can't read chat history")?;
@@ -554,37 +557,44 @@ impl Copies {
             .filter(|s| unseal_bytes(s, key).as_ref() == Some(&bytes))
             .or_else(|| seal_bytes(&bytes, key))
             .ok_or("can't encrypt chat history")?;
-        let id = self
+        let kept = self
             .commit_words(&sealed)
             .map_err(|_| "can't store encrypted chat history")?;
         let mut state = lock(&self.state);
         state.sealed_conversation = Some(sealed);
         state.told_cards = seen;
         drop(state);
-        Ok(id)
+        Ok(kept)
     }
 
-    /// The id of `sealed`, once this machine's ref under [`WORDS`] holds it. A read may have put
+    /// `sealed` as it is kept, once this machine's ref under [`WORDS`] holds it. A read may have put
     /// back what an earlier push left on the remote.
-    fn commit_words(&self, sealed: &str) -> Result<String, String> {
+    fn commit_words(&self, sealed: &str) -> Result<remote::Kept, String> {
         if let Some(handed) = &self.handed {
             let id = format!("{:x}", Sha256::digest(sealed));
             lock(handed).insert(format!("{WORDS}{id}"), (0, sealed.to_owned()));
-            return Ok(id);
+            return Ok(remote::Kept { id, commit: None });
         }
         let id = self.git(&["hash-object", "-w", "--stdin"], Some(sealed))?;
         let at = self.words_ref();
-        let kept = self.git(
-            &["rev-parse", "-q", "--verify", &format!("{at}:words")],
-            None,
-        );
-        if kept.as_ref() != Ok(&id) {
+        let kept = self.git(&["rev-parse", "-q", &at, &format!("{at}:words")], None);
+        let kept = kept.ok().and_then(|kept| {
+            let (commit, has) = kept.split_once('\n')?;
+            (has == id).then(|| commit.to_string())
+        });
+        let commit = if let Some(commit) = kept {
+            commit
+        } else {
             let entry = format!("100644 blob {id}\twords\n");
             let tree = self.git(&["mktree"], Some(&entry))?;
             let commit = self.git(&["commit-tree", &tree, "-m", "words"], None)?;
             self.git(&["update-ref", &at, &commit], None)?;
-        }
-        Ok(id)
+            commit
+        };
+        Ok(remote::Kept {
+            id,
+            commit: Some(commit),
+        })
     }
 
     pub(super) fn words_at(&self, id: &str) -> Option<String> {
@@ -617,25 +627,41 @@ impl Copies {
         }
     }
 
-    /// Reads the notes for someone who waits. A beat may be using them, and may have fetched
-    /// before the newest reply came, so its read doesn't do.
+    /// Reads the notes for someone who waits. A beat may be on its way with them, but may have
+    /// begun before the newest reply came, so its read doesn't do.
     fn read_for_chat(&self) -> bool {
         let until = Instant::now() + CHAT_READ_LIMIT;
         self.chats_waiting.fetch_add(1, Ordering::SeqCst);
-        let git = loop {
+        let read = self.read_until(until);
+        self.chats_waiting.fetch_sub(1, Ordering::SeqCst);
+        read.is_some_and(|read| read.is_ok())
+    }
+
+    /// `None` when something else had the repository for too long.
+    fn read_until(&self, until: Instant) -> Option<Result<(), String>> {
+        let read = {
+            let _git = self.git_until(until)?;
+            // Before this machine's very first beat there is nowhere to read them into.
+            if let Err(why) = self.make_repo() {
+                return Some(Err(why));
+            }
+            self.begin_read()
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        let fetched = self.fetch_notes(&read, remote::Time::new(left, left), &|_| {});
+        Some(self.take_in(self.git_until(until)?, &read, fetched, Reader::Chat))
+    }
+
+    /// The lock on git, if it is free by `until`.
+    fn git_until(&self, until: Instant) -> Option<MutexGuard<'_, ()>> {
+        loop {
             match self.git.try_lock() {
-                Ok(git) => break Some(git),
-                Err(TryLockError::Poisoned(git)) => break Some(git.into_inner()),
-                Err(_) if Instant::now() >= until => break None,
+                Ok(git) => return Some(git),
+                Err(TryLockError::Poisoned(git)) => return Some(git.into_inner()),
+                Err(_) if Instant::now() >= until => return None,
                 Err(_) => std::thread::sleep(Duration::from_millis(5)),
             }
-        };
-        self.chats_waiting.fetch_sub(1, Ordering::SeqCst);
-        git.is_some_and(|git| {
-            let left = until.saturating_duration_since(Instant::now());
-            // Before this machine's very first beat there is nowhere to read them into.
-            self.make_repo().is_ok() && self.read_under(git, &[], left).is_ok()
-        })
+        }
     }
 
     /// Whether the notes last read here, before this start or since, were this copy's own only.

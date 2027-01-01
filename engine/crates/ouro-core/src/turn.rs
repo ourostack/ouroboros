@@ -56,8 +56,9 @@ const WROTE_CALL_LIMIT: u32 = 3;
 /// Opens the message that has a turn go on after the daemon restarted or the model failed.
 pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
 
-/// Opens it instead when the daemon let the turn go between two steps, so nothing was cut off.
-pub const LET_GO: &str = "[The daemon restarted between two of your steps, so that cut nothing off: any calls you made have their results above. Go on from there without repeating them, except one whose result says it did not run, until they have the reply you owe.]";
+/// Opens it instead when the restart cut nothing off: the daemon let the turn go between two steps,
+/// or each call it was in the middle of has its own result.
+pub const LET_GO: &str = "[The daemon restarted, and that cut nothing off: any calls you made have their results above. Go on from there without repeating them, except one whose result says it did not run, until they have the reply you owe.]";
 
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with it";

@@ -20,6 +20,7 @@ pub struct Unanswered {
     pub message_id: Option<String>,
     /// The key it was journaled under.
     pub inbound_key: String,
+    /// What it said, or that a model refused the turn on it.
     pub text: String,
     /// Whether an earlier turn read it and left it.
     pub carried: bool,
@@ -318,13 +319,24 @@ impl Host {
             .collect();
         let (mut heard, mut left) = (HashSet::new(), Vec::new());
         for asked in waiting {
-            match self.word_there(&asked) {
+            let unsure = match self.word_there(&asked) {
                 Word::Arrived => {
                     heard.insert(asked.job.key);
+                    continue;
                 }
-                Word::Unsure => left.push(asked.told(true)),
-                Word::None => left.push(asked.told(false)),
+                word => matches!(word, Word::Unsure),
+            };
+            let mut told = asked.told(unsure);
+            // Its words would have this turn refused too. With no answer from the records, any may be.
+            if self
+                .inner
+                .store
+                .turn_refused(&told.inbound_key)
+                .unwrap_or(true)
+            {
+                told.text = WORDS_LEFT_OUT.into();
             }
+            left.push(told);
         }
         self.forget_asked(&ck, |asked| {
             let key = &asked.job.key;

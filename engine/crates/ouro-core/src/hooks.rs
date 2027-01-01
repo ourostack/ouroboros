@@ -1228,10 +1228,27 @@ pub fn own_process_group(_cmd: &mut Command) {}
 /// Stops the group even when the launcher exited but its children kept the pipes open.
 #[cfg(unix)]
 pub fn kill_group(pid: u32) {
+    signal_group(pid, "KILL");
+}
+
+/// Asks the group to end, so each process in it can put its things away first. Where no process
+/// can be asked that, this is [`kill_group`].
+#[cfg(unix)]
+pub fn ask_group_to_end(pid: u32) {
+    signal_group(pid, "TERM");
+}
+
+#[cfg(not(unix))]
+pub fn ask_group_to_end(pid: u32) {
+    kill_group(pid);
+}
+
+#[cfg(unix)]
+fn signal_group(pid: u32, signal: &str) {
     let group = format!("-{pid}");
     for kill in ["/bin/kill", "/usr/bin/kill"] {
         let sent = Command::new(kill)
-            .args(["-s", "KILL", "--", &group])
+            .args(["-s", signal, "--", &group])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -2,6 +2,7 @@
 //! said, recalled from the host's own journals (or taken from the sense), else only its id.
 
 use crate::common::*;
+use ouro_arc::InboundEvent;
 use ouro_core::exec::{Clock, ManualClock, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
@@ -177,6 +178,71 @@ fn a_reply_to_the_agents_message_quotes_it() {
     assert_eq!(
         chat.last(),
         "[replying to you: \"Pasta at 7, or tacos?\" (message sent-1b)]\ntacos!"
+    );
+    chat.client.shutdown();
+}
+
+/// Its words would have the next turn refused as well (ouroboros#5586).
+#[test]
+fn a_reply_to_a_refused_message_says_so_without_its_words() {
+    let chat = Chat::open("ok");
+    let refuse = |guid: &str| {
+        let key = format!("imessage:imessage:{guid}");
+        (chat.rig.store)
+            .refuse_turn(&key, "safety", None, &[], &Default::default(), 1)
+            .unwrap();
+    };
+    let gone = "[words left out: the model refused the turn on this message]";
+    chat.say(DM, "dana-ext", "in-1", "SECRET", json!({}));
+    refuse("in-1");
+    chat.reply(DM, "dana-ext", "in-2", "well?", "in-1");
+    assert_eq!(
+        chat.last(),
+        format!("[replying to their own message: {gone} (message in-1)]\nwell?")
+    );
+    // A sense that quotes it itself.
+    let quoting = json!({"reply_to": {"message_id": "in-1", "text": "SECRET"}});
+    chat.say(DM, "dana-ext", "in-3", "hello?", quoting);
+    let last = chat.last();
+    assert!(last.contains(gone) && !last.contains("SECRET"), "{last}");
+    // Read again alone, it was answered: the refusal was of what it was read together with.
+    chat.say(DM, "dana-ext", "in-5", "lunch?", json!({}));
+    refuse("in-5");
+    let again = json!({"params": inbound("imessage", DM, "dana-ext", "in-5#alone", "lunch?")});
+    let again = InboundEvent {
+        transport: "imessage",
+        idempotency_key: "imessage:imessage:in-5#alone",
+        payload: &again,
+    };
+    chat.rig.store.record_inbound(&again, 2).unwrap();
+    chat.reply(DM, "dana-ext", "in-6", "well?", "in-5");
+    assert!(chat.last().contains(gone), "{}", chat.last());
+    let key = again.idempotency_key;
+    chat.rig.store.begin_turn(key, 3, 3).unwrap();
+    chat.rig.store.complete_turn(key).unwrap();
+    chat.reply(DM, "dana-ext", "in-7", "well?", "in-5");
+    assert!(chat.last().contains("\"lunch?\""), "{}", chat.last());
+    // The same id in another chat is another message.
+    chat.say(
+        "iMessage;-;other",
+        "dana-ext",
+        "in-4",
+        "so?",
+        json!({
+            "reply_to": {"message_id": "in-1", "text": "lunch"}
+        }),
+    );
+    assert!(chat.last().contains("\"lunch\""), "{}", chat.last());
+    // The newest message of the thread they answer in is still named.
+    chat.write("dana-ext", "t-1", -9, "plans", None);
+    chat.write("dana-ext", "t-2", -8, "SECRET too", Some("t-1"));
+    refuse("t-2");
+    chat.write("dana-ext", "t-3", -7, "so?", Some("t-1"));
+    let last = chat.last();
+    assert!(!last.contains("SECRET"), "{last}");
+    assert!(
+        last.contains("\"plans\"") && last.contains(gone) && last.contains("t-2"),
+        "{last}"
     );
     chat.client.shutdown();
 }

@@ -43,10 +43,36 @@ pub fn run_until(
 
 /// `run_until`, with stdout as it came. As a string, what isn't UTF-8 in it is replaced.
 pub fn bytes_until(
+    command: Command,
+    stdin: Option<&str>,
+    limit: Duration,
+    stop: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    run(command, stdin, limit, stop, None)
+}
+
+/// [`run_until`] for a command that starts others, as git does to reach a remote and to sign in
+/// there: when it is ended, they end with it. `meanwhile` is told how long it has run, again and
+/// again until it is over.
+pub(crate) fn run_with_all_it_starts(
     mut command: Command,
     stdin: Option<&str>,
     limit: Duration,
     stop: &AtomicBool,
+    meanwhile: &dyn Fn(Duration),
+) -> Result<String, String> {
+    ouro_core::hooks::own_process_group(&mut command);
+    run(command, stdin, limit, stop, Some(meanwhile))
+        .map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// With `meanwhile`, the command leads a process group, which ends with it.
+fn run(
+    mut command: Command,
+    stdin: Option<&str>,
+    limit: Duration,
+    stop: &AtomicBool,
+    meanwhile: Option<&dyn Fn(Duration)>,
 ) -> Result<Vec<u8>, String> {
     let name = command.get_program().to_string_lossy().into_owned();
     let io = |e: std::io::Error| format!("{name}: {e}");
@@ -67,7 +93,7 @@ pub fn bytes_until(
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
         let _ = pipe.write_all(text.as_bytes());
     }
-    let status = wait_until(&mut child, &name, Instant::now(), limit, stop)?;
+    let status = wait_until(&mut child, &name, Instant::now(), limit, stop, meanwhile)?;
     if status.success() {
         return read_output(&mut out).map_err(io);
     }
@@ -102,7 +128,7 @@ pub fn read_until(
     if let Some(out) = child.stdout.take() {
         std::thread::spawn(move || done.send(read(BufReader::new(out))));
     }
-    let status = wait_until(&mut child, &name, started, limit, stop)?;
+    let status = wait_until(&mut child, &name, started, limit, stop, None)?;
     if !status.success() {
         return Err(failure(&name, status, &mut err));
     }
@@ -118,6 +144,7 @@ fn wait_until(
     started: Instant,
     limit: Duration,
     stop: &AtomicBool,
+    meanwhile: Option<&dyn Fn(Duration)>,
 ) -> Result<ExitStatus, String> {
     let io = |e: io::Error| format!("{name}: {e}");
     // Most git commands end within milliseconds, so the first looks come soon after each other.
@@ -126,12 +153,20 @@ fn wait_until(
         match child.try_wait().map_err(io)? {
             Some(status) => return Ok(status),
             None if started.elapsed() > limit || stop.load(Ordering::SeqCst) => {
-                let _ = Command::new("kill").arg(child.id().to_string()).status();
+                if meanwhile.is_some() {
+                    ouro_core::hooks::ask_group_to_end(child.id());
+                } else {
+                    let _ = Command::new("kill").arg(child.id().to_string()).status();
+                }
                 let asked = Instant::now();
                 while asked.elapsed() < Duration::from_secs(5)
                     && child.try_wait().map_err(io)?.is_none()
                 {
                     std::thread::sleep(Duration::from_millis(20));
+                }
+                if meanwhile.is_some() {
+                    // What it started may go on after it.
+                    ouro_core::hooks::kill_group(child.id());
                 }
                 let _ = child.kill();
                 let _ = child.wait();
@@ -142,6 +177,9 @@ fn wait_until(
                 });
             }
             None => {
+                if let Some(meanwhile) = meanwhile {
+                    meanwhile(started.elapsed());
+                }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(20));
             }
@@ -212,4 +250,31 @@ fn unreadable_output_is_not_a_clean_history_check() -> std::io::Result<()> {
     output.write_all(b"state/local\0")?;
     assert!(read_output(&mut output).is_err());
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_that_is_ended_takes_what_it_started_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("started");
+    let mut command = Command::new("sh");
+    // The one it starts doesn't end when asked to.
+    let child = "trap '' TERM; echo $$ > started.new; mv started.new started; \
+                 while :; do sleep 1; done";
+    command.current_dir(dir.path());
+    command.args(["-c", "sh -c \"$0\" & wait", child]);
+    let stop = AtomicBool::new(false);
+    let ended = run_with_all_it_starts(command, None, Duration::from_secs(600), &stop, &|_| {
+        stop.store(started.exists(), Ordering::SeqCst);
+    });
+    assert_eq!(ended, Err("sh: stopped".into()));
+    let pid = std::fs::read_to_string(started).unwrap();
+    crate::control_api::patience::until("the one it started ended", || {
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&state.stdout).trim().to_string();
+        state.is_empty() || state.starts_with('Z')
+    });
 }
