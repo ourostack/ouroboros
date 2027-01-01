@@ -255,6 +255,206 @@ impl Drop for World {
 }
 
 #[test]
+fn imported_results_reach_only_their_own_chats_without_another_work_turn() {
+    let mut w = world(model(|_, _| panic!("completed work was restarted")));
+    let arc = w.arc();
+    let card = w.root.join("desk/trips/fares");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(
+        card.join("task.md"),
+        "---\ntitle: Fares\nstatus: processing\n---\n\nDo not send these private notes.\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(w.root.join("friends")).unwrap();
+    w.teams.as_ref().unwrap().leave_unconfirmed("red");
+    for (id, person, chat, result) in [
+        ("one", "pat", "blue", "The tram costs two euros."),
+        ("two", "lee", "red", "The boat costs five euros."),
+        ("three", "pat", "blue", "The train costs ten euros."),
+        ("four", "pat", "blue", "The tram costs two euros."),
+        ("missing", "lee", "red", "No source for this one."),
+        ("mismatch", "lee", "red", "Wrong person."),
+        ("away", "pat", "blue", "Another machine owns this."),
+        ("group", "lee", "room", "Private outcome."),
+        ("other-org", "lee", "red", "Wrong tenant."),
+        ("private", "lee", "red", "A private note is not a result."),
+        ("prior", "pat", "blue", "Reported earlier."),
+        ("changed", "pat", "new-group", "The audience changed."),
+        ("count", "pat", "count-conflict", "Audience conflict."),
+        ("told", "pat", "blue", "Confirmed by the original record."),
+    ] {
+        let sender = format!("aad-{person}");
+        let friend = json!({
+            "id":person, "name":"Pat", "kind":"human", "trustLevel":"family",
+            "admissionState":"active", "externalIds":[{"provider":"aad","externalId":sender}]
+        });
+        std::fs::write(
+            w.root.join(format!("friends/{person}.json")),
+            friend.to_string(),
+        )
+        .unwrap();
+        let words = format!("Please check fare {id}.");
+        w.heard(
+            "teams",
+            "teams",
+            json!({
+                "idempotency_key":id, "sent_at":w.clock.now_ms(),
+                "conversation_id":chat, "sender_external_id":sender,
+                "transport_meta":{"is_group":id == "group","tenant_id":"tenant"},
+                "content_blocks":[{"kind":"text","text":words}]
+            }),
+        );
+        let heard = format!("heard:{}", w.clock.now_ms());
+        arc.begin_turn(&heard, 3, w.clock.now_ms()).unwrap();
+        arc.complete_turn(&heard).unwrap();
+        let source = ouro_arc::Source {
+            place: ouro_arc::Place::Chat(format!("teams:{chat}")),
+            said_by: (id != "missing").then(|| person.into()),
+            tenant: Some(if id == "other-org" { "other" } else { "tenant" }.into()),
+            at_ms: Some(w.clock.now_ms()),
+            machine: if id == "away" {
+                Some("another".into())
+            } else {
+                arc.machine()
+            },
+        };
+        let mut body = json!({
+            "status":"kept", "told":false, "words":words, "keptBy":"trips/fares",
+            "origin":{"friendId":person,"key":"cli:organizer","channel":"cli"},
+            "resolution":result, "notes":"Do not send these private notes.",
+            "createdAt":"2026-12-27T17:00:10Z", "closedAt":"2026-12-27T17:00:15Z",
+            "steps":[{"step":"Check fare","done":"Finished"}]
+        });
+        if id == "mismatch" {
+            body["origin"]["friendId"] = json!("pat");
+        }
+        if id == "private" {
+            body["resolution"] = Value::Null;
+        }
+        if id == "told" {
+            body["told"] = json!("already-delivered");
+        }
+        arc.transaction(|tx| tx.put_record_from(KIND_OBLIGATIONS, id, &body, &source))
+            .unwrap();
+    }
+    for (chat, group) in [("new-group", true), ("count-conflict", false)] {
+        w.heard(
+            "teams",
+            "teams",
+            json!({
+                "idempotency_key":chat, "sent_at":w.clock.now_ms(), "content_blocks":[],
+                "conversation_id":chat, "sender_external_id":"aad-pat",
+                "transport_meta":{"is_group":group,"tenant_id":"tenant",
+                    "participants":[], "participant_count":2}
+            }),
+        );
+        let heard = format!("heard:{}", w.clock.now_ms());
+        arc.begin_turn(&heard, 3, w.clock.now_ms()).unwrap();
+        arc.complete_turn(&heard).unwrap();
+    }
+    w.daemon
+        .outbound_recorder("a previous turn")
+        .send(
+            &w.daemon.sense_host().unwrap(),
+            "teams",
+            "blue",
+            "Reported earlier.",
+            "prior-send",
+            None,
+        )
+        .unwrap();
+    w.run_on();
+    let sent = w.teams.as_ref().unwrap().sent();
+    let unexpected = sent.iter().any(|p| p.conversation_id == "count-conflict");
+    assert_eq!(sent.len(), 5 + usize::from(unexpected), "{sent:?}");
+    assert_eq!(sent[0].idempotency_key, "prior-send");
+    let keys: std::collections::HashSet<_> = sent.iter().map(|p| &p.idempotency_key).collect();
+    assert_eq!(keys.len(), sent.len());
+    for (chat, result, count) in [
+        ("blue", "tram", 2),
+        ("red", "boat", 1),
+        ("blue", "train", 1),
+    ] {
+        let reports: Vec<_> = sent.iter().filter(|p| p.text.contains(result)).collect();
+        assert_eq!(reports.len(), count);
+        for report in reports {
+            assert_eq!(report.conversation_id, chat);
+            assert!(!report.text.contains("private notes"));
+            let receipt = arc
+                .get_side_effect(&report.idempotency_key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.status, ouro_arc::SideEffectStatus::Receipt);
+            assert!(!receipt.supports_idempotency, "a crash must not retry it");
+            assert_eq!(receipt.receipt.unwrap()["delivered_at"] == 0, chat == "red");
+        }
+    }
+    assert!(w.model.requests().is_empty());
+    assert!(arc.list_scheduled_tasks().unwrap().is_empty());
+    let still_open = std::fs::read_to_string(card.join("task.md")).unwrap();
+    assert!(still_open.contains("| tell-the-person | — | — | pending |"));
+    for id in ["one", "two", "three", "missing"] {
+        let old = arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
+        assert_eq!(old.body["told"], false);
+    }
+    w.teams.take().unwrap().close(&w.daemon);
+    (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
+    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.run_on();
+    let after = w.teams.as_ref().unwrap().sent();
+    assert!(after.is_empty(), "{after:?}");
+    assert!(w.model.requests().is_empty());
+    assert!(!unexpected, "a group received a private report");
+}
+
+#[test]
+fn imported_results_do_not_take_a_copied_databases_word_for_the_current_machine() {
+    let w = world(model(|_, _| panic!("completed work was restarted")));
+    let arc = w.arc();
+    let card = w.root.join("desk/trips/fares");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+    std::fs::create_dir_all(w.root.join("friends")).unwrap();
+    std::fs::write(
+        w.root.join("friends/pat.json"),
+        json!({
+            "id":"pat","name":"Pat","trustLevel":"family","admissionState":"active",
+            "externalIds":[{"provider":"aad","externalId":"aad-pat"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    w.heard(
+        "teams",
+        "teams",
+        json!({
+            "idempotency_key":"copied", "sent_at":w.clock.now_ms(),
+            "conversation_id":"blue","sender_external_id":"aad-pat",
+            "transport_meta":{"is_group":false},
+            "content_blocks":[{"kind":"text","text":"Check fares."}]
+        }),
+    );
+    // A database brought from another machine can still remember its old home.
+    arc.set_machine("previous-machine").unwrap();
+    let source = ouro_arc::Source {
+        place: ouro_arc::Place::Chat("teams:blue".into()),
+        said_by: Some("pat".into()),
+        at_ms: Some(w.clock.now_ms()),
+        machine: arc.machine(),
+        ..Default::default()
+    };
+    let body = json!({
+        "status":"kept","told":false,"words":"Check fares.","keptBy":"trips/fares",
+        "origin":{"friendId":"pat"},"resolution":"Two euros.",
+        "createdAt":"2026-12-27T17:00:10Z","closedAt":"2026-12-27T17:00:15Z"
+    });
+    arc.transaction(|tx| tx.put_record_from(KIND_OBLIGATIONS, "old-home", &body, &source))
+        .unwrap();
+    w.run_on();
+    assert!(w.teams.as_ref().unwrap().sent().is_empty());
+}
+
+#[test]
 fn a_finished_strand_wakes_the_chat_that_asked() {
     let w = world(model(|_, _| Ok(say("Tram A is 2 euros cheaper."))));
     w.hand_off(&comparison());
