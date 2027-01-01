@@ -91,6 +91,22 @@ fn provider_password(provider: &str, mut record: Value) -> Secret {
 }
 
 impl AgentVault {
+    /// Creates an ordinary vault item for a chat secret without replacing another item.
+    pub fn save_chat_secret(&self, name: &str, value: &str) -> Result<(), VaultError> {
+        if !name.starts_with("chat-secrets/") || value.is_empty() {
+            return Err(VaultError::failed(
+                "a chat secret needs an item name and a nonempty value",
+            ));
+        }
+        self.write_over(
+            name,
+            "",
+            value,
+            "A secret given in a chat. Its reference replaces the stored chat text.",
+            &|_| false,
+        )
+    }
+
     /// The item called `name`, or `None` when the vault has none.
     pub fn item(&self, name: &str) -> Result<Option<ItemText>, VaultError> {
         item_in(&self.read()?, name)
