@@ -744,20 +744,27 @@ pub fn without_forgotten(mut entries: Vec<Value>) -> Vec<Value> {
     entries
 }
 
-/// What a friend works on and what matters to them, one line each with the day it last held, from
-/// the impressions `@ouro.bot/friends` keeps beside the friend records, in a file it names by hash:
+/// The active impressions `@ouro.bot/friends` keeps beside the friend records, in a file it names by hash:
 /// `.jsonl`, or `.json` from before it kept one entry a line. Either is one JSON array.
-fn friend_world(friends_dir: &Path, id: &str) -> String {
+pub fn friend_impressions(friends_dir: &Path, id: &str) -> Result<Vec<Value>> {
     let mut name = sha256_hex(format!("person:{id}").as_bytes());
     name.truncate(32);
-    let kept = ["jsonl", "json"].iter().find_map(|kind| {
+    for kind in ["jsonl", "json"] {
         let path = friends_dir
             .join("_impressions")
             .join(format!("{name}.{kind}"));
-        std::fs::read_to_string(path).ok()
-    });
-    let kept = serde_json::from_str(&kept.unwrap_or_default()).unwrap_or_default();
-    let kept = without_forgotten(kept);
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => return Ok(without_forgotten(serde_json::from_str(&raw)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(crate::error::io_err(&path, e)),
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// What a friend works on and what matters to them, one line each with the day it last held.
+fn friend_world(friends_dir: &Path, id: &str) -> String {
+    let kept = friend_impressions(friends_dir, id).unwrap_or_default();
     let lines = kept.iter().filter_map(|i| {
         let label = match i["kind"].as_str()? {
             "works_on" => "works on",

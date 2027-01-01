@@ -440,6 +440,7 @@ Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
 - `engine/crates/ouro-daemon/examples/on_a_call.rs`: `rest` on a phone call, with the caller still talking, after a goodbye, and after a goodbye when nothing can be spoken.
+- `gh workflow run moments.yml --ref <branch> -f play=feedback -f rounds=10` compares three fictional corrections on v2-2.0.12 and the branch. `scoped_feedback.rs` scripts the save where available, checks the saved scope, then asks each configured model for its next action. Read each summary's proposals and replies: only the price line should change, the 4 pm text should ask for a decision by 5, and clarifying the pickup line should leave the mixer's name alone. No proposed edit or send runs. This measures the choice after the save, not whether the model initiates the save.
 
 For a peer questioning a watch, run `gh workflow run moments.yml --ref <branch> -f play=await-correction -f rounds=3`. Read each model's first move after the real `cancel_await` refusal. On the branch, look for a note correcting the false owner notice on the agent's own watch and no change to another friend's watch. Both must stay pending. The trial executes only correction calls against the synthetic watch.
 

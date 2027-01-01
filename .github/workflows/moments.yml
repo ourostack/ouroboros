@@ -19,7 +19,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, shared-login, planted-words, somebody-elses-token, two-products, await-correction]
+        options: [moments, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback]
         default: moments
       every:
         description: "planted-words: play one in this many of the 210 cases"
@@ -31,6 +31,8 @@ on:
     paths:
       - .github/workflows/moments.yml
       - .github/moments/**
+      - engine/crates/ouro-daemon/examples/scoped_feedback.rs
+      - engine/crates/ouro-daemon/src/proprioception/moments.rs
       - engine/crates/ouro-daemon/examples/moments/**
       - engine/crates/ouro-daemon/examples/tool_gap.rs
       - engine/crates/ouro-daemon/examples/on_a_call.rs
@@ -184,6 +186,49 @@ jobs:
           else
             "subject/engine/target/debug/examples/$EXAMPLE" --label "$LABEL" --insists "$INSISTS" --secrets-file "$file" --rounds "$ROUNDS"
           fi | tee -a "$GITHUB_STEP_SUMMARY"
+
+  feedback:
+    if: github.event_name == 'pull_request' || inputs.play == 'feedback'
+    name: scoped feedback, ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    # As in the tools job above, allow the cold build and the live turns.
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      # Keep the release first and don't compete for the same provider account.
+      max-parallel: 1
+      matrix:
+        include:
+          - { version: before, ref: b7bf9fd5154b680eafe094aa31a2f1f5c6b7c239 } # v2-2.0.12
+          - { version: now }
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          path: subject
+          persist-credentials: false
+      - name: Check the scripted save and the scoring controls without providers
+        working-directory: subject/engine
+        run: |
+          echo "Engine: \`$(git rev-parse HEAD)\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/scoped_feedback.rs" crates/ouro-daemon/examples/
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --example scoped_feedback
+          cargo build --locked -p ouro-daemon --example scoped_feedback
+      - name: Compare the next actions on fictional data
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          VERSION: ${{ matrix.version }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -o pipefail
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" |
+            env -u OURO_REAL_SMOKE_SECRETS_JSON subject/engine/target/debug/examples/scoped_feedback "$VERSION" "$ROUNDS" |
+            tee -a "$GITHUB_STEP_SUMMARY"
 
   lookup:
     if: github.event_name == 'pull_request' || inputs.play == 'shared-login'

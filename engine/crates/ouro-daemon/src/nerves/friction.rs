@@ -216,6 +216,41 @@ pub(crate) fn record(
     now_ms: u64,
 ) -> Result<Value, String> {
     let _writer = writer(bundle_root)?;
+    write_report(bundle_root, report, Some(session_id), now_ms, || Ok(()))
+}
+
+/// Check the existing issue and save the private record under the same writer lock.
+/// A retry isn't another occurrence and mustn't reopen an issue someone resolved.
+pub(crate) fn record_private_once(
+    bundle_root: &Path,
+    fingerprint: &str,
+    report: Option<Report>,
+    now_ms: u64,
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let _writer = writer(bundle_root)?;
+    if let Some(mut report) = report {
+        report.fingerprint = Some(fingerprint.to_owned());
+        write_report(bundle_root, report, None, now_ms, save)?;
+        return Ok(());
+    }
+    if friction_dir(bundle_root)
+        .join(format!("{fingerprint}.json"))
+        .try_exists()
+        .map_err(|e| format!("Cannot check the local issue: {e}"))?
+    {
+        return Err("An issue already uses this message. Check the original report.".into());
+    }
+    save()
+}
+
+fn write_report(
+    bundle_root: &Path,
+    report: Report,
+    session_id: Option<&str>,
+    now_ms: u64,
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<Value, String> {
     let fingerprint = canonical_fingerprint(
         report.fingerprint.as_deref(),
         &report.component,
@@ -235,6 +270,18 @@ pub(crate) fn record(
     };
 
     let (mut entry, deduplicated, reopened) = if let Some(mut existing) = existing {
+        let Some(session_id) = session_id else {
+            if existing.get("component").and_then(Value::as_str) != Some(report.component.as_str())
+                || existing.get("symptom").and_then(Value::as_str) != Some(report.symptom.as_str())
+            {
+                return Err(
+                    "A different issue already uses this message. Check the original report."
+                        .into(),
+                );
+            }
+            save()?;
+            return Ok(receipt(&Value::Object(existing), None));
+        };
         let occurrences = existing
             .get("occurrences")
             .and_then(Value::as_u64)
@@ -314,6 +361,7 @@ pub(crate) fn record(
         entry["offer"] =
             json!({"id": random_hex(&OsRng, 8), "title": board.title, "machine":board.machine});
     }
+    save()?;
     write_entry(&dir, &file_name, &entry)?;
     let mut out = receipt(&entry, report.board.as_ref().map(|b| b.machine.as_str()));
     out["recorded"] = json!(true);
