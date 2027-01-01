@@ -10,7 +10,7 @@ pub fn messages_door(args: &[String]) -> i32 {
     match answer(args) {
         Ok(()) => 0,
         Err(why) => {
-            eprintln!("{why}");
+            crate::printing::say_err!("{why}");
             1
         }
     }

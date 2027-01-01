@@ -247,4 +247,19 @@ describe("ouro CLI entrypoint", () => {
     await vi.waitFor(() => expect(runOuroEntry).toHaveBeenCalledWith(argv))
     expect(runPostToolUseHook).not.toHaveBeenCalled()
   })
+
+  it("ignores a closed pipe and no other write error", async () => {
+    vi.resetModules()
+    vi.doMock("../../../heart/daemon/ouro-cli-main", () => ({ runOuroEntry: vi.fn() }))
+    vi.spyOn(process, "argv", "get").mockReturnValue(["node", "ouro-entry.js", "up"])
+    const listening = [process.stdout, process.stderr].map((stream) => vi.spyOn(stream, "on").mockReturnValue(stream))
+    await import("../../../heart/daemon/ouro-entry")
+    await vi.dynamicImportSettled()
+    const full = Object.assign(new Error("disk full"), { code: "ENOSPC" })
+    for (const on of listening) {
+      const onError = on.mock.calls.find(([event]) => event === "error")![1] as (error: Error) => void
+      for (const code of ["EPIPE", "EOF"]) expect(() => onError(Object.assign(new Error("closed"), { code }))).not.toThrow()
+      expect(() => onError(full)).toThrow(full)
+    }
+  })
 })

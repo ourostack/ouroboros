@@ -10940,9 +10940,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
           deps.writeStdout("\n" + formatted)
         })
         /* v8 ignore stop */
-        // Block until process exit; cleanup watcher on SIGINT/SIGTERM
+        // Block until process exit; cleanup watcher on SIGINT/SIGTERM, or once nobody reads what it prints
         return new Promise<string>((resolve) => {
           const cleanup = () => { stop(); resolve(message) }
+          process.stdout.once("error", cleanup)
           process.once("SIGINT", cleanup)
           process.once("SIGTERM", cleanup)
         })

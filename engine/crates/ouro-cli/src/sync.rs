@@ -1931,7 +1931,9 @@ fn clear_dead_lock(root: &Path) {
                 .is_some_and(|age| age > DEAD_LOCK)
     });
     if dead && fs::remove_file(&lock).is_ok() {
-        eprintln!("bundle sync: removed an index.lock that a git process left behind");
+        crate::printing::say_err!(
+            "bundle sync: removed an index.lock that a git process left behind"
+        );
     }
 }
 
@@ -2042,7 +2044,7 @@ fn cycle(
         && let Err(why) = repo.long(&["push", "--quiet", remote, &format!(":{own}")])
     {
         // Harmless there, and the next pass tries again.
-        eprintln!("bundle sync: could not remove {own}: {why}");
+        crate::printing::say_err!("bundle sync: could not remove {own}: {why}");
     }
     let sizes = repo.git(&["count-objects", "-v"])?;
     let kib: u64 = sizes
@@ -2083,7 +2085,7 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
         Err(why) => {
             let trying_again = may_pass(&why) && before["problem"].is_null();
             if before["problem"] != json!(why) {
-                eprintln!("bundle sync: {why}");
+                crate::printing::say_err!("bundle sync: {why}");
             }
             json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why, "trying_again": trying_again})
         }
@@ -2098,7 +2100,7 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     if let Err(e) = fs::write(&pending, format!("{now:#}\n"))
         .and_then(|()| fs::rename(&pending, record_path(root)))
     {
-        eprintln!("bundle sync: could not record what happened: {e}");
+        crate::printing::say_err!("bundle sync: could not record what happened: {e}");
     }
     ok
 }

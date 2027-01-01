@@ -9,6 +9,8 @@
 //! - Talks to a live `ouro-daemon` over its bearer-authenticated loopback Control API when
 //!   running, or operates directly on the local `.ouro` bundle otherwise.
 
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 mod acp;
 mod auto_update;
 pub mod ax;
@@ -41,6 +43,7 @@ mod no_roster;
 mod ouro_update;
 mod peer_board_cli;
 mod previous;
+pub mod printing;
 mod push_line_check;
 mod restart_cli;
 mod sense_connect;
@@ -2364,7 +2367,7 @@ fn wait_for_daemon(
             return Err(silent);
         }
         if !told {
-            eprintln!("{TOOL_NAME}: {silent}. Waiting for it.");
+            crate::printing::say_err!("{TOOL_NAME}: {silent}. Waiting for it.");
             told = true;
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -2552,7 +2555,7 @@ fn live_turn(
             Ok(Some(end)) => return Ok(end.to_json()),
             Ok(None) if told => {}
             Ok(None) => {
-                eprintln!(
+                crate::printing::say_err!(
                     "run-turn: {lost}. Waiting for the turn to end, here or in the next daemon."
                 );
                 told = true;
@@ -3055,7 +3058,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         // A service can start this process directly, with no `up` waiting for it to answer.
         let minder = minded();
         if !minder.is_empty() {
-            eprintln!("{TOOL_NAME}: {}", minder.trim());
+            crate::printing::say_err!("{TOOL_NAME}: {}", minder.trim());
         }
         drop(starting);
         let syncing = sync::start(daemon.bundle().root());
@@ -5579,7 +5582,7 @@ fn up_with_a_tryout(
     };
     if has(p, "foreground") {
         // Its answer comes only once it has stopped.
-        eprintln!("{}", tryout::about(&root));
+        printing::say_err!("{}", tryout::about(&root));
         return execute_for_bundle(p, stdin, stdout, daemon, &doctor_report::report);
     }
     let mut result = execute_for_bundle(p, stdin, stdout, daemon, &doctor_report::report)?;
@@ -7252,7 +7255,7 @@ fn execute_for_bundle(
             } else {
                 if !asked_local {
                     let root = memory_cli::path_word(daemon.bundle().root());
-                    eprintln!(
+                    crate::printing::say_err!(
                         "{TOOL_NAME}: {agent}'s daemon isn't running, so this command runs the turn itself. To start the daemon: `{TOOL_NAME} up --bundle {root}`"
                     );
                 }

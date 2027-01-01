@@ -357,7 +357,7 @@ impl Connect<'_> {
             let kept = (self.wait_for_mail_key)(self.limit, self.pause, &mut || {
                 problem = self.save(service, &key_account(&id), &pem).err();
                 if let Some(problem) = problem.as_ref().filter(|_| !told) {
-                    eprintln!(
+                    crate::printing::say_err!(
                         "The login keychain didn't take the mailbox's key ({problem}). Unlock it now; this keeps trying."
                     );
                     told = true;
