@@ -388,7 +388,7 @@ Get-ScheduledTaskInfo -TaskName 'Ouro-v2-keeper.ouro'
 
 `ouro auth` replaces a credential and tells the running daemon, so the next turn uses it without a restart; `--from-vault` takes the provider's current vault copy without writing it again ([how](../docs/auth-and-providers.md#replacing-a-v2-agents-credential-while-it-runs)). `auth --check` reports only a lookup.
 
-`ouro-v2 doctor --probe` reports missing or unreadable backups under `custody` without showing any value, and tests each Copilot backup separately against `/models`. A refusal turns `custody` red even when the lane answers. An inconclusive check is unproven, not a reason to replace the backup. For the other providers, a readable copy proves storage, not acceptance by the provider. Doctor opens the agent's vault only for the bundle at `~/AgentBundles/<agent>.ouro`.
+`ouro-v2 doctor --probe` reports missing or unreadable backups under `custody` without showing any value, and tests each Copilot backup separately against `/models`. A refusal turns `custody` red even when the lane answers. `doctor --fix` saves this machine's sign-in over a refused backup once Copilot answers it ([when it does](../docs/auth-and-providers.md#provider-credentials-on-v2-when-the-keychain-loses-them)). An inconclusive check is unproven, and never replaces a backup. For the other providers, a readable copy proves storage, not acceptance by the provider. Doctor opens the agent's vault only for the bundle at `~/AgentBundles/<agent>.ouro`.
 
 `sense-a2a` keeps the agent's A2A key the same way: each start saves a copy in the vault, and a start that finds the key gone gets it back from there ([a v2 agent's A2A key](../docs/auth-and-providers.md#a-v2-agents-a2a-key-when-its-machine-loses-it)).
 

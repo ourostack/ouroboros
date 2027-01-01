@@ -8,6 +8,7 @@ use crate::unlock;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
+use std::cell::Cell;
 use zeroize::Zeroizing;
 
 /// The Copilot credential `ouro` reads too, which has no place for an integration id.
@@ -126,13 +127,46 @@ impl AgentVault {
     /// Saves a Copilot credential in the item `name`: a bare token, or JSON with a
     /// token and maybe a base URL and, except in the item `ouro` shares, an integration id.
     pub fn save_copilot_credential(&self, name: &str, text: &str) -> Result<(), VaultError> {
+        self.write_copilot(name, text, &|_| Ok(()))
+    }
+
+    /// [`Self::save_copilot_credential`], only while the item still holds the token `dead`: `false`
+    /// when it holds another or is gone. One saved after that look makes the server refuse this.
+    pub fn replace_copilot_credential(
+        &self,
+        name: &str,
+        dead: &str,
+        text: &str,
+    ) -> Result<bool, VaultError> {
+        let moved_on = Cell::new(false);
+        let saved = self.write_copilot(name, text, &|held| {
+            if held.and_then(|record| record["credentials"]["githubToken"].as_str()) == Some(dead) {
+                return Ok(());
+            }
+            moved_on.set(true);
+            Err(VaultError::failed(format!("the vault's {name} changed")))
+        });
+        if moved_on.get() {
+            return Ok(false);
+        }
+        saved.map(|()| true)
+    }
+
+    /// Nothing is written once `may_replace` errs on the record there now.
+    fn write_copilot(
+        &self,
+        name: &str,
+        text: &str,
+        may_replace: &dyn Fn(Option<&Value>) -> Result<(), VaultError>,
+    ) -> Result<(), VaultError> {
         let (token, config) = copilot_parts(text, name != SHARED_COPILOT)?;
         self.write_with(
             name,
             "github-copilot",
             |items| {
-                let mut record = provider_record(items, name, "github-copilot")?
-                    .unwrap_or_else(|| json!({"credentials": {}, "config": {}}));
+                let held = provider_record(items, name, "github-copilot")?;
+                may_replace(held.as_ref())?;
+                let mut record = held.unwrap_or_else(|| json!({"credentials": {}, "config": {}}));
                 record["credentials"]["githubToken"] = json!(*token);
                 // Replace the settings belonging to this token, not v1's pool or fleet settings.
                 if let Some(settings) = record["config"].as_object_mut() {

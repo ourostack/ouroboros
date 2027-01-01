@@ -18,6 +18,7 @@ use ouro_providers::{
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, PoisonError};
+use zeroize::Zeroizing;
 
 /// Makes the `P` of a sign-in.
 type Make<P> = Box<dyn Fn(ProviderSettings) -> P + Send + Sync>;
@@ -365,6 +366,76 @@ impl SignedIn<ProviderSettings> {
         })
     }
 
+    /// For each sign-in whose copy in the agent's vault GitHub refuses, saves the one here over it
+    /// once `list` gets an answer with that. Only a refusal counts: a copy that works, or one that
+    /// gave no clear answer, may be the newer one. Without `save` it only says so. Returns a receipt
+    /// for each that was saved, could be saved or failed.
+    pub(crate) fn mend_vault_copies(
+        &self,
+        save: bool,
+        list: impl Fn(&ProviderSettings) -> std::result::Result<(), ModelError>,
+    ) -> Vec<Value> {
+        if !self.creds.can_replace_vault_copy() {
+            return Vec::new();
+        }
+        self.each(|held| {
+            let name = &held.name;
+            let (dead, working) = self.dead_copy(held, &list)?;
+            let saved = if save {
+                self.creds.replace_dead_vault_copy(name, &dead, &working)
+            } else {
+                Ok(true)
+            };
+            let (ok, did) = match saved {
+                Ok(true) => {
+                    let saves = if save { "saved" } else { "would save" };
+                    (true, format!("GitHub refuses the copy in the agent's vault and answers the one here, so doctor {saves} this one over it"))
+                }
+                // Someone else just saved one, which the next check tries.
+                Ok(false) => return None,
+                Err(why) => (
+                    false,
+                    format!(
+                        "GitHub refuses the copy in the agent's vault, and doctor couldn't confirm that the working one here was saved over it: {}",
+                        self.creds.redact(&why)
+                    ),
+                ),
+            };
+            Some(json!({"credential": name, "ok": ok, "did": did}))
+        })
+    }
+
+    /// The vault's token for `held` if GitHub refuses it, and the credential here as the vault would
+    /// keep it, if GitHub answers that.
+    fn dead_copy(
+        &self,
+        held: &Held<ProviderSettings>,
+        list: &impl Fn(&ProviderSettings) -> std::result::Result<(), ModelError>,
+    ) -> Option<(Zeroizing<String>, Zeroizing<String>)> {
+        // As it is stored: refused only with the integration id kept here, it may work elsewhere.
+        let kept = self.creds.read_provider_vault(&held.name).ok()??;
+        let kept = provider_settings("github-copilot", &kept).ok()?;
+        let (ProviderSettings::Copilot(here), ProviderSettings::Copilot(there)) =
+            (&held.with, &kept)
+        else {
+            return None;
+        };
+        let dead = there.credential_token();
+        self.creds.register_redaction(dead);
+        if here.credential_token() == dead {
+            return None;
+        }
+        let refused = || matches!(list(&kept), Err(error) if is_sign_in_turned_away(&error));
+        if !refused() {
+            return None;
+        }
+        let found = self.creds.resolve(&held.name, &CredentialLookup::default());
+        let working = as_the_vault_keeps(&held.name, &found.ok()?.secret);
+        list(&provider_settings("github-copilot", &working).ok()?).ok()?;
+        // Asked again now that GitHub has answered: one wrong refusal must not cost a good copy.
+        refused().then(|| (Zeroizing::new(dead.to_owned()), working))
+    }
+
     /// How long the vault's token for `held` lasts, if it is another one, outlasts `ends` and works.
     fn newer(
         &self,
@@ -403,6 +474,18 @@ impl SignedIn<ProviderSettings> {
             Err(refused) if is_sign_in_turned_away(&refused) => Ok(None),
             Err(error) => Err(error.to_string()),
         }
+    }
+}
+
+/// `secret` without an integration id for the first sign-in, whose vault record has no place for one.
+fn as_the_vault_keeps(name: &str, secret: &str) -> Zeroizing<String> {
+    match serde_json::from_str::<serde_json::Map<String, Value>>(secret) {
+        Ok(mut fields) if is_copilot(name) => {
+            fields.remove("integration_id");
+            fields.remove("integrationId");
+            Zeroizing::new(Value::Object(fields).to_string())
+        }
+        _ => Zeroizing::new(secret.to_owned()),
     }
 }
 

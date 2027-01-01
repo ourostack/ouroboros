@@ -269,6 +269,11 @@ fn check_copies(
                             return None;
                         }
                         let drift = if copy.token_differs == Some(true) { "; its token differs from the one here" } else { "" };
+                        let fix = if copy.token_differs == Some(true) && !creds.vault_connected() {
+                            "run `ouro-v2 doctor --fix`, which saves the sign-in here over it once Copilot answers that one; if it stays red, "
+                        } else {
+                            ""
+                        };
                         let save = match &known {
                             Ok(name) if !creds.vault_connected() => ouro_daemon::providers::sign_in(name, &p),
                             _ => format!(
@@ -281,7 +286,7 @@ fn check_copies(
                             REFUSED,
                             format!("`{p}` vault backup: Copilot refused it at /models{drift}"),
                             RepairActor::HumanRequired,
-                            format!("check for a newer backup before saving a working sign-in with {save}, then run `ouro-v2 doctor --probe` again"),
+                            format!("{fix}check for a newer backup before saving a working sign-in with {save}, then run `ouro-v2 doctor --probe` again"),
                         )
                     }
                     Ok(None) if p == SECOND_COPILOT && !creds.status(&p, false).configured => return None,

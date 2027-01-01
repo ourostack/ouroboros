@@ -269,18 +269,19 @@ pub fn vault_provider(provider: &str) -> Option<&str> {
     }
 }
 
+// 30 s: a first vault sync takes seconds (Ari's agents, 2026-12-23).
+const VAULT_WAIT: Duration = Duration::from_secs(30);
+
 /// Provider credentials in an agent's own vault, using this machine's saved unlock.
 fn provider_vault(vault: AgentVault) -> (Arc<ProviderVaultReader>, Arc<ProviderVaultSaver>) {
-    // 30 s: a first vault sync takes seconds (Ari's agents, 2026-12-23).
-    const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
     let keep = vault.clone();
     let read = move |name: &str| {
         if ouro_vault::takes_api_key(name) {
             let provider = name.to_owned();
-            return Ok(vault.within(WAIT, move |v| v.provider_api_key(&provider))?);
+            return Ok(vault.within(VAULT_WAIT, move |v| v.provider_api_key(&provider))?);
         }
         let item = CredentialManager::item_path(name);
-        let Some(text) = vault.within(WAIT, move |v| v.copilot_credential(&item))? else {
+        let Some(text) = vault.within(VAULT_WAIT, move |v| v.copilot_credential(&item))? else {
             return Ok(None);
         };
         ouro_providers::CopilotConfig::from_credential_str(&text)
@@ -290,7 +291,7 @@ fn provider_vault(vault: AgentVault) -> (Arc<ProviderVaultReader>, Arc<ProviderV
     let save = move |name: &str, secret: Option<&str>| {
         let name = name.to_owned();
         let secret = secret.map(|secret| Zeroizing::new(secret.to_owned()));
-        Ok(keep.within(WAIT, move |v| match &secret {
+        Ok(keep.within(VAULT_WAIT, move |v| match &secret {
             Some(secret) if ouro_vault::takes_api_key(&name) => {
                 v.save_provider_api_key(&name, secret)
             }
@@ -965,6 +966,7 @@ pub struct CredentialManager {
     vault: Option<Arc<dyn VaultSecretBackend>>,
     provider_vault: Option<ReadOnlyProviderVault>,
     provider_vault_save: Option<Arc<ProviderVaultSaver>>,
+    agent_vault: Option<AgentVault>,
     keychain: Arc<dyn KeychainBackend>,
     redactor: Arc<SecretRedactor>,
     /// The turns waiting to read each provider's credential.
@@ -1178,6 +1180,7 @@ impl CredentialManager {
             vault: None,
             provider_vault: None,
             provider_vault_save: None,
+            agent_vault: None,
             keychain: Arc::new(OsKeychain),
             redactor,
             waits: Mutex::default(),
@@ -1307,9 +1310,12 @@ impl CredentialManager {
     }
 
     pub fn with_agent_vault(self, vault: AgentVault) -> Self {
-        let (read, save) = provider_vault(vault);
-        self.with_provider_vault(read)
-            .with_provider_vault_save(save)
+        let (read, save) = provider_vault(vault.clone());
+        let mut creds = self
+            .with_provider_vault(read)
+            .with_provider_vault_save(save);
+        creds.agent_vault = Some(vault);
+        creds
     }
 
     /// How [`Self::save_to_provider_vault`] puts a provider credential in the agent's vault.
@@ -1788,7 +1794,8 @@ impl CredentialManager {
             || (vault_provider(provider).is_some() && self.provider_vault.is_some())
     }
 
-    fn read_provider_vault(
+    /// The vault's copy for `provider` as it is stored there.
+    pub(crate) fn read_provider_vault(
         &self,
         provider: &str,
     ) -> Result<Option<Zeroizing<String>>, CredentialError> {
@@ -1932,6 +1939,30 @@ impl CredentialManager {
             self.vault_answer_is_old(name);
         }
         Some(saved)
+    }
+
+    /// Saves `secret` over the vault's copy for the Copilot sign-in `name`, if that still holds the
+    /// token `dead`. `false` when it holds another by now.
+    pub(crate) fn replace_dead_vault_copy(
+        &self,
+        name: &str,
+        dead: &str,
+        secret: &str,
+    ) -> Result<bool, String> {
+        let vault = self.agent_vault.as_ref().ok_or("no agent vault to write")?;
+        let item = Self::item_path(name);
+        let dead = Zeroizing::new(dead.to_owned());
+        let secret = Zeroizing::new(secret.to_owned());
+        let replaced = vault.within(VAULT_WAIT, move |v| {
+            v.replace_copilot_credential(&item, &dead, &secret)
+        });
+        self.vault_answer_is_old(name);
+        Ok(replaced?)
+    }
+
+    /// Whether [`Self::replace_dead_vault_copy`] has a vault to write.
+    pub(crate) fn can_replace_vault_copy(&self) -> bool {
+        self.agent_vault.is_some() && self.vault.is_none()
     }
 
     /// Has the next look at the vault read it again instead of using an answer from before.

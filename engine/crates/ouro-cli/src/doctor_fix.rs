@@ -9,8 +9,9 @@
 //! - put a minimal frontmatter block (`title`, `status: paused`) in front of a habit file that has
 //!   none, so the loader reads it as a habit that does not run until someone turns it on;
 //! - when a Copilot sign-in ends within [`ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS`] and the
-//!   agent's vault holds one that lasts longer, take that one, once GitHub answers it. The vault
-//!   itself is never written.
+//!   agent's vault holds one that lasts longer, take that one, once GitHub answers it;
+//! - when GitHub refuses the vault's copy of a Copilot sign-in and answers the one here, save this
+//!   one over it. Nothing else in the vault is written.
 //!
 //! Everything else doctor finds stays as it is and is listed in `skipped_manual`, with who repairs
 //! it and why `--fix` did not: findings that are a person's to repair, and files this module
@@ -975,6 +976,8 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
             renewed["did"] = json!(format!("{}.{}", text_of(&renewed["did"]), told.said));
         }
     }
+    // After the renewals, which may have just taken a good copy from the vault.
+    sign_ins.extend(daemon.mend_vault_copies(true));
     let renewed = sign_ins.iter().filter(|s| s["ok"] == true).count();
 
     let mut applied: Vec<&Repair> = Vec::new();
@@ -1130,7 +1133,7 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
     outcome_for(agent, out, text)
 }
 
-/// One of [`Daemon::renew_sign_ins`]'s receipts, as a line.
+/// A receipt of [`Daemon::renew_sign_ins`] or [`Daemon::mend_vault_copies`], as a line.
 fn sign_in_receipt(renewed: &Value) -> String {
     let name = text_of(&renewed["credential"]);
     format!("sign-in {name}: {}", text_of(&renewed["did"]))
@@ -1148,7 +1151,8 @@ fn plan(daemon: &Daemon, agent: String, scan: &Scan) -> ExecResult {
     let skipped = skipped_manual(scan, &data, &lines);
     let ok = data["ok"] == json!(true);
     let planned: Vec<Value> = scan.repairs.iter().map(Repair::to_json).collect();
-    let sign_ins = daemon.renew_sign_ins(false);
+    let mut sign_ins = daemon.renew_sign_ins(false);
+    sign_ins.extend(daemon.mend_vault_copies(false));
     data["fix"] = json!({
         "dry_run": true,
         "writes": 0,

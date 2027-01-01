@@ -31,8 +31,13 @@ pub struct Account {
     pub instead: Vec<(&'static str, u16, Value)>,
     /// Every request so far, as `METHOD /path`.
     pub asked: Vec<String>,
+    /// What another machine does between this one's read and its next save.
+    pub before_save: Option<Elsewhere>,
     user_key: Option<Key>,
 }
+
+/// A change another machine makes to the account.
+pub type Elsewhere = Box<dyn FnOnce(&mut Account) + Send>;
 
 pub struct StandIn {
     pub url: String,
@@ -65,6 +70,7 @@ impl StandIn {
             sync: json!({"profile": {"organizations": []}, "ciphers": []}),
             instead: Vec::new(),
             asked: Vec::new(),
+            before_save: None,
             user_key: Some(user_key),
         })
     }
@@ -84,6 +90,7 @@ impl StandIn {
             sync: written["sync"].clone(),
             instead: Vec::new(),
             asked: Vec::new(),
+            before_save: None,
             user_key: None,
         })
     }
@@ -219,7 +226,18 @@ impl Account {
         (200, said)
     }
 
+    /// Changes the password of the item at `at`, as another machine would.
+    pub fn resave(&mut self, at: usize, password: &str) {
+        let cipher = &mut self.sync["ciphers"][at];
+        let sealed = crypto::seal(password.as_bytes(), &Zeroizing::new(USER_KEY));
+        cipher["login"]["password"] = json!(sealed.expect("sealed"));
+        cipher["revisionDate"] = json!("2026-12-24T00:00:09Z");
+    }
+
     fn save(&mut self, id: &str, body: &str) -> (u16, Value) {
+        if let Some(elsewhere) = self.before_save.take() {
+            elsewhere(self);
+        }
         if let Some(id) = id.strip_suffix("/delete") {
             let ciphers = self.sync["ciphers"].as_array_mut().expect("a list");
             let Some(cipher) = ciphers.iter_mut().find(|c| c["id"] == id) else {
