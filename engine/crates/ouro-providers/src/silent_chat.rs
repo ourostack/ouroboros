@@ -253,6 +253,9 @@ impl Race {
                     Some(Err(error)) => request.ended = Some(Err(error)),
                     None => {
                         request.ended.get_or_insert(Ok(()));
+                        self.report("silent_chat_attempt_ended", Level::Info, |event| {
+                            event.attr("attempt", id + 1)
+                        });
                     }
                 }
             }
