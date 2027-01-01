@@ -50,7 +50,11 @@ pub(crate) fn settles(line: &Line, data: &Value) -> bool {
     let problem = line.problem.as_deref();
     let agents = line.actor.as_deref() == Some("agent-runnable");
     match line.area.as_str() {
-        "sync" => sync(data).is_some(),
+        // Without a time no try is recorded, or only an old one.
+        "sync" => {
+            let why = data["sync"]["problem"].as_str().unwrap_or_default();
+            sync(data).is_some() && (data["sync"]["at_ms"].is_null() || crate::sync::clears(why))
+        }
         // `off` is a fault of this machine's setup.
         "copies" => {
             agents
@@ -228,14 +232,22 @@ mod tests {
     }
 
     #[test]
-    fn a_push_settles_until_the_remote_refuses_one_of_this_daemons() {
-        let sync = |at: u64, refused: bool| {
-            json!({"started_ms": 1_000, "sync": {"problem": "no", "at_ms": at,
+    fn a_sync_settles_unless_its_sign_in_or_this_daemons_push_was_refused() {
+        let sync = |why: &str, at: Value, refused: bool| {
+            json!({"started_ms": 1_000, "sync": {"problem": why, "at_ms": at,
                 "push_failed": refused}})
         };
-        assert!(holds(&split(sync(900, true)).0, "sync"));
-        assert!(holds(&split(sync(1_100, false)).0, "sync"));
-        assert!(holds(&split(sync(1_100, true)).1, "sync"));
+        let (slow, race) = ("git: no answer in 20 s", "git: rejected (fetch first)");
+        assert!(holds(&split(sync(race, json!(900), true)).0, "sync"));
+        assert!(holds(&split(sync(slow, json!(1_100), false)).0, "sync"));
+        assert!(holds(&split(sync(race, json!(1_100), true)).1, "sync"));
+        let old = sync("it last ran 4 h ago", Value::Null, false);
+        assert!(holds(&split(old).0, "sync"));
+        // Git is refused before it gets to push.
+        for at in [900, 1_100] {
+            let refused = sync("git: Permission denied (publickey)", json!(at), false);
+            assert!(holds(&split(refused).1, "sync"), "{at}");
+        }
     }
 
     #[test]

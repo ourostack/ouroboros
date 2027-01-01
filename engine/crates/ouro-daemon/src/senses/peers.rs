@@ -423,8 +423,8 @@ pub struct Doctor {
 
 impl Doctor {
     /// What of `read` can be told at `now_ms`, and the areas of the red lines left to settle. Such a
-    /// line stands there as one that couldn't be read, so what was told of it before, whether it is
-    /// in hand and since when it can have been red all stay as they were.
+    /// line stands there as `settling`, with its key, so that what was told of it before and whether
+    /// it is in hand stay as they were. The other lines of its area are read as ever.
     fn leave_to_settle(&mut self, read: DoctorRead, now_ms: u64) -> (Vec<Value>, Vec<String>) {
         let most = SETTLES.as_millis() as u64;
         // A daemon that keeps restarting is read at least this often, so after a longer gap (the
@@ -446,11 +446,9 @@ impl Doctor {
         for line in &mut lines {
             let area = line["area"].as_str().unwrap_or_default().to_string();
             let says = line["says"].as_str().unwrap_or_default();
-            if line["ok"] == false
-                && line["settles"] == true
-                && !each_is_new(&problem(&area, line["problem"].as_str(), says))
-            {
-                *line = serde_json::json!({"area": area, "ok": true, "unread": true});
+            let key = problem(&area, line["problem"].as_str(), says);
+            if line["ok"] == false && line["settles"] == true && !each_is_new(&key) {
+                *line = serde_json::json!({"area": area, "ok": true, "settling": key});
                 if !settling.contains(&area) {
                     settling.push(area);
                 }
@@ -1196,7 +1194,20 @@ fn red_notices(
             })
             .cloned(),
     );
-    // An area that couldn't be read in full may still hold what was red in it.
+    // An area that couldn't be read in full may still hold what was red in it, and a line left to
+    // settle is red.
+    let mut kept = |left: &dyn Fn(&str) -> bool| {
+        red.extend(seen.red.iter().filter(|k| left(k)).cloned());
+        for (key, at) in seen.in_hand.iter().filter(|(k, _)| left(k)) {
+            held.entry(key.clone()).or_insert(*at);
+        }
+        for (_, at) in seen.green.iter_mut().filter(|(k, _)| left(k)) {
+            *at = now_ms;
+        }
+    };
+    for key in lines.iter().filter_map(|l| l["settling"].as_str()) {
+        kept(&|k| k == key);
+    }
     let mut unread = BTreeMap::new();
     for line in lines.iter().filter(|l| l["unread"] == true) {
         let area = line["area"].as_str().unwrap_or_default();
@@ -1205,16 +1216,7 @@ fn red_notices(
             seen.unread.get(area).copied().unwrap_or(seen.read_ms),
         );
         let prefix = format!("{area}:");
-        red.extend(seen.red.iter().filter(|k| k.starts_with(&prefix)).cloned());
-        for (key, at) in &seen.in_hand {
-            if key.starts_with(&prefix) {
-                held.entry(key.clone()).or_insert(*at);
-            }
-        }
-        let green = seen.green.iter_mut();
-        for (_, at) in green.filter(|(k, _)| k.starts_with(&prefix)) {
-            *at = now_ms;
-        }
+        kept(&|k| k.starts_with(&prefix));
     }
     seen.unread = unread;
     seen.green.retain(|key, _| !red.contains(key));
@@ -1738,10 +1740,15 @@ pub fn check(
                     && due(told.get(&peer.name.to_lowercase()).copied())
                 {
                     seen.doctor.tried_ms = Some(now_ms);
-                    seen.doctor.again_ms = None;
+                    let again = seen.doctor.again_ms.take();
                     let read = doctor(&host, agent);
                     seen.doctor.error = read.as_ref().err().map(|e| daemon.redactor().redact(e));
                     if read.is_err() {
+                        // Lines left to settle can still be red, so it is soon tried again, until
+                        // the usual time for a read has come.
+                        seen.doctor.again_ms = again
+                            .filter(|_| !due(seen.doctor.read_ms))
+                            .map(|_| now_ms + SETTLES.as_millis() as u64 / 2);
                         for at in seen.doctor.green.values_mut() {
                             *at = now_ms;
                         }

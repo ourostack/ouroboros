@@ -115,6 +115,11 @@ fn cut_off(why: &str) -> bool {
         || why.contains("Operation timed out")
 }
 
+/// Whether `why` names something that clears by itself. A refused sign-in or a setting doesn't.
+pub(crate) fn clears(why: &str) -> bool {
+    may_pass(why) || cut_off(why)
+}
+
 /// Starts the marker of an index that lacks what commits after the one it names changed.
 const BEHIND: &str = "behind ";
 
