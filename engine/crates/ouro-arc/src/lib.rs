@@ -76,10 +76,11 @@ pub use jobs::{
     NewJob, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
 };
 pub use journals::{
-    ApprovalStop, AttemptOutcome, CallMade, ForwardedReminder, InboundEvent, InboundOutcome,
-    RecentTurn, ReconcileResult, RecoveryDecision, ReminderHandoffs, ReminderRelay, ReplayTurn,
-    SENT_ELSEWHERE, SideEffectAttempt, SideEffectRecord, SideEffectRecovery, SideEffectStatus,
-    SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart, TurnStatus,
+    ApprovalStop, AttemptOutcome, CallMade, ForwardedReminder, HAS_STEPPED, InboundEvent,
+    InboundOutcome, RecentTurn, ReconcileResult, RecoveryDecision, ReminderHandoffs, ReminderRelay,
+    ReplayTurn, SENT_ELSEWHERE, SideEffectAttempt, SideEffectRecord, SideEffectRecovery,
+    SideEffectStatus, SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart,
+    TurnStatus,
 };
 pub use machine::UNKNOWN_MACHINE;
 pub use machine_work::{LEFT_ELSEWHERE, MachineWork, WatchWork};

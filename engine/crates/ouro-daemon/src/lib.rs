@@ -4522,7 +4522,7 @@ impl Daemon {
             };
             // Turning a task off means it doesn't wake again. A turn it woke that has done some of
             // its work goes on, as any other turn does.
-            let scheduled = scheduled.filter(|on| *on || turn.payload["stepped"].is_null());
+            let scheduled = scheduled.filter(|on| *on || !turn.has_stepped());
             let schedulers =
                 scheduled.is_some() && heart::scheduler::is_occurrence(&turn.inbound_key);
             if turn.fruitless() >= MAX_TURN_ATTEMPTS && !theirs {

@@ -151,6 +151,11 @@ impl ReplayTurn {
         self.attempts
             .saturating_sub(u32::try_from(stepped).unwrap_or(u32::MAX))
     }
+
+    /// [`TurnAttempt::has_stepped`].
+    pub fn has_stepped(&self) -> bool {
+        self.payload["stepped"].as_u64().unwrap_or(0) > 0 && self.payload["unstepped"] != 1
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -161,6 +166,11 @@ pub struct TurnRecovery {
     pub abandoned: Vec<String>,
 }
 
+/// Whether the turn of an `inbound_journal` row ever finished a step, in SQL. `stepped` alone
+/// doesn't say: a start that doesn't count moves it too.
+pub const HAS_STEPPED: &str = "(coalesce(json_extract(payload, '$.stepped'), 0) > 0 \
+     AND coalesce(json_extract(payload, '$.unstepped'), 0) = 0)";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnAttempt {
     pub inbound_key: String,
@@ -170,6 +180,8 @@ pub struct TurnAttempt {
     /// `max_attempts` bounds. Leaves out those on a build that was on trial
     /// ([`ArcStore::with_trial`]) and those an update cut off.
     pub fruitless: u32,
+    /// Whether it ever finished a step ([`HAS_STEPPED`]).
+    pub has_stepped: bool,
     pub last_error: Option<String>,
 }
 
@@ -1162,7 +1174,7 @@ impl ArcStore {
             let asked = |row: &str| {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
-                     '$.stepped', '$.stalls', '$.spared', '$.alive_ms')"
+                     '$.stepped', '$.stalls', '$.spared', '$.unstepped', '$.alive_ms')"
                 )
             };
             let sql = format!(
@@ -1381,10 +1393,10 @@ impl ArcStore {
         self.transaction(|tx| {
             tx.conn().execute(
                 "UPDATE inbound_journal SET payload = \
-                 json_set(json_remove(payload, '$.spared'), '$.stepped', t.attempts) \
+                 json_set(json_remove(payload, '$.spared', '$.unstepped'), '$.stepped', t.attempts) \
                  FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1 \
                  AND (json_extract(payload, '$.stepped') IS NOT t.attempts \
-                 OR json_extract(payload, '$.spared') IS t.attempts)",
+                 OR json_extract(payload, '$.unstepped') IS NOT NULL)",
                 params![inbound_key],
             )?;
             Ok(())
@@ -2592,13 +2604,15 @@ fn refused_in(tx: &Tx<'_>, key: &str) -> Result<bool> {
 
 /// Takes the last attempt of the turns the SQL condition `which` picks, with `arg` as its `?1`,
 /// out of their counted starts. `stepped` holds that in the inbound payload, which every build
-/// reads, and `spared` names the attempt, so doing it twice changes nothing. An attempt that
-/// finished a step doesn't count anyway.
+/// reads, and `spared` names the attempt, so doing it twice changes nothing. `unstepped` keeps
+/// whether the turn had yet to finish a step. An attempt that finished one doesn't count anyway.
 fn spare_attempts(tx: &Tx<'_>, which: &str, arg: Option<&str>) -> Result<()> {
     tx.conn().execute(
         &format!(
             "UPDATE inbound_journal SET payload = json_set(payload, '$.spared', t.attempts, \
-             '$.stepped', coalesce(json_extract(payload, '$.stepped'), 0) + 1) \
+             '$.stepped', coalesce(json_extract(payload, '$.stepped'), 0) + 1, \
+             '$.unstepped', coalesce(json_extract(payload, '$.unstepped'), \
+                 coalesce(json_extract(payload, '$.stepped'), 0) = 0)) \
              FROM turn_attempts t WHERE t.inbound_key = idempotency_key AND {which} \
              AND json_extract(payload, '$.spared') IS NOT t.attempts \
              AND json_extract(payload, '$.stepped') IS NOT t.attempts"
@@ -2612,10 +2626,12 @@ fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {
     let raw = tx
         .conn()
         .query_row(
-            "SELECT t.attempts, t.status, t.last_error, \
-             max(0, t.attempts - coalesce(json_extract(i.payload, '$.stepped'), 0)) \
-             FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
-             WHERE t.inbound_key = ?1",
+            &format!(
+                "SELECT t.attempts, t.status, t.last_error, \
+                 max(0, t.attempts - coalesce(json_extract(payload, '$.stepped'), 0)), {HAS_STEPPED} \
+                 FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
+                 WHERE t.inbound_key = ?1"
+            ),
             params![key],
             |r| {
                 Ok((
@@ -2623,17 +2639,19 @@ fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, u32>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             },
         )
         .optional()?;
-    raw.map(|(attempts, status, last_error, fruitless)| {
+    raw.map(|(attempts, status, last_error, fruitless, has_stepped)| {
         Ok(TurnAttempt {
             inbound_key: key.to_string(),
             status: TurnStatus::parse(&status, key)?,
             attempts: u32::try_from(from_i64(attempts, "turn_attempts", key, "attempts")?)
                 .map_err(|_| corrupt("turn_attempts", key, "attempts out of range".into()))?,
             fruitless,
+            has_stepped,
             last_error,
         })
     })

@@ -373,15 +373,37 @@ fn a_spared_start_that_is_put_back_spares_no_other() {
         s.defer_waiting_turn("k", 2).unwrap();
         assert_eq!(counted(), (1, 1));
     }
-    start(2, false);
-    assert_eq!(counted(), (2, 2));
-    s.defer_waiting_turn("k", 2).unwrap();
-    // One that finished a step stays counted as a start, on trial or not.
+    let has_stepped = || {
+        let replay = s.recover_incomplete(3).unwrap().replay;
+        let (turn, found) = (s.turn_attempt("k").unwrap().unwrap(), &replay[0]);
+        assert_eq!(turn.has_stepped, found.has_stepped());
+        turn.has_stepped
+    };
+    // One start let off and another put back: free starts are no steps.
     start(2, true);
+    assert!(!has_stepped());
+    start(3, true);
+    s.defer_waiting_turn("k", 3).unwrap();
+    assert_eq!((counted(), has_stepped()), ((2, 1), false));
+    start(3, false);
+    s.note_turn_step("k").unwrap();
+    assert!(has_stepped());
+    start(4, true);
+    assert_eq!((counted(), has_stepped()), ((4, 0), true));
+}
+
+/// A start that finished a step stays counted as a start, on trial or not.
+#[test]
+fn a_start_that_finished_a_step_is_not_put_back() {
+    let b = bundle();
+    let s = store_in(b.path()).with_trial(Arc::new(|| true));
+    s.record_inbound(&inbound("k", &json!({})), 1).unwrap();
+    s.begin_turn("k", 3, 10).unwrap();
     s.note_turn_step("k").unwrap();
     s.note_update_cuts_turns().unwrap();
-    s.defer_waiting_turn("k", 2).unwrap();
-    assert_eq!(counted(), (2, 0));
+    s.defer_waiting_turn("k", 1).unwrap();
+    let turn = s.turn_attempt("k").unwrap().unwrap();
+    assert_eq!((turn.attempts, turn.fruitless), (1, 0));
 }
 
 /// The counted starts of `key` once a new daemon has taken its running turn up.

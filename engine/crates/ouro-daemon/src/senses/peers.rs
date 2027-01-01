@@ -441,9 +441,10 @@ pub fn gap_delivery(root: &Path, receipt: &Value) -> std::io::Result<GapDelivery
         )
     } else if let Some(inbound) = receipt["inbound_key"].as_str() {
         format!(
-            "SELECT t.status, t.last_error, json_extract(j.payload, '$.stepped') AS stepped \
+            "SELECT t.status, t.last_error, {} AS stepped \
              FROM turn_attempts t JOIN inbound_journal j ON j.idempotency_key = t.inbound_key \
              WHERE t.inbound_key = '{}'",
+            ouro_arc::HAS_STEPPED,
             inbound.replace('\'', "''")
         )
     } else {
@@ -457,7 +458,7 @@ pub fn gap_delivery(root: &Path, receipt: &Value) -> std::io::Result<GapDelivery
     if receipt["wake"].is_string() {
         return Ok(GapDelivery::Delivered);
     }
-    if row["stepped"].as_u64().is_some_and(|step| step > 0) {
+    if row["stepped"] == 1 {
         return Ok(GapDelivery::Delivered);
     }
     match row["status"].as_str() {

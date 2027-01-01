@@ -692,7 +692,9 @@ impl Host {
             payload["came_from"] = json!(newest.machine);
             // It has made no starts yet, so none are let off.
             if let Some(payload) = payload.as_object_mut() {
-                payload.retain(|field, _| !matches!(field.as_str(), "stepped" | "spared"));
+                payload.retain(|field, _| {
+                    !matches!(field.as_str(), "stepped" | "spared" | "unstepped")
+                });
             }
             // It answers them all, so when they answer different messages no one place is right.
             let target = |payload: &Value| {
