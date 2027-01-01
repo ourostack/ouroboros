@@ -282,8 +282,8 @@ const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
 ];
 
 /// Said beside the message it's about, in every turn but a guest's, which can't save a remark.
-/// Only in the instructions, Claude Sonnet 5.5 saved 13 of 25 remarks worth keeping; here, 15 of 15
-/// (`examples/heard_once.rs`, 1 January 2027).
+/// Only in the instructions, Claude Sonnet 5.5 saved 13 of 25 remarks worth keeping; here, 25 of 25
+/// (`examples/heard_once.rs tuned`, 1 January 2027).
 const REMARK: &str = "Before you answer, decide whether this should be remembered. If it puts you right on anything that can come up again (units, an address, whose something is, who decides, how a device works, their style), or says what they loved, call record_feedback with this message_id first. Fixing it here isn't remembering it. A typo, a change of mind or a detail of this one job doesn't count.";
 
 /// Told in a chat that streams, so the agent's own text is its voice there and `send_message`,
