@@ -416,7 +416,7 @@ fn at_lull(
 }
 
 /// The areas of `lines` that are green, each with no red line.
-fn green(lines: &[(String, bool)]) -> BTreeSet<String> {
+pub(crate) fn green(lines: &[(String, bool)]) -> BTreeSet<String> {
     let red: BTreeSet<&String> = lines.iter().filter(|(_, ok)| !ok).map(|(a, _)| a).collect();
     lines
         .iter()

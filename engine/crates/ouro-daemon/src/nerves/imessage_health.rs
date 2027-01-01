@@ -1445,6 +1445,7 @@ impl SelfHealingScorecard {
                 format!("{} replies without a receipt", senses())
             }
             sense_codes::SENSE_MESSAGE_UNANSWERED => format!("{} message unanswered", senses()),
+            sense_codes::SENSE_ANSWERS_SLOW => format!("{} answers slow", senses()),
             other => other.replace('_', " "),
         }
     }

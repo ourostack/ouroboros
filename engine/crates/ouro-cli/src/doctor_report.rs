@@ -13,6 +13,7 @@ use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
 use ouro_daemon::hands::desk::BROWSER;
 use ouro_daemon::heart::launchd;
+use ouro_daemon::nerves::sense_checks::codes::SENSE_ANSWERS_SLOW;
 use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
 use ouro_daemon::providers::{LaneProbe, NONE_REACHED, Silence, lane_probe_diagnostics};
 use ouro_daemon::senses::peers::SIGN_IN_ENDS;
@@ -672,12 +673,12 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
         return;
     };
     let mut failed = false;
-    // One whose replies go missing is asked too: what it answers may be why.
+    // One whose replies go missing or come slowly is asked too: what it answers may be why.
     let asked = |s: &&mut Value| {
         s["ok"] == true
             || matches!(
                 s["code"].as_str(),
-                Some("sense_sends_unconfirmed" | "sense_message_unanswered")
+                Some("sense_sends_unconfirmed" | "sense_message_unanswered" | "sense_answers_slow")
             )
     };
     let here = |s: &&mut Value| s["runs_on"].is_null();
@@ -701,7 +702,7 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
             ));
             s["says"] = json!(format!("its live round trip failed: {error}"));
             s["fix"] = json!(fix.replace("--agent <agent>", &format!("--agent {word}")));
-            if s["ok"] == true {
+            if s["ok"] == true || s["code"] == SENSE_ANSWERS_SLOW {
                 s["code"] = json!("sense_probe_failed");
             }
             s["actor"] = json!("agent-runnable");
@@ -2609,6 +2610,11 @@ pub(crate) fn listed(data: &Value, lines: &[Line]) -> Value {
     Value::Array(listed)
 }
 
+/// The area of slow answers on sense `area`.
+pub(crate) fn answers_area(area: &str) -> String {
+    format!("{area} answers")
+}
+
 /// The report's lines, read from its JSON alone.
 pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let empty = Vec::new();
@@ -2638,6 +2644,20 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
 
     for s in data["senses"].as_array().unwrap_or(&empty) {
         let area = text(&s["sense"]);
+        // Its own line, there only while it is red: an update that turns a green line red is put
+        // back, and how long people waited yesterday says nothing about the new build.
+        if s["code"] == SENSE_ANSWERS_SLOW {
+            out.push(Line::green(&area, "connected"));
+            out.push(Line {
+                problem: Some(SENSE_ANSWERS_SLOW.into()),
+                ..Line::red(
+                    &answers_area(&area),
+                    &json!({"message": s["says"],
+                    "repair": s["fix"], "actor": s["actor"]}),
+                )
+            });
+            continue;
+        }
         out.push(if s["ok"] == json!(true) {
             Line {
                 incoming_unproven: matches!(s["incoming"].as_str(), Some("quiet" | "unproven")),
@@ -4879,6 +4899,31 @@ for line in sys.stdin:
         });
         assert!(render("sample", &lines(&d))[1].contains("red    its live round trip failed"));
         assert!(d["senses"][0]["incoming"].is_null());
+    }
+
+    #[test]
+    fn slow_answers_are_red_on_their_own_line_so_no_update_is_put_back_for_them() {
+        let areas = |senses: Value| {
+            let mut d = data();
+            d["senses"] = senses;
+            let all: Vec<_> = lines(&d).into_iter().map(|l| (l.area, l.ok)).collect();
+            (crate::auto_update::green(&all), all)
+        };
+        let (before, _) = areas(json!([{"sense": "imessage", "ok": true, "says": "connected"}]));
+        let (after, all) = areas(json!([{"sense": "imessage", "ok": false, "fix": "f",
+            "code": SENSE_ANSWERS_SLOW, "says": "slow", "actor": "agent-runnable"}]));
+        assert_eq!(after, before, "no line that was green is lost");
+        assert!(all.contains(&("imessage answers".into(), false)), "{all:?}");
+
+        let mut d = data();
+        d["senses"] = json!([{"sense": "imessage", "ok": false, "code": SENSE_ANSWERS_SLOW,
+            "says": "slow", "runs_on": null}]);
+        probe_senses(&mut d, "sample", |_| {
+            Ok(json!({"ok": false, "error": "signed out"}))
+        });
+        let all = lines(&d);
+        let line = all.iter().find(|l| l.area == "imessage").unwrap();
+        assert!(!line.ok && line.says.contains("signed out"), "{line:?}");
     }
 
     #[test]
