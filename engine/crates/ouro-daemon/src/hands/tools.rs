@@ -1776,6 +1776,7 @@ impl DaemonTools {
         let goes = goes.as_deref().unwrap_or(text);
         if attachments.is_empty()
             && !tried
+            && !host.has_turn_answer(sense, conversation_id, goes)
             && !host
                 .was_handed(sense, &idempotency_key)
                 .map_err(|e| e.to_string())?
@@ -1821,6 +1822,7 @@ impl DaemonTools {
             // The turn there would say it, and nothing checks a turn's own words against this.
             if sense == IMESSAGE_SENSE
                 && !tried
+                && !host.has_turn_answer(sense, conversation_id, goes)
                 && let Some(why) = host.unsettled_repeat(conversation_id, to.in_reply_to, goes)?
             {
                 return Err(why);
@@ -1889,6 +1891,19 @@ impl DaemonTools {
                 name_people(&mut receipt, &host, ctx.trust, self.clock.now_ms());
                 return Ok(send_receipt(receipt, unannounced));
             }
+        }
+        if attachments.is_empty() && made_here {
+            host.reserve_turn_answer(
+                sense,
+                conversation_id,
+                &Handed {
+                    from: &ctx.session_id,
+                    text: goes,
+                    in_reply_to: to.in_reply_to,
+                    key: &idempotency_key,
+                },
+                cancel,
+            )?;
         }
         let recorder = self.recorder();
         let result = if made_here && sense == receipts::PEERS && attachments.is_empty() {
@@ -1977,6 +1992,7 @@ impl DaemonTools {
         if let Some(copies) = copies {
             copies.after_send(&idempotency_key, result.is_err());
         }
+        host.finish_direct_answer(sense, conversation_id, &idempotency_key);
         let sent = match result.map_err(|error| {
             // Only when it certainly didn't go out: "carry on another way" after a send that
             // may have would send it twice.
