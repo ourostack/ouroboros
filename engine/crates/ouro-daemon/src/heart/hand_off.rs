@@ -187,6 +187,14 @@ impl HandOff {
         }
     }
 
+    /// Whether nothing it set up wakes it any more: it ended or stopped early.
+    fn is_over(&self) -> bool {
+        let stopped = |e: &Ended| e.stopped.is_some();
+        self.done
+            || self.ended.as_ref().is_some_and(stopped)
+            || self.news.as_ref().is_some_and(|n| n.kind == Kind::Ended)
+    }
+
     /// The news has reached the asker, or is on its way in a reminder of its own.
     fn told(&mut self) {
         if self.news.take().is_some_and(|n| n.kind == Kind::Ended) {
@@ -365,11 +373,7 @@ pub(crate) fn woke(
     if task.as_ref().is_some_and(|t| t.body.status == "cancelled") {
         return Ok(Some("The handed-off job that set it up was cancelled."));
     }
-    let over = job.done
-        || job.ended.is_some_and(|e| e.stopped.is_some())
-        || job.news.is_some_and(|n| n.kind == Kind::Ended)
-        || task.is_none_or(|t| arc.elsewhere()(t.body.machine_id.as_deref()));
-    if over {
+    if job.is_over() || task.is_none_or(|t| arc.elsewhere()(t.body.machine_id.as_deref())) {
         return Ok(None);
     }
     update(arc, &id, |job, _| {
@@ -381,6 +385,68 @@ pub(crate) fn woke(
             woke: true,
         });
         Ok(Some("Given to the handed-off job that waits for it."))
+    })
+}
+
+/// The job that goes on when each of `tasks` is due, by the task's id, as [`woke`] decides it.
+/// Another machine's job has no record here, so its session and its own task say it instead.
+pub(crate) fn woken(
+    arc: &ArcStore,
+    tasks: &[ScheduledTask],
+) -> ouro_arc::Result<HashMap<String, String>> {
+    let jobs = arc.list(KIND_HAND_OFFS)?.into_iter();
+    let jobs: Vec<(String, HandOff)> = jobs
+        .filter_map(|rec| Some((rec.id, serde_json::from_value(rec.body).ok()?)))
+        .collect();
+    let elsewhere = arc.elsewhere();
+    let mut woken = HashMap::new();
+    for task in tasks {
+        let job = if elsewhere(task.machine_id.as_deref()) {
+            let made_in = task.created_by_session.as_deref().and_then(job_in);
+            let Some(id) = made_in.filter(|id| is_job(id)) else {
+                continue;
+            };
+            let going = ["active", "running", TASK_WATCHING, TASK_PAUSED, "cancelled"];
+            let goes_on = is_own(id, &HandOff::default(), task)
+                && arc
+                    .get_scheduled_task(id)?
+                    .is_some_and(|t| going.contains(&t.body.status.as_str()));
+            goes_on.then_some(id)
+        } else {
+            let own = jobs.iter().find(|(id, job)| is_own(id, job, task));
+            own.filter(|(_, job)| !job.is_over())
+                .map(|(id, _)| id.as_str())
+        };
+        if let Some(id) = job {
+            woken.insert(task.id.clone(), id.to_string());
+        }
+    }
+    Ok(woken)
+}
+
+/// How a list says that a task only wakes `job`, which it names to a turn that may see that job.
+pub(crate) fn wakes_only(arc: &ArcStore, job: &str, ctx: &ToolContext) -> String {
+    let seen = || {
+        let task = arc.get_scheduled_task(job).ok().flatten()?.body;
+        let here = ouro_hands::alarms::visible_chat(arc, ctx)
+            .is_none_or(|chat| task.created_by_session == Some(chat));
+        Some(here && is_shown(&task, ctx.trust))
+    };
+    let who = if job_in(&ctx.session_id) == Some(job) {
+        format!("this handed-off job (`{job}`)")
+    } else if seen() == Some(true) {
+        format!("handed-off job `{job}`")
+    } else {
+        "the handed-off job that set it".into()
+    };
+    format!("only {who}, which goes on with the prompt; no separate work starts")
+}
+
+/// [`wakes_only`] for one task, for the tools that list the alarms related to a new one.
+pub(crate) fn wakes_of(store: Arc<ArcStore>) -> Arc<ouro_hands::alarms::Wakes> {
+    Arc::new(move |task, ctx| {
+        let woken = woken(&store, std::slice::from_ref(task)).ok()?;
+        Some(wakes_only(&store, woken.get(&task.id)?, ctx))
     })
 }
 

@@ -124,6 +124,7 @@ pub struct ScheduleTools {
     jobs: Option<Arc<ouro_hands::JobManager>>,
     habit_write: Mutex<()>,
     is_card: IsCard,
+    wakes: Arc<alarms::Wakes>,
 }
 
 /// Says whether a `track/slug` is a card on one of the agent's desks.
@@ -164,6 +165,7 @@ fn given<'a>(input: &'a Value, key: &str) -> Option<&'a Value> {
 impl ScheduleTools {
     pub fn new(store: Arc<ArcStore>, clock: Arc<dyn Clock>) -> Self {
         Self {
+            wakes: hand_off::wakes_of(Arc::clone(&store)),
             store,
             sense_host: Arc::default(),
             clock,
@@ -239,6 +241,7 @@ impl ScheduleTools {
         alarms::Names {
             redactor: &self.redactor,
             is_card: &*self.is_card,
+            wakes: &*self.wakes,
         }
     }
 
@@ -552,6 +555,7 @@ impl ScheduleTools {
             .map_err(|e| e.to_string())?;
         all_tasks.retain(|task| self.is_shown(task, ctx));
         all_tasks.retain(|task| hand_off::is_shown(task, ctx.trust));
+        let woken = hand_off::woken(&self.store, &all_tasks).map_err(|e| e.to_string())?;
         let machines = self.machines();
         // One no copy goes by is shown as it was given.
         let machine = |home: &str| home_name(home, &machines).unwrap_or(home).to_string();
@@ -652,11 +656,16 @@ impl ScheduleTools {
             let runs_as = (is_active && !ctx.trust.is_guest() && will_run_as_guest(&task)).then_some(
                 "a guest's turn, which can't open your private folders; if you made this for yourself (`id` shows the session it came from), schedule it again here, then cancel this one",
             );
+            let wakes = woken.get(&task.id).filter(|_| is_active);
+            let wakes = wakes.map(|job| hand_off::wakes_only(&self.store, job, ctx));
             if asked.is_none() {
                 let (machine, watch) = (machine.as_deref(), monitor.as_ref());
                 let mut brief = self.brief_task(&task, status, machine, watch);
                 if let Some(how) = runs_as {
                     brief["runs_as"] = json!(how);
+                }
+                if let Some(whom) = wakes {
+                    brief["wakes"] = json!(whom);
                 }
                 scheduled_tasks.push(match own {
                     true => brief,
@@ -683,6 +692,7 @@ impl ScheduleTools {
                 "target_conversation_id": task.target_conversation_id,
                 "created_by_session": task.created_by_session,
                 "runs_as": runs_as,
+                "wakes": wakes,
                 "machine": machine,
                 "job": unconfirmed,
                 "last_receipt": last_receipt,
