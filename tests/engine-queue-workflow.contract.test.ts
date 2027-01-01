@@ -233,6 +233,12 @@ describe("the slices of the engine's tests", () => {
     expect(listed.filter((slice) => !excluded.includes(slice))).toEqual(Array.from({ length: slices }, (_, at) => at + 1))
   })
 
+  // GitHub reads one that doesn't exist as empty, so a step that asks for it never runs, and nothing says so.
+  it("leave no step that asks for a matrix value they don't have", () => {
+    const asked = [...text.matchAll(/\bmatrix\.(\w+)/g)].map(([, name]) => name!)
+    expect([...new Set(asked)].sort()).toEqual(["os", "slice"])
+  })
+
   it("are dealt out by the numbers the jobs have", () => {
     expect(match(/( cargo nextest run .*)\n/)).toBe(' cargo nextest run --workspace --locked --partition "hash:${{ matrix.slice }}/$SLICES"')
   })
