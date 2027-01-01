@@ -78,9 +78,7 @@ fn a_big_pile_gives_up_what_matters_and_every_warning() {
         now_ms: today,
     };
     let plain = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut found: BTreeMap<(&str, bool), (usize, usize)> = BTreeMap::new();
-    let mut to_read: BTreeMap<bool, usize> = BTreeMap::new();
-    for case in cases {
+    let look = |case: &Value| {
         let also: Vec<String> = serde_json::from_value(case["also"].clone()).unwrap();
         let hits = store
             .look_up_worded(case["query"].as_str(), &also, &options, &|_| true)
@@ -96,6 +94,21 @@ fn a_big_pile_gives_up_what_matters_and_every_warning() {
         let given = candidates
             .iter()
             .any(|hit| plain(&hit.snippet).contains(&start));
+        (shown, given)
+    };
+    // Each search reads the whole pile, which takes minutes one after another.
+    let looked: Vec<(bool, bool)> = std::thread::scope(|scope| {
+        let parts: Vec<_> = cases
+            .chunks(cases.len().div_ceil(4))
+            .map(|part| scope.spawn(|| part.iter().map(look).collect::<Vec<_>>()))
+            .collect();
+        let done = parts.into_iter().map(|part| part.join().unwrap());
+        done.flatten().collect()
+    });
+    assert_eq!(looked.len(), cases.len());
+    let mut found: BTreeMap<(&str, bool), (usize, usize)> = BTreeMap::new();
+    let mut to_read: BTreeMap<bool, usize> = BTreeMap::new();
+    for (case, (shown, given)) in cases.iter().zip(looked) {
         *to_read.entry(case["lang"] == "en").or_insert(0) += usize::from(given);
         let key = (
             case["lang"].as_str().unwrap(),
