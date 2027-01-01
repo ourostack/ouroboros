@@ -15,8 +15,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use patience::until;
+
 type CallLog = Arc<Mutex<Vec<(String, Value)>>>;
 
+#[path = "../../../test-support/patience.rs"]
+mod patience;
 #[path = "../../paused-tests.rs"]
 mod paused_tests;
 mod received;
@@ -815,10 +819,6 @@ fn it_asks_telegram_for_messages_only_while_its_agent_is_there() {
     assert_eq!(polls(), 0);
 
     MockHost::refuse_next(&back, 0);
-    assert!(sense.client().wait_connected(Duration::from_secs(30)));
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while polls() == 0 && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(polls() > 0);
+    assert!(sense.client().wait_connected(PATIENCE));
+    until("it asks Telegram for messages", || polls() > 0);
 }
