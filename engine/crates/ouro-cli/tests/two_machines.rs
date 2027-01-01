@@ -598,9 +598,27 @@ fn a_clone_says_when_it_compared_nothing_and_a_running_daemon_takes_up_sync() {
     // An earlier clone turned sync on, and stopped before the daemon took it up.
     agent["sync"]["enabled"] = json!(true);
     std::fs::write(&path, agent.to_string()).unwrap();
+    // It is in the middle of a turn, so `restart` answers before the old daemon has stopped.
+    let old = read_descriptor(&bundle).unwrap();
+    let busy = ControlClient::from_descriptor(&old);
+    let asks = busy.clone();
+    let turn = std::thread::spawn(move || {
+        let ask = json!({"message": r#"/tool shell {"command":"sleep 300"}"#, "trust": "family"});
+        asks.post_message("desk", &ask)
+    });
+    wait_for("the turn runs", Duration::from_secs(60), || {
+        let status = busy.status().ok()?;
+        let turns = status["active_turns"].as_array()?;
+        (!turns.is_empty()).then_some(())
+    });
     let (code, said) = clone_to(&home, &[&remote, "--agent", "twin"]);
     assert_eq!(said["data"]["compared"], true, "{said}");
     assert_eq!(code, Some(3), "{said}");
+    let new = read_descriptor(&bundle).expect("a daemon runs once the clone is done");
+    assert_ne!(new.pid, old.pid, "the clone ended before the restart");
+    let health = ControlClient::from_descriptor(&new).health().unwrap();
+    assert_eq!(health["meets_copies"], true, "{health}");
+    let _ = turn.join().unwrap();
 }
 
 #[test]
