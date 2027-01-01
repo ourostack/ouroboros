@@ -803,17 +803,12 @@ fn send_calls(turn: &[Message]) -> impl Iterator<Item = SendCall<'_>> {
         })
 }
 
-/// How long after an iMessage was tried its verdict is still news to a turn that never heard it
-/// was in doubt. Chosen by the agent that fixed #3841, 2026-12-27, so a retried turn or a guest's
-/// first one isn't sent every old verdict. A judgement, not measured.
+/// How long after an iMessage was tried a turn whose history no longer holds what became of it is
+/// told that again in full. Later, a settled one that a turn here was told of is left out, and one
+/// still in doubt is only counted. Chosen by the agent that fixed #3841, 2026-12-27, so a retried
+/// turn or a guest's first one isn't sent every old verdict; those in doubt since #6502,
+/// 2027-01-01. A judgement, not measured.
 const SETTLED_NEWS_MS: u64 = 24 * 60 * 60 * 1000;
-
-/// Whether what became of an iMessage is left out for a turn that hasn't been told of it: it is
-/// settled, `old`, and `on_record` for another turn here. A verdict no turn has heard is always
-/// told, however late it came.
-fn stale_news(kind: ouro_arc::MomentKind, old: bool, on_record: impl FnOnce() -> bool) -> bool {
-    kind != ouro_arc::MomentKind::Unconfirmed && old && on_record()
-}
 
 /// What became of `send`, as a turn is told it.
 fn imessage_status(send: &ouro_arc::Moment) -> String {
@@ -822,14 +817,7 @@ fn imessage_status(send: &ouro_arc::Moment) -> String {
             "not sent after all: it reached nobody".into()
         }
         Some(id) => format!("now confirmed (message {id})"),
-        None => format!(
-            "delivery unconfirmed. {}",
-            if send.session.starts_with("a2a:") {
-                "It may have arrived. Check this chat with peek_session before resending; if still unconfirmed, check with the peer."
-            } else {
-                ouro_sense_host::host::CHECK_IMESSAGE
-            }
-        ),
+        None => format!("delivery unconfirmed. {}", in_doubt(send)),
     };
     if send
         .message_id
@@ -841,17 +829,54 @@ fn imessage_status(send: &ouro_arc::Moment) -> String {
     status
 }
 
-/// Whether an opening in `history` tells what has become of `send` by now. One that only says it
+/// What to do about a send nobody confirmed.
+fn in_doubt(send: &ouro_arc::Moment) -> &'static str {
+    if send.session.starts_with("a2a:") {
+        "It may have arrived. Check this chat with peek_session before resending; if still unconfirmed, check with the peer."
+    } else {
+        ouro_sense_host::host::CHECK_IMESSAGE
+    }
+}
+
+/// The sends still in doubt that a turn here was told of in full, oldest first, as one line.
+fn doubts_counted(sends: &[&ouro_arc::Moment]) -> Option<String> {
+    let (first, last) = (sends.first()?, sends.last()?);
+    let at = |ms| format_utc_iso8601(ms);
+    // `until` leaves out its own second.
+    let read =
+        json!({"session": first.session, "since": at(first.at_ms), "until": at(last.at_ms + 1000)});
+    Some(format!(
+        "[Older {}s to this chat whose delivery is still unconfirmed: {}, sent from {} to {}. This chat was told of each in full before. Any of them may have arrived. {} `peek_session {read}` shows what they said, and `older` in its answer any left out.]",
+        send_sense(first),
+        sends.len(),
+        at(first.at_ms),
+        at(last.at_ms),
+        in_doubt(first),
+    ))
+}
+
+/// A send as a turn is told of it: how the line starts, that with what became of it, and the words.
+struct SendLine {
+    attempt: String,
+    header: String,
+    words: String,
+}
+
+impl SendLine {
+    /// Whether one of `told` holds `start` and the words.
+    fn seen(&self, told: &[&str], start: &str) -> bool {
+        let mut told = told.iter();
+        told.any(|text| text.contains(start) && text.contains(&self.words))
+    }
+}
+
+/// Whether one of the openings `told` tells what has become of `send` by now. One that only says it
 /// was in doubt doesn't: a trim can leave that one out, and then nobody hears how it ended.
-fn verdict_on_record(
-    history: &[Message],
-    send: &ouro_arc::Moment,
-    redactor: &SecretRedactor,
-) -> bool {
+fn verdict_on_record(told: &[&str], send: &ouro_arc::Moment, redactor: &SecretRedactor) -> bool {
     let at = format_utc_iso8601(send.at_ms);
     let verdict = redactor.redact(&format!(" at {at}: {}]", imessage_status(send)));
     let verdict = neutralize_turn_context_tags(&verdict);
-    history.iter().filter_map(turn_context_of).any(|text| {
+    told.iter().any(|text| {
         text.lines().any(|line| {
             line.starts_with(&format!("[Outgoing {}", send_sense(send))) && line.contains(&*verdict)
         })
@@ -8382,8 +8407,96 @@ impl Daemon {
         }
     }
 
-    /// What a turn sent `history` still has to hear of `sends`, each with whether it is
-    /// [`stale_news`].
+    fn send_line(
+        &self,
+        req: &TurnRequest,
+        shared: &SharedState,
+        send: &ouro_arc::Moment,
+    ) -> Result<SendLine> {
+        let at = format_utc_iso8601(send.at_ms);
+        let clean = |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
+        // A file's name, why a part failed and the sending session aren't a guest's.
+        let (from, said) = if req.trust.is_guest() {
+            let (record, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
+            let receipt = record.and_then(|r| r.receipt).unwrap_or(Value::Null);
+            let said = stored
+                .map(|s| said_in(&s.payload, &receipt))
+                .unwrap_or_default();
+            let doubted = send.kind == ouro_arc::MomentKind::Unconfirmed;
+            let parts = doubted.then(|| parts_in(&send.text)).flatten();
+            (String::new(), parts.unwrap_or_default() + &said)
+        } else {
+            let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
+            (format!(" from {from}"), send.text.clone())
+        };
+        let sense = send_sense(send);
+        let attempt = clean(&format!("[Outgoing {sense}{from} at {at}: "));
+        let header = format!("{attempt}{}]", clean(&imessage_status(send)));
+        let words = clean(&said);
+        Ok(SendLine {
+            attempt,
+            header,
+            words,
+        })
+    }
+
+    /// Each of `sends` with whether it is old and a turn here was told how it stands. A cut takes
+    /// that turn's opening out of the history, so the first turn to find it there notes it, for
+    /// turns that are sent the chat at the same trust.
+    fn with_told(
+        &self,
+        req: &TurnRequest,
+        shared: &SharedState,
+        sends: Vec<ouro_arc::Moment>,
+        history: &[Message],
+        history_trust: Trust,
+    ) -> Result<Vec<(ouro_arc::Moment, bool)>> {
+        let now = self.clock.now_ms();
+        let prefix = format!("send-told:{}:{history_trust:?}:", req.session);
+        let noted: BTreeSet<String> = shared.arc.flags_with(&prefix)?.into_iter().collect();
+        // A turn can save its opening and end before a model reads it, so only an answer of its own
+        // shows that one did.
+        let (mut read, mut opening) = (Vec::new(), None);
+        for message in history.iter().filter(|m| m.removed.is_none()) {
+            if turn_context_of(message).is_some() {
+                opening = Some(message);
+            } else if message.role == Role::Assistant && !message.proactive_outbound {
+                read.extend(opening.take().cloned());
+            }
+        }
+        let heard = evidence_sent(req, history_trust, &read);
+        // A guest or a clean turn isn't told again how a send ended that another turn heard of.
+        let by_any: Vec<&str> = read.iter().filter_map(turn_context_of).collect();
+        let told = |send: &ouro_arc::Moment| -> Result<bool> {
+            let doubted = send.kind == ouro_arc::MomentKind::Unconfirmed;
+            // Only Family's turns can read the chat's sends, so no other is left with a count.
+            if now.saturating_sub(send.at_ms) <= SETTLED_NEWS_MS
+                || doubted && req.trust != Trust::Family
+            {
+                return Ok(false);
+            }
+            let note = format!("{prefix}{:?}:{}", send.kind, send.key);
+            if noted.contains(&note) {
+                return Ok(true);
+            }
+            let noting = if doubted {
+                let line = self.send_line(req, shared, send)?;
+                line.seen(&heard, &line.header)
+            } else {
+                verdict_on_record(&heard, send, &self.redactor)
+            };
+            if noting {
+                shared.arc.set_flag(&note, true, now)?;
+            }
+            Ok(noting || !doubted && verdict_on_record(&by_any, send, &self.redactor))
+        };
+        (sends.into_iter())
+            .map(|send| told(&send).map(|told| (send, told)))
+            .collect()
+    }
+
+    /// What a turn sent `history` still has to hear of `sends`, each as [`Self::with_told`] gives
+    /// it.
     fn imessage_news(
         &self,
         req: &TurnRequest,
@@ -8393,43 +8506,28 @@ impl Daemon {
         history_trust: Trust,
     ) -> Result<String> {
         let told = evidence_sent(req, history_trust, history);
-        let mut news = String::new();
-        for (send, stale) in sends.iter().rev() {
-            let at = format_utc_iso8601(send.at_ms);
-            let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
+        let (mut news, mut counted) = (String::new(), Vec::new());
+        for (send, told_before) in sends.iter().rev() {
             let settled = send.kind != ouro_arc::MomentKind::Unconfirmed;
-            let status = imessage_status(send);
-            let clean =
-                |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
-            // A file's name, why a part failed and the sending session aren't a guest's.
-            let (from, said) = if req.trust.is_guest() {
-                let (record, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
-                let receipt = record.and_then(|r| r.receipt).unwrap_or(Value::Null);
-                let said = stored
-                    .map(|s| said_in(&s.payload, &receipt))
-                    .unwrap_or_default();
-                let parts = (!settled).then(|| parts_in(&send.text)).flatten();
-                (String::new(), parts.unwrap_or_default() + &said)
-            } else {
-                (format!(" from {from}"), send.text.clone())
-            };
-            let sense = send_sense(send);
-            let attempt = clean(&format!("[Outgoing {sense}{from} at {at}: "));
-            let header = format!("{attempt}{}]", clean(&status));
-            let words = clean(&said);
-            let seen = |prefix: &str| {
-                told.iter()
-                    .any(|text| text.contains(prefix) && text.contains(&words))
-            };
-            if settled && seen(&attempt) {
+            let line = self.send_line(req, shared, send)?;
+            if settled && line.seen(&told, &line.attempt) {
                 // The earlier turn already holds the actual words. Only add
                 // the change of verdict, not another copy of the message.
-                if !told.iter().any(|text| text.contains(&header)) {
-                    push_line(&mut news, &header);
+                if !told.iter().any(|text| text.contains(&line.header)) {
+                    push_line(&mut news, &line.header);
                 }
-            } else if !seen(&header) && !stale {
-                push_line(&mut news, &format!("{header} {words}"));
+            } else if !line.seen(&told, &line.header) {
+                match told_before {
+                    false => push_line(&mut news, &format!("{} {}", line.header, line.words)),
+                    true if !settled => counted.push(send),
+                    true => {}
+                }
             }
+        }
+        if let Some(line) = doubts_counted(&counted)
+            && !told.iter().any(|text| text.contains(&line))
+        {
+            push_line(&mut news, &line);
         }
         Ok(news)
     }
@@ -8606,13 +8704,7 @@ impl Daemon {
                     None => shared.arc.checked_sends(&req.session)?,
                 };
                 // Judged by the whole chat, before a trim leaves any of it out.
-                let with_age = |send: ouro_arc::Moment| {
-                    let on_record = || verdict_on_record(&history, &send, &self.redactor);
-                    let old = self.clock.now_ms().saturating_sub(send.at_ms) > SETTLED_NEWS_MS;
-                    let stale = stale_news(send.kind, old, on_record);
-                    (send, stale)
-                };
-                Some(sends.into_iter().map(with_age).collect::<Vec<_>>())
+                Some(self.with_told(req, shared, sends, &history, history_trust)?)
             } else {
                 None
             };
@@ -12490,21 +12582,6 @@ mod imessage_verdict_tests {
     use ouro_arc::MomentKind::{NotSent, Sent, Unconfirmed};
 
     #[test]
-    fn an_old_verdict_is_told_only_when_nothing_on_record_holds_the_send() {
-        for (kind, old, on_record, stale) in [
-            (Unconfirmed, true, true, false),
-            (Sent, false, true, false),
-            (Sent, true, false, false),
-            (Sent, true, true, true),
-            (NotSent, false, false, false),
-            (NotSent, true, false, false),
-            (NotSent, true, true, true),
-        ] {
-            assert_eq!(stale_news(kind, old, || on_record), stale, "{kind:?}");
-        }
-    }
-
-    #[test]
     fn a_verdict_is_on_record_only_once_an_opening_tells_how_the_send_ended() {
         let redactor = SecretRedactor::default();
         let mut send = ouro_arc::Moment {
@@ -12521,14 +12598,18 @@ mod imessage_verdict_tests {
             let line = format!("[Outgoing iMessage at {at}: {}] Hi", imessage_status(send));
             attach_turn_context(&Message::user_text("Hello"), &line)
         };
+        let on_record = |history: &[Message], send: &ouro_arc::Moment| {
+            let told: Vec<&str> = history.iter().filter_map(turn_context_of).collect();
+            verdict_on_record(&told, send, &redactor)
+        };
         let mut history = vec![opening(&send)];
-        assert!(verdict_on_record(&history, &send, &redactor));
+        assert!(on_record(&history, &send));
 
         for (kind, id) in [(Sent, Some("message-2")), (NotSent, None)] {
             (send.kind, send.message_id) = (kind, id.map(Into::into));
-            assert!(!verdict_on_record(&history, &send, &redactor), "{kind:?}");
+            assert!(!on_record(&history, &send), "{kind:?}");
             history.push(opening(&send));
-            assert!(verdict_on_record(&history, &send, &redactor), "{kind:?}");
+            assert!(on_record(&history, &send), "{kind:?}");
         }
     }
 
