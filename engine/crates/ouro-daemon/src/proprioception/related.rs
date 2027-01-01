@@ -84,6 +84,8 @@ struct Passage {
     text: String,
     /// The heading and first line of the log entry it is in, its date and condition among them.
     entry: Option<Arc<str>>,
+    /// The card's file it is from. A peer's card has none here.
+    file: &'static str,
     /// It is part of the card's current next step.
     next: bool,
     /// Each word once, in order.
@@ -437,7 +439,7 @@ pub(super) fn quote(line: &str, people: &[String]) -> Option<String> {
     let mut sentences = Vec::new();
     let mut named = false;
     // Every second piece is inside quotation marks.
-    for (i, piece) in line.split(['"', '\u{201c}', '\u{201d}']).enumerate() {
+    for (i, piece) in line.split(QUOTES).enumerate() {
         if i % 2 == 1 {
             if named {
                 sentences.push(piece);
@@ -504,19 +506,93 @@ impl Page {
         self.field("status").filter(|s| closed(s))
     }
 
-    /// Its `**Next step:**` paragraph.
+    /// What it says after [`NEXT_STEP`].
     pub(super) fn next_step(&self) -> Option<&str> {
-        let (_, rest) = self.body.split_once("**Next step:**")?;
-        let next = rest.split("\n\n").next()?.trim();
+        let (_, rest) = self.body.split_once(NEXT_STEP)?;
+        let mut end = 0;
+        for line in rest.split_inclusive('\n') {
+            if end > 0 && !goes_on(&rest[..end], line) {
+                break;
+            }
+            end += line.len();
+        }
+        let next = rest[..end].trim();
         (!next.is_empty()).then_some(next)
     }
 }
 
-/// The first sentence of `text` that says something: `1.` or `e.g.` alone doesn't.
+const NEXT_STEP: &str = "**Next step:**";
+
+/// Whether `line` is still the next step that has `said` this much. A list, a heading or a table
+/// under it is something else, often what was done so far, unless the step is the list itself: then
+/// its first item counts.
+fn goes_on(said: &str, line: &str) -> bool {
+    let line = line.trim();
+    let after = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    let marks: &[char] = match line.len() - after.len() {
+        0 => &['-', '*', '+'],
+        1..=3 => &['.', ')'],
+        _ => &[],
+    };
+    let said = said.trim();
+    if after
+        .strip_prefix(marks)
+        .is_some_and(|l| l.starts_with(' '))
+    {
+        return said.is_empty() || said.ends_with(':');
+    }
+    let heading = line.starts_with('#') && line.trim_start_matches('#').starts_with(' ');
+    !(line.is_empty() || heading || line.starts_with('|'))
+}
+
+const QUOTES: [char; 3] = ['"', '\u{201c}', '\u{201d}'];
+
+/// The sentences of `text`, each of which says something: `1.` or `e.g.` alone doesn't. What is
+/// quoted stays in one piece.
+fn sentences(text: &str) -> Vec<&str> {
+    let mut all = Vec::new();
+    let (mut start, mut quoted) = (0, false);
+    for (at, c) in text.char_indices() {
+        if QUOTES.contains(&c) {
+            quoted = !quoted && text[at + c.len_utf8()..].contains(QUOTES);
+        } else if c.is_whitespace() && !quoted {
+            let said = &text[start..at];
+            let end = said.trim_end_matches(|c| QUOTES.contains(&c) || ")]*_`".contains(c));
+            if end.ends_with(['.', '!', '?']) && said.split_whitespace().count() > 3 {
+                all.push(said.trim());
+                start = at;
+            }
+        }
+    }
+    let last = text[start..].trim();
+    all.extend((!last.is_empty()).then_some(last));
+    all
+}
+
 fn first_sentence(text: &str) -> &str {
-    let ends = text.match_indices(". ").map(|(at, _)| &text[..=at]);
-    let mut said = ends.filter(|s| s.split_whitespace().count() > 3);
-    said.next().unwrap_or(text)
+    sentences(text).first().copied().unwrap_or(text)
+}
+
+/// The first two sentences of `text` and each one that quotes somebody, then where the `rest` is.
+fn brief(text: &str, rest: &str) -> String {
+    let all = sentences(text);
+    let quotes = |s: &str| {
+        let mut said = s.split(QUOTES).skip(1).step_by(2);
+        said.any(|said| said.split_whitespace().count() > 2)
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    for (i, sentence) in all.into_iter().enumerate() {
+        if i < 2 || quotes(sentence) {
+            kept.push(sentence);
+        } else if kept.last() != Some(&"…") {
+            kept.push("…");
+        }
+    }
+    let short = format!("{} [cut; {rest}]", kept.join(" "));
+    match kept.contains(&"…") && short.len() < text.len() {
+        true => short,
+        false => text.to_string(),
+    }
 }
 
 /// The lines of a card or log outside its code blocks, which hold words to use, not words that
@@ -607,13 +683,18 @@ impl Card {
                 // A next step is one thing to say, however it is wrapped.
                 Some(Passage {
                     text, next: true, ..
-                }) if !line.is_empty() => {
+                }) if goes_on(
+                    text.split_once(NEXT_STEP).map_or("", |(_, said)| said),
+                    line,
+                ) =>
+                {
                     text.push('\n');
                     text.push_str(line);
                 }
                 _ => passages.push(Passage {
                     text: line.to_string(),
-                    next: line.contains("**Next step:**"),
+                    next: line.contains(NEXT_STEP),
+                    file: "task.md",
                     ..Passage::default()
                 }),
             }
@@ -630,6 +711,7 @@ impl Card {
             lines.iter().rev().map(move |line| Passage {
                 text: line.trim_start_matches("## ").to_string(),
                 entry: entry.clone(),
+                file: "log.md",
                 ..Passage::default()
             })
         }));
@@ -830,7 +912,25 @@ impl Desk {
                 })
         };
         let text_of = |p: &Passage| clean(p.text.trim_start_matches("- "));
-        let seen = |p: &Passage| text_of(p).lines().all(seen_line);
+        // How a passage's line starts, and what comes under that.
+        let show = |p: &Passage| {
+            let rest = match p.file {
+                "" => format!("{} card has the rest", clean(&card.whose)),
+                file => format!("{}/{file} has the rest", card.id),
+            };
+            let text = text_of(p).replace('\n', " ");
+            // A line from the log comes under its entry, unless it is how the entry starts.
+            match p.entry.as_deref().map(clean) {
+                Some(entry) if entry.contains(&text) => (brief(&entry, &rest), None),
+                Some(entry) => (brief(&entry, &rest), Some(brief(&text, &rest))),
+                None => (brief(&text, &rest), None),
+            }
+        };
+        // As its file has it, or as it was shown.
+        let seen = |p: &Passage| {
+            let (start, under) = show(p);
+            text_of(p).lines().all(seen_line) || seen_line(&under.unwrap_or(start))
+        };
         let rest = card.passages.iter();
         let mut best = rest
             .filter(|p| !shown.iter().any(|s| std::ptr::eq(*s, *p)))
@@ -852,13 +952,7 @@ impl Desk {
             if seen(p) {
                 continue;
             }
-            let text = text_of(p).replace('\n', " ");
-            // A line from the log comes under its entry, unless it is how the entry starts.
-            let (start, under) = match p.entry.as_deref().map(clean) {
-                Some(entry) if entry.contains(&text) => (entry, None),
-                Some(entry) => (entry, Some(text)),
-                None => (text, None),
-            };
+            let (start, under) = show(p);
             match parts.iter_mut().find(|(known, _)| *known == start) {
                 Some((_, lines)) => lines.extend(under),
                 None => parts.push((start, under.into_iter().collect())),
@@ -974,7 +1068,7 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::{Desk, OpenCards, Page, Shelf, Topic, prose};
+    use super::{Card, Desk, OpenCards, Page, Shelf, Topic, prose};
     use crate::proprioception::now_board::View;
     use crate::proprioception::steering::Steering;
     use ouro_arc::ArcStore;
@@ -1106,6 +1200,77 @@ mod tests {
         let robin = json!({"id": "robin", "name": "Robin Vale", "trustLevel": "family"});
         fs::write(temp.path().join("friends/robin.json"), robin.to_string()).unwrap();
         assert!(said(&seen(temp.path(), &shelf)));
+    }
+
+    /// In one real turn a progress list right under the next step came along whole.
+    #[test]
+    fn a_next_step_ends_where_a_list_a_heading_or_a_table_starts() {
+        let step = "Paint the harbour gate\nbefore the ferry leaves.";
+        for (after, follows) in [
+            ("- [x] Bought the harbour paint and brushes", true),
+            ("  * Bought the harbour paint and brushes", true),
+            ("2. Buy the harbour paint and brushes", true),
+            ("## The harbour paint and the brushes", true),
+            ("| Buy the harbour paint | delivered |", true),
+            ("#12 has the harbour paint and brushes", false),
+            ("2027-01-01 the harbour paint arrived here", false),
+        ] {
+            for end in ["\n", "\r\n"] {
+                let body = format!("**Next step:** {step}\n{after}\n\nMore.\n").replace('\n', end);
+                let page = Page::parse(&format!("---\nstatus: processing\n---\n{body}")).unwrap();
+                let next = page.next_step().unwrap();
+                assert!(next.ends_with("leaves.") == follows, "{after}: {next}");
+                let card = Card::own("site/gate", &page, "", &[]);
+                let text = &card.passages.iter().find(|p| p.next).unwrap().text;
+                assert!(text.ends_with("leaves.") == follows, "{after}: {text}");
+            }
+        }
+        // A step that is itself a list is its first item.
+        let page = |body: &str| Page::parse(&format!("---\nstatus: blocked\n---\n{body}")).unwrap();
+        let list = page("**Next step:**\n- Paint the harbour gate\n- Buy brushes\n");
+        assert_eq!(list.next_step(), Some("- Paint the harbour gate"));
+        let card = Card::own("site/gate", &list, "", &[]);
+        assert!(card.passages[0].text.ends_with("harbour gate"));
+        let named = page("**Next step:** In order:\n1. Paint the gate\n2. Buy brushes\n");
+        assert_eq!(named.next_step(), Some("In order:\n1. Paint the gate"));
+        assert_eq!(page("**Next step:**\n## Log\n").next_step(), None);
+    }
+
+    /// The excerpt of one card was 3,800 characters.
+    #[test]
+    fn a_long_line_keeps_two_sentences_and_every_quotation_and_names_its_file() {
+        let temp = desk_of(3);
+        let root = temp.path();
+        let pat = json!({"id": "pat", "name": "Pat", "trustLevel": "family"});
+        fs::write(root.join("friends/pat.json"), pat.to_string()).unwrap();
+        let filler = "The tide table was copied out again. ".repeat(40);
+        let dir = root.join("desk/site/page-1");
+        let step = format!("Ask the harbour ferry crew. Then book two places now. {filler}");
+        let task = format!("---\ntitle: Ferry\nstatus: processing\n---\n**Next step:** {step}\n");
+        fs::write(dir.join("task.md"), task).unwrap();
+        let log = format!(
+            "## Monday\n\n{filler}Pat: \"never book the ferry at night. It rolls.\" {filler}\n"
+        );
+        fs::write(dir.join("log.md"), log).unwrap();
+        let desk = seen(root, &Shelf::default());
+        let ask = Message::user_text("Should I book the harbour ferry crew?");
+        let related = |history: &[Message]| {
+            let topic = Topic::opening(&ask, &[]);
+            desk.related(&topic, history, &SecretRedactor::default())
+        };
+        let text = related(&[]).unwrap();
+        let tide = "The tide table was copied out again.";
+        let said = "\"never book the ferry at night. It rolls.\"";
+        for line in [
+            format!("- Monday: {tide} {tide} … Pat: {said} … [cut; site/page-1/log.md has the rest]"),
+            "- **Next step:** Ask the harbour ferry crew. Then book two places now. … [cut; site/page-1/task.md \
+             has the rest]"
+                .to_string(),
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+        // What was shown cut is known again.
+        assert_eq!(related(&[Message::user_text(&text)]), None);
     }
 
     #[test]

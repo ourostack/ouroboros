@@ -1,0 +1,3 @@
+- A turn in a busy family chat starts with much less to read. An open card that comes up gives each line's first two sentences and everything quoted there, then says it was cut and which of the card's files has the rest. It used to bring whole paragraphs.
+- A card's next step ends where a list, a heading or a table starts, so a progress list written right under it no longer comes along. A next step that is itself a list gives its first item.
+- The "now" board gives each piece of advice once instead of repeating it on several lines.

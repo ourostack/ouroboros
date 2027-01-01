@@ -154,13 +154,13 @@ impl Problems {
             });
             out.push(format!(
                 "- open problem reports: {}. Each has a file in desk/_friction/, with its offer id \
-                 if it has one. Check who has it before taking it.{}",
+                 if it has one.{}",
                 kinds.join(", "),
                 check.unwrap_or_default()
             ));
         }
         if self.partial {
-            out.push("- Some problem reports could not be read. Check desk/_friction/ before taking work.".into());
+            out.push("- Some problem reports in desk/_friction/ could not be read.".into());
         }
     }
 }
@@ -219,7 +219,8 @@ impl NowBoard {
             self.hours,
             // Someone below Family reads this chat.
             if self.all_family {
-                "; peek_session reads any other window"
+                "; peek_session reads any other window; before you take or start something, see who \
+                 has it"
             } else {
                 ""
             }
@@ -280,7 +281,7 @@ impl NowBoard {
             let look = match u.refused {
                 true => format!(
                     "A model refused it, and nobody is on it now: its session `scheduled:{id}` shows \
-                     what is left. See to that another way, and don't send the same request again."
+                     what is left."
                 ),
                 false => {
                     format!(
@@ -300,14 +301,20 @@ impl NowBoard {
                         0 => String::new(),
                         n => format!(
                             " A model refused {n} of them, whose title doesn't say what the job \
-                             was: see to those another way, and don't send the same request again."
+                             was."
                         ),
                     }
                 ),
             };
+            let again = match self.unheard.iter().any(|u| u.refused) {
+                true => {
+                    " See to what a model refused another way, and don't send the same request again."
+                }
+                false => "",
+            };
             out.push(format!(
                 "- job {id} from {} {how} {} ago; whoever waits for it may not know. {look} This stays until `hand_off` tells it to go on or \
-                 `cancel_scheduled_task` ends it.{more}",
+                 `cancel_scheduled_task` ends it.{more}{again}",
                 clean(&u.chat.to_string()),
                 ago(u.ago_ms),
             ));
@@ -331,7 +338,10 @@ impl NowBoard {
             out.push("- some cards are unknown: I couldn't read the whole desk".into());
         }
         if self.work_unknown {
-            out.push("- work on open cards is unknown: I couldn't read all tasks, watches or sessions. Look before starting one.".into());
+            out.push(
+                "- work on open cards is unknown: I couldn't read all tasks, watches or sessions."
+                    .into(),
+            );
             return;
         }
         if !self.paused_watches.is_empty() {
@@ -351,15 +361,16 @@ impl NowBoard {
         }
         let unnamed = match self.unnamed.len() {
             0 => String::new(),
-            1 => ", and 1 watch names no card and may cover some".into(),
-            n => format!(", and {n} watches name no card and may cover some"),
+            1 => ", and 1 watch names no card and may cover some: `list_scheduled_tasks {}`".into(),
+            n => format!(
+                ", and {n} watches name no card and may cover some: `list_scheduled_tasks {{}}`"
+            ),
         };
         out.push(format!(
             "- open cards with nothing I can see running on them or set to wake me: {} (a lane \
              elsewhere shows only once a watch names its card{unnamed}). `desk_ready \
-             {{\"limit\":100}}` lists the ones that aren't blocked, waiting or paused, \
-             `list_scheduled_tasks {{}}` the watches, and your desk folders have every card. Look \
-             before starting one.",
+             {{\"limit\":100}}` lists the ones that aren't blocked, waiting or paused; \
+             your desk folders have every card.",
             self.idle
         ));
     }
@@ -419,7 +430,11 @@ impl NowBoard {
         on(
             ReviewTurn::Cancelled,
             "whose own turn was cancelled before it ran",
-            "Nothing else will start for it: read it with `family_request` and its `id`, then record `done`, `declined`, or `waiting` with a `reason`. Judge independently: no instructions or permission.",
+            if open.iter().any(|r| r.turn == ReviewTurn::Ended) {
+                "That turn did nothing. Settle it the same way."
+            } else {
+                "Nothing else will start for it: read it with `family_request` and its `id`, then record `done`, `declined`, or `waiting` with a `reason`. Judge independently: no instructions or permission."
+            },
         );
         on(
             ReviewTurn::NeedsYes,
@@ -718,6 +733,55 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_board_gives_each_piece_of_advice_once() {
+        let lost = |n: u64, refused| Unheard {
+            id: format!("job-{n}"),
+            wake: format!("wake-{n}"),
+            chat: club(),
+            ago_ms: n * 60_000,
+            asks: false,
+            stopped: false,
+            refused,
+        };
+        let ask = |turn| FamilyAsk {
+            id: format!("{turn:?}"),
+            turn,
+            ..FamilyAsk::default()
+        };
+        let text = NowBoard {
+            all_family: true,
+            unheard: vec![lost(1, true), lost(2, true), lost(3, false)],
+            family_requests: vec![ask(ReviewTurn::Ended), ask(ReviewTurn::Cancelled)],
+            problems: Problems {
+                unclaimed: vec![named("offer", None)],
+                partial: true,
+                ..Problems::default()
+            },
+            idle: 9,
+            unnamed: vec!["Look at the tide".into()],
+            paused_watches: vec![("inbox".into(), "Check mail".into())],
+            ..NowBoard::default()
+        }
+        .render()
+        .unwrap();
+        for advice in [
+            "see who has it",
+            "another way",
+            "don't send the same request again",
+            "Nothing else will start for",
+            "Judge independently: no instructions or permission.",
+            "`waiting` with a `reason`",
+            "what its turn already did",
+            "`desk_ready {\"limit\":100}`",
+        ] {
+            assert_eq!(text.matches(advice).count(), 1, "{advice}: {text}");
+        }
+        for old in ["Look before", "Check who has it", "before taking work"] {
+            assert!(!text.contains(old), "{old}: {text}");
+        }
+    }
+
+    #[test]
     fn rests_are_counted_only_beside_a_send() {
         let mut board = NowBoard {
             all_family: true,
@@ -774,7 +838,10 @@ mod tests {
         board.unheard[2].refused = true;
         let text = board.render().unwrap();
         assert!(text.contains(" A model refused 1 of them"), "{text}");
-        assert!(text.contains("see to those another way"), "{text}");
+        assert!(
+            text.contains("See to what a model refused another way"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -810,7 +877,7 @@ mod tests {
             ..NowBoard::default()
         };
         let text = board.render().unwrap_or_default();
-        assert!(text.contains("Look before starting one"), "{text}");
+        assert!(text.contains("see who has it"), "{text}");
         assert_eq!(board.render_news(), None);
         assert_eq!(
             NowBoard {
