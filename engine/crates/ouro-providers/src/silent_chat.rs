@@ -377,14 +377,17 @@ impl Race {
         for (nth, work) in work.iter().enumerate() {
             let complete = ended.complete && nth == last && !work.broke_off;
             self.report("silent_chat_discarded_usage", Level::Warn, |event| {
-                event
-                    .attr("model", work.model.as_str())
-                    .attr("attempt", id + 1)
-                    .attr("input_tokens", work.usage.input_tokens)
-                    .attr("output_tokens", work.usage.output_tokens)
-                    .attr("cache_read_tokens", work.usage.cache_read_tokens)
-                    .attr("cache_write_tokens", work.usage.cache_write_tokens)
-                    .attr("usage_complete", complete)
+                match request.turn_id() {
+                    Some(id) => event.attr("turn_id", id),
+                    None => event,
+                }
+                .attr("model", work.model.as_str())
+                .attr("attempt", id + 1)
+                .attr("input_tokens", work.usage.input_tokens)
+                .attr("output_tokens", work.usage.output_tokens)
+                .attr("cache_read_tokens", work.usage.cache_read_tokens)
+                .attr("cache_write_tokens", work.usage.cache_write_tokens)
+                .attr("usage_complete", complete)
             });
         }
     }

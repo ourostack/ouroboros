@@ -540,17 +540,28 @@ impl LedgerSink {
 
 impl TelemetrySink for LedgerSink {
     fn emit(&self, event: TelemetryEvent) {
-        let boundary =
-            event.component == "engine" && matches!(event.name.as_str(), "turn_start" | "turn_end");
+        // What says which turn it is of. Any other event may have the number for its own reasons.
+        let of_a_turn = matches!(
+            (event.component.as_str(), event.name.as_str()),
+            (
+                "engine",
+                "turn_start"
+                    | "turn_end"
+                    | "first_word_due"
+                    | "first_word_from_word_step"
+                    | "first_word_from_turn"
+                    | "first_word_none"
+            ) | ("providers", "silent_chat_discarded_usage")
+        );
         let preparation = event.preparation_summary();
-        let persist = boundary || preparation.is_some() || event.level >= Level::Warn;
+        let persist = of_a_turn || preparation.is_some() || event.level >= Level::Warn;
         let mut summary = TelemetryEvent::new(
             label(&event.component, &self.redactor),
             label(&event.name, &self.redactor),
             event.level,
             event.ts_ms,
         );
-        if boundary && let Some(id) = event.attrs.get("turn_id").and_then(Value::as_i64) {
+        if of_a_turn && let Some(id) = event.attrs.get("turn_id").and_then(Value::as_i64) {
             summary = summary.attr("turn_id", id);
         }
         if let Some(preparation) = preparation {

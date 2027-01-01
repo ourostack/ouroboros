@@ -1,0 +1,1 @@
+When somebody texting your agent waits long enough that it is asked for a short first word, its records now say so: when the word was asked for, whose words came first and when, each with the turn's id. What a dropped request used has the turn's id too. Ask the agent to look with `arc_query`, in `daemon_events`; no message text is kept there.

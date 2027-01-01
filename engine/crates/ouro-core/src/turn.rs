@@ -839,6 +839,7 @@ fn begin_turn_trace(deps: &TurnDeps, cfg: &TurnConfig, id: Option<i64>) -> i64 {
     let id = id.unwrap_or_else(new_turn_id);
     deps.telemetry
         .emit(event(deps, cfg, "turn_start", Level::Info).attr("turn_id", id));
+    deps.cancel.set_turn_id(id);
     deps.cancel.set_ready(true);
     id
 }
@@ -6135,7 +6136,17 @@ fn drive(
     dctx: &mut DriveContext<'_, '_, '_>,
 ) -> Result<TurnOutcome, TurnError> {
     let mut fallback = None;
-    let outcome = drive_on(deps, cfg, history, usage, dctx, &mut fallback);
+    let mut first_word = FirstWord::default();
+    let outcome = drive_on(
+        deps,
+        cfg,
+        history,
+        usage,
+        dctx,
+        &mut fallback,
+        &mut first_word,
+    );
+    first_word.record(deps, cfg, "first_word_none");
     record_block(deps, cfg, fallback.map(|(to, _)| to), &outcome);
     outcome
 }
@@ -6186,6 +6197,7 @@ fn drive_on(
     usage: &mut Usage,
     dctx: &mut DriveContext<'_, '_, '_>,
     fallback: &mut Option<(crate::exec::ModelFallback, String)>,
+    first_word: &mut FirstWord,
 ) -> Result<TurnOutcome, TurnError> {
     let mut breaker = LoopBreaker::default();
     let mut ran_tool = dctx.prior_tool_effect;
@@ -6205,7 +6217,6 @@ fn drive_on(
     if let Some(wait) = wait.as_mut().filter(|_| wrote) {
         wait.replied |= wait.last_word_ms.is_none();
     }
-    let mut first_word = FirstWord::default();
     // Whether nobody has been shown the start of a reply the output limit cut: one that has read
     // news is shown whole.
     let mut kept_back = deps.cancel.read_news();
@@ -6318,6 +6329,7 @@ fn drive_on(
         };
 
         if word_step && let (Some(w), Some(wait)) = (&cfg.waiting, &wait) {
+            first_word.asks(deps, cfg);
             let ask = w.ask(deps.clock.now_ms(), wait, deps.cancel.read_news());
             push_user_blocks(&mut req_messages, vec![ContentBlock::text(ask)]);
         }
@@ -6565,9 +6577,6 @@ fn drive_on(
         let Some(mut response) = response else {
             first_word.let_go = true;
             first_word.had_request = true;
-            deps.telemetry.emit(
-                event(deps, cfg, "first_word_due", Level::Info).attr("step", breaker.steps()),
-            );
             continue;
         };
         if let Some(fence) = dctx.ownership_fence {
@@ -6644,6 +6653,11 @@ fn drive_on(
             ));
         }
         let asked = message_tool_calls(&message).unwrap_or_default();
+        // How it ends on record once words reach them.
+        let reached = match word_step {
+            true => "first_word_from_word_step",
+            false => "first_word_from_turn",
+        };
         if word_step {
             first_word.asked(&asked);
         }
@@ -6664,6 +6678,12 @@ fn drive_on(
         }
         // A word that isn't shown live is only sent, unless it was cut off.
         let on_screen = !no_word && (live || !word_step || stop == StopReason::MaxTokens);
+        let shown = on_screen
+            && dctx.observer.on_delta.is_some()
+            && cfg.waiting.as_ref().is_some_and(|w| w.streams);
+        if shown && !kept_back && !silent && !text.trim().is_empty() {
+            first_word.record(deps, cfg, reached);
+        }
         if word_step
             && !no_word
             && !silent
@@ -6819,6 +6839,9 @@ fn drive_on(
             }
             let mut text = text;
             let whole = so_far.clone().unwrap_or_default() + &text;
+            if !wrote && !whole.trim().is_empty() && !crate::is_silent_reply(&whole) {
+                first_word.record(deps, cfg, reached);
+            }
             if let Some((to, _)) = &fallback
                 && !wrote
                 && !crate::is_silent_reply(&whole)
@@ -6875,9 +6898,6 @@ fn drive_on(
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         // Handed back once, so an agent that writes a note beside every `rest` still ends its turn.
         let words = so_far.unwrap_or_default() + &text;
-        let shown = on_screen
-            && dctx.observer.on_delta.is_some()
-            && cfg.waiting.as_ref().is_some_and(|w| w.streams);
         let unsent = cfg.waiting.is_some()
             && !shown
             && !words.trim().is_empty()
@@ -6905,6 +6925,19 @@ fn drive_on(
         let calls_began = Instant::now();
         let ran = process_calls(deps, cfg, batch, &mut breaker, Some(&mut *dctx.observer)).step;
         timer.calls = Some((calls_began.elapsed(), calls.len()));
+        let results = match &ran {
+            Step::Done(results)
+            | Step::Rested(results)
+            | Step::Steered(results)
+            | Step::Broken(_, results)
+            | Step::Cancelled(results) => results.as_slice(),
+            Step::Suspended(cp, _) => &cp.completed,
+            Step::OwnershipLost(_) => &[],
+        };
+        let sent = (cfg.waiting.as_ref()).is_some_and(|w| spoke_to(w, &calls, results));
+        if sent {
+            first_word.record(deps, cfg, reached);
+        }
         match ran {
             Step::Rested(results) => {
                 history.push(Message::user(results));
@@ -6925,7 +6958,7 @@ fn drive_on(
                 words_handed_back |= unsent && results.iter().any(says_unsent);
                 if let (Some(w), Some(wait)) = (&cfg.waiting, &mut wait) {
                     let now = deps.clock.now_ms();
-                    if spoke_to(w, &calls, &results) {
+                    if sent {
                         wait.wrote(now);
                         wrote = true;
                     }
@@ -7001,9 +7034,34 @@ struct FirstWord {
     let_go: bool,
     /// The effort the agent chose for the step that the word went before.
     held: Option<crate::exec::Effort>,
+    /// Whether a word is on record as due, and not yet how that ended.
+    on_record: bool,
 }
 
 impl FirstWord {
+    /// A word is asked for. Asked again, it is still the same one.
+    fn asks(&mut self, deps: &TurnDeps, cfg: &TurnConfig) {
+        if !self.on_record {
+            self.on_record = true;
+            self.emit(deps, cfg, "first_word_due");
+        }
+    }
+
+    /// How that `ended`: whose words reached them, if any did.
+    fn record(&mut self, deps: &TurnDeps, cfg: &TurnConfig, ended: &str) {
+        if std::mem::take(&mut self.on_record) {
+            self.emit(deps, cfg, ended);
+        }
+    }
+
+    fn emit(&self, deps: &TurnDeps, cfg: &TurnConfig, name: &str) {
+        let mut event = event(deps, cfg, name, Level::Info);
+        if let Some(id) = deps.cancel.turn_id() {
+            event = event.attr("turn_id", id);
+        }
+        deps.telemetry.emit(event);
+    }
+
     /// When the word is due, if one is owed and the turn `may_ask` for it now. Counted from the
     /// first request after they wrote. A message that comes after a word is owed its own.
     fn due(&mut self, w: Option<&Waiting>, wait: Option<&Wait>, may_ask: bool) -> Option<Instant> {
