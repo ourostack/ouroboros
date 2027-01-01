@@ -55,7 +55,7 @@ fn websocket_connection_ends_while_a_program_started_during_upgrade_is_running()
         b"GET /media-stream HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: test\r\n\r\n",
     )
     .unwrap();
-    let mut child = child.recv_timeout(Duration::from_secs(10)).unwrap();
+    let mut child = child.recv_timeout(PATIENCE).unwrap();
     let mut reply = Vec::new();
     let ended = peer.read_to_end(&mut reply);
     let still_running = child.try_wait().unwrap().is_none();

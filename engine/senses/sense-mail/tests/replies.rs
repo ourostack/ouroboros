@@ -232,7 +232,7 @@ impl Rig {
     fn restart(self) -> Rig {
         self.sense.stop();
         // The host lets go of the old connection a moment after the sense does.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PATIENCE;
         while self.host.is_connected() {
             assert!(Instant::now() < deadline, "the sense never hung up");
             std::thread::sleep(Duration::from_millis(10));
