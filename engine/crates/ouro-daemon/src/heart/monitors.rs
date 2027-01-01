@@ -742,7 +742,7 @@ fn note_printed(redactor: &SecretRedactor, monitor: &mut JobMonitor, log: &Path)
     monitor.to_repeat.truncate(MAX_TO_REPEAT);
 }
 
-fn line_hash(line: &str) -> String {
+pub(super) fn line_hash(line: &str) -> String {
     let mut hash = format!("{:x}", Sha256::digest(line));
     hash.truncate(16);
     hash
@@ -906,7 +906,10 @@ fn read_lines(
         return true;
     };
     for line in read.lines {
-        if monitor.copy_epoch > 0 && monitor.copy_seen.contains(&line_hash(&line)) {
+        let seen = line_hash(&line);
+        if (monitor.copy_epoch > 0 && monitor.copy_seen.contains(&seen))
+            || monitor.copy_inherited.contains(&seen)
+        {
             continue;
         }
         let hash = (!monitor.to_repeat.is_empty()).then(|| line_hash(&line));
@@ -938,6 +941,56 @@ fn read_lines(
     }
     monitor.offset += read.bytes;
     read.caught_up
+}
+
+#[cfg(test)]
+mod inherited_history_tests {
+    use super::*;
+
+    #[test]
+    fn a_returned_origin_suppresses_inherited_lines_without_changing_ordinary_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("fictional.log");
+        std::fs::write(&log, "READY answered elsewhere\nREADY new event\n").unwrap();
+        for (epoch, expected) in [
+            (0, vec!["READY answered elsewhere", "READY new event"]),
+            (1, vec!["READY new event"]),
+        ] {
+            let mut monitor: JobMonitor = serde_json::from_value(json!({
+                "job_id": "fictional-job", "command": "not-run", "cwd": "",
+                "wake_on": "line", "pattern": "^READY", "expires_at_ms": 1000,
+                "max_wakes": 3, "copy_seen": [line_hash("READY answered elsewhere")],
+                "copy_inherited": if epoch == 0 { vec![] } else { vec![line_hash("READY answered elsewhere")] }
+            }))
+            .unwrap();
+            assert!(read_lines(
+                &SecretRedactor::new(),
+                &mut monitor,
+                &log,
+                false,
+                1,
+                None,
+                usize::MAX
+            ));
+            assert_eq!(monitor.matched, expected);
+            let wake = next_wake(&mut monitor, 1).unwrap();
+            assert_eq!(wake.lines, expected);
+            std::fs::write(&log, "READY new event\n").unwrap();
+            monitor.offset = 0;
+            monitor.to_repeat = vec![line_hash("READY new event")];
+            assert!(read_lines(
+                &SecretRedactor::new(),
+                &mut monitor,
+                &log,
+                false,
+                2,
+                None,
+                usize::MAX
+            ));
+            assert_eq!(monitor.repeats, ["READY new event"]);
+            std::fs::write(&log, "READY answered elsewhere\nREADY new event\n").unwrap();
+        }
+    }
 }
 
 /// The matching lines of one read of a log.
@@ -1009,6 +1062,9 @@ fn read_from(path: &std::path::Path, offset: u64) -> Option<Vec<u8>> {
 /// unless it was stopped by hand. Lines an earlier run had printed too wake the same way, but use
 /// up none of the wakes asked for.
 pub(super) fn next_wake(monitor: &mut JobMonitor, now_ms: u64) -> Option<MonitorWake> {
+    if monitor.wakes >= monitor.max_wakes {
+        return None;
+    }
     let settled = monitor
         .matched_since_ms
         .is_some_and(|since| now_ms >= since.saturating_add(monitor.debounce_ms));
@@ -1580,8 +1636,10 @@ pub(crate) fn watch_look(
         cwd: String::new(),
         portable: false,
         copy_epoch: 0,
+        owner_lost_at_ms: None,
         control_epoch: 0,
         copy_seen: Vec::new(),
+        copy_inherited: Vec::new(),
         copy_reason: None,
         start_again: false,
         wake_on: WakeOn::Exit,

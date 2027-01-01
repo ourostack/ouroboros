@@ -1397,6 +1397,12 @@ pub(crate) fn cancel_task(
         rec.generation,
         &serde_json::to_value(&task)?,
     )?;
+    tx.conn().execute(
+        "UPDATE arc_records SET body = json_remove(body, '$.owner_lost_at_ms'), \
+         generation = generation + 1 WHERE kind = ?1 AND id = ?2 \
+         AND json_type(body, '$.owner_lost_at_ms') IS NOT NULL",
+        rusqlite::params![crate::KIND_JOB_MONITORS, id],
+    )?;
     tx.note_scheduled_end(id)?;
     Ok((was, task))
 }
