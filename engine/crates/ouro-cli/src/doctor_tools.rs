@@ -516,7 +516,7 @@ mod tests {
             );
         }
         assert!(!report.says.contains("Mac"));
-        assert!(report.fix.unwrap().contains("tries again by itself"));
+        assert!(report.fix.unwrap().contains("tries again within a minute"));
         assert_eq!(json.as_array().unwrap().len(), 1);
         assert_eq!(json[0]["name"], "ffmpeg and ffprobe");
         let (none, _) = linux_photos(Some(("ffmpeg is missing".into(), None)));
