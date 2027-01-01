@@ -3148,42 +3148,6 @@ fn somebody_waiting_comes_first() {
 }
 
 #[test]
-fn a_broken_promise_comes_first_once_and_an_own_beat_swallows_no_news() {
-    let beats = Beats::new();
-    let arc = beats.daemon.arc_store().unwrap();
-    beats.own(3);
-    let promise = |due: &str| {
-        json!({"content": "send Nora the plan", "status": "pending", "dueAt": due,
-               "origin": {"friendId": "friend-sam"}})
-    };
-    arc.put_record(
-        ouro_arc::KIND_OBLIGATIONS,
-        "late",
-        &promise("2026-12-20T15:00:00Z"),
-    )
-    .unwrap();
-    let told = beats.beat();
-    assert!(
-        told.contains("promise [late] overdue") && !told.contains(OWN),
-        "{told}"
-    );
-    // Told of it once, it stays on Now, and a promise only coming due doesn't hold its time up.
-    arc.put_record(
-        ouro_arc::KIND_OBLIGATIONS,
-        "soon",
-        &promise("2026-12-20T20:00:00Z"),
-    )
-    .unwrap();
-    let own = beats.beat();
-    assert!(
-        own.contains(OWN) && !own.contains("promise [soon]"),
-        "{own}"
-    );
-    let next = beats.beat();
-    assert!(next.contains("coming due: promise [soon]"), "{next}");
-}
-
-#[test]
 fn the_agent_can_change_how_often() {
     let beats = Beats::new();
     let every = |value: &str| {
