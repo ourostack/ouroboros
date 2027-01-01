@@ -904,13 +904,145 @@ fn a_recovered_unconfirmed_tool_send_is_reported_to_the_agent() {
 
     let next = turns.lock().unwrap()[0].clone();
     assert!(
-        next.contains("earlier message here may not have fully arrived"),
+        next.contains("a message you sent here with `send_message` may not have fully arrived"),
         "{next}"
     );
     assert!(next.contains("delivery may have completed"), "{next}");
     client.shutdown();
 }
 
+#[test]
+fn recovered_mail_and_a2a_uncertainty_warns_the_originating_turn_against_resending() {
+    for transport in ["mail", "a2a"] {
+        let turns: Arc<Mutex<Vec<String>>> = Arc::default();
+        let rig = rig_with(streaming_runner(turns.clone()), |c| {
+            c.senses[0]
+                .transports
+                .push(ouro_sense_host::config::TransportBinding {
+                    transport: transport.into(),
+                    trust_ceiling: ouro_core::exec::Trust::Family,
+                });
+        });
+        let key = "tool:send_message:chat-dm:c1:call:digest";
+        stuck_sending(&rig, transport, key, now_ms(), true);
+        let uncertain = Scripted::new(|p, _| {
+            if p.idempotency_key == "tool:send_message:chat-dm:c1:call:digest" {
+                Err(RpcError::new(
+                    code::UNCONFIRMED,
+                    "delivery may have completed",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        let client = connect_scripted(&rig, uncertain.clone());
+        assert!(rig.host.wait_idle(T));
+        client.send_inbound(&dm("t1", "what happened?")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let next = turns.lock().unwrap()[0].clone();
+        assert!(next.contains("delivery may have completed"), "{next}");
+        assert!(next.contains("Do not resend"), "{next}");
+        assert!(!next.contains("say it again"), "{next}");
+        assert!(!next.contains("If it still matters"), "{next}");
+        assert_eq!(
+            uncertain
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.idempotency_key == key)
+                .count(),
+            1
+        );
+        client.shutdown();
+    }
+}
+
+#[test]
+fn an_unconfirmed_mail_or_a2a_reply_is_not_suggested_again_in_the_owed_brief() {
+    for transport in ["mail", "a2a"] {
+        let turns: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = turns.clone();
+        let runner = FnRunner::new(move |request, _| {
+            let mut turns = seen.lock().unwrap();
+            turns.push(request.text.clone());
+            TurnReply::Text(if turns.len() == 1 { ANSWER } else { "NO_REPLY" }.into())
+        });
+        let mut people = friends();
+        people.push(friend(
+            "synthetic-peer",
+            ouro_core::exec::Trust::Family,
+            transport,
+            "peer@example.invalid",
+        ));
+        let rig = rig_with_friends(
+            runner,
+            |c| {
+                c.senses[0]
+                    .transports
+                    .push(ouro_sense_host::config::TransportBinding {
+                        transport: transport.into(),
+                        trust_ceiling: ouro_core::exec::Trust::Family,
+                    });
+            },
+            people,
+        );
+        let uncertain = Scripted::new(|p, _| {
+            if p.text == ANSWER {
+                Err(RpcError::new(
+                    code::UNCONFIRMED,
+                    "delivery may have completed",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        let client = connect_scripted(&rig, uncertain.clone());
+        assert!(rig.host.wait_idle(T));
+        client
+            .send_inbound(&inbound(
+                transport,
+                "c1",
+                "peer@example.invalid",
+                "mail-first",
+                "Can you confirm?",
+            ))
+            .unwrap();
+        assert!(rig.host.wait_idle(T));
+        client
+            .send_inbound(&inbound(
+                transport,
+                "c1",
+                "peer@example.invalid",
+                "mail-next",
+                "ok",
+            ))
+            .unwrap();
+        assert!(rig.host.wait_idle(T));
+        let turns = turns.lock().unwrap();
+        let brief = turns.last().unwrap();
+        assert!(
+            brief.contains("Do not resend unconfirmed mail or agent messages"),
+            "{brief}"
+        );
+        assert!(!brief.contains("say again what didn't"), "{brief}");
+        assert!(
+            !brief.contains("if it still matters and you can't tell"),
+            "{brief}"
+        );
+        assert_eq!(
+            uncertain
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.text == ANSWER)
+                .count(),
+            1
+        );
+        client.shutdown();
+    }
+}
 #[test]
 fn expiry_waits_for_the_active_imessage_attempt_but_parks_an_idle_one() {
     stalled_first(true);

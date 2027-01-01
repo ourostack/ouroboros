@@ -4,8 +4,8 @@
 //! A direct send is judged by the peer's JSON-RPC answer, on any HTTP status. A `result` means
 //! the peer took the message (unless its task was rejected, failed or canceled); an `error`
 //! means it refused, and a refusal is never relayed. Anything else (no connection, a timeout,
-//! a tunnel or proxy page) means the peer was not reached, and the same sealed bytes go to the
-//! relay when this sense uses one, so a copy that did arrive is dropped by the peer's seen ledger.
+//! a tunnel or proxy page) leaves delivery uncertain unless nothing was sent. Only a definitely
+//! unsent request goes to the relay; an uncertain send is recorded and never blindly replayed.
 //! A message's id is built from its idempotency key and its text, so the same holds for a later
 //! retry. A peer that answers `replayed_envelope` took the message before.
 //!
@@ -33,6 +33,7 @@ use ouro_sense_sdk::{
     Capabilities, ClientConfig, DeliveryReceipt, HostMeta, OffsetFile, OutboundKind,
     OutboundParams, RpcError, SenseClient, SenseHandler, code, current_did, now_ms, past_dids,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -42,9 +43,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// Gateway answers that can come after the request reached the peer: a bad gateway after the
-/// peer failed mid-turn, a gateway timeout, and Cloudflare's origin errors and timeouts.
-const MAY_HAVE_ARRIVED_STATUSES: [u16; 7] = [502, 504, 520, 521, 522, 523, 524];
 /// JSON-RPC "method not found": the peer speaks the A2A 1.0 name, `SendMessage`.
 const METHOD_NOT_FOUND: i64 = -32601;
 
@@ -77,7 +75,7 @@ enum Direct {
 }
 
 /// Failures that prove the request never left this machine.
-fn never_sent(kind: ureq::ErrorKind) -> bool {
+pub(crate) fn never_sent(kind: ureq::ErrorKind) -> bool {
     use ureq::ErrorKind as K;
     matches!(
         kind,
@@ -221,7 +219,7 @@ pub struct A2AConfig {
     pub board_file: Option<std::path::PathBuf>,
     /// The private directory for inbound files. Without it, accept text only.
     pub staging_dir: Option<std::path::PathBuf>,
-    /// Where confirmed outbound receipts are kept across restarts.
+    /// Where pending and confirmed outbound receipts are kept across restarts.
     pub outbound_receipts_file: Option<PathBuf>,
     /// The files to move when a trusted peer changes its key; without them no key change is followed.
     pub peer_files: Option<PeerFiles>,
@@ -267,14 +265,28 @@ pub struct A2AHandler {
     shutdown: Arc<ShutdownSignal>,
     telemetry: Arc<dyn TelemetrySink>,
     paused: AtomicBool,
-    receipts: Mutex<HashMap<(String, String), DeliveryReceipt>>,
-    receipts_file: Option<OffsetFile<Vec<((String, String), DeliveryReceipt)>>>,
+    receipts: Mutex<HashMap<(String, String), A2AReceiptState>>,
+    receipts_file: Option<OffsetFile<Vec<((String, String), A2AReceiptState)>>>,
     health: Arc<A2AHealth>,
     /// The address peers reach this sense at, once it serves it.
     public_url: std::sync::OnceLock<String>,
     board_file: std::sync::OnceLock<std::path::PathBuf>,
     peer_files: std::sync::OnceLock<PeerFiles>,
     own_handoffs: std::sync::OnceLock<Vec<KeyHandoff>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum A2AReceiptState {
+    Delivered(DeliveryReceipt),
+    Sending,
+}
+
+fn unconfirmed_a2a(detail: &str) -> RpcError {
+    RpcError::new(
+        code::UNCONFIRMED,
+        format!("{detail}. Do not resend; check with the peer first."),
+    )
 }
 
 impl A2AHandler {
@@ -317,13 +329,68 @@ impl A2AHandler {
         }
     }
 
-    /// Loads previously confirmed sends before this handler can accept outbound work.
+    /// Loads pending and confirmed sends before this handler can accept outbound work.
     pub fn open_outbound_receipts(&mut self, path: PathBuf) -> std::io::Result<()> {
         let file = OffsetFile::new(path);
         if let Some(saved) = file.load()? {
             lock(&self.receipts).extend(saved);
         }
         self.receipts_file = Some(file);
+        Ok(())
+    }
+
+    fn save_receipts(
+        &self,
+        entries: &HashMap<(String, String), A2AReceiptState>,
+    ) -> std::io::Result<()> {
+        if let Some(file) = &self.receipts_file {
+            let saved = entries
+                .iter()
+                .map(|(key, state)| (key.clone(), state.clone()))
+                .collect();
+            file.save(&saved)?;
+        }
+        Ok(())
+    }
+
+    fn begin_send(&self, p: &OutboundParams) -> Result<Option<DeliveryReceipt>, RpcError> {
+        let key = (p.conversation_id.clone(), p.idempotency_key.clone());
+        let mut entries = lock(&self.receipts);
+        if let Some(state) = entries.get(&key) {
+            return match state {
+                A2AReceiptState::Delivered(receipt) => Ok(Some(receipt.clone())),
+                A2AReceiptState::Sending => Err(unconfirmed_a2a(
+                    "a previous A2A send may already have arrived",
+                )),
+            };
+        }
+        let mut next = entries.clone();
+        next.insert(key, A2AReceiptState::Sending);
+        self.save_receipts(&next).map_err(|e| {
+            RpcError::new(
+                code::RETRYABLE,
+                format!(
+                    "A2A receipt could not be saved, so nothing was sent; it is safe to retry ({e})"
+                ),
+            )
+        })?;
+        *entries = next;
+        Ok(None)
+    }
+
+    fn clear_sending(&self, p: &OutboundParams) -> Result<(), RpcError> {
+        let key = (p.conversation_id.clone(), p.idempotency_key.clone());
+        let mut entries = lock(&self.receipts);
+        let mut next = entries.clone();
+        if matches!(next.get(&key), Some(A2AReceiptState::Sending)) {
+            next.remove(&key);
+            self.save_receipts(&next).map_err(|e| {
+                unconfirmed_a2a(&format!(
+                    "the unsent A2A receipt could not be cleared ({e})"
+                ))
+            })?;
+            *entries = next;
+        }
         Ok(())
     }
 
@@ -553,7 +620,7 @@ impl A2AHandler {
                 None => {
                     return Direct::NotReached {
                         detail: format!("HTTP {status} that is not a JSON-RPC answer"),
-                        may_have_arrived: MAY_HAVE_ARRIVED_STATUSES.contains(&status),
+                        may_have_arrived: !(400..500).contains(&status) || status == 408,
                     };
                 }
             }
@@ -579,19 +646,14 @@ impl A2AHandler {
             other_message_ids: vec![],
         };
         let mut receipts = lock(&self.receipts);
-        receipts.insert((p.conversation_id.clone(), key.clone()), receipt.clone());
-        if let Some(file) = &self.receipts_file {
-            let saved = receipts
-                .iter()
-                .map(|(saved_key, receipt)| (saved_key.clone(), receipt.clone()))
-                .collect::<Vec<_>>();
-            file.save(&saved).map_err(|_| {
-                RpcError::new(
-                    code::UNCONFIRMED,
-                    "the peer accepted the A2A message, but its receipt could not be saved. Do not resend; check with the peer first.",
-                )
-            })?;
-        }
+        let mut next = receipts.clone();
+        next.insert(
+            (p.conversation_id.clone(), key.clone()),
+            A2AReceiptState::Delivered(receipt.clone()),
+        );
+        self.save_receipts(&next)
+            .map_err(|e| unconfirmed_a2a(&format!("the A2A result could not be saved ({e})")))?;
+        *receipts = next;
         Ok(receipt)
     }
 }
@@ -625,10 +687,12 @@ fn unchecked(host: &str, port: u16, at: &[std::net::IpAddr]) -> Option<String> {
 
 impl SenseHandler for A2AHandler {
     fn outbound_receipt(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        lock(&self.receipts).get(&(p.conversation_id, p.idempotency_key)).cloned().ok_or_else(|| {
-            RpcError::new(code::UNCONFIRMED,
-                "No saved peer acknowledgment for this send; it may have arrived. Check with the peer before resending.")
-        })
+        match lock(&self.receipts).get(&(p.conversation_id, p.idempotency_key)) {
+            Some(A2AReceiptState::Delivered(receipt)) => Ok(receipt.clone()),
+            Some(A2AReceiptState::Sending) | None => Err(unconfirmed_a2a(
+                "No saved peer acknowledgment for this send; it may have arrived",
+            )),
+        }
     }
 
     /// Fetches this sense's own agent card from its public address, the way a peer does, and
@@ -694,7 +758,12 @@ impl SenseHandler for A2AHandler {
             .get(&(p.conversation_id.clone(), p.idempotency_key.clone()))
             .cloned()
         {
-            return Ok(r);
+            return match r {
+                A2AReceiptState::Delivered(receipt) => Ok(receipt),
+                A2AReceiptState::Sending => Err(unconfirmed_a2a(
+                    "a previous A2A send may already have arrived",
+                )),
+            };
         }
         if p.waits_for_resume() && self.paused.load(Ordering::SeqCst) {
             return Err(RpcError::paused("a2a sense is paused"));
@@ -712,9 +781,17 @@ impl SenseHandler for A2AHandler {
             _ => "stream-skip",
         };
         if !skip.is_empty() {
-            return self.settle(&p.idempotency_key, &format!("a2a-{skip}"), false, now_ms());
+            return self.settle(&p, &format!("a2a-{skip}"), false, now_ms());
+        }
+        if let Some(receipt) = self.begin_send(&p)? {
+            return Ok(receipt);
         }
         let delivered = self.deliver(&p, &to, true);
+        if let Err(error) = &delivered {
+            if error.code != code::UNCONFIRMED {
+                self.clear_sending(&p)?;
+            }
+        }
         match &delivered {
             Ok(_) => self.health.record_send_ok(now_ms()),
             Err(_) => self.health.record_send_failure(now_ms()),
@@ -938,6 +1015,13 @@ impl A2AHandler {
         }
         let (detail, may_have_arrived) =
             unreached.unwrap_or_else(|| ("it has no url".into(), false));
+        if may_have_arrived {
+            let mut error = unconfirmed_a2a(&format!(
+                "peer `{did}` did not confirm delivery ({detail}); it may have been delivered"
+            ));
+            error.data = Some(json!({"verdict": "unreached", "may_have_arrived": true}));
+            return Err(error);
+        }
         let unsent = |code, why: String, uncertain: bool| {
             let may_have_arrived = may_have_arrived || uncertain;
             let fate = if may_have_arrived {
@@ -946,8 +1030,19 @@ impl A2AHandler {
                 "it was not delivered"
             };
             let mut err = RpcError::new(
-                code,
-                format!("peer `{did}` not reachable directly ({detail}){why}; {fate}"),
+                if may_have_arrived {
+                    code::UNCONFIRMED
+                } else {
+                    code
+                },
+                format!(
+                    "peer `{did}` not reachable directly ({detail}){why}; {fate}{}",
+                    if may_have_arrived {
+                        ". Do not resend; check with the peer first."
+                    } else {
+                        ""
+                    }
+                ),
             );
             err.data = Some(json!({"verdict": "unreached", "may_have_arrived": may_have_arrived}));
             err
@@ -978,7 +1073,7 @@ impl A2AHandler {
                 code::RETRYABLE
             };
             let why = format!(" or through the relay at {} ({})", relay.url(), e.why);
-            return Err(unsent(code, why, files && e.status.is_none()));
+            return Err(unsent(code, why, e.may_have_arrived));
         }
         self.health.record_route(&self.name_of(did), "relay");
         self.telemetry.emit(
