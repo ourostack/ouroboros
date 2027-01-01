@@ -4256,7 +4256,7 @@ fn a_persons_words_that_fit_come_before_the_agents_own_notes() {
         .map(|n| format!("## Day {n}\n\nPat: \"bench {n} stays green\".\n\n"))
         .collect();
     let words = "no launching the boat after dark unless Pat is there";
-    let log = format!("{quotes}## Before\n\nPat: \"{words}\".\n");
+    let log = format!("## Before\n\nPat: \"{words}\".\n\n{quotes}");
     let task = format!(
         "---\ntitle: The slipway\nstatus: processing\n---\n\n**Next step:** Launch the boat with {long}.\n"
     );
@@ -4270,9 +4270,66 @@ fn a_persons_words_that_fit_come_before_the_agents_own_notes() {
     let tokens = ouro_daemon::nerves::opening::prose_tokens(cards.len());
     assert!(tokens <= 600.0, "{tokens:.0} tokens: {cards}");
     assert!(
-        cards.contains("[cut; 1 more on this: read desk/home/slipway/task.md]"),
+        cards.contains(
+            "[cut; 3 more on this: read desk/home/slipway/log.md and desk/home/slipway/task.md]"
+        ),
         "{cards}"
     );
+}
+
+#[test]
+fn a_persons_newest_words_stay_among_those_quoted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    let older: String = (0..5)
+        .map(|n| format!("## Day {n}\n\nPat: \"launch the boat at berth {n}\".\n\n"))
+        .collect();
+    let task = "---\ntitle: The slipway\nstatus: processing\n---\n\nPat: \"launch the boat by spring\".\n\n**Next step:** Launch the boat.\n";
+    write(&root, "desk/home/slipway/task.md", task);
+    let log = format!("{older}## Today\n\nPat: \"stop, leave it until Monday\".\n");
+    write(&root, "desk/home/slipway/log.md", &log);
+    let d = Daemon::open(&root).unwrap();
+    let ask = "launch the boat from the slipway now?";
+    let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
+    assert!(seen.contains("leave it until Monday"), "{seen}");
+    assert!(
+        seen.contains("[cut; 3 more on this: read desk/home/slipway/log.md]"),
+        "{seen}"
+    );
+}
+
+/// Nobody here can open a peer's card, so one that is over the budget alone still shows.
+#[test]
+fn a_peers_long_cards_show_one_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    know_peer(&root, "family");
+    let d = Daemon::open(&root).unwrap();
+    let row = "| deposit | blocked | the harbourmaster has not answered about the berth |";
+    let long = |n: usize| {
+        json!({"id": format!("sea/boat-{n}"), "title": "Boat", "status": "processing",
+               "next": format!("Charter boat {n}"), "waiting": vec![row; 40], "said": []})
+    };
+    from_peer(&d, "1", PEER, true, json!([long(0), long(1)]));
+    let peer_chat = || {
+        let model = Recording(Mutex::new(Vec::new()));
+        let mut req = TurnRequest::new("a2a:peer", "hello");
+        req.trust = Trust::Family;
+        req.friend_id = Some("friend-peer".into());
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.into_inner().unwrap()[0])
+    };
+    let seen = [peer_chat(), peer_chat()];
+    let has = |turn: usize, n: usize| seen[turn].contains(&format!("sea/boat-{n}: Charter"));
+    assert!(has(0, 0) && !has(0, 1), "{}", seen[0]);
+    assert!(
+        seen[0].contains("which your next turns here show: sea/boat-1"),
+        "{}",
+        seen[0]
+    );
+    assert!(has(1, 1) && !has(1, 0), "{}", seen[1]);
 }
 
 /// A person wrote, and none of what waits is about that.

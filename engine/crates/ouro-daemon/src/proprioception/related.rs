@@ -288,6 +288,8 @@ impl Cards {
 struct Excerpt {
     head: String,
     lines: Vec<Line>,
+    /// The files of what people said past the first [`RULINGS`].
+    past: Vec<Option<String>>,
 }
 
 struct Line {
@@ -335,9 +337,10 @@ impl Excerpt {
             text += &format!("\n- {start}");
             text.extend(under.iter().map(|line| format!("\n  - {line}")));
         }
-        let left: Vec<&Line> = self.lines.iter().filter(|l| !l.shown).collect();
+        let left = self.lines.iter().filter(|l| !l.shown).map(|l| &l.file);
+        let left: Vec<&Option<String>> = left.chain(&self.past).collect();
         if !left.is_empty() {
-            let files: BTreeSet<&str> = left.iter().filter_map(|l| l.file.as_deref()).collect();
+            let files: BTreeSet<&str> = left.iter().filter_map(|f| f.as_deref()).collect();
             let files = files.into_iter().collect::<Vec<_>>().join(" and ");
             let read = match files.as_str() {
                 "" => "its owner can tell you".to_string(),
@@ -361,6 +364,12 @@ struct Change {
     start: String,
     news: String,
     shown: bool,
+}
+
+impl Change {
+    fn key(&self) -> String {
+        format!("{}\n{}", self.id, self.news)
+    }
 }
 
 /// What a lookup is about: each word, and how much it counts. Ordered, so that sums over it come
@@ -1055,7 +1064,7 @@ impl Desk {
         let mut changed = self.changed(history.iter().chain(asked), redactor);
         let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
         // A turn is told once of what had no room. The next one starts without this and hears again.
-        changed.retain(|c| !named.contains(&c.news));
+        changed.retain(|c| !named.contains(&c.key()));
         if let Some(excerpt) = &mut excerpt {
             let lines = &mut excerpt.lines;
             lines.retain(|l| l.rank == Rank::Said || !named.contains(&l.text()));
@@ -1084,19 +1093,25 @@ impl Desk {
             render(&excerpt, &changed).tokens()
         };
         for at in order {
-            // The newest words of a person that fit are shown however long they are.
+            // The first words of a person that fit are shown however long they are.
             if show(at, true) > CARD_TOKENS && Some(at) != first {
                 show(at, false);
             }
         }
+        // Nobody here can open a peer's card, so each turn shows one even over the budget.
+        if !changed.iter().any(|c| !c.own && c.shown)
+            && let Some(peers) = changed.iter_mut().find(|c| !c.own)
+        {
+            peers.shown = true;
+        }
         let lines = excerpt.iter().flat_map(|e| &e.lines);
         named.extend(lines.filter(|l| !l.shown).map(Line::text));
-        named.extend(changed.iter().filter(|c| !c.shown).map(|c| c.news.clone()));
+        named.extend(changed.iter().filter(|c| !c.shown).map(Change::key));
         render(&excerpt, &changed)
     }
 
-    /// The lines of the best card for a turn about `topic`: what people said on it, what fits
-    /// before what doesn't and then the newest first, and the passage that fits best. Nothing that
+    /// The lines of the best card for a turn about `topic`: what people said on it, the
+    /// newest words and then what fits before what doesn't, and the passage that fits best. Nothing that
     /// `history` already holds comes again, and a topic no card is about gets nothing. Every line
     /// is redacted first, so what was shown is recognised.
     fn related(
@@ -1117,8 +1132,11 @@ impl Desk {
                 shown.push((at, p));
             }
         }
-        shown.sort_by_key(|(_, p)| self.fits(p, topic) <= 0.0);
-        shown.truncate(RULINGS);
+        // The newest words stay among them: they may have changed the others.
+        let newest = shown.iter().find(|(_, p)| p.file != "task.md");
+        let newest = newest.map(|(at, _)| *at);
+        shown.sort_by_key(|(at, p)| Some(*at) != newest && self.fits(p, topic) <= 0.0);
+        let past = shown.split_off(shown.len().min(RULINGS));
         shown.sort_by_key(|(at, _)| *at);
         let mut shown: Vec<&Passage> = shown.into_iter().map(|(_, p)| p).collect();
         let seen_line = |line: &str| {
@@ -1172,6 +1190,9 @@ impl Desk {
                 best = next.filter(|p| !shown.iter().any(|s| std::ptr::eq(*s, *p)));
             }
         }
+        let past = past.into_iter().map(|(_, p)| p).filter(|p| !seen(p));
+        let past = past.filter(|p| best.is_none_or(|best| !std::ptr::eq(*p, best)));
+        let past = past.map(&file_of).collect();
         shown.extend(best);
         let lines = shown.into_iter().filter(|p| !seen(p)).map(|p| {
             let (start, under) = show(p);
@@ -1197,6 +1218,7 @@ impl Desk {
                 clean(&card.title)
             ),
             lines,
+            past,
         })
     }
 
