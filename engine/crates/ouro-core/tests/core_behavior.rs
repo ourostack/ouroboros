@@ -13,6 +13,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// How long to wait for a lease's heartbeat. A heartbeat that ignored the test's short lease could
+/// still beat every 30 s, so [`PATIENCE`] would let it pass.
+const HEARTBEAT_PATIENCE: Duration = Duration::from_secs(20);
+
 struct Scripted {
     replies: Mutex<VecDeque<Vec<ModelEvent>>>,
     seen: Mutex<Vec<ModelRequest>>,
@@ -3239,7 +3243,7 @@ fn heartbeat_renewal_retries_transient_store_errors_and_continues_renewing() {
             }
             self.clock.advance(100);
             if let Some(rx) = self.renewed_rx.lock().unwrap().take()
-                && rx.recv_timeout(PATIENCE).is_ok()
+                && rx.recv_timeout(HEARTBEAT_PATIENCE).is_ok()
             {
                 self.saw_renewal.store(true, Ordering::SeqCst);
             }
@@ -9286,7 +9290,7 @@ fn executed_lease_heartbeat_starts_before_initial_commit_and_fences_stall_takeov
                 // Executed heartbeat to renew BEFORE initial commit_history returns.
                 clock_for_commit.advance(100);
                 renewed_rx
-                    .recv_timeout(PATIENCE)
+                    .recv_timeout(HEARTBEAT_PATIENCE)
                     .expect("Executed heartbeat must actively renew during initial commit_history");
                 // Advance to 1_180 — strictly past the original 1_150 lease expiry, proving
                 // only the active pre-commit heartbeat preserved ownership!
@@ -9487,7 +9491,7 @@ fn executed_ownership_loss_during_drive_cancels_inflight_model_and_fences_tools_
             if let Some(tx) = self.entered_tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
-            let deadline = Instant::now() + PATIENCE;
+            let deadline = Instant::now() + HEARTBEAT_PATIENCE;
             while Instant::now() < deadline {
                 if cancel.is_cancelled() {
                     self.saw_cancel.store(true, Ordering::SeqCst);
