@@ -1,0 +1,1 @@
+`ouro-v2 clone` on an agent that is in the middle of a turn waits until the agent's new daemon answers. It could end with "its daemon doesn't answer on this machine" while the daemon was only restarting.

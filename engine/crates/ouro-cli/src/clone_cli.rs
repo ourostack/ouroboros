@@ -9,6 +9,7 @@
 use crate::ax::{AxRef, OutcomeBuilder, Postcondition, TOOL_NAME, next_step};
 use crate::backup_cli::reply;
 use crate::memory_cli::shell_word;
+use crate::restart_cli::{answering_since, wait};
 use crate::{
     AgentResolveError, ExecResult, Parsed, Reached, SOON, Usage, absolute, agent_folders, arg,
     env_agent_home, execute, failure, flag, has, ouro_update, parse, resolve_agent_bundle,
@@ -17,7 +18,7 @@ use crate::{
 use ouro_daemon::control_api::{ControlClient, read_descriptor};
 use ouro_daemon::heart::copies;
 use ouro_daemon::heart::git::{git_in, run_until};
-use ouro_daemon::heart::launchd::label_for;
+use ouro_daemon::heart::launchd::{label_for, restart_log};
 use ouro_vault::{AgentVault, VaultErrorKind};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -34,6 +35,9 @@ const FETCHED_WITHIN: Duration = Duration::from_secs(30 * 60);
 const VAULT_ANSWERS: Duration = Duration::from_secs(120);
 /// 150 s: the #4135 session 12-27, the vault's 2 minutes and then a fetch of the notes; derived.
 const SETTLED_WITHIN: Duration = Duration::from_secs(150);
+/// 160 s: Copilot 2027-01-01, what a restart gives its parts: Desk 60, a turn's step 20, the old
+/// daemon's stop 20, the new one's start 60; derived.
+const RESTARTED_WITHIN: Duration = Duration::from_secs(160);
 
 /// 30 min: two notes of a copy on its own (`copies::LONE_NOTE`); derived.
 const STILL_RUNS: u64 = 30 * 60;
@@ -1009,10 +1013,30 @@ impl Coming {
         // It is asked, because an earlier run may have turned `sync` on and stopped before this.
         let running = up.data.is_some_and(|up| up["already_running"] == true);
         if running && !self.meets_copies().unwrap_or(!here.changed) {
+            let before = read_descriptor(&self.bundle).map_or(0, |desc| desc.started_at_ms);
             let (again, _) = self.on_it(&["restart"])?;
             if again.error.is_some() {
                 let what = "is here, but its daemon didn't restart to take up `sync`";
                 return Ok(stopped(again, what));
+            }
+            // While it runs a turn, `restart` answers before the old daemon has stopped.
+            let answers = || answering_since(&self.bundle) > before;
+            if !wait(RESTARTED_WITHIN, Duration::from_millis(500), answers) {
+                let late = failure(
+                    "clone",
+                    "daemon_not_answering",
+                    format!(
+                        "no new daemon has answered in {} seconds",
+                        RESTARTED_WITHIN.as_secs()
+                    ),
+                    format!(
+                        "read how the restart went in {}, then {}",
+                        restart_log(&self.bundle).display(),
+                        self.once_more()
+                    ),
+                );
+                let what = "is here, but its daemon was told to restart to take up `sync`";
+                return Ok(stopped(Box::new(late), what));
             }
         }
         let notes = self.settle(here.others > 0);
