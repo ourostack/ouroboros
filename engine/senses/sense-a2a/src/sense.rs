@@ -30,7 +30,7 @@ use crate::{MAX_A2A_REQUEST_BYTES, SENSE_ID, TRANSPORT, attachments};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, DeliveryReceipt, HostMeta, OffsetFile, OutboundKind,
+    A2aMessageStatus, Capabilities, ClientConfig, DeliveryReceipt, HostMeta, OffsetFile, OutboundKind,
     OutboundParams, RpcError, SAME_KEY_RETRY, SenseClient, SenseHandler, code, current_did, now_ms,
     past_dids,
 };
@@ -159,6 +159,52 @@ pub(crate) fn never_sent(kind: ureq::ErrorKind) -> bool {
 /// The peer's JSON-RPC answer, when the body is one. On a success status it must answer this
 /// request; an error status may carry a `null` id, from a peer that could not read the request.
 fn json_rpc_answer(status: u16, body: &str, id: &str) -> Option<Direct> {
+    match rpc_result(status, body, id)? {
+        Ok(result) => Some(judge_result(&result)),
+        Err(error) => {
+            let code = error
+                .get("code")
+                .and_then(Value::as_i64)
+                .unwrap_or(code::INTERNAL_ERROR);
+            let reason = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("no reason given");
+            let handoffs = error["data"][KEY_HANDOFFS_FIELD].clone();
+            let whole_busy = status == 429
+                && code == code::BACKPRESSURE
+                && serde_json::from_str::<Value>(body).ok()
+                    == Some(json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":reason}}));
+            let told = &error["data"]["may_have_arrived"];
+            let arrival = if whole_busy {
+                Arrival::No
+            } else if *told == true
+                || MAY_HAVE_ARRIVED_STATUSES.contains(&status)
+                || !NOT_TAKEN.contains(&code)
+                || (code == code::REPLAY && reason.contains("replayed"))
+            {
+                Arrival::Possible
+            } else if *told != false && (code == code::RETRYABLE || matches!(status, 408 | 500..)) {
+                Arrival::Doubtful
+            } else {
+                Arrival::No
+            };
+            Some(Direct::Refused {
+                code,
+                reason: reason.to_string(),
+                handoffs,
+                whole_busy,
+                arrival,
+            })
+        }
+    }
+}
+
+pub(crate) fn rpc_result(
+    status: u16,
+    body: &str,
+    id: &str,
+) -> Option<Result<Value, Value>> {
     let answer: Value = serde_json::from_str(body).ok()?;
     if answer.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return None;
@@ -170,44 +216,9 @@ fn json_rpc_answer(status: u16, body: &str, id: &str) -> Option<Direct> {
         return None;
     }
     if let Some(error) = answer.get("error") {
-        let code = error
-            .get("code")
-            .and_then(Value::as_i64)
-            .unwrap_or(code::INTERNAL_ERROR);
-        let reason = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("no reason given");
-        let handoffs = error["data"][KEY_HANDOFFS_FIELD].clone();
-        // Only the complete reply our intake sends is a refusal of the entire message.
-        // Extra fields can describe partial acceptance; leave those to reconciliation.
-        let whole_busy = status == 429
-            && code == code::BACKPRESSURE
-            && answer == json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":reason}});
-        let told = &error["data"]["may_have_arrived"];
-        let arrival = if whole_busy {
-            Arrival::No
-        } else if *told == true
-            || MAY_HAVE_ARRIVED_STATUSES.contains(&status)
-            || !NOT_TAKEN.contains(&code)
-            // v1 refuses a message it already has under the code of any other refusal.
-            || (code == code::REPLAY && reason.contains("replayed"))
-        {
-            Arrival::Possible
-        } else if *told != false && (code == code::RETRYABLE || matches!(status, 408 | 500..)) {
-            Arrival::Doubtful
-        } else {
-            Arrival::No
-        };
-        return Some(Direct::Refused {
-            code,
-            reason: reason.to_string(),
-            handoffs,
-            whole_busy,
-            arrival,
-        });
+        return Some(Err(error.clone()));
     }
-    answer.get("result").map(judge_result)
+    answer.get("result").cloned().map(Ok)
 }
 
 /// The address of the agent card served at `public_url`'s origin.
@@ -906,6 +917,33 @@ impl SenseHandler for A2AHandler {
         delivered
     }
 
+    fn a2a_sent_status(&self, p: OutboundParams) -> Result<Option<A2aMessageStatus>, RpcError> {
+        let address = self.current_did(&p.conversation_id);
+        let peer = self
+            .peers()
+            .get(address.as_deref().unwrap_or(&p.conversation_id))
+            .cloned();
+        let Some(peer) = peer else {
+            return Err(RpcError::new(
+                code::RETRYABLE,
+                "The receiver is no longer in the peer directory. Check its address with `ouro a2a` before looking up status again.",
+            ));
+        };
+        let Some(url) = peer.direct_url else {
+            return Err(RpcError::new(
+                code::RETRYABLE,
+                "The receiver has no direct address for a live status read. The relay cannot report receiver progress. Check again once the peer has a direct address.",
+            ));
+        };
+        crate::status::lookup(
+            &self.agent,
+            &url,
+            &peer.peer_did,
+            &self.identity,
+            &self.binding_id(&p),
+        )
+    }
+
     fn pause(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
     }
@@ -959,6 +997,16 @@ impl A2AHandler {
     /// Seals a message for the peer `to` and delivers it directly, else through the relay. When
     /// the peer refuses it as one whose key has changed since, follows the change and, `once`,
     /// sends it to the new key.
+    fn binding_id(&self, p: &OutboundParams) -> String {
+        let first = self.own_handoffs().and_then(|h| h.first());
+        message_id(
+            first.map_or(&self.identity.did, |h| &h.old_did),
+            &p.conversation_id,
+            &p.idempotency_key,
+            &p.text,
+        )
+    }
+
     fn deliver(
         &self,
         p: &OutboundParams,
@@ -997,13 +1045,7 @@ impl A2AHandler {
         }
         // The same for each try, whichever of the two agents changed its key in between: named by
         // this agent's first key and by the address the message was given.
-        let first = self.own_handoffs().and_then(|h| h.first());
-        let id = message_id(
-            first.map_or(&self.identity.did, |h| &h.old_did),
-            &p.conversation_id,
-            &p.idempotency_key,
-            &p.text,
-        );
+        let id = self.binding_id(p);
         let seal = |body: &Value| {
             seal_envelope_as(
                 body,
