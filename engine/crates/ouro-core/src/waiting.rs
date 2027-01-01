@@ -58,8 +58,12 @@ pub fn look_again(who: &str, words: &[String]) -> String {
     )
 }
 
-/// Whether `text` is a second look, below any heading of its own.
+/// Whether `text` is a second look, below any heading of its own and any messages still owed there.
 pub fn is_look(text: &str) -> bool {
+    let text = match text.starts_with("[harness: owed]") {
+        true => text.split_once("\n\n").map_or("", |(_, body)| body),
+        false => text,
+    };
     let line = (text.lines()).find(|l| !l.starts_with('[') || l.starts_with(LOOK_AGAIN));
     line.is_some_and(|l| l.starts_with(LOOK_AGAIN))
 }

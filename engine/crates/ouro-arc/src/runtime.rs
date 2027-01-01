@@ -767,7 +767,7 @@ impl ArcStore {
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare_cached(
                 "SELECT json_type(body), json_array_length(body),
-                        (SELECT json_group_array(m.value)
+                        (SELECT json_group_array(json(m.value))
                                 FILTER (WHERE m.key >= json_array_length(body) - ?2)
                          FROM json_each(body) m),
                         (SELECT json_group_array(m.value ->> '$.id')
@@ -790,10 +790,7 @@ impl ArcStore {
             let Some(ids) = row.get::<_, Option<String>>(3)? else {
                 return Ok(None);
             };
-            let last: Vec<String> = serde_json::from_str(&row.get::<_, String>(2)?)
-                .map_err(|e| corrupt(e.to_string()))?;
-            let last = (last.iter().map(|m| serde_json::from_str(m)))
-                .collect::<serde_json::Result<_>>()
+            let last = serde_json::from_str(&row.get::<_, String>(2)?)
                 .map_err(|e| corrupt(e.to_string()))?;
             Ok(Some(SessionHistoryTail {
                 count: row.get(1)?,

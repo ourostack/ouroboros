@@ -5,6 +5,7 @@ use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
 use crate::mcp_pays_once::shop_server;
+use crate::quiet_looks::QuietLooks;
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
 use ouro_core::{
     Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
@@ -2899,6 +2900,7 @@ fn nora_and_oli(w: &mut World, model: Arc<ScriptedModel>) {
     });
     std::fs::write(w.root.join("friends/oli.json"), oli.to_string()).unwrap();
     w.teams.take().unwrap().close(&w.daemon);
+    let model = Arc::new(QuietLooks(model));
     w.teams = Some(TeamsSense::connect_with(&w.daemon, &w.root, model));
 }
 
@@ -3268,10 +3270,11 @@ fn a_question_refused_together_with_news_is_answered_on_its_own() {
         let w = nora_asked_with(
             |_, _| Ok(say("Tram A is 2 euros cheaper.")),
             move |request| {
-                // What it reads in this turn: all since the last answer.
+                // What it reads in this turn: all since the last answer, which a second look quotes.
                 let answered =
                     |m: &&Message| m.role != Role::Assistant || !m.tool_uses().is_empty();
                 let turn = request.messages.iter().rev().take_while(answered);
+                let turn = turn.filter(|m| !crate::quiet_looks::is_look(m));
                 let read: String = turn.map(Message::text).collect();
                 let asked = read.contains("Is it raining?");
                 let news = read.contains(NEWS);

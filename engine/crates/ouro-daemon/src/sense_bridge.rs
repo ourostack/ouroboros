@@ -461,6 +461,7 @@ impl DaemonTurnRunner {
             }
         };
         let mut last_read = opened.last().and_then(|o| o.said.message_id.clone());
+        let heard = !opened.is_empty();
         let began = std::time::Instant::now();
         let retold = self.tell_opened(turn, key, opened);
         cancel.set_told_friends(began.elapsed());
@@ -470,6 +471,7 @@ impl DaemonTurnRunner {
                 let mut so_far = ToldSoFar {
                     wrote: 0,
                     read_since: true,
+                    heard,
                 };
                 for told in reads.into_iter().flatten() {
                     match told {
@@ -477,6 +479,7 @@ impl DaemonTurnRunner {
                             self.daemon.observe_said(turn, std::slice::from_ref(&said));
                             last_read = said.message_id;
                             so_far.read_since = true;
+                            so_far.heard = true;
                         }
                         Told::Wrote {
                             said,

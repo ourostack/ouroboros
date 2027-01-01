@@ -1633,6 +1633,10 @@ fn a_second_look_is_known_by_how_it_starts() {
     assert!(look.contains("Nora wrote:\n- \"is the van back?\"\n"));
     assert!(is_look(&look) && is_line(&look));
     assert!(is_look(&format!("[2 minutes later]\n{look}")));
+    let owed =
+        "[harness: owed] Before the message below:\n- 2m ago, Nora:\n  > is it on?\nAnswer them.";
+    assert!(is_look(&format!("{owed}\n\n{look}")));
+    assert!(!is_look(&format!("{owed}\n\nis it on yet?")));
     assert!(!is_look(&format!("she sent me this: {look}")));
     assert!(!is_look(&format!("what's this?\n{look}")));
 }

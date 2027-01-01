@@ -231,3 +231,63 @@ fn a_person_who_is_no_friend_gets_no_look() {
     w.writes("m1", "hi");
     assert_eq!(w.model.requests().len(), 1);
 }
+
+#[test]
+fn a_refused_look_is_read_by_no_later_turn() {
+    let w = world(
+        |_| Ok(say("Morning!")),
+        |_| Err(ModelError::Refused("cyber".into())),
+    );
+    w.writes("m1", "morning!");
+    w.writes("m2", "you there?");
+    assert_eq!(w.sent(), ["Morning!", "Morning!"]);
+    let requests = w.model.requests();
+    let second = requests.iter().find(|r| newest(r).contains("you there?"));
+    let read = second.unwrap().messages.iter().map(Message::text);
+    let read = read.collect::<String>();
+    assert!(
+        read.contains("morning!") && !read.contains(LOOK_AGAIN),
+        "{read}"
+    );
+}
+
+/// What another session hands the chat while the agent looks still reaches them.
+#[test]
+fn a_line_handed_over_during_a_quiet_look_goes_out() {
+    let (reached, at_look) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let w = world(
+        |_| Ok(say("Morning!")),
+        move |_| {
+            reached.send(()).unwrap();
+            let _ = (wait.lock().unwrap()).recv_timeout(crate::patience::PATIENCE);
+            rest()
+        },
+    );
+    let teams = w.teams.as_ref().unwrap();
+    teams.nora_sends("m1", "morning!");
+    at_look.recv_timeout(crate::patience::PATIENCE).unwrap();
+    let handed = ouro_sense_host::relay::Handed {
+        from: "cli",
+        text: "The van is back.",
+        in_reply_to: None,
+        key: "van",
+    };
+    let host = w.daemon.sense_host().unwrap();
+    let trust = ouro_core::exec::Trust::Friend;
+    host.relay("teams", "conv-nora", &handed, trust).unwrap();
+    drop(go);
+    teams.idle();
+    assert_eq!(w.sent(), ["Morning!", "The van is back."]);
+}
+
+#[test]
+fn a_quiet_look_is_no_moment_of_the_chat() {
+    let w = world(|_| Ok(say("Morning!")), |_| rest());
+    w.writes("m1", "morning!");
+    let arc = w.daemon.arc_store().unwrap();
+    let moments = arc.timeline(&ouro_arc::Span::default()).unwrap();
+    let said: Vec<_> = moments.into_iter().map(|m| m.text).collect();
+    assert_eq!(said, ["Morning!", "morning!"]);
+}
