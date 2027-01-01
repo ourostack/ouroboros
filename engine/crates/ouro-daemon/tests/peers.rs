@@ -2369,23 +2369,28 @@ fn a_message_without_a_reply_is_never_left_to_settle() {
     assert_eq!(peer.told().len(), 1);
 }
 
-/// One left to settle says nothing of the others in its area.
+/// A sense that has yet to connect says that the message told of before is over, and one that
+/// couldn't be asked doesn't.
 #[test]
-fn a_new_message_without_a_reply_is_told_after_its_sense_was_left_to_settle() {
-    let peer = Restarting::new();
-    let mut unanswered = connecting();
-    unanswered["says"] = json!("latest message 12 min ago has no reply");
-    unanswered["settles"] = Value::Null;
-    peer.says(&[unanswered.clone()]);
-    peer.next_read();
-    assert_eq!(peer.told().len(), 1);
-    peer.minutes(28);
-    peer.restarts();
-    peer.says(&[connecting()]);
-    peer.next_read();
-    peer.says(&[unanswered]);
-    peer.next_read();
-    assert_eq!(peer.told().len(), 2);
+fn a_message_without_a_reply_is_new_after_a_settling_line_only_if_its_sense_was_read() {
+    for (unread, turns) in [(false, 2), (true, 1)] {
+        let peer = Restarting::new();
+        let mut unanswered = connecting();
+        unanswered["says"] = json!("latest message 12 min ago has no reply");
+        unanswered["settles"] = Value::Null;
+        peer.says(&[unanswered.clone()]);
+        peer.next_read();
+        assert_eq!(peer.told().len(), 1);
+        peer.minutes(28);
+        peer.restarts();
+        let mut settling = connecting();
+        settling["unread"] = json!(unread);
+        peer.says(&[settling]);
+        peer.next_read();
+        peer.says(&[unanswered]);
+        peer.next_read();
+        assert_eq!(peer.told().len(), turns, "unread: {unread}");
+    }
 }
 
 #[test]
