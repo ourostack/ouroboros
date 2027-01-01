@@ -24,9 +24,10 @@ const FRONT: &[&str] = &[
     "load_skill",
 ];
 /// How a Friend's chat gets somebody a thing it can't open. Nothing makes the agent look for it: its
-/// own searches come back empty, and it turns the person away. So it's loaded for a Friend whatever
-/// the agent's own list says.
-const FOR_A_FRIEND: &str = "family_request";
+/// own searches come back empty, and it turns the person away. So it's loaded whatever the agent's
+/// own list says, and for every guest, since their turns share one cached prefix. The call itself
+/// refuses anyone below Friend.
+const FOR_GUESTS: &str = "family_request";
 // 8 matches: Ari 2026-12-26, keep the v1 search size in #3805; documented target, not a measured optimum.
 const RESULTS: usize = 8;
 
@@ -76,7 +77,7 @@ impl Hidden {
         for d in tools {
             d.defer_loading = !(d.name == "rest"
                 || (spawn && d.name == "subagent_spawn")
-                || (trust == Trust::Friend && d.name == FOR_A_FRIEND)
+                || (trust.is_guest() && d.name == FOR_GUESTS)
                 || self.front.contains(&d.name));
         }
     }
