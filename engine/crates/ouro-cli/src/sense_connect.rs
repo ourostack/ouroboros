@@ -233,6 +233,7 @@ fn on_this<T>(
         asked,
         card: &|url| card(url),
         run: &launchd::system,
+        line_unwatched: &crate::push_line_check::needed,
         keychain: &OsKeychain,
         api: match channel.id {
             "teams" => MICROSOFT,
@@ -283,6 +284,8 @@ struct Connect<'a> {
     /// Whether an address leads to the sense that holds a Twilio token.
     rings: &'a dyn Fn(&str, SocketAddr, &str) -> Result<(), String>,
     run: Runner<'a>,
+    /// Whether this Mac needs the job that finds a dead line to Apple, and goes without it.
+    line_unwatched: &'a dyn Fn() -> bool,
     keychain: &'a dyn KeychainBackend,
     api: &'a str,
     openai: &'a str,
@@ -488,7 +491,7 @@ impl Connect<'_> {
         let data =
             json!({"sense": "imessage", "account": account, "server": server, "listen": listen});
         if self.taken(&ready).map_err(half)? {
-            return Ok(self.queued("iMessage", "", data));
+            return Ok(self.keeps_line(self.queued("iMessage", "", data)));
         }
         self.listens()?;
         let agent = agent_word(self.bundle);
@@ -496,7 +499,24 @@ impl Connect<'_> {
             "`{}` gets the texts sent to {account}. It holds messages from people it doesn't know: send it one, then tell it in `ouro chat {agent}` that it was you.",
             self.agent
         );
-        Ok(self.outcome(OutcomeState::Done, data, text))
+        Ok(self.keeps_line(self.outcome(OutcomeState::Done, data, text)))
+    }
+
+    /// Adds how to keep texts from waiting at Apple, where nothing finds a dead line to it.
+    fn keeps_line(&self, mut done: ExecResult) -> ExecResult {
+        if let ExecResult::Outcome { outcome, text } = &mut done
+            && (self.line_unwatched)()
+        {
+            let install = crate::push_line_check::INSTALL;
+            let more = format!(
+                " One thing is left: texts can wait up to 10 minutes when this Mac's line to Apple dies. Run `{install}` in Terminal on this Mac to add the job that finds a dead one; it asks for an administrator's password once."
+            );
+            text.push_str(&more);
+            outcome.summary.push_str(&more);
+            let why = "keep texts from waiting at Apple";
+            outcome.next.push(next_step(install, why));
+        }
+        done
     }
 
     fn teams(&self, secret: &str, bot: &Bot) -> Result<ExecResult, Stop> {
@@ -1708,6 +1728,7 @@ mod tests {
         tunnel: bool,
         /// v1's tunnel job is loaded.
         v1_tunnel: bool,
+        line_unwatched: bool,
     }
 
     fn working() -> Value {
@@ -1777,6 +1798,7 @@ mod tests {
                 daemon: Cell::new(" --lane outward"),
                 tunnel: true,
                 v1_tunnel: false,
+                line_unwatched: false,
             }
         }
 
@@ -1902,6 +1924,7 @@ mod tests {
                     }
                 },
                 run: &|program, args| self.run(program, args),
+                line_unwatched: &|| self.line_unwatched,
                 rings: &|url, _, _| {
                     self.calls.borrow_mut().push(format!("ring {url}"));
                     self.tunnel.then_some(()).ok_or("no connection".into())
@@ -2088,6 +2111,27 @@ mod tests {
         let ours = format!("http://{next}/webhook?secret={secret}");
         assert_eq!(texts.posts_to(), [other, ours]);
         assert_eq!(mac.restarts.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_mac_where_nothing_finds_a_dead_line_to_apple_is_told_how_to_add_that() {
+        let install = crate::push_line_check::INSTALL;
+        // A daemon that restarts later, once its turn is over, and one that restarts now.
+        for (turns, state) in [(1, "queued"), (0, "done")] {
+            for line_unwatched in [false, true] {
+                let mut mac = Mac::new();
+                mac.turns.set(Some(turns));
+                mac.line_unwatched = line_unwatched;
+                let (now, said) = mac.imessage(&Texts::new(&[]), "right one", &free());
+                assert_eq!(now, state, "{said}");
+                let said: Value = serde_json::from_str(&said).unwrap();
+                let summary = said["summary"].as_str().unwrap();
+                assert_eq!(summary.contains(install), line_unwatched, "{said}");
+                let next = said["next"].as_array().unwrap();
+                let told = next.iter().any(|step| step["command"] == install);
+                assert_eq!(told, line_unwatched, "{said}");
+            }
+        }
     }
 
     #[test]
