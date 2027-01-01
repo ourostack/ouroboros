@@ -1,7 +1,8 @@
 // Preloaded in the census child with --import: every socket, datagram and fetch may reach loopback or a Unix socket
 // only, so importing a product's modules can't touch the network. Anything else throws
 // `ax-census: refused a connection to <host>`. It doesn't reach processes the child starts or worker threads; the
-// parent's process group kill and empty environment bound those.
+// parent's stop (processes.mts) and empty environment bound those.
+import { ChildProcess } from "node:child_process";
 import dgram from "node:dgram";
 import net from "node:net";
 import { syncBuiltinESMExports } from "node:module";
@@ -58,5 +59,13 @@ if (typeof globalThis.fetch === "function") {
     return originalFetch.call(this, input, init);
   };
 }
+
+// The parent finds what a walker left running by this run's HOME in its environment, so one started without it gets it.
+const mark = `OURO_CENSUS_HOME=${process.env.HOME}`;
+const originalSpawn = ChildProcess.prototype.spawn;
+ChildProcess.prototype.spawn = function markedSpawn(options) {
+  if (options.envPairs && !options.envPairs.includes(`HOME=${mark.slice(17)}`)) options.envPairs.push(mark);
+  return originalSpawn.call(this, options);
+};
 
 syncBuiltinESMExports();

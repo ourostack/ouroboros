@@ -1,5 +1,8 @@
-import { readdirSync, readFileSync } from "fs"
+import { execFileSync } from "child_process"
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs"
+import { tmpdir } from "os"
 import { join } from "path"
+import { runInNewContext } from "vm"
 
 import { describe, expect, it } from "vitest"
 
@@ -41,20 +44,114 @@ describe("coverage workflow contract", () => {
       .flatMap(jobsIn)
       .filter(({ job }) => !job.includes(onlyOnPush.test(job) ? "runs-on: ubuntu-26.04\n" : queueAndMain))
     expect(outsideTheLine.map(({ name }) => name)).toEqual([
+      "coverage.yml changes", // others wait for it, and ubuntu-24.04 comes sooner
       "coverage.yml integration-windows-friends", // needs Windows
       "coverage.yml integration-eval-sandbox", // needs ubuntu-24.04
       "coverage.yml trust-canary", // runs only on the schedule
     ])
   })
 
-  it("starts the coverage shards without waiting for another job", () => {
+  it("starts the coverage shards as soon as it's known that they're needed", () => {
     const workflow = readFileSync(
       join(process.cwd(), ".github", "workflows", "coverage.yml"),
       "utf8",
     )
     const shardJob = workflow.split("\n  coverage-shard:\n")[1].split("\n    steps:")[0]
 
-    expect(shardJob).not.toContain("needs:")
+    expect(shardJob).toContain("    needs: changes\n")
+  })
+
+  it("passes a required check without a machine only when nothing it stands for failed or was left out by mistake", () => {
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "coverage.yml"), "utf8")
+    const head = (job: string): string => workflow.split(`\n  ${job}:\n`)[1].split("\n    steps:")[0]
+    const needed = (job: string): string[] => [...head(job).split("    needs:\n")[1].split("    if:")[0].matchAll(/^ {6}- (\S+)$/gm)].map((match) => match[1])
+    const runs = (job: string, typescript: string | undefined, results: Record<string, string>): boolean => {
+      const body = head(job)
+      const condition = body.split("\n    if: >-\n")[1].split("\n    runs-on:")[0].replace(/needs\.([\w-]+)/g, 'needs["$1"]')
+      const needs = Object.fromEntries(needed(job).map((name) => [name, { result: results[name] ?? "success", outputs: { typescript } }]))
+      return runInNewContext(condition, { needs, cancelled: () => false, github: { event_name: "merge_group" } })
+    }
+
+    for (const job of ["coverage", "integration", "package-e2e"]) {
+      // Its lanes are named after it, so one added later counts too.
+      const tests = needed(job).filter((name) => !["changes", "prepass", "static-checks"].includes(name))
+      expect(tests).not.toEqual([])
+      expect(tests.sort()).toEqual([...workflow.matchAll(/^ {2}([\w-]+):$/gm)].map((match) => match[1]).filter((name) => name.startsWith(`${job}-`)).sort())
+      const steps = workflow.split(`\n  ${job}:\n`)[1].split(/\n {2}\S/)[0]
+      for (const name of tests) {
+        expect(head(name)).toContain("if: needs.changes.outputs.typescript == 'true'\n")
+        expect(steps).toContain(`needs.${name}.result }}`)
+      }
+      const all = (result: string) => Object.fromEntries(tests.map((name) => [name, result]))
+      // Nothing it reads changed, so its tests were skipped.
+      expect(runs(job, "false", all("skipped"))).toBe(false)
+      // `coverage` still has the shards' results to put together. The others have nothing left to do.
+      expect(runs(job, "true", all("success"))).toBe(job === "coverage")
+      for (const name of tests) for (const result of ["failure", "cancelled", "skipped"]) expect(runs(job, "true", { [name]: result })).toBe(true)
+      // Nobody could say what changed, so the tests were skipped too.
+      expect(runs(job, undefined, { changes: "failure", ...all("skipped") })).toBe(true)
+      // It said so, and then didn't pass.
+      for (const result of ["failure", "cancelled", "skipped"]) expect(runs(job, "false", { changes: result, ...all("skipped") })).toBe(true)
+    }
+    for (const name of ["prepass", "static-checks"]) expect(runs("coverage", "false", { "coverage-shard": "skipped", [name]: "failure" })).toBe(true)
+  })
+
+  it("compares with everything that isn't on main yet, and runs everything outside pull requests and the queue", () => {
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "coverage.yml"), "utf8")
+    const expression = workflow.split("      - name: What the TypeScript checks read\n")[1].match(/BASE: \$\{\{ (.*) \}\}/)![1]
+    const base = (event: string): string => runInNewContext(expression, { github: { event_name: event } })
+
+    expect(base("pull_request")).toBe("HEAD^1")
+    // Not the pull request just ahead: a pass on the last one lands them all.
+    expect(base("merge_group")).toBe("origin/main")
+    expect(base("push")).toBe("")
+    expect(base("workflow_dispatch")).toBe("")
+  })
+
+  it("lets no change to the script decide that its own tests aren't needed", { timeout: 30_000 }, () => {
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "coverage.yml"), "utf8")
+    const step = workflow.split("      - name: What the TypeScript checks read\n")[1].split("        run: |\n")[1].split("\n\n")[0]
+    const dir = mkdtempSync(join(tmpdir(), "coverage-changes-"))
+    const repo = join(dir, "repo")
+    const scripts = join(repo, ".github", "scripts")
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo, stdio: "pipe" })
+    const commit = (file: string, text: string) => {
+      writeFileSync(join(repo, file), text)
+      git("add", "-A")
+      git("commit", "-qm", "c")
+    }
+    const says = (base: string) => {
+      const output = join(dir, "output")
+      writeFileSync(output, "")
+      execFileSync("bash", ["-eo", "pipefail", "-c", step], { cwd: repo, stdio: "pipe", env: { ...process.env, BASE: base, GITHUB_OUTPUT: output, RUNNER_TEMP: dir } })
+      return readFileSync(output, "utf8").trim()
+    }
+    try {
+      mkdirSync(join(repo, "engine"), { recursive: true })
+      mkdirSync(scripts, { recursive: true })
+      git("init", "-qb", "main")
+      commit("engine/a.rs", "a")
+      commit("engine/a.rs", "b")
+      // The base has no script yet, or there is no base, as on main.
+      expect(says("HEAD^1")).toBe("typescript=true")
+      expect(says("")).toBe("typescript=true")
+      copyFileSync(join(process.cwd(), ".github", "scripts", "typescript-checks.cjs"), join(scripts, "typescript-checks.cjs"))
+      commit("engine/a.rs", "c")
+      commit("engine/a.rs", "d")
+      expect(says("HEAD^1")).toBe("typescript=false")
+      commit(".github/scripts/typescript-checks.cjs", 'console.log("typescript=false")')
+      expect(says("HEAD^1")).toBe("typescript=true")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("leaves out of every job it can skip the files whose change skips it", () => {
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "coverage.yml"), "utf8")
+    const skipped = workflow.split(/^(?=  [\w-]+:\n)/m).filter((job) => job.includes("if: needs.changes.outputs.typescript == 'true'\n"))
+
+    expect(skipped.map((job) => job.trim().split(":")[0])).toEqual(["coverage-shard", "integration-hermetic", "integration-windows-friends", "integration-eval-sandbox", "package-e2e-npm"])
+    for (const job of skipped) expect(job.split("- name: Setup Node\n")[0]).toMatch(/^ {6}- [&*]leave-out\n/m)
   })
 
   it("uses the current Node 24-compatible GitHub action majors", () => {

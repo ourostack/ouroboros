@@ -1,4 +1,4 @@
-export { audienceWho, checkSafety, claimSetHash, compareInventory, harvest, main, misspell, parseArgs, refsOf, refusalVerdict, renderHtml, renderMarkdown, renderText, requiredWords, splitCommand, stateDelta, summarize, usageWords, wordProblems, xray, XRAY_VERSION };
+export { audienceWho, checkSafety, childEnv, claimSetHash, compareInventory, harvest, holdsHome, main, misspell, parseArgs, refsOf, refusalVerdict, renderHtml, renderMarkdown, renderText, requiredWords, runnable, splitCommand, stateDelta, summarize, usageWords, wordProblems, xray, XRAY_VERSION };
 export type { CheckResult, Coverage, Inventory, InventoryCompare, Report, Safety, Verdict, XrayOptions };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
@@ -6,11 +6,11 @@ export type { CheckResult, Coverage, Inventory, InventoryCompare, Report, Safety
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, constants, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
+import nodePath, { basename, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CLAIM_SET, claimSetText, type Claim, type ClaimSurface, isChecksReport, type ChecksReport, isReservedPersonOnly, type UiEntry, devCommandIn, devCommandsIn, sourceCheckoutTexts, checkFailureCopyAllow, vagueFailureIn, vagueFailuresIn, type FailureCopyAllow, isGenericAudience, isOutcome, OUTCOME_STATES, validateOutcome, hasAnsi, stripAnsi, isWait, validateWait, checkWorkEvent, quietPipes, runCli, defineCli, defineCommand, parse, type FlagSpec, type Input, defineExitCodes, AxError, isAxError, shellWord as typedWord } from "./xray.kit.mts";
+import { CLAIM_SET, claimSetText, type Claim, type ClaimSurface, isChecksReport, type ChecksReport, isReservedPersonOnly, type UiEntry, devCommandIn, devCommandsIn, sourceCheckoutTexts, checkFailureCopyAllow, vagueFailureIn, vagueFailuresIn, wordsForPersonIn, wordsForPersonsIn, type FailureCopyAllow, isGenericAudience, isOutcome, OUTCOME_STATES, validateOutcome, hasAnsi, stripAnsi, isWait, validateWait, checkWorkEvent, quietPipes, runCli, defineCli, defineCommand, parse, type FlagSpec, type Input, defineExitCodes, AxError, isAxError, shellWord as typedWord } from "./xray.kit.mts";
 import { isGateSource } from "./xray.kit.mts";
 
 /**
@@ -33,6 +33,9 @@ import { isGateSource } from "./xray.kit.mts";
  * @claim "only against a target that proves it is a mock" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::without proof of a mock, nothing other people see is called, and it does not conform)
  */
 const XRAY_VERSION = "1.13.0";
+
+/** Named here because newer `@types/node` releases no longer export `PlatformPath`. */
+type PlatformPath = typeof nodePath;
 
 type Verdict = "pass" | "fail" | "skip";
 
@@ -159,15 +162,59 @@ interface RunResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  /** Why the program could not start. It is the X-ray's own text, so it stays out of what the program printed. */
+  problem?: string;
 }
 
-/** Runs argv with exactly `env` (nothing inherited); resolves its exit code and output. */
+/**
+ * How to start `argv`: Windows can't start a script by its `#!` line, so there the program that line names goes first.
+ *
+ * @claim "Windows can't start a script by its `#!` line" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::on Windows a script starts with the program its first line names)
+ */
+function runnable(argv: readonly string[], windows = process.platform === "win32"): string[] {
+  const [program = "", ...args] = argv;
+  // A bare name is looked up in PATH, not read from this folder, and a built program has no such line.
+  if (!windows || !/[\\/]/.test(program) || /\.(?:exe|com)$/i.test(program)) return [...argv];
+  // Without an extension Windows looks for these before the script, so the command keeps starting what it always did.
+  if (!/\../.test(basename(program)) && [".com", ".exe"].some((end) => existsSync(`${program}${end}`))) return [...argv];
+  let text: string;
+  try {
+    text = readFileSync(program, "latin1");
+  } catch {
+    return [...argv];
+  }
+  const line = /^#!\s*(\S+)[ \t]*(.*)/.exec(text);
+  if (!line) return [...argv];
+  const words = [line[1]!, ...splitCommand(line[2]!)];
+  if (basename(words[0]!) === "env") words.splice(0, words[1] === "-S" ? 2 : 1);
+  const [interpreter = "", ...flags] = words;
+  const name = basename(interpreter);
+  return [name === "node" ? process.execPath : name, ...flags, program, ...args];
+}
+
+/** Says that what the person typed could not start, and what to pass instead. */
+const notStarted = (argv: readonly string[], e: unknown) =>
+  `could not start ${argv[0]}: check its name, or put the program that runs it first, such as "node tool.mjs" or "cmd /c tool.cmd" (${(e as Error).message})`;
+
+/** Starts argv with exactly `env`, or says why it could not. A program that isn't found is the child's `error` event instead. */
+function start(argv: readonly string[], env: Record<string, string>) {
+  const [program, ...args] = runnable(argv);
+  try {
+    return spawn(program!, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+  } catch (e) {
+    return notStarted(argv, e);
+  }
+}
+
+/** Runs argv with exactly `env`; resolves its exit code and output, with Windows line ends as plain ones. */
 function run(argv: readonly string[], env: Record<string, string>, timeoutMs: number, input: string | null = null, closed = false): Promise<RunResult> {
   return new Promise((done) => {
     let stdout = "";
     let stderr = "";
     let timedOut = false;
-    const child = spawn(argv[0]!, argv.slice(1), { env, stdio: ["pipe", "pipe", "pipe"] });
+    let problem: string | undefined;
+    const child = start(argv, env);
+    if (typeof child === "string") return done({ code: 127, stdout, stderr, timedOut, problem: child });
     // A reader that has already gone, as `tool --help | head -0` leaves the tool.
     if (closed) child.stdout.destroy();
     const timer = setTimeout(() => {
@@ -176,12 +223,12 @@ function run(argv: readonly string[], env: Record<string, string>, timeoutMs: nu
     }, timeoutMs);
     child.stdout.on("data", (d: Buffer) => (stdout += String(d)));
     child.stderr.on("data", (d: Buffer) => (stderr += String(d)));
-    child.on("error", (e) => (stderr += e.message));
+    child.on("error", (e) => (problem = notStarted(argv, e)));
     child.on("close", (code, signal) => {
       clearTimeout(timer);
       // A native tool writing to a reader that has gone is ended by SIGPIPE, which is its quiet exit.
       const quiet = closed && signal === "SIGPIPE";
-      done({ code: timedOut ? null : quiet ? 0 : code, stdout, stderr, timedOut });
+      done({ code: timedOut ? null : problem ? 127 : quiet ? 0 : code, stdout: stdout.replaceAll("\r\n", "\n"), stderr: stderr.replaceAll("\r\n", "\n"), timedOut, ...(problem ? { problem } : {}) });
     });
     // The program may exit before it reads its input; that is its answer, not the X-ray's error.
     /* node:coverage ignore next */
@@ -473,6 +520,29 @@ function isUiEntry(v: unknown): v is UiEntry {
   return isRecord(v) && typeof v["component"] === "string" && (v["kind"] === "read" || v["kind"] === "action") && typeof v["id"] === "string";
 }
 
+/** A `ui` entry as the report names it. */
+const label = (e: UiEntry) => `${e.component} ${e.kind} ${e.id}`;
+
+/** The command lines a `ui` entry binds, its twin and its stream, with the surface the report gives them. */
+const twinsOf = (e: UiEntry) => [e.twin, e.push].filter((t): t is string => typeof t === "string").map((twin) => ({ twin, surface: `${label(e)}${twin === e.push ? " stream" : ""}` }));
+
+/** What a `ui` entry shows about person-only actions by itself, with nothing run. */
+function personOnlyChecks(rec: Recorder, e: UiEntry) {
+  if (e.kind !== "action") return;
+  const theirs = typeof e.personOnly === "string";
+  if (isReservedPersonOnly(e.id)) rec.add("ui.reserved-person-only", label(e), theirs ? "pass" : "fail", theirs ? "person-only" : `"${e.id}" is the person's own, and this entry is not person-only`);
+  if (theirs && typeof e.refuseAs !== "string") rec.add("ui.person-only-refuses", label(e), "fail", "it has no refuseAs words, so nothing shows that the words an agent might try refuse");
+  if (theirs && typeof e.twin === "string") rec.add("ui.person-only-refuses", label(e), "fail", `it is person-only but has a twin, \`${e.twin}\`, so an agent could do it`);
+}
+
+/** A `ui` entry whose tool did not start: judged on what the entry shows by itself, and skipped, with the reason, where the tool had to answer. */
+function unstartedUi(rec: Recorder, e: UiEntry, reason: string) {
+  personOnlyChecks(rec, e);
+  for (const { surface } of twinsOf(e)) for (const claim of ["ui.twin-exists", "ui.twin-effect-matches"]) rec.add(claim, surface, "skip", reason);
+  if (typeof e.refuseAs === "string") rec.add("ui.person-only-refuses", label(e), "skip", reason);
+  if (e.kind === "read" && typeof e.twin === "string") rec.add(e.consent === "listening" ? "ui.listening-needs-yes" : "ui.read-fields", label(e), "skip", reason);
+}
+
 /** Drops one inner letter: --limit becomes --limt. */
 function misspell(flag: string): string {
   const body = flag.replace(/^--/, "");
@@ -513,19 +583,75 @@ const isLoopback = (url: string) => {
   }
 };
 
-/** The environment a checked program gets: the passed-on basics, the isolated home, and the --env values. */
-function childEnv(opts: XrayOptions): Record<string, string> {
+/**
+ * The environment a checked program gets: the passed-on basics, the isolated home, and the --env values. An --env home
+ * that leads out of the isolated home is left out, and `checkSafety` says so. A test passes `win32` as `paths`.
+ *
+ * @claim "An --env home that leads out of the isolated home is left out" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::an --env home that leads out of the isolated home is refused and never reaches the program)
+ */
+function childEnv(opts: XrayOptions, paths: PlatformPath = nodePath): Record<string, string> {
+  const windows = paths.sep === "\\";
   const env: Record<string, string> = {};
   for (const k of PASSED_ENV) {
     const v = process.env[k];
     if (v !== undefined) env[k] = v;
   }
-  const home = opts.home ? resolve(opts.home) : process.env["HOME"];
+  const home = opts.home ? paths.resolve(opts.home) : process.env["HOME"];
   if (home !== undefined) {
     env["HOME"] = home;
     env["USERPROFILE"] = home;
+    // Windows gives a program its parent's HOMEDRIVE and HOMEPATH when they are not set here.
+    if (windows && opts.home) [env["HOMEDRIVE"], env["HOMEPATH"]] = splitDrive(home, paths);
   }
-  return { ...env, ...opts.env };
+  const strays = opts.home ? strayHomes(opts.home, opts.env, paths) : [];
+  for (const [key, value] of Object.entries(opts.env)) {
+    if (strays.includes(key)) continue;
+    // Windows reads names in any letter case and keeps one of two that differ only by it: the --env one has to win.
+    if (windows) for (const had of Object.keys(env)) if (had.toUpperCase() === key.toUpperCase()) delete env[had];
+    env[key] = value;
+  }
+  return env;
+}
+
+/** A Windows path as its HOMEDRIVE and HOMEPATH. */
+const splitDrive = (path: string, paths: PlatformPath): [string, string] => {
+  const drive = paths.parse(path).root.replace(/\\$/, "");
+  return [drive, path.slice(drive.length)];
+};
+
+/** The variables a program finds the person's home, or the settings inside it, by. */
+const HOME_NAME = /^(?:HOME|USERPROFILE|XDG_.*_HOME|CFFIXED_USER_HOME|APPDATA|LOCALAPPDATA|HOMESHARE)$/;
+const HOME_PAIR = /^HOME(?:DRIVE|PATH)$/;
+
+/** The --env names that would give the program a home outside the isolated one. */
+function strayHomes(home: string, env: Record<string, string>, paths: PlatformPath = nodePath): string[] {
+  const windows = paths.sep === "\\";
+  const isolated = resolvedPath(paths.resolve(home), paths);
+  const named = (key: string) => (windows ? key.toUpperCase() : key);
+  const given = new Map(Object.entries(env).map(([key, value]) => [named(key), value]));
+  const [drive, path] = splitDrive(paths.resolve(home), paths);
+  const pair = `${given.get("HOMEDRIVE") ?? drive}${given.get("HOMEPATH") ?? path}`;
+  return Object.entries(env).flatMap(([key, typed]) => {
+    const isPair = windows && HOME_PAIR.test(named(key));
+    if (!isPair && !HOME_NAME.test(named(key))) return [];
+    const value = isPair ? pair : typed;
+    return value !== "" && readings(value, paths).every((path) => holdsHome(isolated, resolvedPath(path, paths), paths)) ? [] : [key];
+  });
+}
+
+/** What stops `home` from counting as isolated, or null: it is or holds the account's own home, or one the environment names. */
+function realHomeProblem(home: string): string | null {
+  const { HOME, USERPROFILE, HOMEDRIVE, HOMEPATH } = process.env;
+  const homes = [HOME, USERPROFILE, HOMEDRIVE && HOMEPATH && `${HOMEDRIVE}${HOMEPATH}`];
+  try {
+    // The system's own record, whatever the environment says.
+    homes.push(userInfo().homedir);
+  } catch {
+    // An account with no record has only the homes its environment names.
+  }
+  const real = homes.flatMap((h) => (h ? readings(h) : []));
+  if (real.length === 0) return "the real home is unknown, so nothing shows that this is another one: set HOME to it";
+  return real.some((h) => holdsHome(home, h)) ? `${home} is or holds the real home` : null;
 }
 
 /** Reads `a.b.c` from a JSON value. */
@@ -552,13 +678,155 @@ const realOrNull = (path: string): string | null => {
   }
 };
 
+/**
+ * Whether `path` is `folder` or inside it. For a path on another Windows drive, `relative` returns that path whole.
+ *
+ * @claim "`relative` returns that path whole" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::an isolated home on another Windows drive is not the real home, and one that is or holds it still is)
+ */
+function contains(folder: string, path: string, paths: PlatformPath = nodePath): boolean {
+  const rel = paths.relative(folder, path);
+  return rel !== ".." && !rel.startsWith(`..${paths.sep}`) && !paths.isAbsolute(rel);
+}
+
 function insideRoots(real: string, roots: readonly string[]): boolean {
   return roots.some((root) => {
-    const base = realOrNull(root);
-    if (base === null) return false;
-    const rel = relative(base, real);
-    return !rel.startsWith("..") && !isAbsolute(rel);
+    const base = systemPathOrNull(root);
+    return base !== null && contains(base, real);
   });
+}
+
+/** What the disk knows a folder by, or null when that is unknown. */
+const folderId = (path: string) => {
+  try {
+    return statSync(path, { bigint: true });
+  } catch {
+    return null;
+  }
+};
+
+/** Whether these names lead to the same folder, by what the disk knows them by. */
+const sameFolder = (a: ReturnType<typeof folderId>, b: ReturnType<typeof folderId>): boolean => {
+  if (!a?.ino || a.ino !== b?.ino) return false;
+  // Early Node 24 releases on Windows give a drive's number as zero. Folders on different drives can share a file number, but not the moment they were made too.
+  return a.dev && b.dev ? a.dev === b.dev : a.birthtimeNs === b.birthtimeNs;
+};
+
+/** The real path of a folder as the system gives it, which also sees through a Windows drive letter made with `subst`. */
+const systemPathOrNull = (path: string): string | null => {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return realOrNull(path);
+  }
+};
+
+/** Where a link that leads to nothing points, or null for anything else. */
+const linkOrNull = (path: string): string | null => {
+  try {
+    return readlinkSync(path);
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Where `path` leads: the folder its part that exists is, by its real path, and the rest as typed. A link to something
+ * that does not exist yet is followed too.
+ *
+ * @claim "A link to something that does not exist yet is followed too" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::a real home that does not exist yet is refused under another name, and a different missing folder is not)
+ */
+function leadsTo(path: string, paths: PlatformPath, links = { left: 40 }): { folder: string; rest: string } {
+  let folder = path;
+  let found = systemPathOrNull(folder);
+  // Linux follows at most this many too, so links that lead to each other end.
+  let link = found === null && links.left > 0 ? linkOrNull(folder) : null;
+  while (found === null && link === null && paths.dirname(folder) !== folder) {
+    folder = paths.dirname(folder);
+    found = systemPathOrNull(folder);
+    link = found === null && links.left > 0 ? linkOrNull(folder) : null;
+  }
+  const rest = paths.relative(folder, path);
+  if (link === null) return { folder: found ?? folder, rest };
+  links.left -= 1;
+  return leadsTo(paths.join(followed(link, paths, resolvedPath(paths.dirname(folder), paths, links), links), rest), paths, links);
+}
+
+const resolvedPath = (path: string, paths: PlatformPath, links?: { left: number }): string => {
+  const { folder, rest } = leadsTo(path, paths, links);
+  return paths.join(folder, rest);
+};
+
+/** `typed` from `base` as the system follows it: `..` is the folder above where a link leads. Windows drops `link\..` before it looks at links. */
+function followed(typed: string, paths: PlatformPath, base = process.cwd(), links?: { left: number }): string {
+  if (paths.sep === "\\") return paths.resolve(base, typed);
+  let at = paths.isAbsolute(typed) ? paths.sep : base;
+  for (const part of typed.split(paths.sep)) at = part === ".." ? paths.dirname(resolvedPath(at, paths, links)) : paths.join(at, part);
+  return at;
+}
+
+/** The folders a program may take `typed` for: where the system follows it, and where it leads once `..` is collapsed, as Node's `path.join` does. */
+const readings = (typed: string, paths: PlatformPath = nodePath): string[] => [paths.resolve(typed), followed(typed, paths)];
+
+const flipCase = (name: string) => name.replace(/[a-z]/gi, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()));
+
+/** Whether `folder` takes a name in another letter case as the same one, or undefined when it can't tell: the folder can't be read, or holds nothing to try. */
+const takesEitherCase = (folder: string, paths: PlatformPath): boolean | undefined => {
+  try {
+    const names = readdirSync(folder);
+    const name = names.find((n) => /[a-z]/i.test(n) && !names.includes(flipCase(n)));
+    return name === undefined ? undefined : lstatSync(paths.join(folder, flipCase(name)), { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * Whether the disk that holds `folder` takes names that differ only in letter case as one. A folder that can't answer
+ * asks the one above it, which is usually on the same disk. With no answer at all it does, so what might be the real
+ * home is refused.
+ *
+ * @claim "With no answer at all it does" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::an isolated home on another Windows drive is not the real home, and one that is or holds it still is)
+ * @claim "A folder that can't answer asks the one above it" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::a real home that does not exist yet is refused under another name, and a different missing folder is not)
+ */
+function ignoresCase(folder: string, paths: PlatformPath): boolean {
+  let at = folder;
+  let answer = takesEitherCase(at, paths);
+  while (answer === undefined && paths.dirname(at) !== at) {
+    at = paths.dirname(at);
+    answer = takesEitherCase(at, paths);
+  }
+  return answer ?? true;
+}
+
+/** Where macOS also shows the disk that holds people's homes. */
+const DATA_VOLUME = "/System/Volumes/Data";
+
+/**
+ * Whether `home` is or holds the real home, by its path or by the folder it leads to, whether or not either exists.
+ * A test passes `win32` as `paths`.
+ *
+ * @claim "whether or not either exists" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::a real home that does not exist yet is refused under another name, and a different missing folder is not)
+ */
+function holdsHome(home: string, real: string, paths: PlatformPath = nodePath): boolean {
+  const to = leadsTo(home, paths);
+  const from = leadsTo(real, paths);
+  const realResolved = paths.join(from.folder, from.rest);
+  if (contains(home, real, paths) || contains(paths.join(to.folder, to.rest), realResolved, paths)) return true;
+  // Resolving does not show that macOS's data volume holds the same folders as `/`: only the folder's identity does.
+  const id = folderId(to.folder);
+  const isTo = (folder: string) => paths.relative(to.folder, resolvedPath(folder, paths)) === "" || sameFolder(folderId(folder), id);
+  if (to.rest !== "") {
+    const fold = (rest: string) => paths.join(paths.sep, ignoresCase(to.folder, paths) ? rest.normalize("NFC").toLowerCase() : rest);
+    return isTo(from.folder) && contains(fold(to.rest), fold(from.rest), paths);
+  }
+  const onDataVolume = [`${DATA_VOLUME}${from.folder}`].filter((folder) => sameFolder(folderId(folder), folderId(from.folder)));
+  for (const start of [real, realResolved, ...onDataVolume]) {
+    for (let folder = start; ; folder = paths.dirname(folder)) {
+      if (isTo(folder)) return true;
+      if (paths.dirname(folder) === folder) break;
+    }
+  }
+  return false;
 }
 
 /** Only the adopter's guard can attest which database the server uses. A file in --env alone proves nothing. */
@@ -571,15 +839,17 @@ function mockFileProblem(opts: XrayOptions, name: string, guardPath?: string): s
   }
   if (!/^[A-Za-z_]\w*$/.test(name) || !Object.hasOwn(opts.env, name)) return "name the file variable, for example --mock-file DATABASE_URL --env DATABASE_URL=file:///tmp/xray/test.db";
   if (Object.keys(opts.env).some((key) => CREDENTIAL.test(key))) return "remove credential variables from --env";
-  if (Object.keys(opts.env).some((key) => /^(?:HOME|USERPROFILE|XDG_.*_HOME|APPDATA|LOCALAPPDATA)$/i.test(key))) return "set the isolated home with --home, not --env";
+  if (Object.keys(opts.env).some((key) => HOME_NAME.test(key.toUpperCase()) || HOME_PAIR.test(key.toUpperCase()))) return "set the isolated home with --home, not --env";
   if (Object.entries(opts.env).some(([key, value]) => key !== name && /^[a-z][\w+.-]*:/i.test(value.trim()))) return "use only the test file as the server's address";
   const home = opts.home && realOrNull(opts.home);
-  if (!home || !statSync(home).isDirectory() || insideRoots(realpathSync(homedir()), [home])) return "use an existing isolated --home directory";
+  if (!home || !statSync(home).isDirectory() || realHomeProblem(home) !== null) return "use an existing isolated --home directory";
   const value = opts.env[name]!;
   const invalid = `set --env ${name} to an absolute local path or file URL for an existing test file inside --home or the repository`;
   let path = value;
   if (value.startsWith("file:")) {
     if (!/^file:\/(?:\/{2})?[^/]/.test(value) || /[?#\\]/.test(value)) return invalid;
+    // Node collapses `..` in a file URL, and some servers, SQLite's own URLs among them, hand it to the system.
+    if (/\/(?:\.|%2e){2}(?:\/|$)/i.test(value)) return invalid;
     try {
       path = fileURLToPath(value);
     } catch {
@@ -588,9 +858,12 @@ function mockFileProblem(opts: XrayOptions, name: string, guardPath?: string): s
   }
   if (!isAbsolute(path) || /^[/\\]{2}/.test(path)) return invalid;
   const real = realOrNull(path);
-  if (!real || !insideRoots(real, [home, process.cwd()])) return invalid;
-  const file = statSync(real);
-  if (!file.isFile() || file.nlink !== 1) return invalid;
+  if (!real) return invalid;
+  const file = resolvedPath(real, nodePath);
+  // The server may follow `link/..` or collapse it, so both must lead to the file the guard confirms.
+  if (readings(path).some((read) => resolvedPath(read, nodePath) !== file) || !insideRoots(file, [home, process.cwd()])) return invalid;
+  const found = statSync(real);
+  if (!found.isFile() || found.nlink !== 1) return invalid;
   if (guardPath !== undefined && guardPath !== real) return "have --guard verify the synthetic database and print only its real absolute path";
   return null;
 }
@@ -609,9 +882,11 @@ async function checkSafety(opts: XrayOptions, guardPassed: boolean, guardPath?: 
   const far = urls.filter((u) => !isLoopback(u));
   // A stub is an --env value naming an executable file: a program the CLI is pointed at instead of the real service.
   // A data path is not a stub. Only --mock-file opts into a separate file check.
-  const stubs = Object.values(opts.env).filter((v) => isAbsolute(v) && isExecutableFileSync(v));
+  const stubs = Object.values(opts.env).filter((v) => isAbsolute(v) && readings(v).some(isExecutableFileSync));
   const roots = [opts.home, process.cwd()].flatMap((r) => (r ? [resolve(r)] : []));
-  const stubProblems = stubs.map((s) => realpathSync(s)).filter((real) => !insideRoots(real, roots)).map((real) => `${real} is outside the X-ray's home and the repository`);
+  // Node also collapses `link/..` inside a link's own target, and runs its main script from there.
+  const stubPaths = stubs.flatMap((s) => readings(s)).flatMap((path) => [path, realOrNull(path) ?? path]);
+  const stubProblems = [...new Set(stubPaths.map((path) => resolvedPath(path, nodePath)))].filter((real) => !insideRoots(real, roots)).map((real) => `${real} is outside the X-ray's home and the repository`);
   if (stubs.length) checks.push({ name: "stub", ok: stubProblems.length === 0, note: stubProblems.length ? stubProblems.join("; ") : `${stubs.length} stub(s) inside the home or the repository` });
   if (opts.mockFile !== undefined) {
     const problem = mockFileProblem(opts, opts.mockFile, guardPath ?? "");
@@ -623,10 +898,17 @@ async function checkSafety(opts: XrayOptions, guardPassed: boolean, guardPath?: 
         ? { name: "loopback", ok: true, note: "no address: the CLI is pointed at a stub" }
         : { name: "loopback", ok: far.length === 0, note: far.length ? `not loopback: ${far.join(", ")}` : `${urls.length} address${urls.length === 1 ? "" : "es"}, all loopback` },
   );
-  const real = homedir();
   const home = opts.home ? resolve(opts.home) : null;
-  const inside = home !== null && (home === real || !relative(home, real).startsWith(".."));
-  checks.push(home === null ? { name: "isolated home", ok: false, note: "no --home <dir>: the checked program would run with the real home" } : { name: "isolated home", ok: !inside, note: inside ? `${home} is or holds the real home` : `HOME=${home}` });
+  if (home === null) checks.push({ name: "isolated home", ok: false, note: "no --home <dir>: the checked program would run with the real home" });
+  else {
+    const held = realHomeProblem(home);
+    const strays = strayHomes(home, opts.env);
+    const problems = [
+      ...(held ? [held] : []),
+      ...(strays.length ? [`--env ${strays.join(", ")} leads out of ${home}, so it is not passed on: leave it out, or name a folder inside --home`] : []),
+    ];
+    checks.push({ name: "isolated home", ok: problems.length === 0, note: problems.join("; ") || `HOME=${home}` });
+  }
   const leaked = Object.keys(opts.env).filter((k) => CREDENTIAL.test(k));
   checks.push({ name: "no credentials", ok: leaked.length === 0, note: leaked.length ? `--env passes ${leaked.join(", ")}` : `only ${PASSED_ENV.filter((k) => process.env[k] !== undefined).join(", ")} and the --env values are passed on` });
   let identity: { ok: boolean; note: string };
@@ -691,24 +973,15 @@ function commandsOf(help: Record<string, unknown>, name: string): CliCommand[] {
   });
 }
 
-async function toolNameOf(base: readonly string[], env: Record<string, string>, timeoutMs: number): Promise<string | null> {
-  const help = parseJson((await run([...base, "help", "--json"], env, timeoutMs)).stdout);
+/** The tool's name as its help JSON gives it, or null. */
+function toolNameIn(stdout: string): string | null {
+  const help = parseJson(stdout);
   return help.ok && isRecord(help.value) && typeof help.value["tool"] === "string" ? help.value["tool"] : null;
 }
 
 async function checkCli(ctx: Context) {
   const { rec, opts, env } = ctx;
   const base = splitCommand(opts.cli!);
-  const name = opts.name ?? (await toolNameOf(base, env, opts.timeoutMs)) ?? basename(base[base.length - 1]!).replace(/\.[cm]?[jt]s$/, "");
-  const calls: (RunResult & { args: string[]; shown: string })[] = [];
-  const call = async (args: string[], input: string | null = null, timeoutMs = opts.timeoutMs, closed = false) => {
-    const r = await run([...base, ...args], env, timeoutMs, input, closed);
-    const c = { args, shown: `${[name, ...args].map(shellWord).join(" ")}${closed ? " | head -0" : ""}`, ...r };
-    calls.push(c);
-    return c;
-  };
-  const brief = (c: RunResult & { shown: string }) =>
-    `\`${clip(c.shown, 120)}\` → ${c.timedOut ? "timed out" : `exit ${c.code}`}${c.stderr.trim() ? `; stderr: ${clip(firstLine(c.stderr), 200)}` : ""}${!c.stderr.trim() && c.stdout.trim() ? `; stdout: ${clip(firstLine(c.stdout), 120)}` : ""}`;
   // A state command that exits nonzero or times out gave no state: the snapshot is null, never a stable empty one.
   type Snap = { state: string[] | null; why: string };
   const snapshot = async (): Promise<Snap> => {
@@ -726,7 +999,7 @@ async function checkCli(ctx: Context) {
     return { state: why ? null : out, why };
   };
 
-  // State first, twice: a state that moves on its own cannot show a read changed it.
+  // State first, twice, before the tool is asked anything else: a state that moves on its own cannot show a read changed it.
   let stateBefore: string[] | null = null;
   let stateNote = "no --state command given";
   if (opts.state.length) {
@@ -740,10 +1013,32 @@ async function checkCli(ctx: Context) {
   // Why a state observation is missing, for a note that carries no raw state or stderr.
   const gap = (...snaps: (Snap | null)[]) => (stateBefore ? `the state could not be read around the call: ${snaps.find((x) => x !== null && x.state === null)!.why}` : stateNote);
 
+  // The first help also gives the tool's name, which the calls are shown with.
+  const helpArgs = ["help", "--json"];
+  const first = await run([...base, ...helpArgs], env, opts.timeoutMs);
+  const name = opts.name ?? toolNameIn(first.stdout) ?? basename(base[base.length - 1]!).replace(/\.[cm]?[jt]s$/, "");
+  const ui = (ctx.inventory?.ui ?? []).filter(isUiEntry);
+  // A tool that never started has said nothing, so nothing it says is judged.
+  if (first.problem) {
+    rec.add("cli.help-parses", "help", "fail", first.problem);
+    if (ctx.inventory?.cli) rec.add("cli.inventory", "inventory", "skip", first.problem);
+    for (const e of ui) unstartedUi(rec, e, first.problem);
+    return { name, calls: 0, commands: 0, error: first.problem };
+  }
+  const calls: (RunResult & { args: string[]; shown: string })[] = [];
+  const record = (args: string[], r: RunResult, closed = false) => {
+    const c = { args, shown: `${[name, ...args].map(shellWord).join(" ")}${closed ? " | head -0" : ""}`, ...r };
+    calls.push(c);
+    return c;
+  };
+  const call = async (args: string[], input: string | null = null, timeoutMs = opts.timeoutMs, closed = false) => record(args, await run([...base, ...args], env, timeoutMs, input, closed), closed);
+  const brief = (c: RunResult & { shown: string }) =>
+    `\`${clip(c.shown, 120)}\` → ${c.timedOut ? "timed out" : (c.problem ?? `exit ${c.code}`)}${c.stderr.trim() ? `; stderr: ${clip(firstLine(c.stderr), 200)}` : ""}${!c.stderr.trim() && c.stdout.trim() ? `; stdout: ${clip(firstLine(c.stdout), 120)}` : ""}`;
+
   // Help as data.
   let help: Record<string, unknown> | null = null;
-  for (const args of [["help", "--json"], ["--help", "--json"]]) {
-    const c = await call(args);
+  for (const args of [helpArgs, ["--help", "--json"]]) {
+    const c = args === helpArgs ? record(args, first) : await call(args);
     const j = parseJson(c.stdout);
     if (c.code === 0 && j.ok && isRecord(j.value) && Array.isArray(j.value["commands"]) && j.value["commands"].every((x) => isRecord(x) && typeof x["name"] === "string")) {
       help = j.value;
@@ -1169,7 +1464,6 @@ async function checkCli(ctx: Context) {
 
   // Components: the twins the inventory's `ui` list binds. Reads and refused words run here; the follow that unlocks
   // what people say runs after the whole run's state check, since it is the one write the X-ray makes on purpose.
-  const ui = (ctx.inventory?.ui ?? []).filter(isUiEntry);
   const wordsOf = (line: string) => {
     const w = splitCommand(line);
     return w[0] === name ? w.slice(1) : w;
@@ -1201,7 +1495,6 @@ async function checkCli(ctx: Context) {
     }
     return { args };
   };
-  const label = (e: UiEntry) => `${e.component} ${e.kind} ${e.id}`;
   const noSample = (key: string) => `no sample for <${key}>; pass --sample ${key}=<value>`;
   const refuses = (c: RunResult) => !c.timedOut && c.code !== 0;
   const privateRead = (c: CliCommand) => c.effect === "private" && c.readOnly !== false;
@@ -1221,15 +1514,9 @@ async function checkCli(ctx: Context) {
   // The follow each listening read answered with, the read's words and fields, for the consented reads.
   const resumes = new Map<UiEntry, { resume: string; twin: string[]; fields: readonly string[] }>();
   for (const e of ui) {
-    if (e.kind === "action" && isReservedPersonOnly(e.id)) {
-      const theirs = typeof e.personOnly === "string";
-      rec.add("ui.reserved-person-only", label(e), theirs ? "pass" : "fail", theirs ? "person-only" : `"${e.id}" is the person's own, and this entry is not person-only`);
-    }
-    if (e.kind === "action" && typeof e.personOnly === "string" && typeof e.refuseAs !== "string") rec.add("ui.person-only-refuses", label(e), "fail", "it has no refuseAs words, so nothing shows that the words an agent might try refuse");
-    if (e.kind === "action" && typeof e.personOnly === "string" && typeof e.twin === "string") rec.add("ui.person-only-refuses", label(e), "fail", `it is person-only but has a twin, \`${e.twin}\`, so an agent could do it`);
-    for (const twin of [e.twin, e.push].filter((t): t is string => typeof t === "string")) {
+    personOnlyChecks(rec, e);
+    for (const { twin, surface } of twinsOf(e)) {
       const cmd = commandOf(wordsOf(twin));
-      const surface = `${label(e)}${twin === e.push ? " stream" : ""}`;
       rec.add("ui.twin-exists", surface, cmd ? "pass" : "fail", cmd ? `\`${twin}\` is \`${name} ${cmd.name}\`` : help ? `\`${twin}\` names no command in help --json` : "no help JSON to find the twin in");
       const matches = cmd !== null && (e.kind === "action" ? cmd.effect === e.effect : privateRead(cmd));
       const wanted = e.kind === "action" ? `the action is ${String(e.effect)}` : "the read wants a private read";
@@ -1486,6 +1773,29 @@ async function checkCli(ctx: Context) {
     if (!found.size && !allowed.size) rec.add("copy.precise-failure", `all ${calls.length} calls`, "pass", "every failure in help, errors, refusals, outcomes and findings says what happened");
   }
 
+  // No message hands the agent a ready-made sentence for the person: read where copy.precise-failure reads.
+  {
+    const found = new Map<string, string>();
+    const allowed = new Map<string, string>();
+    for (const c of calls) {
+      const isHelp = c.args[0] === "help" || c.args.includes("--help");
+      const j = parseJson(c.stdout);
+      const say = (where: string, match: string, text: string, entry: FailureCopyAllow | null) => {
+        if (entry) allowed.set(entry.match, entry.reason);
+        else if (!found.has(text)) found.set(text, `\`${clip(c.shown, 80)}\` ${where}: ${JSON.stringify(clip(match, 120))} hands the agent words to repeat; give it what happened and what it can do next`);
+      };
+      if (j.ok) for (const f of wordsForPersonsIn(j.value, { messagesOnly: !isHelp, allow: ctx.allow })) say(f.where, f.match, f.text, f.allowed);
+      const text = [c.stderr, ...(!j.ok && (isHelp || c.code !== 0) ? [c.stdout] : [])];
+      for (const said of text) {
+        const match = wordsForPersonIn(said);
+        if (match) say("prints", match, match, ctx.allow.find((e) => said.includes(e.match)) ?? null);
+      }
+    }
+    for (const [text, note] of found) rec.add("copy.agents-own-words", clip(text, 60), "fail", note);
+    for (const [match, reason] of allowed) rec.add("copy.agents-own-words", clip(match, 60), "pass", `allowed: ${reason}`);
+    if (!found.size && !allowed.size) rec.add("copy.agents-own-words", `all ${calls.length} calls`, "pass", "no help, error, refusal, outcome or finding hands the agent a sentence to repeat to the person");
+  }
+
   // Across every call.
   const traced = calls.filter((c) => hasStack(c.stdout) || hasStack(c.stderr));
   if (traced.length) for (const c of traced) rec.add("cli.no-stack-trace", c.shown, "fail", clip(traceOf(`${c.stderr}\n${c.stdout}`), 600));
@@ -1643,12 +1953,33 @@ interface RpcReply {
 const MCP_MODERN = "2026-07-28";
 const MCP_LEGACY = "2025-06-18";
 
-/** A JSON-RPC client over a command's stdio, one message a line; a request left unanswered past its timeout resolves to an error. */
+/** The errors the client makes itself for a request left unanswered, kept apart from those a server sends. */
+const unanswered = new WeakSet<RpcReply>();
+
+function noReply(message: string): RpcReply {
+  const reply = { error: { message } };
+  unanswered.add(reply);
+  return reply;
+}
+
+/** A JSON-RPC client over a command's stdio, one message a line; a request left unanswered past its timeout, or by a server that ended, resolves to an error. */
 function rpcClient(line: string, env: Record<string, string>, timeoutMs: number) {
   const argv = splitCommand(line);
-  const child = spawn(argv[0]!, argv.slice(1), { env, stdio: ["pipe", "pipe", "pipe"] });
+  const child = start(argv, env);
+  if (typeof child === "string") {
+    const nothing = () => undefined;
+    return { request: (method: string): Promise<RpcReply> => Promise.resolve(noReply(`server process ${child}; no answer to ${method}`)), notify: nothing, kill: nothing };
+  }
   let buf = "";
+  let ended: string | null = null;
   const waiting = new Map<number, (v: RpcReply) => void>();
+  const end = (reason: string) => {
+    ended ??= reason;
+    for (const [id, answer] of waiting) {
+      waiting.delete(id);
+      answer(noReply(ended));
+    }
+  };
   child.stdout.on("data", (d: Buffer) => {
     buf += String(d);
     let i;
@@ -1663,18 +1994,20 @@ function rpcClient(line: string, env: Record<string, string>, timeoutMs: number)
       }
     }
   });
-  // A server that cannot start answers nothing, which the requests report; its stdin may already be closed.
+  child.on("error", (e) => end(`server process ${notStarted(argv, e)}`));
+  // `close`, not `exit`: what the server wrote just before it exited is still in the pipe at `exit`.
+  child.on("close", (code, signal) => end(`server process exited before answering (code ${code ?? signal})`));
   /* node:coverage disable */
-  child.on("error", () => undefined);
   child.stdin.on("error", () => undefined);
   /* node:coverage enable */
   let id = 0;
-  const request = (method: string, params: unknown) =>
-    new Promise<RpcReply>((done) => {
+  const request = (method: string, params: unknown): Promise<RpcReply> => {
+    if (ended) return Promise.resolve(noReply(`${ended}; no answer to ${method}`));
+    return new Promise<RpcReply>((done) => {
       const my = ++id;
       const t = setTimeout(() => {
         waiting.delete(my);
-        done({ error: { message: `no answer to ${method} in ${timeoutMs} ms` } });
+        done(noReply(`no answer to ${method} in ${timeoutMs} ms`));
       }, timeoutMs);
       waiting.set(my, (v) => {
         clearTimeout(t);
@@ -1682,8 +2015,15 @@ function rpcClient(line: string, env: Record<string, string>, timeoutMs: number)
       });
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: my, method, params })}\n`);
     });
+  };
   const notify = (method: string) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method })}\n`);
   return { request, notify, kill: () => child.kill() };
+}
+
+function rpcFailure(server: string, method: string, reply: RpcReply, missing: string): string {
+  if (unanswered.has(reply)) return `${server} did not answer ${method}: ${reply.error!.message}`;
+  if (reply.error) return `${server} rejected ${method}: ${JSON.stringify(reply.error)}`;
+  return `${server} did not return ${missing}`;
 }
 
 /**
@@ -1703,7 +2043,12 @@ async function checkMcp(ctx: Context) {
   const rpc = rpcClient(opts.mcp!, ctx.env, opts.timeoutMs);
   // MCP 2026-07-28 has no handshake: each request names its version in _meta. A server that does not answer server/discover with it gets initialize, as before.
   let meta: Record<string, unknown> | null = null;
-  const request = (method: string, params: unknown) => rpc.request(method, meta && method !== "initialize" ? { ...(params as Record<string, unknown>), _meta: meta } : params);
+  let transportError: string | undefined;
+  const request = async (method: string, params: unknown) => {
+    const reply = await rpc.request(method, meta && method !== "initialize" ? { ...(params as Record<string, unknown>), _meta: meta } : params);
+    if (method !== "server/discover" && !transportError && unanswered.has(reply)) transportError = rpcFailure("MCP server", method, reply, "a response");
+    return reply;
+  };
   const textOf = (r: RpcReply) => (r.error ? JSON.stringify(r.error) : (r.result?.content ?? []).map((c) => c.text ?? "").join(" "));
   const refused = (r: RpcReply) => Boolean(r.error) || r.result?.isError === true;
   const modern = { "io.modelcontextprotocol/protocolVersion": MCP_MODERN, "io.modelcontextprotocol/clientCapabilities": {} };
@@ -1718,16 +2063,19 @@ async function checkMcp(ctx: Context) {
       meta = null;
       const init = await request("initialize", { protocolVersion: MCP_LEGACY, capabilities: {}, clientInfo: { name: "ax-xray", version: XRAY_VERSION } });
       if (init.error) {
-        rec.add("mcp.tools-list", "initialize", "fail", textOf(init));
-        return { tools: 0, revision: MCP_LEGACY };
+        const error = rpcFailure("MCP server", "initialize", init, "an initialize response");
+        const note = unanswered.has(init) ? error : textOf(init);
+        rec.add("mcp.tools-list", "initialize", "fail", note);
+        return { tools: 0, revision: null, error };
       }
       rpc.notify("notifications/initialized");
     }
     const list = await request("tools/list", {});
     const tools = Array.isArray(list.result?.tools) ? list.result.tools.filter(isRecord) : null;
     if (!tools) {
-      rec.add("mcp.tools-list", "tools/list", "fail", textOf(list) || "no tools array");
-      return { tools: 0, revision };
+      const error = rpcFailure("MCP server", "tools/list", list, "a tools list");
+      rec.add("mcp.tools-list", "tools/list", "fail", list.error ? error : textOf(list) || "no tools array");
+      return { tools: 0, revision, error };
     }
     recordInventory(rec, "mcp.inventory", ctx.inventory?.mcp ? compareInventory(ctx.inventory.mcp, tools.map((t) => String(t["name"]))) : null, "tools/list");
     for (const t of tools) {
@@ -1753,7 +2101,7 @@ async function checkMcp(ctx: Context) {
     const ut = textOf(u);
     const ok = refused(u) && (ut.includes("tools/list") || tools.some((t) => ut.includes(String(t["name"]))));
     rec.add("mcp.unknown-tool", "ax_xray_no_such_tool", ok ? "pass" : "fail", `${refused(u) ? "refused" : "ran"}: ${clip(ut || "(no text)")}`);
-    return { tools: tools.length, revision };
+    return { tools: tools.length, revision, ...(transportError ? { error: transportError } : {}) };
   } finally {
     rpc.kill();
   }
@@ -1773,6 +2121,12 @@ const DONE_STATES = ["done", "queued", "planned"];
 async function checkTools(ctx: Context) {
   const { rec, opts } = ctx;
   const rpc = rpcClient(opts.tools!, ctx.env, opts.timeoutMs);
+  let transportError: string | undefined;
+  const request = async (method: string, params: unknown) => {
+    const reply = await rpc.request(method, params);
+    if (!transportError && unanswered.has(reply)) transportError = rpcFailure("In-turn tools server", method, reply, "a response");
+    return reply;
+  };
   /** The call's typed outcome, or null when the answer is not one. */
   const outcomeOf = (r: RpcReply) => {
     const o = r.result as unknown;
@@ -1793,11 +2147,12 @@ async function checkTools(ctx: Context) {
     rec.add("tools.typed-outcome", surface, "pass", `${o.state} (${o.code})`);
   };
   try {
-    const list = await rpc.request("tools/list", {});
+    const list = await request("tools/list", {});
     const tools = Array.isArray(list.result?.tools) ? list.result.tools.filter(isRecord) : null;
     if (!tools) {
-      rec.add("tools.listed", "tools/list", "fail", list.error ? JSON.stringify(list.error) : "no tools array");
-      return { tools: 0 };
+      const error = rpcFailure("In-turn tools server", "tools/list", list, "a tools list");
+      rec.add("tools.listed", "tools/list", "fail", list.error ? error : "no tools array");
+      return { tools: 0, error };
     }
     const codesOf = (errors: unknown) => (Array.isArray(errors) ? errors.filter(isRecord).map((e) => String(e["code"])) : []);
     // Codes the dispatcher answers for every tool (an unknown tool, arguments that don't match the schema) are listed once, beside the tools.
@@ -1832,16 +2187,16 @@ async function checkTools(ctx: Context) {
         rec.add("tools.bad-call-teaches", tname, "skip", refusedNote(ctx.safety));
         continue;
       }
-      const r = await rpc.request("tools/call", { name: tname, arguments: {} });
+      const r = await request("tools/call", { name: tname, arguments: {} });
       const text = textOf(r);
       rec.add("tools.bad-call-teaches", tname, refused(r) && required.some((k) => text.includes(k)) ? "pass" : "fail", `${refused(r) ? "refused" : "ran"}: ${clip(text)}`);
       typed(tname, r, [...codesOf(ax["errors"]), ...shared]);
     }
-    const u = await rpc.request("tools/call", { name: "ax_xray_no_such_tool", arguments: {} });
+    const u = await request("tools/call", { name: "ax_xray_no_such_tool", arguments: {} });
     const ut = textOf(u);
     rec.add("tools.unknown-tool", "ax_xray_no_such_tool", refused(u) && (ut.includes("tools/list") || names.some((n) => ut.includes(n))) ? "pass" : "fail", `${refused(u) ? "refused" : "ran"}: ${clip(ut)}`);
     typed("ax_xray_no_such_tool", u, shared);
-    return { tools: tools.length };
+    return { tools: tools.length, ...(transportError ? { error: transportError } : {}) };
   } finally {
     rpc.kill();
   }
@@ -1867,14 +2222,14 @@ interface Report {
   checker: { version: string };
   claimSet: { version: string; hash: string };
   at: string;
-  target: { commit: string | null; app?: { name: string }; cli?: { name: string; calls: number; commands: number }; http?: { origin: string; routes: number; requests: number }; mcp?: { tools: number; revision: string }; tools?: { tools: number } };
+  target: { commit: string | null; app?: { name: string }; cli?: { name: string; calls: number; commands: number; error?: string }; http?: { origin: string; routes: number; requests: number }; mcp?: { tools: number; revision: string | null; error?: string }; tools?: { tools: number; error?: string } };
   safety: Safety;
-  inventory: { given: boolean; surfaces: ClaimSurface[] };
+  inventory: { given: boolean; surfaces: ClaimSurface[]; checked: ClaimSurface[]; unverified: { surface: ClaimSurface; names: string[]; reason: string }[] };
   effects: { surface: string; note: string }[];
   /**
-   * Every applicable must claim holds, none was skipped, and the inventory covered every checked surface.
+   * Every attempted surface was checked, at least one must claim was checked, none failed or was skipped, and the inventory covered every checked surface.
    *
-   * @claim "Every applicable must claim holds" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::the kit's example tool conforms, and the X-ray acts on nothing)
+   * @claim "Every attempted surface was checked, at least one must claim was checked, none failed or was skipped, and the inventory covered every checked surface" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::conformance requires a responding MCP server and does not count an unlisted inventory as covered) verify:testExists(registry/ouro/ax/xray.test.mts::a passing CLI cannot hide an MCP server that never answers) verify:testExists(registry/ouro/ax/xray.test.mts::the kit's example tool conforms, and the X-ray acts on nothing)
    */
   conformant: boolean;
   summary: { claims: number; holding: number; must: number; mustHolding: number; mustSkipped: number; checks: { pass: number; fail: number; skip: number }; score: number | null; coverage?: Coverage };
@@ -1888,8 +2243,10 @@ function coverageOf(checks: { pass: number; fail: number; skip: number }): Cover
   return { ran, skipped: checks.skip, total, percent: total ? Math.round((1000 * ran) / total) / 10 : null };
 }
 
+type SummaryParts = Pick<Report, "target" | "safety" | "effects"> & { inventory: { given: boolean; surfaces: ClaimSurface[]; checked?: ClaimSurface[]; unverified?: Report["inventory"]["unverified"] } };
+
 /** The report from the results: per claim, how many surfaces hold it; overall, whether the interface conforms. */
-function summarize(results: readonly CheckResult[], parts: Pick<Report, "target" | "safety" | "inventory" | "effects">, at: string = new Date().toISOString()): Report {
+function summarize(results: readonly CheckResult[], parts: SummaryParts, at: string = new Date().toISOString()): Report {
   const claims: ClaimSummary[] = CLAIMS.filter((c) => results.some((r) => r.claim === c.id)).map((c) => {
     const rs = results.filter((r) => r.claim === c.id);
     const count = (v: Verdict) => rs.filter((r) => r.verdict === v).length;
@@ -1899,6 +2256,9 @@ function summarize(results: readonly CheckResult[], parts: Pick<Report, "target"
   const must = claims.filter((c) => c.tier === "must");
   const mustSkipped = must.filter((c) => c.skip > 0).length;
   const checked = new Set(results.map((r) => CLAIM.get(r.claim)!.surface));
+  const attempted = (["cli", "http", "mcp", "tools"] as const).filter((surface) => parts.target[surface] !== undefined);
+  const uncheckedMust = attempted.filter((surface) => !must.some((c) => c.surface === surface));
+  const inventoryChecked = [...new Set(results.filter((r) => r.claim.endsWith(".inventory") && r.verdict !== "skip").map((r) => CLAIM.get(r.claim)!.surface))];
   const pass = count("pass");
   const fail = count("fail");
   return {
@@ -1907,15 +2267,16 @@ function summarize(results: readonly CheckResult[], parts: Pick<Report, "target"
     claimSet: { version: CLAIM_SET.version, hash: claimSetHash() },
     at,
     ...parts,
-    conformant: must.every((c) => c.fail === 0 && c.skip === 0) && parts.inventory.given && [...checked].every((s) => parts.inventory.surfaces.includes(s)),
+    conformant: must.length > 0 && uncheckedMust.length === 0 && !parts.target.cli?.error && !parts.target.mcp?.error && !parts.target.tools?.error && must.every((c) => c.fail === 0 && c.skip === 0) && parts.inventory.given && [...checked].every((s) => parts.inventory.surfaces.includes(s)) && attempted.every((s) => inventoryChecked.includes(s)),
     summary: { claims: claims.length, holding: claims.filter((c) => c.holds).length, must: must.length, mustHolding: must.filter((c) => c.holds).length, mustSkipped, checks: { pass, fail, skip: count("skip") }, score: pass + fail ? Math.round((1000 * pass) / (pass + fail)) / 10 : null, coverage: coverageOf({ pass, fail, skip: count("skip") }) },
+    inventory: { ...parts.inventory, checked: parts.inventory.checked ?? inventoryChecked, unverified: parts.inventory.unverified ?? [] },
     claims,
     results: [...results],
   };
 }
 
 const targetLine = (t: Report["target"]) =>
-  [t.commit && `at ${t.commit}`, t.cli && `CLI \`${t.cli.name}\` (${t.cli.commands} commands, ${t.cli.calls} calls)`, t.http && `HTTP ${t.http.origin} (${t.http.routes} routes in the manifest, ${t.http.requests} requests)`, t.mcp && `MCP ${t.mcp.revision} (${t.mcp.tools} tools)`, t.tools && `in-turn tools (${t.tools.tools} tools)`].filter(Boolean).join("; ");
+  [t.commit && `at ${t.commit}`, t.cli && (t.cli.error ?? `CLI \`${t.cli.name}\` (${t.cli.commands} commands, ${t.cli.calls} calls)`), t.http && `HTTP ${t.http.origin} (${t.http.routes} routes in the manifest, ${t.http.requests} requests)`, t.mcp && (t.mcp.error ?? `MCP ${t.mcp.revision} (${t.mcp.tools} tools)`), t.tools && (t.tools.error ?? `in-turn tools (${t.tools.tools} tools)`)].filter(Boolean).join("; ");
 const order = (claims: readonly ClaimSummary[]) => [...claims].sort((a, b) => Number(a.holds) - Number(b.holds) || (a.tier === b.tier ? 0 : a.tier === "must" ? -1 : 1) || b.fail - a.fail);
 const mark = (c: ClaimSummary) => (c.holds ? "✓" : c.fail ? "✗" : "–");
 const pinLine = (r: Report) => `Ouro AX claim set ${r.claimSet.version} (sha256 ${r.claimSet.hash}), checked by ax-xray ${r.checker.version} at ${r.at}.`;
@@ -1924,7 +2285,12 @@ const verdictLine = (r: Report) => {
   const failing = r.claims.filter((c) => c.tier === "must" && c.fail > 0).length;
   const count = (n: number, what: string) => `${n} must claim${n === 1 ? "" : "s"} ${what}`;
   const uncovered = r.inventory.given ? [...new Set(r.results.map((x) => CLAIM.get(x.claim)!.surface))].filter((s) => !r.inventory.surfaces.includes(s)) : [];
-  return `Does not conform yet: ${[failing ? count(failing, "not holding") : "", !r.inventory.given ? "no inventory given" : "", uncovered.length ? `the inventory names no ${uncovered.join(" or ")} surfaces` : "", r.summary.mustSkipped ? count(r.summary.mustSkipped, "skipped") : ""].filter(Boolean).join("; ")}.`;
+  const noMust = r.summary.must === 0 ? "no must claims were checked" : "";
+  const uncheckedMust = (["cli", "http", "mcp", "tools"] as const).filter((surface) => r.target[surface] !== undefined && !r.claims.some((c) => c.tier === "must" && c.surface === surface));
+  const missingMust = uncheckedMust.length ? `no must claim was checked for ${uncheckedMust.join(" or ")}` : "";
+  const unavailable = [r.target.cli?.error, r.target.mcp?.error, r.target.tools?.error].filter((reason): reason is string => Boolean(reason));
+  const unverified = r.inventory.unverified.map((entry) => `${entry.surface} inventory entries ${entry.names.join(", ")} could not be verified because ${entry.reason}`);
+  return `Does not conform yet: ${[failing ? count(failing, "not holding") : "", noMust, missingMust, ...unavailable, ...unverified, !r.inventory.given ? "no inventory given" : "", uncovered.length ? `the inventory names no ${uncovered.join(" or ")} surfaces` : "", r.summary.mustSkipped ? count(r.summary.mustSkipped, "skipped") : ""].filter(Boolean).join("; ")}.`;
 };
 const checksLine = (r: Report) => {
   const k = r.summary.checks;
@@ -2043,7 +2409,7 @@ const CHECK_FLAGS: Readonly<Record<string, FlagSpec>> = Object.freeze({
   mcp: { type: "string", placeholder: '"<command>"', description: "The MCP server to check, run over stdio as a command line." },
   tools: { type: "string", placeholder: '"<command>"', description: "The in-turn tools to check: a command that serves them over stdio as JSON-RPC, tools/list with each tool's ax card and tools/call answering its typed outcome { state, text, code? }." },
   inventory: { type: "string", placeholder: "<file>", description: 'The surfaces your interface registers, generated from its own registration: { "cli": [names], "http": ["GET /api/x"], "mcp": [names], "tools": [names], "ui": [bindAx entries] }.' },
-  conformance: { type: "boolean", description: "Exit 1 unless it conforms: every applicable must claim holds, none skipped, inventory given." },
+  conformance: { type: "boolean", description: "Exit 1 unless every attempted surface answers, each has must checks, all must claims hold, and its inventory is checked." },
   mock: { type: "string", placeholder: '"<url> k=v"', description: "Prove the target is a mock: a loopback URL whose JSON has k=v, such as mock=true." },
   "mock-file": { type: "string", placeholder: "NAME", description: "For --mcp only: the --env name of a local test file. Use --home and have --guard check the database and print its real absolute path." },
   guard: { type: "string", placeholder: '"<command>"', description: "Run this first; refuse to check unless it exits 0 (it also proves a mock)." },
@@ -2201,6 +2567,14 @@ function readAllow(file: string): FailureCopyAllow[] {
   }
 }
 
+/** The inventory; a surface that is not a list is a usage error that names the file. */
+function readInventory(file: string): Inventory | null {
+  const inventory = JSON.parse(readFileSync(file, "utf8")) as Inventory | null;
+  const bad = (["cli", "http", "mcp", "tools", "ui"] as const).filter((s) => !Array.isArray(inventory?.[s] ?? []));
+  if (bad.length) throw refusal("bad-inventory", "--inventory", `${file}: ${bad.map((s) => `"${s}"`).join(", ")} must be a list`, 'write it as a list, as in { "cli": ["add"], "ui": [] }');
+  return inventory;
+}
+
 /** Runs the X-ray: the guard, the safety proof, then the surfaces given; returns the report. */
 async function xray(opts: XrayOptions): Promise<Report> {
   // Refuse a bad fixture before starting even the guard. Check again against its answer before starting the server.
@@ -2214,7 +2588,7 @@ async function xray(opts: XrayOptions): Promise<Report> {
   if (opts.guard) {
     const g = await run(splitCommand(opts.guard), env, opts.timeoutMs);
     if (g.code !== 0) {
-      const detail = opts.mockFile ? "" : firstLine(g.stderr) || firstLine(g.stdout);
+      const detail = g.problem ?? (opts.mockFile ? "" : firstLine(g.stderr) || firstLine(g.stdout));
       throw refusal("guard-failed", "--guard", `refusing: the guard failed: ${detail || `exit ${String(g.code)}`}`, "point it at the mock");
     }
     guardPassed = true;
@@ -2222,7 +2596,7 @@ async function xray(opts: XrayOptions): Promise<Report> {
   }
   const safety = await checkSafety(opts, guardPassed, guardPath);
   if (opts.mockFile !== undefined && !safety.ok) throw refusal("unproven-file", "--mock-file", refusedNote(safety), "check --home, --env and --guard before starting the server");
-  const inventory = opts.inventory ? (JSON.parse(readFileSync(opts.inventory, "utf8")) as Inventory) : null;
+  const inventory = opts.inventory ? readInventory(opts.inventory) : null;
   const allow = opts.failureCopyAllow ? readAllow(opts.failureCopyAllow) : [];
   const ctx: Context = { rec: new Recorder(), opts, env, safety, inventory, effects: [], allow };
   const target: Report["target"] = { commit: opts.commit ?? null, ...(opts.app ? { app: { name: opts.app } } : {}) };
@@ -2231,7 +2605,16 @@ async function xray(opts: XrayOptions): Promise<Report> {
   if (opts.mcp) target.mcp = await checkMcp(ctx);
   if (opts.tools) target.tools = await checkTools(ctx);
   const surfaces = (["cli", "http", "mcp", "tools", "ui"] as const).filter((s) => Array.isArray(inventory?.[s]));
-  return summarize(ctx.rec.results, { target, safety: ctx.safety, inventory: { given: inventory !== null, surfaces }, effects: ctx.effects });
+  const checked = [...new Set(ctx.rec.results.filter((r) => r.claim.endsWith(".inventory") && r.verdict !== "skip").map((r) => CLAIM.get(r.claim)!.surface))];
+  const unverified: Report["inventory"]["unverified"] = (["cli", "mcp", "tools"] as const).flatMap((surface) => {
+    const reason = target[surface]?.error;
+    const names = inventory?.[surface];
+    return reason && names?.length && !checked.includes(surface) ? [{ surface, names, reason }] : [];
+  });
+  // The components are checked through the CLI, so one that never started leaves them unverified too.
+  const components = (inventory?.ui ?? []).filter(isUiEntry).map(label);
+  if (target.cli?.error && components.length) unverified.push({ surface: "ui", names: components, reason: target.cli.error });
+  return summarize(ctx.rec.results, { target, safety: ctx.safety, inventory: { given: inventory !== null, surfaces, checked, unverified }, effects: ctx.effects });
 }
 
 interface Io {
