@@ -279,15 +279,11 @@ fn shared_first_names_never_leak_another_friends_context() {
     assert!(build_friend_context(&h.root, "imessage:+15550000000").is_none());
 
     // Tools refuse the ambiguous name and say which ids to pass.
-    let err = h
-        .call("look_up", json!({"friend": "Sam"}))
-        .unwrap_err();
+    let err = h.call("look_up", json!({"friend": "Sam"})).unwrap_err();
     assert!(err.contains("more than one friend"), "{err}");
     assert!(err.contains("`sam-lee` (Sam Lee)"), "{err}");
     assert!(err.contains("`sam-park` (Sam Park)"), "{err}");
-    let unknown = h
-        .call("look_up", json!({"friend": "Robin"}))
-        .unwrap_err();
+    let unknown = h.call("look_up", json!({"friend": "Robin"})).unwrap_err();
     assert!(unknown.contains("no friend matches `Robin`"), "{unknown}");
     assert!(
         unknown.contains("`friend-jordan` (Jordan Rivera)"),

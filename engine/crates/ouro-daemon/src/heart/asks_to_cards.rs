@@ -1,7 +1,7 @@
 //! Older versions kept what people asked for, and what the agent promised, as `obligations`
 //! records that every turn showed. Those live on desk cards now. This puts each old one on a card,
 //! once per store, before the first turn: its receipt says it is done. The records stay as they are,
-//! for `recall_memory` and `ouro-v2 obligations`.
+//! for `look_up` and `ouro-v2 obligations`.
 
 use super::cards::{Card, card_field, card_files, find_card};
 use super::git::{address, git_in, run_until};
