@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import time
@@ -99,7 +100,6 @@ class Copy:
                 "teams": {"enabled": True, "listen": f"127.0.0.1:{self.port}"},
             },
             "vault": {"serverUrl": "https://vault.example.test", "email": "fixture@example.test"},
-            "updates": {"enabled": False},
         }
         save(self.bundle / "agent.json", self.agent)
         self.agent_hash = self.config_hash()
@@ -189,9 +189,25 @@ class Copy:
         (self.output / f"doctor-{phase}.txt").write_text(result.stdout + result.stderr)
         data = {"exit_code": result.returncode, "data": json.loads(result.stdout)}
         save(self.output / f"doctor-{phase}.json", data)
-        return data
+        lines = data["data"]["data"]["lines"]
+        return {"exit_code": result.returncode,
+                "teams_line": next(line for line in lines if line["area"] == "teams")}
 
-    def turn(self, key: str) -> Any:
+    def save_turn(self, key: str, stream: Any) -> None:
+        save(self.output / f"turn-{key}.json", {
+            "http_status": stream.status, "refusal": stream.refusal, "failure": stream.failure,
+            "closed": stream.closed.is_set(),
+            "events": [{"name": e.name, "data": e.data} for e in stream.snapshot()],
+            "text": stream.text(),
+        })
+
+    def journal(self, key: str) -> Any:
+        with sqlite3.connect(f"file:{self.state / 'ouro.db'}?mode=ro", uri=True) as db:
+            return db.execute(
+                "SELECT status, attempts, last_error FROM turn_attempts WHERE inbound_key = ?", (key,)
+            ).fetchall()
+
+    def turn(self, key: str, wait: bool = True) -> Any:
         desc = self.descriptor()
         if desc is None:
             raise RuntimeError("No daemon descriptor for the turn.")
@@ -200,14 +216,10 @@ class Copy:
             "inbound_key": key,
         }, timeout=OBSERVE_SECONDS)
         self.streams.append(stream)
-        if not stream.wait_closed(OBSERVE_SECONDS):
+        if wait and not stream.wait_closed(OBSERVE_SECONDS):
             self.control("POST", f"/v1/turns/cli:synthetic-{self.label}/cancel", {})
             raise RuntimeError(f"{key}: control turn did not close")
-        save(self.output / f"turn-{key}.json", {
-            "http_status": stream.status, "refusal": stream.refusal, "failure": stream.failure,
-            "events": [{"name": e.name, "data": e.data} for e in stream.snapshot()],
-            "text": stream.text(),
-        })
+        self.save_turn(key, stream)
         return stream
 
     def close(self) -> None:
@@ -277,7 +289,8 @@ def main() -> int:
         refused.model.default = li.Reply(status=401, error={
             "error": {"message": "Fictional model refused this synthetic sign-in."}
         })
-        fault = refused.turn("refused-fault")
+        report["fault_started_seconds"] = time.monotonic() - START
+        fault = refused.turn("refused-fault", wait=False)
         report["refused_turn"] = {"status": fault.status, "text": fault.text()}
         wait_for("actual model HTTP 401", lambda: any(r.status == 401 for r in refused.model.requests))
         # The old reporting fault must remain observable across two heartbeats.
@@ -288,6 +301,8 @@ def main() -> int:
             wait_for("refused-copy HTTP 503", lambda: refused.health()["http_status"] == 503)
         observations["refused"] = refused.health()
         observations["refused_doctor"] = refused.doctor("refused")
+        report["waiting_journal"] = refused.journal("refused-fault")
+        refused.save_turn("refused-fault-waiting", fault)
         answer = neighbor.turn("neighbor-during-refusal")
         report["neighbor_answer"] = answer.text()
         observations["neighbor_during_refusal"] = neighbor.health()
@@ -296,6 +311,11 @@ def main() -> int:
         refused.model.default = li.Reply(text="Fictional refused copy recovered.")
         report["reload"] = refused.control("POST", "/v1/actions/reload_credential",
                                            {"provider": "github-copilot"})
+        if not fault.wait_closed(OBSERVE_SECONDS):
+            raise RuntimeError("The original refused turn did not finish after synthetic renewal.")
+        refused.save_turn("refused-fault-recovered", fault)
+        report["original_recovery_answer"] = fault.text()
+        report["recovered_journal"] = refused.journal("refused-fault")
         recovered = refused.turn("refused-recovered")
         report["recovery_answer"] = recovered.text()
         wait_for("recovered-copy HTTP 200", lambda: refused.health()["http_status"] == 200)
@@ -304,6 +324,7 @@ def main() -> int:
         report["config_unchanged"] = [c.config_hash() == c.agent_hash for c in copies]
         report["actual_stream_done_counts"] = {
             "neighbor": len(answer.named("done")), "recovered": len(recovered.named("done")),
+            "original_waiting": len(fault.named("done")),
         }
         report["finished_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         report["elapsed_seconds"] = time.monotonic() - START
@@ -314,19 +335,34 @@ def main() -> int:
             "neighbor_actual_answer": bool(report["neighbor_answer"]),
             "recovery_actual_answer": bool(report["recovery_answer"]),
             "recovery_once": report["actual_stream_done_counts"]["recovered"] == 1,
+            "original_waiting_recovered_once": (
+                bool(report["original_recovery_answer"])
+                and report["actual_stream_done_counts"]["original_waiting"] == 1
+            ),
+            "neighbor_doctor_teams_healthy": observations["neighbor_doctor"]["teams_line"]["ok"] is True,
+            "recovered_doctor_teams_healthy": observations["recovered_doctor"]["teams_line"]["ok"] is True,
             "config_unchanged": all(report["config_unchanged"]),
         }
         body = observations["refused"]["body"]
         if args.version == "720":
+            line = observations["refused_doctor"]["teams_line"]
             report["checks"].update({
                 "refused_only_503": observations["refused"]["http_status"] == 503,
                 "model_login_rejected": body.get("model_login_rejected") is True,
                 "connected_transport_preserved": body.get("connected") is True and body.get("teams_ok") is True,
                 "recovery_clears_rejection": observations["recovered"]["body"].get("model_login_rejected") is False,
+                "doctor_refused_teams_red": line["ok"] is False,
+                "doctor_sign_in_advice": (
+                    "auth" in (line.get("fix") or "")
+                    and "fictional-health-3266" in (line.get("fix") or "")
+                ),
             })
         else:
             report["checks"]["old_false_healthy_reproduced"] = (
                 observations["refused"]["http_status"] == 200 and body.get("ok") is True
+            )
+            report["checks"]["old_doctor_false_green"] = (
+                observations["refused_doctor"]["teams_line"]["ok"] is True
             )
         return 0 if all(report["checks"].values()) else 1
     except Exception as error:
