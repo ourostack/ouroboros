@@ -306,6 +306,7 @@ struct World {
     handed: Option<HandedNotes>,
     /// Every copy started here.
     started: Mutex<Vec<std::sync::Weak<Copies>>>,
+    address_proof: bool,
 }
 
 struct Copy {
@@ -318,6 +319,39 @@ struct Copy {
     sense: SenseClient,
     sent: Arc<Mutex<Vec<String>>>,
     daemon: Arc<Daemon>,
+    endpoint: Option<Arc<ouro_daemon::senses::teams_endpoint::Endpoint>>,
+}
+
+struct AddressProof(Arc<Model>);
+
+impl ouro_daemon::senses::teams_endpoint::Look for AddressProof {
+    fn prove(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<(), ouro_daemon::senses::teams_endpoint::Unready> {
+        Ok(())
+    }
+
+    fn probe(&self, _: &str) -> ouro_daemon::senses::teams_endpoint::Probe {
+        ouro_daemon::senses::teams_endpoint::Probe::Answers
+    }
+
+    fn controller(&self) -> ouro_daemon::senses::teams_endpoint::Controller {
+        ouro_daemon::senses::teams_endpoint::Controller::None
+    }
+
+    fn model_refused(&self) -> bool {
+        self.0.refused.load(SeqCst)
+    }
+
+    fn read(
+        &self,
+        _: &ouro_daemon::senses::teams_endpoint::Bot,
+    ) -> Result<String, ouro_daemon::senses::teams_endpoint::Unread> {
+        Ok("https://mini.example.test/api/messages".into())
+    }
 }
 
 impl World {
@@ -342,6 +376,7 @@ impl World {
             vault: None,
             handed: Some(HandedNotes::default()),
             started: Mutex::default(),
+            address_proof: false,
         };
         init_remote(world.dir.path());
         for machine in ["mini", "studio"] {
@@ -488,6 +523,29 @@ impl World {
             refuses_words: AtomicBool::new(false),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
+        let endpoint = self.address_proof.then(|| {
+            use ouro_daemon::senses::teams_endpoint::{Endpoint, Setup};
+            let setup = Setup::parse(
+                &json!({
+                    "url": format!("https://{machine}.example.test/api/messages"),
+                    "health": "http://127.0.0.1:3978/health",
+                    "bot": {
+                        "subscription": "fictional", "resource_group": "fictional",
+                        "name": "fictional", "app_id": "00000000-0000-0000-0000-00000000000a"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            Arc::new(Endpoint::new(
+                id,
+                id,
+                Box::new(move || Ok(setup.clone())),
+                clock.clone(),
+                Box::new(AddressProof(model.clone())),
+                daemon.telemetry_sink(),
+            ))
+        });
         let host = if self.one_turn == Some(machine) {
             let mut config = host_config_from_daemon(&daemon, vec![]);
             config.max_queued_turns = 1;
@@ -508,6 +566,7 @@ impl World {
             build_sense_host(daemon.clone(), executor.clone(), LaneName::Outward, vec![]).unwrap()
         };
         let (seen, asked) = (host.clone(), Arc::downgrade(&daemon));
+        let says_teams = endpoint.clone();
         let place = self.place_of(machine, id, on);
         let store = daemon.arc_store().unwrap();
         let copies = Copies::new(
@@ -516,6 +575,9 @@ impl World {
             clock,
             Box::new(move || {
                 let mut here = Here::of(&asked.upgrade().unwrap(), Some(&seen));
+                if let Some(endpoint) = &says_teams {
+                    here.teams = endpoint.word();
+                }
                 here.senses = ["imessage", "teams", "a2a", "voice"]
                     .map(String::from)
                     .into();
@@ -549,6 +611,7 @@ impl World {
             sense,
             sent,
             daemon,
+            endpoint,
         }
     }
 
@@ -590,6 +653,9 @@ impl World {
                 let ticks = up.iter().map(|copy| {
                     s.spawn(|| {
                         copy.copies.beat();
+                        if let Some(endpoint) = &copy.endpoint {
+                            endpoint.tick(&copy.copies.others(), copy.copies.observing());
+                        }
                         let report = copy.scheduler.tick();
                         assert!(report.errors.is_empty(), "{:?}", report.errors);
                         !report.tasks_ran.is_empty() || !report.habits_ran.is_empty()
@@ -1332,6 +1398,160 @@ mod sends {
             }
         }
         assert_eq!(*heard.0.lock().unwrap(), guests(1, 12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn coordinated_address_refusal_gap_and_return_probe() {
+        use ouro_daemon::senses::teams_endpoint::{Unready, Verdict};
+
+        struct Deliveries {
+            clock: Arc<ManualClock>,
+            rows: Mutex<Vec<(String, u64)>>,
+        }
+
+        impl SenseHandler for Deliveries {
+            fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+                let at = self.clock.now_ms();
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .push((p.conversation_id.clone(), at));
+                Ok(DeliveryReceipt {
+                    external_message_id: format!("fictional-receipt-{}", p.conversation_id),
+                    delivered_at: at,
+                    other_message_ids: vec![],
+                })
+            }
+        }
+
+        for mode in ["receipts", "unknown-held", "unknown-overridden"] {
+            let w = World {
+                address_proof: true,
+                ..World::new()
+            };
+            let (a, b) = (w.start("mini"), w.start("studio"));
+            let heard = Arc::new(Deliveries {
+                clock: w.clock.clone(),
+                rows: Mutex::default(),
+            });
+            let _senses =
+                [&a, &b].map(|copy| w.connect(copy, Capabilities::default(), heard.clone()));
+            let tick = |copy: &Copy| {
+                copy.endpoint
+                    .as_ref()
+                    .unwrap()
+                    .tick(&copy.copies.others(), copy.copies.observing());
+            };
+            tick(&a);
+            tick(&b);
+            exchange(&w, &a, &b);
+            tick(&a);
+            tick(&b);
+            for n in 1..=5 {
+                send_from(
+                    &a,
+                    "imessage:requester",
+                    &format!("guest-{n:02}"),
+                    "Shuttle at four",
+                )
+                .unwrap();
+            }
+            a.copies.beat();
+            if mode != "receipts" {
+                send_from(&a, "imessage:requester", "guest-06", "Shuttle at four").unwrap();
+            }
+            let fault_at = w.clock.now_ms();
+            a.model.refused.store(true, SeqCst);
+            tick(&a);
+            let refused = a.endpoint.as_ref().unwrap().word().unwrap();
+            assert_eq!(refused.why, Some(Unready::SenseUnhealthy));
+            assert!(refused.model_login_rejected && !refused.ready());
+            assert_eq!(refused.verdict, Verdict::Here);
+
+            // The missing receipt is deliberate: no holder note is sent during the gap.
+            w.pass(5 * MINUTE, &[&b]);
+            b.copies.beat();
+            tick(&b);
+            let peer = b.endpoint.as_ref().unwrap().word().unwrap();
+            assert!(peer.ready());
+            assert!(matches!(
+                peer.verdict,
+                Verdict::Held {
+                    answers: Some(true),
+                    ..
+                }
+            ));
+            let before_directed_sends = heard.rows.lock().unwrap().len();
+            assert_eq!(
+                before_directed_sends,
+                if mode == "receipts" { 5 } else { 6 }
+            );
+            let shown = context(&b, "imessage:requester", "asker", Trust::Family, false);
+            for n in 1..=5 {
+                assert!(shown.contains(&format!("teams guest-{n:02}: sent, with a receipt")));
+            }
+            if mode != "receipts" {
+                assert!(shown.contains("teams guest-06: may have arrived"));
+                let warning =
+                    send_from(&b, "imessage:requester", "guest-06", "Shuttle at four").unwrap_err();
+                assert!(warning.contains("may already have sent"), "{warning}");
+                assert_eq!(heard.rows.lock().unwrap().len(), before_directed_sends);
+                if mode == "unknown-overridden" {
+                    send_from(&b, "imessage:requester", "guest-06", "Shuttle at four").unwrap();
+                }
+            }
+            let first_remaining = if mode == "receipts" { 6 } else { 7 };
+            for n in first_remaining..=12 {
+                send_from(
+                    &b,
+                    "imessage:requester",
+                    &format!("guest-{n:02}"),
+                    "Shuttle at four",
+                )
+                .unwrap();
+            }
+            let directed_at = w.clock.now_ms();
+            a.model.refused.store(false, SeqCst);
+            tick(&a);
+            exchange(&w, &a, &b);
+            tick(&a);
+            tick(&b);
+            let returned = a.endpoint.as_ref().unwrap().word().unwrap();
+            assert!(returned.ready() && !returned.model_login_rejected);
+            assert_eq!(returned.verdict, Verdict::Here);
+            let returned_context = context(&a, "imessage:requester", "asker", Trust::Family, false);
+            for n in 1..=12 {
+                assert!(
+                    returned_context.contains(&format!("teams guest-{n:02}: sent, with a receipt")),
+                    "{returned_context}"
+                );
+            }
+            let rows = heard.rows.lock().unwrap();
+            let mut counts = std::collections::BTreeMap::<String, usize>::new();
+            for (guest, _) in rows.iter() {
+                *counts.entry(guest.clone()).or_default() += 1;
+            }
+            let duplicates = rows.len() - counts.len();
+            assert_eq!(counts.len(), 12);
+            assert_eq!(duplicates, usize::from(mode == "unknown-overridden"));
+            assert_eq!(rows.len(), 12 + duplicates);
+            assert_eq!(directed_at - fault_at, 5 * MINUTE);
+            println!(
+                "ADDRESS_PROOF {}",
+                json!({
+                    "mode": mode, "clock": "manual milliseconds, not wall latency",
+                    "fault_ms": fault_at, "directed_send_ms": directed_at,
+                    "gap_ms": directed_at - fault_at,
+                    "holder_refused": refused, "peer_after_gap": peer,
+                    "holder_returned": returned,
+                    "automatic_sends_during_gap": 0,
+                    "explicitly_directed_peer_sends": rows.len() - before_directed_sends,
+                    "unique_guests": counts.len(), "duplicate_deliveries": duplicates,
+                    "deliveries": *rows, "registration_changed": false,
+                    "teams_ingress": false, "live_connection": false
+                })
+            );
+        }
     }
 
     #[test]

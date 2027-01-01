@@ -1,0 +1,55 @@
+name: Synthetic coordinated address proof
+on:
+  push:
+    branches: ['probe/coordinated-address-3266-44a6682b-attempt-1']
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    # Evaluator budget chosen for this isolated Rust proof on 2027-01-01; no runtime limit.
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Toolchain and immutable source
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+          cargo --version
+          git rev-parse HEAD
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Walk fictional copies and count actual synthetic adapter sends
+        working-directory: engine
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p ouro-daemon --test ouro-daemon \
+            coordinated_address_refusal_gap_and_return_probe \
+            -- --nocapture 2>&1 | tee ../address-proof.log
+      - name: Preserve bounded proof output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coordinated-address-proof
+          path: address-proof.log
+      - name: Actual observations
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '## Synthetic coordinated-copy/address-controller proof'
+            echo 'Fictional adapter sends; manual-clock gap; no Teams ingress or address transfer.'
+            echo '```text'
+            grep 'ADDRESS_PROOF\|test result:' address-proof.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
