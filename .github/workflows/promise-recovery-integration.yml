@@ -1,0 +1,40 @@
+name: Promise handoff regressions
+on:
+  push:
+    branches: [probe/promise-recovery-4112-preflight]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the reviewed head plus the four tests
+        run: |
+          git switch --detach HEAD^1
+          git rev-parse HEAD
+          git diff --stat HEAD^ HEAD
+      - name: Pinned Rust
+        working-directory: engine
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Reproduce the four cases
+        working-directory: engine
+        env:
+          RUSTFLAGS: "-C debuginfo=0"
+        run: cargo test --no-fail-fast -p ouro-daemon --locked --lib --test ouro-daemon -- handoff_brief_headings handoff_timer_in_a_copied handoff_lost_news handoff_refusal_after_a_tool --test-threads=4
+      - name: Check test formatting
+        if: always()
+        working-directory: engine
+        run: cargo fmt --all --check
