@@ -1959,7 +1959,9 @@ impl ArcStore {
             let mut receipt = MemorySyncReceipt::default();
             let mut seen: HashSet<String> = HashSet::with_capacity(docs.len());
 
-            for doc in docs {
+            for mut doc in docs {
+                doc.title = self.hide_chat_text(&doc.title)?;
+                doc.body = self.hide_chat_text(&doc.body)?;
                 if !seen.insert(doc.doc_id.clone()) {
                     continue;
                 }

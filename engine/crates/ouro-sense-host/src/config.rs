@@ -89,6 +89,8 @@ pub struct HostConfig {
     /// Scrubs why a turn failed before it is stored or logged. The daemon passes its own, which
     /// also knows the vault's values.
     pub redactor: Arc<SecretRedactor>,
+    /// Confirmed custody is required before any stored copy is hidden.
+    pub chat_vault: Option<Arc<dyn crate::chat_secrets::ChatSecretVault>>,
     /// How often a running turn renews its typing indicator, and notes that it is still alive.
     /// Senses drop an indicator a while after its last start (Teams, iMessage and Telegram after
     /// two minutes) in case the host dies, so this stays under that or a long turn looks like
@@ -125,6 +127,7 @@ impl HostConfig {
             outbound_resend_window_ms: 600_000,
             turn_replay_window_ms: 1_800_000,
             redactor: Arc::new(SecretRedactor::new()),
+            chat_vault: None,
             typing_renew_ms: 60_000,
             // 3 min: Slugger 12-26, ouroboros#3801, longer than any wait in a turn that isn't
             // named; a starting guess, to be measured from `turn_stalled`.
