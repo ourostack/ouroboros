@@ -883,7 +883,10 @@ fn check_approval_guidance(requester: Trust) {
     let heard = model.0.lock().unwrap().clone();
     assert!(heard.contains(&format!("trust: {requester:?}")), "{heard}");
     if requester == Trust::Family {
-        assert!(heard.contains(&text), "{heard}");
+        assert!(
+            heard.contains("private xxx") && !heard.contains("the end"),
+            "{heard}"
+        );
     } else {
         assert!(
             !heard.contains("private xxx") && !heard.contains("the end"),

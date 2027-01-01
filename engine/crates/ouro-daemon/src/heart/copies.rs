@@ -2999,7 +2999,7 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
         copies: Some(&here),
         hours: 3,
     };
-    let board = |at| view.board(at, None).render().unwrap();
+    let board = |at| view.every_promise(None, at).unwrap();
     let mut note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
     hear(note.clone());
     let seen = board(now);
@@ -3017,9 +3017,13 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
         let mut note = note.clone();
         note["watching"] = json!([watch]);
         hear(note);
-        let seen = board(now);
-        let offered = seen.contains("name no card and may cover some");
-        assert_eq!(offered, seen.contains("trips/boat"), "{seen}");
+        let seen = view.board(now, None).render().unwrap();
+        let offered = seen.contains("names no card and may cover some");
+        assert_eq!(
+            offered,
+            seen.contains("nothing I can see running"),
+            "{seen}"
+        );
         !offered
     };
     for (title, prompt, command, names_one) in [

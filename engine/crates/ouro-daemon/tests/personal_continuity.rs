@@ -1632,16 +1632,17 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
             .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
     );
 
-    let tool_turn = |line: &str| {
+    let tool_text = |line: &str| {
         clock.advance(1_000);
         let mut turn = TurnRequest::new("cli:owner", line);
-        turn.trust = Trust::Own;
+        turn.trust = Trust::Family;
         let report = daemon.run_turn(&turn, &SyntheticModel).unwrap();
         assert_eq!(report.status, "completed", "{line}");
         let (raw, is_err) = last_tool_result(&root, "cli_owner");
         assert!(!is_err, "{line}: {raw}");
-        serde_json::from_str::<Value>(&raw).unwrap()
+        raw
     };
+    let tool_turn = |line: &str| serde_json::from_str::<Value>(&tool_text(line)).unwrap();
     let opened = tool_turn(
         r#"/tool track_promise {"action":"open","friend":"Jordan","promise":"Send Jordan the flight confirmation","due":"2026-12-12"}"#,
     );
@@ -1696,11 +1697,12 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
 
     let volatile = ari_turn("did you send the confirmation?");
     assert!(
-        volatile.contains(
-            "- promise due 2026-12-12, nothing is set to keep it: Send Jordan the flight confirmation ["
-        ),
+        volatile.contains("- promises due soon or with nothing keeping them: 1. "),
         "{volatile}"
     );
+    let listed = tool_text(r#"/tool track_promise {"action":"list"}"#);
+    let line = "- promise due 2026-12-12, nothing is set to keep it: Send Jordan the flight confirmation [";
+    assert!(listed.contains(line), "{listed}");
 
     let closed = tool_turn(&format!(
         r#"/tool track_promise {{"action":"close","outcome":"kept","told":"not needed","id":"{}"}}"#,
@@ -1717,7 +1719,7 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
         volatile.contains("friend_context: Jordan Rivera [friend:friend-jordan]"),
         "{volatile}"
     );
-    assert!(!volatile.contains("flight confirmation"), "{volatile}");
+    assert!(!volatile.contains("- promises "), "{volatile}");
 }
 
 /// A model that reads memories: it answers with the numbers of the lines that have `wanted`, with

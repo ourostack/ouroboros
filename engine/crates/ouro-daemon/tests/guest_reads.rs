@@ -1351,7 +1351,8 @@ fn note_about_sam(w: &World) {
 fn a_guests_turn_is_not_handed_the_agents_notes_about_them() {
     let w = world();
     note_about_sam(&w);
-    for (trust, handed) in [
+    // Family is told how many there are and what lists them.
+    for (trust, counted) in [
         (Trust::Acquaintance, false),
         (Trust::Friend, false),
         (Trust::Family, true),
@@ -1365,7 +1366,9 @@ fn a_guests_turn_is_not_handed_the_agents_notes_about_them() {
         w.clock.advance(10);
         w.daemon.run_turn(&turn, &model).unwrap();
         let heard = format!("{:?}", model.requests());
-        assert_eq!(heard.contains(PRIVATE), handed, "{trust:?}: {heard}");
+        assert!(!heard.contains(PRIVATE), "{trust:?}: {heard}");
+        let count = "nothing keeping them: 1, 1 of them due today or overdue";
+        assert_eq!(heard.contains(count), counted, "{trust:?}: {heard}");
     }
 }
 
