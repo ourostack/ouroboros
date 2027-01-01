@@ -70,6 +70,7 @@ pub use copies::{Copies, Say};
 
 #[path = "asks.rs"]
 mod asks;
+use asks::ASK;
 pub use asks::{Ask, AskAnswer, answer_in, arrived, ask_send_key, asked_by, asked_in};
 
 #[path = "decisions.rs"]
@@ -436,6 +437,11 @@ impl Job {
     fn is_unasked(&self) -> bool {
         let refused = &self.params.transport_meta[relay::RELAY_META]["refused"];
         self.is_news() && refused["asked"] != true
+    }
+
+    /// Whether it says that a job waits for a yes.
+    fn asks_for_yes(&self) -> bool {
+        self.is_news() && self.params.idempotency_key.starts_with(ASK)
     }
 
     /// The call it was put in this chat to make ([`Host::put_call_in_chat`]).
@@ -922,13 +928,15 @@ impl Turn {
     /// Whether `job` comes from the person this turn answers, through the same sense, in the
     /// same session. A handed message the turn may not read is no one's: it holds nothing up. News
     /// joins only a turn that runs at the trust it would get in one of its own. A message read
-    /// again alone joins only what it was sent in one burst with, and no news joins it. A stranger
+    /// again alone joins only what it was sent in one burst with, and no news joins it. A job's wait
+    /// for a yes joins no turn: what its own does settles whether they are asked. A stranger
     /// gets a turn only for a call put in their chat, and their own words don't join it. What tells
     /// of a refusal joins none, since an answer about something else would pass for the telling.
     fn same_voice(&self, job: &Job, ck: &str) -> bool {
+        let alone = job.tells_refused() || job.asks_for_yes() || self.key.ends_with(ALONE);
         let joins = match job.key.ends_with(ALONE) {
             true => job.burst.as_ref() == Some(&self.key),
-            false => !job.is_news() || !(job.tells_refused() || self.key.ends_with(ALONE)),
+            false => !job.is_news() || !alone,
         };
         let trust = |(bound, effective)| Handed::trust_of(&job.params).min(bound) == effective;
         joins
@@ -2746,6 +2754,26 @@ impl Host {
 
     /// The sense and chat that [`Self::put_in_chat`] already put something in under `key`.
     pub fn put_before(&self, key: &str) -> ouro_arc::Result<Option<(String, String)>> {
+        Ok(self.put_as(key)?.map(|(_, sense, chat)| (sense, chat)))
+    }
+
+    /// Whether the turn that [`Self::put_in_chat`] got for `key` is over, refused or not. One
+    /// that failed is still owed, so it isn't.
+    pub fn is_heard(&self, key: &str) -> ouro_arc::Result<bool> {
+        let Some((row, ..)) = self.put_as(key)? else {
+            return Ok(false);
+        };
+        for key in [row.clone() + ALONE, row] {
+            if let Some(turn) = self.inner.store.turn_attempt(&key)? {
+                let well = turn.status == TurnStatus::Completed && turn.last_error.is_none();
+                return Ok(well || self.inner.store.turn_refused(&key)?);
+            }
+        }
+        Ok(false)
+    }
+
+    /// What was put in a chat under `key`: its key in the journal, its sense and its chat.
+    fn put_as(&self, key: &str) -> ouro_arc::Result<Option<(String, String, String)>> {
         const ROW: &str = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
         for sense in self.inner.config.senses.iter().map(|b| &b.sense_id) {
             let row = format!("{sense}:{}:{key}", self.unprompted_transport(sense));
@@ -2753,7 +2781,7 @@ impl Host {
                 let chat = put["params"]["conversation_id"]
                     .as_str()
                     .unwrap_or_default();
-                return Ok(Some((sense.clone(), chat.to_string())));
+                return Ok(Some((row, sense.clone(), chat.to_string())));
             }
         }
         Ok(None)
