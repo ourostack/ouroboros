@@ -5,14 +5,17 @@
 //! name only one friend has. Lifecycle state (open or closed) always comes from
 //! [`ArcStore::look_up`].
 
+mod kept_words;
+
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
 use crate::hands::memory_reader::{Chosen, MemoryReader, Picked};
+use crate::proprioception::steering::Steering;
 use ouro_arc::{
-    ArcStore, DEFAULT_MEMORY_LIMIT, FoundAs, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
-    MAX_MEMORY_LIMIT, MEMORY_KINDS, MemoryHit, MemorySearchOptions, day_from_ms, hide_secrets,
-    parse_iso8601_utc_ms,
+    ArcStore, Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, KIND_KEPT_WORDS, KIND_OBLIGATIONS,
+    KIND_OBLIGATIONS_INNER, MAX_MEMORY_LIMIT, MEMORY_KINDS, MemoryHit, MemorySearchOptions,
+    day_from_ms, hide_secrets, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -33,6 +36,7 @@ pub struct MemoryTools {
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
     reader: Option<Arc<MemoryReader>>,
+    steering: Option<Arc<Steering>>,
     /// The most hits one `look_up` returns, whatever its `limit` asks.
     most_hits: usize,
 }
@@ -202,6 +206,7 @@ impl MemoryTools {
             clock,
             redactor,
             reader: None,
+            steering: None,
             most_hits: MAX_MEMORY_LIMIT,
         }
     }
@@ -211,6 +216,14 @@ impl MemoryTools {
     #[must_use]
     pub fn with_reader(mut self, reader: Option<Arc<MemoryReader>>) -> Self {
         self.reader = reader;
+        self
+    }
+
+    /// Says who reads a turn's chat, and so which kept words it may see. Without it, a Family turn's
+    /// chat counts as read by Family alone.
+    #[must_use]
+    pub(crate) fn with_steering(mut self, steering: Option<Arc<Steering>>) -> Self {
+        self.steering = steering;
         self
     }
 
@@ -265,10 +278,21 @@ impl MemoryTools {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> Result<String, String> {
-        ctx.needs_own("look_up")?;
         let query = optional_str(input, "query")?;
         let also = parse_also(input)?;
-        let kinds = parse_kinds(input)?;
+        let mut kinds = parse_kinds(input)?;
+        // A guest's turn may read what was said in its own chat, and nothing else.
+        let guest = ctx.trust.is_guest();
+        if guest {
+            if kinds.iter().any(|kind| kind != KIND_KEPT_WORDS)
+                || optional_str(input, "friend")?.is_some()
+            {
+                ctx.needs_own("look_up")?;
+            }
+            kinds = vec![KIND_KEPT_WORDS.into()];
+        }
+        let only_chat = self.only_chat(ctx)?;
+        let kept = self.kept_words(only_chat.as_deref())?;
         let limit = parse_limit(input, self.most_hits)?;
         let status_raw = optional_str(input, "status")?;
         let status = status_raw.map(StatusFilter::parse);
@@ -294,7 +318,7 @@ impl MemoryTools {
         self.store
             .sync_memory_index(Some(&self.bundle_root), now_ms)
             .map_err(|e| e.to_string())?;
-        let keep = |hit: &MemoryHit| {
+        let passes = |hit: &MemoryHit| {
             status.as_ref().is_none_or(|s| s.accepts(hit))
                 && friend.as_ref().is_none_or(|f| roster.links(f, hit))
                 && since.is_none_or(|from| hit.updated_at_ms >= from)
@@ -305,11 +329,26 @@ impl MemoryTools {
             limit,
             now_ms,
         };
+        // A restricted turn matches only what its chat saw, never the private note in the index.
+        let public = if only_chat.is_some()
+            && (kinds.is_empty() || kinds.iter().any(|kind| kind == KIND_KEPT_WORDS))
+        {
+            let also: &[String] = if guest { &[] } else { &also };
+            self.public_lines(&kept, query, also, &options, &passes)?
+        } else {
+            kept_words::Public::default()
+        };
+        let keep = |hit: &MemoryHit| {
+            passes(hit)
+                && (hit.kind != KIND_KEPT_WORDS
+                    || (only_chat.is_none() && kept.contains_key(&hit.id)))
+        };
+        let indexed = query.filter(|_| !guest);
         // Before gathering a thousand memories nobody will read.
         let resting = self.reader.as_ref().and_then(|reader| reader.resting());
-        let (read, mut unread) = match (query, &self.reader) {
+        let (read, mut unread) = match (indexed, &self.reader) {
             (Some(query), Some(reader)) if resting.is_none() => {
-                match self.read_and_pick(reader, query, &also, &options, &keep, cancel)? {
+                match self.read_and_pick(reader, query, &also, &options, &keep, &public, cancel)? {
                     Ok(picked) => (Some(picked), None),
                     Err(why) => (None, Some(why)),
                 }
@@ -317,16 +356,25 @@ impl MemoryTools {
             _ => (None, None),
         };
         let warnings_left_out = read.as_ref().is_some_and(|picked| picked.warnings_left_out);
-        let (mut hits, chosen, more) = match (read, query) {
+        let (mut hits, chosen, more) = match (read, indexed) {
             (Some(picked), _) => (picked.hits, Some(picked.chosen), false),
             (None, Some(query)) => {
                 let found = self.store.recall_closest(query, &also, &options, &keep);
-                let found = found.map_err(|e| e.to_string())?;
-                (found.hits, None, found.more)
+                let mut found = found.map_err(|e| e.to_string())?;
+                public.join(&mut found);
+                let cut = kept_words::fit(&mut found.hits, limit);
+                (found.hits, None, found.more || cut)
             }
             (None, None) => {
                 let listed = self.store.look_up(None, &options, &keep);
-                (listed.map_err(|e| e.to_string())?, None, false)
+                let mut found = Candidates {
+                    hits: listed.map_err(|e| e.to_string())?,
+                    newest: None,
+                    more: false,
+                };
+                public.join(&mut found);
+                kept_words::fit(&mut found.hits, limit);
+                (found.hits, None, false)
             }
         };
         if more && let (Some(reader), Some(why)) = (&self.reader, &resting) {
@@ -350,6 +398,30 @@ impl MemoryTools {
             filters.insert("until".into(), json!(raw));
         }
 
+        let show = |hit: &MemoryHit| {
+            let mut shown = self.hit_json(hit);
+            let Some(line) = kept.get(&hit.id).filter(|_| hit.kind == KIND_KEPT_WORDS) else {
+                return shown;
+            };
+            for (name, field) in [
+                ("who", "who"),
+                ("words", "words"),
+                ("said_at", "createdAt"),
+                ("chat", "chat"),
+                ("session", "session"),
+                ("message_id", "messageId"),
+            ] {
+                shown[name] = line[field].clone();
+            }
+            if only_chat.is_some()
+                && let Some(shown) = shown.as_object_mut()
+            {
+                // Why it was kept is the agent's own note. The chat gets what it already saw.
+                shown.remove("title");
+                shown.remove("snippet");
+            }
+            shown
+        };
         let mut payload = Map::new();
         if let Some(query) = query {
             payload.insert("query".into(), json!(query));
@@ -369,10 +441,7 @@ impl MemoryTools {
         };
         payload.insert("order".into(), json!(order));
         payload.insert("hit_count".into(), json!(hits.len()));
-        payload.insert(
-            "hits".into(),
-            Value::Array(hits.iter().map(|h| self.hit_json(h)).collect()),
-        );
+        payload.insert("hits".into(), Value::Array(hits.iter().map(show).collect()));
         let found = |as_what| hits.iter().any(|hit| hit.found_as == Some(as_what));
         let mut marks = Map::new();
         if found(FoundAs::Warning) {
@@ -418,7 +487,7 @@ impl MemoryTools {
                 self.redactor.redact(&why)
             ));
         }
-        if query.is_some() && also.is_empty() {
+        if indexed.is_some() && also.is_empty() {
             lesser.push(LESSER_SEARCH.to_string());
         }
         if !lesser.is_empty() {
@@ -427,16 +496,29 @@ impl MemoryTools {
         if hits.is_empty() {
             payload.insert(
                 "hint".into(),
-                json!(
-                    "Nothing matched; drop a filter or offer other words in `also` to widen the search."
-                ),
+                if guest {
+                    json!(format!(
+                        "Nothing kept from this chat matched, and a guest's turn searches nothing \
+                         else. Fix: {}.",
+                        ctx.private_fix()
+                    ))
+                } else if only_chat.is_some() {
+                    json!(
+                        "Nothing matched. What this turn finds isn't known to stay among Family, so what people said in other chats isn't searched here."
+                    )
+                } else {
+                    json!(
+                        "Nothing matched; drop a filter or offer other words in `also` to widen the search."
+                    )
+                },
             );
         }
         Ok(self.redacted_json(&Value::Object(payload)))
     }
 
     /// The memories a model picked from the closest few hundred, or why it couldn't. When they all
-    /// fit there is nothing to pick, so no model is asked.
+    /// fit there is nothing to pick, so no model is asked. `public` lines are read beside them.
+    #[allow(clippy::too_many_arguments)]
     fn read_and_pick(
         &self,
         reader: &MemoryReader,
@@ -444,12 +526,14 @@ impl MemoryTools {
         also: &[String],
         options: &MemorySearchOptions,
         keep: &dyn Fn(&MemoryHit) -> bool,
+        public: &kept_words::Public,
         cancel: &CancelToken,
     ) -> Result<Result<Picked, String>, String> {
-        let found = self
+        let mut found = self
             .store
             .recall_candidates(query, also, options, keep)
             .map_err(|e| e.to_string())?;
+        public.join(&mut found);
         Ok(reader.pick(
             &self.redactor.redact(query),
             found,
@@ -502,7 +586,7 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "look_up",
-                "Search what I remember: records, diary, friend notes and profiles. It's history, not how things stand now. Can take a minute. Own or Family trust.",
+                "Search what I remember: records, diary, friend notes, profiles and `kept_words` (people's own lines, kept daily). It's history, not how things stand now. Can take a minute. Own or Family trust; a guest's turn finds only its own chat's `kept_words`.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -543,8 +627,7 @@ impl ToolExecutor for MemoryTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false)
-            .refusing_guests(),
+            .with_effect(Effect::Read, false),
         ]
     }
 

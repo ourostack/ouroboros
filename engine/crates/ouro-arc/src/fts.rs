@@ -45,6 +45,9 @@ pub const MAX_MEMORY_LIMIT: usize = 30;
 /// says whether there are others; guess, the reply's length was not measured.
 pub const MAX_LISTED_RECORDS: usize = 201;
 
+/// What someone said that was missed in the moment, in their own words, kept when the day was
+/// read back.
+pub const KIND_KEPT_WORDS: &str = "kept_words";
 pub const KIND_DIARY: &str = "diary";
 pub const KIND_NOTES: &str = "notes";
 pub const KIND_FRIENDS: &str = "friends";
@@ -57,6 +60,7 @@ pub const MEMORY_INDEXED_SQLITE_KINDS: &[&str] = &[
     KIND_CARES,
     KIND_PACKETS,
     KIND_HABITS,
+    KIND_KEPT_WORDS,
 ];
 
 /// Every memory kind supported by `memory_fts` and `look_up`.
@@ -67,6 +71,7 @@ pub const MEMORY_KINDS: &[&str] = &[
     KIND_CARES,
     KIND_PACKETS,
     KIND_HABITS,
+    KIND_KEPT_WORDS,
     KIND_DIARY,
     KIND_NOTES,
     KIND_FRIENDS,

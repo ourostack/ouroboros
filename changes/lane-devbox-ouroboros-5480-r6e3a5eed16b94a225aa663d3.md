@@ -1,0 +1,5 @@
+- Once a day, the agent reads back what each person it knows wrote and keeps what it missed at the time: who said it, their exact words, when, in which chat and why it matters. A second look fixes any note that says more than the person did. So when someone mentions in passing why a thing is kept, the agent can still tell you weeks later, and what was said in one chat isn't shown in another.
+- When two chats turn out to be about one thing, the agent is told, so it can put them together.
+- Recall keeps the existing alternate-word search and warning labels when finding the words saved from a day; a guest's search stays in its own chat.
+- A mixed chat or a job answering it searches kept lines by the words that chat saw, including alternate words, without revealing the agent's private reason through a match or its ranking.
+- Asked where a chat goes, the agent now also says that lines of it are kept word for word once a day, who reads them for that, and that sync copies them. On a Mac or Linux, the agent now also closes its `arc/` folder to other accounts.

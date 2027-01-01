@@ -4117,7 +4117,8 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.clock),
         Arc::clone(&spec.redactor),
     )
-    .with_reader(spec.reader);
+    .with_reader(spec.reader)
+    .with_steering(spec.steering);
     let skill_tools = SkillTools::new(spec.skills);
     let cards = cards_of(spec.bundle_root.to_path_buf());
     let wakes = crate::heart::hand_off::wakes_of(Arc::clone(&spec.store));

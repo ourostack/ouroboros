@@ -1,9 +1,9 @@
 //! A turn begun by someone below Family reads its own chat, its own files and ordinary workspace
 //! work. The agent's own turns read their notes as before. Every person and message is made up.
 
-use ouro_arc::InboundEvent;
 #[cfg(unix)]
 use ouro_arc::JobStatus;
+use ouro_arc::{InboundEvent, KIND_KEPT_WORDS};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent,
@@ -238,7 +238,9 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
         offered.0.into_inner().unwrap()
     });
     for name in ["look_up", "arc_query", "desk_search"] {
-        assert!(friends.iter().all(|tool| tool.name != name), "{name}");
+        // A friend's turn may still look up what was said in its own chat.
+        let offered = friends.iter().any(|tool| tool.name == name);
+        assert_eq!(offered, name == "look_up", "{name}");
         let description = &tools
             .iter()
             .find(|tool| tool.name == name)
@@ -269,7 +271,7 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
     );
 
     for (name, input) in [
-        ("look_up", json!({"query": "Robin"})),
+        ("look_up", json!({"query": "Robin", "kinds": ["diary"]})),
         ("arc_query", json!({"sql": "SELECT 1"})),
         ("desk_search", json!({"query": "Robin"})),
         (
@@ -465,7 +467,9 @@ fn a_friend_who_asks_for_something_private_gets_a_way_to_it_that_works() {
     for (tool, input) in &look_ups {
         for trust in [Trust::Acquaintance, Trust::Friend] {
             let (said, failed) = w.call(SAM, trust, tool, input.clone());
-            assert!(failed && !said.contains("Robin ordered"), "{tool}: {said}");
+            // `look_up` still searches this chat's kept lines, and finds none.
+            assert_eq!(failed, *tool != "look_up", "{tool}: {said}");
+            assert!(!said.contains("Robin ordered"), "{tool}: {said}");
             // Below Friend the tool isn't there to use.
             let named = said.contains("`family_request`");
             assert_eq!(named, trust == Trust::Friend, "{tool} at {trust:?}: {said}");
@@ -1663,6 +1667,56 @@ fn some_folders_open_to_no_chat() {
 }
 
 #[test]
+fn a_family_chat_approved_after_a_restart_still_finds_what_other_chats_said() {
+    let w = world();
+    let line = json!({"friendId": "robin", "who": "Robin", "words": "The kiln is on loan",
+        "title": "asked whose it is", "session": "chat:robin", "chat": "Robin",
+        "createdAt": "2026-12-09T10:00:00.000Z"});
+    let arc = w.daemon.arc_store().unwrap();
+    arc.put_record(KIND_KEPT_WORDS, "kiln", &line).unwrap();
+    let mut turn = TurnRequest::new("chat:frank", "/tool send_money {}");
+    turn.trust = Trust::Family;
+    let report = w.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    let card = report.approval.unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+        digest: card["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let model = ScriptedModel::new(Box::new(|request, _| {
+        let looked = format!("{:?}", request.messages).contains("look_up");
+        let (block, stop) = if looked {
+            (ContentBlock::text("Done."), StopReason::EndTurn)
+        } else {
+            let input = json!({"query": "kiln"});
+            let look = ContentBlock::tool_use("look", "look_up", input);
+            (look, StopReason::ToolUse)
+        };
+        Ok(vec![ModelEvent::Block(block), ModelEvent::Stop(stop)])
+    }));
+    let World {
+        _dir,
+        root,
+        clock,
+        daemon,
+    } = w;
+    drop((arc, daemon));
+    let daemon = Daemon::open(root)
+        .unwrap()
+        .with_clock(clock)
+        .with_extra_tools(Arc::new(SendMoney));
+    daemon
+        .decide_approval(&answer, None, turn.lane, &model)
+        .unwrap();
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let found = serde_json::to_string(&requests[1].messages).unwrap();
+    assert!(found.contains("The kiln is on loan"), "{found}");
+    assert!(found.contains("asked whose it is"), "{found}");
+}
+
+#[test]
 fn an_approval_needs_the_trust_of_the_turn_that_asked() {
     let w = world();
     let model = Arc::new(ScriptedModel::new(Box::new(|_, _| {
@@ -2131,6 +2185,14 @@ fn asked_about_itself_the_agent_reads_live_settings_and_a_guest_gets_nothing_pri
             assert_eq!(now[of_others], Value::Null, "{of_others}");
         }
         assert_eq!(goes["sync"]["to"], "GitHub");
+        // The lines kept once a day are said wherever they go.
+        for told in [
+            &goes["model_providers"]["get"],
+            &goes["kept_here"],
+            &goes["sync"]["copies"],
+        ] {
+            assert!(told.as_str().unwrap().contains("nce a day"), "{told}");
+        }
         assert_eq!(goes["sync"]["last_pushed"], "2027-01-15T07:26:40Z");
         assert_eq!(goes["sync"]["problem"], "the last try failed");
         assert_eq!(goes["backups"]["of_chats_on_this_machine"]["count"], 1);

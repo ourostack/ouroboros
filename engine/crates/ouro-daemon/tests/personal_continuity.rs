@@ -796,7 +796,9 @@ fn a_guests_search_never_reaches_the_model() {
             action_key: None,
         },
     );
-    assert!(outcome.is_error, "{}", outcome.content);
+    // It searched what was kept from its own chat, where nothing was, and not the diary.
+    let found: Value = serde_json::from_str(&outcome.content).unwrap();
+    assert_eq!(found["hit_count"], 0, "{found}");
     assert!(model.asked.lock().unwrap().is_empty());
 }
 
