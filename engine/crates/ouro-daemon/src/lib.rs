@@ -61,7 +61,7 @@ use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::applies::{Applies, Audience};
 use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
-use crate::proprioception::related::{Desk, Shelf, Topic};
+use crate::proprioception::related::{Desk, Shelf, Topic, cards_room};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
@@ -6507,19 +6507,18 @@ impl Daemon {
         }
     }
 
-    /// Keeps what `cfg`'s turn carried before the person's message, for doctor. `context` is the
-    /// now board's bytes and the rest of the turn's own.
-    fn save_opening(
+    /// The estimates for what a turn carries before the person's message. `context` is the now
+    /// board's bytes and the rest of the turn's own.
+    fn opening_parts(
         &self,
-        cfg: &TurnConfig,
+        trust: Trust,
         tools: &[ouro_core::ToolDescriptor],
         context: (usize, usize),
-        measure: Measure,
-    ) {
-        use nerves::opening::{Kind, Opening, prose_tokens, tool_tokens};
+    ) -> Vec<(nerves::opening::Kind, String, f64)> {
+        use nerves::opening::{Kind, prose_tokens, tool_tokens};
         let mut engine = 0;
         let mut parts = Vec::new();
-        for (name, bytes) in self.prompt_sections(cfg.trust) {
+        for (name, bytes) in self.prompt_sections(trust) {
             match name.as_str() {
                 "instructions" | "turn-context" => engine += bytes,
                 "skills" => parts.push((Kind::Skills, name, prose_tokens(bytes))),
@@ -6529,13 +6528,25 @@ impl Daemon {
         parts.push((Kind::Engine, "engine text".into(), prose_tokens(engine)));
         parts.push((Kind::Board, "now board".into(), prose_tokens(context.0)));
         parts.push((Kind::Turn, "turn context".into(), prose_tokens(context.1)));
+        let loaded = tools.iter().filter(|t| !t.defer_loading);
+        parts.extend(loaded.map(|t| (Kind::Tools, t.name.clone(), tool_tokens(t))));
+        parts
+    }
+
+    /// Keeps what `cfg`'s turn carried before the person's message, for doctor.
+    fn save_opening(
+        &self,
+        cfg: &TurnConfig,
+        tools: &[ouro_core::ToolDescriptor],
+        context: (usize, usize),
+        measure: Measure,
+    ) {
+        use nerves::opening::{Kind, Opening, prose_tokens};
+        let parts = self.opening_parts(cfg.trust, tools, context);
         let loaded: Vec<_> = tools.iter().filter(|t| !t.defer_loading).collect();
-        let sent: f64 = loaded.iter().map(|t| tool_tokens(t)).sum();
-        parts.extend(
-            loaded
-                .iter()
-                .map(|t| (Kind::Tools, t.name.clone(), tool_tokens(t))),
-        );
+        let sent: f64 = (parts.iter().filter(|p| p.0 == Kind::Tools))
+            .map(|p| p.2)
+            .sum();
         let tools_bytes = serde_json::to_string(&loaded).map_or(0, |s| s.len());
         let text = (measure.estimated_tokens * 4).saturating_sub(tools_bytes);
         let own: f64 = parts.iter().map(|p| p.2).sum();
@@ -8786,14 +8797,9 @@ impl Daemon {
             }
             None => self.build_user_message(req),
         };
-        let topic = Topic::opening(&user_message, &history);
-        // A scheduled prompt that names a card gets it as it reads now.
-        if let Some(desk) = &desk {
-            let cards = desk.cards(&topic, &history, Some(&user_message), &self.redactor);
-            push_line(&mut evidence, &cards.related.unwrap_or_default());
-            push_line(&mut evidence, &cards.changed.unwrap_or_default());
-        }
-        cancel.beat();
+        // The cards go here, and are chosen once the turn holds everything else.
+        let before_cards = std::mem::take(&mut evidence);
+        let message = user_message.clone();
         let mut user_message = resume::mark(user_message, key);
         user_message.group_all_family = req.group.as_ref().map(|_| view.whole);
         preparation.next(Phase::TurnStartHooks);
@@ -8809,9 +8815,8 @@ impl Daemon {
         if !private_notice {
             push_line(&mut evidence, &started.injected_context.join("\n"));
         }
-        let offered_names: Vec<String> = (offered_tools(active_tools.as_ref(), cfg.trust).iter())
-            .map(|tool| tool.name.clone())
-            .collect();
+        let offered = offered_tools(active_tools.as_ref(), cfg.trust);
+        let offered_names: Vec<String> = offered.iter().map(|tool| tool.name.clone()).collect();
         if let Some(text) = (about_tools.filter(|_| !goes_on))
             .and_then(|applies| applies.about_tools(&history, &offered_names))
         {
@@ -8860,13 +8865,37 @@ impl Daemon {
         self.append_caller_claims(req, &mut evidence);
         let read = asked.and_then(|asked| self.hear_the_room(&asked, &req.session));
         push_line(&mut evidence, &read.unwrap_or_default());
+        let late_skills = |history: &[Message]| match private_notice {
+            true => String::new(),
+            false => {
+                let told = evidence_sent(req, history_trust, history);
+                self.versions.latest().late_skills(&told)
+            }
+        };
+        let after_cards = std::mem::replace(&mut evidence, before_cards);
+        // A scheduled prompt that names a card gets it as it reads now.
+        if let Some(desk) = &desk {
+            preparation.next(Phase::DeskContext);
+            let topic = Topic::opening(&message, &history);
+            let context = evidence.len() + after_cards.len() + late_skills(&history).len();
+            let context = (board_bytes, context.saturating_sub(board_bytes));
+            let others = self.opening_parts(cfg.trust, &offered, context);
+            let room = cards_room(
+                others.iter().map(|p| p.2).sum(),
+                nerves::opening::Opening::read(self.bundle().root())
+                    .and_then(|last| last.scale_for(&cfg.model)),
+            );
+            let cards = desk.cards(&topic, &history, Some(&message), room, &self.redactor);
+            push_line(&mut evidence, &cards.related.unwrap_or_default());
+            push_line(&mut evidence, &cards.changed.unwrap_or_default());
+            cancel.beat();
+            preparation.next(Phase::Context);
+        }
+        push_line(&mut evidence, after_cards.trim_start_matches('\n'));
         let turn_evidence = evidence;
         let with_late_skills = |history: &[Message]| {
             let mut evidence = turn_evidence.clone();
-            if !private_notice {
-                let told = evidence_sent(req, history_trust, history);
-                push_line(&mut evidence, &self.versions.latest().late_skills(&told));
-            }
+            push_line(&mut evidence, &late_skills(history));
             evidence
         };
         let mut base_evidence = with_late_skills(&history);
@@ -8892,7 +8921,6 @@ impl Daemon {
             &outbound_record::TakenSends::of(&history),
             &attempts,
         ));
-        let offered = offered_tools(active_tools.as_ref(), cfg.trust);
         // What only the requests carry takes room too.
         let mut trim_for = |base: &str, news: &str| {
             let mut news = news.to_owned();

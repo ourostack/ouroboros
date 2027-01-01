@@ -12220,7 +12220,7 @@ mod phone {
 
 #[cfg(unix)]
 #[test]
-fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_card() {
+fn a_card_that_a_watch_on_the_other_machine_names_is_not_idle() {
     let w = World::new();
     let (first, second) = (w.start("mini"), w.start("studio"));
     let up = [&first, &second];
@@ -12242,7 +12242,7 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         let id = made["watch_id"].as_str();
         id.unwrap_or_else(|| panic!("{made}")).to_string()
     };
-    let idle = |n: usize| format!("nothing I can see running on them or set to wake me: {n} (");
+    let idle = |n: usize| format!("{n} idle cards (");
     let board = || {
         w.pass(MINUTE, &up);
         let mut req = TurnRequest::new("cli:board", "what is open?");
@@ -12263,18 +12263,14 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         "max_wakes": 100, "prompt": "A lane needs a move."});
     let ids = [watch(named), watch(lanes)];
     let seen = board();
-    let unsure = "me: 1 (`desk_ready {\"limit\":100}` lists those not blocked, waiting or paused; 1 watch names no card and may cover some: `list_scheduled_tasks {}`)";
-    assert!(seen.contains(unsure), "{seen}");
+    assert!(seen.contains(&idle(1)), "{seen}");
 
     // Once they are over, nothing is.
     for id in &ids {
         tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
     }
     let seen = board();
-    assert!(
-        seen.contains(&idle(3)) && !seen.contains("may cover some"),
-        "{seen}"
-    );
+    assert!(seen.contains(&idle(3)), "{seen}");
 }
 
 #[cfg(unix)]

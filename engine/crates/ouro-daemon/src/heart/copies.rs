@@ -3598,7 +3598,7 @@ fn a_peers_watch_covers_the_card_it_names_until_expiry_and_notes_from_older_copi
         no_calls: None,
     };
     let board = |at| view.board(at, None).render().unwrap_or_default();
-    let idle = |at| board(at).contains("nothing I can see running");
+    let idle = |at| board(at).contains(" idle cards (");
     let dir = here.place.bundle.join("desk/trips/boat");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
@@ -3614,14 +3614,7 @@ fn a_peers_watch_covers_the_card_it_names_until_expiry_and_notes_from_older_copi
         let mut note = note.clone();
         note["watching"] = json!([watch]);
         hear(note);
-        let seen = board(now);
-        let offered = seen.contains("names no card and may cover some");
-        assert_eq!(
-            offered,
-            seen.contains("nothing I can see running"),
-            "{seen}"
-        );
-        !offered
+        !idle(now)
     };
     for (title, prompt, command, names_one) in [
         ("Follow trips/boat", "Call Sam", "wait", true),

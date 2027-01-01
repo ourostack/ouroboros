@@ -1382,7 +1382,7 @@ fn a_guests_turn_is_not_handed_the_agents_notes_about_them() {
         w.daemon.run_turn(&turn, &model).unwrap();
         let heard = format!("{:?}", model.requests());
         assert!(!heard.contains(PRIVATE), "{trust:?}: {heard}");
-        let count = "set to wake me: 1 (";
+        let count = "1 idle cards (";
         assert_eq!(heard.contains(count), counted, "{trust:?}: {heard}");
     }
 }

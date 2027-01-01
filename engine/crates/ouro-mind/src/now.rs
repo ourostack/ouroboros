@@ -131,37 +131,6 @@ pub struct Problems {
 /// 4: Copilot 2026-12-31, enough to see what is moving; guess
 const SHOWN: usize = 4;
 
-impl Problems {
-    fn count(&self) -> Option<String> {
-        let kinds: Vec<String> = [
-            (self.unclaimed.len(), "nobody has accepted"),
-            (self.filed.len(), "filed in a repository"),
-            (self.mine.len(), "accepted by this session"),
-            (self.local_only, "without a worker offer"),
-            (self.elsewhere, "offered on another machine"),
-        ]
-        .iter()
-        .filter(|(n, _)| *n > 0)
-        .map(|(n, kind)| format!("{n} {kind}"))
-        .collect();
-        let mut offers = self.unclaimed.iter().chain(&self.filed).chain(&self.mine);
-        let first = offers.next().map(|job| {
-            let call = serde_json::json!({"check": job.id});
-            format!(
-                " (`report_friction {call}` reads the first, {})",
-                gist(job.label())
-            )
-        });
-        (!kinds.is_empty()).then(|| {
-            format!(
-                "problem reports in desk/_friction/: {}{}",
-                kinds.join(", "),
-                first.unwrap_or_default()
-            )
-        })
-    }
-}
-
 /// A request a lower-trust turn left for Family, still undecided.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FamilyAsk {
@@ -192,8 +161,6 @@ pub struct NowBoard {
     pub cards_unknown: bool,
     pub work_unknown: bool,
     pub remote_unknown: bool,
-    /// The standing watches that name no card, so may cover any of `idle`.
-    pub unnamed: Vec<String>,
     /// These explain a deliberate gap in coverage, even without an open card.
     pub paused_watches: Vec<(String, String)>,
     pub waiting: Vec<Waiting>,
@@ -203,8 +170,6 @@ pub struct NowBoard {
     pub hours: u64,
     /// Only an explicitly verified all-Family audience can see other sessions' words.
     pub all_family: bool,
-    /// A person, or a group, reads the chat this board is for.
-    pub with_people: bool,
     /// The exact session reading this board, never a display name.
     pub session: Option<String>,
 }
@@ -361,58 +326,6 @@ impl NowBoard {
         if self.problems.partial {
             out.push("- Some problem reports in desk/_friction/ could not be read.".into());
         }
-        if self.with_people {
-            out.extend(self.brief_backlog());
-            return;
-        }
-        let idle = (self.idle > 0 && !self.work_unknown).then(|| {
-            let unnamed = match self.unnamed.len() {
-                0 => String::new(),
-                n => format!(
-                    "; {} no card and may cover some: `list_scheduled_tasks {{}}`",
-                    match n {
-                        1 => "1 watch names".to_string(),
-                        n => format!("{n} watches name"),
-                    }
-                ),
-            };
-            format!(
-                "cards with nothing I can see running on them or set to wake me: {} (`desk_ready \
-                 {{\"limit\":100}}` lists those not blocked, waiting or paused{unnamed})",
-                self.idle
-            )
-        });
-        let notes = self
-            .waiting
-            .iter()
-            .max_by_key(|w| w.oldest_ms)
-            .map(|oldest| {
-                let mut call = serde_json::json!({"since": oldest.oldest});
-                // Without `session` it reads every chat together.
-                let chats = if self.waiting.len() == 1 {
-                    call["session"] = oldest.chat.id.clone().into();
-                    "1 other chat".into()
-                } else {
-                    format!("{} other chats", self.waiting.len())
-                };
-                format!(
-                    "notes waiting for a chat's next turn: {} in {chats}, the oldest {} old \
-                 (`peek_session {call}`)",
-                    self.waiting.iter().map(|w| w.count).sum::<usize>(),
-                    ago(oldest.oldest_ms)
-                )
-            });
-        let kinds: Vec<String> = [self.problems.count(), idle, notes]
-            .into_iter()
-            .flatten()
-            .collect();
-        if !kinds.is_empty() {
-            out.push(format!("- backlog: {}.", kinds.join("; ")));
-        }
-    }
-
-    /// The same where a person waits for an answer, who wrote about none of it.
-    fn brief_backlog(&self) -> Option<String> {
         let Problems {
             mine,
             unclaimed,
@@ -446,8 +359,12 @@ impl NowBoard {
                 "{count} unread notes in other chats (`peek_session {call}`)"
             ));
         }
-        (!kinds.is_empty())
-            .then(|| format!("- backlog, not about this chat: {}.", kinds.join(", ")))
+        if !kinds.is_empty() {
+            out.push(format!(
+                "- backlog, not about this chat: {}.",
+                kinds.join(", ")
+            ));
+        }
     }
 
     /// The requests nobody is on come first, then those a person or another machine has, then those
@@ -685,10 +602,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_person_reads_the_backlog_as_counts_and_what_could_not_be_read() {
+    fn the_backlog_is_counts_and_what_could_not_be_read() {
         let named = |id: &str| named(id, Some("the crane"));
         let board = NowBoard {
-            with_people: true,
             idle: 2,
             problems: Problems {
                 mine: vec![named("mine")],
@@ -733,10 +649,10 @@ mod tests {
         };
         let text = board.render().unwrap();
         assert!(
-            text.contains("- backlog: problem reports in desk/_friction/: 7 nobody has accepted ("),
+            text.contains("- backlog, not about this chat: 7 problem reports ("),
             "{text}"
         );
-        assert!(text.contains(r#"`report_friction {"check":"job-0"}` reads the first, Printer)"#));
+        assert!(text.contains(r#"`report_friction {"check":"job-0"}` reads the first)"#));
         assert!(!text.contains("job-1"));
         assert!(text.contains("could not be read"));
         assert_eq!(board.render_news(), None);
@@ -773,7 +689,6 @@ mod tests {
                 })
                 .collect(),
             idle: 200,
-            unnamed: vec![long.clone(); 5],
             paused_watches: (0..100)
                 .map(|n| (format!("watch-{n}"), long.clone()))
                 .collect(),
@@ -810,12 +725,10 @@ mod tests {
             ],
             &["paused watches: 100", "`list_scheduled_tasks {}`"],
             &[
-                "60 nobody has accepted, 9 without a worker offer",
-                "set to wake me: 200",
-                "5 watches name no card",
-                r#"`desk_ready {"limit":100}` lists those not blocked, waiting or paused"#,
-                "`list_scheduled_tasks {}`",
-                "60 in 30 other chats, the oldest 29h",
+                "69 problem reports (",
+                "200 idle cards (",
+                r#"`desk_ready {"limit":100}`"#,
+                "60 unread notes in other chats (",
                 r#"`peek_session {"since":"note:29"}`"#,
             ],
         ]) {
@@ -854,7 +767,6 @@ mod tests {
                 ..Problems::default()
             },
             idle: 9,
-            unnamed: vec!["Look at the tide".into()],
             paused_watches: vec![("inbox".into(), "Check mail".into())],
             ..NowBoard::default()
         }
@@ -1001,11 +913,11 @@ mod tests {
             text.contains("watches on other machines are unknown"),
             "{text}"
         );
-        assert!(text.contains("set to wake me: 1 "), "{text}");
+        assert!(text.contains("1 idle cards ("), "{text}");
         board.work_unknown = true;
         let text = board.render().unwrap();
         assert!(
-            text.contains("work on open cards is unknown") && !text.contains("set to wake me"),
+            text.contains("work on open cards is unknown") && !text.contains("idle cards"),
             "{text}"
         );
         board.all_family = false;

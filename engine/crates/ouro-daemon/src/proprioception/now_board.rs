@@ -157,7 +157,6 @@ impl View<'_> {
         let mut board = NowBoard {
             working,
             waiting: self.waiting(&labels, now_ms),
-            with_people: labels.with_people(self.session),
             people: people_times(
                 arc,
                 bundle_root,
@@ -294,8 +293,7 @@ impl View<'_> {
     /// Counts the open cards with nothing live on them, by what a turn, a task or a watch leaves in the
     /// store anyway. A task or watch counts for each card it names, and for the card of a session
     /// it names or was started by. A habit runs whatever happens, so it counts for none. Of the agent's other
-    /// machines it knows only the watches. Beside it come the standing watches that name no card,
-    /// on any machine: each may cover any of them.
+    /// machines it knows only the watches.
     fn idle(
         &self,
         board: &mut NowBoard,
@@ -358,24 +356,11 @@ impl View<'_> {
             let named = desks.named(&watch.words(), &open.known);
             let live = named.iter().filter(|id| open.ids.contains(*id));
             watch.cards.extend(live.cloned());
-            if watch.standing && watch.cards.is_empty() {
-                watch.cards.extend(named);
-            }
         }
         let named: Vec<_> = live
             .iter()
             .map(|(_, words)| desks.named(words, &open.known))
             .collect();
-        for ((task, _), cards) in live.iter().zip(&named) {
-            if cards.is_empty() && watches.get(&task.id).is_some_and(|m| m.max_wakes > 1) {
-                board.unnamed.push(task.prompt.clone());
-            }
-        }
-        for (on, watch) in &there {
-            if watch.standing && watch.cards.is_empty() {
-                board.unnamed.push(place(on, &watch.what));
-            }
-        }
         let busy = |id: &String| {
             let mut on = sessions.iter().filter(|s| s.on.contains(&id));
             named.iter().any(|cards| cards.contains(id))
@@ -1116,8 +1101,8 @@ mod tests {
         assert_eq!(first["ownership"], "unclaimed");
         assert!(first["receipt"].as_str().unwrap().contains("Nobody"));
         let offer = first["offer"].as_str().unwrap();
-        assert!(pending.contains(offer) && pending.contains("1 nobody has accepted"));
-        assert!(pending.contains("the first, Stalled reviews (high))"));
+        assert!(pending.contains(offer) && pending.contains("1 problem reports ("));
+        assert!(pending.contains("` reads the first)"));
         assert!(!pending.contains("private") && !pending.contains("Review queue"));
         assert!(board("cli:mixed", false).is_empty());
         let take = json!({"accept":offer});
@@ -1195,12 +1180,12 @@ mod tests {
         assert_eq!(local["ownership"], "unclaimed");
         assert!(local["offer"].is_null());
         assert!(local["receipt"].as_str().unwrap().contains("locally"));
-        assert!(board("cli:worker", true).contains("1 without a worker offer"));
+        assert!(board("cli:worker", true).contains("3 problem reports, 1 accepted"));
         let second = call("cli:reporter", Trust::Family, printer);
         let text = board("cli:worker", true);
         println!("Unrelated report: {second}\nWorker board: {text}");
         // The printer, and the one meant for the public.
-        assert!(text.contains("2 nobody has accepted"));
+        assert!(text.contains("3 problem reports, 1 accepted by this session"));
         assert!(!text.contains("printer-9") && !text.contains("Printer"));
         assert!(text.contains("1 accepted by this session"));
         crate::nerves::friction::link_issue(
@@ -1210,11 +1195,14 @@ mod tests {
         )
         .unwrap();
         let filed = board("cli:reader", true);
-        assert!(filed.contains("1 nobody has accepted, 1 filed in a repository"));
+        assert!(filed.contains("2 problem reports ("));
         assert!(!filed.contains("Printer") && !filed.contains("github.com"));
         arc.set_machine("there").unwrap();
         let other_board = board("cli:reader", true);
-        assert!(other_board.contains("another machine") && !other_board.contains(offer));
+        assert!(
+            other_board.contains("3 problem reports (desk/_friction/)")
+                && !other_board.contains(offer)
+        );
         let refused = call(
             "cli:reader",
             Trust::Family,
@@ -1351,16 +1339,15 @@ mod tests {
                 .unwrap();
         }
         let board = view.board(now, Some(&desk));
-        assert_eq!(board.unnamed, ["Call Sam"]);
         let text = board.render().unwrap();
-        assert!(text.contains("set to wake me: 126 ("), "{text}");
+        assert!(text.contains("126 idle cards ("), "{text}");
         assert!(!text.contains("unknown"), "{text}");
 
         arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "bad", &json!({}))
             .unwrap();
         let text = view.board(now, Some(&desk)).render().unwrap();
         assert!(
-            text.contains("unknown") && !text.contains("nothing I can see"),
+            text.contains("unknown") && !text.contains("idle cards"),
             "{text}"
         );
     }

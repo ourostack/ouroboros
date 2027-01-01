@@ -1785,10 +1785,7 @@ fn a_card_whose_job_waits_for_an_answer_is_not_called_idle() {
     let texts: Vec<String> = request.messages.iter().map(|m| m.text()).collect();
     let seen = texts.join("\n");
     // The boat's card alone.
-    assert!(
-        seen.contains("nothing I can see running on them or set to wake me: 1 ("),
-        "{seen}"
-    );
+    assert!(seen.contains("1 idle cards ("), "{seen}");
 }
 
 #[test]
