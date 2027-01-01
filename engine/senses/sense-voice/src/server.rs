@@ -157,6 +157,10 @@ fn route(req: &HttpRequest, st: &ServerState) -> HttpResponse {
             refuse_call(st, TRANSPORT_PSTN, "no_live_media_actuator");
             return xml(stream_failure_twiml());
         }
+        if st.handler.is_stopping() {
+            refuse_call(st, TRANSPORT_PSTN, "stopping");
+            return xml(stream_failure_twiml());
+        }
         // Another app on the account may place calls too; only ours are answered here.
         if is_outbound(&params) && !st.handler.dialer().is_ringing(call_sid) {
             refuse_call(st, TRANSPORT_PSTN, "outbound_call_not_placed_here");
@@ -172,6 +176,7 @@ fn route(req: &HttpRequest, st: &ServerState) -> HttpResponse {
         ));
     }
     // `/stream-ended`: Twilio asks what to do once the media stream closes.
+    st.handler.line_over(call_sid);
     if status == "failed" || st.handler.caller_external_id(call_sid).is_none() {
         xml(stream_failure_twiml())
     } else {

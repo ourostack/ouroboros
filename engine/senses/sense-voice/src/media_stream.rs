@@ -115,6 +115,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
     // Any live socket answers a ping, so that is what decides.
     let mut heard = Instant::now();
     let mut pinged = false;
+    let mut we_ended_it = false;
     loop {
         if let Some(call_id) = &attached {
             st.handler.open_when_due(&st.client, call_id);
@@ -130,8 +131,13 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
         {
             st.telemetry.emit(
                 TelemetryEvent::new("sense_voice", "host_out_of_reach", Level::Error, now_ms())
-                    .attr("call_id", call_id.as_str()),
+                    .attr("call_id", call_id.as_str())
+                    .attr("stopping", st.handler.is_stopping()),
             );
+            we_ended_it = true;
+            break;
+        }
+        if active.is_none() && st.handler.is_stopping() {
             break;
         }
         let frame = match ws.read() {
@@ -196,7 +202,10 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
                         client: Arc::downgrade(&st.client),
                     }),
                 };
+                // Before the model is reached, which takes a moment a stopping sense must wait for.
+                st.handler.line_open(&call_id);
                 if let Err(e) = st.handler.attach_media(leg) {
+                    st.handler.line_over(&call_id);
                     st.telemetry.emit(
                         TelemetryEvent::new(
                             "sense_voice",
@@ -246,6 +255,11 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
         st.handler.wait_written(&call_id);
         st.handler.tell_the_end(&st.client, &call_id);
         st.handler.detach_media(&call_id);
+        if we_ended_it {
+            st.handler.line_ended(&call_id);
+        } else {
+            st.handler.line_over(&call_id);
+        }
     }
     let _ = ws.close(None);
     let _ = ws.flush();
