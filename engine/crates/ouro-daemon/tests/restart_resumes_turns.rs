@@ -547,6 +547,11 @@ fn a_daemon_that_lets_go_finishes_steps_and_the_next_one_goes_on_from_them() {
         (TurnStatus::Pending, 0)
     );
 
+    // The one cut off in its first step ran on this version too. Have it be an older one.
+    let ran_on = store.turn_ran_on(IN_CALL).unwrap();
+    assert_eq!(ran_on.as_deref(), Some(ouro_daemon::ENGINE_VERSION));
+    store.note_turn_runs(IN_CALL, "v2-0.0.1").unwrap();
+
     let (_daemon, model, _server) = start(&root, Arc::new(Stuck(None)));
     let give_up = Instant::now() + PATIENCE;
     for key in [AFTER_CALL, IN_CALL, LATE] {
@@ -567,6 +572,9 @@ fn a_daemon_that_lets_go_finishes_steps_and_the_next_one_goes_on_from_them() {
     assert!(told("desk").contains(whole) && !told("desk").contains(cut));
     assert!(told("kitchen").contains(cut) && !told("kitchen").contains(whole));
     assert!(told("kitchen").contains("it may or may not have finished"));
+    let moved = "You moved from ouro-v2 ";
+    assert!(told("kitchen").contains(&format!("{moved}v2-0.0.1 to")));
+    assert!(!told("desk").contains(moved));
     assert!(!told("late").contains(cut) && !told("late").contains(whole));
 }
 
@@ -2610,13 +2618,13 @@ fn a_turn_that_cancelled_its_own_task_goes_on_from_its_steps_after_a_restart() {
             &[asked(key), call("note", json!({})), done],
         );
         cut_off(&store, session, key, 1, false);
-        store.note_turn_step(key).unwrap();
+        store.note_turn_step(key, "v2-0.0.1").unwrap();
     }
     // One that keeps being cut off without another step is over. No task looks after it, so the
     // agent is told.
     let stuck = "scheduled:watch:500";
     cut_off(&store, "scheduled:watch", stuck, 1, false);
-    store.note_turn_step(stuck).unwrap();
+    store.note_turn_step(stuck, "v2-0.0.1").unwrap();
     for _ in 0..3 {
         store.recover_incomplete(9).unwrap();
         store.begin_turn(stuck, 9, 1).unwrap();

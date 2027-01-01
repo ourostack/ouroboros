@@ -3046,7 +3046,7 @@ fn a_new_try_at_a_message_starts_with_its_own_count() {
     let store = &d.rig.store;
     let first = "chat:chat-dm:e1";
     assert_eq!(store.turn_attempt(first).unwrap().unwrap().attempts, 1);
-    store.note_turn_step(first).unwrap();
+    store.note_turn_step(first, "v2-0.0.1").unwrap();
     let key = format!("owed:v1:{first}");
     let tried = (0..HOUR / MINUTE)
         .find_map(|_| {

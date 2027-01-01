@@ -435,6 +435,32 @@ fn patched(patch: &str) -> Vec<&str> {
         .collect()
 }
 
+/// What a turn that goes on is told when it last ran on another version than `now_on`.
+fn moved(ran_on: Option<&str>, now_on: &str) -> Option<String> {
+    let before = ran_on.filter(|before| *before != now_on)?;
+    // Only a release has a tag, and with it a page that lists what changed.
+    let release = |tag: &str| {
+        let version = semver::Version::parse(tag.strip_prefix("v2-")?).ok()?;
+        (version.pre.is_empty() && version.build.is_empty()).then_some(version)
+    };
+    let changes = match (release(before), release(now_on)) {
+        (Some(was), Some(now)) => {
+            let (what, older, newer) = if was < now {
+                ("what changed", before, now_on)
+            } else {
+                ("what you no longer have", now_on, before)
+            };
+            format!(
+                " https://github.com/ourostack/ouroboros/compare/{older}...{newer} lists {what}."
+            )
+        }
+        _ => String::new(),
+    };
+    Some(format!(
+        "[You moved from ouro-v2 {before} to {now_on} while this turn was under way. Your tools may work differently from how they did earlier in it.{changes}]"
+    ))
+}
+
 /// Where the turn that `history` ends in opened.
 pub(crate) fn opened(history: &[Message]) -> usize {
     let opening = |m: &Message| turn_key(m).is_some();
@@ -555,6 +581,11 @@ pub(crate) fn find(
     // A call answered just above was cut off, whatever the last attempt noted.
     let whole = let_go && added.is_none();
     let mut ask = String::from(if whole { LET_GO } else { GO_ON });
+    // Only this line depends on it, so a turn goes on without it when it can't be read.
+    let ran_on = store.turn_ran_on(key).ok().flatten();
+    if let Some(said) = moved(ran_on.as_deref(), crate::ENGINE_VERSION) {
+        ask = format!("{ask}\n\n{said}");
+    }
     // The host left the turn what it was handed before it last wrote, and settles the rest itself.
     // Ask what it did: a turn can write in ways its history doesn't show going out.
     let texts = history[start..end]
@@ -586,6 +617,57 @@ pub(crate) fn find(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_hears_of_another_version_only_when_it_moved_to_one() {
+        assert_eq!(moved(None, "v2-2.0.10"), None, "nobody said");
+        assert_eq!(moved(Some("v2-2.0.10"), "v2-2.0.10"), None);
+        let said = moved(Some("v2-2.0.9"), "v2-2.0.10").unwrap();
+        assert!(said.contains("from ouro-v2 v2-2.0.9 to v2-2.0.10 while"));
+        assert!(said.contains("/v2-2.0.9...v2-2.0.10 lists what changed.]"));
+        let back = moved(Some("v2-2.0.10"), "v2-2.0.9").unwrap();
+        assert!(back.contains("from ouro-v2 v2-2.0.10 to v2-2.0.9 while"));
+        assert!(back.contains("/v2-2.0.9...v2-2.0.10 lists what you no longer have.]"));
+        for own in ["0.1.0", "v2-2.0.9-dev"] {
+            assert!(
+                !moved(Some(own), "v2-2.0.10").unwrap().contains("http"),
+                "{own}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_turn_is_told_until_what_it_was_told_is_saved() {
+        let (_dir, store) = store();
+        let event = ouro_arc::InboundEvent {
+            transport: "cli",
+            idempotency_key: "k",
+            payload: &json!({}),
+        };
+        store.record_inbound(&event, 1).unwrap();
+        let mut attempt = 0;
+        let mut told = |step_on: Option<&str>| {
+            attempt += 1;
+            store.begin_turn("k", 9, attempt).unwrap();
+            let mut history = vec![
+                opening("book it", "k"),
+                call("t1", "lookup", json!({})),
+                Message::user(vec![ContentBlock::tool_result("t1", "ok", false)]),
+            ];
+            let Found::Steps { ask, .. } = found(&store, &mut history) else {
+                panic!("the turn goes on from its steps")
+            };
+            if let Some(version) = step_on {
+                store.note_turn_runs("k", version).unwrap();
+            }
+            store.fail_turn("k", "cut", 9).unwrap();
+            ask.contains("You moved from ouro-v2 v2-0.0.1 to ")
+        };
+        assert!(!told(Some("v2-0.0.1")), "nobody had said what it was on");
+        assert!(told(None), "this one dies before it has done anything");
+        assert!(told(Some(crate::ENGINE_VERSION)));
+        assert!(!told(None), "it has read it, and may have acted on it");
+    }
     use ouro_arc::SideEffectAttempt;
     use ouro_core::policy::ApprovalStore;
     use serde_json::{Value, json};
