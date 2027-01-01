@@ -1,8 +1,18 @@
 import * as fs from "node:fs"
 import * as path from "node:path"
+import { createHash } from "node:crypto"
+import type { FriendRecord } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { isReplayIdentity } from "../../a2a/replay-harness"
 import { parseAwaitFile, type AwaitFile } from "./await-parser"
+import { withFileLock } from "../file-lock"
+
+// Chats and wakes can run in different processes. The name may be reused as soon as a
+// watch closes, so the instance check and the write must share the same lock as filing.
+export function withAwaitDecision<T>(agentRoot: string, name: string, decide: () => T | Promise<T>): Promise<T> {
+  const key = createHash("sha256").update(String(name)).digest("hex")
+  return withFileLock(path.join(agentRoot, "state", "awaits", ".locks"), key, decide)
+}
 
 /** A pending await: `awaiting/<name>.md` in the agent's bundle. */
 export function awaitFilePath(agentRoot: string, name: string): string {
@@ -42,4 +52,10 @@ export function tickedReplayFriend(agentRoot: string, name: string | undefined):
   if (!name) return null
   const friendId = awaitFiler(agentRoot, name)
   return friendId && isReplayIdentity(agentRoot, friendId) ? friendId : null
+}
+
+/** A rehearsal must not put its observations on a live watch. */
+export function isLiveAwaitPeer(agentRoot: string, friend: FriendRecord): boolean {
+  return friend.kind === "agent" && friend.trustLevel === "family" && friend.admissionState === "active"
+    && !isReplayIdentity(agentRoot, friend.id)
 }
