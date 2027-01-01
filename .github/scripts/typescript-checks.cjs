@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Whether a change can alter what the TypeScript checks find, so most changes to engine/ don't ask for 22 machines.
+// Whether a change can alter what the TypeScript checks find, so most changes to engine/ don't run them.
 //
 //   changed <base> [<commit>]   says `typescript=true` or `false` for what lies between them
 //   leave-out                   deletes from this checkout everything `changed` calls unread
