@@ -1,0 +1,42 @@
+name: Imported result delivery
+on:
+  push:
+    branches: [probe/card-reply-4112]
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out the workflow-free test source
+        run: |
+          git checkout --detach HEAD^1
+          git show -s --format='%H %T %s'
+      - name: Pinned Rust
+        working-directory: engine
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Check the actual importer, chat ownership and report receipts
+        working-directory: engine
+        env:
+          RUSTFLAGS: "-C debuginfo=0"
+        run: |
+          cargo test --no-fail-fast -p ouro-daemon --locked --lib --test ouro-daemon -- heart::asks::reports::tests asks_to_cards:: hand_off::imported_results hand_off::a_finished_strand_wakes_the_chat_that_asked lanes_reminders_checkpoints::a_reminder_whose_turn_fails_after_the_send lanes_reminders_checkpoints::a_reminder_completes_once_its_send_message_receipt --test-threads=4
+          cargo test -p ouro-sense-host --locked --test ouro-sense-host -- put_in_chat:: --test-threads=4
+          cargo clippy -p ouro-daemon -p ouro-sense-host --all-targets --locked -- -D warnings
+      - name: Check formatting
+        if: always()
+        working-directory: engine
+        run: cargo fmt --all --check
