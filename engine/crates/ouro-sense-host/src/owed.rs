@@ -28,6 +28,7 @@ use ouro_core::telemetry::Level;
 use ouro_sense_sdk::InboundParams;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 /// How far back an owed message is looked for. Older failures are left alone: answering a
 /// message a week late helps no one, and an old failure must never haunt a chat forever.
@@ -230,23 +231,21 @@ impl Host {
         self.without_held(p, owed)
     }
 
-    /// The message whose own turn left the card that is open in the chat `ck`, and when the card
-    /// expires. That turn can still answer the message once somebody answers the card, so no other
+    /// The messages whose own turns left the cards that are open in the chat `ck`, and when each
+    /// card expires. Those turns can still answer them once somebody answers the cards, so no other
     /// turn is asked to: that could be a second answer.
-    fn held_by_card(&self, ck: &str) -> Option<(String, u64)> {
-        let approvals = lock(&self.inner.approvals);
-        let card = approvals.get(ck)?;
-        let expires = card.prompt.expires_at_ms;
-        let open = self.shown_whole(card) && expires > self.now();
-        let origin = card.origin.as_ref().filter(|_| open)?;
-        Some((origin.key.clone(), expires))
+    fn held_by_cards(&self, ck: &str) -> HashMap<String, u64> {
+        let now = self.now();
+        let open = (self.waiting_cards(ck).into_iter())
+            .filter(|card| card.delivered && card.prompt.expires_at_ms > now);
+        open.filter_map(|card| Some((card.origin?.key, card.prompt.expires_at_ms)))
+            .collect()
     }
 
-    /// `owed` in `p`'s chat without the one an open card holds, which stays owed.
+    /// `owed` in `p`'s chat without those its open cards hold, which stay owed.
     fn without_held(&self, p: &InboundParams, mut owed: Vec<OwedMessage>) -> Vec<OwedMessage> {
-        if let Some((held, _)) = self.held_by_card(&conv_key(&p.transport, &p.conversation_id)) {
-            owed.retain(|m| m.inbound_key != held);
-        }
+        let held = self.held_by_cards(&conv_key(&p.transport, &p.conversation_id));
+        owed.retain(|m| !held.contains_key(&m.inbound_key));
         owed
     }
 
@@ -534,12 +533,10 @@ impl Host {
         let own = (owed.iter()).position(|m| m.inbound_key == ouro_arc::answers(key));
         owed.truncate(own.map_or(0, |own| own + 1));
         let build = &self.inner.config.build;
-        let held = self.held_by_card(&conv_key(&p.transport, &p.conversation_id));
+        let held = self.held_by_cards(&conv_key(&p.transport, &p.conversation_id));
         owed.retain(|m| {
             m.inbound_key == ouro_arc::answers(key)
-                || !held
-                    .as_ref()
-                    .is_some_and(|(held, _)| *held == m.inbound_key)
+                || !held.contains_key(&m.inbound_key)
                     && !store
                         .left_unanswered(build, &m.inbound_key)
                         .unwrap_or(false)
@@ -675,18 +672,16 @@ impl Host {
         let mut look = |at: u64| next = Some(next.map_or(at, |next| next.min(at)));
         for chat in chats {
             let ck = conv_key(&chat.transport, &chat.conversation_id);
-            let held = self.held_by_card(&ck);
-            let asks =
-                |m: &OwedMessage| held.as_ref().is_some_and(|(key, _)| *key == m.inbound_key);
-            if let Some((_, expires)) = &held
-                && let Some(m) = chat.messages.iter().find(|m| asks(m))
-            {
-                look(next_try_ms(m.received_at_ms, now).min(*expires));
+            let held = self.held_by_cards(&ck);
+            for m in &chat.messages {
+                if let Some(expires) = held.get(&m.inbound_key) {
+                    look(next_try_ms(m.received_at_ms, now).min(*expires));
+                }
             }
             // One the agent was asked about on this build, and left or answered, is over with, and
             // doesn't hold back an older one that failed after it.
             let over = |m: &OwedMessage| {
-                if asks(m) {
+                if held.contains_key(&m.inbound_key) {
                     return true;
                 }
                 let key = format!("{OWED_REPLAY_PREFIX}{build}:{}", m.inbound_key);
