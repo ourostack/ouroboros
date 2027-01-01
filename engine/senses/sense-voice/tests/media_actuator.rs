@@ -213,32 +213,55 @@ fn a_callers_words_outlast_a_dropped_connection() {
     assert_eq!(logged("inbound_refused"), 0);
 }
 
+/// The host restarts while it has yet to answer for what a caller said, and the sense stops or is
+/// killed before it is back. The next start hands the words over, in order and once.
 #[test]
-fn a_callers_words_the_host_never_takes_are_logged_not_dropped() {
-    let audio_dir = tempfile::tempdir().unwrap();
-    let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+fn a_callers_words_outlast_a_restart_of_the_sense() {
+    let (stopped, killed) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, connector) = MockHost::new("tok-voice", Limits::default(), false);
     let doors = connector.share();
-    let (sense, telemetry, logged) = sense_on(connector, audio_dir.path());
-    // The host goes away and won't take the sense back: the caller's words have nowhere to go.
+    let (sense, _telemetry, logged) = sense_on(connector, stopped.path());
+    for key in ["taken", "one", "two"] {
+        sense.handler().deliver(sense.client(), &caller_words(key));
+    }
+    let Some(Frame::Request { id, .. }) = host.recv_method(method::INBOUND, WAIT) else {
+        panic!("the words must reach the host");
+    };
+    assert!(host.answer(id, &json!({"accepted": true, "duplicate": false, "seq": 1})));
+    assert!(host.recv_method(method::INBOUND, WAIT).is_some());
     MockHost::refuse_next(&doors, 1000);
     host.drop_connection();
-    assert!(wait_until(WAIT, || !sense
-        .client()
-        .wait_connected(Duration::ZERO)));
-    sense
-        .handler()
-        .deliver(sense.client(), &caller_words("one"));
-    sense
-        .handler()
-        .deliver(sense.client(), &caller_words("two"));
     assert!(wait_until(WAIT, || logged("inbound_waiting") > 0));
-    assert_eq!(logged("inbound_refused"), 0);
+    // What a kill would leave at this moment, with a file it can't read beside it.
+    let left = killed.path().join("unreached");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::copy(
+        stopped.path().join("unreached/CALOST.json"),
+        left.join("CALOST.json"),
+    )
+    .unwrap();
+    std::fs::write(left.join("CABROKEN.json"), "[{").unwrap();
     sense.stop();
-    assert_eq!(logged("inbound_refused"), 2);
-    let events = telemetry.events();
-    let refused = events.iter().find(|e| e.name == "inbound_refused").unwrap();
-    assert_eq!(refused.attrs["call_id"], json!("CA-LOST"));
-    assert_eq!(refused.attrs["transport"], json!("voice_pstn"));
+    assert_eq!(logged("inbound_left"), 2);
+    assert_eq!(logged("inbound_refused"), 0);
+
+    for (folder, unreadable) in [(stopped.path(), 0), (killed.path(), 1)] {
+        for expected in [vec!["one", "two"], vec![]] {
+            let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+            let (sense, _telemetry, logged) = sense_on(connector, folder);
+            for key in expected {
+                let Some(Frame::Request { params, .. }) = host.recv_method(method::INBOUND, WAIT)
+                else {
+                    panic!("the words must reach the host");
+                };
+                assert_eq!(params["idempotency_key"], key);
+            }
+            let more = host.recv_method(method::INBOUND, Duration::from_millis(300));
+            assert!(more.is_none(), "{more:?}");
+            assert_eq!(logged("unreached_not_read"), unreadable);
+            sense.stop();
+        }
+    }
 }
 
 #[test]

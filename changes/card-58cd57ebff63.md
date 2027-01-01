@@ -1,0 +1,1 @@
+- What somebody says to the agent on the phone is no longer lost when the agent restarts as they hang up. Each message from a call is kept on disk until the agent's daemon has it, and the next start of the voice sense hands over what is left.
