@@ -13,6 +13,8 @@
 mod child_calls;
 #[path = "child_registry.rs"]
 pub(crate) mod child_registry;
+#[path = "child_steps.rs"]
+pub(crate) mod child_steps;
 #[path = "family_request.rs"]
 mod family_request;
 
@@ -23,6 +25,7 @@ use crate::SessionLocks;
 use crate::SessionMediaExecutor;
 use crate::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
 use crate::hands::friction_issue;
+use crate::hands::last_calls::LastCalls;
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
@@ -31,17 +34,20 @@ use crate::hands::outbound_record::{
 };
 use crate::hands::self_facts::{self, LanesNow};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
-use crate::heart::hand_off::sub_agent_heeds;
+use crate::heart::hand_off::{sub_agent_heeds, sub_agent_heeds_again};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::moments;
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
 use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
+use crate::resume::Found as Before;
 use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
 use child_calls::ChildCalls;
-use child_registry::{ChildRegistry, ended};
+use child_registry::{ChildRegistry, Left, ended};
+pub use child_steps::AskedBy;
+use child_steps::{Counted, Saves, Steps};
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES, KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind,
@@ -59,7 +65,7 @@ use ouro_core::{
     AS_SAID, AS_SEEN, Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError,
     ModelExecutor, OsRng, Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner,
     SubagentSpec, SubagentState, SubagentStatus, ToolCall, ToolContext, ToolDescriptor,
-    ToolExecutor, ToolOutcome, Trust, Usage, deed, random_hex,
+    ToolExecutor, ToolOutcome, Trust, deed, random_hex,
 };
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -4127,7 +4133,8 @@ pub fn build_base_tools_with_credentials(
 /// - restart-safe unique IDs (`sub-<ts>-<hex>`),
 /// - fail-closed `sandbox_profile` validation,
 /// - each child's record saved to `ouro-arc` when it starts and when it reports, with no polling,
-/// - children a stopped daemon left `running` marked `interrupted` when the next daemon starts.
+/// - each child's steps saved as it goes, so that the next daemon goes on with one that a stopped
+///   daemon left `running` ([`crate::Daemon::resume_subagents`]).
 pub struct DaemonSubagentRuntime {
     #[cfg(windows)]
     pub foreground: Option<ouro_core::ForegroundScope>,
@@ -4144,6 +4151,10 @@ pub struct DaemonSubagentRuntime {
     pub context_budget: ContextBudget,
     pub base: TurnConfig,
     pub max_depth: u32,
+    /// For whom the turn runs.
+    pub asked: AskedBy,
+    /// This process is about to end, and the next one goes on with the sub-agents.
+    pub leaving: CancelToken,
 }
 
 /// Starts a turn's sub-agents in the bundle's shared [`ChildRegistry`], so a later turn of the
@@ -4163,8 +4174,8 @@ impl DaemonSubagentSpawner {
         }
     }
 
-    /// Marks `interrupted` every sub-agent a stopped daemon process left `running`, and leaves
-    /// alone the ones this process still runs. Returns the ids it marked.
+    /// Marks `interrupted` every sub-agent a stopped daemon process left `running` with no steps to
+    /// go on from, and leaves alone the ones this process still runs. Returns the ids it marked.
     pub fn reconcile_interrupted(store: &ArcStore) -> Vec<String> {
         ChildRegistry::for_store(store).reconcile()
     }
@@ -4175,6 +4186,78 @@ impl DaemonSubagentSpawner {
         match self.children.wait(&handle.id, self.conversation(), None) {
             SubagentState::Finished(result) => Some(result),
             SubagentState::Running | SubagentState::Unknown => None,
+        }
+    }
+
+    /// Goes on with a sub-agent of this spawner's conversation that a stopped daemon left.
+    pub(crate) fn go_on(&self, left: Left, steps: Steps) {
+        let cancel = self.scoped(left.cancel);
+        let cfg = steps.config(&self.rt.base);
+        if let Some(read) = steps.heeds {
+            sub_agent_heeds_again(&self.rt.store, self.conversation(), read, &cancel);
+        }
+        self.run(left.id, steps, left.kept, cfg, cancel);
+    }
+
+    fn scoped(&self, cancel: CancelToken) -> CancelToken {
+        #[cfg(windows)]
+        let cancel = match self.rt.foreground.clone() {
+            Some(scope) => cancel.with_foreground_scope(scope),
+            None => cancel,
+        };
+        cancel
+    }
+
+    /// Runs sub-agent `id`, which the registry holds, on a thread of its own.
+    fn run(
+        &self,
+        id: String,
+        steps: Steps,
+        kept: Vec<Value>,
+        cfg: TurnConfig,
+        cancel: CancelToken,
+    ) {
+        let now = self.rt.clock.now_ms();
+        let (message, session) = (cfg.message.clone(), cfg.session_id.clone());
+        let rt = Arc::clone(&self.rt);
+        let children = Arc::clone(&self.children);
+        let child_id = id.clone();
+        let started = std::thread::Builder::new()
+            .name(format!("ouro-{id}"))
+            .spawn(move || {
+                let saves = Saves {
+                    rt: &rt,
+                    children: &children,
+                    id: &child_id,
+                };
+                let ran = ouro_core::panics::catch(|| run_child(steps, kept, cfg, &cancel, &saves));
+                let result = ran.unwrap_or_else(|said| {
+                    let why = format!("the sub-agent hit a bug and stopped: {said}");
+                    ended(SubagentStatus::Interrupted, why)
+                });
+                if let Some(message) = message
+                    && result.status != SubagentStatus::Completed
+                {
+                    message.lost(&session);
+                }
+                let finished_at = rt.clock.now_ms();
+                rt.telemetry.emit(
+                    TelemetryEvent::new("subagents", "subagent_finished", Level::Info, finished_at)
+                        .attr("subagent_id", child_id.as_str())
+                        .attr("status", status_label(&result.status))
+                        .attr("elapsed_ms", finished_at.saturating_sub(now)),
+                );
+                children.finish(&child_id, result, finished_at);
+            });
+        if let Err(e) = started {
+            self.children.finish(
+                &id,
+                ended(
+                    SubagentStatus::Failed,
+                    format!("the sub-agent could not start: {e}"),
+                ),
+                now,
+            );
         }
     }
 
@@ -4207,38 +4290,72 @@ fn successful_tool_ids(history: &[Message]) -> Vec<String> {
         .collect()
 }
 
+/// Runs a sub-agent from its last saved step, `kept` being the results of the calls that had ended
+/// after that, or from its task when it has none.
 fn run_child(
-    rt: &DaemonSubagentRuntime,
-    spec: &SubagentSpec,
+    mut steps: Steps,
+    kept: Vec<Value>,
     cfg: TurnConfig,
     cancel: &CancelToken,
-    save_calls: &dyn Fn(&Value),
+    saves: &Saves<'_>,
 ) -> SubagentResult {
+    let (rt, id) = (saves.rt, saves.id);
+    let spec = steps.spec.clone();
+    let mut history = steps.history.clone();
+    let goes_on = child_steps::own(&history, id) < history.len();
+    if goes_on {
+        steps.count_ended(&kept, &cfg);
+    }
+    let req = crate::TurnRequest::new(&cfg.session_id, &spec.task);
+    let found = crate::resume::find_with(&rt.store, &req, id, &mut history, || Ok(kept));
+    let opening = match found {
+        Ok(Before::Steps { ask, .. }) => ask,
+        Ok(Before::Reply(text)) => {
+            return SubagentResult {
+                evidence_refs: successful_tool_ids(&history),
+                usage: steps.used.usage,
+                ..ended(SubagentStatus::Completed, text)
+            };
+        }
+        Ok(Before::Nothing) => spec.task.clone(),
+        // A sub-agent's approvals are never saved.
+        Ok(Before::Approval(_)) => return saves.children.cannot_go_on(id),
+        Err(e) => return ended(SubagentStatus::Failed, e.to_string()),
+    };
+    let opening = crate::resume::mark(Message::user_text(opening), id);
     let approvals = MemoryApprovalStore::default();
-    let child_tools = NarrowedTools::new(Arc::clone(&rt.tools), spec.allowed_tools.clone());
-    let model = SessionMediaExecutor::new(
+    let tools = NarrowedTools::new(Arc::clone(&rt.tools), spec.allowed_tools);
+    let child_tools = LastCalls::new(Arc::new(tools), rt.leaving.clone());
+    let media = SessionMediaExecutor::new(
         rt.model.as_ref(),
         &rt.bundle_root,
         rt.telemetry.as_ref(),
         rt.clock.as_ref(),
     );
-    let model = crate::TrimmingExecutor::new(
-        &model,
+    let trimmed = crate::TrimmingExecutor::new(
+        &media,
         rt.context_budget.clone(),
         &cfg.session_id,
         rt.telemetry.as_ref(),
         rt.clock.as_ref(),
         crate::TurnGuard {
-            start: spec.context_slice.len(),
+            start: child_steps::own(&history, id),
             attempts: Vec::new(),
             evidence_first: false,
         },
         (
             cfg.trust,
             None,
-            crate::outbound_record::TakenSends::of(&spec.context_slice),
+            crate::outbound_record::TakenSends::of(&history),
         ),
     );
+    let used = Arc::new(Mutex::new(steps.used));
+    let model = Counted {
+        inner: &trimmed,
+        used: Arc::clone(&used),
+        leaving: rt.leaving.clone(),
+    };
+    let used = || *used.lock().unwrap_or_else(PoisonError::into_inner);
     let deps = TurnDeps {
         model: &model,
         tools: &child_tools,
@@ -4251,71 +4368,60 @@ fn run_child(
         rng: rt.rng.as_ref(),
         cancel,
     };
-    let mut history: Vec<Message> = spec.context_slice.clone();
     let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
     let mut calls = ChildCalls::new(&child_tools.descriptors(), &rt.redactor);
-    let mut note = |history: &[Message]| {
-        if let Some(calls) = calls.note(history) {
-            save_calls(&calls);
-        }
+    for at in child_steps::own(&history, id)..history.len() {
+        calls.note(&history[..=at]);
+    }
+    let mut step = |history: &[Message]| {
+        steps.used = used();
+        saves.step(&mut steps, &cfg, &trimmed.saved(history), &mut calls);
     };
     let result = run_turn_observed(
         &deps,
         &cfg,
         &mut history,
-        Message::user_text(spec.task.clone()),
+        opening,
         TurnObserver {
-            on_step_complete: Some(&mut note),
+            on_step_complete: Some(&mut step),
+            on_call_end: Some(&mut |result| saves.result(&cfg, result)),
             news: Some(&mut |history| Ok(own_jobs.news(history))),
             ..TurnObserver::default()
         },
     );
     own_jobs.end(&history);
     let evidence_refs = successful_tool_ids(&history);
-    let (status, summary, usage) = match result {
-        Ok(TurnOutcome::Completed { text, usage, .. }) => (SubagentStatus::Completed, text, usage),
+    let (status, summary) = match result {
+        Ok(TurnOutcome::Completed { text, .. }) => (SubagentStatus::Completed, text),
         Ok(TurnOutcome::AwaitingApproval(cp)) => (
             SubagentStatus::BlockedOnApproval,
             format!(
                 "blocked: `{}` needs an approval a sub-agent cannot give",
                 cp.tool_call.name
             ),
-            Usage::default(),
         ),
-        Ok(TurnOutcome::LoopBroken { reason, usage }) => (
-            SubagentStatus::BudgetExceeded,
-            format!("stopped: {reason}"),
-            usage,
-        ),
-        Ok(TurnOutcome::BudgetExceeded { usage }) => (
+        Ok(TurnOutcome::LoopBroken { reason, .. }) => {
+            (SubagentStatus::BudgetExceeded, format!("stopped: {reason}"))
+        }
+        Ok(TurnOutcome::BudgetExceeded { .. }) => (
             SubagentStatus::BudgetExceeded,
             stopped_short("step or token budget exhausted", &history),
-            usage,
         ),
-        Ok(TurnOutcome::TimedOut { usage }) => (
+        Ok(TurnOutcome::TimedOut { .. }) => (
             SubagentStatus::TimedOut,
             stopped_short("timed out", &history),
-            usage,
-        ),
-        Ok(TurnOutcome::Cancelled) => (
-            SubagentStatus::Cancelled,
-            "cancelled".into(),
-            Usage::default(),
         ),
         // A provider call cut short by this child's own cancel is a cancellation, not a fault.
-        Err(_) if cancel.is_cancelled() => (
-            SubagentStatus::Cancelled,
-            "cancelled".into(),
-            Usage::default(),
-        ),
-        Err(e) => (SubagentStatus::Failed, e.to_string(), Usage::default()),
+        Ok(TurnOutcome::Cancelled) => (SubagentStatus::Cancelled, "cancelled".into()),
+        Err(_) if cancel.is_cancelled() => (SubagentStatus::Cancelled, "cancelled".into()),
+        Err(e) => (SubagentStatus::Failed, e.to_string()),
     };
     SubagentResult {
         status,
         summary,
         artifacts: Vec::new(),
         evidence_refs,
-        usage,
+        usage: used().usage,
     }
 }
 
@@ -4346,13 +4452,8 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         }
         let now = self.rt.clock.now_ms();
         let id = format!("sub-{now}-{}", random_hex(self.rt.rng.as_ref(), 4));
-        let cancel = CancelToken::new();
-        #[cfg(windows)]
-        let cancel = match self.rt.foreground.clone() {
-            Some(scope) => cancel.with_foreground_scope(scope),
-            None => cancel,
-        };
-        sub_agent_heeds(&self.rt.store, &parent.session_id, &cancel);
+        let cancel = self.scoped(CancelToken::new());
+        let heeds = sub_agent_heeds(&self.rt.store, &parent.session_id, &cancel);
         // Held under the id every lookup of this spawner uses, so it reaches what it starts.
         self.children.start(
             &id,
@@ -4375,57 +4476,11 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         cfg.step_budget = spec.max_steps;
         cfg.token_budget = spec.max_tokens;
         cfg.deadline_ms = spec.timeout_ms.map(|ms| now.saturating_add(ms));
-
-        let (message, session) = (cfg.message.clone(), cfg.session_id.clone());
-        let rt = Arc::clone(&self.rt);
-        let children = Arc::clone(&self.children);
-        let child_id = id.clone();
-        let started = std::thread::Builder::new()
-            .name(format!("ouro-{id}"))
-            .spawn(move || {
-                let save_calls = |calls: &Value| {
-                    if !children.note_calls(&child_id, calls) {
-                        rt.telemetry.emit(
-                            TelemetryEvent::new(
-                                "subagents",
-                                "subagent_calls_not_saved",
-                                Level::Warn,
-                                rt.clock.now_ms(),
-                            )
-                            .attr("subagent_id", child_id.as_str()),
-                        );
-                    }
-                };
-                let ran =
-                    ouro_core::panics::catch(|| run_child(&rt, &spec, cfg, &cancel, &save_calls));
-                let result = ran.unwrap_or_else(|said| {
-                    let why = format!("the sub-agent hit a bug and stopped: {said}");
-                    ended(SubagentStatus::Interrupted, why)
-                });
-                if let Some(message) = message
-                    && result.status != SubagentStatus::Completed
-                {
-                    message.lost(&session);
-                }
-                let finished_at = rt.clock.now_ms();
-                rt.telemetry.emit(
-                    TelemetryEvent::new("subagents", "subagent_finished", Level::Info, finished_at)
-                        .attr("subagent_id", child_id.as_str())
-                        .attr("status", status_label(&result.status))
-                        .attr("elapsed_ms", finished_at.saturating_sub(now)),
-                );
-                children.finish(&child_id, result, finished_at);
-            });
-        if let Err(e) = started {
-            self.children.finish(
-                &id,
-                ended(
-                    SubagentStatus::Failed,
-                    format!("the sub-agent could not start: {e}"),
-                ),
-                now,
-            );
-        }
+        let steps = Steps::new(spec, &cfg, self.rt.asked.clone(), heeds);
+        // Before its first step, so that one cut off in it is started again from its task.
+        let opening = serde_json::to_value(&steps).unwrap_or_default();
+        self.children.save_steps(&id, opening, true);
+        self.run(id.clone(), steps, Vec::new(), cfg, cancel);
         Ok(SubagentHandle { id })
     }
 
@@ -4446,6 +4501,14 @@ impl SubagentSpawner for DaemonSubagentSpawner {
 
     fn state(&self, handle: &SubagentHandle) -> SubagentState {
         self.children.state(&handle.id, self.conversation())
+    }
+
+    fn leaving(&self) -> bool {
+        self.rt.leaving.is_cancelled()
+    }
+
+    fn left(&self, handle: &SubagentHandle) -> bool {
+        self.children.is_left(&handle.id)
     }
 
     /// Sleeps until the child reports or `timeout` passes, woken by the report itself rather

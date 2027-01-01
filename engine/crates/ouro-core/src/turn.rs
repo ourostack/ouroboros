@@ -137,7 +137,7 @@ pub struct TurnConfig {
 }
 
 /// The message or occurrence a turn answers, and how often it has made each call.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Cause {
     key: String,
     made: Mutex<HashMap<String, u32>>,

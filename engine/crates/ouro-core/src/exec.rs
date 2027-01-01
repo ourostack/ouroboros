@@ -2768,6 +2768,18 @@ pub trait SubagentSpawner: Send + Sync {
         0
     }
 
+    /// Whether this process is about to end, and the next one goes on with its sub-agents, so that
+    /// a wait for one ends now.
+    fn leaving(&self) -> bool {
+        false
+    }
+
+    /// Whether the process that ran the sub-agent is gone and no other has gone on with it yet. It
+    /// still counts as [`SubagentState::Running`].
+    fn left(&self, _handle: &SubagentHandle) -> bool {
+        false
+    }
+
     /// Where the sub-agent stands. Spawners that track issued ids override this to report
     /// `Unknown`; the default can only tell finished from not finished.
     fn state(&self, handle: &SubagentHandle) -> SubagentState {

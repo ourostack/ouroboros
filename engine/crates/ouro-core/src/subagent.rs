@@ -500,6 +500,8 @@ impl SubagentTools {
                 Some("your turn was cancelled")
             } else if cancel.has_unread() {
                 Some("new guidance arrived")
+            } else if self.spawner.leaving() {
+                Some("the daemon is about to restart, and the sub-agent goes on after that")
             } else {
                 None
             };
@@ -507,11 +509,17 @@ impl SubagentTools {
                 SubagentState::Running if interrupted.is_none() && !left.is_zero() => continue,
                 SubagentState::Running => {
                     let note = interrupted.unwrap_or("the wait ended");
+                    let stands = match self.spawner.left(handle) {
+                        true => {
+                            "the daemon that ran the sub-agent has stopped, and it goes on from its last saved step once one starts"
+                        }
+                        false => "the sub-agent is still running",
+                    };
                     return ToolOutcome::ok(
                         json!({
                             "id": handle.id,
                             "status": "running",
-                            "note": format!("{note}; the sub-agent is still running"),
+                            "note": format!("{note}; {stands}"),
                             "next": "call subagent_wait again, or subagent_cancel to stop it",
                         })
                         .to_string(),

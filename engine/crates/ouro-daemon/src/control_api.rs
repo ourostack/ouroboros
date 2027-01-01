@@ -605,6 +605,8 @@ impl ControlServer {
         daemon.set_lane_executors(lanes.clone());
         let interrupted = crate::sense_bridge::once_free(&daemon, || daemon.turns_cut_off())?;
         let started_at_ms = daemon.clock().now_ms();
+        // Before the turns that wait for them go on.
+        resume_subagents(&daemon);
         let stop = Arc::new(AtomicBool::new(false));
         let events = Arc::new(EventBus::new());
         let sense_socket = config.sense_socket.clone();
@@ -2220,17 +2222,29 @@ fn resume_turns(state: &Arc<ServerState>, turns: Vec<TurnRequest>) {
 /// How often the turns whose process may still live are looked at again.
 const RECHECK_TURNS: Duration = Duration::from_secs(60);
 
-/// Goes on with each turn that was in doubt at start once the process that ran it is gone for
+fn resume_subagents(daemon: &Daemon) {
+    if let Err(error) = daemon.resume_subagents() {
+        let now = daemon.clock().now_ms();
+        daemon.telemetry_sink().emit(
+            TelemetryEvent::new("subagents", "subagents_not_resumed", Level::Warn, now)
+                .attr("error", error.to_string()),
+        );
+    }
+}
+
+/// Goes on with each turn and sub-agent that was in doubt at start once the process that ran it is gone for
 /// certain, looking every `pause` until none is left or the server stops.
 fn recheck_turns(state: &Weak<ServerState>, pause: Duration) {
     let still = || {
         let state = state.upgrade()?;
-        let watch = !state.stop.load(Ordering::SeqCst) && state.daemon.has_turns_in_doubt();
+        let left = || state.daemon.has_turns_in_doubt() || state.daemon.has_subagents_left();
+        let watch = !state.stop.load(Ordering::SeqCst) && left();
         watch.then_some(state)
     };
     while still().is_some() {
         std::thread::sleep(pause);
         let Some(state) = still() else { return };
+        resume_subagents(&state.daemon);
         // A look that fails leaves them in doubt, so the next one finds them.
         resume_turns(&state, state.daemon.interrupted_turns().unwrap_or_default());
     }

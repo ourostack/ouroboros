@@ -2309,17 +2309,29 @@ fn told(job: &HandOff, task: &ScheduledTask) -> u64 {
 }
 
 /// Has a sub-agent started from `session` heed the job's chat as the job's own turn does. It never
-/// sees what the job is told from then on, so after that it changes nothing more.
-pub(crate) fn sub_agent_heeds(arc: &ArcStore, session: &str, cancel: &CancelToken) {
-    let Some(id) = job_in(session) else { return };
+/// sees what the job is told from then on, so after that it changes nothing more. Answers with how
+/// much the job had read, for [`sub_agent_heeds_again`].
+pub(crate) fn sub_agent_heeds(arc: &ArcStore, session: &str, cancel: &CancelToken) -> Option<u64> {
+    let id = job_in(session)?;
     let key = turn_key(arc, &format!("scheduled:{id}"));
     let its_job = running_turns().get(&key).and_then(|turns| {
         let mut live = turns.iter().rev().filter(|t| !t.turn.is_abandoned());
         live.find_map(|t| t.heeds.clone())
     });
-    if let Some(read) = its_job {
-        let read = Arc::new(AtomicU64::new(read.load(Ordering::SeqCst)));
-        heeds(arc, id, read, cancel);
+    let read = its_job?.load(Ordering::SeqCst);
+    sub_agent_heeds_again(arc, session, read, cancel);
+    Some(read)
+}
+
+/// The same for one that goes on after a restart, whose job had read `read` when it started it.
+pub(crate) fn sub_agent_heeds_again(
+    arc: &ArcStore,
+    session: &str,
+    read: u64,
+    cancel: &CancelToken,
+) {
+    if let Some(id) = job_in(session) {
+        heeds(arc, id, Arc::new(AtomicU64::new(read)), cancel);
     }
 }
 

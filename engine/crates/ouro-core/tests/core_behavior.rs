@@ -1639,6 +1639,34 @@ fn a_sub_agent_has_only_the_limits_its_parent_sets() {
 }
 
 #[test]
+fn a_wait_for_a_sub_agent_ends_when_the_next_process_goes_on_with_it() {
+    struct Leaves;
+    impl SubagentSpawner for Leaves {
+        fn spawn(&self, _: SubagentSpec, _: &ToolContext) -> Result<SubagentHandle, SpawnError> {
+            Err(SpawnError::DepthLimit)
+        }
+        fn status(&self, _: &SubagentHandle) -> Option<SubagentResult> {
+            None
+        }
+        fn cancel(&self, _: &SubagentHandle) -> bool {
+            false
+        }
+        fn leaving(&self) -> bool {
+            true
+        }
+    }
+    let tools = SubagentTools::new(Arc::new(Tools::new()), Arc::new(Leaves));
+    let call = ToolCall {
+        id: "1".into(),
+        name: "subagent_wait".into(),
+        input: json!({"id": "sub-1", "timeout_ms": 600_000}),
+    };
+    let out = tools.execute(&call, &parent_ctx());
+    assert!(!out.is_error && out.content.contains("about to restart"));
+    assert!(out.content.contains("call subagent_wait again"));
+}
+
+#[test]
 fn a_step_that_speaks_before_its_tool_call_streams_its_end() {
     let rig = Rig::new(vec![
         vec![

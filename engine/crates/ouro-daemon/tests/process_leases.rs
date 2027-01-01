@@ -254,7 +254,7 @@ fn a_stopped_process() -> (u32, u64) {
 }
 
 #[test]
-fn a_sibling_daemons_live_child_stays_running_and_a_gone_owners_child_reads_interrupted() {
+fn a_sibling_daemons_live_child_stays_running_and_a_gone_owners_child_goes_on_or_is_over() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
 
@@ -313,8 +313,9 @@ fn a_sibling_daemons_live_child_stays_running_and_a_gone_owners_child_reads_inte
     );
     assert_eq!(status["status"], "running", "{status}");
     assert_eq!(record(&store, &live)["state"], "running");
+    assert!(status["note"].as_str().unwrap().contains("still running"));
 
-    // A stops without its child reporting: now, and only now, the child reads interrupted.
+    // A stops without its child reporting: now, and only now, it waits for a daemon to go on with it.
     sibling.kill().unwrap();
     sibling.wait().unwrap();
     let status = call(
@@ -324,6 +325,16 @@ fn a_sibling_daemons_live_child_stays_running_and_a_gone_owners_child_reads_inte
         "subagent_wait",
         json!({"id": live, "timeout_ms": 1}),
     );
-    assert_eq!(status["status"], "interrupted", "{status}");
-    assert_eq!(record(&store, &live)["state"], "interrupted");
+    assert_eq!(status["status"], "running", "{status}");
+    let note = status["note"].as_str().unwrap();
+    assert!(note.contains("has stopped, and it goes on"), "{note}");
+
+    // B serves nobody. One that does takes it up.
+    let gate = Arc::new(Gate::default());
+    let model: Arc<dyn ModelExecutor> = Arc::new(GatedModel(Arc::clone(&gate)));
+    let daemon = Arc::new(daemon);
+    let config = ouro_daemon::ControlConfig::default();
+    let _server = ouro_daemon::ControlServer::start(daemon, model, None, config).unwrap();
+    gate.wait_until_holding(1);
+    assert_eq!(record(&store, &live)["owner_pid"], std::process::id());
 }
