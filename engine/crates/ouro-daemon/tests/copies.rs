@@ -754,6 +754,12 @@ fn caught_up(up: &[&Copy]) {
 }
 
 impl Copy {
+    /// The signs of life so far of the turns here that aren't a chat's.
+    fn beats(&self) -> u64 {
+        let here = Here::of(&self.daemon, Some(&self.host));
+        here.others.values().map(|p| p.beats).sum()
+    }
+
     /// The signs of life so far of a turn here that is inside a tool call with a limit.
     fn beats_in_a_call(&self) -> Option<u64> {
         let here = Here::of(&self.daemon, Some(&self.host));
@@ -2079,17 +2085,24 @@ fn a_run_that_waits_for_a_sign_in_is_not_taken_over() {
         while a.asked("remember bins") == 0 {
             std::thread::sleep(Duration::from_millis(10));
         }
-        // The waiting turn beats every 5 real seconds, which is less than a minute here.
-        for _ in 0..55 {
-            w.clock.advance(4 * SECOND);
-            a.copies.beat();
-            b.copies.beat();
-            assert!(b.scheduler.tick().errors.is_empty());
-            std::thread::sleep(Duration::from_millis(400));
-        }
-        assert!(!ticking.is_finished(), "it still waits");
+        // Longer than a run may stand still. The waiting turn gives a sign of life every 5 real
+        // seconds, so each part of it waits for a new one, however long a busy machine takes.
+        let alive = (0..5).all(|_| {
+            let heard = a.beats();
+            for _ in 0..3 {
+                w.clock.advance(15 * SECOND);
+                a.copies.beat();
+                b.copies.beat();
+                assert!(b.scheduler.tick().errors.is_empty());
+            }
+            crate::patience::eventually(|| a.beats() > heard)
+        });
+        let waits = !ticking.is_finished();
+        // Before anything can fail, or the run would wait for good.
         a.daemon.reload_credential("synthetic");
         assert!(ticking.join().unwrap().errors.is_empty());
+        assert!(alive, "the waiting run gave no sign of life");
+        assert!(waits, "it still waits");
     });
     assert_eq!(b.asked("remember bins"), 0);
     assert_eq!(bins(&a), Some(ouro_arc::TurnStatus::Completed));
@@ -9239,7 +9252,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     w.pass(MINUTE, &[&first]);
     let watch = |command: &str| watch_on(&first, command);
     let (kept, kept_job) = watch("sleep 600");
-    let (ends, _) = watch("while [ ! -f ended ]; do sleep 0.1; done");
+    let (ends, ends_job) = watch("while [ ! -f ended ]; do sleep 0.1; done");
     let (here, here_job) = watch("sleep 601");
     let (older, older_job) = watch("sleep 602");
     let (early, early_job) = watch("sleep 603");
@@ -9403,7 +9416,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
         )
         .unwrap();
     std::fs::write(Path::new(&cwd).join("ended"), "").unwrap();
-    std::thread::sleep(Duration::from_secs(1));
+    crate::patience::until("the job has ended", || !runs(&ends_job));
     w.pass(2 * MINUTE, &up);
     assert_eq!(
         listed(&second, &ends),
