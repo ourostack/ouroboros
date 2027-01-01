@@ -1317,6 +1317,7 @@ fn the_board_says_a_cards_task_only_wakes_the_job_that_set_it() {
     assert!(seen.contains(&line), "{seen}");
 
     w.arc().cancel_scheduled_task(&id).unwrap();
+    w.clock.advance(MINUTE);
     let seen = w.board();
     assert!(
         !seen.contains("\"Look\"") && seen.contains("site/boat (last update unknown"),
