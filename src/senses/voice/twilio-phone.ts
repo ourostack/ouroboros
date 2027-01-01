@@ -12,6 +12,7 @@ import type { FriendRecord, IdentityProvider, ResolvedContext } from "@ouro.bot/
 import { getAgentRoot, setAgentName } from "../../heart/identity"
 import { getSharedMcpManager, type McpOwner, type McpTurnView } from "../../repertoire/mcp-manager"
 import { execTool, rejectionWithoutApprover, selectToolsForChannel } from "../../repertoire/tools"
+import { collectResultNotes } from "../../repertoire/result-notes"
 import type { ToolContext, ToolSelection } from "../../repertoire/tools-base"
 import { validateAdvertisedToolArguments } from "../../repertoire/tool-arguments"
 import type { JsonObject } from "../../heart/approval-store"
@@ -977,6 +978,16 @@ interface TwilioMediaStreamLifecycleSession {
 
 /** Why an outbound call a voicemail or fax machine answered was ended, as its utterances record it. */
 const MACHINE_ANSWERED = "a voicemail or fax machine answered the call, so it was ended"
+
+/** Runs a tool for a call, where its result goes straight to the agent: with the product's note, on a failure too. */
+async function execToolForCall(name: string, args: JsonObject, ctx: ToolContext): Promise<string> {
+  const notes = collectResultNotes()
+  try {
+    return notes.after(await execTool(name, args, { ...ctx, attachResultNote: notes.attach }))
+  } catch (error) {
+    throw new Error(notes.after(errorMessage(error)), { cause: error })
+  }
+}
 
 export class TwilioMediaStreamSession {
   private streamSid = ""
@@ -3071,7 +3082,7 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
   private async execRealtimeTool(name: string, args: JsonObject): Promise<string> {
     const refused = await rejectionWithoutApprover(name, args, this.toolContext)
     if (refused !== null) return refused
-    return execTool(name, args, { ...this.toolContext, beforeHandler: () => this.utterances?.toolSending(name, args) })
+    return execToolForCall(name, args, { ...this.toolContext, beforeHandler: () => this.utterances?.toolSending(name, args) })
   }
 
   private noteRealtimeResponseCreated(event: Record<string, unknown>): void {
@@ -4248,7 +4259,7 @@ class OpenAISipPhoneSession {
   private async execRealtimeTool(name: string, args: JsonObject): Promise<string> {
     const refused = await rejectionWithoutApprover(name, args, this.toolContext)
     if (refused !== null) return refused
-    return execTool(name, args, { ...this.toolContext, beforeHandler: () => this.utterances?.toolSending(name, args) })
+    return execToolForCall(name, args, { ...this.toolContext, beforeHandler: () => this.utterances?.toolSending(name, args) })
   }
 
   private noteRealtimeResponseCreated(event: Record<string, unknown>): void {

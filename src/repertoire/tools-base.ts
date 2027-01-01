@@ -126,6 +126,8 @@ export interface ToolContext extends ProductToolContext {
   readonly signal?: AbortSignal;
   /** Set by the engine for one tool call: hands images from the result to the model. */
   attachToolImages?: (images: ToolResultImage[]) => void;
+  /** Set by whoever writes the agent's message for one tool call: takes the product's note on it, which goes after the result there and nowhere else. */
+  attachResultNote?: (note: string) => void;
   /** Set by the engine for one tool call: called once every guard has passed, just before the handler runs. */
   beforeHandler?: () => void | Promise<void>;
   /** Tools whose "before you do this" note this turn has already shown; core starts one set per turn. */
