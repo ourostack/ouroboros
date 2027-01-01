@@ -3,18 +3,21 @@
 //! Sense Protocol code, or hold the answer), and an app on a real loopback WebSocket sees what
 //! the Copilot app would: the message stays the chat's pending `steeringMessage` until the
 //! host takes it; a failure is shown in the running turn; a message the host could not take
-//! runs when that turn ends. Synthetic data only.
+//! runs when that turn ends. A queued message and the answer to an approval are held to the
+//! same. Synthetic data only.
 
 use base64::Engine as _;
 use ouro_sense_sdk::transport::{Connection, Connector, FrameReader, FrameWriter, duplex};
 use ouro_sense_sdk::{
-    ClientError, Frame, HandshakeResult, InboundParams, Limits, NullSink, RpcError, code, method,
+    ClientError, ContentBlock, Frame, HandshakeResult, InboundParams, Limits, NullSink, RpcError,
+    code, method,
 };
 use sense_ahp::{AhpSense, AhpSenseConfig, QUEUE_MODE, STEER_MODE};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io;
 use std::net::TcpStream;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -58,6 +61,8 @@ struct HostState {
     to_sense: Mutex<Option<FrameWriter>>,
     script: Mutex<VecDeque<Answer>>,
     otherwise: Mutex<Answer>,
+    /// How each answer to an approval is answered, whatever the script says.
+    approvals: Mutex<Answer>,
     inbound: Sender<(u64, InboundParams)>,
     responses: Sender<(u64, Result<Value, RpcError>)>,
 }
@@ -143,11 +148,14 @@ fn serve(state: &HostState, conn: Connection) {
                 method: m,
                 params,
             } if m == method::INBOUND => {
-                let scripted = lock(&state.script).pop_front();
-                let answer = scripted.unwrap_or(*lock(&state.otherwise));
-                let _ = state
-                    .inbound
-                    .send((id, serde_json::from_value(params).unwrap()));
+                let params: InboundParams = serde_json::from_value(params).unwrap();
+                let answer = if is_approval(&params) {
+                    *lock(&state.approvals)
+                } else {
+                    let scripted = lock(&state.script).pop_front();
+                    scripted.unwrap_or(*lock(&state.otherwise))
+                };
+                let _ = state.inbound.send((id, params));
                 state.reply(id, answer);
             }
             Frame::Response { id, outcome } => {
@@ -158,6 +166,13 @@ fn serve(state: &HostState, conn: Connection) {
     }
 }
 
+fn is_approval(params: &InboundParams) -> bool {
+    matches!(
+        params.content_blocks.as_slice(),
+        [ContentBlock::ApprovalAnswer { .. }]
+    )
+}
+
 impl Host {
     fn new() -> (Host, Link) {
         let (inbound_tx, inbound) = mpsc::channel();
@@ -166,6 +181,7 @@ impl Host {
             to_sense: Mutex::new(None),
             script: Mutex::new(VecDeque::new()),
             otherwise: Mutex::new(Answer::Ack),
+            approvals: Mutex::new(Answer::Ack),
             inbound: inbound_tx,
             responses: responses_tx,
         });
@@ -188,6 +204,11 @@ impl Host {
         *lock(&self.state.otherwise) = answer;
     }
 
+    /// How each answer to an approval is answered.
+    fn approvals(&self, answer: Answer) {
+        *lock(&self.state.approvals) = answer;
+    }
+
     /// The next `sense.inbound` the sense sent, with its request id.
     fn next_inbound(&self) -> (u64, InboundParams) {
         self.inbound
@@ -208,9 +229,25 @@ impl Host {
     /// Ouroboros's whole reply to the chat, which ends the running turn; returns once the
     /// sense has taken it.
     fn reply_to_chat(&self, key: &str, text: &str) {
+        self.push(key, text, None);
+    }
+
+    /// Asks the chat to approve something.
+    fn ask_approval(&self, key: &str) {
+        let card = json!({"title": "Approval needed", "body": "Run `deploy` on the demo app",
+            "actions": [
+                {"id": "approve", "label": "Approve", "style": "primary", "approval_digest": "d1"},
+                {"id": "deny", "label": "Deny", "style": "destructive", "approval_digest": "d1"}]});
+        self.push(key, "Approval needed (text copy)", Some(card));
+    }
+
+    fn push(&self, key: &str, text: &str, card: Option<Value>) {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
-        let params = json!({"nonce": NONCE, "seq": seq, "idempotency_key": key,
+        let mut params = json!({"nonce": NONCE, "seq": seq, "idempotency_key": key,
             "transport": "ahp", "conversation_id": PRIMARY_CHAT, "kind": "message", "text": text});
+        if let Some(card) = card {
+            params["composed_ui"] = card;
+        }
         self.state.send(&Frame::Request {
             id: seq,
             method: method::OUTBOUND.into(),
@@ -343,16 +380,23 @@ struct Rig {
 /// The sense, retrying a delivery for `delivery_timeout` (zero: one try), with the app
 /// connected and turn `t1` running.
 fn start(delivery_timeout: Duration) -> Rig {
+    let mut rig = open(delivery_timeout, None);
+    rig.app.dispatch(prompt("t1", "Write the release notes"));
+    assert_eq!(rig.host.next_inbound().1.idempotency_key, prompt_key("t1"));
+    rig
+}
+
+/// Like [`start`], with no turn running and the chats kept in `state_file`.
+fn open(delivery_timeout: Duration, state_file: Option<&Path>) -> Rig {
     let (host, link) = Host::new();
     let staging = tempfile::tempdir().unwrap();
     let mut cfg = AhpSenseConfig::new("ahp-token", "127.0.0.1:0".parse().unwrap());
     cfg.delivery_timeout = delivery_timeout;
     cfg.hub.staging_dir = Some(staging.path().to_path_buf());
+    cfg.hub.state_file = state_file.map(Path::to_path_buf);
     let sense = AhpSense::start(cfg, Arc::new(link), Arc::new(NullSink)).unwrap();
     assert!(sense.client().wait_connected(T));
-    let mut app = App::connect(&sense);
-    app.dispatch(prompt("t1", "Write the release notes"));
-    assert_eq!(host.next_inbound().1.idempotency_key, prompt_key("t1"));
+    let app = App::connect(&sense);
     Rig {
         sense,
         host,
@@ -368,6 +412,20 @@ fn prompt(turn: &str, text: &str) -> Value {
 
 fn steering(id: &str, message: Value) -> Value {
     json!({"type": "chat/pendingMessageSet", "kind": "steering", "id": id, "message": message})
+}
+
+fn queued(id: &str, text: &str) -> Value {
+    json!({"type": "chat/pendingMessageSet", "kind": "queued", "id": id, "message": words(text)})
+}
+
+/// Has the host ask for an approval in the running turn, and the app give it.
+fn approve(host: &Host, app: &mut App) {
+    host.ask_approval("card");
+    let ready = app.action("chat/toolCallReady");
+    app.dispatch(
+        json!({"type": "chat/toolCallConfirmed", "turnId": ready["turnId"],
+        "toolCallId": ready["toolCallId"], "approved": true, "selectedOptionId": "approve"}),
+    );
 }
 
 fn words(text: &str) -> Value {
@@ -747,4 +805,128 @@ fn host_backpressure_is_retried_with_the_same_key_until_the_host_takes_it() {
     assert_eq!(chat["activeTurn"]["id"], "t2");
     assert!(!types(&app.log).contains(&"chat/error"), "{:?}", app.log);
     sense.shutdown();
+}
+
+#[test]
+fn an_answer_that_waits_for_the_host_holds_up_nothing_else_and_says_so_once() {
+    let Rig {
+        sense,
+        host,
+        mut app,
+        ..
+    } = start(Duration::ZERO);
+
+    host.approvals(Answer::Refuse(code::RETRYABLE));
+    approve(&host, &mut app);
+    let notice = app.action("chat/responsePart");
+    let text = notice["part"]["content"].as_str().unwrap();
+    assert!(text.contains("has not reached Ouroboros yet"), "{text}");
+
+    app.dispatch(steering("s1", words(STEER)));
+    assert_eq!(removed(&app.until("chat/pendingMessageRemoved")), ["s1"]);
+
+    // The host refuses it a few times more before it takes it. Nothing is said again.
+    host.sent();
+    for _ in 0..2 {
+        assert!(is_approval(&host.next_inbound().1));
+    }
+    host.approvals(Answer::Ack);
+    let seen = app.until("chat/toolCallConfirmed");
+    assert!(!types(&seen).contains(&"chat/responsePart"), "{seen:?}");
+    sense.shutdown();
+}
+
+#[test]
+fn stopping_the_turn_takes_back_an_answer_the_host_does_not_have_yet() {
+    let Rig {
+        sense,
+        host,
+        mut app,
+        ..
+    } = start(T);
+
+    host.approvals(Answer::Refuse(code::RETRYABLE));
+    approve(&host, &mut app);
+    assert!(is_approval(&host.next_inbound().1));
+    app.dispatch(json!({"type": "chat/turnCancelled", "turnId": "t1", "duration": 0}));
+    app.dispatch(prompt("t2", "Something else"));
+    // The answer may have gone out again just before the stop, but not for as long as this.
+    assert!(
+        (0..20).any(|_| host.next_inbound().1.idempotency_key == prompt_key("t2")),
+        "the answer still goes out after the stop"
+    );
+
+    host.approvals(Answer::Ack);
+    std::thread::sleep(Duration::from_millis(600));
+    let late = host.sent();
+    assert!(late.is_empty(), "the answer was taken back: {late:?}");
+    sense.shutdown();
+}
+
+#[test]
+fn a_queued_message_still_reaches_the_host_when_an_earlier_reply_ends_its_turn() {
+    let Rig {
+        sense,
+        host,
+        mut app,
+        ..
+    } = start(T);
+
+    // The host is busy with q1 while a late reply ends the turn q1 had started.
+    host.script(&[Answer::Hold]);
+    app.dispatch(queued("q1", "and the changelog"));
+    host.reply_to_chat("r1", "Here are the release notes.");
+    let (held, _) = host.next_inbound();
+    host.reply_to_chat("r2", "One more thing about the notes.");
+    host.answer(held, Answer::Refuse(code::BACKPRESSURE));
+    assert_eq!(host.next_inbound().1.idempotency_key, pending_key("q1"));
+
+    // Refused for good instead, it shows as a turn that failed.
+    host.script(&[Answer::Hold]);
+    app.dispatch(queued("q2", "and the blog post"));
+    let (held, _) = host.next_inbound();
+    host.reply_to_chat("r3", "And another.");
+    host.answer(held, Answer::NotAccepted);
+    app.action("chat/error");
+    let chat = app.chat();
+    let last = chat["turns"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        (&last["state"], &last["message"]["text"]),
+        (&json!("error"), &json!("and the blog post"))
+    );
+    sense.shutdown();
+}
+
+#[test]
+fn a_queued_message_shown_as_failed_is_not_sent_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("ahp.json");
+    let mut rig = open(T, Some(&state));
+    rig.host.script(&[Answer::Refuse(code::TERMINAL)]);
+    rig.app.dispatch(queued("q1", "and the changelog"));
+    rig.app.action("chat/error");
+    rig.sense.shutdown();
+
+    let mut rig = open(T, Some(&state));
+    rig.app.dispatch(prompt("t2", "Thanks"));
+    assert_eq!(rig.host.next_inbound().1.idempotency_key, prompt_key("t2"));
+    rig.sense.shutdown();
+}
+
+#[test]
+fn after_a_restart_a_steering_message_follows_the_message_it_was_sent_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("ahp.json");
+    let mut rig = open(T, Some(&state));
+    rig.host.script(&[Answer::Hold]);
+    rig.app.dispatch(queued("q1", "Write the changelog"));
+    rig.host.next_inbound();
+    rig.app.dispatch(steering("s1", words(STEER)));
+    rig.sense.shutdown();
+
+    let rig = open(T, Some(&state));
+    assert_eq!(rig.host.next_inbound().1.idempotency_key, pending_key("q1"));
+    rig.host.reply_to_chat("r1", "Here is the changelog.");
+    assert_eq!(rig.host.next_inbound().1.idempotency_key, pending_key("s1"));
+    rig.sense.shutdown();
 }
