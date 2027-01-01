@@ -44,6 +44,10 @@ fn key(id: &str) -> String {
     format!("{CARD_REPORT_PREFIX}{:x}", Sha256::digest(id.as_bytes()))
 }
 
+fn binding(send: &str) -> String {
+    format!("imported-result:{send}")
+}
+
 pub(super) fn pending(daemon: &Daemon, arc: &ArcStore) -> Result<Vec<Pending>, String> {
     let imported = arc
         .migration_receipt("old-asks-on-cards")
@@ -140,6 +144,8 @@ impl Pending {
                 "This result may already be in the chat. Check it before reporting again.".into(),
             );
         }
+        arc.bind_send(&binding(&self.key), &self.key)
+            .map_err(|e| e.to_string())?;
         daemon.outbound_recorder("a finished request").send(
             host,
             &report.sense,
@@ -216,21 +222,7 @@ impl Report {
         }
         // A quoted ask can have been recorded in a different session. Require the
         // original inbound on this copy, including the sense that received it.
-        let original = arc.find_payload(
-            "SELECT json_object('count', count(*), 'sense', json_extract(payload, '$.sense_id'),
-                                'sender', json_extract(payload, '$.params.sender_external_id'),
-                                'meta', json_extract(payload, '$.params.transport_meta'))
-             FROM inbound_journal i WHERE transport = ?1
-             AND json_extract(payload, '$.params.transport') = ?1
-             AND json_extract(payload, '$.params.conversation_id') = ?2
-             AND received_at_ms = CAST(?3 AS INTEGER)
-             AND json_extract(payload, '$.params.transport_meta.relay') IS NULL
-             AND json_extract(payload, '$.params.thread_id') IS NULL
-             AND NOT EXISTS (SELECT 1 FROM control_flags
-                 WHERE name = 'turn-refused:' || i.idempotency_key AND value = 1)",
-            &[transport, chat, &at.to_string()],
-        )?;
-        let Some(original) = original.filter(|p| p["count"] == 1) else {
+        let Some(original) = Self::original(arc, transport, chat, at)? else {
             return Ok(None);
         };
         let (Some(sense), Some(sender)) = (original["sense"].as_str(), original["sender"].as_str())
@@ -300,6 +292,39 @@ impl Report {
         }))
     }
 
+    /// The journal entry that supplied the words, not the session that saved them.
+    fn original(
+        arc: &ArcStore,
+        transport: &str,
+        chat: &str,
+        at: u64,
+    ) -> ouro_arc::Result<Option<serde_json::Value>> {
+        let original = arc.find_payload(
+            "SELECT json_object('count', count(*), 'sense', json_extract(payload, '$.sense_id'),
+                                'sender', json_extract(payload, '$.params.sender_external_id'),
+                                'meta', json_extract(payload, '$.params.transport_meta'))
+             FROM inbound_journal i WHERE transport = ?1
+             AND json_extract(payload, '$.params.transport') = ?1
+             AND json_extract(payload, '$.params.conversation_id') = ?2
+             AND received_at_ms = CAST(?3 AS INTEGER)
+             AND json_extract(payload, '$.params.transport_meta.relay') IS NULL
+             AND (?4 = '1' OR json_extract(payload, '$.params.thread_id') IS NULL)
+             AND NOT EXISTS (SELECT 1 FROM control_flags
+                 WHERE name = 'turn-refused:' || i.idempotency_key AND value = 1)",
+            &[
+                transport,
+                chat,
+                &at.to_string(),
+                if ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&transport) {
+                    "1"
+                } else {
+                    "0"
+                },
+            ],
+        )?;
+        Ok(original.filter(|p| p["count"] == 1))
+    }
+
     /// A matching send under another key is a reason to check, never a receipt
     /// for this ask. Older versions could finish a job without naming its send.
     fn possibly_sent(&self, arc: &ArcStore) -> ouro_arc::Result<bool> {
@@ -310,18 +335,22 @@ impl Report {
              AND j.attempted_at_ms >= CAST(?1 AS INTEGER)
              AND json_extract(p.payload, '$.transport') = ?2
              AND json_extract(p.payload, '$.conversation_id') = ?3
-             AND json_extract(p.payload, '$.text') = ?4
-             AND substr(j.idempotency_key, 1, length(?5)) != ?5",
+             AND json_extract(p.payload, '$.text') = ?4",
             &[
                 &self.asked_at.to_string(),
                 &self.transport,
                 &self.chat,
                 &self.text,
-                CARD_REPORT_PREFIX,
             ],
         )?;
-        for key in prior.as_ref().and_then(|p| p.as_array()).into_iter().flatten() {
-            if !arc.send_never_left(key.as_str().unwrap_or_default())? {
+        let keys: Vec<String> = serde_json::from_value(prior.unwrap_or_default())?;
+        for key in keys {
+            // The Control API also accepts caller-chosen keys. Only an actual
+            // report binding distinguishes equal results for different asks.
+            if key != self.key && arc.bound_send(&binding(&key))?.as_ref() == Some(&key) {
+                continue;
+            }
+            if !arc.send_never_left(&key)? {
                 return Ok(true);
             }
         }
@@ -349,7 +378,10 @@ impl Report {
                 && p["thread_id"].is_null()
                 && p["in_reply_to"].is_null()
         });
-        if !sent || record.action != "sense.outbound" {
+        if !sent
+            || record.action != "sense.outbound"
+            || arc.bound_send(&binding(&self.key))?.as_ref() != Some(&self.key)
+        {
             return Ok(Delivery::Uncertain);
         }
         if record.status == SideEffectStatus::Cleared && arc.send_never_left(&self.key)? {
@@ -428,6 +460,29 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn an_inline_reply_belongs_only_to_a_transport_with_one_session_per_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for transport in ["imessage", "teams"] {
+            let payload = json!({"sense_id":transport,"params":{
+                "transport":transport,"conversation_id":"blue","thread_id":"inline",
+                "sender_external_id":"nora@example.org","transport_meta":{"is_group":false}
+            }});
+            arc.record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport,
+                    idempotency_key: transport,
+                    payload: &payload,
+                },
+                101,
+            )
+            .unwrap();
+            let found = Report::original(&arc, transport, "blue", 101).unwrap();
+            assert_eq!(found.is_some(), transport == "imessage");
+        }
+    }
+
     fn example() -> Report {
         Report {
             key: key("one"),
@@ -466,11 +521,20 @@ mod tests {
     }
 
     #[test]
+    fn a_caller_chosen_key_cannot_identify_a_different_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        attempt(&arc, "card-report:manual", "blue");
+        assert!(example().possibly_sent(&arc).unwrap());
+    }
+
+    #[test]
     fn restart_checks_the_payload_and_distinguishes_a_refusal_from_confirmation() {
         for refused in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let arc = ArcStore::open_bundle(dir.path()).unwrap();
             let report = example();
+            arc.bind_send(&binding(&report.key), &report.key).unwrap();
             attempt(&arc, &report.key, if refused { "blue" } else { "red" });
             if refused {
                 arc.record_failed_send(&report.key, Some(1), "refused", 102)
