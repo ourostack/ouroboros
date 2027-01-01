@@ -132,6 +132,26 @@ fn a_call_the_owner_made_since_is_not_their_own_chat() {
 }
 
 #[test]
+fn word_to_the_owner_is_not_sent_again_once_its_sense_is_paused() {
+    let rig = rig_with(failing_on_fail(), |c| c.outbound_retry_ms = vec![0, 0]);
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    let (store, sense) = (rig.store.clone(), Arc::downgrade(&rec));
+    *rec.during.lock().unwrap() = Some(Box::new(move || {
+        store.set_flag("paused:chat", true, 1).unwrap();
+        *sense.upgrade().unwrap().refusal.lock().unwrap() =
+            Some(RpcError::new(code::RETRYABLE, "busy"));
+    }));
+    client
+        .send_inbound(&group_message("g1", "please fail", None))
+        .unwrap();
+    wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, OWNER_CHAT).len(), 2, "sent once");
+    client.shutdown();
+}
+
+#[test]
 fn repeated_failures_in_the_same_group_tell_the_owner_once_and_flag_the_streak() {
     let rig = rig_with(failing_on_fail(), |_| {});
     let (client, rec) = connected(&rig);

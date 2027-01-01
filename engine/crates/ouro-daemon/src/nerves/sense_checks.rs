@@ -499,7 +499,14 @@ fn verdict(
             RepairActor::AgentRunnable,
         );
     }
-    let paused = live["paused"] == json!(true) || entry["paused"] == json!(true);
+    let all_paused = live["paused"] == json!(true);
+    let paused = all_paused || entry["paused"] == json!(true);
+    let resume = if all_paused {
+        "`ouro-v2 senses --resume`".to_string()
+    } else {
+        // That command ends only the whole agent's pause.
+        format!("the control action `set_sense_paused` with `senseId` `{id}` and `paused` false")
+    };
     let intake = &live["intake"];
     let running = oldest_turn(intake, Some(id), now_ms, redactor).unwrap_or_default();
     if activity.unconfirmed_sends > 0 {
@@ -614,7 +621,9 @@ fn verdict(
             if activity.latest_turn.as_deref() == Some("running") {
                 running_fix(read, progress)
             } else if paused {
-                "read the turn in the daemon's log and fix what stopped it. The pause holds a new try and a message the agent starts, so its answer comes once they write again, or after `ouro-v2 senses --resume`, which is for a person to decide".into()
+                format!(
+                    "read the turn in the daemon's log and fix what stopped it. The pause holds a new try and a message the agent starts, so its answer comes once they write again, or after the resume, which is for a person to decide: {resume}"
+                )
             } else {
                 MEND.into()
             },
@@ -634,13 +643,13 @@ fn verdict(
     }
     if paused {
         return red(
-            if id == "ahp" {
+            if id == "ahp" && all_paused {
                 "paused: the Copilot app's messages are refused until the resume".into()
             } else {
                 "paused: whoever writes is answered, and what the agent starts itself, such as check-ins and reminders, waits".into()
             },
             codes::SENSE_PAUSED,
-            "run `ouro-v2 senses --resume` when the pause should end".into(),
+            format!("when the pause should end, use {resume}"),
             RepairActor::HumanChoice,
         );
     }
@@ -2330,6 +2339,9 @@ mod tests {
             "2 mailbox reads failed (token [REDACTED:vault])"
         );
         assert!(!by("mail").says.contains("vault-secret-77"));
+        // Only its own pause is on, which the command that resumes the agent doesn't end.
+        let fix = &by("voice").problem.as_ref().unwrap().fix;
+        assert!(fix.contains("`senseId` `voice`"), "{fix}");
         assert_eq!(
             by("a2a").says,
             "sense-a2a reports needs_config and gives no reason"
