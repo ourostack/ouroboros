@@ -1173,6 +1173,7 @@ mod tests {
             whole: true,
             copies: None,
             hours: 3,
+            no_calls: None,
         };
         Desk::seen_by(&view, 0, shelf).unwrap()
     }

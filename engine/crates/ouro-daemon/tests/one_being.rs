@@ -97,6 +97,10 @@ fn inbound(d: &Daemon, id: &str, conv: &str, from: &str, chat_name: Option<&str>
 
 /// A delivered message, journaled as `send_message` journals it from `session`.
 fn delivered(d: &Daemon, key: &str, conv: &str, text: &str) {
+    delivered_on("imessage", d, key, conv, text);
+}
+
+pub fn delivered_on(transport: &str, d: &Daemon, key: &str, conv: &str, text: &str) {
     let arc = d.arc_store().unwrap();
     let now = d.clock().now_ms();
     arc.begin_side_effect_with_payload(
@@ -107,7 +111,7 @@ fn delivered(d: &Daemon, key: &str, conv: &str, text: &str) {
             supports_idempotency: true,
             can_reconcile: false,
         },
-        &json!({"transport": "imessage", "conversation_id": conv, "text": text, "kind": "message"}),
+        &json!({"transport": transport, "conversation_id": conv, "text": text, "kind": "message"}),
         None,
         now,
     )
@@ -117,7 +121,7 @@ fn delivered(d: &Daemon, key: &str, conv: &str, text: &str) {
     arc.record_receipt(key, &receipt, now).unwrap();
 }
 
-struct Recording(Mutex<Vec<ModelRequest>>);
+pub struct Recording(pub Mutex<Vec<ModelRequest>>);
 
 impl ModelExecutor for Recording {
     fn complete(
@@ -130,7 +134,7 @@ impl ModelExecutor for Recording {
     }
 }
 
-fn turn_context(req: &ModelRequest) -> String {
+pub fn turn_context(req: &ModelRequest) -> String {
     let block = req.messages.iter().rev().find_map(turn_context_of).unwrap();
     block.strip_suffix(TURN_CONTEXT_CLOSE).unwrap().to_string()
 }
@@ -657,7 +661,7 @@ fn a_sent_message_says_what_is_known_since() {
     heard("late", "chat-sam", json!({"sent_at": T1430}));
     let seen = board();
     let since = "; Sam has written since, maybe about something else; first, <1m ago: \"ok\"";
-    let newest = format!("\"M4\"{since}; 1 earlier: `peek_session ");
+    let newest = format!("\"M4\"{since}; 1 earlier\n");
     assert!(seen.contains(&newest) && !seen.contains("\"M3\""), "{seen}");
 
     // A group shows only an answer.
@@ -2852,7 +2856,8 @@ fn a_running_turn_sees_what_another_session_sent_before_its_next_step() {
 
     // It is a gist, and the news says what reads the whole of it.
     assert!(
-        !news.contains("joint text") && news.contains("`peek_session` reads"),
+        !news.contains("joint text")
+            && news.contains("`peek_session {\"session\":\"<id>\"}` reads"),
         "{news}"
     );
 
@@ -2897,9 +2902,13 @@ fn each_look_gives_a_chats_newest_and_says_where_the_ones_before_it_are() {
         first.contains("\"send 8\"") && !first.contains("\"send 7\""),
         "{first}"
     );
-    let earlier =
-        |n: usize| format!("; {n} earlier: `peek_session {{\"session\":\"imessage:{GROUP}\"}}`");
-    assert!(first.contains(&earlier(8)), "{first}");
+    let earlier = |n: usize| format!("; {n} earlier\n");
+    assert!(
+        first.contains(&earlier(8))
+            && first.contains(&format!("imessage:{GROUP}"))
+            && first.contains("`peek_session {\"session\":\"<id>\"}` reads"),
+        "{first}"
+    );
 
     delivered(&d, "notice:n:10", GROUP, "send 10");
     let long = format!("send 11 {}the end", "and more ".repeat(2_000));
@@ -2992,7 +3001,7 @@ fn only_a_turn_that_was_saved_whole_has_read_the_board() {
     let down = Down(Mutex::new(Vec::new()));
     d.run_turn(&req(Trust::Family), &down).unwrap_err();
     let both = |board: String| {
-        let told = board.contains("\"send 2 xxx") && board.contains("; 1 earlier: ");
+        let told = board.contains("\"send 2 xxx") && board.contains("; 1 earlier\n");
         assert!(told, "{board}");
     };
     both(turn_context(&down.0.lock().unwrap()[0]));

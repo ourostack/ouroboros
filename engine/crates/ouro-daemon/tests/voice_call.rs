@@ -38,6 +38,8 @@ fn write(root: &Path, rel: &str, text: &str) {
 
 /// The voice plugin's side: every call it was asked to place, and what it answers.
 struct Phone {
+    /// How many calls it is on.
+    live: AtomicUsize,
     asked: Mutex<Vec<Value>>,
     answer: Mutex<Result<Value, RpcError>>,
     /// What it answers instead when asked to hang up without a word.
@@ -53,9 +55,8 @@ struct Phone {
 }
 
 impl SenseHandler for Phone {
-    /// Somebody is always on the line.
     fn live(&self) -> usize {
-        1
+        self.live.load(Ordering::SeqCst)
     }
 
     fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
@@ -213,6 +214,7 @@ impl World {
         );
         write(&root, "psyche/SOUL.md", "Helpful, truthful, reversible.");
         let phone = Arc::new(Phone {
+            live: AtomicUsize::new(1),
             asked: Mutex::new(Vec::new()),
             answer: Mutex::new(Ok(json!({}))),
             wordless: Mutex::new(None),
@@ -498,6 +500,57 @@ fn the_status_says_how_many_calls_the_voice_sense_is_on() {
     assert_eq!(
         (&voice()["connected"], &voice()["enabled"]),
         (&json!(true), &json!(true))
+    );
+}
+
+#[test]
+fn the_board_counts_what_was_sent_in_calls_that_are_over() {
+    use crate::one_being::{Recording, delivered_on, turn_context};
+    let world = World::new(&[]);
+    let send = |key, call| delivered_on("voice_pstn", &world.daemon, key, call, "See you Friday.");
+    send("out:voice:1", "CA1");
+    send("out:voice:2", "CA1");
+    send("out:voice:3", "CA2");
+    // The board a session starts with once the voice says it is on `calls`.
+    let board = |calls: usize| {
+        world.phone.live.store(calls, Ordering::SeqCst);
+        let host = world.daemon.sense_host().unwrap();
+        let asked = std::time::Instant::now();
+        while host.health("voice").is_none_or(|h| h.live != calls) {
+            assert!(asked.elapsed() < WAIT);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let model = Recording(Mutex::default());
+        let mut req = TurnRequest::new(&format!("reader-{calls}"), "Morning!");
+        req.trust = Trust::Family;
+        world.daemon.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.lock().unwrap()[0])
+    };
+    let over = "phone calls that are over";
+    // Which of them still goes on isn't known, so each keeps its words.
+    let seen = board(1);
+    assert!(!seen.contains(over), "{seen}");
+    assert_eq!(seen.matches("See you Friday.").count(), 2, "{seen}");
+    let seen = board(0);
+    assert!(
+        seen.contains(&format!(
+            "- {over}: 2; messages sent in them: 3, the last <1m ago. "
+        )),
+        "{seen}"
+    );
+    assert!(seen.contains("voice_pstn:CA1") && seen.contains("voice_pstn:CA2"));
+    assert!(!seen.contains("See you Friday."), "{seen}");
+    // A call that sent something since the voice said so may still go on, and what this session
+    // has read already still counts.
+    send("out:voice:4", "CA4");
+    let seen = board(0);
+    assert!(
+        seen.contains("(voice_pstn:CA4): \"See you Friday.\""),
+        "{seen}"
+    );
+    assert!(
+        seen.contains(&format!("- {over}: 2; messages sent in them: 3, ")),
+        "{seen}"
     );
 }
 
