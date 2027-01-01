@@ -317,6 +317,37 @@ jobs:
             engine/target
           key: ${{ steps.cargo.outputs.cache-primary-key }}
 
+  # The lived-in gate usually ends minutes after this one. coverage.yml's early-prepass says what this does, and why it runs
+  # nothing from the repository.
+  early-sim-and-eval:
+    name: sim-and-eval failed early
+    needs: sim-and-eval
+    if: "!cancelled() && github.event_name == 'merge_group' && needs.sim-and-eval.result == 'failure'"
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 3
+    permissions:
+      checks: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: .
+    env:
+      CHECK: rust-v2-sim
+      FAILED: sim-and-eval
+    steps:
+      - name: Say that the required check failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.event.merge_group.head_sha }}
+        run: |
+          for pause in 2 5 0; do
+            timeout 30 gh api "repos/$GITHUB_REPOSITORY/check-runs" -f name="$CHECK" -f head_sha="$COMMIT" -f status=completed -f conclusion=failure \
+              -f "details_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              -f "output[title]=$FAILED failed" -f "output[summary]=Said before the other jobs of this build ended." --jq .html_url && exit 0
+            sleep "$pause"
+          done
+          exit 1
+
   # Summary gate for required branch/merge-queue status checks. It passes when `changes` reports no
   # watched paths changed, or when `sim-and-eval` and `lived-in` succeed. A pass is a skip, which
   # needs no machine. The name is plain text, because GitHub doesn't work out a skipped job's name.
@@ -327,7 +358,8 @@ jobs:
       always() && !(needs.changes.result == 'success' && (needs.changes.outputs.engine == 'false' ||
       (needs.changes.outputs.engine == 'true' && needs.sim-and-eval.result == 'success' &&
       needs.lived-in.result == 'success')))
-    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    # It only reports a failure, and this machine comes sooner than one in the queue's own line.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 3
     defaults:
       run:

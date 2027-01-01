@@ -27,10 +27,15 @@ describe("coverage workflow contract", () => {
         .split("\njobs:\n")[1]
         .split(/^(?=  [a-zA-Z_][\w-]*:\n)/m)
         .filter((job) => /^  \S+:\n/.test(job))
+        // `coverage` leaves the line only to report a failure.
+        .map((job) => job.replace("contains(needs.*.result, 'failure') && 'ubuntu-24.04-arm' || ", ""))
         .map((job) => ({ name: `${file} ${job.trim().split(":")[0]}`, job }))
     const everyJob = readdirSync(folder).filter((file) => file.endsWith(".yml")).flatMap(jobsIn)
     const queueAndMain = `runs-on: \${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}\n`
     const onlyOnPush = /^    if: github\.event_name == 'push'(?!.*\|\|)/m
+
+    // These take a machine only to report a failure, and this one comes sooner.
+    const reportsOnly = (job: string) => job.includes("runs-on: ubuntu-24.04-arm\n")
 
     const pullRequestsInTheLine = everyJob
       .filter(({ job }) => !onlyOnPush.test(job))
@@ -42,7 +47,12 @@ describe("coverage workflow contract", () => {
 
     const outsideTheLine = ["coverage.yml", "ax-xray.yml", "rust-v2-sim.yml", "v2-plugins.yml"]
       .flatMap(jobsIn)
+      .filter(({ job }) => !reportsOnly(job))
       .filter(({ job }) => !job.includes(onlyOnPush.test(job) ? "runs-on: ubuntu-26.04\n" : queueAndMain))
+    expect(["coverage.yml", "rust-v2-sim.yml"].flatMap(jobsIn).filter(({ job }) => reportsOnly(job)).map(({ name }) => name.split(" ")[1])).toEqual([
+      "early-prepass", "early-static-checks", "integration", "early-integration-hermetic", "early-integration-windows-friends",
+      "early-integration-eval-sandbox", "package-e2e", "early-sim-and-eval", "gate",
+    ])
     expect(outsideTheLine.map(({ name }) => name)).toEqual([
       "coverage.yml changes", // others wait for it, and ubuntu-24.04 comes sooner
       "coverage.yml integration-windows-friends", // needs Windows
@@ -149,6 +159,44 @@ describe("coverage workflow contract", () => {
       expect(runs(job, undefined, { changes: "failure", ...all("skipped") })).toBe(true)
       // It said so, and then didn't pass.
       for (const result of ["failure", "cancelled", "skipped"]) expect(runs(job, "false", { changes: result, ...all("skipped") })).toBe(true)
+    }
+  })
+
+  it("says in the queue that a required check failed before its other jobs end, and can say nothing else", () => {
+    const closing: Record<string, string> = { "rust-v2-sim": "gate" }
+    const early = ["coverage.yml", "rust-v2-sim.yml"].flatMap((file) => {
+      const workflow = readFileSync(join(process.cwd(), ".github", "workflows", file), "utf8")
+      expect(new Set(workflow.match(/conclusion=\S+/g))).toEqual(new Set(["conclusion=failure"]))
+      const body = (job: string): string => workflow.split(`\n  ${job}:\n`)[1].split(/\n {2}\S/)[0]
+      return [...workflow.matchAll(/^ {2}early-([\w-]+):$/gm)].map(([, lane]) => {
+        const job = body(`early-${lane}`)
+        const check = job.match(/^ {6}CHECK: (\S+)$/m)![1]
+        return { lane, job, check, needs: body(closing[check] ?? check).split("    needs:")[1].split("    if:")[0].match(/[\w-]{2,}/g) }
+      })
+    })
+
+    expect(early.map(({ lane, check }) => `${lane}: ${check}`)).toEqual([
+      "prepass: coverage",
+      "static-checks: coverage",
+      "integration-hermetic: integration",
+      "integration-windows-friends: integration",
+      "integration-eval-sandbox: integration",
+      "sim-and-eval: rust-v2-sim",
+    ])
+    for (const { lane, job, needs } of early) {
+      // It waits for that job alone, and the check itself fails for it too, so nothing takes the early word back.
+      expect(job).toContain(`\n    needs: ${lane}\n`)
+      expect(needs).toContain(lane)
+      const condition = job.match(/^ {4}if: "(.*)"$/m)![1].replace(/needs\.([\w-]+)/g, 'needs["$1"]')
+      const runs = (result: string, event = "merge_group"): boolean =>
+        runInNewContext(condition, { needs: { [lane]: { result } }, cancelled: () => false, github: { event_name: event } })
+      expect(runs("failure")).toBe(true)
+      expect(runs("failure", "pull_request")).toBe(false)
+      // A job that lost its machine may be run again and pass.
+      for (const result of ["success", "cancelled", "skipped"]) expect(runs(result)).toBe(false)
+      // Its token can write any check, so nothing that's being tested may run beside it.
+      expect(job.split("    permissions:\n")[1].split(/^ {4}\w/m)[0]).toBe("      checks: write\n")
+      expect(job.split("    steps:\n")[1].match(/^ {6}- .*/gm)).toEqual([expect.stringMatching(/^ {6}- ([&*]say-failed|name: Say that the required check failed)$/)])
     }
   })
 
