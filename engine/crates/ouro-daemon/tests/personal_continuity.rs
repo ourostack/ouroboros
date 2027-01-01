@@ -814,3 +814,88 @@ fn a_daemons_own_turn_has_its_inner_model_read() {
     let first = found["hits"][0]["snippet"].as_str().unwrap();
     assert!(first.contains("before ten"), "{found}");
 }
+
+#[test]
+fn look_up_and_its_reader_hide_the_three_documented_memory_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), Some("essential"));
+    let ordinary: Vec<_> = (0..40)
+        .map(|n| format!("lantern ordinary entry {n}"))
+        .collect();
+    write(
+        &h.root,
+        "desk/_record/diary/2026-11-02.md",
+        &ordinary.join("\n"),
+    );
+    let key = "Zq7".repeat(13) + "Z";
+    let literal = "zebra [...] quartz 77-kelp";
+    let id = format!("willow {} copper", "moss ".repeat(40));
+    write(
+        &h.root,
+        "desk/_record/notes/attic.md",
+        &format!(
+            "# Attic\naws_secret_access_key = \"\n{key} lantern essential-label\n\
+             lantern essential-literal {} {literal}\n",
+            "xxxx ".repeat(54),
+        ),
+    );
+    h.store
+        .put_record(
+            KIND_OBLIGATIONS,
+            &id,
+            &json!({"zz": "lantern essential-id inert-vaulttoy"}),
+        )
+        .unwrap();
+    let daemon = Daemon::open(&h.root)
+        .unwrap()
+        .with_clock(Arc::clone(&h.clock) as Arc<dyn Clock>);
+    for secret in [literal, &id, "inert-vaulttoy"] {
+        daemon.redactor().add_vault_value(secret);
+    }
+    let lanes = ouro_daemon::providers::LaneExecutorRegistry::new(Arc::new(SyntheticModel));
+    daemon.set_lane_executors(lanes.with_inner(Arc::clone(&model) as _));
+    let mut turn = TurnRequest::new(
+        "cli:memory-gaps",
+        r#"/tool look_up {"query":"lantern","also":["essential"],"limit":4}"#,
+    );
+    turn.trust = Trust::Own;
+    let report = daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    assert_eq!(report.status, "completed");
+    let (reply, is_err) = last_tool_result(&h.root, "cli_memory-gaps");
+    assert!(!is_err, "{reply}");
+    let found: Value = serde_json::from_str(&reply).unwrap();
+    let asked = model.asked.lock().unwrap();
+    assert_eq!(asked.len(), 1, "{found}");
+    for text in [&reply, &asked[0]] {
+        for piece in [
+            "Zq7",
+            "zebra",
+            "quartz",
+            "77-kelp",
+            "willow",
+            "moss",
+            "copper",
+            "inert-vaulttoy",
+        ] {
+            assert!(!text.contains(piece), "{piece}: {text}");
+        }
+        assert!(text.contains("[REDACTED:aws]"), "{text}");
+        assert!(text.contains("[REDACTED:vault]"), "{text}");
+        for record in ["essential-label", "essential-literal", "essential-id"] {
+            assert!(text.contains(record), "{record}: {text}");
+        }
+    }
+    assert_eq!(found["hit_count"], 4);
+    let hits = found["hits"].as_array().unwrap();
+    let record = hits
+        .iter()
+        .find(|hit| hit["kind"] == KIND_OBLIGATIONS)
+        .unwrap();
+    assert_eq!(record["id"], "[REDACTED:vault]");
+    assert!(
+        record["title"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED:vault]")
+    );
+}
