@@ -6049,23 +6049,30 @@ impl Daemon {
     pub(crate) fn resume_subagents(&self) -> Result<()> {
         let shared = self.ensure_state()?;
         let children = ChildRegistry::for_store(&shared.arc);
-        for left in children.take_over(u64::from(MAX_TURN_ATTEMPTS)) {
+        let most = u64::from(MAX_TURN_ATTEMPTS);
+        let now = self.clock.now_ms();
+        let over = |id: &str, why: &str| {
+            self.log_sink().emit(
+                TelemetryEvent::new("subagents", "subagent_not_resumed", Level::Warn, now)
+                    .attr("subagent_id", id)
+                    .attr("error", why),
+            );
+        };
+        for left in children.take_over(most, now, over) {
             let id = left.id.clone();
             if let Err(error) = self.resume_subagent(shared, left) {
-                let now = self.clock.now_ms();
-                self.sink.emit(
-                    TelemetryEvent::new("subagents", "subagent_not_resumed", Level::Warn, now)
-                        .attr("subagent_id", id.as_str())
-                        .attr("error", error.to_string()),
-                );
-                children.finish(&id, children.cannot_go_on(&id), now);
+                over(&id, &error.to_string());
+                children.finish(&id, children.cannot_go_on(&id), self.clock.now_ms());
             }
         }
         Ok(())
     }
 
     fn resume_subagent(&self, shared: &Arc<SharedState>, mut left: Left) -> Result<()> {
-        let steps: Steps = serde_json::from_value(left.steps.take()).map_err(ArcError::from)?;
+        // What is wrong with them would quote them, and this goes to the log.
+        let steps: Steps = serde_json::from_value(left.steps.take()).map_err(|_| {
+            DaemonError::ControlApi("this version can't read its saved steps".into())
+        })?;
         let mut req = TurnRequest::new(&left.session, &steps.spec.task);
         let mut lanes = [LaneName::Outward, LaneName::Inner].into_iter();
         let lane = lanes.find(|lane| lane.as_str() == steps.lane);

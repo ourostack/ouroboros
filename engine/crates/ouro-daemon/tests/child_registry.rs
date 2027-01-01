@@ -812,6 +812,11 @@ fn a_child_goes_on_after_its_daemon_died_and_does_nothing_twice() {
         usage["input_tokens"], 1,
         "only its report says what it used"
     );
+    let taken = &record(&daemon, &id)["taken_over"];
+    assert_eq!(
+        taken[0]["after_steps"], 2,
+        "its record still says so: {taken}"
+    );
     let store = daemon.arc_store().unwrap();
     assert!(store.list(STEPS).unwrap().is_empty(), "they go with it");
     assert!(store.list("subagent_ended_calls").unwrap().is_empty());
