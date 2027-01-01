@@ -742,15 +742,12 @@ impl ToolExecutor for ShellTools {
                         "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_SHELL_TIMEOUT_MS},
                         "background": {"type": "boolean", "description": "Returns a job_id at once; outlives a daemon restart."},
                         "repeatable": {"type": "boolean", "description": "Running it twice does no harm, so a new message won't stop it. Not for what a \"wait, don't\" should stop."},
-                        "wake_on": {"type": "string", "enum": ["exit", "line"], "description": "Run it in the background and wake you when it exits (`exit`) or prints a line matching `match` (`line`), expires or crashes. Waiting costs no turn: block until one thing happens (`until ping -c1 host; do sleep 60; done`), or watch with a script that prints only what needs your decision and keeps what it last saw in a file, since a reboot starts it again from the top."},
-                        "portable": {"type": "boolean", "description": "With wake_on, set true only if the command only reads a durable condition or history, can find changes since this watch was set when restarted from the top, and needs no files, directory or sign-in belonging to this machine. Give each event a stable, distinct matching line so replayed history is not new news. Another answer-capable, unpaused copy can then restart it after this copy has been silent for three minutes. Otherwise no command runs elsewhere: you wake once to decide. repeatable alone does not make a watch portable."},
+                        "wake_on": {"type": "string", "enum": ["exit", "line"], "description": "Run it in the background and wake you when it exits (`exit`) or prints a line matching `match` (`line`), expires or crashes. Waiting costs no turn: block until one thing happens (`until ping -c1 host; do sleep 60; done`), or watch with a script that prints only what needs your decision and keeps what it last saw in a file, since a reboot starts it again from the top. To gather a burst into one wake pass `debounce_seconds`; to wake another chat, `target_sense` and `target_conversation_id`. `tune_watch` changes a watch's settings."},
                         "match": {"type": "string", "description": "The regex, for `line`."},
                         "prompt": {"type": "string", "description": "What to do when woken. Name a card (`track/slug`) instead of copying its state, which goes stale."},
-                        "max_wakes": {"type": "integer", "minimum": 1, "description": "Default 1; then the job is stopped."},
-                        "debounce_seconds": {"type": "integer", "minimum": 0, "description": "Gather a burst into one wake."},
-                        "expires_in_minutes": {"type": "integer", "minimum": 1, "description": "Default 1440."},
-                        "target_sense": {"type": "string", "description": "Wake another chat."},
-                        "target_conversation_id": {"type": "string"}
+                        "max_wakes": {"type": "integer", "description": "Default 1; then the job is stopped."},
+                        "expires_in_minutes": {"type": "integer", "description": "Default 1440."},
+                        "portable": {"type": "boolean", "description": "Another of your machines restarts it from the top if this one goes quiet. Only for a command that just reads, needs nothing of this machine's, still finds what it missed, and prints each event as its own distinct line."}
                     }
                 }),
             )

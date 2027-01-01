@@ -1280,6 +1280,16 @@ fn batch_is_queued(
     }))
 }
 
+/// Whether the watch's wake is on its way to a turn, or a running turn has been shown it or will be.
+pub(super) fn wake_is_out(arc: &ArcStore, monitor: &JobMonitor, task: &ScheduledTask) -> bool {
+    let place = monitor.paused_from.as_ref();
+    let status = place.map_or(&task.status, |p| &p.status);
+    monitor.wake.is_some()
+        && (matches!(status.as_str(), "active" | "running")
+            || starter_still_runs(arc, monitor, task)
+            || shown_to_turn(arc, &wake_head(&task.id, monitor)))
+}
+
 /// Whether a turn in this bundle still runs and has been shown the wake that begins `head`.
 fn shown_to_turn(arc: &ArcStore, head: &str) -> bool {
     let db = turn_key(arc, "").0;
@@ -1729,6 +1739,7 @@ pub(crate) fn watch_look(
         portable: false,
         copy_epoch: 0,
         control_epoch: 0,
+        settings_epoch: 0,
         copy_seen: Vec::new(),
         copy_reason: None,
         start_again: false,

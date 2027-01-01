@@ -359,6 +359,9 @@ pub struct JobMonitor {
     /// Explicit pause/resume changes travel independently of the machine that owns the job.
     #[serde(default)]
     pub control_epoch: u64,
+    /// Changed settings travel the same way, apart from those, so neither undoes the other.
+    #[serde(default)]
+    pub settings_epoch: u64,
     /// Matching lines already represented by a wake, for replaying history on another copy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy_seen: Vec<String>,

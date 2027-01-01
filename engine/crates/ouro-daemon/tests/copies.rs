@@ -4801,6 +4801,98 @@ fn a_pause_not_yet_published_survives_takeover_and_return_until_explicit_resume(
 }
 
 #[test]
+fn a_setting_changed_on_a_cut_off_machine_survives_the_takeover() {
+    let (w, first, second) = watch_before_loss(true);
+    w.clock.advance(4 * MINUTE);
+    second.copies.beat();
+    w.clock.advance(2 * MINUTE);
+    second.copies.beat();
+    second.scheduler.tick();
+    let watch = |copy: &Copy| {
+        let rec = copy
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch");
+        rec.unwrap().unwrap().body
+    };
+    assert_eq!(watch(&second)["copy_epoch"], 1);
+    tool_on(
+        &first,
+        "tune_watch",
+        json!({"id": "orphan-watch", "max_wakes": 7, "portable": false,
+               "target_sense": "teams", "target_conversation_id": "19:abc"}),
+    )
+    .unwrap();
+    first.copies.beat();
+    w.clock.advance(30 * SECOND);
+    second.copies.beat();
+    first.copies.beat();
+    w.pass(MINUTE, &[&first, &second]);
+    for copy in [&first, &second] {
+        let kept = watch(copy);
+        assert_eq!(kept["copy_epoch"], 1);
+        assert_eq!(
+            (&kept["max_wakes"], &kept["portable"]),
+            (&json!(7), &json!(false))
+        );
+        let task = copy.store.get_scheduled_task("orphan-watch");
+        let task = task.unwrap().unwrap().body;
+        assert_eq!(task.target_conversation_id.as_deref(), Some("19:abc"));
+    }
+}
+
+#[test]
+fn a_setting_changed_on_one_machine_undoes_no_pause_or_wake_of_the_other() {
+    let (w, first, second) = watch_before_loss(true);
+    w.clock.advance(4 * MINUTE);
+    second.copies.beat();
+    w.clock.advance(2 * MINUTE);
+    second.copies.beat();
+    second.scheduler.tick();
+    let on = |copy: &Copy, mut input: Value| {
+        input["id"] = json!("orphan-watch");
+        tool_on(copy, "tune_watch", input).unwrap();
+    };
+    on(&second, json!({"max_wakes": 9}));
+    let rec = second
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+        .unwrap()
+        .unwrap();
+    let mut used = rec.body;
+    used["wakes"] = json!(5);
+    second
+        .store
+        .cas_update(
+            ouro_arc::KIND_JOB_MONITORS,
+            "orphan-watch",
+            rec.generation,
+            &used,
+        )
+        .unwrap();
+    on(&second, json!({"status": "paused"}));
+    on(&first, json!({"max_wakes": 4}));
+    on(&first, json!({"max_wakes": 3, "debounce_seconds": 20}));
+    first.copies.beat();
+    w.clock.advance(30 * SECOND);
+    second.copies.beat();
+    first.copies.beat();
+    w.pass(MINUTE, &[&first, &second]);
+    for copy in [&first, &second] {
+        let task = copy.store.get_scheduled_task("orphan-watch");
+        assert_eq!(task.unwrap().unwrap().body.status, "paused");
+        let kept = copy
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+            .unwrap()
+            .unwrap()
+            .body;
+        assert_eq!(kept["debounce_ms"], 20_000);
+        // It has used five, so its next is the soonest it can end.
+        assert_eq!((&kept["wakes"], &kept["max_wakes"]), (&json!(5), &json!(6)));
+    }
+}
+
+#[test]
 fn a_portable_standing_watch_replays_missed_history_without_repeating_an_answered_event() {
     let w = World::new();
     let condition = FictionalCondition::with_history(true);
