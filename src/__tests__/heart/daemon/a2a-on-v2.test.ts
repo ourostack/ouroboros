@@ -39,12 +39,55 @@ function a2a(card?: Record<string, unknown>) {
     if (gated.kind !== "pass") throw new Error(JSON.stringify(gated))
     return await runOuroCli(gated.args, deps)
   }
-  return { run, fetchImpl }
+  return { run, fetchImpl, deps }
 }
 
 const served = { name: "ada", did: "did:key:z1", url: "https://ada.example/", version: "2.0.0" }
 
 describe("ouro a2a card for an agent on ouro-v2", () => {
+  it.each([[], ["--json"], ["--base-url", "https://new.example", "--json"]])("refuses a mistyped agent before making or fetching a card: %j", async (flags) => {
+    const caller = a2a(served)
+    await expect(caller.run("card", "--agent", "ad", ...flags)).rejects.toMatchObject({
+      code: "no-agent",
+      message: "There is no agent named ad here. Agents here: ada.",
+    })
+    expect(caller.fetchImpl).not.toHaveBeenCalled()
+    expect(caller.deps.writeStdout).not.toHaveBeenCalled()
+    expect(fs.existsSync(path.join(dir, "AgentBundles", "ad.ouro"))).toBe(false)
+  })
+
+  it("refuses a name in an empty home, and explains how to add an agent", async () => {
+    fs.rmSync(path.join(dir, "AgentBundles"), { recursive: true })
+    const caller = a2a(served)
+    await expect(caller.run("card", "--agent", "ada")).rejects.toMatchObject({
+      code: "no-agent",
+      message: expect.stringContaining("Run `ouro` to hatch one or `ouro clone <remote>` to add an existing agent."),
+    })
+    expect(caller.fetchImpl).not.toHaveBeenCalled()
+    expect(caller.deps.writeStdout).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])("refuses a folder without an agent config, even with a v2 marker: %s", async (marked) => {
+    const missing = path.join(dir, "AgentBundles", "missing.ouro")
+    fs.mkdirSync(missing)
+    if (marked) fs.writeFileSync(path.join(missing, "bundle-meta.json"), JSON.stringify({ engine: "rust-v2" }))
+    const caller = a2a(served)
+    await expect(caller.run("card", "--agent", "missing")).rejects.toMatchObject({
+      code: "no-agent",
+      message: "There is no agent named missing here. Agents here: ada.",
+    })
+    expect(caller.fetchImpl).not.toHaveBeenCalled()
+    expect(caller.deps.writeStdout).not.toHaveBeenCalled()
+  })
+
+  it("still fetches a named disabled agent's card", async () => {
+    listens("127.0.0.1:18999")
+    const configPath = path.join(root, "agent.json")
+    const config = JSON.parse(fs.readFileSync(configPath, "utf-8"))
+    fs.writeFileSync(configPath, JSON.stringify({ ...config, enabled: false }))
+    expect(JSON.parse(await a2a(served).run("card", "--agent", "ada", "--json"))).toEqual(served)
+  })
+
   it("shows the card the agent serves, and who can open it", async () => {
     listens("127.0.0.1:18999")
     expect(await a2a(served).run("card", "--agent", "ada")).toBe("card: https://ada.example/.well-known/agent-card.json\ndid: did:key:z1\nGive the card's address to other agents.")
