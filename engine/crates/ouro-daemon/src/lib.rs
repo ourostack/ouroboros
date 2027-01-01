@@ -4758,7 +4758,7 @@ impl Daemon {
         }
         ouro_sandbox::note_foreground(commands, hands::tools::child_registry::owner());
         if let Err(error) = self.drop_approvals_of_earlier_boots(&arc) {
-            // Left alone, one is still withdrawn when its message is sent again.
+            // A row that can't be read keeps them all, but never keeps the engine from starting.
             let now = self.clock.now_ms();
             self.sink.emit(
                 TelemetryEvent::new("daemon", "approvals_not_looked_at", Level::Warn, now)
