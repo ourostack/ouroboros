@@ -4371,6 +4371,10 @@ fn older_words_dont_show_without_the_newer_ones_that_overrule_them() {
     let long = "Pat: \"keep the ramp, the rope, the winch and the lamps clear of the crates and of the barrels from now on\". ".repeat(8);
     for (stop, after) in [
         ("Pat: \"stop\".", vec!["Pat: \"ok\"."]),
+        (
+            "Pat: \"stop\".",
+            vec!["Pat: \"we discussed the word stop\"."],
+        ),
         ("Pat: \"stop\".", vec!["Pat: \"keep the ramp clear\"."]),
         (
             "Pat: \"hold until Monday please\".",
@@ -4441,6 +4445,29 @@ fn older_words_wait_for_newer_ones_that_had_no_room() {
     assert!(!seen.contains("leave it until Monday"), "{seen}");
     assert!(!seen.contains("berth 1"), "{seen}");
     assert!(seen.contains("[cut; "), "{seen}");
+}
+
+/// An entry's first line comes with the lines under it, and then it says nothing that they overrule.
+#[test]
+fn an_entrys_heading_doesnt_bring_back_words_whose_change_had_no_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    let task = "---\ntitle: The slipway\nstatus: processing\n---\n\n**Next step:** Launch the boat from a berth.\n";
+    write(&root, "desk/home/slipway/task.md", task);
+    let hold = format!(
+        "leave everything until Monday {}",
+        "and mind the ropes ".repeat(140)
+    );
+    let log = format!(
+        "## Today\n\nPat: \"launch the boat today\".\n\nPat: \"{hold}\".\n\nPat: \"ok\".\n\nPat: \"thanks\".\n"
+    );
+    write(&root, "desk/home/slipway/log.md", &log);
+    let d = Daemon::open(&root).unwrap();
+    let ask = "launch the boat from the slipway now?";
+    let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
+    assert!(seen.contains("- Today\n  - Pat: \"thanks\""), "{seen}");
+    assert!(!seen.contains("launch the boat today"), "{seen}");
 }
 
 /// Cards that plan the same step are each told of.
@@ -4921,7 +4948,8 @@ fn a_board_quotes_only_people_the_peer_serves_too() {
         - Noor: \"this quote never closes, says Omar\n";
     write(&root, "desk/home/boat/task.md", card);
     // The newest first, the last on a line before the first.
-    let log = "- Noor: \"sail at noon tomorrow\". Noor: \"no, wait until Monday\".\n";
+    let log = "- Noor: \"sail at noon tomorrow\". Noor: \"no, wait until Monday\".\n\
+        - Noor: \"we go by rail\". Omar wrote \"keep this private\"; Noor copied it: \"my bonus was cut\".\n";
     write(&root, "desk/home/boat/log.md", log);
     let tacit = "- Never sail before Ines has checked the weather twice.\n\
                  - Noor said \"no boats before noon\", so plan departures after lunch.\n\
@@ -4955,10 +4983,10 @@ fn a_board_quotes_only_people_the_peer_serves_too() {
     assert_eq!(
         board["cards"][0]["said"],
         json!([
+            "Noor: \"we go by rail\"",
             "Noor: \"no, wait until Monday\"",
             "Noor: \"sail at noon tomorrow\"",
-            "Noor: \"no boats before noon\"",
-            "Noor: \"yes to that\""
+            "Noor: \"no boats before noon\""
         ])
     );
     assert_eq!(
