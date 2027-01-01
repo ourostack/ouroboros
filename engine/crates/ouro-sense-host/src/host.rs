@@ -220,6 +220,8 @@ struct Job {
     ask_again: bool,
     /// Whether the agent didn't know its sender when it came in.
     unknown: bool,
+    /// What a turn that read news is told of it while it waits for a turn of its own.
+    overheard: Option<String>,
 }
 
 /// What the agent gets of one attachment.
@@ -603,6 +605,8 @@ struct Turn {
     /// ([`Host::turn_spoke`]).
     spoken_through: usize,
     notes: ouro_core::SteerNotes,
+    /// The keys of the waiting messages it was told of ([`Conv::overhear`]).
+    overheard: HashSet<String>,
     /// Whether it was refused what it read together, news among it (see [`Host::read_alone`]).
     mixed: bool,
     /// The message it opened with, without the rest of its quick burst (see [`Host::gather`]).
@@ -664,11 +668,18 @@ pub enum Told {
     },
 }
 
-/// A running turn's control handle and the guidance queued on it, oldest first. `None` is
-/// guidance a host caller sent rather than a journaled message.
+/// A running turn's control handle and the guidance queued on it, oldest first.
 struct Mailbox {
     token: CancelToken,
-    steers: Vec<Option<Job>>,
+    steers: Vec<Result<Job, NoJob>>,
+}
+
+/// Guidance that isn't a message the turn takes in.
+enum NoJob {
+    /// A host caller sent it.
+    Host,
+    /// It is about a message that stays in the queue.
+    Overheard,
 }
 
 /// What [`Conv::stop`] stopped.
@@ -718,6 +729,7 @@ impl Turn {
             stopped: false,
             held: false,
             notes: Default::default(),
+            overheard: HashSet::new(),
             mixed: false,
             opening: job.clone(),
             asked_in: None,
@@ -825,13 +837,13 @@ impl Mailbox {
             let pictures = job.read().filter_map(|file| file.picture.as_ref());
             let pictures = pictures.map(|(_, block)| block.clone()).collect();
             if job.is_news() {
-                self.token.steer_with(lines.join("\n"), pictures);
+                self.token.steer_news(lines.join("\n"), pictures);
             } else {
                 let sent_ms = job.params.sent_at;
                 self.token.steer_said(lines.join("\n"), pictures, sent_ms);
             }
         }
-        self.steers.push(Some(job));
+        self.steers.push(Ok(job));
     }
 }
 
@@ -958,7 +970,38 @@ impl Conv {
                 _ => self.queue.push_back(job),
             }
         }
+        self.overhear(ck);
         joined
+    }
+
+    /// Tells a turn with news in it what people wrote that waits for a turn of its own, each once:
+    /// it may change what the turn says of the news.
+    fn overhear(&mut self, ck: &str) {
+        let Turn {
+            mailbox: Some(mailbox),
+            opening,
+            absorbed,
+            overheard,
+            session_id,
+            ..
+        } = &mut self.turn
+        else {
+            return;
+        };
+        let steers = mailbox.steers.iter().flatten();
+        let mut read = std::iter::once(&*opening).chain(&*absorbed).chain(steers);
+        if !read.any(Job::is_news) {
+            return;
+        }
+        for job in &self.queue {
+            if let Some(words) = &job.overheard
+                && session_of(ck, &job.params) == *session_id
+                && overheard.insert(job.key.clone())
+            {
+                mailbox.token.steer_overheard(words);
+                mailbox.steers.push(Err(NoJob::Overheard));
+            }
+        }
     }
 
     /// Opens the mailbox for a turn whose model loop is about to run in `session_id`, and takes
@@ -973,7 +1016,7 @@ impl Conv {
             return 0;
         }
         let mut opened = std::iter::once(&self.turn.opening).chain(&self.turn.absorbed);
-        if opened.all(Job::is_news) {
+        if opened.any(Job::is_news) {
             token.opens_with_news();
         }
         self.turn.mailbox = Some(Mailbox {
@@ -1001,11 +1044,12 @@ impl Conv {
         self.turn.absorbed.extend(seen.into_iter().flatten());
         for steer in missed.into_iter().rev() {
             match steer {
-                Some(job) => {
+                Ok(job) => {
                     self.queue.push_front(job);
                     unseen.requeued += 1;
                 }
-                None => unseen.dropped += 1,
+                Err(NoJob::Host) => unseen.dropped += 1,
+                Err(NoJob::Overheard) => {}
             }
         }
         self.people_first();
@@ -2080,7 +2124,7 @@ impl Host {
                 let mailbox = conv.turn.open_mailbox()?;
                 let added = mailbox.token.steer_note(message, note_id, urgent);
                 if added {
-                    mailbox.steers.push(None);
+                    mailbox.steers.push(Err(NoJob::Host));
                 }
                 Some((conv.turn.session_id.clone(), added))
             })
@@ -2371,6 +2415,7 @@ impl Host {
                 came_from: None,
                 ask_again: false,
                 unknown: false,
+                overheard: None,
             });
         }
         Ok(())
@@ -2509,6 +2554,7 @@ impl Host {
             came_from: None,
             ask_again: false,
             unknown: false,
+            overheard: None,
         };
         // The turn can't end between this look and the hand-off: ending takes the same lock.
         let mut convs = lock(&self.inner.convs);
@@ -3751,6 +3797,7 @@ impl Host {
             came_from: None,
             ask_again: false,
             unknown,
+            overheard: None,
         });
         Ok(Some(seq))
     }
@@ -3771,6 +3818,7 @@ impl Host {
         if !lock(&self.inner.active_keys).insert(job.key.clone()) {
             return;
         }
+        job.overheard = self.overheard(&job);
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         let transport = job.params.transport.clone();
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
@@ -3816,6 +3864,37 @@ impl Host {
             return;
         };
         self.work(ck, job);
+    }
+
+    /// What a turn that read news is told of `job`, which waits for a turn of its own. `None` when
+    /// no person the agent listens to wrote it, or it has no words or files.
+    fn overheard(&self, job: &Job) -> Option<String> {
+        let p = &job.params;
+        if job.unknown || job.is_news() || job.is_handed() || owed::is_owed_replay(&job.key) {
+            return None;
+        }
+        let friends = &self.inner.friends;
+        let writer = friends.lookup_in_tenant(&p.transport, &p.sender_external_id, tenant_of(p));
+        if writer.as_ref().is_some_and(|f| f.revoked()) {
+            return None;
+        }
+        let words = p.content_blocks.iter().filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.clone()),
+            _ => None,
+        });
+        let words: Vec<_> = words
+            .chain(p.attachments.iter().map(attachment_label))
+            .collect();
+        let words = words.join("\n");
+        let name = writer.map(|f| f.name.trim().to_string());
+        let who = name.filter(|n| !n.is_empty());
+        let who = who.unwrap_or_else(|| "Somebody".into());
+        (!words.trim().is_empty()).then(|| {
+            format!(
+                "[{who} wrote this in the chat meanwhile. It is answered after this turn, so don't \
+                 answer it here, but let it change what you say and do now.]\n{words}"
+            )
+        })
     }
 
     /// Reads the files of a message that came behind a turn, then lets the turn take it in. No
@@ -9563,6 +9642,7 @@ impl Host {
             files: unread_files(&params),
             params,
             unknown: t.payload["unknown"] == true,
+            overheard: None,
             burst: None,
             at: Instant::now(),
             bound_approval,
@@ -10620,6 +10700,7 @@ mod card_tests {
             came_from: None,
             ask_again: false,
             unknown: false,
+            overheard: None,
         };
         let mut conv = Conv::new(&job("m1"), "chat-dm:c1", 0);
         conv.queue.push_back(job("m2"));

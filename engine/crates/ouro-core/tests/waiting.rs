@@ -9,7 +9,7 @@ use ouro_core::policy::*;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::*;
 use ouro_core::turn::*;
-use ouro_core::waiting::{NOT_SENT, SIZE, Wait, Waiting};
+use ouro_core::waiting::{NOT_SENT, OVERTAKEN, SIZE, Wait, Waiting};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -551,15 +551,65 @@ fn a_rest_ends_the_turn_at_once_when_its_words_are_not_lost() {
 fn an_answer_to_news_waits_for_what_a_person_wrote_meanwhile() {
     for streaming in [false, true] {
         for before in [says("Shall I book it?"), calls("Booking.", &[shell("s1")])] {
-            // The second message comes once a person's words were read, so it delays nothing.
-            let steps = vec![(10, before), (20, says("Not booking it."))];
+            // The first answer to their words is overtaken too: they wrote again.
+            let steps = vec![
+                (10, before),
+                (20, says("Not booking it.")),
+                (30, says("Nor the other.")),
+            ];
             let (history, ran, shown) = run_opened(true, None, streaming, steps, &[5, 15]);
             assert!(ran.is_empty(), "{ran:?}");
             let said: Vec<_> = history.iter().map(Message::text).collect();
-            assert_eq!(said, ["goand this", "Not booking it."]);
-            assert_eq!(shown, if streaming { "Not booking it." } else { "" });
+            assert_eq!(said, ["goand thisand this", "Nor the other."]);
+            assert_eq!(shown, if streaming { "Nor the other." } else { "" });
         }
     }
     let (history, ..) = run_opened(false, None, false, vec![(10, says("Yes."))], &[5]);
     assert_eq!(history.last().unwrap().text(), "Yes.");
+}
+
+fn cut(text: &str) -> Vec<ModelEvent> {
+    let mut events = says(text);
+    events.pop();
+    events.push(ModelEvent::Stop(StopReason::MaxTokens));
+    events
+}
+
+/// The output limit cuts an answer about news: nothing of it shows until it is whole, and none of
+/// it does when somebody writes meanwhile.
+#[test]
+fn a_cut_answer_to_news_shows_whole_or_not_at_all() {
+    let steps = || vec![(10, cut("Booking it ")), (20, says("at nine."))];
+    let (history, _, shown) = run_opened(true, None, true, steps(), &[]);
+    assert_eq!(shown, "Booking it at nine.");
+    assert_eq!(history.last().unwrap().text(), "at nine.");
+
+    // The rest of it may be nothing but a rest.
+    let rest = calls("", &[("r1", "rest", json!({"reason": "done"}))]);
+    let (_, _, shown) = run_opened(
+        true,
+        None,
+        true,
+        vec![(10, cut("Booked.")), (20, rest)],
+        &[],
+    );
+    assert_eq!(shown, format!("Booked.{}", ouro_core::turn::STEP_END));
+
+    let mut wrote_call = says("");
+    wrote_call.pop();
+    wrote_call.push(ModelEvent::Stop(StopReason::WroteCall));
+    let mut asked_again = steps();
+    asked_again.insert(1, (15, wrote_call));
+    let (_, _, shown) = run_opened(true, None, true, asked_again, &[]);
+    assert_eq!(shown, "Booking it at nine.");
+
+    let steps = [steps(), vec![(30, says("Not booking it."))]].concat();
+    for streaming in [false, true] {
+        let (history, _, shown) = run_opened(true, None, streaming, steps.clone(), &[15]);
+        assert_eq!(shown, if streaming { "Not booking it." } else { "" });
+        let said: Vec<_> = history.iter().map(Message::text).collect();
+        let unsent = format!("{OVERTAKEN}and this");
+        assert_eq!(said, ["go", "Booking it ", &unsent, "Not booking it."]);
+        assert_eq!(finished_reply(&history).unwrap(), "Not booking it.");
+    }
 }

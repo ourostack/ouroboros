@@ -281,10 +281,21 @@ mod tool_path_tests {
     }
 }
 
+/// Whose words a piece of guidance is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Voice {
+    /// Somebody writing in the chat.
+    Person,
+    /// Another of the agent's sessions, for the chat.
+    News,
+    Harness,
+}
+
 /// One piece of guidance for a running turn.
 #[derive(Debug)]
 struct Guidance {
     text: String,
+    from: Voice,
     note_id: Option<String>,
     /// The pictures that go with the words.
     pictures: Vec<ContentBlock>,
@@ -300,8 +311,8 @@ struct Guidance {
 struct Steering {
     queued: Vec<Guidance>,
     read: Vec<String>,
-    /// Whether the turn has read only what another session brought, and no person's words yet.
-    only_news: bool,
+    /// Whether the turn has read anything another session brought.
+    read_news: bool,
 }
 
 impl Steering {
@@ -314,7 +325,7 @@ impl Steering {
     }
 
     fn take(&mut self, count: usize) -> impl Iterator<Item = (String, Vec<ContentBlock>)> + '_ {
-        self.only_news &= self.queued[..count].iter().all(|g| g.sent_ms.is_none());
+        self.read_news |= self.queued[..count].iter().any(|g| g.from == Voice::News);
         let read = &mut self.read;
         self.queued.drain(..count).filter_map(move |piece| {
             if let Some(id) = piece.note_id {
@@ -1032,35 +1043,54 @@ impl CancelToken {
 
     /// [`Self::steer`], with the pictures the words describe.
     pub fn steer_with(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
-        self.queue(text.into(), pictures, true, None, None);
+        self.queue(Voice::Harness, text.into(), pictures, true, None, None);
+    }
+
+    /// [`Self::steer_with`], for what another of the agent's sessions brought.
+    pub fn steer_news(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
+        self.queue(Voice::News, text.into(), pictures, true, None, None);
+    }
+
+    /// [`Self::steer`], for what somebody wrote in the chat that gets a turn of its own.
+    pub fn steer_overheard(&self, text: impl Into<String>) {
+        self.queue(Voice::Person, text.into(), Vec::new(), true, None, None);
     }
 
     /// [`Self::steer_with`], for a message the person the turn answers sent at `sent_ms`.
     pub fn steer_said(&self, text: impl Into<String>, pictures: Vec<ContentBlock>, sent_ms: u64) {
-        self.queue(text.into(), pictures, true, None, Some(sent_ms));
+        self.queue(
+            Voice::Person,
+            text.into(),
+            pictures,
+            true,
+            None,
+            Some(sent_ms),
+        );
     }
 
-    /// Says that the turn opened with only what another of the agent's sessions brought.
+    /// Says that the turn opened with something another of the agent's sessions brought.
     pub fn opens_with_news(&self) {
-        self.steering().only_news = true;
+        self.steering().read_news = true;
     }
 
-    /// Whether what the turn is about to say answers only news.
-    pub(crate) fn only_news(&self) -> bool {
-        self.steering().only_news
+    /// Whether the turn has read anything another of the agent's sessions brought.
+    pub(crate) fn read_news(&self) -> bool {
+        self.steering().read_news
     }
 
-    /// Whether a person's words wait in a turn that has read only news: they may change what it
-    /// is about to say or do.
-    pub(crate) fn person_before_news(&self) -> bool {
+    /// Whether somebody's words are among the first `count` that wait in a turn that has read
+    /// news: they may change what it is about to say or do.
+    pub(crate) fn person_before_news(&self, count: usize) -> bool {
         let steering = self.steering();
-        steering.only_news && steering.queued.iter().any(|g| g.sent_ms.is_some())
+        let mut queued = steering.queued.iter().take(count);
+        steering.read_news && queued.any(|g| g.from == Voice::Person)
     }
 
     /// Queues a note, which skips the calls that haven't started only when `urgent`. False when
     /// the pending-file reader or another push already took this ID.
     pub fn steer_note(&self, text: &str, id: Option<&str>, urgent: bool) -> bool {
-        self.queue(text.into(), Vec::new(), urgent, id.map(str::to_owned), None)
+        let id = id.map(str::to_owned);
+        self.queue(Voice::Harness, text.into(), Vec::new(), urgent, id, None)
     }
 
     /// An urgent [`Self::steer_note`] that also skips messages and other writes, for news that
@@ -1068,6 +1098,7 @@ impl CancelToken {
     pub fn steer_warning(&self, text: &str, id: &str) -> bool {
         self.push(Guidance {
             text: text.into(),
+            from: Voice::Harness,
             note_id: Some(id.into()),
             pictures: Vec::new(),
             sent_ms: None,
@@ -1078,11 +1109,12 @@ impl CancelToken {
 
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
     pub fn note(&self, text: impl Into<String>) {
-        self.queue(text.into(), Vec::new(), false, None, None);
+        self.queue(Voice::Harness, text.into(), Vec::new(), false, None, None);
     }
 
     fn queue(
         &self,
+        from: Voice,
         text: String,
         pictures: Vec<ContentBlock>,
         urgent: bool,
@@ -1091,6 +1123,7 @@ impl CancelToken {
     ) -> bool {
         self.push(Guidance {
             text,
+            from,
             note_id,
             pictures,
             sent_ms,
