@@ -1185,7 +1185,13 @@ mod sends {
         }
     }
 
-    fn context(c: &Copy, session: &str, friend: &str, trust: Trust, group: bool) -> String {
+    pub(super) fn context(
+        c: &Copy,
+        session: &str,
+        friend: &str,
+        trust: Trust,
+        group: bool,
+    ) -> String {
         view(c, session, friend, trust, group, "what is still owed?")
     }
 
@@ -1216,7 +1222,7 @@ mod sends {
         shown.0.into_inner().unwrap()
     }
 
-    fn exchange(w: &World, a: &Copy, b: &Copy) {
+    pub(super) fn exchange(w: &World, a: &Copy, b: &Copy) {
         for _ in 0..2 {
             w.clock.advance(30 * SECOND);
             a.copies.beat();
@@ -1226,7 +1232,7 @@ mod sends {
 
     /// Lets `there` make calls until `send`, which asks it for one, has an end. The clock stands
     /// still, or a copy that is slow to leave its request would have given up before anyone saw it.
-    fn until_answered<T>(w: &World, there: &Copy, send: ScopedJoinHandle<'_, T>) -> T {
+    pub(super) fn until_answered<T>(w: &World, there: &Copy, send: ScopedJoinHandle<'_, T>) -> T {
         let ended = crate::patience::eventually(|| {
             there.copies.make_calls();
             send.is_finished()
@@ -1241,7 +1247,7 @@ mod sends {
 
     /// Who heard from the agent, in the order they did.
     #[derive(Default)]
-    struct Heard(Mutex<Vec<String>>);
+    pub(super) struct Heard(Mutex<Vec<String>>);
 
     impl SenseHandler for Heard {
         fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
@@ -1255,7 +1261,7 @@ mod sends {
     }
 
     /// Two copies that hear each other, each with the guests' chats.
-    fn guests(w: World) -> (World, Copy, Copy, Arc<Heard>, Vec<SenseClient>) {
+    pub(super) fn guests(w: World) -> (World, Copy, Copy, Arc<Heard>, Vec<SenseClient>) {
         let (a, b) = (w.start("mini"), w.start("studio"));
         let heard = Arc::new(Heard::default());
         let senses = [&a, &b].map(|c| w.connect(c, Capabilities::default(), heard.clone()));
@@ -1264,7 +1270,12 @@ mod sends {
     }
 
     /// What `send_message` answered when a turn in `session` sent `text` to the guest chat `to`.
-    fn send_from(c: &Copy, session: &str, to: &str, text: &str) -> Result<Value, String> {
+    pub(super) fn send_from(
+        c: &Copy,
+        session: &str,
+        to: &str,
+        text: &str,
+    ) -> Result<Value, String> {
         let input = json!({"sense": "teams", "conversation_id": to, "text": text});
         send_input(c, session, &input)
     }
@@ -2190,6 +2201,260 @@ fn time_in_which_a_peers_doctor_could_not_be_read_is_not_green() {
     }
     look(Ok(vec![down]));
     assert_eq!(a.asked("mail: down"), 1);
+}
+
+/// What a turn on one machine is told of the agent's work on the other.
+mod other_machines {
+    use super::sends::{Heard, context, exchange, guests, send_from, until_answered};
+    use super::*;
+
+    const MENU: &str = "write the autumn menu";
+    const HOURS: &str = "The shop shuts at five";
+
+    /// `mini` is writing a menu and has told a guest when the shop shuts. The answer hangs until
+    /// the flag is set to `false`.
+    fn at_work() -> (
+        World,
+        Copy,
+        Copy,
+        Arc<Heard>,
+        Vec<SenseClient>,
+        Arc<AtomicBool>,
+    ) {
+        let (w, a, b, heard, senses) = guests(World::new());
+        let hangs = w.hang_next();
+        let menu = InboundParams {
+            content_blocks: vec![ContentBlock::Text { text: MENU.into() }],
+            ..w.in_teams()
+        };
+        assert!(senses[0].send_inbound(&menu).unwrap().accepted);
+        assert!(crate::patience::eventually(|| !a
+            .model
+            .asked
+            .lock()
+            .unwrap()
+            .is_empty()));
+        send_from(&a, "imessage:requester", "guest-01", HOURS).unwrap();
+        exchange(&w, &a, &b);
+        (w, a, b, heard, senses, hangs)
+    }
+
+    fn family(c: &Copy, session: &str) -> String {
+        context(c, session, "other", Trust::Family, false)
+    }
+
+    #[test]
+    fn a_turn_sees_what_the_other_machine_is_doing_and_said() {
+        let (w, a, b, _heard, _senses, hangs) = at_work();
+        let seen = family(&b, "imessage:nora");
+        assert!(
+            seen.contains("- on mini, in flight 1m, heard <1m ago:"),
+            "{seen}"
+        );
+        assert!(seen.contains(MENU), "{seen}");
+        assert!(seen.contains("- on mini, sent 1m ago to teams"), "{seen}");
+        assert!(seen.contains(HOURS), "{seen}");
+        assert!(!seen.contains("is quiet"), "{seen}");
+        // The chat it was sent to has no other way to know: its history here doesn't hold it.
+        assert!(family(&b, "teams:guest-01").contains(HOURS));
+
+        hangs.store(false, SeqCst);
+        assert!(a.host.wait_idle(Duration::from_secs(30)));
+        exchange(&w, &a, &b);
+        let later = family(&b, "imessage:sam");
+        assert!(!later.contains("in flight"), "{later}");
+        assert!(later.contains(HOURS), "{later}");
+    }
+
+    #[test]
+    fn a_quiet_machine_is_shown_as_quiet_with_its_age() {
+        let (w, a, b, _heard, _senses, hangs) = at_work();
+        w.clock.advance(10 * MINUTE);
+        let seen = family(&b, "imessage:nora");
+        assert!(
+            seen.contains("mini, another machine you run on, is quiet: last heard 10m ago"),
+            "{seen}"
+        );
+        assert!(!seen.contains("in flight"), "{seen}");
+        assert!(seen.contains("- on mini 10m ago, maybe not now:"), "{seen}");
+        // What it told people it told them, whatever became of it since.
+        assert!(seen.contains(HOURS), "{seen}");
+
+        hangs.store(false, SeqCst);
+        assert!(a.host.wait_idle(Duration::from_secs(30)));
+        exchange(&w, &a, &b);
+        assert!(!family(&b, "imessage:sam").contains("is quiet"));
+    }
+
+    /// `down` leaves the last note when a signal ended the daemon, and has only the disk to go by.
+    #[test]
+    fn what_a_machine_said_outlives_a_daemon_that_a_signal_ended() {
+        let (w, a, b, _heard, _senses) = guests(World::with_remote());
+        send_from(&a, "imessage:requester", "guest-01", HOURS).unwrap();
+        exchange(&w, &a, &b);
+        w.clock.advance(SECOND);
+        let place = w.place("mini", "mini", "host-mini");
+        let said = say_stopped_from(place, a.store.clone(), w.clock.clone(), &|| true);
+        assert_eq!(said, Ok(true));
+        b.copies.beat();
+        let seen = family(&b, "imessage:nora");
+        assert!(
+            seen.contains("mini, another machine you run on, stopped"),
+            "{seen}"
+        );
+        assert!(seen.contains(HOURS), "{seen}");
+    }
+
+    #[test]
+    fn news_from_the_other_machine_arrives_between_steps() {
+        /// Has `mini` tell a guest something while `studio`'s first model call is under way.
+        struct Meanwhile<'a> {
+            meanwhile: &'a (dyn Fn() + Sync),
+            steps: Mutex<Vec<String>>,
+        }
+        impl ModelExecutor for Meanwhile<'_> {
+            fn complete(
+                &self,
+                request: &ModelRequest,
+                cancel: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                let mut steps = self.steps.lock().unwrap();
+                if steps.is_empty() {
+                    (self.meanwhile)();
+                }
+                steps.push(format!("{:?}", request.messages.last()));
+                SyntheticModel.complete(request, cancel)
+            }
+        }
+        let (w, a, b, _heard, _senses) = guests(World::new());
+        let mut req = TurnRequest::new("imessage:nora", "/tool list_scheduled_tasks {}");
+        req.trust = Trust::Family;
+        req.friend_id = Some("other".into());
+        let clock = Arc::clone(&w.clock);
+        let send = || {
+            send_from(&a, "imessage:requester", "guest-01", HOURS).unwrap();
+            for copy in [&a, &b, &a, &b] {
+                clock.advance(15 * SECOND);
+                copy.copies.beat();
+            }
+        };
+        let model = Meanwhile {
+            meanwhile: &send,
+            steps: Mutex::default(),
+        };
+        b.daemon.run_turn(&req, &model).unwrap();
+        let steps = model.steps.into_inner().unwrap();
+        assert!(steps.len() > 1, "{steps:?}");
+        assert!(!steps[0].contains(HOURS), "{steps:?}");
+        let news = &steps[1];
+        assert!(news.contains(ouro_mind::now::NEWS_PREFIX), "{news}");
+        assert!(news.contains("- on mini, sent"), "{news}");
+        assert!(news.contains(HOURS), "{news}");
+        // Once is enough: the next turn there has read it, and sees only the chat's last send.
+        let next = family(&b, "imessage:nora");
+        assert_eq!(
+            next.matches("Your other sessions did this since").count(),
+            1,
+            "{next}"
+        );
+    }
+
+    #[test]
+    fn a_guest_sees_none_of_it() {
+        let (w, _a, b, _heard, _senses, hangs) = at_work();
+        for quiet in [0, 10 * MINUTE] {
+            w.clock.advance(quiet);
+            for (trust, group) in [
+                (Trust::Acquaintance, false),
+                (Trust::Friend, false),
+                (Trust::Family, true),
+            ] {
+                let session = format!("teams:{trust:?}-{group}-{quiet}");
+                let seen = context(&b, &session, "other", trust, group);
+                for private in [MENU, HOURS, "on mini", "is quiet"] {
+                    assert!(!seen.contains(private), "{trust:?} {group}: {seen}");
+                }
+            }
+        }
+        hangs.store(false, SeqCst);
+    }
+
+    #[test]
+    fn one_machine_alone_is_told_of_no_other() {
+        let w = World::new();
+        let a = w.start("mini");
+        a.copies.beat();
+        let before = family(&a, "imessage:nora");
+        w.clock.advance(10 * MINUTE);
+        a.copies.beat();
+        for seen in [before, family(&a, "imessage:sam")] {
+            for other in ["another machine you run on", "- on mini"] {
+                assert!(!seen.contains(other), "{seen}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rest_there_is_counted_and_its_chat_can_be_read() {
+        let (w, a, b, _heard, _senses) = guests(World::new());
+        for reason in ["Pat has it", "nothing new"] {
+            let rest = format!("/tool rest {}", json!({"reason": reason}));
+            let mut req = TurnRequest::new("imessage:quiet", &rest);
+            req.trust = Trust::Family;
+            a.daemon.run_turn(&req, &SyntheticModel).unwrap();
+            w.clock.advance(SECOND);
+        }
+        exchange(&w, &a, &b);
+        let seen = family(&b, "imessage:nora");
+        let line = "- on mini, sessions that rested since you last looked: 1, the last ";
+        assert!(seen.contains(line), "{seen}");
+        assert!(!seen.contains("nothing new"), "{seen}");
+        // The same session has read it by its next turn.
+        let next = family(&b, "imessage:nora");
+        assert_eq!(next.matches(line).count(), 1, "{next}");
+    }
+
+    /// What handed-off work came to, for one: it goes out in a turn that no message opened.
+    #[test]
+    fn a_chat_is_told_what_it_was_sent_there_that_it_is_not_quoted() {
+        let w = World::new();
+        for machine in ["mini", "studio"] {
+            let asker = w.root(machine).join("friends/asker.json");
+            let friend = std::fs::read_to_string(&asker).unwrap();
+            std::fs::write(&asker, friend.replace("acquaintance", "family")).unwrap();
+        }
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+        let chat = json!({"conversation_type": "personal"});
+        next_in_chat(&w, &a, &here, "when do we shut?", chat.clone());
+        send_from(&a, "teams:a:chat", "a:chat", HOURS).unwrap();
+        exchange(&w, &a, &b);
+        let asked = next_in_chat(&w, &b, &there, "what did you say?", chat);
+        assert!(
+            asked.contains("Earlier in this chat on another copy"),
+            "{asked}"
+        );
+        assert!(asked.contains("- on mini, sent"), "{asked}");
+        assert_eq!(asked.matches(HOURS).count(), 1, "{asked}");
+    }
+
+    #[test]
+    fn what_a_session_had_another_machine_send_is_news_to_the_others_alone() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let _guests = w.connect(&b, Capabilities::default(), Arc::new(Heard::default()));
+        exchange(&w, &a, &b);
+        std::thread::scope(|s| {
+            let send = s.spawn(|| send_from(&a, "imessage:requester", "guest-01", HOURS));
+            until_answered(&w, &b, send).unwrap();
+        });
+        exchange(&w, &a, &b);
+        let told = "- on studio, sent";
+        let seen = family(&a, "imessage:nora");
+        assert!(seen.contains(told) && seen.contains(HOURS), "{seen}");
+        let own = family(&a, "imessage:requester");
+        assert!(!own.contains(told), "{own}");
+    }
 }
 
 #[test]
@@ -12492,7 +12757,7 @@ mod reading {
         assert_eq!(left_of_calls(&w), "");
         // Where Teams is, the same read asks no one.
         let here = tool_on(&first, "peek_session", json!({"session": "teams:a:chat"})).unwrap();
-        assert!(here.get("on").is_none(), "{here}");
+        assert_eq!(here["on"], "mini", "{here}");
         // One of every session says what it leaves out.
         let all = tool_on(&second, "peek_session", json!({})).unwrap();
         let covers = all["covers"].as_str().unwrap();
@@ -12615,6 +12880,42 @@ mod reading {
     }
 
     #[test]
+    fn a_chat_both_machines_are_in_is_read_on_the_one_that_is_named() {
+        let w = World::new();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let up = [&first, &second];
+        let heard = Arc::new(super::sends::Heard::default());
+        let _senses = up.map(|c| w.connect(c, Capabilities::default(), heard.clone()));
+        let chat = "teams:a:chat";
+        works_in(&first, chat, "told on the mini");
+        works_in(&first, "teams:b:chat", "only on the mini");
+        works_in(&second, chat, "told on the studio");
+        w.pass(2 * MINUTE, &up);
+        let read = |session: &str, on: &str| {
+            let input = json!({"session": session, "on": on});
+            until_sent(&w, &up, peek(&second, input)).unwrap()
+        };
+        for (session, on, says) in [
+            (chat, "mini", "told on the mini"),
+            (chat, "studio", "told on the studio"),
+            ("teams:b:chat", "mini", "only on the mini"),
+        ] {
+            let out = read(session, on);
+            assert_eq!(out["on"], on, "{out}");
+            assert!(texts(&out).contains(says), "{out}");
+        }
+        // One that is off is said to be, and this machine's own isn't shown for it.
+        w.pass(5 * MINUTE, &[&second]);
+        let why = tool_on(
+            &second,
+            "peek_session",
+            json!({"session": chat, "on": "mini"}),
+        )
+        .unwrap_err();
+        assert!(why.contains("mini can't be asked"), "{why}");
+    }
+
+    #[test]
     fn of_a_session_both_machines_ran_the_newest_is_read_and_neither_is_steered_unasked() {
         let w = World::new();
         let (first, second) = (w.start("mini"), w.start("studio"));
@@ -12666,7 +12967,7 @@ mod reading {
         let out = read(json!(null));
         assert_eq!(out["also_on"][0]["on"], "mini", "{out}");
         assert_eq!(out["older"]["on"], "studio", "{out}");
-        assert!(out.get("on").is_none(), "{out}");
+        assert_eq!(out["on"], "studio", "{out}");
         assert!(out.get("out_of_date").is_none(), "{out}");
 
         // The other can't be asked, so it may have gone on since.

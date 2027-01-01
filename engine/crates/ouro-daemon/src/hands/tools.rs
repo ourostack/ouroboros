@@ -579,10 +579,13 @@ impl DaemonTools {
             }
             input["session"] = json!(id);
         }
-        if host.as_ref().is_some_and(|h| h.is_connected(&sense)) {
+        // Each machine has its own history of a chat, so a read goes where `on` says.
+        let read_on = on.filter(|_| tool == For::PeekSession);
+        if read_on.is_none() && host.as_ref().is_some_and(|h| h.is_connected(&sense)) {
             return here(found?, None);
         }
-        if self.runtime_info.configured_senses.contains_key(&sense)
+        if read_on.is_none()
+            && self.runtime_info.configured_senses.contains_key(&sense)
             && copies.is_elsewhere(host.as_ref(), &sense)
         {
             return match copies.in_chat_there(tool, &sense, from, trust, &input, cancel) {
@@ -1483,6 +1486,12 @@ impl DaemonTools {
                 "This machine's sessions only. Name a session to read it on {}.",
                 names.join(" or ")
             ));
+        }
+        if let Some(copies) = self.copies.get()
+            && asked.is_some()
+            && !elsewhere.is_empty()
+        {
+            out["on"] = json!(copies.name());
         }
         if let Some(at) = last_active {
             out["last_active"] = json!(crate::format_utc_iso8601(at));

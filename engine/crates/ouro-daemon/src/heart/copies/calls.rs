@@ -415,6 +415,11 @@ pub(crate) fn abroad(session: &str) -> String {
     format!("{session}{ABROAD}")
 }
 
+/// The session of another machine that `session` is ([`abroad`]), as that machine knows it.
+pub(crate) fn from_abroad(session: &str) -> Option<&str> {
+    session.strip_suffix(ABROAD)
+}
+
 /// Whether a call in `session` was made here for another machine.
 pub(crate) fn is_abroad(session: &str) -> bool {
     session.ends_with(ABROAD)

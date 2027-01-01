@@ -29,6 +29,7 @@ use crate::hands::messages;
 use crate::heart::asks;
 use crate::heart::git::{address, git_in, run_until, run_with_all_it_starts};
 use crate::heart::monitors::{self, Watched};
+use crate::proprioception::now_board::Lately;
 use crate::senses::peers;
 use crate::senses::teams_endpoint::{self, Word};
 use base64::Engine as _;
@@ -58,7 +59,7 @@ mod sends;
 
 mod calls;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
-pub(crate) use calls::{FOR_ANOTHER, abroad, is_abroad};
+pub(crate) use calls::{FOR_ANOTHER, abroad, from_abroad, is_abroad};
 pub(crate) mod cancels;
 mod cards;
 mod conversation;
@@ -294,6 +295,9 @@ struct Note {
     /// So may one written with a key that has been replaced, with anything else.
     #[serde(default)]
     lost: bool,
+    /// Its turns under way and what it said lately, for the other machines' now boards.
+    #[serde(default)]
+    lately: Lately,
 }
 
 /// A sign-in's end the agent was told of ([`peers::Ending`]).
@@ -455,6 +459,18 @@ pub struct Here {
     /// Each tool server set up here and whether it is connected, which isn't known of one that
     /// nothing has started yet. `None` when none of it can be told.
     pub servers: Option<Vec<(String, Option<bool>)>>,
+    /// What the now board says of this machine's sessions.
+    pub lately: Lately,
+}
+
+/// Another copy as this one last heard it, for the now board.
+pub(crate) struct There {
+    pub machine: String,
+    pub name: String,
+    pub heard_ms: u64,
+    pub stopped: bool,
+    pub alive: bool,
+    pub lately: Lately,
 }
 
 impl Here {
@@ -500,6 +516,7 @@ impl Here {
                 .unwrap_or_default(),
             messages_home,
             servers: Some(daemon.mcp_tools().connected()),
+            lately: Lately::of(daemon),
         }
     }
 
@@ -1825,6 +1842,7 @@ impl Copies {
                 })
                 .collect(),
             worked: Some(worked),
+            lately: here.lately,
             before,
             older,
             lost,
@@ -2460,6 +2478,27 @@ impl Copies {
             teams: p.note.teams.clone(),
         });
         others.collect()
+    }
+
+    /// What the other copies were doing and had said when this one last heard them. One that has
+    /// been silent for [`FORGOTTEN`] is left out.
+    pub(crate) fn elsewhere(&self) -> Vec<There> {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        let peers = state.peers.values();
+        let peers = peers.filter(|p| now.saturating_sub(p.moved_ms) < FORGOTTEN);
+        let mut there: Vec<_> = peers
+            .map(|p| There {
+                machine: p.note.machine.clone(),
+                name: p.note.name.clone(),
+                heard_ms: p.moved_ms,
+                stopped: p.note.stopped,
+                alive: p.alive(now),
+                lately: p.note.lately.clone(),
+            })
+            .collect();
+        there.sort_by(|a, b| a.name.cmp(&b.name));
+        there
     }
 
     /// What the watches the other copies keep are for, each with its machine's name.
@@ -3175,6 +3214,7 @@ pub fn say_stopped_from(
         takes_phone_calls: last.takes_phone_calls,
         takes_session_calls: last.takes_session_calls,
         takes_texts: last.takes_texts,
+        lately: last.lately,
         ..copies.note(now, true)?
     };
     if !gone() {

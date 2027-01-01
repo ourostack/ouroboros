@@ -8915,7 +8915,9 @@ impl Daemon {
         let inner_model = (!apart && req.inner_habit() && !req.trust.is_guest()).then_some(model);
         let mut board_bytes = 0;
         if !apart && inner_model.is_none() {
-            let board = view.board(now_ms, desk.as_ref());
+            let mut board = view.board(now_ms, desk.as_ref());
+            let own = |id: &str| heart::copies::same_session(id, &req.session);
+            board.without_quoted(quotes.as_deref().unwrap_or_default(), own);
             if let Some(text) = board.render() {
                 let text = self.redactor.redact_elsewhere(&text);
                 board_bytes = text.len();
