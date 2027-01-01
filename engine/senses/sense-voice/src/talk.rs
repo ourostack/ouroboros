@@ -537,7 +537,7 @@ impl Talk {
     }
 
     /// Whether what they are owed waits for the word they may be about to say: see [`THEIR_TURN`].
-    /// While our own words still play it doesn't: it follows them with no gap to answer in.
+    /// While our own words still play it doesn't: it follows them with little or no gap to answer in.
     fn is_their_turn(&self, now: Instant) -> bool {
         self.playing.is_empty()
             && self.their_turn.is_some_and(|at| now < at + THEIR_TURN)
