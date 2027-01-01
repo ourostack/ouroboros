@@ -58,6 +58,7 @@ mod tests {
                 approved: false,
                 subagent_depth: 0,
                 action_key: None,
+                room_bytes: None,
             };
             run(dir.path(), &json!({}), &ctx, &CancelToken::new()).unwrap_err()
         };

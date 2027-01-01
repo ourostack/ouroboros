@@ -747,6 +747,7 @@ impl JobManager {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         // The caller reads the output whole, or it couldn't parse it.
         spec.limits.max_output_chars = spec.limits.max_capture_bytes;
@@ -1192,6 +1193,7 @@ mod tests {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         for go in [false, true] {
             let cmd = jobs

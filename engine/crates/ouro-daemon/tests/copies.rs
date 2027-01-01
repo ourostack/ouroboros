@@ -7036,6 +7036,7 @@ mod machine_loss {
                 approved: true,
                 subagent_depth: 0,
                 action_key: None,
+                room_bytes: None,
             },
         );
         if result.is_error {

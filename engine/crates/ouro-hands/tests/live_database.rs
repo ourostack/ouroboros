@@ -32,6 +32,7 @@ fn run(root: &Path, name: &str, input: Value) -> ToolOutcome {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         },
     )
 }

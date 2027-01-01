@@ -292,6 +292,7 @@ fn run(
         approved,
         subagent_depth: 0,
         action_key: (!key.is_empty()).then(|| key.into()),
+        room_bytes: None,
     };
     mcp.execute_cancellable(&call, &ctx, stop)
 }

@@ -132,6 +132,7 @@ mod tests {
             approved: true,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         let going = CancelToken::new();
         let version = daemon.versions.latest();

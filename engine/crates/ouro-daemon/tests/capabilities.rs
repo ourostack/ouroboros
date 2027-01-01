@@ -158,6 +158,7 @@ fn tool_ctx(trust: Trust) -> ToolContext {
         approved: false,
         subagent_depth: 0,
         action_key: None,
+        room_bytes: None,
     }
 }
 

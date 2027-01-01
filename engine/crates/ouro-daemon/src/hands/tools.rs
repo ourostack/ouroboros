@@ -4591,6 +4591,7 @@ pub struct DaemonSubagentRuntime {
     pub telemetry: Arc<dyn TelemetrySink>,
     pub store: Arc<ArcStore>,
     pub bundle_root: PathBuf,
+    pub context: ouro_mind::bundle::ContextSettings,
     pub context_budget: ContextBudget,
     pub base: TurnConfig,
     /// When the evidence in `base` was read, and whose local time it gives.
@@ -4806,6 +4807,7 @@ fn run_child(
         &rt.bundle_root,
         rt.telemetry.as_ref(),
         rt.clock.as_ref(),
+        rt.context.clone(),
     );
     let mut trimmed = crate::TrimmingExecutor::new(
         &media,

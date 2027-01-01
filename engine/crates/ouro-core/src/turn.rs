@@ -7,6 +7,7 @@
 //! steers a running turn through its [`CancelToken`] and watches it through a [`TurnObserver`].
 
 use crate::breaker::{BreakReason, LoopBreaker};
+use crate::estimate_tokens;
 use crate::exec::{
     Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, EndsTurn, ModelError, ModelExecutor,
     ModelRequest, ModelResponse, OutputOnceEnded, PICTURE_REFUSED, Rng, StopReason, SystemBlock,
@@ -8510,6 +8511,21 @@ fn preflight(
 /// the turn was cancelled first.
 type Ran = (Option<ToolOutcome>, Duration);
 
+/// The fewest bytes of text a token is taken to hold when a tool asks how much fits. Budgets count 4.
+/// 2: Claude 2026-12-31, a dense 385 KB file took 139,000 tokens (2.8 each), and text that turns
+/// out longer than thought gets the chat cut; one file measured, the margin a guess.
+const DENSE_BYTES_PER_TOKEN: usize = 2;
+
+/// About how many bytes of output the step's next calls can add before the chat is cut, after its
+/// own `words` (the message that made the calls) and the `results` so far.
+fn room_bytes(deps: &TurnDeps, words: Option<&Message>, results: &[ContentBlock]) -> Option<usize> {
+    let room = deps.model.room_tokens()? * DENSE_BYTES_PER_TOKEN;
+    let words = words.map_or(0, |m| estimate_tokens(std::slice::from_ref(m)));
+    let results = estimate_tokens(&[Message::user(results.to_vec())]);
+    // An estimated token is 4 bytes.
+    Some(room.saturating_sub((words + results) * 4))
+}
+
 /// Runs a group's calls and returns one entry per member, in order: concurrently when more
 /// than one can run, otherwise on this thread. When an [`OwnershipFence`] is active, EVERY individual worker
 /// verifies ownership synchronously right BEFORE invoking `tools.execute_cancellable(...)`.
@@ -8517,11 +8533,13 @@ fn execute_group(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     group: &[Prepared],
+    room_bytes: Option<usize>,
     ownership_fence: Option<&OwnershipFence<'_>>,
 ) -> Result<Vec<Ran>, TurnError> {
     let tools = deps.tools;
     let cancel = deps.cancel;
     cancel.asked_by(cfg.trust);
+    let runnable = group.iter().filter(|m| m.action.is_ok()).count();
     let base = ToolContext {
         bundle_id: cfg.bundle_id.clone(),
         session_id: cfg.session_id.clone(),
@@ -8529,6 +8547,7 @@ fn execute_group(
         approved: false,
         subagent_depth: cfg.subagent_depth,
         action_key: None,
+        room_bytes: room_bytes.map(|room| room / runnable.max(1)),
     };
     let run = |member: &Prepared| -> Result<Ran, TurnError> {
         let began = Instant::now();
@@ -8572,7 +8591,6 @@ fn execute_group(
             }
         }
     };
-    let runnable = group.iter().filter(|m| m.action.is_ok()).count();
     if runnable < 2 {
         return group.iter().map(run).collect();
     }
@@ -9161,7 +9179,8 @@ fn process_calls(
                 forced_disposition,
             };
         }
-        let outcomes = match execute_group(deps, cfg, &group, ownership_fence) {
+        let room = room_bytes(deps, assistant_message, &results);
+        let outcomes = match execute_group(deps, cfg, &group, room, ownership_fence) {
             Ok(outcomes) => outcomes,
             Err(err) => {
                 return CallStep {

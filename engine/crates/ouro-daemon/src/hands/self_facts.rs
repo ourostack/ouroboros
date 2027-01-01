@@ -117,6 +117,7 @@ pub(crate) fn who_can_reach(policy: &PolicyEngine) -> Value {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         let allows = |effect, confirm| {
             let tool = ToolDescriptor::new("any", "", json!({})).with_effect(effect, confirm);
