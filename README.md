@@ -75,6 +75,8 @@ Try a branch from its build directory. For a shared binary, [install a published
 
 ## What v2 is good at
 
+**New to an agent, or an agent on your first day?** [Living with an agent](docs/living-with-it.md) says in two pages what wakes it, what it remembers, how to ask, where to look and how to change it.
+
 - **Hearing people where they are.** Seven out-of-process senses (the GitHub Copilot app over AHP 1.0, Teams, iMessage, Telegram, mail, voice and signed agent-to-agent) share one turn pipeline, and the host decides how far to trust each sender. iMessage replies arrive once and whole, Teams and mail find their threads again after a restart, and voice answers phone calls through Twilio and OpenAI Realtime, or refuses them and names the missing credential.
 - **Taking a hint mid-thought.** Read-only tools run in parallel, a running turn picks up new guidance before its next step, and a sub-agent keeps working after the turn that started it ends.
 - **Remembering who it owes what.** A family member's turn opens with who they are and what the agent is looking after for them, what they ask for is kept on desk cards, and `look_up` searches its notes and past moments when it wants more. When a chat nears its limit, the oldest messages drop out and the agent is told so, with their dates when they're known.

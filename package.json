@@ -274,7 +274,7 @@
     "build": "node scripts/build.cjs",
     "desk:update": "node scripts/desk-vendor.cjs --update",
     "check:cards": "node scripts/check-cards.cjs",
-    "lint": "eslint src/ && node scripts/limit-origins-gate.cjs && node scripts/marked-cuts-gate.cjs && node scripts/patient-waits-check.cjs",
+    "lint": "eslint src/ && node scripts/limit-origins-gate.cjs && node scripts/marked-cuts-gate.cjs && node scripts/patient-waits-check.cjs && node scripts/living-guide-gate.cjs",
     "package:verify-assets": "node scripts/package-assets.cjs",
     "prepack": "npm run build && npm run package:verify-assets",
     "release:bump": "node scripts/release-bump.cjs",
