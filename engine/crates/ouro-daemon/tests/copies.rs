@@ -3208,7 +3208,8 @@ fn cut_off_in(store: &ArcStore, session: &str, key: &str, at_ms: u64) {
         payload: &json!({"session": session, "message": "go on"}),
     };
     store.record_inbound(&event, at_ms).unwrap();
-    store.begin_turn(key, 5, at_ms).unwrap();
+    let start = store.begin_turn(key, 5, at_ms).unwrap();
+    assert_eq!(start, ouro_arc::TurnStart::Started { attempt: 1 }, "{key}");
     store.recover_incomplete(5).unwrap();
 }
 
@@ -3771,7 +3772,8 @@ fn every_old_cut_off_run_is_given_up_at_once_though_a_recent_one_waits() {
         cut_off_in(&a.store, "habit:pulse", &run, at_ms);
         run
     };
-    let mut old = [0, 60, 120].map(|m| cut_off(T0 + m * MINUTE)).to_vec();
+    // From before the habit was first due: either copy may have run that one.
+    let mut old = [60, 120, 180].map(|m| cut_off(T0 - m * MINUTE)).to_vec();
     w.clock.advance(30 * 60 * MINUTE);
     let recent = cut_off(w.clock.now_ms());
 
