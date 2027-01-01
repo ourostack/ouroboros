@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[path = "../../../test-support/patience.rs"]
+#[allow(clippy::panic)] // for tests only
 mod patience;
 pub use patience::PATIENCE;
 
