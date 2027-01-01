@@ -1067,6 +1067,66 @@ fn two_requests_waiting_in_one_chat_are_each_answered_by_their_own_numbers() {
     stop(rig, client);
 }
 
+/// Two requests for one tool, which only their arguments tell apart.
+#[test]
+fn two_requests_for_the_same_tool_are_told_apart_by_what_they_would_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let asked: Arc<Mutex<Vec<ApprovalPrompt>>> = Arc::default();
+    let next = asked.clone();
+    let rig = host_on(
+        dir.path(),
+        &clock,
+        FnRunner::new(move |_, _| match next.lock().unwrap().pop() {
+            Some(prompt) => TurnReply::NeedsApproval(prompt),
+            None => TurnReply::Text("Nothing to ask.".into()),
+        }),
+    );
+    let (client, rec) = connected(&rig);
+    let long = "x".repeat(2_000);
+    for (key, place) in [("m1", "Harbour Kitchen"), ("m2", &*long)] {
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "book".into(),
+            input: json!({ "place": place }),
+        };
+        let rng = SeqRng::default();
+        let mut cp = ApprovalCheckpoint::new(
+            &rng,
+            "bundle",
+            "s",
+            &call,
+            clock.now_ms(),
+            900_000,
+            0,
+            vec![],
+        );
+        cp.id = format!("cp-{key}");
+        cp.digest = cp.recompute_digest();
+        ApprovalStore::put(&rig.store, &cp).unwrap();
+        asked.lock().unwrap().push(ApprovalPrompt {
+            checkpoint_id: cp.id.clone(),
+            digest: cp.digest.clone(),
+            summary: "Run `book`".into(),
+            min_trust: Trust::Friend,
+            expires_at_ms: cp.expires_at_ms,
+        });
+        client.send_inbound(&dm(key, "book it")).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    }
+    client.send_inbound(&dm("m3", "approve")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    let which = rec.texts().last().unwrap().clone();
+    for part in [
+        "reply 1 to approve or 2 to deny\n```\n{\"place\":\"Harbour Kitchen\"}\n```",
+        "reply 3 to approve or 4 to deny\n```\n{\"place\":\"xxx",
+        "xxx… (cut here; the request itself shows all of it)",
+    ] {
+        assert!(which.contains(part), "{part} in {which}");
+    }
+    stop(rig, client);
+}
+
 const WHICH_BUT_PUBLISH: &str = "I can't tell which request you mean, so I did nothing. \
      Still waiting:\n\n- Run `publish`: reply 3 to approve or 4 to deny";
 
@@ -4343,7 +4403,7 @@ fn a_word_never_answers_the_older_card_while_a_newer_ones_delivery_is_unconfirme
         "{which}"
     );
     let early = said("m4", "3");
-    assert!(early.contains("hasn't been delivered yet"), "{early}");
+    assert!(early.contains("can't confirm yet"), "{early}");
     assert_eq!(said("m5", "1"), "cp-deploy approved=true");
     stop(rig, client);
 }
@@ -4406,7 +4466,7 @@ fn undelivered_approval_card_rejects_typed_reply_until_delivery_confirms() {
         sense
             .texts()
             .iter()
-            .any(|t| t.contains("hasn't been delivered yet")),
+            .any(|t| t.contains("can't confirm yet")),
         "{:?}",
         sense.texts()
     );
@@ -4433,9 +4493,7 @@ fn undelivered_approval_card_rejects_typed_reply_until_delivery_confirms() {
         idle_report(&restored_rig)
     );
     assert!(
-        rrec.texts()
-            .iter()
-            .any(|t| t.contains("hasn't been delivered yet")),
+        rrec.texts().iter().any(|t| t.contains("can't confirm yet")),
         "restored card without durable delivery must reject typed approval: {:?}",
         rrec.texts()
     );
@@ -4844,11 +4902,7 @@ fn stale_approval_card_delivery_receipt_never_marks_replacement_checkpoint_deliv
             .is_some_and(|cp| cp.stage.is_pending())
     );
     assert!(
-        sense
-            .texts()
-            .last()
-            .unwrap()
-            .contains("hasn't been delivered yet"),
+        sense.texts().last().unwrap().contains("can't confirm yet"),
         "{:?}",
         sense.texts()
     );
@@ -4880,11 +4934,7 @@ fn stale_approval_card_delivery_receipt_never_marks_replacement_checkpoint_deliv
             .is_some_and(|cp| cp.stage.is_pending())
     );
     assert!(
-        sense
-            .texts()
-            .last()
-            .unwrap()
-            .contains("hasn't been delivered yet"),
+        sense.texts().last().unwrap().contains("can't confirm yet"),
         "{:?}",
         sense.texts()
     );
@@ -5690,11 +5740,7 @@ fn legacy_unresolved_text_only_outbound_defers_replay_and_never_binds_replacemen
             .is_some_and(|cp| cp.stage.is_pending())
     );
     assert!(
-        sense
-            .texts()
-            .last()
-            .unwrap()
-            .contains("hasn't been delivered yet"),
+        sense.texts().last().unwrap().contains("can't confirm yet"),
         "{:?}",
         sense.texts()
     );
@@ -5722,11 +5768,7 @@ fn legacy_unresolved_text_only_outbound_defers_replay_and_never_binds_replacemen
             .is_some_and(|cp| cp.stage.is_pending())
     );
     assert!(
-        sense
-            .texts()
-            .last()
-            .unwrap()
-            .contains("hasn't been delivered yet"),
+        sense.texts().last().unwrap().contains("can't confirm yet"),
         "{:?}",
         sense.texts()
     );
@@ -5803,10 +5845,7 @@ fn legacy_decisions_delivered_without_checkpoint_id_and_digest_fails_closed() {
             "{label}: legacy decisions:delivered record must fail closed and refuse typed \"1\""
         );
         assert!(
-            rec.texts()
-                .last()
-                .unwrap()
-                .contains("hasn't been delivered yet"),
+            rec.texts().last().unwrap().contains("can't confirm yet"),
             "{label}: expected undelivered refusal, got {:?}",
             rec.texts()
         );
@@ -6561,10 +6600,7 @@ fn orphan_approval_payload_defers_replay_blocks_non_approval_and_rejects_mismatc
         "mismatched journal receipt digest must NEVER credit unseen approval A as delivered"
     );
     assert!(
-        rec.texts()
-            .last()
-            .unwrap()
-            .contains("hasn't been delivered yet"),
+        rec.texts().last().unwrap().contains("can't confirm yet"),
         "expected undelivered refusal for mismatched receipt digest, got {:?}",
         rec.texts()
     );
@@ -7573,7 +7609,7 @@ fn startup_recovery_quarantines_mismatched_attempted_outbound_digest_without_sen
         sense
             .texts()
             .last()
-            .is_some_and(|t| t.contains("hasn't been delivered yet")),
+            .is_some_and(|t| t.contains("can't confirm yet")),
         "expected undelivered refusal, got {:?}",
         sense.texts()
     );
@@ -7611,7 +7647,7 @@ fn startup_recovery_quarantines_mismatched_attempted_outbound_digest_without_sen
         sense
             .texts()
             .last()
-            .is_some_and(|t| t.contains("hasn't been delivered yet")),
+            .is_some_and(|t| t.contains("can't confirm yet")),
         "{:?}",
         sense.texts()
     );
@@ -7694,7 +7730,7 @@ fn a_long_card_is_shown_whole_before_a_yes_counts() {
     client.send_inbound(&dm("a2", "1")).unwrap();
     assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     let said = rec.texts().pop().unwrap();
-    assert!(said.contains("hasn't been delivered yet"), "{said}");
+    assert!(said.contains("can't confirm yet"), "{said}");
 
     is("receipt");
     client.send_inbound(&dm("a3", "1")).unwrap();

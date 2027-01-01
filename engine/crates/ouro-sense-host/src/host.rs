@@ -7196,7 +7196,7 @@ impl Host {
                     Level::Info,
                     &[("waiting", json!(live.len()))],
                 );
-                which_request(APPROVAL_WHICH, &live)
+                self.which_request(APPROVAL_WHICH, &live)
             }
             Some(card) if compose::disagrees(&card.ui, card.first, text) => {
                 self.emit(
@@ -7204,7 +7204,7 @@ impl Host {
                     Level::Info,
                     &[("waiting", json!(1))],
                 );
-                which_request(APPROVAL_MISMATCH, &[*card])
+                self.which_request(APPROVAL_MISMATCH, &[*card])
             }
             // It fits a card that was never confirmed delivered or that opened after it was
             // sent, or its journal entry lacks an ingress-time binding (legacy fail-closed).
@@ -8420,6 +8420,38 @@ impl Host {
                 (Vec::new(), said)
             }
         }
+    }
+
+    /// The start of `p`'s arguments, all of them unless they are long, to tell two requests for the
+    /// same tool apart. None when there are none to show.
+    pub(super) fn told_apart_by(&self, p: &ApprovalPrompt) -> Option<String> {
+        let json = self.stored_arguments(p).filter(|json| json != "{}")?;
+        let start: String = json.chars().take(MAX_CARD_ARGUMENTS).collect();
+        Some(match start.len() < json.len() {
+            true => format!("{start}… (cut here; the request itself shows all of it)"),
+            false => start,
+        })
+    }
+
+    /// Asks which of the requests still waiting an answer was for. `begins` says why it did
+    /// nothing.
+    fn which_request(&self, begins: &str, waiting: &[&PendingApproval]) -> String {
+        let mut out = begins.to_string();
+        for p in waiting {
+            let answers: Vec<_> = (p.ui.actions.iter().enumerate())
+                .map(|(i, a)| format!("{} to {}", p.first + i, a.label.to_lowercase()))
+                .collect();
+            let answers = answers.join(" or ");
+            let answers = match p.delivered {
+                true => format!("reply {answers}"),
+                false => "I can't tell yet whether its card reached you".to_string(),
+            };
+            out.push_str(&format!("\n- {}: {answers}", p.prompt.summary));
+            if let Some(arguments) = self.told_apart_by(&p.prompt) {
+                out.push_str(&format!("\n```\n{arguments}\n```"));
+            }
+        }
+        out
     }
 
     /// Delivers an approval card under `out:<turn>:<n>`, binding the outbound journal key and
@@ -11509,7 +11541,7 @@ const APPROVAL_ABOVE_THEM: &str =
 const APPROVAL_NOT_THEIRS: &str = "Only the person who asked can answer that here, or \
     `ouro-v2 approvals` on my computer; I left it waiting.";
 const APPROVAL_NOT_SHOWN: &str =
-    "That approval card hasn't been delivered yet, so I left the request waiting.";
+    "I can't confirm yet that the approval card reached you, so I left the request waiting.";
 const APPROVAL_UNCLEAR: &str = "I couldn't verify which approval card your message was replying \
     to, so I left the current request waiting. Reply again to approve or deny it.";
 const APPROVAL_NEWER: &str = "A newer approval card appeared after your message was sent, so I \
@@ -11582,23 +11614,6 @@ fn sense_pause_flag(sense_id: &str) -> String {
 
 /// Why a recovered turn that was last alive before the replay window is abandoned.
 const STALE_TURN_REASON: &str = "it stopped running too long ago to go on with";
-
-/// Asks which of the requests still waiting an answer was for. `begins` says why it did nothing.
-fn which_request(begins: &str, waiting: &[&PendingApproval]) -> String {
-    let mut out = begins.to_string();
-    for p in waiting {
-        let answers: Vec<_> = (p.ui.actions.iter().enumerate())
-            .map(|(i, a)| format!("{} to {}", p.first + i, a.label.to_lowercase()))
-            .collect();
-        let answers = answers.join(" or ");
-        let answers = match p.delivered {
-            true => format!("reply {answers}"),
-            false => "I can't tell yet whether its card reached you".to_string(),
-        };
-        out.push_str(&format!("\n- {}: {answers}", p.prompt.summary));
-    }
-    out
-}
 
 /// The answers every approval card takes, to read a typed one against.
 fn typed_answers() -> ComposedUi {
