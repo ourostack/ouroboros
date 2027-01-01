@@ -6358,6 +6358,12 @@ impl Daemon {
             .then(|| self.lane_sign_ins())
     }
 
+    /// Whether the last call on `lane` found the agent's sign-in turned away or missing, as status
+    /// tells it.
+    pub(crate) fn sign_in_refused(&self, lane: LaneName) -> bool {
+        (self.live_lanes().notes_of(lane)).is_some_and(|known| known.needs_sign_in())
+    }
+
     /// A sub-agent's model, waited for as its parent's is.
     fn child_waits(
         &self,

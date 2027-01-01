@@ -3466,6 +3466,25 @@ fn a_sense_that_goes_silent_is_dropped_and_one_that_beats_stays() {
 }
 
 #[test]
+fn a_sense_hears_with_its_heartbeat_that_the_model_refuses_the_sign_in() {
+    let runner = echo_runner();
+    let rig = rig_with(runner.clone(), |c| c.limits.heartbeat_interval_ms = 100);
+    let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    assert!(!client.model_login_rejected());
+    for refused in [true, false] {
+        runner.refused.store(refused, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        while client.model_login_rejected() != refused {
+            assert!(start.elapsed() < T, "never heard {refused}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rig.host.is_connected("chat"));
+    }
+    client.shutdown();
+}
+
+#[test]
 fn an_approval_typed_with_a_file_never_waits_for_a_burst() {
     // Far past the test's patience: an approval gathered as talk would never be read.
     let rig = rig_with(approval_runner(), |c| c.settle_ms = 3_600_000);
