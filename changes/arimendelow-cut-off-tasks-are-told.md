@@ -1,0 +1,1 @@
+A one-time task or a watch's wake that restarts keep cutting off no longer just ends. It runs again, knowing an earlier run may already have acted, and if restarts keep cutting it off, the agent is woken with what it was for and what the watch found.
