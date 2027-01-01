@@ -380,6 +380,25 @@ impl Repo<'_> {
             .map(drop)
     }
 
+    /// Runs `args` on these paths. Git reads them from its input, since a command line can't hold
+    /// thousands.
+    fn on_paths<P: AsRef<str>>(
+        &self,
+        args: &[&str],
+        paths: impl IntoIterator<Item = P>,
+        limit: Duration,
+    ) -> Result<(), String> {
+        let mut listed = String::new();
+        for path in paths {
+            listed.push_str(path.as_ref());
+            listed.push('\0');
+        }
+        let from = ["--pathspec-from-file=-", "--pathspec-file-nul", "--"];
+        let args = [args, &from].concat();
+        self.run(&args, Some(&listed), limit, &AtomicBool::new(false))
+            .map(drop)
+    }
+
     /// A step that may take minutes, and that a stopping daemon ends.
     fn long(&self, args: &[&str]) -> Result<String, String> {
         self.run(args, None, LONG, self.stopped)
@@ -744,7 +763,7 @@ impl Repo<'_> {
         let before = self.settled(again)?.unwrap_or(before);
         let mut left_out = Vec::from_iter(self.new_limits());
         let unowned = !left_out.is_empty();
-        let mut add = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
+        let mut add = vec![".".to_string()];
         let (changed, maybe, waiting) = self.note_unfinished()?;
         self.at("staging what changed");
         for path in waiting.keys() {
@@ -763,7 +782,7 @@ impl Repo<'_> {
             }
         }
         self.ready()?;
-        self.whole(&add.iter().map(String::as_str).collect::<Vec<_>>())?;
+        self.on_paths(&["add", "-A"], &add, LONG)?;
         Ok((before, left_out, unowned, maybe))
     }
 
@@ -819,31 +838,30 @@ impl Repo<'_> {
         maybe.extend(staged.iter().map(|(_, _, path)| path.to_string()));
         let unfinished = self.find_unfinished(&maybe)?;
         self.at("committing what changed");
-        let mut unstage = vec!["--literal-pathspecs", "reset", "--quiet", &base, "--"];
-        let paths = unstage.len();
+        let mut unstage = BTreeSet::new();
         for ((mode, _, path), size) in staged.iter().zip(sizes.lines()) {
             let nested = *mode == "160000";
             if unfinished.contains_key(*path) || (unowned && *path == "agent.json") {
-                unstage.push(path);
+                unstage.insert(*path);
             } else if nested || size.parse().is_ok_and(big) {
-                unstage.push(path);
+                unstage.insert(*path);
                 let said = why_out(path, nested);
                 if !left_out.contains(&said) {
                     left_out.push(said);
                 }
             }
         }
-        let unstaged = unstage.len() - paths;
         if self.staged_tree()? != tree {
             return self.start_over(&before, again, RESTAGED.into());
         }
-        if unstaged > 0 {
+        if !unstage.is_empty() {
             let same = self.unheld(|| {
                 self.ready()?;
                 let same = self.git(&["rev-parse", "--revs-only", &branch])? == before
                     && self.git(&["write-tree"])? == tree;
                 if same {
-                    self.git(&unstage)?;
+                    let reset = ["--literal-pathspecs", "reset", "--quiet", &base];
+                    self.on_paths(&reset, &unstage, SHORT)?;
                 }
                 Ok(same)
             })?;
@@ -857,14 +875,14 @@ impl Repo<'_> {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .filter(|[_, path]| !unstage[paths..].contains(&path.as_str()))
+                .filter(|[_, path]| !unstage.contains(path.as_str()))
                 .flatten();
             if !changes(&kept)?.iter().eq(expected) {
                 return self.start_over(&before, again, RESTAGED.into());
             }
             tree = kept;
         }
-        if staged.len() == unstaged {
+        if staged.len() == unstage.len() {
             self.unfinished.replace(unfinished);
             return Ok(left_out);
         }
@@ -918,11 +936,9 @@ impl Repo<'_> {
         if theirs.is_empty() {
             return Ok(());
         }
-        let mut reset = vec!["--literal-pathspecs", "reset", "--quiet", now, "--"];
-        reset.extend(theirs.iter().map(String::as_str));
         self.ready()?;
-        self.git(&reset)?;
-        Ok(())
+        let reset = ["--literal-pathspecs", "reset", "--quiet", now];
+        self.on_paths(&reset, &theirs, SHORT)
     }
 
     /// The merge of two commits, made beside the files, and every path the two sides clash on.
@@ -1296,6 +1312,7 @@ impl Repo<'_> {
         again: &mut u8,
         left_out: &mut Vec<String>,
     ) -> Result<(), String> {
+        self.at("merging what the git remote has");
         let state = self.state_files(theirs)?;
         if !state.is_empty() {
             return Err(format!(
@@ -2031,7 +2048,6 @@ fn cycle(
     }
     let behind = format!("{head}..{theirs}");
     if repo.count(&behind)? > 0 {
-        repo.at("merging what the git remote has");
         let ours = repo.git(&["rev-parse", &head])?;
         let theirs = repo.git(&["rev-parse", &theirs])?;
         repo.merge(&ours, &theirs, &mut again, &mut left_out)

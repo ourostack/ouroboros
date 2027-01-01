@@ -6,10 +6,7 @@ use std::path::{Path, PathBuf};
 
 use ouro_arc::format_iso8601_utc;
 use ouro_core::{Clock, SystemClock};
-#[cfg(windows)]
-use ouro_sandbox::inspect_job_process as inspect_process;
-#[cfg(not(windows))]
-use ouro_sandbox::inspect_process;
+use ouro_sandbox::inspect_exactly;
 use serde_json::{Value, json};
 
 fn path(root: &Path) -> PathBuf {
@@ -26,7 +23,7 @@ pub struct SyncNow {
 
 impl SyncNow {
     pub fn begin(root: &Path) -> io::Result<Self> {
-        let me = inspect_process(std::process::id())?
+        let me = inspect_exactly(std::process::id())?
             .ok_or_else(|| io::Error::other("cannot identify this process"))?;
         let now = Self {
             root: root.to_path_buf(),
@@ -60,7 +57,7 @@ impl Drop for SyncNow {
 pub fn says(root: &Path) -> Option<String> {
     let record: Value = serde_json::from_slice(&std::fs::read(path(root)).ok()?).ok()?;
     let pid = u32::try_from(record["pid"].as_u64()?).ok()?;
-    let running = inspect_process(pid).ok()??;
+    let running = inspect_exactly(pid).ok()??;
     if running.zombie || record["start_token"].as_u64() != Some(running.start_token) {
         return None;
     }
