@@ -284,9 +284,35 @@ impl MailAdapter for WorkSubstrateAdapter {
             }
             Err(ureq::Error::Status(s, r)) => {
                 let text = read_bounded_body(r);
-                Err(work_substrate_status_error("work-substrate send", s, &text))
+                let mut error = work_substrate_status_error("work-substrate send", s, &text);
+                if (400..500).contains(&s) && s != 408 {
+                    error.data = Some(json!({"may_have_arrived": false}));
+                } else {
+                    error.code = code::UNCONFIRMED;
+                }
+                Err(error)
             }
-            Err(_) => Err(RpcError::new(code::RETRYABLE, "work-substrate send failed")),
+            Err(ureq::Error::Transport(error)) => {
+                let mut result = RpcError::new(
+                    code::UNCONFIRMED,
+                    format!("work-substrate send failed: {error}"),
+                );
+                if matches!(
+                    error.kind(),
+                    ureq::ErrorKind::InvalidUrl
+                        | ureq::ErrorKind::UnknownScheme
+                        | ureq::ErrorKind::Dns
+                        | ureq::ErrorKind::InsecureRequestHttpsOnly
+                        | ureq::ErrorKind::ConnectionFailed
+                        | ureq::ErrorKind::InvalidProxyUrl
+                        | ureq::ErrorKind::ProxyConnect
+                        | ureq::ErrorKind::ProxyUnauthorized
+                ) {
+                    result.code = code::RETRYABLE;
+                    result.data = Some(json!({"may_have_arrived": false}));
+                }
+                Err(result)
+            }
         }
     }
 
@@ -686,10 +712,17 @@ impl MailAdapter for HeyAdapter {
                 &req.text,
             ])
             .output()
-            .map_err(|e| RpcError::new(code::RETRYABLE, format!("hey send failed: {e}")))?;
+            .map_err(|e| {
+                let mut error = RpcError::new(
+                    code::RETRYABLE,
+                    format!("hey send could not start, so nothing was sent: {e}"),
+                );
+                error.data = Some(json!({"may_have_arrived": false}));
+                error
+            })?;
         if !out.status.success() {
             return Err(RpcError::new(
-                code::RETRYABLE,
+                code::UNCONFIRMED,
                 format!("hey send exited {}", out.status),
             ));
         }

@@ -122,10 +122,6 @@ pub struct MailHandler {
     intake: OnceLock<(Weak<SenseClient>, Arc<Intake>)>,
 }
 
-/// Teams chose 512 in December 2026 as far more than one agent sends during the host's
-/// ten-minute resend window; use the same retention for mail receipts.
-const REMEMBERED_MAIL_RECEIPTS: usize = 512;
-
 #[derive(Clone, Serialize, Deserialize)]
 enum MailReceiptState {
     Sending,
@@ -179,7 +175,6 @@ impl MailReceipts {
         }
         let mut next = entries.clone();
         next.push((key.to_string(), MailReceiptState::Sending));
-        Self::trim(&mut next);
         if let Some(file) = &self.file {
             file.save(&SavedMailReceipts(next.clone()))?;
         }
@@ -201,7 +196,6 @@ impl MailReceipts {
             key.to_string(),
             MailReceiptState::Delivered(receipt.clone()),
         ));
-        Self::trim(&mut next);
         if let Some(file) = &self.file {
             file.save(&SavedMailReceipts(next.clone()))?;
         }
@@ -227,23 +221,6 @@ impl MailReceipts {
         }
         *entries = next;
         Ok(())
-    }
-
-    fn trim(entries: &mut Vec<(String, MailReceiptState)>) {
-        while entries
-            .iter()
-            .filter(|(_, state)| matches!(state, MailReceiptState::Delivered(_)))
-            .count()
-            > REMEMBERED_MAIL_RECEIPTS
-        {
-            let Some(oldest) = entries
-                .iter()
-                .position(|(_, state)| matches!(state, MailReceiptState::Delivered(_)))
-            else {
-                break;
-            };
-            entries.remove(oldest);
-        }
     }
 }
 
@@ -441,10 +418,14 @@ impl SenseHandler for MailHandler {
             }
             Err(e) => {
                 self.health.record_send_failure(now_ms());
-                if e.code == code::TERMINAL {
+                if matches!(e.code, code::TERMINAL | code::UNSUPPORTED)
+                    || e.data
+                        .as_ref()
+                        .is_some_and(|data| data["may_have_arrived"] == false)
+                {
                     if let Err(clear_error) = self.receipts.clear_sending(&p.idempotency_key) {
                         return Err(RpcError::new(
-                            code::TERMINAL,
+                            code::UNCONFIRMED,
                             format!(
                                 "{} (could not clear the in-progress receipt: {clear_error})",
                                 e.message

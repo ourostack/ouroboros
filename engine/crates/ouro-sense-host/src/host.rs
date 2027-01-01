@@ -1485,6 +1485,7 @@ enum Heard {
     Nothing,
     /// It failed while checking whether earlier replies arrived.
     Unsure,
+    UnconfirmedMailOrA2A,
     /// It had written to the chat, and it may have been the answer or only that it was on it.
     Wrote,
     /// A side turn had, and it may have been the answer or only how it stood.
@@ -1503,7 +1504,13 @@ fn recovery_brief(
     now_ms: u64,
     (heard, beside, wrote): (Heard, &str, &str),
 ) -> String {
-    let mut brief = if heard == Heard::Unsure {
+    let unconfirmed = matches!(heard, Heard::Unsure | Heard::UnconfirmedMailOrA2A);
+    let mut brief = if heard == Heard::UnconfirmedMailOrA2A {
+        format!(
+            "[harness: recovery] Your turn on the message below failed. Mail or an agent message you sent may already have arrived. {}\n\n",
+            owed::CHECK_MAIL_AND_A2A
+        )
+    } else if heard == Heard::Unsure {
         format!(
             "[harness: recovery] Your turn on the message below failed. An iMessage you sent in this chat may not have arrived, or it may already be there. {}\n\n",
             owed::CHECK_IMESSAGE
@@ -1570,7 +1577,7 @@ fn recovery_brief(
         brief.push_str(wrote);
     }
     if let Some(earlier) = earlier {
-        brief.push_str(if heard == Heard::Unsure {
+        brief.push_str(if unconfirmed {
             "Earlier messages to check, oldest first:\n"
         } else {
             "Earlier messages in this chat that also went unanswered because turns failed, \
@@ -1578,7 +1585,7 @@ fn recovery_brief(
         });
         brief.push_str(earlier);
     }
-    if recent.is_empty() && heard != Heard::Unsure {
+    if recent.is_empty() && !unconfirmed {
         brief.push_str("Nothing you sent in this chat is on record.\n");
     } else if !recent.is_empty() {
         brief.push_str("What you last sent in this chat, newest first:\n");
@@ -1587,7 +1594,7 @@ fn recovery_brief(
             brief.push_str(&format!("- {ago}: {}\n", clip(text, RECOVERY_SEND_CHARS)));
         }
     }
-    if heard == Heard::Unsure {
+    if unconfirmed {
         brief.push_str("Reply NO_REPLY unless you know a question still needs an answer. ");
         brief.push_str(owed::PROMISE);
         brief.push_str(" Do not quote this error in the chat.");
@@ -6413,14 +6420,22 @@ impl Host {
         let arrived = !written.is_empty() && written.iter().all(|w| w.confirmed);
         let imessage = p.transport == "imessage";
         let check_first = check_first || imessage && written.iter().any(|w| !w.confirmed);
+        let check_before_resend = matches!(p.transport.as_str(), "imessage" | "mail" | "a2a");
         let wrote: String = (written.iter())
-            .map(|w| format!("- {}\n", owed::sent_words(w, imessage)))
+            .map(|w| format!("- {}\n", owed::sent_words(w, check_before_resend)))
             .collect();
-        let heard = match (check_first, ctx.wrote || !written.is_empty()) {
-            (true, _) => Heard::Unsure,
-            (false, true) => Heard::Wrote,
-            (false, false) if beside.is_some() => Heard::Beside,
-            (false, false) => Heard::Nothing,
+        let mail_or_a2a_uncertain = matches!(p.transport.as_str(), "mail" | "a2a")
+            && (written.iter().any(|w| !w.confirmed)
+                || earlier.iter().any(|m| self.uncertain_mail_or_a2a(m)));
+        let heard = if mail_or_a2a_uncertain {
+            Heard::UnconfirmedMailOrA2A
+        } else {
+            match (check_first, ctx.wrote || !written.is_empty()) {
+                (true, _) => Heard::Unsure,
+                (false, true) => Heard::Wrote,
+                (false, false) if beside.is_some() => Heard::Beside,
+                (false, false) => Heard::Nothing,
+            }
         };
         let said = beside.map(|(_, said)| said).unwrap_or_default();
         let brief = recovery_brief(
@@ -9019,7 +9034,11 @@ impl Host {
         }
         let start = start_of(params);
         let reason = failure_detail(&self.inner.config.redactor, reason);
-        let next = if params.transport == "imessage" {
+        let next = if params.transport == "mail" {
+            "Do not resend; check the Sent folder first."
+        } else if params.transport == "a2a" && !sure {
+            "Do not resend; check with the peer first."
+        } else if params.transport == "imessage" {
             owed::CHECK_IMESSAGE
         } else if partial && !sure {
             "Check the chat, then send only what isn't there."
