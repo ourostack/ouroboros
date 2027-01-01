@@ -9,7 +9,7 @@
 
 ## Older records
 
-Until December 2026 the agent kept a separate list of promises and asks with `track_promise`. Each ask was written there and on a card, and the two disagreed. Its records stay in the `obligations` table. Nothing adds to, changes, closes or deletes them, except that the daemon's hourly sweep still moves v1's `intentions` and `commitments` into that table when they're imported. `ouro-v2 obligations` and `recall_memory` read them as history.
+Until December 2026 the agent kept a separate list of promises and asks with `track_promise`. Each ask was written there and on a card, and the two disagreed. Its records stay in the `obligations` table. Nothing adds to, changes, closes or deletes them, except that the daemon's hourly sweep still moves v1's `intentions` and `commitments` into that table when they're imported. `ouro-v2 obligations` and `look_up` read them as history.
 
 A `Promise-Step:` line in an older hand-off, scheduled task or watch is ordinary text now. A note from another machine's older copy may still say which steps its watch covers. That part is ignored.
 

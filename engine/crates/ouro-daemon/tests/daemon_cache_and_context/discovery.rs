@@ -133,7 +133,7 @@ fn private_memory_tools_are_offered_and_found_only_for_own_and_family() {
                 0 => ask(
                     "find",
                     "find_tools",
-                    json!({"names":["look_up","track_promise","arc_query","desk_search","list_skills"]}),
+                    json!({"names":["look_up","arc_query","desk_search","list_skills"]}),
                 ),
                 _ => reply("finished", Usage::default()),
             });
@@ -163,7 +163,7 @@ fn private_memory_tools_are_offered_and_found_only_for_own_and_family() {
             };
             assert!(found("list_skills"));
             let allowed = matches!(trust, Trust::Own | Trust::Family);
-            for name in ["look_up", "track_promise", "arc_query", "desk_search"] {
+            for name in ["look_up", "arc_query", "desk_search"] {
                 let deferred = deferred || name != "look_up";
                 let tool = tools.iter().find(|t| t.name == name);
                 assert_eq!(tool.map(|t| t.defer_loading), allowed.then_some(deferred));
