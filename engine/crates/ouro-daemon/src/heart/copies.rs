@@ -842,6 +842,7 @@ impl Place {
 }
 
 pub struct Copies {
+    started_ms: u64,
     place: Place,
     store: ArcStore,
     clock: Arc<dyn Clock>,
@@ -1083,6 +1084,7 @@ impl Copies {
             ..State::default()
         };
         Self {
+            started_ms: clock.now_ms(),
             place,
             store,
             clock,
@@ -2728,6 +2730,25 @@ impl OtherCopies for Copies {
         if was_on {
             self.kick();
         }
+    }
+
+    fn line(&self, key: &str, handed_ms: u64) -> Say {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        if state.any_says(key, |t| t.state == "done" || t.went_out == Some(true)) {
+            return Say::Done;
+        }
+        // A copy that starts acts after `SETTLE` at the soonest, so another can have said a line
+        // only if this one restarted, or read no notes for that long, since it was handed over.
+        let old = handed_ms < self.started_ms || now.saturating_sub(handed_ms) >= SETTLE;
+        let stale = now.saturating_sub(state.read_ms) >= SETTLE
+            && (state.blind_since).is_none_or(|since| now.saturating_sub(since) < SETTLE);
+        if !old || now >= state.settle_until && !stale {
+            return Say::Act;
+        }
+        drop(state);
+        self.kick();
+        Say::Wait
     }
 
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool {

@@ -2764,11 +2764,23 @@ impl Host {
             ))
             .is_some(),
         };
-        if said {
-            if handed.from.starts_with("scheduled:")
-                && let Err(error) = store.confirm_relay(&job.key, self.now())
-            {
-                self.alert("relay_receipt_failed", &job.key, &error.to_string());
+        let elsewhere = match self.inner.copies.get() {
+            Some(copies) if !said => copies.line(&job.key, job.params.sent_at),
+            _ => Say::Act,
+        };
+        if elsewhere == Say::Done {
+            self.emit(
+                "answered_by_another_copy",
+                Level::Info,
+                &[("key", json!(job.key))],
+            );
+        }
+        if said || elsewhere == Say::Done {
+            let given = match self.inner.copies.get() {
+                Some(copies) if !said => copies.given(&job.key),
+                _ => Say::Done,
+            };
+            if !self.confirm_reminder(job, given) {
                 let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
                 self.book_replay(job, ctx.attempt);
                 return false;
@@ -2781,7 +2793,10 @@ impl Host {
         };
         // A send still being tried may land with the words in it, and a failed turn goes on from
         // steps that still ask it to say them. Judge once that is over, however long it takes.
-        if says(&sent("j.status = 'attempted'")) || turn.as_ref().is_some_and(tries_again) {
+        if elsewhere == Say::Wait
+            || says(&sent("j.status = 'attempted'"))
+            || turn.as_ref().is_some_and(tries_again)
+        {
             let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
             self.book_replay(job, ctx.attempt);
             return false;
@@ -2796,6 +2811,8 @@ impl Host {
             let runner = &self.inner.runner;
             let sent = runner.send_handed(self, &job.sense_id, conversation_id, handed);
             let Err(error) = sent else {
+                // The other copies hear from this that the person has it.
+                self.confirm_reminder(job, Say::Done);
                 return true;
             };
             if matches!(store.get_side_effect(handed.key), Ok(None)) {
