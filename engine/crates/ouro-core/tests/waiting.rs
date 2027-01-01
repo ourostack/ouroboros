@@ -1395,7 +1395,18 @@ fn a_second_word_beside_its_work_is_not_sent() {
     let ran = speak(ari(false), SOON, vec![word], steps);
     assert_eq!(names(&ran), ["send_message", "shell"]);
     assert_eq!(reached(&ran), ["Checking the timetable."]);
-    assert!(format!("{:?}", ran.history).contains("they were told just before this"));
+    assert!(format!("{:?}", ran.history).contains("this message was not sent"));
+}
+
+#[test]
+fn what_they_write_after_the_word_is_answered_after_the_promised_answer() {
+    let word = Says(words_with_more(false).remove(0));
+    let late = OnceWordBegan(Box::new(SaysAsTheyWrite(says("At 4."))));
+    let again = calls("", &[self::word("again", false), ("r1", "rest", json!({}))]);
+    let ran = speak(ari(false), SOON, vec![word], vec![late, Says(again)]);
+    assert!(format!("{:?}", ran.history).contains("and this"));
+    assert_eq!(ran.answered, [WORD, STEP, STEP]);
+    assert_eq!(reached(&ran)[1..], ["At 4.", "on it"]);
 }
 
 /// Only one of them gets to speak first, and there are never three.

@@ -6484,6 +6484,8 @@ fn drive_on<'scope>(
                 None => deps.cancel.clone(),
             };
             let beside = beside.is_some();
+            // A panic while the word is read ends its request too.
+            let _ends = beside.then(|| EndsWith(asking.clone()));
             let first = kept.take_if(|_| !word_step);
             promised = first.as_ref().is_some_and(|first| first.promised);
             let heard = match (first, until) {
@@ -6851,7 +6853,8 @@ fn drive_on<'scope>(
                 continue;
             }
         }
-        // The answer a word promised goes out as it is. What they wrote since is read first.
+        // The answer a word promised goes out as it is. The `rest` waits until what they wrote since
+        // is read.
         if promised
             && wrote
             && !silent
@@ -7166,6 +7169,15 @@ fn drive_on<'scope>(
             }
             Step::OwnershipLost(err) => return Err(err),
         }
+    }
+}
+
+/// Cancels this request once the turn is done with it.
+struct EndsWith(CancelToken);
+
+impl Drop for EndsWith {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
