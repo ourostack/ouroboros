@@ -107,6 +107,8 @@ struct Passage {
     words: Vec<Arc<str>>,
     /// The longest thing it quotes a person saying.
     said: Option<String>,
+    /// It quotes a person, in however few words.
+    quotes: bool,
     /// It is from the log, or from what a peer's board says people said: the newest comes first.
     dated: bool,
     /// It is among the last people said there, which may have changed what they said before.
@@ -931,7 +933,11 @@ impl Card {
         let mut left = RULINGS;
         for p in &mut passages {
             let recent = p.dated && left > 0;
-            p.said = quote(&p.text, people, if recent { 1 } else { 3 });
+            p.said = quote(&p.text, people, 1);
+            p.quotes = p.said.is_some();
+            if !recent {
+                p.said = quote(&p.text, people, 3);
+            }
             if let Some(said) = p.said.as_ref().filter(|_| recent)
                 && !heard.contains(said)
             {
@@ -1277,7 +1283,7 @@ impl Desk {
                 },
                 start,
                 under,
-                quotes: p.said.is_some(),
+                quotes: p.quotes,
                 file: file_of(p),
                 shown: false,
             }

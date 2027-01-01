@@ -18,7 +18,7 @@ use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord, sen
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -124,30 +124,20 @@ fn shared(friends: &[FriendRecord], serves: &[String]) -> Vec<String> {
 }
 
 /// What `line` quotes one of `people` saying, and nothing else on it. The sentence up to the quote
-/// must name them and nobody else, so that no one else's words go out as theirs. What they said
-/// after that on the line goes too, where its own words name nobody else at all.
-fn words(line: &str, people: &[String]) -> Vec<String> {
+/// must name them and nobody else, so that no one else's words go out as theirs.
+fn words(line: &str, people: &[String]) -> Option<String> {
     let pieces: Vec<&str> = line.split(['"', '\u{201c}', '\u{201d}']).collect();
-    let names = |text: &str| -> Vec<String> {
-        let words = text.split(|c: char| !c.is_alphanumeric());
-        let names = words.filter(|w| w.starts_with(char::is_uppercase));
-        names.map(str::to_string).collect()
-    };
-    let named: BTreeSet<String> = pieces.iter().step_by(2).flat_map(|p| names(p)).collect();
     // Each with the quote after it, if that closes on this line.
     let closed = &pieces[..(pieces.len() - 1) / 2 * 2];
-    let closed = closed.as_chunks().0.iter();
-    let said = closed.filter_map(|[before, said]| {
+    closed.as_chunks().0.iter().find_map(|[before, said]| {
         let sentence = before.rsplit(". ").next()?;
-        let names = names(sentence);
-        let [name] = names.as_slice() else {
-            return None;
-        };
-        let theirs = people.contains(name) && said.split_whitespace().count() > 2;
+        let mut names = sentence
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.starts_with(char::is_uppercase));
+        let name = names.next().filter(|_| names.next().is_none())?;
+        let theirs = people.iter().any(|p| p == name) && said.split_whitespace().count() > 2;
         theirs.then(|| format!("{name}: \"{said}\""))
-    });
-    said.take(if named.len() == 1 { usize::MAX } else { 1 })
-        .collect()
+    })
 }
 
 /// Retain only what a peer could see, not every log in the look-back window. Which
@@ -207,7 +197,7 @@ fn lesson(line: &str, friends: &[FriendRecord], people: &[String]) -> Option<Str
     if names_others(line, friends, people) {
         return None;
     }
-    let theirs = words(line, people).into_iter().next().unwrap_or_default();
+    let theirs = words(line, people).unwrap_or_default();
     let pieces = line.split(['"', '\u{201c}', '\u{201d}']).enumerate();
     let kept = pieces.map(|(i, piece)| match i % 2 {
         0 => piece.to_string(),
@@ -397,7 +387,7 @@ pub(crate) fn made(
             let row = Row {
                 said: quoted
                     .iter()
-                    .flat_map(|line| words(line, &people).into_iter().rev())
+                    .filter_map(|line| words(line, &people))
                     .take(SAID)
                     .map(|said| redactor.redact(said.trim()))
                     .collect(),
