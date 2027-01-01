@@ -692,7 +692,8 @@ fn a_hook_reads_and_prints_letters_in_any_console_character_set() {
              [Console]::Error.WriteLine($path); \
              [Console]::Out.WriteLine('{{\"decision\":\"block\",\"reason\":\"no ' + $path + '\"}}')"
         );
-        let config = json!({"hooks": [{"event": "preToolUse", "action": {
+        // PowerShell can take over 5 seconds to start on a busy machine.
+        let config = json!({"hooks": [{"event": "preToolUse", "timeout_ms": 30_000, "action": {
             "command": "powershell",
             "args": ["-NoProfile", "-NonInteractive", "-Command", script],
         }}]});

@@ -91,7 +91,7 @@ impl Ws {
 
     fn read(&mut self) -> Value {
         loop {
-            match self.ws.read().expect("connection closed") {
+            match crate::next_message(&mut self.ws).expect("connection closed") {
                 Message::Text(t) => return serde_json::from_str(t.as_str()).unwrap(),
                 _ => continue,
             }

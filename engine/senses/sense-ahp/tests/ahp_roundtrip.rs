@@ -102,7 +102,7 @@ impl Ws {
 
     fn read(&mut self) -> Option<Value> {
         loop {
-            match self.ws.read() {
+            match crate::next_message(&mut self.ws) {
                 Ok(Message::Text(t)) => {
                     FRAMES.fetch_add(1, Ordering::SeqCst);
                     return Some(serde_json::from_str(t.as_str()).unwrap());
