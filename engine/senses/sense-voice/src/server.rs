@@ -166,6 +166,7 @@ fn route(req: &HttpRequest, st: &ServerState) -> HttpResponse {
             refuse_call(st, TRANSPORT_PSTN, "outbound_call_not_placed_here");
             return xml(HANGUP_TWIML.into());
         }
+        st.handler.line_asks(call_sid);
         let nonce = random_token_hex(16);
         return xml(admit_incoming_call(
             &st.cfg,

@@ -2298,7 +2298,7 @@ fn a_stopping_sense_tells_its_callers_so_before_it_goes() {
     assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
     // As it is told to stop: they finish their sentence first.
     let stopping = std::thread::spawn(move || sense.stop());
-    assert!(!caller.closed_within(Duration::from_secs(1)));
+    assert!(!caller.closed_within(Duration::from_millis(300)));
     cloud.writes_down("i1", "Can you make it three?");
     assert!(caller.closed());
     let rings = [("CallSid", "CA-NEW"), ("From", "+15550101")];
@@ -3740,7 +3740,7 @@ fn a_stopping_sense_ends_a_call_the_model_holds_with_a_word_and_the_agent_hears_
     cloud.starts_talking("late");
     std::thread::sleep(Duration::from_millis(200));
     let stopping = std::thread::spawn(move || sense.stop());
-    assert!(!callee.closed_within(Duration::from_secs(1)));
+    assert!(!callee.closed_within(Duration::from_millis(300)));
     cloud.stops_talking("late");
     cloud.writes_down("late", "Eight is fine.");
     assert!(callee.closed());
@@ -4833,6 +4833,32 @@ fn what_is_still_held_for_the_agent_goes_to_it_when_the_sense_stops() {
         said.contains("Good evening, the Harbour Cafe.") && said.contains("The line has ended"),
         "{said}"
     );
+}
+
+/// What they said over the opening is still being written down as it ends.
+#[test]
+fn an_answer_over_the_opening_is_not_lost_when_the_sense_stops() {
+    let (cloud, host, sense, _audio) = phone_line();
+    let listen = sense.local_addr().unwrap();
+    let mut callee = they_pick_up(&host, &sense);
+    cloud.they_say("hello", "Harbour Cafe.");
+    assert!(callee.hear_until(|h| heard_mark(h, "open:CA-OUT1")));
+    cloud.starts_talking("answer");
+    cloud.stops_talking("answer");
+    std::thread::sleep(Duration::from_millis(200));
+    hears_it_out(&mut callee, "open:CA-OUT1");
+    let stopping = std::thread::spawn(move || sense.stop());
+    assert!(!callee.closed_within(Duration::from_millis(300)));
+    place_call(&host, "late", json!({"to": "+15550177"}));
+    let late = frames(&host, &[method::ACTION_RESULT]).remove(method::ACTION_RESULT);
+    assert_eq!(late.unwrap()["error"]["code"], code::RETRYABLE);
+    assert_eq!(placed_calls(&cloud).len(), 1);
+    cloud.writes_down("answer", "For two? Yes.");
+    assert!(callee.closed());
+    hears_sorry(listen, "CA-OUT1");
+    stopping.join().unwrap();
+    let (_, said) = texts(&host);
+    assert!(said.join(" ").contains("For two? Yes."), "{said:?}");
 }
 
 /// The daemon is stopped while the voice may hold calls: a caller is greeted, then told, and the

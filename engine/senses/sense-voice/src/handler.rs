@@ -22,12 +22,10 @@ use ouro_sense_sdk::{
 use ouro_voice_sense::control::{
     Followed, VoiceAnswer, VoiceControlCommand, decode_control_request,
 };
-use ouro_voice_sense::floor::{
-    BargeInCancel, FloorDecision, GateAction, VoiceFloorController, VoiceFloorOwner,
-};
+use ouro_voice_sense::floor::{BargeInCancel, FloorDecision, GateAction, VoiceFloorController};
 use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager, ReconnectConfig};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -255,6 +253,9 @@ pub struct ActiveCallState {
     opening: Option<Opening>,
     /// On a call the model waits to talk on: whether the host lets them in, once it says.
     let_in: Option<Receiver<bool>>,
+    /// What they have begun to say that isn't on its way to the agent yet, by the model's item. The
+    /// floor is theirs for less: not during the opening, nor once it is written down.
+    unsent: HashSet<String>,
     /// How often the agent has been put on the line. 0 at the end means they heard nothing.
     replies: u32,
 }
@@ -283,6 +284,11 @@ impl Drop for Stays<'_> {
 fn still_open(why: &str) -> RpcError {
     let message = format!("The line is still open: {why}, so they may not have heard all you said");
     RpcError::new(code::TERMINAL, message)
+}
+
+/// Forgets the lines Twilio hasn't asked about in time, because they hung up just then.
+fn forget_silent(lines: &mut HashMap<String, Option<Instant>>) {
+    lines.retain(|_, asks| asks.is_none_or(|since| since.elapsed() < TOLD));
 }
 
 /// Who wants to hang up.
@@ -359,7 +365,8 @@ pub struct VoiceHandler {
     talk_news: Condvar,
     /// Since when the sense is stopping, if it is: no call can go on.
     stopping: OnceLock<Instant>,
-    /// The calls whose stream is open, and those we ended and when, until Twilio asks what to say.
+    /// The calls whose stream is open, and since when Twilio has been about to ask for something on
+    /// any other.
     lines: Mutex<HashMap<String, Option<Instant>>>,
     line_over: Condvar,
 }
@@ -447,13 +454,15 @@ impl VoiceHandler {
                 self.talk(call_id, |talk| talk.they_stop(now));
             }
             "conversation.item.input_audio_transcription.completed" => {
+                self.on_caller_transcript(call_id, item);
                 let words = event["transcript"].as_str();
                 self.talk(call_id, |talk| talk.written(item, words));
-                self.on_caller_transcript(call_id, item);
+                self.words_queued(call_id, item);
             }
             "conversation.item.input_audio_transcription.failed" => {
-                self.talk(call_id, |talk| talk.written(item, None));
                 self.on_caller_transcript(call_id, item);
+                self.talk(call_id, |talk| talk.written(item, None));
+                self.words_queued(call_id, item);
             }
             kind => {
                 // Before its mark can come back.
@@ -493,6 +502,7 @@ impl VoiceHandler {
         let turn = self.speech_turn(call_id).ok();
         let _dispatch = turn.as_deref().map(lock);
         let interrupts = lock(&self.calls).get_mut(call_id).and_then(|call| {
+            call.unsent.insert(item.into());
             // The opening is heard out.
             let opening = call.opening.as_mut().is_some_and(|o| o.talks(item));
             (!opening).then(|| call.floor.on_caller_speech_started(item))
@@ -784,6 +794,11 @@ impl VoiceHandler {
         key: Option<String>,
         follow: bool,
     ) -> Result<Value, RpcError> {
+        if self.is_stopping() {
+            let why =
+                "the phone line is stopping, and nobody was called: try again once it is back";
+            return Err(RpcError::new(code::RETRYABLE, why));
+        }
         let deadline = Instant::now() + OUTCOME_WAIT;
         let base = &self.public_base_url;
         let words = opening.clone();
@@ -876,9 +891,8 @@ impl VoiceHandler {
         let (busy, greeted) = {
             let calls = lock(&self.calls);
             let call = calls.get(call_id);
-            let busy = call.is_some_and(|c| {
-                c.floor.active_response_id().is_some() || c.floor.owner() == VoiceFloorOwner::Caller
-            });
+            let busy = call
+                .is_some_and(|c| c.floor.active_response_id().is_some() || !c.unsent.is_empty());
             let opening = call.and_then(|c| c.opening.as_ref());
             (busy, opening.is_none_or(|o| o.is_over().is_some()))
         };
@@ -911,9 +925,11 @@ impl VoiceHandler {
         lock(&self.lines).insert(call_id.into(), None);
     }
 
-    /// We ended the line, and Twilio will ask what to say on it.
-    pub(crate) fn line_ended(&self, call_id: &str) {
-        lock(&self.lines).insert(call_id.into(), Some(Instant::now()));
+    /// Twilio is about to ask for something on this line: its stream, or what to say now we ended it.
+    pub(crate) fn line_asks(&self, call_id: &str) {
+        let mut lines = lock(&self.lines);
+        forget_silent(&mut lines);
+        lines.insert(call_id.into(), Some(Instant::now()));
     }
 
     /// The caller is gone, or Twilio is being told what to say to them.
@@ -927,8 +943,7 @@ impl VoiceHandler {
     pub(crate) fn end_lines(&self) {
         let _ = self.stopping.set(Instant::now());
         let mut lines = lock(&self.lines);
-        // Twilio doesn't ask when they hung up at the same moment.
-        lines.retain(|_, ended| ended.is_none_or(|ended| ended.elapsed() < TOLD));
+        forget_silent(&mut lines);
         let _told = self
             .line_over
             .wait_timeout_while(lines, LAST_WORDS + TOLD, |lines| !lines.is_empty());
@@ -1044,6 +1059,7 @@ impl VoiceHandler {
             caller_audio_failing: false,
             placed: false,
             opening: None,
+            unsent: HashSet::new(),
             let_in: None,
             replies: 0,
         };
@@ -1214,6 +1230,7 @@ impl VoiceHandler {
         let (cancel, turn) = {
             let mut calls = lock(&self.calls);
             let call = calls.get_mut(call_id)?;
+            call.unsent.insert(item_id.into());
             if call.opening.as_mut().is_some_and(|o| o.talks(item_id)) {
                 return None;
             }
@@ -1247,6 +1264,13 @@ impl VoiceHandler {
         }
     }
 
+    /// What they said as `item_id` is on its way to the agent, or there was nothing in it.
+    pub(crate) fn words_queued(&self, call_id: &str, item_id: &str) {
+        if let Some(call) = lock(&self.calls).get_mut(call_id) {
+            call.unsent.remove(item_id);
+        }
+    }
+
     /// What the caller said as `item_id` can't be written down. Says whether that is news for the
     /// agent now: while a call opens, the opening passes it on.
     pub fn on_transcription_failed(&self, call_id: &str, item_id: &str) -> bool {
@@ -1254,6 +1278,7 @@ impl VoiceHandler {
         let Some(call) = calls.get_mut(call_id) else {
             return false;
         };
+        call.floor.on_caller_transcript_final(item_id);
         if let Some(opening) = &mut call.opening {
             opening.unclear(item_id);
             return false;
@@ -1296,6 +1321,7 @@ impl VoiceHandler {
         let call = calls.get_mut(call_id)?;
         let _ = call.link.on_socket_drop(now);
         call.floor.on_caller_unheard();
+        call.unsent.clear();
         // The next session never says that they stopped.
         if let Some(opening) = &mut call.opening {
             opening.stops();

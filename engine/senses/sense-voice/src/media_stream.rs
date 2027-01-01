@@ -135,6 +135,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
                     .attr("stopping", st.handler.is_stopping()),
             );
             we_ended_it = true;
+            st.handler.line_asks(call_id);
             break;
         }
         if active.is_none() && st.handler.is_stopping() {
@@ -255,9 +256,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
         st.handler.wait_written(&call_id);
         st.handler.tell_the_end(&st.client, &call_id);
         st.handler.detach_media(&call_id);
-        if we_ended_it {
-            st.handler.line_ended(&call_id);
-        } else {
+        if !we_ended_it {
             st.handler.line_over(&call_id);
         }
     }
