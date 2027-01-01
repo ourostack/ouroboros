@@ -237,7 +237,11 @@ impl VoiceSense {
         signals::end_by(told.load(Ordering::SeqCst));
     }
 
+    /// Ends the calls going on, each with a word to the caller, then the sense.
     pub fn stop(mut self) {
+        // A restart brings the host back first, while the sense may still wait to try it again.
+        self.client.hurry();
+        self.handler.end_lines();
         if let Some(s) = self.server.take() {
             s.stop();
         }
