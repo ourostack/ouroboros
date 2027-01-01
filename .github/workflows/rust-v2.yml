@@ -442,6 +442,14 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: cargo test -p ouro-vault --locked -- --ignored
 
+      # Alone, so no other crate turns ouro-core's machine-id on: an app that has its own SQLite can use both.
+      - name: The turn loop and the model clients build without SQLite
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo check --locked -p ouro-providers
+          cargo tree --locked -p ouro-providers -e normal > "$RUNNER_TEMP/tree.txt"
+          if grep -E 'rusqlite|libsqlite3-sys' "$RUNNER_TEMP/tree.txt"; then exit 1; fi
+
       - name: Acyclic layer & public lockfile check
         if: matrix.os == 'ubuntu-latest' && matrix.slice == 1
         run: |

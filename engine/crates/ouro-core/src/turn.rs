@@ -338,11 +338,13 @@ pub fn read_local_machine_name() -> Option<String> {
 }
 
 /// This machine's stable id, made on first use.
+#[cfg(feature = "machine-id")]
 pub fn local_machine_id() -> std::io::Result<String> {
     let path = machine_file().ok_or(std::io::ErrorKind::NotFound)?;
     local_machine_id_at(&path, local_host_id, &crate::OsRng, jiff::Timestamp::now())
 }
 
+#[cfg(feature = "machine-id")]
 fn local_machine_id_at(
     path: &std::path::Path,
     hostname: impl FnOnce() -> &'static str,
@@ -395,6 +397,7 @@ fn local_machine_id_at(
     Ok(id)
 }
 
+#[cfg(feature = "machine-id")]
 fn new_machine_record(
     prior: &serde_json::Value,
     id: &str,
@@ -7833,7 +7836,7 @@ fn process_calls(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "machine-id"))]
 #[allow(clippy::unwrap_used)]
 mod machine_identity_tests {
     use super::*;

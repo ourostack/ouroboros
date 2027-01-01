@@ -15,7 +15,7 @@ test-telemetry = []
 handed-notes = []
 
 [dependencies]
-ouro-core.workspace = true
+ouro-core = { workspace = true, features = ["machine-id"] }
 jiff.workspace = true
 ouro-arc.workspace = true
 ouro-mind.workspace = true
