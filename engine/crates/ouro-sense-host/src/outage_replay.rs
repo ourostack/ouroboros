@@ -93,6 +93,8 @@ struct State {
     sweeping: bool,
     /// Counts requests to sweep, so a sweep that ends never clears a request made during it.
     sweep_requests: u64,
+    /// The thread looks right now.
+    looking: bool,
 }
 
 impl Shared {
@@ -103,7 +105,8 @@ impl Shared {
 
     /// Sleeps while no turn waits, then for one `tick`; false once the host stops.
     fn next_look(&self, tick: Duration) -> bool {
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
+        state.looking = false;
         let state = self
             .wake
             .wait_while(state, |s| !s.stopped && s.booked.is_empty() && !s.sweeping)
@@ -111,11 +114,12 @@ impl Shared {
         if state.stopped {
             return false;
         }
-        let (state, _) = self
+        let (mut state, _) = self
             .wake
             .wait_timeout_while(state, tick, |s| !s.stopped)
             .unwrap_or_else(PoisonError::into_inner);
-        !state.stopped
+        state.looking = !state.stopped;
+        state.looking
     }
 }
 
@@ -154,6 +158,12 @@ impl Replays {
         state.sweeping = true;
         state.sweep_requests += 1;
         self.shared.wake.notify_all();
+    }
+
+    /// Whether the thread has nothing to look for, and isn't looking.
+    pub(crate) fn rest(&self) -> bool {
+        let state = lock(&self.shared.state);
+        state.booked.is_empty() && !state.sweeping && !state.looking
     }
 
     /// Requests so far; a sweep reads it before it starts and hands it to [`Self::end_sweep`].
