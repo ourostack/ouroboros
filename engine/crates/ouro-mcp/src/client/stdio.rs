@@ -137,7 +137,9 @@ impl StdioTransport {
         let running = matches!(ouro_core::hooks::peek_child(&mut child), Ok(None));
         if running {
             self.killed.store(true, Ordering::SeqCst);
-            ouro_core::hooks::stop_process_group(&mut child);
+            ouro_core::hooks::kill_group(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
         }
         if !running {
             ouro_core::hooks::kill_group(child.id());
@@ -452,7 +454,7 @@ mod tests {
                     .output()
                     .unwrap();
                 let state = String::from_utf8(output.stdout).unwrap();
-                !state.trim().is_empty() && !state.trim().starts_with('Z')
+                !state.trim().is_empty()
             };
             transport.close();
             let deadline = Instant::now() + Duration::from_secs(2);
