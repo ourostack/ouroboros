@@ -226,6 +226,10 @@ export interface OuroCliDeps {
   findOuroV2?: () => string | null
   /** Installs ouro-v2 where findOuroV2 looks; unset where this computer has none to install. */
   installOuroV2?: () => Promise<void>
+  /** Whether launchd keeps v1's daemon running here, and so starts it again whenever it stops. */
+  v1JobLoaded?: () => boolean
+  /** Stops launchd from keeping v1's daemon running until `ouro up` or the next login. */
+  unloadV1Job?: () => void
   /** The Copilot address GitHub gives a token's account. */
   discoverCopilotBaseUrl?: (token: string) => Promise<string>
   runAuthFlow?: (input: RuntimeAuthInput) => Promise<RuntimeAuthResult>
