@@ -743,6 +743,8 @@ pub struct McpClientTools {
     keeps_stderr: bool,
     /// The calls that must not happen twice and never got an answer.
     unanswered: Book,
+    /// Told when a call to a desk may have changed a card.
+    desk_changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// A tool as its server lists it, for a person or a script choosing one to call.
@@ -2704,6 +2706,7 @@ impl McpClientTools {
         updates::identify(&bundle_root, &mut slots);
         Self {
             unanswered: Book::new(&bundle_root),
+            desk_changed: OnceLock::new(),
             bundle_root,
             credentials,
             redactor,
@@ -2746,6 +2749,11 @@ impl McpClientTools {
     pub fn with_sampler(mut self, sampler: Arc<dyn ClientHandler>) -> Self {
         self.sampler = Some(sampler);
         self
+    }
+
+    /// Calls `tell` after each call to a desk, which may have changed a card.
+    pub(crate) fn on_desk_change(&self, tell: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.desk_changed.set(tell);
     }
 
     /// Gives it the agent's store, once that is open.
@@ -3678,7 +3686,14 @@ impl ToolExecutor for McpClientTools {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> ToolOutcome {
-        self.pointed_on(self.run(call, ctx, cancel, None), ctx.trust)
+        let out = self.run(call, ctx, cancel, None);
+        // Also after an error: a call that ran out of time may have written its card.
+        if names_server(&call.name, super::desk::SERVER)
+            && let Some(tell) = self.desk_changed.get()
+        {
+            tell();
+        }
+        self.pointed_on(out, ctx.trust)
     }
 
     fn why_missing(&self, tool: &str) -> Option<String> {

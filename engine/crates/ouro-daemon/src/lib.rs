@@ -3708,6 +3708,12 @@ impl Daemon {
 
     /// Tells the scheduler about the agent's other copies.
     pub fn set_copies(&self, copies: Arc<heart::copies::Copies>) {
+        let told = Arc::downgrade(&copies);
+        self.mcp_tools.on_desk_change(Box::new(move || {
+            if let Some(copies) = told.upgrade().filter(|copies| copies.cards_news()) {
+                copies.kick();
+            }
+        }));
         let _ = self.copies.set(copies);
     }
 
@@ -7882,9 +7888,15 @@ impl Daemon {
 
     /// What was said in the chat of `req` on the agent's other copies, and whether any of it may
     /// be missing.
-    fn quotes(&self, req: &TurnRequest, history: &[Message]) -> Option<String> {
-        let words = self.copies()?.conversation(req, history)?;
-        Some(self.redactor.redact(&words))
+    /// With `whole`, when only Family reads the chat, also which cards changed there.
+    fn quotes(&self, req: &TurnRequest, history: &[Message], whole: bool) -> Option<String> {
+        let copies = self.copies()?;
+        // The chat first: it reads the newest notes.
+        let mut missed = false;
+        let words = copies.conversation(req, history, whole, &mut missed);
+        let cards = whole.then(|| copies.cards_elsewhere(missed)).flatten();
+        let words: Vec<_> = words.into_iter().chain(cards).collect();
+        (!words.is_empty()).then(|| self.redactor.redact(&words.join("\n")))
     }
 
     fn build_user_message(&self, req: &TurnRequest) -> Message {
@@ -8095,7 +8107,11 @@ impl Daemon {
         preparation.next(Phase::Evidence);
         // First, because it reads the other copies' notes, and the rest of the evidence tells what
         // they hold too.
-        let quotes = self.quotes(req, &history);
+        let whole = self
+            .view(req, &shared.arc, &req.session)
+            .for_board(req)
+            .whole;
+        let quotes = self.quotes(req, &history, whole);
         mailbox.beat();
         let mut evidence = if private_notice {
             self.volatile_context(req)
@@ -9197,6 +9213,8 @@ impl Daemon {
             },
             ..self.view(req, &shared.arc, &req.session)
         };
+        // Outside a group `whole` is from before the approval was asked for.
+        let only_family = view.whole && req.trust == Trust::Family;
         let history_trust = if group {
             view.history_trust(req.trust)
         } else {
@@ -9313,7 +9331,7 @@ impl Daemon {
                 .or_else(|| Some(req.session.split_once(':')?.0.into())),
             ..req.clone()
         };
-        if let Some(quotes) = self.quotes(&asked, &history) {
+        if let Some(quotes) = self.quotes(&asked, &history, only_family) {
             looped.only_in_requests(opened, quotes);
         }
         let rng = OsRng;

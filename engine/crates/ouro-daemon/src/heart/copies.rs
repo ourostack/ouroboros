@@ -55,6 +55,7 @@ mod calls;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) use calls::{FOR_ANOTHER, abroad};
 pub(crate) mod cancels;
+mod cards;
 mod conversation;
 pub(crate) mod loss;
 mod texts;
@@ -140,6 +141,9 @@ struct Note {
     conversation: Option<String>,
     #[serde(skip)]
     words: Option<Arc<conversation::Snapshot>>,
+    /// It stopped with a card changed that `conversation` doesn't tell of.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cards_untold: bool,
     #[serde(default)]
     receipts: Vec<HabitReceipt>,
     /// When this copy last warned about each peer doctor line in the note window.
@@ -737,6 +741,8 @@ struct State {
     worked: BTreeMap<String, u64>,
     /// What the last note that went out said worked here.
     told_worked: HashSet<String>,
+    /// The changed cards that the last note told of.
+    told_cards: Vec<cards::Seen>,
     /// For [`Note::before`].
     before: Option<Before>,
     /// What this machine's last note said worked has been taken over from it.
@@ -1518,6 +1524,7 @@ impl Copies {
             running_habits: Some(here.running_habits),
             conversation: None,
             words: None,
+            cards_untold: false,
             receipts,
             peer_warnings,
             task_sources: store.task_sources(&tasks).map_err(err)?,
@@ -1586,7 +1593,8 @@ impl Copies {
     fn push(&self, note: Note, now: u64, claims: Vec<(String, u64)>) -> Result<(), String> {
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let note = Note {
-            conversation: self.keep_words(now, &key),
+            // Without the daemon there is nobody to tell of the chats and cards again.
+            conversation: self.keep_words(now, &key).or(note.conversation),
             ..note
         };
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
@@ -2538,7 +2546,7 @@ impl Copies {
         };
         let due = self.clock.now_ms().saturating_sub(noted) >= LONE_NOTE;
         // Also with no other copy up: one that starts once this machine has gone needs it then.
-        let chat_news = self.chat_news.swap(false, Ordering::SeqCst);
+        let chat_news = self.chat_news.swap(false, Ordering::SeqCst) || self.cards_news();
         if (first || news || due || chat_news || !self.alone())
             && self.publish(false).is_err()
             && chat_news
@@ -2701,6 +2709,8 @@ pub fn say_stopped_from(
     // Its work as the store has it now, or another machine would do again what ended since the
     // last note. What only the daemon that ran could tell is as it last said.
     let note = Note {
+        cards_untold: copies.cards_untold(last.conversation.as_deref()),
+        conversation: last.conversation,
         senses: last.senses,
         teams: last.teams,
         asking: last.asking,
