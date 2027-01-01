@@ -1027,12 +1027,23 @@ jobs:
           base64 --decode <<< "$CERTIFICATE" > "$RUNNER_TEMP/signing.p12"
           printf %s "$PASSWORD" > "$RUNNER_TEMP/signing.password"
           unset CERTIFICATE PASSWORD
+          # The file holds Apple's own certificate too, and given the whole file rcodesign 0.29.0 took that one to sign with.
+          # So it gets our key and the one certificate that belongs to it. `-legacy`: what a Mac exports is encrypted the old way.
+          from_p12() { openssl pkcs12 -in "$RUNNER_TEMP/signing.p12" -passin "file:$RUNNER_TEMP/signing.password" -legacy "$@"; }
+          from_p12 -nocerts -nodes | openssl pkey -out "$RUNNER_TEMP/signing.key"
+          from_p12 -nokeys | awk -v to="$RUNNER_TEMP/signing.cert." '/BEGIN CERTIFICATE/{n++; on=1} on{print > (to n)} /END CERTIFICATE/{on=0}'
+          for c in "$RUNNER_TEMP"/signing.cert.*; do
+            if [ "$(openssl x509 -in "$c" -noout -pubkey)" = "$(openssl pkey -in "$RUNNER_TEMP/signing.key" -pubout)" ]; then
+              cat "$RUNNER_TEMP/signing.key" "$c" > "$RUNNER_TEMP/signing.pem"
+            fi
+          done
+          test -s "$RUNNER_TEMP/signing.pem" || { echo "::error::No certificate in the signing file belongs to its key."; exit 1; }
           sign() {
             local file="$1" name="${1##*/}" pause entitlements=()
             if [ "$name" = ouro-v2 ]; then entitlements=(--entitlements-xml-file engine/crates/ouro-cli/ouro-v2.entitlements); fi
             # Apple's timestamp server doesn't always answer.
             for pause in 5 15 30 stop; do
-              "$RUNNER_TEMP/rcodesign" sign --p12-file "$RUNNER_TEMP/signing.p12" --p12-password-file "$RUNNER_TEMP/signing.password" \
+              "$RUNNER_TEMP/rcodesign" sign --pem-file "$RUNNER_TEMP/signing.pem" \
                 --for-notarization --code-signature-flags runtime ${entitlements[@]+"${entitlements[@]}"} --binary-identifier "bot.ouro.$name" "$file" && break
               [ "$pause" != stop ] || return 1
               echo "Signing $file failed; trying again in $pause seconds."
