@@ -1,0 +1,1 @@
+Internal: tests of the senses wait up to 60 seconds for what the sense should send, where many gave up after 2 to 20, so a busy machine no longer fails them. Nothing changes for people who use Ouroboros.
