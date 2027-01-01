@@ -3820,3 +3820,55 @@ fn a_file_going_up_holds_up_no_other_chat() {
     assert!(matches!(uploaded, Some(Ok(_))), "{uploaded:?}");
     sense.stop();
 }
+
+/// Messages can't say who belongs. It does say who added whom to a group, by their rows.
+#[test]
+fn who_added_somebody_to_a_group_comes_from_its_newest_add() {
+    use ouro_sense_sdk::{ActionName, ActionRequest, HostMeta, SenseHandler};
+    let added = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let rows = Arc::clone(&added);
+    let (addr, calls, _) = mock_with(move |path, ask| match path {
+        "/api/v1/chat/orchard" => Some(json!({"status": 200, "data": {"participants": [
+            {"originalROWID": 4, "address": "+15550100001"},
+            {"originalROWID": 7, "address": "+15550100007"},
+        ]}})),
+        "/api/v1/message/query" => Some(target_page(ask, rows.lock().unwrap().clone())),
+        _ => None,
+    })
+    .unwrap();
+    let by = |who: &str| {
+        let answer = stream_handler(addr)
+            .unwrap()
+            .execute_action(&ActionRequest {
+                meta: HostMeta {
+                    nonce: "n".into(),
+                    seq: 1,
+                },
+                request_id: "who".into(),
+                action: ActionName::PersonVouch,
+                deadline: u64::MAX,
+                args: json!({"conversation_id": "orchard", "sender": who}),
+            });
+        answer.result.map(|said| {
+            assert_eq!(said["known"], false);
+            said["added_by"].clone()
+        })
+    };
+    let row = |mine: bool, whom: u64| {
+        json!({"originalROWID": 90, "guid": "add", "otherHandle": whom, "isFromMe": mine,
+               "handle": {"originalROWID": 4, "address": "+1 (555) 010-0001"}})
+    };
+    // There from the start, so nothing says who brought them.
+    assert_eq!(by("+15550100007"), Some(Value::Null));
+    *added.lock().unwrap() = vec![row(false, 7)];
+    assert_eq!(by("+15550100007"), Some(json!("+15550100001")));
+    let asked = calls.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(asked["where"][0]["args"]["row"], 7);
+    // The agent's own account added them: nobody else's word.
+    *added.lock().unwrap() = vec![row(true, 7)];
+    assert_eq!(by("+15550100007"), Some(Value::Null));
+    // An answer about somebody else is none.
+    *added.lock().unwrap() = vec![row(false, 4)];
+    assert_eq!(by("+15550100007"), None);
+    assert_eq!(by("+15550100009"), Some(Value::Null), "not in the group");
+}

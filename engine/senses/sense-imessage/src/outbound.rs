@@ -1100,6 +1100,22 @@ impl SenseHandler for IMessageHandler {
                     }
                 }
             }
+            // Messages can't say who belongs, only who brought somebody into a group.
+            ActionName::PersonVouch => {
+                let (chat, who) = (&req.args["conversation_id"], &req.args["sender"]);
+                let (Some(chat), Some(who)) = (chat.as_str(), who.as_str()) else {
+                    return ActionResult::error(
+                        &req.request_id,
+                        RpcError::new(code::INVALID_PARAMS, "missing conversation_id or sender"),
+                    );
+                };
+                match self.api.added_by(chat, who) {
+                    Ok(by) => {
+                        ActionResult::ok(&req.request_id, json!({"known": false, "added_by": by}))
+                    }
+                    Err(e) => ActionResult::error(&req.request_id, e),
+                }
+            }
             _ => ActionResult::error(
                 &req.request_id,
                 RpcError::new(code::UNSUPPORTED, "action not supported by sense-imessage"),

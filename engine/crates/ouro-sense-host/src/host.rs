@@ -91,6 +91,11 @@ pub use side::{BRIEF, HANDED_BACK};
 mod unanswered;
 pub use unanswered::Unanswered;
 
+// Somebody a friend brings into a group, and the one line a stranger gets.
+#[path = "vouches.rs"]
+mod vouches;
+pub use vouches::Vouched;
+
 #[path = "watch.rs"]
 mod watch;
 
@@ -3911,8 +3916,11 @@ impl Host {
             .ok_or_else(|| RpcError::new(code::FORBIDDEN, "sense is not configured"))?;
         // The transport must be one the host bound to this plugin; nothing else is honoured.
         // A sense that checks its senders is asked once the turn starts, so here it may know them.
-        let may_vouch =
-            || self.phoned_lately(&p).is_some() || self.offers(sense_id, ActionName::PersonVouch);
+        let may_vouch = || {
+            self.phoned_lately(&p).is_some()
+                || self.sense_may_vouch(sense_id, &p)
+                || self.spoken_for(&p)
+        };
         let sender = identity::bind_inbound(binding, &self.inner.friends, &p, may_vouch)
             .map_err(|e| RpcError::new(code::FORBIDDEN, e.to_string()))?;
         let unknown = sender.friend_trust == Trust::Stranger || self.unproven(sense_id, &p);
@@ -3933,11 +3941,13 @@ impl Host {
 
     /// Whether only the sense can say who sent this, and hasn't been asked yet.
     fn unproven(&self, sense_id: &str, p: &InboundParams) -> bool {
-        let (from, tenant) = (p.sender_external_id.as_str(), tenant_of(p));
-        self.offers(sense_id, ActionName::PersonVouch)
-            && !(self.inner.friends)
-                .lookup_in_tenant(&p.transport, from, tenant)
-                .is_some_and(|f| f.trust_level > Trust::Stranger)
+        let Some(binding) = self.inner.config.binding(sense_id) else {
+            return true;
+        };
+        let known = || self.phoned_lately(p).is_some() || self.spoken_for(p);
+        self.sense_may_vouch(sense_id, p)
+            && identity::bind_inbound(binding, &self.inner.friends, p, known)
+                .map_or(true, |from| from.friend_trust == Trust::Stranger)
     }
 
     /// A known sender's message is always kept. Anyone can send the agent one, so those from people
@@ -4796,10 +4806,14 @@ impl Host {
     }
 
     /// Whether someone with no friend record may talk to the agent all the same: it phoned them
-    /// lately, or a sense that can check its senders knows them. `Err` says why it couldn't tell.
+    /// lately, a friend brought them into this group or says they're with them, or a sense that can
+    /// check its senders knows them. `Err` says why it couldn't tell.
     fn sense_vouches(&self, sense_id: &str, p: &InboundParams) -> Result<bool, RpcError> {
-        if self.phoned_lately(p).is_some() {
+        if self.phoned_lately(p).is_some() || self.spoken_for(p) {
             return Ok(true);
+        }
+        if !self.could_be_brought(p) {
+            return Ok(false);
         }
         // Read from one link: another may take its place at any moment.
         let link = lock(&self.inner.links).get(sense_id).cloned();
@@ -4811,8 +4825,11 @@ impl Host {
         if !link.capabilities.actions.iter().any(|a| a == vouch) {
             return Ok(false);
         }
-        let args =
-            json!({"conversation_id": p.conversation_id, "transport_meta": p.transport_meta});
+        let args = json!({
+            "conversation_id": p.conversation_id,
+            "sender": p.sender_external_id,
+            "transport_meta": p.transport_meta,
+        });
         let id = self
             .request_action(sense_id, ActionName::PersonVouch, args)
             .map_err(|e| RpcError::new(code::RETRYABLE, e.to_string()))?;
@@ -4821,7 +4838,10 @@ impl Host {
             .ok_or_else(|| RpcError::new(code::RETRYABLE, "the sense didn't answer in time"))?;
         match answer.error {
             Some(e) => Err(e),
-            None => Ok(answer.result.is_some_and(|said| said["known"] == true)),
+            None => Ok(answer.result.is_some_and(|said| {
+                said["known"] == true
+                    || (said["added_by"].as_str()).is_some_and(|by| self.brought_by(by, p))
+            })),
         }
     }
 
@@ -4920,13 +4940,15 @@ impl Host {
             }
             None => {
                 "once your owner has said who they are, a friend record of acquaintance or above \
-                 lets them in; one made from a group needs `set_access` admissionState `active`"
+                 lets them in; one made from a group needs `set_access` admissionState `active`. \
+                 In a group, a friend who is in it too can say they're with them (`vouch_for`)"
             }
         };
+        let unsure = unchecked.is_some();
         let told = match unchecked {
             Some(why) => format!(
-                "{who} wrote and got no turn, because checking whether they are a colleague \
-                 failed ({why}). They may be one"
+                "{who} wrote and got no turn, because checking whether they belong here \
+                 failed ({why}). They may"
             ),
             None if call => self.call_held(kind, p),
             None => format!("{kind}, {who}, wrote, and strangers don't start a turn"),
@@ -4947,6 +4969,11 @@ impl Host {
             Some((true, unsure)) => format!("{told}. {unsure}"),
             Some((false, saved)) => format!("{told}. They are {saved}"),
             None => told,
+        };
+        let answered = !(unsure || shut_out || screened.is_some()) && self.answer_stranger(job);
+        let told = match answered {
+            true => format!("{told}. They were told, once, that you don't know them yet"),
+            false => told,
         };
         let note = json!({
             "session": session_of(ck, p),

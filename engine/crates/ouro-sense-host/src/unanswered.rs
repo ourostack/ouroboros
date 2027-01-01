@@ -124,7 +124,7 @@ impl Host {
     }
 
     /// Whether a group message is meant for the agent: it mentions it, names it or answers it.
-    fn is_for_me(&self, p: &InboundParams) -> bool {
+    pub(super) fn is_for_me(&self, p: &InboundParams) -> bool {
         let me = &self.inner.config.agent_id;
         let named = |text: &str| {
             text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '\u{2019}'))

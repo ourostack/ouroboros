@@ -811,6 +811,48 @@ impl BlueBubblesApi {
         })
     }
 
+    /// Who last added `who` to the chat, by address. `None` when nothing in it says so, such as for
+    /// someone who was there from its start, and when this account did it.
+    pub fn added_by(&self, chat_guid: &str, who: &str) -> Result<Option<String>, RpcError> {
+        let path = format!("api/v1/chat/{}", encode_segment(chat_guid));
+        let url = format!("{}&with=participants", self.endpoint(&path)?);
+        let chat = self.get_json(&path, &url, None)?;
+        let who = crate::event::normalize_handle(who);
+        let address = |person: &Value| {
+            let address = crate::event::normalize_handle(person["address"].as_str()?);
+            (!address.is_empty()).then_some(address)
+        };
+        // Messages names whom it added by their row in its list of addresses.
+        let Some(row) = (chat["data"]["participants"]
+            .as_array()
+            .into_iter()
+            .flatten())
+        .find(|person| address(person).as_ref() == Some(&who))
+        .and_then(|person| person["originalROWID"].as_u64()) else {
+            return Ok(None);
+        };
+        // Rows come newest first, and a later add is the one that counts.
+        let ask = json!({
+            "chatGuid": chat_guid,
+            "where": [{
+                "statement": "message.item_type = 1 AND message.group_action_type = 0 \
+                              AND message.other_handle = :row",
+                "args": {"row": row},
+            }],
+            "limit": 1,
+        });
+        let rows = self.query_messages(ask, false)?;
+        let Some((_, added)) = rows.first() else {
+            return Ok(None);
+        };
+        if added["otherHandle"].as_u64() != Some(row) {
+            return Err(Self::unreadable_messages());
+        }
+        Ok((added["isFromMe"] != true)
+            .then(|| address(&added["handle"]))
+            .flatten())
+    }
+
     /// Who shares their location in Find My, as BlueBubbles last heard
     /// (`GET api/v1/icloud/findmy/friends`). Empty on macOS 14 and later until BlueBubbles
     /// ships server #824. Never its `refresh`, which quits and reopens Find My.

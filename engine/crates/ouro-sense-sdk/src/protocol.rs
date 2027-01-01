@@ -646,7 +646,9 @@ pub enum ActionName {
     ChannelPin,
     #[serde(rename = "person.locate")]
     PersonLocate,
-    /// Whether the sender of an inbound belongs to who runs the channel: `{"known": bool}`.
+    /// Whether `sender`, who wrote in `conversation_id`, belongs to who runs the channel:
+    /// `{"known": bool}`. A sense that only knows who brought them into a group says that instead,
+    /// as an address in `added_by`, and the host decides what it is worth.
     #[serde(rename = "person.vouch")]
     PersonVouch,
     /// Lets a mail sender in or turns them away: `{"changed": bool}`.
