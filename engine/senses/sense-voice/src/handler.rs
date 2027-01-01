@@ -794,16 +794,17 @@ impl VoiceHandler {
         key: Option<String>,
         follow: bool,
     ) -> Result<Value, RpcError> {
-        if self.is_stopping() {
-            let why =
-                "the phone line is stopping, and nobody was called: try again once it is back";
-            return Err(RpcError::new(code::RETRYABLE, why));
-        }
         let deadline = Instant::now() + OUTCOME_WAIT;
         let base = &self.public_base_url;
         let words = opening.clone();
         let (why, asked_as) = (purpose.clone(), key.clone());
         let dial = || {
+            // Only here: asked again about a call already placed, it answers for that one.
+            if self.is_stopping() {
+                let why =
+                    "the phone line is stopping, and nobody was called: try again once it is back";
+                return Err(RpcError::new(code::RETRYABLE, why));
+            }
             if let Some(words) = &words {
                 self.control.get_ready(words);
             }
