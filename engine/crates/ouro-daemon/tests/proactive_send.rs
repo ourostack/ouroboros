@@ -66,6 +66,7 @@ fn bundle(dir: &Path) -> PathBuf {
                 "cli": {"enabled": true},
                 "imessage": {"enabled": true},
                 "telegram": {"enabled": true},
+                "ahp": {"enabled": true},
                 "a2a": {"enabled": true},
             },
         })
@@ -115,6 +116,8 @@ struct Outbox {
     sent: Mutex<Vec<(String, String)>>,
     reactions: Mutex<Vec<ReactionParams>>,
     arrived: Condvar,
+    /// Refuses everything, while it is set.
+    refuses: std::sync::atomic::AtomicBool,
 }
 
 impl Outbox {
@@ -147,6 +150,11 @@ impl SenseHandler for Outbox {
     }
 
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        if self.refuses.load(Ordering::SeqCst) {
+            let mut error = RpcError::new(code::TERMINAL, "that can't be sent here");
+            error.data = Some(json!({"nothing_sent": true}));
+            return Err(error);
+        }
         let mut sent = self.sent.lock().unwrap();
         sent.push((params.conversation_id, params.text));
         let external_message_id = format!("imsg-{}", sent.len());
@@ -3294,7 +3302,7 @@ fn a_question_nothing_confirmed_is_answered_by_its_number() {
         .unwrap()
         .execute_batch(
             "UPDATE side_effect_journal SET status = 'unknown', receipt = NULL \
-             WHERE idempotency_key LIKE 'ask:%'",
+             WHERE idempotency_key LIKE '%ask:%'",
         )
         .unwrap();
     let shown = world.ari_says("approve");
@@ -3378,7 +3386,7 @@ fn a_job_whose_call_cannot_be_shown_is_told_nobody_was_asked() {
     clock.advance(16 * 60 * 1000);
     scheduler.tick();
     let job = world.job_said("dinner");
-    assert!(job.contains("Nobody could be asked in time"), "{job}");
+    assert!(job.contains("Nobody was asked in time"), "{job}");
 }
 
 #[test]
@@ -3755,7 +3763,7 @@ fn a_job_nobody_could_be_asked_about_is_told_so() {
     clock.advance(16 * 60 * 1000);
     scheduler.tick();
     let job = world.job_said("dinner");
-    assert!(job.contains("Nobody could be asked in time"), "{job}");
+    assert!(job.contains("Nobody was asked in time"), "{job}");
     assert!(job.contains("Done with the table."), "{job}");
 }
 
@@ -3787,7 +3795,7 @@ fn a_request_that_arrived_only_in_part_was_not_asked() {
     clock.advance(16 * 60 * 1000);
     scheduler.tick();
     let job = world.job_said("party");
-    assert!(job.contains("Nobody could be asked in time"), "{job}");
+    assert!(job.contains("Nobody was asked in time"), "{job}");
 }
 
 /// The daemon died once the job had asked again, before it noted that the first answer was used.
@@ -4655,7 +4663,7 @@ fn a_turn_that_does_not_ask_sends_no_request_and_the_job_ends_without_it() {
         scheduler.tick();
         assert_eq!(world.waiting(), 0);
         let job = world.job_said("dinner");
-        assert!(job.contains("Nobody could be asked in time"), "{job}");
+        assert!(job.contains("Nobody was asked in time"), "{job}");
         assert!(job.contains("Done with the table."), "{job}");
     }
 }
@@ -4700,6 +4708,48 @@ fn a_request_that_cannot_go_out_yet_goes_out_later_and_once() {
 }
 
 #[test]
+fn a_request_the_chat_refused_is_not_said_to_go_out_later() {
+    let (world, _, _) = brought(Brought::Says("NO_REPLY"));
+    world.outbox.refuses.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        let said = world.asks_from(CHAT);
+        assert!(!said.contains("goes out by itself"), "{said}");
+        assert!(said.contains("refused this send"), "{said}");
+    }
+}
+
+/// Its chats outlive the client that opened them, so a request can wait there.
+#[test]
+fn an_ahp_chat_is_asked_though_no_turn_runs_there() {
+    let (world, clock) = World::at_send_time();
+    let ari = json!({
+        "id": "friend-ari", "name": "Ari", "trustLevel": "family",
+        "externalIds": [{"provider": "ahp", "externalId": "ari-desk"}],
+    });
+    write_file(&world.root, "friends/friend-ari.json", &ari.to_string());
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "ahp").unwrap();
+    let plugin = connect(&host, "ahp", &token, Arc::clone(&world.outbox));
+    let hello = InboundParams {
+        idempotency_key: world.next_key("inbound"),
+        transport: "ahp".into(),
+        conversation_id: "ahp-chat:/desk".into(),
+        thread_id: None,
+        sender_external_id: "ari-desk".into(),
+        sent_at: 1_000,
+        content_blocks: vec![ContentBlock::Text { text: "Hi".into() }],
+        attachments: vec![],
+        transport_meta: Value::Null,
+    };
+    assert!(plugin.send_inbound(&hello).unwrap().accepted);
+    world.only_what_comes_now();
+    let made_by = "ahp:ahp-chat:/desk";
+    jobs_made_in(made_by, &["dinner"], &world, &clock, Arc::default());
+    let sent = world.texts();
+    assert!(sent.iter().any(|t| t.contains("approve 101")), "{sent:?}");
+}
+
+#[test]
 fn a_chat_whose_last_message_was_in_a_thread_asks_in_the_chat() {
     let (world, clock) = World::at_send_time();
     let plugin = telegram_with_ari(&world);
@@ -4712,13 +4762,22 @@ fn a_chat_whose_last_message_was_in_a_thread_asks_in_the_chat() {
         sent_at: 1_000,
         content_blocks: vec![ContentBlock::Text { text: "Hi".into() }],
         attachments: vec![],
-        transport_meta: Value::Null,
+        transport_meta: json!({"reply_to": {"message_id": "old"}}),
     };
     assert!(plugin.send_inbound(&threaded).unwrap().accepted);
     world.only_what_comes_now();
     jobs_made_in("telegram:77", &["dinner"], &world, &clock, Arc::default());
     let sent = world.texts();
     assert!(sent.iter().any(|t| t.contains("approve 101")), "{sent:?}");
+    let facts: String = rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root))
+        .unwrap()
+        .query_row(
+            "SELECT payload FROM inbound_journal WHERE idempotency_key LIKE '%ask:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!facts.contains("\"reply_to\""), "{facts}");
 }
 
 #[test]
@@ -4761,5 +4820,5 @@ fn a_chat_nobody_known_wrote_in_gets_no_request() {
     scheduler.tick();
     assert!(world.texts().is_empty());
     let job = world.job_said("dinner");
-    assert!(job.contains("Nobody could be asked in time"), "{job}");
+    assert!(job.contains("Nobody was asked in time"), "{job}");
 }
