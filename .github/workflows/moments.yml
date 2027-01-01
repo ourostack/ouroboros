@@ -19,7 +19,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read]
+        options: [moments, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons]
         default: moments
       release:
         description: "follow-up-read: published v2 tag to test; empty tests this branch"
@@ -36,6 +36,8 @@ on:
       - .github/moments/**
       - engine/crates/ouro-daemon/examples/scoped_feedback.rs
       - engine/crates/ouro-daemon/src/proprioception/moments.rs
+      - engine/crates/ouro-daemon/examples/shown_lessons.rs
+      - engine/crates/ouro-daemon/src/proprioception/applies.rs
       - engine/crates/ouro-daemon/examples/moments/**
       - engine/crates/ouro-daemon/examples/tool_gap.rs
       - engine/crates/ouro-daemon/examples/on_a_call.rs
@@ -285,6 +287,33 @@ jobs:
           set -o pipefail
           printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" |
             env -u OURO_REAL_SMOKE_SECRETS_JSON subject/engine/target/debug/examples/scoped_feedback "$VERSION" "$ROUNDS" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+
+  shown-lessons:
+    if: github.event_name == 'pull_request' || inputs.play == 'shown-lessons'
+    name: lessons in a file, and shown as they apply
+    runs-on: ubuntu-latest
+    # Chosen 1 January 2027 by the agent building #4130: a cold build and 40 live turns a model. A guess.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check both ways without providers
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --example shown_lessons
+          cargo build --locked -p ouro-daemon --example shown_lessons
+      - name: Count how often each model goes by the lesson
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -o pipefail
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" |
+            env -u OURO_REAL_SMOKE_SECRETS_JSON engine/target/debug/examples/shown_lessons "$ROUNDS" |
             tee -a "$GITHUB_STEP_SUMMARY"
 
   lookup:
