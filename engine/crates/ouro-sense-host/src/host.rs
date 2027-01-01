@@ -321,7 +321,7 @@ impl Job {
 
     /// What the chat is told when no model will: of news as that, and of a person's message as
     /// theirs. `asked` is what each model answered when it was this that they refused.
-    fn refusal_line(&self, asked: Option<&str>) -> String {
+    fn refusal_line(&self, now_ms: u64, asked: Option<&str>) -> String {
         let meta = &self.params.transport_meta;
         let refused = &meta[relay::RELAY_META]["refused"];
         let (news, asked) = match self.tells_refused() {
@@ -330,7 +330,7 @@ impl Job {
         };
         // An agent on an older build knows only the other line for one that wants no answer.
         match news && self.sense_id != "a2a" {
-            true => crate::runner::news_refusal_reply(relay::About::kept(meta), asked),
+            true => crate::runner::news_refusal_reply(relay::About::kept(meta), now_ms, asked),
             false => crate::runner::refusal_reply(asked),
         }
     }
@@ -5549,7 +5549,7 @@ impl Host {
                         )
                     })
                     .transpose();
-                let text = ctx.job.refusal_line(reason.asked());
+                let text = ctx.job.refusal_line(now, reason.asked());
                 let says_line = !(already_sent || split || tell.is_some() || receipt)
                     && (ctx.job.sense_id != "a2a" || ctx.job.params.transport_meta["peer"] == true);
                 let kind = match stream_id {
@@ -5661,7 +5661,7 @@ impl Host {
                     return true;
                 }
                 if ctx.job.tells_refused() {
-                    let text = ctx.job.refusal_line(None);
+                    let text = ctx.job.refusal_line(self.now(), None);
                     return self.deliver(ctx, OutboundKind::Message, None, &text, None);
                 }
                 ctx.rested = true;

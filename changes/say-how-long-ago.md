@@ -1,0 +1,1 @@
+- When no model will pass on news of a job, the line a person gets says how long ago that job was started, such as "8 hours ago". It gave the date and time in UTC before, which could be another day for them.
