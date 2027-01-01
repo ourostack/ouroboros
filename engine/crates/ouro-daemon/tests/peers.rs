@@ -2196,6 +2196,8 @@ struct Restarting {
     daemon: Daemon,
     answers: Cell<bool>,
     started: Cell<Option<u64>>,
+    /// Whether its doctor can be read.
+    readable: Cell<bool>,
     red: RefCell<Vec<Value>>,
     reads: Cell<u32>,
 }
@@ -2213,6 +2215,7 @@ impl Restarting {
             clock,
             answers: Cell::new(true),
             started: Cell::new(Some(now - 24 * 60 * 60_000)),
+            readable: Cell::new(true),
             red: RefCell::new(vec![]),
             reads: Cell::new(0),
         };
@@ -2243,6 +2246,9 @@ impl Restarting {
                 &idle,
                 &no_kvm,
                 &|_, _| {
+                    if !self.readable.get() {
+                        return Err("timed out".into());
+                    }
                     self.reads.set(self.reads.get() + 1);
                     Ok(DoctorRead {
                         lines: self.red.borrow().clone(),
@@ -2360,6 +2366,39 @@ fn a_message_without_a_reply_is_never_left_to_settle() {
     unanswered["says"] = json!("latest message 12 min ago has no reply");
     peer.says(&[unanswered]);
     peer.next_read();
+    assert_eq!(peer.told().len(), 1);
+}
+
+/// One left to settle says nothing of the others in its area.
+#[test]
+fn a_new_message_without_a_reply_is_told_after_its_sense_was_left_to_settle() {
+    let peer = Restarting::new();
+    let mut unanswered = connecting();
+    unanswered["says"] = json!("latest message 12 min ago has no reply");
+    unanswered["settles"] = Value::Null;
+    peer.says(&[unanswered.clone()]);
+    peer.next_read();
+    assert_eq!(peer.told().len(), 1);
+    peer.minutes(28);
+    peer.restarts();
+    peer.says(&[connecting()]);
+    peer.next_read();
+    peer.says(&[unanswered]);
+    peer.next_read();
+    assert_eq!(peer.told().len(), 2);
+}
+
+#[test]
+fn a_read_that_fails_once_its_peer_has_settled_is_soon_tried_again() {
+    let peer = Restarting::new();
+    peer.minutes(28);
+    peer.restarts();
+    peer.says(&[connecting()]);
+    peer.next_read();
+    peer.readable.set(false);
+    peer.minutes(10);
+    peer.readable.set(true);
+    peer.minutes(5);
     assert_eq!(peer.told().len(), 1);
 }
 
