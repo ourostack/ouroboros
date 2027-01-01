@@ -369,7 +369,7 @@ fn a_strangers_burst_and_one_tried_before_are_gathered_first() {
     let clock = Arc::new(BurstClock::new());
     let tried = runner();
     let rig = burst_rig(clock.clone(), tried.clone());
-    // The last run began a turn with the first of these, and ended before it asked.
+    // The last run began a turn with both of these, and ended before it asked.
     for (key, text) in [("k1", "one"), ("k2", "two")] {
         let params = dm(key, text);
         let key = format!("chat:chat-dm:{key}");
@@ -383,6 +383,7 @@ fn a_strangers_burst_and_one_tried_before_are_gathered_first() {
         rig.store.record_inbound(&event, 1).unwrap();
     }
     rig.store.begin_turn(ONE, 3, 2).unwrap();
+    rig.store.join_turn(ONE, "chat:chat-dm:k2", 2).unwrap();
     let (client, rec) = connected(&rig, typing_caps());
     wait_for("both to be back", || {
         let turns = rig.host.active_turns_snapshot();
