@@ -43,6 +43,7 @@ impl ModelExecutor for Steps {
                     tried: vec![ouro_core::TriedModel {
                         model: "test-model".into(),
                         outcome: "cyber".into(),
+                        said: None,
                     }],
                     then: Vec::new(),
                 }),
