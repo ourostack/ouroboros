@@ -4987,6 +4987,8 @@ fn a_question_is_not_missed_when_an_older_look_is_saved_first() {
 fn a_coding_tools_question_and_result_reach_the_chats_own_turn() {
     let input = Arc::new(OnceLock::<Value>::new());
     let given = Arc::clone(&input);
+    let answer = Arc::new(OnceLock::<Value>::new());
+    let reply = Arc::clone(&answer);
     let mut kit = Kit::with(model(move |prompt, request| {
         Ok(if prompt.contains(NEWS) {
             say(if prompt.contains("Which year?") {
@@ -4994,6 +4996,12 @@ fn a_coding_tools_question_and_result_reach_the_chats_own_turn() {
             } else {
                 "Every fare is in the table."
             })
+        } else if prompt.contains("Please use 2027.") {
+            if has_result(request) {
+                say("I told it.")
+            } else {
+                call("answer", "hand_off", reply.get().unwrap().clone())
+            }
         } else if has_result(request) {
             say("On it.")
         } else {
@@ -5039,22 +5047,23 @@ fn a_coding_tools_question_and_result_reach_the_chats_own_turn() {
     assert_eq!(sent, ["On it.", "Which year?"]);
     no_reminders(&kit.w);
 
-    let (text, is_error) = kit.w.tool_in(
-        "teams:conv-nora",
-        Trust::Family,
-        "hand_off",
-        &json!({"id": id, "say": "2027"}),
-    );
-    assert!(!is_error, "{text}");
+    answer.set(json!({"id": id, "say": "2027"})).unwrap();
+    kit.w.teams().nora_writes("msg-8", "Please use 2027.");
+    assert_eq!(delivered(3), ["On it.", "Which year?", "I told it."]);
     assert_eq!(kit.read(&id, "said"), "session-7: 2027");
     kit.shows(
         &id,
         &json!({"state": "stopped", "text": "Every fare is in the table."}),
     );
-    let sent = delivered(3);
+    let sent = delivered(4);
     assert_eq!(
         sent,
-        ["On it.", "Which year?", "Every fare is in the table."]
+        [
+            "On it.",
+            "Which year?",
+            "I told it.",
+            "Every fare is in the table."
+        ]
     );
     no_reminders(&kit.w);
 }
