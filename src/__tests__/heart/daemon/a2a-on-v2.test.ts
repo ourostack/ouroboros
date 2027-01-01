@@ -99,6 +99,25 @@ describe("ouro a2a card for an agent on ouro-v2", () => {
     })
   })
 
+  it.each(["v1", "v2"])("names and reads a linked bundle on %s", async (engine) => {
+    listens("127.0.0.1:18999")
+    if (engine === "v1") fs.rmSync(path.join(root, "bundle-meta.json"))
+    const kept = path.join(dir, "kept")
+    fs.renameSync(root, kept)
+    fs.symlinkSync(kept, root, process.platform === "win32" ? "junction" : "dir")
+    const caller = a2a(served)
+    await expect(caller.run("card", "--agent", "ad")).rejects.toMatchObject({
+      code: "no-agent",
+      message: "There is no agent named ad here. Agents here: ada.",
+    })
+    expect(caller.fetchImpl).not.toHaveBeenCalled()
+    expect(caller.deps.writeStdout).not.toHaveBeenCalled()
+    const card = JSON.parse(await caller.run("card", "--agent", "ada", "--json"))
+    expect(card.name).toBe("ada")
+    if (engine === "v2") expect(card).toEqual(served)
+    else expect(card.supportedInterfaces[0].url).toMatch(/^http:\/\/127\.0\.0\.1:/)
+  })
+
   it.each([{ enabled: false }, { kind: "library" }])("still fetches an explicitly named agent's card: %j", async (overrides) => {
     listens("127.0.0.1:18999")
     const configPath = path.join(root, "agent.json")

@@ -8661,7 +8661,11 @@ async function executeA2ACommand(command: A2ACliCommand & { agent: string }, dep
   if (command.kind === "a2a.relay") return a2aRelay({ ...command, agent: command.agent }, deps)
   if (command.kind === "a2a.card") {
     if (!fs.existsSync(path.join(agentBundleRoot(command.agent, deps), "agent.json"))) {
-      const here = listAllBundleAgents({ bundlesRoot: deps.bundlesRoot ?? getAgentBundlesRoot(), machineId: null }).map((row) => row.name)
+      const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
+      const here = fs.existsSync(bundlesRoot) ? fs.readdirSync(bundlesRoot)
+        .filter((entry) => entry.endsWith(".ouro") && fs.existsSync(path.join(bundlesRoot, entry, "agent.json")))
+        .map((entry) => entry.slice(0, -5))
+        .sort((left, right) => left.localeCompare(right)) : []
       throw noSuchAgent(command.agent, here)
     }
     if (runsOnV2(command.agent, deps)) return a2aCardOnV2(command, deps)
