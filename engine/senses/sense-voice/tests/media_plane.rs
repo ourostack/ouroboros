@@ -15,7 +15,8 @@ use ouro_voice_sense::control::{dtmf_mulaw, voice_action_capabilities};
 use ouro_voice_sense::floor::{mulaw_to_pcm16, pcm16_to_mulaw};
 use ouro_voice_sense::reconnect::ReconnectConfig;
 use sense_voice::bridge::{
-    BridgeConfig, CredentialProblem, MEDIA_ACTUATOR, TwilioRealtimeBridge, verify_credentials,
+    BridgeConfig, CredentialProblem, FALLBACK_URL, MEDIA_ACTUATOR, TwilioRealtimeBridge,
+    set_fallbacks, verify_credentials,
 };
 use sense_voice::dial::{OUTCOME_WAIT, RING_SECONDS};
 use sense_voice::echo::{LAG, TRIP_MARK};
@@ -25,7 +26,7 @@ use sense_voice::http::{
 use sense_voice::media_stream::websocket_accept;
 use sense_voice::opening::greeting;
 use sense_voice::speech::ToPhone;
-use sense_voice::twilio::{compute_twilio_signature, parse_form_urlencoded};
+use sense_voice::twilio::{compute_twilio_signature, parse_form_urlencoded, stream_failure_twiml};
 use sense_voice::{CallControlSink, CallLeg, UnconfiguredCallControl, VoiceConfig, VoiceSense};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -110,6 +111,8 @@ struct FakeCloud {
     placed: AtomicUsize,
     /// The configured Voice webhook for the account's number.
     voice_url: Mutex<Option<String>>,
+    /// The account's numbers, in place of the two it has otherwise.
+    numbers: Mutex<Option<Value>>,
     caller_id_lookup: Mutex<Option<HeldHandshake>>,
 }
 
@@ -171,7 +174,7 @@ impl FakeCloud {
                 } else {
                     200
                 };
-                if path.contains("/Calls") {
+                if path.contains("/Calls") || path.contains("/IncomingPhoneNumbers/") {
                     let form = url::form_urlencoded::parse(&req.body)
                         .map(|(k, v)| (k.into_owned(), v.into_owned()))
                         .collect();
@@ -187,7 +190,8 @@ impl FakeCloud {
                         held.entered.send(()).unwrap();
                         held.release.recv_timeout(WAIT).unwrap();
                     }
-                    json!({"incoming_phone_numbers": [
+                    let set = self.numbers.lock().unwrap().clone();
+                    set.unwrap_or_else(|| json!({"incoming_phone_numbers": [
                         {"phone_number": "+15550000", "voice_url": "https://other.example.test/incoming"},
                         {"phone_number": "+15550199", "voice_url": self
                             .voice_url
@@ -195,7 +199,7 @@ impl FakeCloud {
                             .unwrap()
                             .clone()
                             .unwrap_or_else(|| format!("{BASE_URL}/incoming"))},
-                    ]})
+                    ]}))
                 } else if path.ends_with("/Calls.json") {
                     let n = self.placed.fetch_add(1, Ordering::SeqCst) + 1;
                     json!({"sid": format!("CA-OUT{n}")})
@@ -884,6 +888,50 @@ fn inbound_text(host: &MockHost) -> String {
         .as_str()
         .unwrap()
         .to_string()
+}
+
+#[test]
+fn a_number_connected_without_a_fallback_gets_one_and_the_owners_stays() {
+    let (cloud, addr) = FakeCloud::start();
+    let answer = format!("{BASE_URL}/incoming");
+    let number = |sid: &str, set: Value| {
+        let mut number = json!({"sid": sid, "voice_url": answer, "voice_fallback_url": "",
+            "voice_application_sid": "", "trunk_sid": null});
+        for (key, value) in set.as_object().unwrap() {
+            number[key] = value.clone();
+        }
+        number
+    };
+    *cloud.numbers.lock().unwrap() = Some(json!({"incoming_phone_numbers": [
+        number("PNempty", json!({})),
+        number("PNnull", json!({"voice_fallback_url": null, "voice_application_sid": null})),
+        number("PNowners", json!({"voice_fallback_url": "https://owner.example.test/oops"})),
+        number("PNanother", json!({"voice_url": "https://other.example.test/incoming"})),
+        number("PNapp", json!({"voice_application_sid": "AP1"})),
+        number("PNtrunk", json!({"trunk_sid": "TK1"})),
+    ]}));
+    assert_eq!(set_fallbacks(&bridge_config(addr), &answer), Ok(2));
+    let form = BTreeMap::from([("VoiceFallbackUrl".into(), FALLBACK_URL.trim().into())]);
+    let set = |sid| {
+        let path = format!("/2010-04-01/Accounts/{ACCOUNT_SID}/IncomingPhoneNumbers/{sid}.json");
+        ("POST".to_string(), path, form.clone())
+    };
+    assert_eq!(*cloud.rest.lock().unwrap(), [set("PNempty"), set("PNnull")]);
+
+    let closed = RefusingAddress::hold();
+    let mut offline = bridge_config(addr);
+    offline.twilio_api_base = format!("http://{}", closed.addr());
+    let why = set_fallbacks(&offline, &answer).unwrap_err();
+    assert!(why.is_retryable(), "{why:?}");
+}
+
+/// The page sends back the TwiML in its own address.
+#[test]
+fn the_fallback_says_what_the_sense_says_when_it_cannot_talk() {
+    let (page, query) = FALLBACK_URL.trim().split_once('?').unwrap();
+    assert_eq!(page, "https://twimlets.com/echo");
+    let says = parse_form_urlencoded(query.as_bytes())["Twiml"].replace('\'', "&apos;");
+    assert!(stream_failure_twiml().ends_with(&says), "{says}");
 }
 
 #[test]

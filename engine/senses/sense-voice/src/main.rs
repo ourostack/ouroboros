@@ -9,9 +9,9 @@
 //! again.
 
 use ouro_sense_sdk::keychain::keychain_secret;
-use ouro_sense_sdk::now_ms;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
+use ouro_sense_sdk::{code, now_ms};
 use sense_voice::bridge::{BridgeConfig, CredentialProblem, TwilioRealtimeBridge};
 use sense_voice::opening::greeting;
 use sense_voice::{CallControlSink, UnconfiguredCallControl, VoiceConfig, VoiceSense};
@@ -216,6 +216,41 @@ fn media_plane(
     }
 }
 
+/// Sees to it that somebody who rings while this sense isn't running is told so. It needs only
+/// Twilio, so it is done whatever else is wrong, and tried again until Twilio can be reached.
+fn set_fallbacks(a: &Args, token: &str, answer_url: String, telemetry: &Arc<dyn TelemetrySink>) {
+    let sid = a.twilio_account_sid.as_deref().map(str::trim);
+    let Some(sid) = sid.filter(|sid| !sid.is_empty()) else {
+        return;
+    };
+    let cfg = BridgeConfig::new(sid, token, "");
+    let telemetry = Arc::clone(telemetry);
+    std::thread::spawn(move || {
+        let tell = |event, level, detail: String| {
+            let event = TelemetryEvent::new("sense_voice", event, level, now_ms());
+            telemetry.emit(event.attr("detail", detail));
+        };
+        let mut told = false;
+        loop {
+            match sense_voice::bridge::set_fallbacks(&cfg, &answer_url) {
+                Ok(0) => return,
+                Ok(n) => return tell("fallback_set", Level::Info, format!("numbers: {n}")),
+                Err(e) => {
+                    let again = e.code == code::RETRYABLE;
+                    if !told {
+                        tell("fallback_not_set", Level::Warn, e.message);
+                    }
+                    if !again {
+                        return;
+                    }
+                    told = true;
+                }
+            }
+            std::thread::sleep(TRY_AGAIN);
+        }
+    });
+}
+
 fn unconfigured(reason: impl Into<String>) -> Arc<dyn CallControlSink> {
     Arc::new(UnconfiguredCallControl::because(reason))
 }
@@ -240,6 +275,8 @@ fn run() -> Result<(), String> {
         .ok_or("--audio-root-dir is required")?;
     let telemetry: Arc<dyn TelemetrySink> = Arc::new(StderrSink);
     let plane = media_plane(&a, &twilio_auth_token, &telemetry);
+    let answer_url = format!("{}/incoming", public_base_url.trim_end_matches('/'));
+    set_fallbacks(&a, &twilio_auth_token, answer_url, &telemetry);
     let outage = plane.as_ref().err().cloned();
     let control = plane.unwrap_or_else(|why| Arc::new(UnconfiguredCallControl::unreachable(why)));
 
