@@ -821,7 +821,7 @@ pub fn probe_lane_models(
             model,
             vec![ouro_core::Message::user_text("Reply with the word OK.")],
         );
-        request.max_tokens = 16;
+        request.max_tokens = Some(16);
         ask_once(&executor, &request, clock.as_ref()).map_err(|e| Unanswered {
             why: redactor.redact(&e.to_string()),
             cause: Silence::from(&e),
@@ -934,7 +934,7 @@ fn test_request(agent: &AgentConfig, lane: LaneName, model: &str) -> ModelReques
         vec![ouro_core::Message::user_text("Reply with the word OK.")],
     );
     // 4096 tokens: Copilot agent 12-22, room for a high effort's thinking before a one-word answer; guess, not measured
-    request.max_tokens = settings.max_tokens.unwrap_or(4096).min(4096);
+    request.max_tokens = Some(settings.max_tokens.unwrap_or(4096).min(4096));
     request.effort = settings.effort;
     request.thinking = settings.thinking.clone();
     request

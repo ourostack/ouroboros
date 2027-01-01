@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// A made-up agent.
@@ -148,6 +149,62 @@ fn status_says_it_runs_and_does_not_wait_long() {
     );
     assert!(v["summary"].as_str().unwrap().contains(&pid), "{v}");
     assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+#[test]
+fn status_is_counted_by_a_daemon_that_is_only_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let late = TcpListener::bind("127.0.0.1:0").unwrap();
+    let root = bundle(dir.path());
+    record(
+        &root,
+        std::process::id(),
+        &late.local_addr().unwrap().to_string(),
+    );
+    let (heard, requests) = mpsc::channel();
+    let (printed, prints) = mpsc::channel();
+    // Each request is read to its end, so only once its sender has stopped waiting.
+    let daemon = std::thread::spawn(move || {
+        for asked in late.incoming() {
+            let mut request = Vec::new();
+            let _ = asked.unwrap().read_to_end(&mut request);
+            let request = String::from_utf8(request).unwrap();
+            let accounting = request.starts_with("POST /v1/usage ");
+            if accounting {
+                assert!(
+                    prints.try_recv().is_ok(),
+                    "the answer must be printed first"
+                );
+            }
+            if heard.send(request).is_err() || accounting {
+                return;
+            }
+        }
+    });
+    let args = ["status", "--bundle", root.to_str().unwrap(), "--json"].map(String::from);
+    let mut printed_at = None;
+    let out = run_printing(&args, &mut Cursor::new(Vec::new()), None, |_| {
+        printed_at = Some(Instant::now());
+        printed.send(()).unwrap();
+    });
+    assert_eq!(out.exit, 0, "{out:?}");
+    let accounting_wait = printed_at.unwrap().elapsed();
+    assert!(
+        accounting_wait < Duration::from_secs(2),
+        "{accounting_wait:?}"
+    );
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["data"]["status"], "not_answering", "{v}");
+    let mut counted = String::new();
+    while !counted.starts_with("POST /v1/usage ") {
+        counted = requests
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the daemon is asked to count it");
+    }
+    let (_, use_of) = counted.split_once("\r\n\r\n").unwrap();
+    let use_of: Value = serde_json::from_str(use_of).unwrap();
+    assert_eq!(use_of["surface"], "status", "{use_of}");
+    daemon.join().unwrap();
 }
 
 #[test]

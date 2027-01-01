@@ -154,11 +154,26 @@ fn initialize_declares_exact_capabilities() {
         assert_eq!(res["protocolVersion"], 1);
         assert_eq!(
             res["agentCapabilities"],
-            json!({"loadSession": false,
+            json!({"loadSession": true,
                    "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
                    "mcpCapabilities": {"http": true, "sse": false}})
         );
         assert_eq!(res["authMethods"], json!([]));
+        assert_eq!(res["agentInfo"]["version"], ouro_core::build::VERSION);
+    });
+}
+
+#[test]
+fn an_id_with_no_saved_chat_is_not_found() {
+    with_agent(|e, _| {
+        let mut load = |id: Value| {
+            let params = json!({"sessionId": id, "cwd": "/work", "mcpServers": []});
+            e.call(1, "session/load", params)["error"]["code"].clone()
+        };
+        assert_eq!(load(json!("sess_0123456789abcdef")), -32002);
+        // Never an id `session/new` made: the driver isn't asked.
+        assert_eq!(load(json!("../../secrets")), -32002);
+        assert_eq!(load(Value::Null), -32602);
     });
 }
 

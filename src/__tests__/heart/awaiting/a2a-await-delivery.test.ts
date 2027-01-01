@@ -12,7 +12,7 @@ let agentRoot = ""
 vi.mock("../../../heart/identity", () => ({ getAgentRoot: () => agentRoot }))
 
 const mockSendTelegramOwnerNotice = vi.fn()
-vi.mock("../../../senses/telegram", () => ({ sendTelegramOwnerNotice: (...args: any[]) => mockSendTelegramOwnerNotice(...args) }))
+vi.mock("../../../senses/telegram", () => ({ sendTelegramOwnerNoticeWithDetail: (...args: any[]) => mockSendTelegramOwnerNotice(...args) }))
 
 import { FileFriendStore } from "@ouro.bot/friends"
 import { mockOwners } from "../../test-helpers/replay-owners"
@@ -61,7 +61,7 @@ describe("A2A await owner delivery", () => {
   })
 
   it("defaults to the Telegram owner notice with a timeout", async () => {
-    mockSendTelegramOwnerNotice.mockResolvedValue(undefined)
+    mockSendTelegramOwnerNotice.mockResolvedValue({ status: "sent", detail: "Sent to the owner; the owner may not have seen it yet." })
     await expect(createA2AAwaitOwnerDeliverer("sanctuary")(request)).resolves.toMatchObject({ status: "delivered_now" })
     expect(mockSendTelegramOwnerNotice).toHaveBeenCalledWith("sanctuary", expect.objectContaining({ noticeId: "await:release:resolved", signal: expect.any(AbortSignal) }))
   })
@@ -90,6 +90,14 @@ describe("A2A await owner delivery", () => {
       expect(notify).toHaveBeenCalledWith({ noticeId: "await:release:resolved", text: "Keep waiting?\n\n(about the request from Claude Code)" })
       expect(JSON.stringify(new FileOutboxStore(agentRoot).list("peer").entries)).not.toContain("Keep waiting")
       expect(new FileOutboxStore(agentRoot).list("peer").entries[0]).toMatchObject({ body: "I've asked my owner and will let you know.", meta: { outcome: "asked_owner" } })
+    })
+
+    it("still reports where the question went when the peer's outbox can't be written", async () => {
+      fs.mkdirSync(path.join(agentRoot, "state"), { recursive: true })
+      fs.writeFileSync(path.join(agentRoot, "state", "outbox"), "not a directory")
+      const notify = vi.fn(async () => ({ reached: "held" as const, detail: "Held for Maple." }))
+      await expect(createA2AAwaitOwnerDeliverer("sanctuary", notify)({ ...plainRequest, noticeKind: "asked_owner" })).resolves.toEqual({ status: "delivered_now", reached: "held", detail: "Held for Maple." })
+      expect(mockEmitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "daemon.await_a2a_peer_question_error" }))
     })
 
     it("posts to the peer's outbox during a replay window too, and keeps the owner question in the sink", async () => {

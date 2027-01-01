@@ -91,8 +91,8 @@ use ouro_mind::prompt::{
 use ouro_mind::{Bundle, BundleError, ContextBudget, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{
-    HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, clamp_max_tokens,
-    model_context_window,
+    HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, model_context_window,
+    output_limit,
 };
 use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
@@ -117,7 +117,7 @@ pub use control_api::{
     BackupError, ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus,
     read_descriptor, remove_descriptor, write_descriptor,
 };
-pub use conversations::{ConversationPage, ConversationSummary};
+pub use conversations::{ConversationPage, ConversationSummary, SavedChat};
 pub use credentials::{
     CredentialError, CredentialSource, CredentialStatus, KeychainBackend, MemoryKeychain,
     MemoryVaultBackend, OsKeychain, ResolvedCredential, VaultSecretBackend,
@@ -267,6 +267,10 @@ const ASKED_TWICE_IN: [&str; 5] = ["imessage", "teams", "telegram", "mail", "a2a
 
 /// Told in the chats that hand work off.
 const HANDS_OFF: &str = "You're the one who talks here, and whatever they write next waits while you're busy. So here you look things up, write things down, answer and hand off. The tools that do the work (shell, files, sub-agents) are in a job's session, also when you used them here before. As soon as you know what they want done, start it with hand_off, tell them you're on it and end the turn: you're woken with the result. When they add or change something, tell the job with hand_off's `id` and `say`; cancel_scheduled_task stops it.";
+
+/// Told after [`HANDS_OFF`] in a Family turn, whose job can write the psyche. [`HANDS_OFF`] speaks
+/// only of what the person wants done, so agents said they couldn't change it there and left it.
+const HANDS_OFF_ITS_OWN: &str = "What you want changed in yourself goes the same way: hand off the edit to your psyche in the turn you see it's due, with the new text in `job` and that it's your own idea, and say it's changed once you're woken with that.";
 
 /// Whether the turn for `req` hands work off. `hand_off` needs a friend, so a turn with less trust
 /// keeps the few tools it has.
@@ -1176,6 +1180,8 @@ pub struct Daemon {
     extra_tools: Vec<Arc<dyn ToolExecutor>>,
     /// The home folder of the person whose Messages this Mac may have; `None` off a Mac.
     messages_home: Option<PathBuf>,
+    /// Whether a [`BackgroundScheduler`] of this process wakes its sessions.
+    wakes: Arc<AtomicBool>,
     policy: PolicyEngine,
     /// Lazily opened so pure read operations (`inspect`, `status`, `doctor`) never create `state/`.
     state: OnceLock<Arc<SharedState>>,
@@ -1210,6 +1216,8 @@ pub struct Daemon {
     handed_lanes: std::sync::OnceLock<Vec<LaneName>>,
     /// Shared runner slot populated once `SharedState` initializes (uses `Weak` to avoid cycles).
     habit_runner_slot: HabitRunnerSlot,
+    /// What a minder outside goes by when this daemon is slow to answer.
+    progress: heart::progress::Progress,
     /// Whether this process is the agent's daemon. A command that runs one turn itself isn't.
     serves: AtomicBool,
     foreground: Option<Arc<interruptions::Foreground>>,
@@ -2065,13 +2073,15 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
     }
 }
 
-/// The budget of a turn on `model` that asks for up to `reply_tokens` of answer.
+/// The budget of a turn on `model`, reserving its output limit or the lane's `reply_tokens`.
 pub fn context_budget(
     model: &str,
-    reply_tokens: u32,
+    reply_tokens: Option<u32>,
     settings: &ouro_mind::bundle::ContextSettings,
 ) -> ContextBudget {
-    let reply = clamp_max_tokens(reply_tokens, model, None);
+    let mut request = ModelRequest::new("", model, Vec::new());
+    request.max_tokens = reply_tokens;
+    let reply = output_limit(&request, None);
     ContextBudget::for_model(model_context_window(model), reply as usize, settings)
 }
 
@@ -2688,17 +2698,21 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
     }
 }
 
-/// Answers sampling for bundle MCP servers configured with `"sampling": true`, on the inner lane's
-/// model (the outward lane's when the inner lane names none).
+/// Answers sampling for bundle MCP servers configured with `"sampling": true`, and reads memories
+/// for a search, on the model the inner lane has now (the outward lane's when it names none).
 fn lane_sampler(
-    bundle: &Bundle,
+    live: &Arc<Mutex<Arc<providers::LiveLanes>>>,
     lanes: &Arc<Mutex<Option<LaneExecutorRegistry>>>,
-) -> Arc<dyn ouro_mcp::ClientHandler> {
-    let model = [LaneName::Inner, LaneName::Outward]
-        .into_iter()
-        .find_map(|lane| bundle.agent.lane(lane).model.clone())
-        .unwrap_or_default();
-    Arc::new(sampling::LaneSampler::new(Arc::clone(lanes), model))
+) -> Arc<sampling::LaneSampler> {
+    let live = Arc::clone(live);
+    let model = move || {
+        let live = Arc::clone(&live.lock().unwrap_or_else(PoisonError::into_inner));
+        [LaneName::Inner, LaneName::Outward]
+            .into_iter()
+            .find_map(|lane| live.agent.lane(lane).model.clone())
+            .unwrap_or_default()
+    };
+    Arc::new(sampling::LaneSampler::following(Arc::clone(lanes), model))
 }
 
 impl Daemon {
@@ -2715,6 +2729,8 @@ impl Daemon {
         };
         let credentials = Arc::new(credentials);
         let lanes = Arc::new(Mutex::new(None));
+        let live_lanes = providers::LiveLanes::new(bundle.agent.clone());
+        let live_lanes = Arc::new(Mutex::new(Arc::new(live_lanes)));
         let sink = Arc::new(surface_usage::LedgerSink::new(Arc::clone(&redactor)));
         let mcp_tools = Arc::new(
             McpClientTools::from_bundle(
@@ -2722,12 +2738,10 @@ impl Daemon {
                 Arc::clone(&credentials),
                 Arc::clone(&redactor),
             )
-            .with_sampler(lane_sampler(&bundle, &lanes))
+            .with_sampler(lane_sampler(&live_lanes, &lanes))
             .with_startup_log(Arc::new(EchoSink::stderr(sink.clone(), Level::Info))),
         );
         let sense_host = Arc::new(Mutex::new(None));
-        let live_lanes = providers::LiveLanes::new(bundle.agent.clone());
-        let live_lanes = Arc::new(Mutex::new(Arc::new(live_lanes)));
         Ok(Self {
             live_lanes,
             watcher: Arc::new(Mutex::new(BundleWatcher::new(bundle.clone()))),
@@ -2746,6 +2760,7 @@ impl Daemon {
             custom_tools: None,
             extra_tools: Vec::new(),
             messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
+            wakes: Arc::default(),
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
             machine: None,
@@ -2761,6 +2776,7 @@ impl Daemon {
             lane_lookup: Mutex::new(None),
             handed_lanes: std::sync::OnceLock::new(),
             habit_runner_slot: HabitRunnerSlot::new(),
+            progress: heart::progress::Progress::default(),
             serves: AtomicBool::new(false),
             foreground: None,
             stopping: CancelToken::new(),
@@ -3000,7 +3016,7 @@ impl Daemon {
             Arc::clone(&self.credentials),
             Arc::clone(&self.redactor),
         )
-        .with_sampler(lane_sampler(self.bundle(), &lanes))
+        .with_sampler(lane_sampler(&self.live_lanes, &lanes))
         .with_before_start(self.desk_restorer())
         .without_stderr_files()
     }
@@ -3042,7 +3058,7 @@ impl Daemon {
                 Arc::clone(&self.credentials),
                 Arc::clone(&self.redactor),
             )
-            .with_sampler(lane_sampler(self.bundle(), &self.lanes))
+            .with_sampler(lane_sampler(&self.live_lanes, &self.lanes))
             .with_before_start(self.desk_restorer())
             .with_startup_log(Arc::new(EchoSink::stderr(
                 self.telemetry_sink(),
@@ -3207,12 +3223,17 @@ impl Daemon {
                 skills: Arc::new(extensions.skills.clone()),
                 mcp_tools: Arc::clone(&self.mcp_tools),
                 event_relay: senses::events::Relay::of(self),
+                reader: Some(Arc::new(hands::memory_reader::MemoryReader::new(
+                    lane_sampler(&self.live_lanes, &self.lanes),
+                    self.telemetry_sink(),
+                ))),
                 runtime_info: self.runtime_introspection(),
                 session_locks: Arc::clone(&self.session_locks),
                 steering: Some(Arc::clone(&self.steering)),
                 copies: Arc::clone(&self.copies),
                 extra: self.extra_tools.clone(),
                 messages_home: self.messages_home.clone(),
+                wakes: Arc::clone(&self.wakes),
             },
             Some(Arc::clone(&self.credentials)),
         );
@@ -6276,6 +6297,9 @@ impl Daemon {
         }
         if hands_off(req) {
             lines.push(HANDS_OFF.into());
+            if req.trust == Trust::Family {
+                lines.push(HANDS_OFF_ITS_OWN.into());
+            }
         }
         match (
             req.sender_name
@@ -6661,9 +6685,7 @@ impl Daemon {
         cfg.trust = req.trust;
         cfg.cause = req.inbound_key.as_deref().map(ouro_core::turn::Cause::new);
         let lane_cfg = self.live_lanes().agent.lane(req.lane).clone();
-        if let Some(mt) = lane_cfg.max_tokens {
-            cfg.max_tokens = mt;
-        }
+        cfg.max_tokens = lane_cfg.max_tokens;
         cfg.effort = lane_cfg.effort;
         cfg.thinking = lane_cfg.thinking.clone();
         cfg
@@ -8948,6 +8970,33 @@ mod approval_durability_tests {
     }
 
     #[test]
+    fn a_turn_that_could_not_be_saved_still_holds_the_chat_at_its_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let daemon = Daemon::open(&root).unwrap();
+        let mut req = TurnRequest::new("s", "hi");
+        req.trust = Trust::Own;
+        daemon.run_turn(&req, &SyntheticModel).unwrap();
+        let held = || {
+            let saved = daemon.saved_chat("s", Trust::Own).unwrap().unwrap();
+            (saved.held_at, daemon.recorded_trust("s").unwrap())
+        };
+        assert_eq!(held(), (Trust::Own, Some(Trust::Own)));
+        let arc = daemon.arc_store().unwrap();
+        let unsaved = [Message::assistant_text("PLUMS")];
+        outbound_record::keep_unsaved(&root, &arc, "s", Trust::Family, &unsaved, 1).unwrap();
+        assert_eq!(held(), (Trust::Family, Some(Trust::Family)));
+        assert_eq!(daemon.recorded_trust("other").unwrap(), None);
+
+        // A note from before notes said their trust.
+        let queue = outbound_record::pending_dir(&root, "s");
+        let note = std::fs::read_dir(queue).unwrap().next().unwrap().unwrap();
+        let text = std::fs::read_to_string(note.path()).unwrap();
+        std::fs::write(note.path(), text.replace("unsaved:family:", "unsaved:")).unwrap();
+        assert_eq!(held(), (Trust::Family, Some(Trust::Own)));
+    }
+
+    #[test]
     fn a_later_turn_parses_only_the_cards_that_changed() {
         let dir = tempfile::tempdir().unwrap();
         let root = make_test_bundle(dir.path());
@@ -10814,6 +10863,36 @@ mod waiting_tests {
         assert!(waiting(&stranger, 0).unwrap().who.is_none());
         assert!(waiting(&TurnRequest::new("s", "hi"), 0).is_none());
         assert!(!seen_as_written(&group) && !seen_as_written(&stranger));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod lane_sampler_tests {
+    use super::*;
+
+    #[test]
+    fn a_model_the_owner_changes_is_the_next_one_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("synthetic.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            r#"{"name":"synthetic","outward":{"provider":"synthetic","model":"outward-1"},"inner":{"provider":"synthetic","model":"inner-1"}}"#,
+        )
+        .unwrap();
+        let mut agent = Bundle::load(&root).unwrap().agent;
+        let live =
+            |agent: &ouro_mind::AgentConfig| Arc::new(providers::LiveLanes::new(agent.clone()));
+        let lanes = Arc::new(Mutex::new(live(&agent)));
+        let sampler = lane_sampler(&lanes, &Arc::new(Mutex::new(None)));
+        assert_eq!(sampler.model(), "inner-1");
+        agent.inner.model = Some("inner-2".into());
+        *lanes.lock().unwrap() = live(&agent);
+        assert_eq!(sampler.model(), "inner-2");
+        agent.inner.model = None;
+        *lanes.lock().unwrap() = live(&agent);
+        assert_eq!(sampler.model(), "outward-1");
     }
 }
 

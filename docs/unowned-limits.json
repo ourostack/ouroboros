@@ -221,8 +221,7 @@
   },
   "engine/crates/ouro-providers/src/anthropic.rs": {
     "MAX_BREAKPOINTS": 1,
-    "MIN_THINKING_BUDGET": 1,
-    "fallback effective_max_tokens / 2": 1
+    "MIN_THINKING_BUDGET": 1
   },
   "engine/crates/ouro-providers/src/catalog.rs": {
     "MAX_MODELS": 1,

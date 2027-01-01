@@ -96,6 +96,88 @@ fn help_json_describes_every_command_with_flags_effects_and_refusals() {
     assert_eq!(json_of(&call(&["--help", "--json"]))["tool"], "ouro-v2");
 }
 
+/// macOS's `security` prints the record of the item it removes.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn removing_a_credential_prints_only_our_own_answer_and_says_when_it_was_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let root = bundle(home, "anthropic");
+    let path = format!("{}/bin:{}", home.display(), std::env::var("PATH").unwrap());
+    let none = if cfg!(target_os = "macos") { 44 } else { 1 };
+    let not_there = format!("exit {none}");
+    let removed = "echo 'keychain: \"login\"'; echo 'password has been deleted.' >&2";
+    let refused = "echo 'made-up refusal' >&2; exit 1";
+    let missing = "missing";
+    for (remove, look) in [
+        (removed, not_there.as_str()),
+        (not_there.as_str(), not_there.as_str()),
+        (refused, refused),
+        ("exit 1", "echo 'label = a locked item'"),
+        ("exit 1", "exit 2"),
+        ("exit 1", "kill -TERM $$"),
+        (missing, missing),
+    ] {
+        for tool in ["security", "secret-tool"] {
+            let rel = format!("bin/{tool}");
+            write(
+                home,
+                &rel,
+                &format!(
+                    "#!/bin/sh\ncase \"$1\" in\n\
+                     delete-generic-password|clear) echo x >> \"$HOME/asked\"; {remove};;\n\
+                     *) {look};;\n\
+                     esac\n"
+                ),
+            );
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(home.join(rel), mode).unwrap();
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["auth", "--provider", "anthropic", "--delete", "--json"])
+            .arg("--bundle")
+            .arg(&root)
+            .env("HOME", home)
+            .env(
+                "PATH",
+                if remove == missing {
+                    home.join("missing").display().to_string()
+                } else {
+                    path.clone()
+                },
+            )
+            .env_remove("OURO_AGENT_HOME")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        if remove == missing {
+            assert!(!home.join("asked").exists());
+        } else {
+            std::fs::remove_file(home.join("asked")).unwrap();
+        }
+        let answer: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let why = answer["error"]["problem"].as_str().unwrap_or_default();
+        if remove == removed || remove == not_there && look == not_there {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(answer["data"]["deleted"], true, "{answer}");
+        } else {
+            assert!(!out.status.success(), "{out:?}");
+            assert_ne!(answer["data"]["deleted"], true, "{answer}");
+            if remove == refused {
+                assert!(why.contains("made-up refusal"), "{answer}");
+            } else if remove == missing {
+                assert!(why.contains("tool didn't start"), "{answer}");
+            } else {
+                assert!(why.contains("may be locked"), "{answer}");
+            }
+        }
+    }
+}
+
 #[test]
 fn help_for_one_command_shows_what_it_takes() {
     let up = call(&["up", "--help"]);
@@ -3416,4 +3498,126 @@ fn the_undo_runs_with_the_daemon_dead() {
     assert!(!out.status.success(), "{said}");
     assert!(said.contains("only an agent kept in"), "{said}");
     assert!(!elsewhere.join("state/undo.json").exists());
+}
+
+/// ourostack/ouroboros#5106: a Mac short of processor time and memory kept a working daemon from
+/// answering, and its minder stopped it. This one runs only between the looks, on a machine whose
+/// processors are all taken, so no look is ever answered in time. The one beside it never runs.
+#[cfg(unix)]
+#[test]
+fn on_a_loaded_machine_a_starved_daemon_is_left_running_and_a_frozen_one_is_not() {
+    struct Load(Vec<std::process::Child>);
+    impl Drop for Load {
+        fn drop(&mut self) {
+            for busy in &mut self.0 {
+                let _ = busy.kill();
+                let _ = busy.wait();
+            }
+        }
+    }
+    struct Throwaway(PathBuf, ouro_daemon::DaemonDescriptor);
+    impl Drop for Throwaway {
+        fn drop(&mut self) {
+            let _ = Command::new("kill")
+                .args(["-KILL", &self.1.pid.to_string()])
+                .status();
+            let _ = ouro(&["down", "--bundle", self.0.to_str().unwrap()]);
+        }
+    }
+    fn ouro(args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+    impl Throwaway {
+        fn new(dir: &Path) -> Self {
+            let root = bundle(dir, "synthetic");
+            let b = root.to_str().unwrap();
+            assert_eq!(call(&["migrate-arc", "--bundle", b]).exit, EXIT_DONE);
+            let up: Value = serde_json::from_str(&ouro(&["up", "--bundle", b, "--json"])).unwrap();
+            assert_eq!(up["ok"], true, "{up}");
+            let desc = ouro_daemon::read_descriptor(&root).unwrap();
+            Self(root, desc)
+        }
+        fn signal(&self, signal: &str) {
+            let sent = Command::new("kill")
+                .args([signal, &self.1.pid.to_string()])
+                .status();
+            assert!(sent.unwrap().success());
+        }
+        /// One look, which the minder takes for a minute after the last, however long this
+        /// machine took between them.
+        fn look(&self, wait: &str) -> String {
+            let path = self.0.join("state/minder.json");
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let mut state: Value = serde_json::from_str(&text).unwrap();
+                state["looked_ms"] =
+                    (ouro_core::Clock::now_ms(&ouro_core::SystemClock) - 60_000).into();
+                std::fs::write(&path, state.to_string()).unwrap();
+            }
+            ouro(&["mind", "--bundle", self.0.to_str().unwrap(), "--wait", wait])
+        }
+        /// Lets it run until it has written of its progress twice: the first may be of a moment
+        /// before it was held.
+        fn some_time(&self) {
+            let wrote =
+                || std::fs::read_to_string(self.0.join("state/progress.json")).unwrap_or_default();
+            self.signal("-CONT");
+            for _ in 0..2 {
+                let (before, began) = (wrote(), Instant::now());
+                while wrote() == before && began.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            self.signal("-STOP");
+        }
+        fn pid_now(&self) -> u32 {
+            ouro_daemon::read_descriptor(&self.0).map_or(0, |desc| desc.pid)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let starved = Throwaway::new(&dir.path().join("starved"));
+    let frozen = Throwaway::new(&dir.path().join("frozen"));
+    let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let load = Load(
+        (0..processors)
+            .map(|_| {
+                Command::new("sh")
+                    .args(["-c", "while :; do :; done"])
+                    .spawn()
+                    .unwrap()
+            })
+            .collect(),
+    );
+    starved.signal("-STOP");
+    frozen.signal("-STOP");
+    // Work a person waits for, which a stop would cut off.
+    let client = ouro_daemon::ControlClient::from_descriptor(&starved.1);
+    let asked = std::thread::spawn(move || client.post_message("desk", &json!({"message": "hi"})));
+    let mut said = Vec::new();
+    for look in 1..=4 {
+        said.push(starved.look("1"));
+        if look <= 3 {
+            said.push(frozen.look("1"));
+        }
+        assert_eq!(
+            starved.pid_now(),
+            starved.1.pid,
+            "it was stopped: {said:#?}"
+        );
+        starved.some_time();
+    }
+    assert!(said[2].contains("slow, not frozen"), "{said:#?}");
+    assert!(said[5].contains("a new daemon answers"), "{said:#?}");
+    assert_ne!(frozen.pid_now(), frozen.1.pid);
+    drop(load);
+    starved.signal("-CONT");
+    let answer = asked.join().unwrap();
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(starved.look("30"), "", "it answers again");
+    assert_eq!(starved.pid_now(), starved.1.pid);
 }

@@ -336,13 +336,18 @@ fn write_conversations_atomic(
     path: &Path,
     map: &BTreeMap<String, StoredConversationRef>,
 ) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    let mut body = serde_json::to_vec_pretty(map)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    body.push(b'\n');
+    write_atomic(path, &body)
+}
+
+/// Writes `path` whole or not at all, readable by this user only, and on disk once it returns.
+pub(crate) fn write_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
         std::fs::create_dir_all(parent)?;
     }
-    let body = serde_json::to_vec_pretty(map)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -361,9 +366,12 @@ fn write_conversations_atomic(
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(&body)?;
-    file.write_all(b"\n")?;
+    file.write_all(body)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    // The new name is on disk only once its folder is.
+    #[cfg(unix)]
+    std::fs::File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+    Ok(())
 }

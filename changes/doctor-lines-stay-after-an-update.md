@@ -1,0 +1,1 @@
+- An update on a busy agent is no longer put back because a doctor line that comes and goes had gone. `ouro-v2 doctor --json` now always lists `turns` and `refusals`, also when there is nothing to report.

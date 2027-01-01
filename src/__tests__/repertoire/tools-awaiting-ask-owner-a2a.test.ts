@@ -10,16 +10,22 @@ let agentRoot = ""
 vi.mock("../../heart/identity", () => ({ getAgentRoot: () => agentRoot, getAgentName: () => "sanctuary" }))
 
 // Telegram dedupes on the owner-notice effect key, as the real sense does.
-const telegram = vi.hoisted(() => ({ seen: new Set<string>(), messages: [] as Array<{ noticeId: string; text: string }> }))
+const telegram = vi.hoisted(() => ({ seen: new Set<string>(), messages: [] as Array<{ noticeId: string; text: string }>, reached: "owner", failures: 0 }))
 vi.mock("../../senses/telegram", () => ({
-  sendTelegramOwnerNotice: async (_agent: string, input: { noticeId: string; text: string }) => {
-    if (telegram.seen.has(input.noticeId)) return
+  sendTelegramOwnerNoticeWithDetail: async (_agent: string, input: { noticeId: string; text: string }) => {
+    if (telegram.failures > 0) {
+      telegram.failures--
+      throw new Error("telegram down")
+    }
+    if (telegram.seen.has(input.noticeId)) return { status: "sent", reached: telegram.reached, detail: "Sent to the owner; the owner may not have seen it yet." }
     telegram.seen.add(input.noticeId)
     telegram.messages.push({ noticeId: input.noticeId, text: input.text })
+    return { status: "sent", reached: telegram.reached, detail: "Sent to the owner; the owner may not have seen it yet." }
   },
 }))
 
 import { FileFriendStore } from "@ouro.bot/friends"
+import { FileOutboxStore } from "../../a2a/outbox-store"
 import { replaySinkPath, replayWindowPath } from "../../a2a/replay-harness"
 import { awaitingToolDefinitions, resetAwaitToolDeps, setAwaitToolDeps } from "../../repertoire/tools-awaiting"
 import { mockOwners } from "../test-helpers/replay-owners"
@@ -58,6 +64,8 @@ describe("ask_owner through the real A2A owner deliverer", () => {
     vi.clearAllMocks()
     telegram.seen.clear()
     telegram.messages.length = 0
+    telegram.reached = "owner"
+    telegram.failures = 0
     agentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ask-owner-a2a-"))
     resetAwaitToolDeps()
     setAwaitToolDeps({ buildDeliveryDeps: () => ({ agentName: "sanctuary", queuePending: vi.fn() }) })
@@ -79,6 +87,38 @@ describe("ask_owner through the real A2A owner deliverer", () => {
     expect(telegram.messages[0]!.text).not.toMatch(/Follow-up|asked the owner/u)
     expect(fs.existsSync(path.join(agentRoot, "awaiting", "chef_show_s2_landed.md"))).toBe(false)
     expect(fs.readFileSync(path.join(agentRoot, "awaiting", ".done", "chef_show_s2_landed.md"), "utf-8")).toContain("status: asked_owner")
+  })
+
+  describe("filed by an agent the owner sent nothing through (no request id)", () => {
+    const plainCtx = { currentSession: a2aCtx.currentSession } as any
+    const ASKED = "I've asked my owner and will let you know."
+    const ON_ITS_WAY = "This needs my owner's decision. My question is on its way to them, and I'll let you know."
+    const outbox = () => new FileOutboxStore(agentRoot).list("peer").entries.map((entry) => entry.body)
+    beforeEach(async () => {
+      expect(parse(await fileAwaitDef.handler({ name: "plain", condition: "Chef season 2 is in the library", cadence: "30m" }, plainCtx))).not.toHaveProperty("error")
+    })
+
+    it.each([
+      ["owner", 0, { asked: true, alert: { status: "delivered_now" } }, ASKED],
+      ["main_agent", 0, { asked: false, alert: { status: "sent_to_main_agent" } }, ON_ITS_WAY],
+      ["held", 0, { asked: false, alert: { status: "held" } }, ON_ITS_WAY],
+      // The first owner send fails, so the direct one after it settles what the agent hears.
+      ["owner", 1, { asked: true, alert: { status: "failed" } }, ASKED],
+      ["held", 1, { asked: false, alert: { status: "failed" } }, ON_ITS_WAY],
+    ] as const)("tells the agent what became of the question: %s after %i failed sends", async (reached, failures, expected, told) => {
+      telegram.reached = reached
+      telegram.failures = failures
+      expect(parse(await resolveAwaitDef.handler({ ...ASK, name: "plain" }, plainCtx))).toMatchObject(expected)
+      expect(telegram.messages).toHaveLength(1)
+      expect(outbox()).toEqual([told])
+    })
+
+    it("tells the agent nothing while the owner can't be asked, and leaves the await open", async () => {
+      telegram.failures = 2
+      expect(parse(await resolveAwaitDef.handler({ ...ASK, name: "plain" }, plainCtx))).toMatchObject({ code: "owner-unreachable" })
+      expect(outbox()).toEqual([])
+      expect(fs.existsSync(path.join(agentRoot, "awaiting", "plain.md"))).toBe(true)
+    })
   })
 
   it("sends exactly one Telegram message when a crash between send and archive is retried", async () => {

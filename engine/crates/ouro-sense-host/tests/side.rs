@@ -112,6 +112,28 @@ fn one_message_gets_one_answer_however_long_its_turn_takes() {
     chat.end(&gate);
 }
 
+/// Doctor reads this from status, or it would call a turn at work that only waits for a sign-in.
+#[test]
+fn status_says_when_a_turn_only_waits() {
+    let (gate, out) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let (busy, wait) = (gate.clone(), out.clone());
+    let chat = Chat::new(move |req, _| {
+        let waits = req.cancel.waiting();
+        wait.pass();
+        drop(waits);
+        busy.pass();
+        TurnReply::Silent
+    });
+    let waits = || chat.rig.host.active_turns_snapshot()[0].waits;
+    chat.nora("k1", "what time's the van?");
+    out.wait_reached(1);
+    assert!(waits());
+    out.release();
+    gate.wait_reached(1);
+    assert!(!waits());
+    chat.end(&gate);
+}
+
 /// Hers joins the turn that is already hers, and Bob's gets the next one. Nothing is lost, and each
 /// is read once.
 #[test]

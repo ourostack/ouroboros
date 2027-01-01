@@ -394,7 +394,7 @@ describe("durable continuation claim across processes", () => {
       race.start(owner, continuationWorkerScript(), storePath, corePath, fixture.databasePath, fixturePath, effectsPath)
     }
     await race.waitForReady()
-  }, 30_000)
+  })
 
   afterEach(() => race.close())
 
@@ -412,5 +412,5 @@ describe("durable continuation claim across processes", () => {
       { role: "tool", tool_call_id: "call_restart", content: "restarted" },
       { role: "assistant", content: "calibre-web is back up" },
     ])
-  }, 15_000)
+  })
 })

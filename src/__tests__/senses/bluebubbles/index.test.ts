@@ -9596,7 +9596,7 @@ describe("BlueBubbles sense runtime", () => {
     expect(result).toEqual({ recovered: 1, skipped: 1, failed: 0 })
     expect(mocks.runAgent).toHaveBeenCalledTimes(1)
     expect(JSON.stringify(firstRunAgentMessages())).toContain("second thought")
-  }, 20_000)
+  })
 
   it("restores same-millisecond message then reaction order from durable observation ordinals", async () => {
     const capturedAt = "2026-08-13T10:00:00.000Z"

@@ -2594,7 +2594,7 @@ describe("daemon command plane branches", () => {
       fs.rmSync(bundlesRoot, { recursive: true, force: true })
       fs.rmSync(ledgerPath, { force: true })
     }
-  }, 20_000)
+  })
 
   it("revives managed-runtime failures from registration independently of provider readiness", async () => {
     const socketPath = tmpSocketPath("daemon-managed-revival")

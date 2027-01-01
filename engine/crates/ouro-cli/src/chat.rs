@@ -91,9 +91,7 @@ impl LaneView {
         let agent = &daemon.bundle().agent;
         let cfg = agent.lane(lane);
         let model = cfg.model.clone().unwrap_or_default();
-        // 16,384: Claude 2026-12-28, what a turn asks for when the lane says nothing; derived.
-        let reply = cfg.max_tokens.unwrap_or(ouro_core::DEFAULT_MAX_TOKENS);
-        let budget = ouro_daemon::context_budget(&model, reply, &agent.context);
+        let budget = ouro_daemon::context_budget(&model, cfg.max_tokens, &agent.context);
         Self {
             lane,
             provider: cfg.provider.clone(),

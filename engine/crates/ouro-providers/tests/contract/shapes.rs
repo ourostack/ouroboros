@@ -243,6 +243,6 @@ pub fn tools() -> Vec<ToolDescriptor> {
 pub fn request(model: &str, shape: &Shape) -> ModelRequest {
     let mut req = ModelRequest::new("outward", model, shape.messages.clone());
     req.tools = tools();
-    req.max_tokens = 16;
+    req.max_tokens = Some(16);
     req
 }

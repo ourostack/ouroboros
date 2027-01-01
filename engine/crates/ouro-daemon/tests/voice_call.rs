@@ -50,6 +50,11 @@ struct Phone {
 }
 
 impl SenseHandler for Phone {
+    /// Somebody is always on the line.
+    fn live(&self) -> usize {
+        1
+    }
+
     fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         Err(self.refusal.lock().unwrap().clone())
     }
@@ -328,7 +333,7 @@ pub fn tool_results(v: &Value, out: &mut Vec<(bool, String)>) {
 fn a_reply_after_hangup_is_resolved_without_a_receipt_or_a_resend() {
     let w = World::new(&[]);
     let host = w.daemon.sense_host().unwrap();
-    let live = json!({"senses": [{"id": "voice", "connected": true}]});
+    let live = json!({"senses": {"senses": [{"id": "voice", "connected": true}]}});
     let reply = |id: &str, refusal: RpcError| {
         *w.phone.refusal.lock().unwrap() = refusal;
         w.plugin
@@ -462,6 +467,26 @@ fn on_a_call_the_agent_hangs_up_after_its_last_words_and_is_told_how_it_went() {
     let w = World::new(&[]);
     let (error, said) = w.on_call("CA6", bye).pop().unwrap();
     assert!(error && said.contains("not on a phone call"), "{said}");
+}
+
+/// The updater reads this before it restarts an agent, so losing it would cut calls off.
+#[test]
+fn the_status_says_how_many_calls_the_voice_sense_is_on() {
+    let world = World::new(&[]);
+    let voice = || {
+        let status = world.daemon.senses_snapshot(None);
+        let senses = status["senses"].as_array().unwrap();
+        senses.iter().find(|s| s["id"] == "voice").unwrap().clone()
+    };
+    let asked = std::time::Instant::now();
+    while voice()["health"]["live"] != 1 {
+        assert!(asked.elapsed() < WAIT, "{}", voice());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        (&voice()["connected"], &voice()["enabled"]),
+        (&json!(true), &json!(true))
+    );
 }
 
 #[test]

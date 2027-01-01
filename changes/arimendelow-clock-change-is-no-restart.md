@@ -1,0 +1,1 @@
+On a Mac or Linux, a large change of the clock no longer makes a watch's stopped command look as though the machine had restarted, so Ouro doesn't run the command again for that reason. This covers new jobs and the ones already running when you update.

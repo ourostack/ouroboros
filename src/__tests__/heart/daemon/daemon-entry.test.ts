@@ -959,7 +959,7 @@ describe("daemon entrypoint", () => {
     expect(writeDaemonTombstoneMock).toHaveBeenCalledWith("sigterm", expect.any(Error))
 
     argvSpy.mockRestore()
-  }, 10_000)
+  })
 
   it("wires private-runtime workers as passive by default and uses offline config validation", async () => {
     supercronicMocks.policy = { scheduler: "supercronic", updates: "disabled" }

@@ -5,8 +5,8 @@ use crate::catalog;
 use crate::sse::{SseEvent, SseParser};
 use crate::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError, find_header};
 use ouro_core::exec::{
-    Alive, AliveWhile, CancelToken, Clock, Effort, ModelError, ModelEvent, ModelRequest,
-    ModelStream, SystemClock, ThinkingConfig, Usage,
+    Alive, AliveWhile, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelEvent,
+    ModelRequest, ModelStream, SystemClock, ThinkingConfig, Usage,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -471,6 +471,95 @@ pub fn map_transport_error(e: TransportError) -> ModelError {
     }
 }
 
+/// How providers name the output limit when they refuse a request over it: more than the model can
+/// write, or more than the account's credit (OpenRouter) or allowance a minute (OpenAI, Azure)
+/// covers. A sum too big for the window needs none of these: it is a context overflow.
+const OUTPUT_LIMIT_HINTS: [&str; 5] = [
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "output tokens must be reduced",
+    "token rate limit",
+];
+
+/// A refused request: the error it stands for and all the provider said, which can name a limit
+/// where the error doesn't (a gateway's `metadata.raw`, a rate limit's message).
+pub(crate) struct Refusal {
+    error: ModelError,
+    said: String,
+}
+
+impl From<ModelError> for Refusal {
+    fn from(error: ModelError) -> Self {
+        let said = error.to_string();
+        Self { error, said }
+    }
+}
+
+impl Refusal {
+    /// Whether a lower output limit may be all it takes.
+    fn may_be_the_limit(&self) -> bool {
+        let said = self.said.to_ascii_lowercase();
+        match self.error {
+            ModelError::ContextOverflow(_) => true,
+            ModelError::InvalidRequest(_)
+            | ModelError::QuotaExhausted(_)
+            | ModelError::RateLimited { .. } => {
+                OUTPUT_LIMIT_HINTS.iter().any(|hint| said.contains(hint))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Asks with all the output the model can write and, if the provider refuses what may be too much
+/// of it, before any output, once more with the default limit. A prompt that is itself too long is
+/// refused twice, and the second refusal is the answer. A limit the lane set is asked for once.
+pub(crate) fn ask_with_room(
+    request: &ModelRequest,
+    discovered: Option<u32>,
+    ask: impl Fn(&ModelRequest) -> Result<ModelStream, Refusal>,
+) -> Result<ModelStream, ModelError> {
+    let raised = request.max_tokens.is_none()
+        && catalog::output_limit(request, discovered) > DEFAULT_MAX_TOKENS;
+    let answer = ask(request);
+    if !raised {
+        return answer.map_err(|refusal| refusal.error);
+    }
+    let settled = match answer.and_then(refused_in_stream) {
+        Err(refusal) if refusal.may_be_the_limit() => ask(&ModelRequest {
+            max_tokens: Some(DEFAULT_MAX_TOKENS),
+            ..request.clone()
+        }),
+        answer => answer,
+    };
+    settled.map_err(|refusal| refusal.error)
+}
+
+/// Reads `stream` up to its first output, for a refusal over the limit sent inside it. Everything
+/// read, any other error too, leads the returned stream.
+fn refused_in_stream(mut stream: ModelStream) -> Result<ModelStream, Refusal> {
+    let mut read = Vec::new();
+    for event in stream.by_ref() {
+        let event = match event {
+            Err(error) => {
+                let refusal = Refusal::from(error.clone());
+                if refusal.may_be_the_limit() {
+                    return Err(refusal);
+                }
+                Err(error)
+            }
+            event => event,
+        };
+        let more = matches!(event, Ok(ModelEvent::Usage(_)));
+        read.push(event);
+        if !more {
+            break;
+        }
+    }
+    Ok(Box::new(read.into_iter().chain(stream)))
+}
+
 /// Sends and returns the (unread) response for 2xx; maps everything else to an error.
 pub fn send_checked(
     transport: &dyn HttpTransport,
@@ -480,12 +569,15 @@ pub fn send_checked(
 }
 
 /// [`send_checked`] for a request to a model, which may have worked on one it got but never
-/// answered in time.
+/// answered in time. A refusal comes with all the provider said.
 pub(crate) fn send_to_model(
     transport: &dyn HttpTransport,
     req: HttpRequest,
     cancel: &CancelToken,
-) -> Result<HttpResponse, ModelError> {
+) -> Result<HttpResponse, Refusal> {
+    if cancel.is_cancelled() {
+        return Err(ModelError::Cancelled.into());
+    }
     let sent = transport.send(req);
     // 524 is Cloudflare's own 504.
     let unknown = match &sent {
@@ -498,11 +590,15 @@ pub(crate) fn send_to_model(
     if sent.is_ok() {
         cancel.heard();
     }
-    checked(sent.map_err(map_transport_error)?)
+    heard(sent.map_err(map_transport_error)?)
 }
 
 /// `resp` as it came (unread) for 2xx, or the error it stands for.
 pub(crate) fn checked(resp: HttpResponse) -> Result<HttpResponse, ModelError> {
+    heard(resp).map_err(|refusal| refusal.error)
+}
+
+fn heard(resp: HttpResponse) -> Result<HttpResponse, Refusal> {
     if (200..300).contains(&resp.status) {
         return Ok(resp);
     }
@@ -520,19 +616,27 @@ pub(crate) fn checked(resp: HttpResponse) -> Result<HttpResponse, ModelError> {
         {
             return Err(ModelError::Invalid(format!(
                 "HTTP {status}: incomplete or oversized provider response; outcome unknown"
-            )));
+            ))
+            .into());
         }
         let body = String::from_utf8_lossy(&bytes);
         if body.trim_start().starts_with('{') && serde_json::from_slice::<Value>(&bytes).is_err() {
             return Err(ModelError::Invalid(format!(
                 "HTTP {status}: invalid provider JSON; outcome unknown"
-            )));
+            ))
+            .into());
         }
-        return Err(map_http_error(status, &resp.headers, &body));
+        return Err(Refusal {
+            error: map_http_error(status, &resp.headers, &body),
+            said: body.into_owned(),
+        });
     }
     let headers = resp.headers.clone();
     let body = resp.read_body_capped(ERROR_BODY_LIMIT);
-    Err(map_http_error(status, &headers, &body))
+    Err(Refusal {
+        error: map_http_error(status, &headers, &body),
+        said: body,
+    })
 }
 
 /// Maps an in-stream provider error object (`type`/`code` + message) to `ModelError`.

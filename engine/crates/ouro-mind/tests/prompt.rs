@@ -244,7 +244,7 @@ fn assembled_prompt_converts_into_a_model_request() {
         .into_request("outward", "model-a", 512);
     assert_eq!(
         (req.lane.as_str(), req.model.as_str(), req.max_tokens),
-        ("outward", "model-a", 512)
+        ("outward", "model-a", Some(512))
     );
     assert_eq!((req.tools.len(), req.messages.len()), (1, 1));
 }

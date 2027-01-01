@@ -43,7 +43,7 @@ export default defineConfig({
     include: ["src/__tests__/integration/**/*.test.ts"],
     exclude: ["dist/**", "node_modules/**", "packages/**", ".claude/**"],
     maxWorkers: 1,
-    setupFiles: ["src/__tests__/nerves/global-capture.ts"],
+    setupFiles: ["src/__tests__/test-helpers/patient-waits.ts", "src/__tests__/nerves/global-capture.ts"],
     testTimeout: 120_000,
     hookTimeout: 120_000,
   },
