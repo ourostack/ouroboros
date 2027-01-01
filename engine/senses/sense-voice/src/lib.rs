@@ -41,8 +41,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub use handler::{
+<<<<<<< HEAD
     ActiveCallState, CallControlSink, CallLeg, ModelEvents, NO_MEDIA_ACTUATOR, ShutdownSignal,
     UnconfiguredCallControl, VoiceHandler, media_unavailable,
+=======
+    ActiveCallState, CallControlSink, CallLeg, ModelEvents, NO_MEDIA_ACTUATOR, PAUSED_LINE,
+    PromptDelivery, ShutdownSignal, TranscriptionRecovery, UnconfiguredCallControl, VoiceHandler,
+    media_unavailable,
+>>>>>>> 1e11fa3c17 (Hold a phone call while the agent or its voice is paused)
 };
 pub use server::VoiceHttpServer;
 

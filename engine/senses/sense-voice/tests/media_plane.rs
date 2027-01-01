@@ -3093,6 +3093,7 @@ fn an_answer_that_could_not_be_made_out_is_the_agents_to_ask_for_again() {
     sense.stop();
 }
 
+<<<<<<< HEAD
 /// The frames a call the model holds is made of, as the model sends and gets them.
 impl FakeCloud {
     /// The model says `text`, a second for each byte in `seconds`, as its response `id`.
@@ -3906,5 +3907,32 @@ fn a_call_asked_for_by_key_says_what_became_of_it_when_nobody_answers() {
         );
     }
     assert_eq!(placed_calls(&cloud).len(), 1);
+=======
+#[test]
+fn someone_who_phones_in_a_pause_hears_that_and_the_agent_hears_of_the_call() {
+    let (cloud, host, sense, _audio) = phone_line();
+    cloud.has_read(1);
+    let pause = json!({"meta": host.meta(), "paused": true});
+    assert!(host.push(method::PAUSE, &pause, None));
+    assert!(wait_until(WAIT, || sense.client().is_paused()));
+    let mut caller = dial_in(sense.local_addr().unwrap(), "CA-IN");
+    let line_played = |heard: &[Value]| {
+        of_event(heard, "mark").iter().any(|m| {
+            let name = m["mark"]["name"].as_str().unwrap_or_default();
+            name.starts_with("paused:CA-IN:")
+        })
+    };
+    assert!(caller.hear_until(line_played), "{:?}", caller.heard);
+    let read: Vec<String> = cloud
+        .speech
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|asked| asked["input"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(read.join(" "), sense_voice::PAUSED_LINE);
+    let said = texts(&host).1;
+    assert!(said[0].contains("They haven't heard all of your opening"));
+>>>>>>> 1e11fa3c17 (Hold a phone call while the agent or its voice is paused)
     sense.stop();
 }
