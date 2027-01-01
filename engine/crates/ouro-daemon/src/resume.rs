@@ -6,12 +6,17 @@
 //! after its last step. A call cut off while it ran is never run again here. It is answered from
 //! its receipt when it left one, and otherwise the agent is told its outcome is unknown.
 
+use crate::recent_exchange::evidence_of;
 use crate::{Delivered, TurnRequest, deliveries, hands::tools};
 use ouro_arc::ArcStore;
 use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
-use ouro_core::turn::{GO_ON, LET_GO};
+use ouro_core::turn::{
+    EXPIRED_TOOL_RESULT_PREFIX, GO_ON, HOOK_BLOCKED_TOOL_RESULT_PREFIX,
+    INTERRUPTED_TOOL_RESULT_PREFIX, LET_GO, SKIPPED_TOOL_RESULT_PREFIX,
+};
 use ouro_core::{ContentBlock, Message, Role};
+use ouro_mind::prompt::turn_context_of;
 use ouro_sense_host::relay;
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
@@ -65,6 +70,120 @@ pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_ar
     }
     close_opened(history);
     Ok(())
+}
+
+/// Puts a note where each refused turn began, so the agent knows that something was there, and
+/// leaves every message in its place. The note says only what these messages say. A guest's
+/// request has already lost what isn't a guest's ([`crate::recent_exchange::heard_by`]), and a
+/// turn that no longer says when it was gets no note.
+pub(crate) fn note_refused(messages: &mut [Message]) {
+    let refused = |m: &Message| m.removed.as_deref() == Some(REFUSED);
+    let mut notes = Vec::new();
+    let mut at = 0;
+    while at < messages.len() {
+        let opening = &messages[at];
+        let Some(evidence) = turn_context_of(opening).filter(|_| refused(opening)) else {
+            at += 1;
+            continue;
+        };
+        // A turn that went on after a restart opens again under its key.
+        let same = |m: &Message| {
+            turn_context_of(m).is_none()
+                || turn_key(m).is_some() && turn_key(m) == turn_key(opening)
+        };
+        let len = (messages[at + 1..].iter())
+            .take_while(|m| refused(m) && same(m))
+            .count();
+        let end = at + 1 + len;
+        notes.push((at, refused_note(evidence, &messages[at..end])));
+        at = end;
+    }
+    for (at, note) in notes {
+        messages[at] = Message::user_text(note);
+    }
+}
+
+fn refused_note(evidence: &str, turn: &[Message]) -> String {
+    let (at, who, _) = evidence_of(evidence);
+    let alone = evidence
+        .lines()
+        .any(|line| matches!(line, "sense: scheduler" | "sense: habit"));
+    let what = match who {
+        Some(who) => format!("{who}'s message"),
+        None if alone => "a task of yours, with nobody writing".into(),
+        None => "a message".into(),
+    };
+    let at = at.map_or_else(String::new, |at| {
+        format!(", at {}", crate::format_utc_iso8601(at))
+    });
+    let mut note = format!(
+        "[A turn of yours was here, on {what}{at}. A model refused it, so it ended early, and its \
+         words are left out because they could get this turn refused too."
+    );
+    if !alone {
+        note += " It may still be waiting for an answer.";
+    }
+    let ran = tools_run(turn);
+    if !ran.is_empty() {
+        note += &format!(
+            " It had called: {}. What finished still stands.",
+            ran.join(", ")
+        );
+        if ran.iter().any(|call| call.ends_with(UNKNOWN)) {
+            note += " Look whether an unknown one went through before you do it again.";
+        }
+    }
+    note + " Nothing is lost: `peek_session`, if this turn has it, lists this as `refused` in this \
+            session, and with the same `session` and `message` set to its `id` opens what was \
+            written.]"
+}
+
+const UNKNOWN: &str = "(not known to have finished)";
+
+/// The tools `turn` called, by name, and how each call ended. Arguments may be what was refused.
+fn tools_run(turn: &[Message]) -> Vec<String> {
+    let mut calls: Vec<(&str, &str, Option<&str>)> = Vec::new();
+    for block in turn.iter().flat_map(|m| &m.content) {
+        match block {
+            ContentBlock::ToolUse { id, name, .. } => calls.push((id, name, None)),
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } => {
+                let starts = |prefix: &str| *is_error && content.starts_with(prefix);
+                let ended =
+                    if starts(SKIPPED_TOOL_RESULT_PREFIX) || starts(EXPIRED_TOOL_RESULT_PREFIX) {
+                        "(not run)"
+                    // A hook can say no after the call has run.
+                    } else if starts(INTERRUPTED_TOOL_RESULT_PREFIX)
+                        || starts(HOOK_BLOCKED_TOOL_RESULT_PREFIX)
+                    {
+                        UNKNOWN
+                    } else if *is_error {
+                        "(failed)"
+                    } else {
+                        "(finished)"
+                    };
+                // Calls can share an id. Their results come in the order they were made.
+                let call =
+                    (calls.iter_mut()).find(|(id, _, how)| id == tool_use_id && how.is_none());
+                if let Some((.., how)) = call {
+                    *how = Some(ended);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut ran: Vec<String> = Vec::new();
+    for (_, name, how) in calls {
+        let call = format!("{name} {}", how.unwrap_or(UNKNOWN));
+        if !ran.contains(&call) {
+            ran.push(call);
+        }
+    }
+    ran
 }
 
 /// A message the agent opened by its id was for that turn. Left in, the words of a refused one
@@ -473,6 +592,101 @@ mod tests {
 
     fn opening(text: &str, key: &str) -> Message {
         mark(Message::user_text(text), key)
+    }
+
+    /// What a request says in place of a refused turn with `evidence` and `steps`.
+    fn told(evidence: &str, key: &str, steps: Vec<Message>) -> Vec<String> {
+        let mut turn = vec![opening("SECRET", key)];
+        let block = ouro_mind::prompt::render_turn_context(evidence).unwrap();
+        turn[0].content.insert(0, ContentBlock::text(block));
+        turn.extend(steps);
+        for message in &mut turn {
+            message.removed = Some(REFUSED.into());
+        }
+        turn.insert(0, Message::user_text("before"));
+        turn.push(Message::user_text("after"));
+        let len = turn.len();
+        note_refused(&mut turn);
+        assert_eq!(
+            turn.len(),
+            len,
+            "a provider's error points at a place in the list"
+        );
+        let sent = turn.iter().filter(|m| m.removed.is_none());
+        let said: Vec<String> = sent.map(Message::text).collect();
+        assert_eq!((&*said[0], &*said[said.len() - 1]), ("before", "after"));
+        assert!(!said.concat().contains("SECRET"), "{said:?}");
+        said[1..said.len() - 1].to_vec()
+    }
+
+    #[test]
+    fn a_refused_turn_leaves_one_note_that_says_how_each_call_ended() {
+        let ended = [
+            ("sent", "SECRET", false),
+            ("failed", "SECRET", true),
+            ("cut", "interrupted: SECRET", true),
+            ("hooked", "blocked by hook: SECRET", true),
+            ("skipped", "skipped: cancelled", true),
+        ];
+        let mut steps = Vec::new();
+        // Every call has the same id, one by one and then together.
+        for (name, result, error) in ended {
+            steps.push(call("c", name, json!({"text": "SECRET"})));
+            steps.push(Message::user(vec![ContentBlock::tool_result(
+                "c", result, error,
+            )]));
+        }
+        steps.push(Message::assistant(vec![
+            ContentBlock::tool_use("c", "first", json!({})),
+            ContentBlock::tool_use("c", "second", json!({})),
+            ContentBlock::tool_use("c", "waiting", json!({})),
+        ]));
+        steps.push(Message::user(vec![
+            ContentBlock::tool_result("c", "SECRET", false),
+            ContentBlock::tool_result("c", "SECRET", true),
+        ]));
+        let evidence = "time_utc: 2027-03-04T05:06:07Z\nsense: chat\nmessage_id: m1\nsender: Nora (friend_id: nora)\ntrust: Friend";
+        let [note] = &told(evidence, "k1", steps)[..] else {
+            panic!("one note for the whole turn");
+        };
+        for part in [
+            "on Nora's message, at 2027-03-04T05:06:07",
+            "still be waiting for an answer",
+            "sent (finished), failed (failed), cut (not known to have finished), \
+             hooked (not known to have finished), skipped (not run), \
+             first (finished), second (failed), waiting (not known to have finished)",
+            "Look whether an unknown one went through",
+            "`message` set to its `id`",
+        ] {
+            assert!(note.contains(part), "no {part:?} in {note}");
+        }
+    }
+
+    #[test]
+    fn a_refused_jobs_note_names_no_sender_and_no_key() {
+        let evidence = "time_utc: 2027-03-04T05:06:07Z\nsense: scheduler\ntrust: Own";
+        let note = told(evidence, "job-1", Vec::new()).concat();
+        assert!(
+            note.contains("a task of yours, with nobody writing"),
+            "{note}"
+        );
+        for part in ["waiting for an answer", "had called", "Look whether"] {
+            assert!(!note.contains(part), "{part:?} in {note}");
+        }
+        assert!(!note.contains("job-1"), "a guest would read it too: {note}");
+    }
+
+    #[test]
+    fn a_refused_turn_that_had_gone_on_leaves_one_note_and_the_next_one_its_own() {
+        let evidence = "time_utc: 2027-03-04T05:06:07Z\nsense: chat\ntrust: Friend";
+        let again = |key: &str| {
+            let block = ouro_mind::prompt::render_turn_context(evidence).unwrap();
+            opening(&block, key)
+        };
+        let steps = vec![call("a", "sent", json!({})), again("k"), again("other")];
+        let notes = told(evidence, "k", steps);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("sent ("), "{notes:?}");
     }
 
     fn call(id: &str, name: &str, input: Value) -> Message {

@@ -2138,6 +2138,7 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
             .any(|m| m.removed.as_deref() == Some(resume::REFUSED))
             .then(|| {
                 let mut sent = request.clone();
+                resume::note_refused(&mut sent.messages);
                 sent.messages
                     .retain(|m| m.removed.as_deref() != Some(resume::REFUSED));
                 sent
@@ -2601,7 +2602,14 @@ impl<'a> TrimmingExecutor<'a> {
     ) -> std::result::Result<ModelStream, ModelError> {
         state.refused = match &result {
             Err(ModelError::InvalidRequest(detail)) => ouro_core::message::pointed_message(detail)
-                .and_then(|n| ouro_core::message::sendable_with_sources(sent).get(n)?.0)
+                .and_then(|n| {
+                    // The provider counted the notes too.
+                    let mut counted = sent.to_vec();
+                    resume::note_refused(&mut counted);
+                    ouro_core::message::sendable_with_sources(&counted)
+                        .get(n)?
+                        .0
+                })
                 .map(|i| {
                     let whole = stored.and_then(|h| h.get(first + i));
                     (whole.unwrap_or(&sent[i]).clone(), first + i)
