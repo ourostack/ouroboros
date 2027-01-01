@@ -1,7 +1,7 @@
 //! Gives a card that is finished, except that nobody told the person, a turn to tell them.
 //! Desk opens no worker for that step: it belongs to the agent that talks to them.
 
-use super::asks_to_cards::{NOT_HERE, TELL};
+use super::asks_to_cards::{NOT_HERE, TELL, slashed};
 use ouro_arc::{ArcStore, ScheduledTask, parse_iso8601_utc_ms};
 use ouro_core::Trust;
 use serde_json::json;
@@ -128,8 +128,9 @@ fn read_cards(bundle_root: &Path) -> (Vec<Untold>, Vec<String>) {
             let Some(all) = steps(&text) else {
                 continue;
             };
+            // The same on Windows, as the copies know the turn by it.
             let id = file.parent().and_then(|dir| dir.strip_prefix(&root).ok());
-            let id = id.unwrap_or(&file).display().to_string();
+            let id = slashed(id.unwrap_or(&file));
             let card = desk.iter().cloned().chain([id]).collect::<Vec<_>>();
             let card = card.join("/");
             let field = |name| super::cards::card_field(&text, name);
