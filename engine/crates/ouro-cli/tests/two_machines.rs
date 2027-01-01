@@ -463,6 +463,7 @@ fn left_a_computer(world: &Path, vault: Option<&str>) -> String {
     std::fs::write(first.root().join("bundle-meta.json"), marked).unwrap();
     if let Some(url) = vault {
         agent["vault"] = json!({"email": "twin@example.com", "serverUrl": url});
+        agent["senses"] = json!({"telegram": {"enabled": true}});
     }
     agent["mcpServers"] = json!({"notes": {
         "command": program,
@@ -540,6 +541,17 @@ fn a_clone_stops_at_a_locked_vault_goes_on_from_there_and_names_what_stayed_behi
         "{said}"
     );
     assert_eq!(code, Some(3), "{said}");
+    if cfg!(target_os = "macos") {
+        // Nothing of it was kept in the vault.
+        let channel = &data["channels"][0];
+        assert_eq!(channel["sense"], "telegram", "{said}");
+        assert_eq!(channel["state"], "needs_you", "{said}");
+        let summary = said["summary"].as_str().unwrap();
+        assert!(
+            summary.ends_with("Not answering here yet: telegram."),
+            "{summary}"
+        );
+    }
     assert!(
         said["summary"]
             .as_str()

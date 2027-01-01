@@ -790,3 +790,35 @@ fn a_file_going_up_holds_up_no_other_message() {
     }
     sense.stop();
 }
+
+/// A stopped agent's bot may be answering from its next computer, and Telegram has one reader.
+#[test]
+fn it_asks_telegram_for_messages_only_while_its_agent_is_there() {
+    let (addr, calls) = start_mock_tg().unwrap();
+    let polls = || {
+        let calls = calls.lock().unwrap();
+        calls
+            .iter()
+            .filter(|(url, _)| url.ends_with("/getUpdates"))
+            .count()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (_host, connector) = MockHost::new("tok-tg", Limits::default(), true);
+    MockHost::refuse_next(&connector, u32::MAX);
+    let mut cfg = TelegramConfig::long_poll("123:BOTTOKEN", dir.path().join("offset"));
+    cfg.api_root = format!("http://{addr}");
+    cfg.allow_loopback_http = true;
+    let back = connector.share();
+    let sense =
+        TelegramSense::start(cfg, "tok-tg", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(polls(), 0);
+
+    MockHost::refuse_next(&back, 0);
+    assert!(sense.client().wait_connected(Duration::from_secs(30)));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while polls() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(polls() > 0);
+}

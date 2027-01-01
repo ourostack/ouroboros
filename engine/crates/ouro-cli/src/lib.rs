@@ -297,7 +297,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "clone",
         aliases: &[],
-        summary: "Bring an agent to this computer from its git remote: fetch it, turn its sync on, check that its vault opens, start it, and list what it could do on its other computers and can't do here (`doctor --moved`). Run it again after a stop and it goes on from there",
+        summary: "Bring an agent to this computer from its git remote: fetch it, turn its sync on, check that its vault opens, start it, set up its channels from the vault on a Mac, and list what it could do on its other computers and can't do here (`doctor --moved`). Run it again after a stop and it goes on from there",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -861,7 +861,11 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::bool_opt(
                 "bring",
-                "Set up here every channel the agent has on, with the secrets its last computer left in its vault; one that another computer still has stays there",
+                "Set up here every channel the agent has on, with the secrets its last computer left in its vault; one stays on another computer that has it until the agent said it stopped there",
+            ),
+            Flag::bool_opt(
+                "stopped-there",
+                "With --bring: say that no other computer runs the agent any more, so channels also come from one that went quiet without saying it stopped. Both would answer if one still runs",
             ),
             Flag::str_opt(
                 "listen",
@@ -7328,6 +7332,14 @@ fn execute_for_bundle(
                     valid: takes.iter().map(|flag| format!("--{flag}")).collect(),
                 });
             }
+            if has(p, "stopped-there") && !has(p, "bring") {
+                return Err(Usage {
+                    thing: "--stopped-there".into(),
+                    problem: "it only says something about the channels --bring sets up".into(),
+                    fix: format!("run `{TOOL_NAME} senses --bring --stopped-there`"),
+                    valid: vec!["--bring".into()],
+                });
+            }
             if has(p, "bring") {
                 if let Some(other) = ["connect", "pause", "resume"].iter().find(|f| has(p, f)) {
                     return Err(Usage {
@@ -7337,7 +7349,7 @@ fn execute_for_bundle(
                         valid: vec!["--bring".into()],
                     });
                 }
-                return Ok(sense_connect::bring(&daemon));
+                return Ok(sense_connect::bring(&daemon, has(p, "stopped-there")));
             }
             if has(p, "connect") {
                 if has(p, "pause") || has(p, "resume") {
