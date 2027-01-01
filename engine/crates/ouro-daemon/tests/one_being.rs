@@ -773,6 +773,236 @@ fn what_an_older_version_kept_open_is_on_the_first_turn_as_a_card() {
     assert!(!seen.contains("boat"), "{seen}");
 }
 
+#[test]
+fn parts_on_a_busy_card_are_visible_without_changing_the_ask() {
+    for (end, outer_pipe) in [("\n", true), ("\r\n", true), ("\n", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let d = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::new(ManualClock::new(T1430)));
+        let arc = d.arc_store().unwrap();
+        let kind = ouro_arc::KIND_OBLIGATIONS;
+        let ask = json!({
+            "status": "asked", "words": "Book the fair stall and arrange the flowers.",
+            "keptBy": "trips/fair",
+            "steps": [
+                {"step": "book-stall", "done": "Fictional stall booking confirmed"},
+                {"step": "arrange-flowers"},
+                {"step": "collect-signs"},
+                {"step": "check-weather"}
+            ]
+        });
+        arc.put_record(kind, "fair-ask", &ask).unwrap();
+        write(
+            &root,
+            "desk/trips/fair/task.md",
+            "---\nstatus: processing\n---\n",
+        );
+        d.put_old_asks_on_cards();
+        let file = root.join("desk/trips/fair/task.md");
+        let card = std::fs::read_to_string(&file).unwrap();
+        assert!(card.contains("| book-stall |"), "{card}");
+        let card = card
+            .lines()
+            .filter(|line| !line.starts_with("| collect-signs |"))
+            .map(|line| {
+                if line.starts_with("| check-weather |") {
+                    "| check-weather | — | — | pending | Waits for 2026-12-19 |"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(end);
+        let card = if outer_pipe {
+            card
+        } else {
+            card.replacen("| arrange-flowers |", "arrange-flowers |", 1)
+        };
+        std::fs::write(&file, &card).unwrap();
+        for (id, prompt, done) in [
+            ("other", "Watch trips/fair#check-weather-elsewhere", false),
+            ("weather", "Watch trips/fair#check-weather", true),
+        ] {
+            let task = json!({"id": id, "title": id, "prompt": prompt, "schedule": "once",
+                "status": ouro_arc::TASK_WATCHING, "enabled": true, "one_shot": true});
+            arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, id, &task)
+                .unwrap();
+            let monitor = json!({"job_id": id, "command": "fictional", "cwd": ".",
+                "wake_on": "exit", "max_wakes": 1, "done": done,
+                "expires_at_ms": T1430 + MIN});
+            arc.put_record(ouro_arc::KIND_JOB_MONITORS, id, &monitor)
+                .unwrap();
+        }
+        let records = |kind| {
+            arc.list(kind)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.id, r.generation, r.body))
+                .collect::<Vec<_>>()
+        };
+        let tasks = records(ouro_arc::KIND_SCHEDULED_TASKS);
+        let monitors = records(ouro_arc::KIND_JOB_MONITORS);
+        let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+        println!("Busy card ({end:?}):\n{seen}");
+        assert!(
+            !seen.contains("nothing I can see running on them"),
+            "{seen}"
+        );
+        assert!(seen.contains("trips/fair#book-stall: delivered"), "{seen}");
+        assert!(seen.contains("check the result"), "{seen}");
+        assert!(seen.contains("Fictional stall booking confirmed"), "{seen}");
+        for row in ["arrange-flowers", "check-weather"] {
+            assert!(
+                seen.contains(&format!("trips/fair#{row}: pending; nobody linked")),
+                "{seen}"
+            );
+        }
+        assert!(
+            seen.contains("trips/fair#collect-signs: row missing; nobody linked"),
+            "{seen}"
+        );
+        assert!(
+            !seen.contains("what this waited for has happened"),
+            "{seen}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), card);
+        assert_eq!(arc.get_record(kind, "fair-ask").unwrap().unwrap().body, ask);
+        assert_eq!(records(ouro_arc::KIND_SCHEDULED_TASKS), tasks);
+        assert_eq!(records(ouro_arc::KIND_JOB_MONITORS), monitors);
+        let missing_work = json!({"id": "missing", "title": "Missing", "prompt": "Read trips/fair#collect-signs",
+            "schedule": "once", "status": "active", "enabled": true, "one_shot": true});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "missing", &missing_work)
+            .unwrap();
+        let held_missing = turn_context(&asked(&d, "cli:missing", Trust::Family, "hi")[0]);
+        assert!(
+            held_missing.contains("trips/fair#collect-signs: row missing; live work names it"),
+            "{held_missing}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), card);
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "unreadable", &json!({}))
+            .unwrap();
+        let unknown = turn_context(&asked(&d, "cli:unknown", Trust::Family, "hi")[0]);
+        assert!(
+            unknown.contains("work on open cards is unknown"),
+            "{unknown}"
+        );
+        assert!(
+            unknown.contains("trips/fair#book-stall: delivered"),
+            "{unknown}"
+        );
+        assert!(
+            unknown.contains("trips/fair#collect-signs: row missing"),
+            "{unknown}"
+        );
+        assert!(
+            !unknown.contains("trips/fair#collect-signs: row missing; nobody linked"),
+            "{unknown}"
+        );
+        assert!(
+            !unknown.contains("trips/fair#arrange-flowers: pending; nobody linked"),
+            "{unknown}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), card);
+        let guest = turn_context(&asked(&d, "cli:guest", Trust::Friend, "hi")[0]);
+        assert!(
+            !guest.contains("fair") && !guest.contains("flowers"),
+            "{guest}"
+        );
+    }
+}
+
+#[test]
+fn a_card_part_is_held_only_by_live_work_naming_its_exact_row() {
+    for (prompt, status, watch_done, held) in [
+        ("Read trips/fair#flowers", "active", None, true),
+        ("Read trips/fair#flowers-later", "active", None, false),
+        ("Read trips/fair#flowers.v2", "active", None, false),
+        ("Read other.trips/fair#flowers", "active", None, false),
+        ("Read trips/fair#flowers.", "active", None, true),
+        ("Read trips/fair", "active", None, false),
+        ("Read trips/fair#flowers", "completed", None, false),
+        (
+            "Read trips/fair#flowers",
+            ouro_arc::TASK_WATCHING,
+            Some(false),
+            true,
+        ),
+        (
+            "Read trips/fair#flowers",
+            ouro_arc::TASK_WATCHING,
+            Some(true),
+            false,
+        ),
+        (
+            "Read trips/fair\nPromise-Step: old#1",
+            "active",
+            None,
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let d = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::new(ManualClock::new(T1430)));
+        let arc = d.arc_store().unwrap();
+        let card = "---\nstatus: processing\n---\n## Steps\n\n\
+            | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+            | flowers | — | — | pending | |\n";
+        write(&root, "desk/trips/fair/task.md", card);
+        let task = json!({"id": "work", "title": "Work", "prompt": prompt, "schedule": "once",
+            "status": status, "enabled": true, "one_shot": true});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "work", &task)
+            .unwrap();
+        if let Some(done) = watch_done {
+            let monitor = json!({"job_id": "work", "command": "fictional", "cwd": ".",
+                "wake_on": "exit", "max_wakes": 1, "done": done,
+                "expires_at_ms": T1430 + MIN});
+            arc.put_record(ouro_arc::KIND_JOB_MONITORS, "work", &monitor)
+                .unwrap();
+        }
+        let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+        assert_eq!(
+            seen.contains("trips/fair#flowers: pending; nobody linked"),
+            !held,
+            "{prompt}, {status}, {watch_done:?}: {seen}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("desk/trips/fair/task.md")).unwrap(),
+            card
+        );
+    }
+}
+
+#[test]
+fn an_asks_unreadable_steps_are_unknown_not_unowned_or_delivered() {
+    let header = "| Step | Depends on | Repo | State | Evidence |\n";
+    let separator = "|---|---|---|---|---|\n";
+    let row = "| flowers | — | — | delivered | Confirmed |\n";
+    for body in [
+        "## The ask\n\nArrange the flowers.".to_string(),
+        format!("## Steps\n\n{header}{row}"),
+        format!("## Steps\n\n{header}{separator}| flowers | delivered |\n"),
+        format!("```\n## Steps\n\n{header}{separator}{row}```\n"),
+        format!("## Steps\n\n{header}{separator}{row}{row}"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let d = Daemon::open(&root).unwrap();
+        let card = format!("---\nstatus: processing\nrequester: Nora\n---\n{body}");
+        write(&root, "desk/trips/fair/task.md", &card);
+        let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+        assert!(seen.contains("trips/fair: steps unknown"), "{seen}");
+        assert!(!seen.contains("card part trips/fair#"), "{seen}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("desk/trips/fair/task.md")).unwrap(),
+            card
+        );
+    }
+}
+
 /// The start commits nothing, and the rest goes on by itself, once however often it's asked for.
 #[cfg(unix)]
 #[test]

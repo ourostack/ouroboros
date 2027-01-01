@@ -10,6 +10,7 @@
 //! A chat that has worked with a card also hears when another session changes its plan or closes
 //! it, so a person isn't left with a plan that was dropped.
 
+use crate::heart::cards::{CardStep, steps};
 use crate::proprioception::lessons;
 use crate::proprioception::now_board::View;
 use crate::proprioception::peer_board::{Row, boards, is_agent};
@@ -241,6 +242,10 @@ impl Shelf {
 #[derive(Default)]
 pub(super) struct OpenCards {
     pub ids: BTreeSet<String>,
+    /// The open cards' rows, from the same read as the topic lookup.
+    pub steps: BTreeMap<String, Option<Vec<CardStep>>>,
+    /// Row names in an imported ask's orientation that its table no longer has.
+    pub missing: BTreeMap<String, Vec<String>>,
     /// Every card read, finished and paused ones too.
     pub known: Vec<String>,
     pub partial: bool,
@@ -425,6 +430,39 @@ impl OpenCards {
                 None | Some("") => open.partial = true,
                 Some(_) => {
                     open.ids.insert(id.clone());
+                    let has_steps = page.body.lines().any(|l| l.trim_end() == "## Steps");
+                    let asked = page.field("requester").is_some()
+                        || page
+                            .body
+                            .lines()
+                            .any(|l| l == "## The ask" || l.starts_with("## Asked earlier:"));
+                    if has_steps || asked {
+                        let rows = steps(&page.body);
+                        if let Some(rows) = &rows {
+                            let mut parts = false;
+                            let mut missing = BTreeSet::new();
+                            for line in prose(&page.body) {
+                                if line == "The parts, in the words they were written down in:" {
+                                    parts = true;
+                                } else if parts && !line.is_empty() {
+                                    let part = line
+                                        .strip_prefix("- `")
+                                        .and_then(|rest| rest.split_once("`:"))
+                                        .map(|(name, _)| name);
+                                    if let Some(name) = part {
+                                        if !rows.iter().any(|row| row.name == name) {
+                                            missing.insert(name.to_string());
+                                        }
+                                    } else {
+                                        parts = false;
+                                    }
+                                }
+                            }
+                            open.missing
+                                .insert(id.clone(), missing.into_iter().collect());
+                        }
+                        open.steps.insert(id.clone(), rows);
+                    }
                 }
             }
             visit(id, entry.get(), &page);

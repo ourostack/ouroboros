@@ -21,7 +21,9 @@ use ouro_arc::{
     ScheduledTask, Span, TASK_PAUSED, TASK_WATCHING,
 };
 use ouro_core::{Message, Role, Trust};
-use ouro_mind::now::{FamilyAsk, Named, NowBoard, Problems, Rested, Sent, Since, Working};
+use ouro_mind::now::{
+    CardPart, FamilyAsk, Named, NowBoard, Problems, Rested, Sent, Since, Working,
+};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::identity::GroupChat;
@@ -206,6 +208,7 @@ impl View<'_> {
             };
             board.cards_unknown = open.partial;
             board.remote_unknown = self.copies.is_some_and(|copies| !copies.observing());
+            card_facts(&mut board, open);
             let work = running.and_then(|rows| self.idle(&mut board, open, &active, &rows, now_ms));
             board.work_unknown = work.is_err();
         }
@@ -381,6 +384,38 @@ impl View<'_> {
                 || on.any(|s| s.running || live.iter().any(|(_, words)| names(words, &s.id)))
         };
         board.idle = open.ids.iter().filter(|id| !busy(id)).count();
+        let held = |id: &str| {
+            live.iter().any(|(_, words)| names_row(words, id))
+                || there.iter().any(|(_, watch)| names_row(&watch.words(), id))
+                || sessions.iter().any(|session| {
+                    names_row(&session.brief, id)
+                        && (session.running
+                            || live.iter().any(|(_, words)| names(words, &session.id)))
+                })
+        };
+        for part in board
+            .card_parts
+            .iter_mut()
+            .filter(|part| part.state.is_none())
+        {
+            part.held = Some(held(&part.id));
+        }
+        for (card, rows) in &open.steps {
+            let Some(rows) = rows else {
+                continue;
+            };
+            for row in rows {
+                let id = format!("{card}#{}", row.name);
+                if !matches!(row.state.as_str(), "delivered" | "dropped") && !held(&id) {
+                    board.card_parts.push(CardPart {
+                        id,
+                        state: Some(row.state.clone()),
+                        evidence: row.evidence.clone(),
+                        held: Some(false),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -437,20 +472,21 @@ impl View<'_> {
                     .filter(|m| m.role == Role::User)
                     .map(crate::spoken_text)
                     .find(|text| !text.trim().is_empty());
-                let named = asked
+                let brief = asked
                     .chain(told)
-                    .map(|brief| {
-                        open.ids
-                            .iter()
-                            .filter(|c| names(&brief, c))
-                            .collect::<Vec<_>>()
-                    })
-                    .find(|cards| !cards.is_empty());
+                    .find(|brief| open.ids.iter().any(|c| names(brief, c)));
+                let on = brief.as_ref().map(|brief| {
+                    open.ids
+                        .iter()
+                        .filter(|c| names(brief, c))
+                        .collect::<Vec<_>>()
+                });
                 Ok(Session {
-                    on: named.unwrap_or_else(|| {
+                    on: on.unwrap_or_else(|| {
                         let found = about(&history).and_then(|id| open.ids.get(id));
                         found.into_iter().collect()
                     }),
+                    brief: brief.unwrap_or_default(),
                     running: is_running,
                     id,
                 })
@@ -541,6 +577,45 @@ struct Session<'a> {
     id: String,
     running: bool,
     on: Vec<&'a String>,
+    brief: String,
+}
+
+/// Card facts remain visible when unrelated work records cannot be read.
+fn card_facts(board: &mut NowBoard, open: &OpenCards) {
+    for (card, rows) in &open.steps {
+        let Some(rows) = rows else {
+            board.card_steps_unknown.push(card.clone());
+            continue;
+        };
+        for row in rows.iter().filter(|row| row.state == "delivered") {
+            board.card_parts.push(CardPart {
+                id: format!("{card}#{}", row.name),
+                state: Some(row.state.clone()),
+                evidence: row.evidence.clone(),
+                held: None,
+            });
+        }
+        for row in open.missing.get(card).into_iter().flatten() {
+            board.card_parts.push(CardPart {
+                id: format!("{card}#{row}"),
+                state: None,
+                evidence: String::new(),
+                held: None,
+            });
+        }
+    }
+}
+
+fn names_row(text: &str, id: &str) -> bool {
+    text.match_indices(id).any(|(at, _)| {
+        let after = &text[at + id.len()..];
+        let dotted = after
+            .strip_prefix('.')
+            .is_some_and(|rest| rest.starts_with(id_part));
+        !text[..at].ends_with(|c| id_part(c) || c == '.')
+            && !after.starts_with(|c| id_part(c) || matches!(c, '/' | '#'))
+            && !dotted
+    })
 }
 
 fn id_part(c: char) -> bool {
