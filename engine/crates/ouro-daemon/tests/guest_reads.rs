@@ -1421,6 +1421,24 @@ fn approving_one_call_does_not_open_the_rest_of_the_turn() {
     assert!(!heard.contains(PRIVATE), "{heard}");
 }
 
+/// A turn in a messaging chat holds few tools, and this is where a person asks.
+#[test]
+fn a_family_turn_in_a_messaging_chat_opens_a_folder_itself() {
+    let w = world();
+    let page = || json!({"path": "site/index.md"});
+    let shop = "imessage:shop";
+    assert!(w.call(shop, Trust::Friend, "read_file", page()).1);
+    for chat in ["imessage:nora", "teams:nora", "telegram:nora"] {
+        for close in [false, true] {
+            let input = json!({"folder": "site", "chat": shop, "close": close});
+            let (said, refused) = w.call(chat, Trust::Family, "open_folder", input);
+            assert!(!refused, "{chat}: {said}");
+            let (said, refused) = w.call(shop, Trust::Friend, "read_file", page());
+            assert_eq!(refused, close, "{chat}: {said}");
+        }
+    }
+}
+
 #[test]
 fn a_family_turn_opens_one_folder_to_one_chat_and_says_which() {
     let w = world();

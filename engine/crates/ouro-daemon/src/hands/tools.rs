@@ -2914,7 +2914,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "peek_session",
                 "Read sessions newest first, with running turns. To pass one on exactly, pipe `ouro-v2 sessions --message <id>`. Family trust.",
