@@ -9,8 +9,8 @@
 use crate::breaker::{BreakReason, LoopBreaker};
 use crate::exec::{
     Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, EndsTurn, ModelError, ModelExecutor,
-    ModelRequest, OutputOnceEnded, Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall,
-    ToolContext, ToolExecutor, ToolOutcome, Trust, Usage, collect_response,
+    ModelRequest, ModelResponse, OutputOnceEnded, Rng, StopReason, SystemBlock, ThinkingConfig,
+    ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust, Usage, collect_response,
     collect_response_streaming, offered_tools, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
@@ -26,7 +26,7 @@ use crate::policy::{
 };
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use crate::waiting::{NOT_SENT, Wait, Waiting};
+use crate::waiting::{NOT_SENT, StillGoes, Wait, Waiting, go_ahead, is_rest, still_goes};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1703,6 +1703,7 @@ pub fn resume_turn_durable_with_liveness(
                         predecessor_disposition: None,
                         ownership_fence: Some(fence),
                         unsent: checkpoint.words_unsent,
+                        no_word: false,
                         // Approved from elsewhere, its reply goes there and not to the chat.
                         wrote: cfg.waiting.as_ref().is_none_or(|w| w.wrote),
                     };
@@ -5960,6 +5961,22 @@ fn push_user_blocks(history: &mut Vec<Message>, blocks: Vec<ContentBlock>) {
     }
 }
 
+/// Whether the whole of a step is there and something would come of it: words for somebody, or a
+/// call other than `rest`.
+fn says_or_does(step: &ModelResponse) -> bool {
+    let calls = |b: &ContentBlock| matches!(b, ContentBlock::ToolUse { .. }) && !is_rest(b);
+    !matches!(step.stop, StopReason::MaxTokens | StopReason::WroteCall)
+        && (step.blocks.iter().any(calls) || !crate::is_silent_reply(&step.text()))
+}
+
+/// Whether the whole of a step is there and it chose to say no more.
+fn rests(step: &ModelResponse) -> bool {
+    let text = step.text();
+    matches!(step.stop, StopReason::EndTurn | StopReason::ToolUse)
+        && (step.blocks.iter().any(is_rest)
+            || !text.trim().is_empty() && crate::is_silent_reply(&text))
+}
+
 /// Show live guidance to the news callback, but keep it queued until the step
 /// succeeds. Roll back the preview if news or a fenced history commit fails.
 fn deliver_steering(
@@ -6130,6 +6147,9 @@ fn drive_on(
     // Whether nobody has been shown the start of a reply the output limit cut: one that has read
     // news is shown whole.
     let mut kept_back = deps.cancel.read_news();
+    // The step a turn that has read news was writing when somebody wrote: it is asked whether that
+    // still goes.
+    let mut in_question: Option<ModelResponse> = None;
     // A resumed reply is streamed again from its start.
     if let (false, Some(so_far), Some(cb)) = (
         wrote || kept_back,
@@ -6198,6 +6218,12 @@ fn drive_on(
             m.content.retain(|b| !b.is_thinking());
         }
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
+        // The last step there may be writes what goes out, with what they wrote in front of it.
+        in_question = in_question.filter(|_| steps_left);
+        if let Some(step) = &in_question {
+            let question = ContentBlock::text(still_goes(step));
+            push_user_blocks(&mut req_messages, vec![question]);
+        }
         // A streaming chat shows plain text as it is written, where the message that opened the
         // turn is, until the turn sends there. Otherwise the word is sent.
         let live = !wrote
@@ -6206,6 +6232,7 @@ fn drive_on(
                 .is_some_and(|w| w.streams && w.thread.as_deref() == w.thread_now(wait.as_ref()));
         let may_ask = steps_left
             && !continuing
+            && in_question.is_none()
             && cfg.rest_enabled
             && dctx.ownership_fence.is_none()
             && (live || tools.iter().any(|t| t.name == "send_message"));
@@ -6229,7 +6256,7 @@ fn drive_on(
         };
 
         if word_step && let (Some(w), Some(wait)) = (&cfg.waiting, &wait) {
-            let ask = w.ask(deps.clock.now_ms(), wait);
+            let ask = w.ask(deps.clock.now_ms(), wait, deps.cancel.read_news());
             push_user_blocks(&mut req_messages, vec![ContentBlock::text(ask)]);
         }
 
@@ -6275,20 +6302,35 @@ fn drive_on(
         let held = deps.cancel.read_news() && steps_left;
         // The start of a reply is kept until the rest of it is there, unless its readers have some
         // of it already, or it won't be gone on with.
-        let keeps = |resp: &crate::ModelResponse| {
+        let keeps = |resp: &ModelResponse| {
             let text = resp.text();
             held && (!continuing || kept_back)
                 && (resp.stop == StopReason::MaxTokens
                     || continuing && resp.stop == StopReason::WroteCall)
-                && !(resp.blocks.iter()).any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+                && (word_step
+                    || !(resp.blocks.iter()).any(|b| matches!(b, ContentBlock::ToolUse { .. })))
                 && (continuing || text.trim().is_empty() || !crate::is_silent_reply(&text))
                 && !breaker.is_last_cut(&text)
         };
+        // A `rest` in answer to the request for a word: nothing beside it goes out either.
+        let no_word = |resp: &ModelResponse| word_step && held && rests(resp);
         let asking = match word_due {
             Some(due) if !word_step => deps.cancel.child_until(due),
             _ => deps.cancel.clone(),
         };
-        let mut overtaken = false;
+        // What it says about the step in question, and whether nothing goes out yet.
+        let read = |resp: &Result<ModelResponse, ModelError>| {
+            let goes = match resp {
+                Ok(resp) if in_question.is_some() => Some(go_ahead(resp)),
+                _ => None,
+            };
+            let overtaken = goes == Some(StillGoes::Again)
+                || held
+                    && goes != Some(StillGoes::Now)
+                    && deps.cancel.person_before_news(usize::MAX);
+            (goes, overtaken)
+        };
+        let (mut goes, mut overtaken) = (None, false);
         let response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.
@@ -6389,10 +6431,19 @@ fn drive_on(
                             emit(chunk);
                         }
                     });
-                    overtaken = held && deps.cancel.person_before_news(usize::MAX);
+                    (goes, overtaken) = read(&resp);
+                    match (goes, &in_question) {
+                        (Some(StillGoes::Yes | StillGoes::Now), Some(step)) => {
+                            pending = step.text();
+                        }
+                        (Some(_), _) => pending.clear(),
+                        (None, _) => {}
+                    }
                     if checking
                         && !overtaken
-                        && resp.as_ref().is_ok_and(|resp| !keeps(resp))
+                        && resp
+                            .as_ref()
+                            .is_ok_and(|resp| !keeps(resp) && !no_word(resp))
                         && (continuing || !crate::is_silent_reply(&pending))
                     {
                         emit(without_restart(so_far.as_deref(), &pending));
@@ -6416,7 +6467,7 @@ fn drive_on(
                 }
                 None => {
                     let resp = collect_response(stream);
-                    overtaken = held && deps.cancel.person_before_news(usize::MAX);
+                    (goes, overtaken) = read(&resp);
                     resp
                 }
             };
@@ -6469,11 +6520,34 @@ fn drive_on(
                 .attr("step", breaker.steps())
                 .attr("output_tokens", response.usage.output_tokens),
         );
+        let no_word = !overtaken && no_word(&response);
+        if no_word {
+            // Asked again, it might send what it just chose to keep to itself.
+            first_word.tries = WORD_TRIES;
+        } else if word_step && held && (overtaken || !says_or_does(&response)) {
+            first_word.asked(&[]);
+            continue;
+        }
         kept_back = keeps(&response) || overtaken && kept_back;
         if overtaken {
             deps.telemetry
                 .emit(event(deps, cfg, "news_reply_overtaken", Level::Info));
+            match goes {
+                Some(StillGoes::Again | StillGoes::Silence) => in_question = None,
+                None if !continuing && says_or_does(&response) => {
+                    in_question = Some(response);
+                }
+                _ => {}
+            }
             continue;
+        }
+        match (goes, in_question.take()) {
+            (Some(StillGoes::Yes | StillGoes::Now), Some(step)) => response = step,
+            // A `rest` may have words too, such as a call's goodbye.
+            (Some(StillGoes::Silence), _) => {
+                response.blocks = vec![ContentBlock::text(crate::SILENT_REPLY)];
+            }
+            _ => {}
         }
         crate::message::keep_only_said(&mut response.blocks, continuing);
         let first = response.blocks.iter_mut().find_map(|b| match b {
@@ -6527,8 +6601,12 @@ fn drive_on(
             emitted_prior_step = true;
         }
         // A word that isn't shown live is only sent, unless it was cut off.
-        let on_screen = live || !word_step || stop == StopReason::MaxTokens;
-        if word_step && !silent && !matches!(stop, StopReason::MaxTokens | StopReason::WroteCall) {
+        let on_screen = !no_word && (live || !word_step || stop == StopReason::MaxTokens);
+        if word_step
+            && !no_word
+            && !silent
+            && !matches!(stop, StopReason::MaxTokens | StopReason::WroteCall)
+        {
             if text.trim().is_empty() {
                 // Nothing came of it, so the turn goes on as it was.
                 if asked.is_empty() {
@@ -6713,6 +6791,8 @@ fn drive_on(
         if let Some(w) = &cfg.waiting
             && w.streams
             && dctx.observer.on_delta.is_some()
+            && !no_word
+            && !silent
             && !text.trim().is_empty()
         {
             wait.iter_mut().for_each(|w| w.wrote(deps.clock.now_ms()));
@@ -6756,6 +6836,7 @@ fn drive_on(
             predecessor_disposition: dctx.predecessor_disposition,
             ownership_fence: dctx.ownership_fence,
             unsent,
+            no_word,
             wrote,
         };
         deps.cancel.set_unheard(waits_for_word(cfg, wait.as_ref()));
@@ -7216,6 +7297,13 @@ fn go_on(calls: &[ToolCall]) -> Option<ContentBlock> {
 const NOT_RESTED: &str = "a call beside this one failed or waited for an approval, or a message came \
                           while they ran, so the turn goes on and you can read it. Call rest again \
                           to end it";
+
+/// Why a `rest` in answer to the request for a word didn't end a turn that has read news.
+const NO_WORD: &str = "this call sent nothing and didn't end the turn: you were only asked for a \
+                       word, and what another of your sessions handed you is the next thing. If \
+                       they asked you not to write, or not to send it, call rest again and send \
+                       nothing about it, unless somebody is in danger and doesn't know it. \
+                       Otherwise go on";
 
 /// Why a `rest` beside words for a chat didn't end the turn: resting sends nothing, so an answer
 /// written there would be lost and nobody would know.
@@ -7696,6 +7784,8 @@ struct CallBatch<'a> {
     ownership_fence: Option<&'a OwnershipFence<'a>>,
     /// Whether a `rest` would lose the words beside it, which the chat was never shown.
     unsent: bool,
+    /// Whether it rests in answer to the request for a word, which leaves news untold.
+    no_word: bool,
     /// Whether an earlier step wrote there with `send_message`.
     wrote: bool,
 }
@@ -7736,6 +7826,7 @@ fn process_calls(
         predecessor_disposition,
         ownership_fence,
         unsent,
+        no_word,
         wrote,
     } = batch;
     deps.cancel.next_reply();
@@ -7815,6 +7906,10 @@ fn process_calls(
             && let Some(why) = lost_words(&results)
         {
             skipped(calls, i, &mut results, why);
+            break;
+        }
+        if is_rest(&calls[i]) && no_word {
+            skipped(calls, i, &mut results, NO_WORD);
             break;
         }
         let mut group: Vec<Prepared> = Vec::new();
