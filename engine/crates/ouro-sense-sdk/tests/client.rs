@@ -347,6 +347,23 @@ fn reconnects_after_host_drop_with_backoff() {
     assert!(client.counters().get("reconnects").copied().unwrap_or(0) >= 2);
 }
 
+#[test]
+fn somebody_waiting_cuts_a_long_back_off_short() {
+    let (_host, connector) = MockHost::new("secret", Limits::default(), true);
+    MockHost::refuse_next(&connector, 1);
+    let sink = Arc::new(MemorySink::default());
+    let mut cfg = ClientConfig::new("voice", "secret", caps());
+    cfg.reconnect = ReconnectPolicy {
+        base: Duration::from_secs(600),
+        max: Duration::from_secs(600),
+    };
+    let handler = Arc::new(Recorder::default());
+    let client = SenseClient::start(cfg, Arc::new(connector), handler, sink);
+    assert!(!client.wait_connected(Duration::from_millis(200)));
+    client.connect_now();
+    assert!(client.wait_connected(T));
+}
+
 /// The host came back while the client waits to try again, and the sense is about to stop.
 #[test]
 fn a_client_in_a_hurry_does_not_wait_out_its_backoff() {
