@@ -6,8 +6,9 @@
 //! [`TASK_WATCHING`] until it fires: the scan makes the task `active` and due now, and the
 //! scheduler runs it like any other, so a wake reaches its chat, waits while that chat is busy and
 //! leaves a receipt. While the turn that started a job still runs, the wake is held for it
-//! ([`OwnJobs`]): that turn reads it at its next step and no other turn starts. If the turn stops
-//! before it has finished, the next scan wakes the agent as usual. A match that lands while a wake is
+//! ([`OwnJobs`]): that turn reads it at its next step and no other turn starts. Answered wakes stay
+//! settled even if a later step fails. Unanswered wakes wait for the job's retry, or reach one
+//! watch turn together if the job won't retry. A match that lands while a wake is
 //! queued or running is kept, and wakes the agent again once that turn ends, if wakes are left.
 //! After its last wake (by default the first) the job's process group is stopped. A job still
 //! running at its expiry is stopped, and the agent hears it expired. A job whose process vanished
@@ -48,7 +49,6 @@ use ouro_mind::now::NEWS_PREFIX;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -269,6 +269,8 @@ fn step(
         if task.status == TASK_WATCHING
             && monitor.wake.is_some()
             && !starter_still_runs(arc, &monitor, &task)
+            && !starter_will_retry(arc, &monitor, &task).map_err(|e| e.to_string())?
+            && !batch_is_queued(arc, id, &monitor, &task).map_err(|e| e.to_string())?
         {
             task.status = "active".into();
             task.enabled = true;
@@ -788,7 +790,7 @@ pub(super) fn end_cancelled(
     let head = wake_head(&task.id, &monitor);
     let unread = match status {
         "active" | "failed" | "interrupted" => true,
-        TASK_WATCHING => !shown_to_starter(arc, task, &head),
+        TASK_WATCHING => !shown_to_turn(arc, &head),
         _ => false,
     };
     if unread && let Some(mut wake) = monitor.wake.take() {
@@ -1019,26 +1021,72 @@ pub(super) fn turn_key(arc: &ArcStore, session: &str) -> (PathBuf, String) {
     (db, session.to_string())
 }
 
-/// Whether the turn that started the monitor's job is still running, and so reads its wake itself.
+/// Whether its starting turn still runs, or its scheduled session is being retried.
 /// A wake for a chat keeps its own turn, which runs again until it is delivered there.
 fn starter_still_runs(arc: &ArcStore, monitor: &JobMonitor, task: &ScheduledTask) -> bool {
-    monitor.wake_on != WakeOn::Event
-        && task.target_sense.is_none()
-        && task.created_by_session.as_deref().is_some_and(|session| {
-            let began = running_turns()
-                .get(&turn_key(arc, session))
-                .map(|turn| turn.began_ms);
-            began.is_some_and(|began| task.created_at_ms.is_some_and(|at| at >= began))
+    own_session(monitor, task).is_some_and(|session| {
+        let began = running_turns()
+            .get(&turn_key(arc, session))
+            .map(|turn| turn.began_ms);
+        began.is_some_and(|began| {
+            session.starts_with("scheduled:") || task.created_at_ms.is_some_and(|at| at >= began)
         })
+    })
 }
 
-/// Whether the turn that made `task` still runs and has been shown the wake that begins `head`.
-fn shown_to_starter(arc: &ArcStore, task: &ScheduledTask, head: &str) -> bool {
-    task.created_by_session.as_deref().is_some_and(|session| {
-        let turns = running_turns();
-        let turn = turns.get(&turn_key(arc, session));
-        turn.is_some_and(|turn| turn.shown.contains(head))
-    })
+fn own_session<'a>(monitor: &JobMonitor, task: &'a ScheduledTask) -> Option<&'a str> {
+    (monitor.wake_on != WakeOn::Event && task.target_sense.is_none())
+        .then_some(task.created_by_session.as_deref())
+        .flatten()
+}
+
+fn starter_will_retry(
+    arc: &ArcStore,
+    monitor: &JobMonitor,
+    task: &ScheduledTask,
+) -> ouro_arc::Result<bool> {
+    let Some(id) = own_session(monitor, task).and_then(|s| s.strip_prefix("scheduled:")) else {
+        return Ok(false);
+    };
+    Ok(arc.get_scheduled_task(id)?.is_some_and(|rec| {
+        rec.body.status == "running"
+            || (rec.body.status == "active" && rec.body.enabled && rec.body.next_run_ms.is_some())
+    }))
+}
+
+fn same_batch(a: &ScheduledTask, b: &ScheduledTask) -> bool {
+    a.target_sense.is_none()
+        && b.target_sense.is_none()
+        && a.created_by_session.is_some()
+        && a.created_by_session == b.created_by_session
+        && a.trust == b.trust
+        && a.machine_id == b.machine_id
+}
+
+/// The scan lock serializes choosing a host; its existing task claim survives a restart.
+fn batch_is_queued(
+    arc: &ArcStore,
+    id: &str,
+    monitor: &JobMonitor,
+    task: &ScheduledTask,
+) -> ouro_arc::Result<bool> {
+    if own_session(monitor, task).is_none() {
+        return Ok(false);
+    }
+    Ok(arc.list_scheduled_tasks()?.into_iter().any(|other| {
+        other.id != id
+            && same_batch(task, &other)
+            && matches!(other.status.as_str(), "active" | "running")
+            && of(arc, &other.id).is_some_and(|m| m.wake_on != WakeOn::Event && !m.done)
+    }))
+}
+
+/// Whether a turn in this bundle still runs and has been shown the wake that begins `head`.
+fn shown_to_turn(arc: &ArcStore, head: &str) -> bool {
+    let db = turn_key(arc, "").0;
+    running_turns()
+        .iter()
+        .any(|((turn_db, _), turn)| turn_db == &db && turn.shown.contains(head))
 }
 
 /// A running turn's hold on the wakes of the jobs it starts, until it is dropped.
@@ -1046,8 +1094,8 @@ pub(crate) struct OwnJobs<'a> {
     arc: &'a ArcStore,
     redactor: &'a SecretRedactor,
     key: (PathBuf, String),
-    /// The wakes settled at a step so far, by monitor.
-    told: RefCell<Vec<(String, MonitorWake)>>,
+    /// A fallback watch turn reads the other pending wakes of its starting session too.
+    fallback: Option<ScheduledTask>,
 }
 
 impl<'a> OwnJobs<'a> {
@@ -1063,11 +1111,17 @@ impl<'a> OwnJobs<'a> {
             shown: HashSet::new(),
         };
         running_turns().insert(key.clone(), turn);
+        let fallback = session.strip_prefix("scheduled:").and_then(|id| {
+            let monitor = of(arc, id)?;
+            let task = arc.get_scheduled_task(id).ok()??.body;
+            own_session(&monitor, &task)?;
+            Some(task)
+        });
         Self {
             arc,
             redactor,
             key,
-            told: RefCell::default(),
+            fallback,
         }
     }
 
@@ -1085,10 +1139,8 @@ impl<'a> OwnJobs<'a> {
                     let text = format!("{head}\n{said}{}", task.prompt.trim());
                     news.push(self.redactor.redact(&text));
                 }
-                // Its monitor watches on, so the next match needs the place this one holds.
-                Some(true) if !wake.last => {
+                Some(true) => {
                     self.settle(&id, wake_number(&monitor));
-                    self.told.borrow_mut().push((id, wake));
                 }
                 Some(_) => {}
             }
@@ -1096,15 +1148,10 @@ impl<'a> OwnJobs<'a> {
         news
     }
 
-    /// Ends the hold. When the turn `finished` its work, the wakes the model answered after are
-    /// settled; any other gets a turn of its own from the next scan, and so do the lines settled
-    /// at a step of a turn that didn't finish.
-    pub(crate) fn end(self, history: &[Message], finished: bool) {
-        for (id, wake) in self.told.take().into_iter().rev().filter(|_| !finished) {
-            self.put_back(&id, wake);
-        }
+    /// An answer settles its news, not the whole job. Unanswered wakes remain for retry or fallback.
+    pub(crate) fn end(self, history: &[Message]) {
         for (id, monitor, _, _) in self.held() {
-            if finished && answered(history, &wake_head(&id, &monitor)) == Some(true) {
+            if answered(history, &wake_head(&id, &monitor)) == Some(true) {
                 self.settle(&id, wake_number(&monitor));
             }
         }
@@ -1117,31 +1164,17 @@ impl<'a> OwnJobs<'a> {
             let monitor: JobMonitor = serde_json::from_value(rec.body).ok()?;
             let wake = monitor.wake.clone()?;
             let task = self.arc.get_scheduled_task(&rec.id).ok()??.body;
-            let mine = task.created_by_session.as_deref() == Some(self.key.1.as_str())
+            let mine = own_session(&monitor, &task).is_some()
                 && task.status == TASK_WATCHING
-                && starter_still_runs(self.arc, &monitor, &task);
+                && ((task.created_by_session.as_deref() == Some(self.key.1.as_str())
+                    && starter_still_runs(self.arc, &monitor, &task))
+                    || self
+                        .fallback
+                        .as_ref()
+                        .is_some_and(|host| same_batch(host, &task)));
             mine.then_some((rec.id, monitor, wake, task))
         });
         held.collect()
-    }
-
-    /// Queues the lines of `wake` again, before any the monitor `id` has matched since.
-    fn put_back(&self, id: &str, mut wake: MonitorWake) {
-        let _scanning = scanning();
-        let Ok(Some(rec)) = self.arc.get_record(KIND_JOB_MONITORS, id) else {
-            return;
-        };
-        let Ok(mut monitor) = serde_json::from_value::<JobMonitor>(rec.body) else {
-            return;
-        };
-        if !monitor.done {
-            wake.lines.append(&mut monitor.matched);
-            monitor.matched = wake.lines;
-            wake.repeats.append(&mut monitor.repeats);
-            monitor.repeats = wake.repeats;
-            monitor.matched_since_ms.get_or_insert(0);
-            let _ = save(self.arc, id, rec.generation, &monitor, None);
-        }
     }
 
     /// Marks wake `number` of monitor `id` as told, unless a scan has moved it on.

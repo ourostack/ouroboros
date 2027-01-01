@@ -3670,9 +3670,7 @@ fn run_child(
             ..TurnObserver::default()
         },
     );
-    // A sub-agent can't wait for an approval: only a finished one has dealt with its jobs.
-    let finished = matches!(result, Ok(TurnOutcome::Completed { .. }));
-    own_jobs.end(&history, finished);
+    own_jobs.end(&history);
     let evidence_refs = successful_tool_ids(&history);
     let (status, summary, usage) = match result {
         Ok(TurnOutcome::Completed { text, usage, .. }) => (SubagentStatus::Completed, text, usage),
