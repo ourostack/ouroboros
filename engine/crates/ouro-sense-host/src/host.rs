@@ -4011,6 +4011,15 @@ impl Host {
         if !job.is_control() && !self.inner.runner.wait_ready() {
             return false;
         }
+        // Paused while it waited behind another turn. With a person's message in it, it answers.
+        let asked = || {
+            let convs = lock(&self.inner.convs);
+            let turn = convs.running.get(ck).map(|conv| &conv.turn);
+            turn.is_some_and(|turn| turn.absorbed.iter().any(|job| !job.is_news()))
+        };
+        if job.is_news() && !asked() && self.held_by_pause(&job.key, &job.sense_id) {
+            return false;
+        }
         let attempt = match self.inner.store.begin_turn(&job.key, max, self.now()) {
             Ok(TurnStart::Started { attempt }) => attempt,
             Ok(TurnStart::Exhausted { attempts }) => {
@@ -9195,6 +9204,7 @@ impl Host {
             // one whose sender couldn't be looked up. A handed message holds itself as it comes up.
             let tried = store.turn_attempt(&key).ok().flatten();
             let unprompted = owed::is_owed_replay(&key)
+                || job.is_news()
                 || (!job.is_handed()
                     && match tried.and_then(|turn| turn.last_error) {
                         Some(why) => why != SENSE_GONE && !why.starts_with(owed::UNPLACED),

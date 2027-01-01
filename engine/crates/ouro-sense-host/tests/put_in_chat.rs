@@ -455,6 +455,34 @@ fn a_pause_holds_it_over_a_restart() {
 }
 
 #[test]
+fn a_pause_holds_what_already_waits_behind_a_turn() {
+    let gate = Arc::<Gate>::default();
+    let (run, log) = runner(&gate, ok);
+    let rig = rig_with(run, |_| {});
+    let (client, _) = open(&rig);
+    let group = |who: &str, key: &str, text: &str| {
+        let mut p = inbound("chat-dm", "room", who, key, text);
+        p.transport_meta = json!({"is_group": true, "admitted": true});
+        p
+    };
+    client
+        .send_inbound(&group("alice-ext", "k1", "wait"))
+        .unwrap();
+    gate.wait_reached(1);
+    // Bob asked for it, so it can't join Alice's turn.
+    let bob = group("bob-ext", "k0", "");
+    put(&rig, &bob, Trust::Family, "job:1:1", "news");
+    rig.host.notices().set_paused(true, 1).unwrap();
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(ran(&log).len(), 1, "held");
+    rig.host.notices().set_paused(false, 2).unwrap();
+    rig.host.notify_pause(false);
+    wait_for("the news to be read", || ran(&log).len() == 2);
+    client.shutdown();
+}
+
+#[test]
 fn a_group_is_still_one_and_nobody_counts_as_having_written() {
     let (run, _) = runner(&Arc::default(), ok);
     let rig = rig_with(run, |_| {});
