@@ -158,9 +158,12 @@ impl Copies {
             let known = self.store.get_record(KIND_JOB_MONITORS, &id)?;
             let task = self.store.get_scheduled_task(&id)?;
             if cancelled.contains(&id) {
-                if task.as_ref().is_some_and(|t| t.body.status != "cancelled") {
-                    self.store.cancel_scheduled_task(&id)?;
-                }
+                continue;
+            }
+            if task
+                .as_ref()
+                .is_some_and(|t| matches!(t.body.status.as_str(), "running" | "interrupted"))
+            {
                 continue;
             }
             let local = known
@@ -208,6 +211,9 @@ impl Copies {
                 && local
                     .as_ref()
                     .is_none_or(|m| m.copy_epoch <= watch.monitor.copy_epoch);
+            if !can_take && watch.monitor.copy_epoch == 0 {
+                continue;
+            }
             if !can_take
                 && local.as_ref() == Some(&watch.monitor)
                 && task.as_ref().is_some_and(|t| t.body == watch.task)
