@@ -170,9 +170,15 @@ pub(super) fn session_behind(arc: &ArcStore, made_by: String) -> Option<(String,
         .then(|| (sense.to_string(), chat.to_string()))
 }
 
+/// What a job's wait for a yes is brought to its chat under.
+fn facts_key(checkpoint_id: &str) -> String {
+    format!("ask:{checkpoint_id}")
+}
+
 /// The title of the job `cp` belongs to, and the chat its question goes to. The turn that reviews a
 /// request left for Family asks the owner: whoever left the request is trusted less, and may not
-/// see what a Family turn is about to do. Without `host` that one's chat isn't known, and `None`.
+/// see what a Family turn is about to do. That stays the chat it was first brought to while it is
+/// still one-to-one. Without `host` that one's chat isn't known, and `None`.
 fn question_chat(
     arc: &ArcStore,
     host: Option<&Host>,
@@ -181,7 +187,15 @@ fn question_chat(
     let id = cp.session_id.strip_prefix(JOB)?;
     let task = arc.get_scheduled_task(id).ok()??.body;
     let (sense, chat) = match arc.reviews_family_request(id) {
-        true => host?.owners_own_chat()?,
+        true => {
+            let host = host?;
+            let brought = host.put_before(&facts_key(&cp.id)).ok()?;
+            let still_theirs = brought.filter(|(sense, chat)| {
+                let (transport, chat) = host.goes_to(sense, chat);
+                arc.is_one_to_one(&transport, &chat).unwrap_or(false)
+            });
+            still_theirs.or_else(|| host.owners_own_chat())?
+        }
         false => chat_of(arc, &task)?,
     };
     Some((task.title, sense, chat))
@@ -499,7 +513,8 @@ fn found_dropped(arc: &ArcStore, checkpoint_id: &str) -> Result<bool, Again> {
 }
 
 /// Puts `text` in a chat for the turn there, which decides what to say. `false` with nobody there
-/// that the agent knows: nothing is said.
+/// that the agent knows: nothing is said. It goes to the chat itself, never to a thread of it,
+/// because that is where a request is sent and answered.
 fn tell_chat(
     daemon: &Daemon,
     arc: &ArcStore,
@@ -509,10 +524,12 @@ fn tell_chat(
     key: &str,
     text: &str,
 ) -> Result<bool, String> {
-    let asked = hand_off::asked_in(arc, from, sense, chat);
-    let Some(asked) = asked.or_else(|| host.person_in(sense, chat)) else {
+    let source = arc.source_for_session(from, None);
+    let asker = source.map_err(|e| e.to_string())?.said_by;
+    let Some(mut asked) = host.person_to_ask(sense, chat, asker.as_deref()) else {
         return Ok(false);
     };
+    asked.thread_id = None;
     let text = daemon.redactor().redact(text);
     host.put_in_chat(sense, &asked, from, trust, key, &text)?;
     Ok(true)
@@ -593,11 +610,24 @@ pub(crate) fn ask_for_yes(
     }
     let ask = host.put_question(&cp, &title, &sense, &chat)?;
     let sent = send(arc, host, to, &ask, Some(ctx.starting_session()));
-    if is_out(arc, &ask_send_key(&cp.id))? {
+    if ask.is_out(arc)? {
         return Ok("They have the request, and the job goes on with their answer to it.".into());
     }
-    sent?;
-    Ok("The request is on its way.".into())
+    let Err(why) = sent else {
+        return Ok("The request is on its way.".into());
+    };
+    for (key, _) in ask.messages() {
+        if arc.arrived_in_part(&key).map_err(|e| e.to_string())? {
+            return Err(why);
+        }
+    }
+    if ask.text.is_empty() {
+        return Err(why);
+    }
+    Ok(format!(
+        "The request is saved but couldn't go out yet: {why}. It goes out by itself as soon as it \
+         can, so don't ask again."
+    ))
 }
 
 fn step(
@@ -648,7 +678,7 @@ fn step(
                 cp.id,
             );
             let from = (cp.session_id.as_str(), cp.asker_trust);
-            let key = format!("ask:{}", cp.id);
+            let key = facts_key(&cp.id);
             return match tell_chat(daemon, arc, &host, (&sense, &chat), from, &key, &facts)? {
                 true => Ok(()),
                 false => Err("nobody the agent knows has written in its chat".into()),
@@ -811,7 +841,7 @@ fn go_on(
             let why = match (answer, ask.is_out(arc)?) {
                 (Some(_), _) => "The answer came too late to use",
                 (None, true) => "Nobody answered in time",
-                (None, false) => "Nobody was asked in time",
+                (None, false) => "Nobody could be asked in time",
             };
             let tell = match hand_off::of(arc, job) {
                 Some(_) => "End with",

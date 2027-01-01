@@ -2630,6 +2630,44 @@ impl Host {
         })
     }
 
+    /// Who in a chat of `sense` another session's request for a yes is put to: `asker`, by friend
+    /// id, or the last to write who may ask there. Somebody trusted too little to have their turn
+    /// ask comes after everybody who can. With nobody's message kept, as [`Self::person_in`].
+    pub fn person_to_ask(
+        &self,
+        sense: &str,
+        chat: &str,
+        asker: Option<&str>,
+    ) -> Option<InboundParams> {
+        let transport = self.unprompted_transport(sense);
+        let sql = format!(
+            "SELECT json_group_array(json(payload)) FROM (SELECT payload, max(seq) AS last \
+             FROM inbound_journal WHERE transport = ?1 \
+             AND json_extract(payload, '$.params.conversation_id') = ?2 \
+             AND json_extract(payload, '$.params.transport_meta.{meta}') IS NULL \
+             AND idempotency_key NOT LIKE '%{ALONE}' \
+             GROUP BY json_extract(payload, '$.params.sender_external_id') ORDER BY last)",
+            meta = relay::RELAY_META,
+        );
+        let wrote = self.recall_payload(&sql, &[&transport, &self.address_now(&transport, chat)]);
+        let wrote = wrote.and_then(|all| all.as_array().cloned());
+        let people = (wrote.into_iter().flatten())
+            .filter_map(|put| serde_json::from_value(put["params"].clone()).ok())
+            .filter(|person| self.may_hear(sense, person, Trust::Acquaintance));
+        let binding = self.inner.config.binding(sense)?;
+        let first = people.max_by_key(|person: &InboundParams| {
+            let friends = &self.inner.friends;
+            let bound = identity::bind_inbound(binding, friends, person, || false).ok();
+            bound.map(|bound| {
+                let asked = bound.friend_id.is_some() && bound.friend_id.as_deref() == asker;
+                (bound.effective >= Trust::Friend, asked)
+            })
+        });
+        first
+            .map(|person| relay::asked(&person))
+            .or_else(|| self.person_in(sense, chat))
+    }
+
     /// The one-to-one chat that whoever has the phone `number` wrote in last, when `session` isn't
     /// one of theirs. `None` for somebody with no such chat. A number several people have doesn't say
     /// whose chat may hear what the call is about, so `named` has to: a friend's name or id.

@@ -3378,7 +3378,7 @@ fn a_job_whose_call_cannot_be_shown_is_told_nobody_was_asked() {
     clock.advance(16 * 60 * 1000);
     scheduler.tick();
     let job = world.job_said("dinner");
-    assert!(job.contains("Nobody was asked in time"), "{job}");
+    assert!(job.contains("Nobody could be asked in time"), "{job}");
 }
 
 #[test]
@@ -3518,9 +3518,8 @@ fn a_job_that_ends_its_own_runs_still_finishes_this_one() {
     assert!(world.job_said("last").contains("Done with the table."));
 }
 
-#[test]
-fn a_yes_that_replies_to_the_very_question_approves_it() {
-    let (world, clock) = World::at_send_time();
+/// Telegram, where Ari is `7`.
+fn telegram_with_ari(world: &World) -> SenseClient {
     let ari = json!({
         "id": "friend-ari", "name": "Ari", "trustLevel": "family",
         "externalIds": [
@@ -3531,7 +3530,13 @@ fn a_yes_that_replies_to_the_very_question_approves_it() {
     write_file(&world.root, "friends/friend-ari.json", &ari.to_string());
     let host = world.daemon.sense_host().unwrap();
     let (_, token) = ensure_sense_token(&world.root, "telegram").unwrap();
-    let plugin = connect(&host, "telegram", &token, Arc::clone(&world.outbox));
+    connect(&host, "telegram", &token, Arc::clone(&world.outbox))
+}
+
+#[test]
+fn a_yes_that_replies_to_the_very_question_approves_it() {
+    let (world, clock) = World::at_send_time();
+    let plugin = telegram_with_ari(&world);
     let says = |text: &str, meta: Value| {
         let message = InboundParams {
             idempotency_key: world.next_key("inbound"),
@@ -3750,7 +3755,7 @@ fn a_job_nobody_could_be_asked_about_is_told_so() {
     clock.advance(16 * 60 * 1000);
     scheduler.tick();
     let job = world.job_said("dinner");
-    assert!(job.contains("Nobody was asked in time"), "{job}");
+    assert!(job.contains("Nobody could be asked in time"), "{job}");
     assert!(job.contains("Done with the table."), "{job}");
 }
 
@@ -3794,6 +3799,7 @@ fn a_second_yes_counts_after_a_crash_that_left_the_first_question_owed() {
     world.ari_says("approve 101");
     scheduler.tick();
     scheduler.tick();
+    world.idle();
     assert!(
         world
             .outbox
@@ -4282,8 +4288,8 @@ fn a_review_that_waits() -> (
     a_review_by(Reviewer::new(json!({"status": "done"}), usize::MAX))
 }
 
-/// [`a_review_that_waits`], whose turns are `reviewer`'s.
-fn a_review_by(
+/// A guest's request, left for Ari, and the scheduler that has `reviewer` review it.
+fn a_request_left_for_ari(
     reviewer: Arc<Reviewer>,
 ) -> (
     World,
@@ -4310,13 +4316,26 @@ fn a_review_by(
         reviewer,
         ouro_daemon::SchedulerConfig::default(),
     );
+    let id = left["id"].as_str().unwrap().to_string();
+    (world, clock, scheduler, id)
+}
+
+/// [`a_review_that_waits`], whose turns are `reviewer`'s.
+fn a_review_by(
+    reviewer: Arc<Reviewer>,
+) -> (
+    World,
+    Arc<ouro_core::ManualClock>,
+    ouro_daemon::BackgroundScheduler,
+    String,
+) {
+    let (world, clock, scheduler, id) = a_request_left_for_ari(reviewer);
     scheduler.tick();
     world.idle();
     let sent = world.outbox.wait_for(3);
     assert!(sent[2..].iter().all(|(to, _)| to == "ari"), "{sent:?}");
     let (_, asked) = sent.last().unwrap();
     assert!(asked.contains("Run `book`"), "{asked}");
-    let id = left["id"].as_str().unwrap().to_string();
     (world, clock, scheduler, id)
 }
 
@@ -4427,6 +4446,25 @@ fn a_family_review_shows_the_owner_all_of_it_and_takes_a_yes_from_nobody_else() 
     assert!(world.ari_says("approve 101").contains("[This approved"));
     scheduler.tick();
     assert_eq!(world.waiting(), 0);
+}
+
+#[test]
+fn a_family_review_can_still_be_asked_about_once_the_owner_writes_in_another_chat() {
+    let reviewer = Reviewer::new(json!({"status": "done"}), usize::MAX);
+    let (world, _, scheduler, _) = a_request_left_for_ari(reviewer);
+    *world.model.brought.lock().unwrap() = Some(Brought::Says("NO_REPLY"));
+    scheduler.tick();
+    world.idle();
+    assert!(world.deliver_from(FAMILY_PHONE, "ari-too", "Hi"));
+    world.only_what_comes_now();
+
+    let said = world.asks_from("imessage:ari-too");
+    assert!(said.contains("no job waits for a yes"), "{said}");
+    let said = world.asks_from("imessage:ari");
+    assert!(said.contains("They have the request"), "{said}");
+    let sent = world.outbox.sent();
+    assert!(sent.iter().all(|(to, _)| to == "ari"), "{sent:?}");
+    assert!(world.ari_says("approve 101").contains("[This approved"));
 }
 
 #[test]
@@ -4617,7 +4655,7 @@ fn a_turn_that_does_not_ask_sends_no_request_and_the_job_ends_without_it() {
         scheduler.tick();
         assert_eq!(world.waiting(), 0);
         let job = world.job_said("dinner");
-        assert!(job.contains("Nobody was asked in time"), "{job}");
+        assert!(job.contains("Nobody could be asked in time"), "{job}");
         assert!(job.contains("Done with the table."), "{job}");
     }
 }
@@ -4643,6 +4681,64 @@ fn a_later_turn_of_the_chat_can_still_ask() {
 }
 
 #[test]
+fn a_request_that_cannot_go_out_yet_goes_out_later_and_once() {
+    let (world, clock, scheduler) = brought(Brought::Says("NO_REPLY"));
+    let host = world.daemon.sense_host().unwrap();
+    host.notices().set_paused(true, 1).unwrap();
+    let said = world.asks_from(CHAT);
+    assert!(said.contains("don't ask again"), "{said}");
+    assert!(said.contains("paused"), "{said}");
+    assert!(world.texts().is_empty());
+    host.notices().set_paused(false, 2).unwrap();
+    for _ in 0..2 {
+        clock.advance(61_000);
+        scheduler.tick();
+    }
+    let sent = world.texts();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("approve 101"), "{sent:?}");
+}
+
+#[test]
+fn a_chat_whose_last_message_was_in_a_thread_asks_in_the_chat() {
+    let (world, clock) = World::at_send_time();
+    let plugin = telegram_with_ari(&world);
+    let threaded = InboundParams {
+        idempotency_key: world.next_key("inbound"),
+        transport: "telegram".into(),
+        conversation_id: "77".into(),
+        thread_id: Some("trip".into()),
+        sender_external_id: "7".into(),
+        sent_at: 1_000,
+        content_blocks: vec![ContentBlock::Text { text: "Hi".into() }],
+        attachments: vec![],
+        transport_meta: Value::Null,
+    };
+    assert!(plugin.send_inbound(&threaded).unwrap().accepted);
+    world.only_what_comes_now();
+    jobs_made_in("telegram:77", &["dinner"], &world, &clock, Arc::default());
+    let sent = world.texts();
+    assert!(sent.iter().any(|t| t.contains("approve 101")), "{sent:?}");
+}
+
+#[test]
+fn a_group_asks_though_somebody_who_may_not_ask_wrote_last() {
+    let (world, clock) = World::at_send_time();
+    let pat = json!({
+        "id": "friend-pat", "name": "Pat", "trustLevel": "acquaintance",
+        "externalIds": [{"provider": "imessage", "externalId": "+15550100004"}],
+    });
+    write_file(&world.root, "friends/friend-pat.json", &pat.to_string());
+    for sender in [FAMILY_PHONE, "+15550100004"] {
+        assert!(world.deliver_from(sender, "club", "hello"));
+        world.only_what_comes_now();
+    }
+    jobs_made_in("imessage:club", &["dinner"], &world, &clock, Arc::default());
+    let sent = world.texts();
+    assert!(sent.iter().any(|t| t.contains("approve 101")), "{sent:?}");
+}
+
+#[test]
 fn a_turn_no_model_answers_sends_no_request() {
     let (world, _, scheduler) = brought(Brought::Fails);
     for _ in 0..3 {
@@ -4665,5 +4761,5 @@ fn a_chat_nobody_known_wrote_in_gets_no_request() {
     scheduler.tick();
     assert!(world.texts().is_empty());
     let job = world.job_said("dinner");
-    assert!(job.contains("Nobody was asked in time"), "{job}");
+    assert!(job.contains("Nobody could be asked in time"), "{job}");
 }

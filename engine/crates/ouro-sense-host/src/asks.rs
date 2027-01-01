@@ -255,7 +255,9 @@ impl Host {
     /// What a yes to `checkpoint` would run, and with what.
     pub fn would_run(&self, checkpoint: &ApprovalCheckpoint) -> String {
         let prompt = prompt_of(checkpoint);
-        format!("{}\n\n{}", prompt.summary, self.asked_arguments(&prompt))
+        let (before, said) = self.asked_arguments(&prompt);
+        let parts = std::iter::once(prompt.summary).chain(before).chain([said]);
+        parts.collect::<Vec<_>>().join("\n\n")
     }
 
     /// The question `checkpoint` puts to `conversation`: `title` names the job. Asking again
