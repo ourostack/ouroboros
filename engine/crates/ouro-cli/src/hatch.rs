@@ -117,7 +117,7 @@ struct Hands<'a> {
     /// The person's account name here, which the agent's record of them keeps.
     account: String,
     mac: bool,
-    /// Shows a code and waits for a GitHub token. None while Ouro has no GitHub app to ask as.
+    /// Shows a code and waits for a GitHub token. None while `CLIENT_ID` is.
     sign_in: Option<SignIn<'a>>,
     /// Keeps the credential on this computer.
     keep: &'a dyn Fn(&Daemon, &str, &str) -> Result<(), String>,
@@ -778,7 +778,7 @@ fn read(
             if sign_in_now {
                 lead.push_str(match hands.sign_in {
                     None => {
-                        " `--sign-in` can't get a code yet: Ouro has no GitHub app to ask with."
+                        " `--sign-in` can't get a code yet: signing in to Copilot that way isn't switched on."
                     }
                     Some(_) => {
                         " `--sign-in` gets a code only for `github-copilot` with no `credentials`."
