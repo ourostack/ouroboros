@@ -13,7 +13,9 @@ use ouro_core::ouro_cli::{agent_word, path_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
 use ouro_daemon::hands::desk::BROWSER;
 use ouro_daemon::heart::launchd;
-use ouro_daemon::nerves::sense_checks::codes::SENSE_ANSWERS_SLOW;
+use ouro_daemon::nerves::sense_checks::codes::{
+    SENSE_ANSWERS_SLOW, SENSE_MESSAGE_UNANSWERED, SENSE_MODEL_REJECTED, SENSE_SENDS_UNCONFIRMED,
+};
 use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
 use ouro_daemon::providers::{LaneProbe, NONE_REACHED, Silence, lane_probe_diagnostics};
 use ouro_daemon::senses::peers::SIGN_IN_ENDS;
@@ -803,6 +805,27 @@ pub(crate) struct Line {
     pub owner: Option<crate::doctor_fleet::Owner>,
     /// This report actually completed the live lane probe.
     pub probed: bool,
+    /// Each red is about messages of its own, so perhaps about another person than the last one.
+    pub about_messages: bool,
+}
+
+/// Whether the finding `code`, which says `says`, is about messages left without a reply or sends
+/// that failed.
+fn about_messages(code: &Value, says: &str) -> bool {
+    [
+        SENSE_MESSAGE_UNANSWERED,
+        SENSE_MODEL_REJECTED,
+        SENSE_SENDS_UNCONFIRMED,
+        imessage_health::codes::IMESSAGE_SEND_FAILING,
+        imessage_health::codes::OUTBOUND_SEND_UNRESOLVED,
+        imessage_health::codes::TURN_STUCK,
+    ]
+    .iter()
+    .any(|about| code == about)
+        // A refused sign-in can be said beside another error.
+        || says.contains("go unanswered")
+        // Mail, Teams and A2A name their failed sends only in words.
+        || (says.contains(" sends ") && says.contains(" failed in a row"))
 }
 
 impl Line {
@@ -829,6 +852,7 @@ impl Line {
                 .filter(|r| !r.is_empty())
                 .map(str::to_string),
             actor: d["actor"].as_str().map(str::to_string),
+            about_messages: about_messages(&d["code"], &text(&d["message"])),
             ..Self::default()
         }
     }
@@ -859,6 +883,9 @@ impl Line {
         line
     }
 }
+
+/// What begins the problem of a failed turn, before when it started.
+pub(crate) const TURN_FAILED_AT: &str = "turn failed at ";
 
 /// How long a stopped turn may take to end before its line is red.
 const SLOW_STOP_MS: u64 = 60_000;
@@ -2842,6 +2869,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 fix: s["fix"].as_str().map(str::to_string),
                 actor: s["actor"].as_str().map(str::to_string),
                 unread: s["unread"] == true,
+                about_messages: about_messages(&s["code"], &text(&s["says"])),
                 ..Line::default()
             }
         });
@@ -3138,7 +3166,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     out.extend(work.iter().map(|d| {
         // The latest failure is the news; its age, and older ones leaving the window, aren't.
         let problem = (d["code"] == "turn_failed_recently" && latest.is_u64())
-            .then(|| format!("turn failed at {latest}"))
+            .then(|| format!("{TURN_FAILED_AT}{latest}"))
             // One of its watches expiring isn't news.
             .or_else(|| {
                 let waiting = d["code"] == "waiting_for_machine";

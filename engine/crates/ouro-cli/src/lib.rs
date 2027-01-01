@@ -651,7 +651,7 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::str_opt(
                 "tell",
-                "Tell this local v2 agent when its own lines turn red or clear, or the fleet's with --all. Reminders after 6 hours skip fixes that need a person or have an open owner in fleet.json. Its bundle keeps state/doctor-said.json",
+                "Tell this local v2 agent when its own lines turn red or have stayed green for 3 hours, or the fleet's with --all. One red again sooner for the same problem is counted until the next reminder, unless it is about messages. Reminders after 6 hours skip fixes that need a person or have an open owner in fleet.json. Its bundle keeps state/doctor-said.json",
             ),
             Flag::str_opt(
                 "in-hand",

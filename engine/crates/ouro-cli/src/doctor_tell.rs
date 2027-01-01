@@ -2,8 +2,13 @@
 //! first turns red. Reminders after [`peers::SAY_AGAIN`] skip lines needing a person or owned by
 //! open work. A habit that can't run and a keychain replaced at a past restart are said once. A
 //! sign-in that ends soon is said once for each date, to one of the agent's copies
-//! ([`copies::end_left_to_another`]), so its person is asked once. When a line clears the agent
-//! hears it.
+//! ([`copies::end_left_to_another`]), so its person is asked once.
+//!
+//! The agent hears that a line cleared once it has stayed green for [`STAYS_GREEN`]. One that is red
+//! again sooner for the same problem starts no turn: it is counted, and the reminder or the clearing
+//! says how often. That reminder counts from when the agent was last told, so a line that never
+//! stops coming and going is still heard of. Only a line about messages ([`Line::about_messages`])
+//! is told each time.
 //!
 //! Each agent's daemon runs this for its own doctor ([`peers::watch_own`]). With `--all`, run on a
 //! schedule, it tells the agent about the whole fleet. Both keep what was told in one file, the
@@ -19,7 +24,7 @@
 //! last written, which every run that told what it had does.
 
 use crate::doctor_fleet::{INFRA, Member, Owner, REPAIRED};
-use crate::doctor_report::{HABITS, LOGIN_AT_BOOT, Line, PEER_DARK, answers_area};
+use crate::doctor_report::{HABITS, LOGIN_AT_BOOT, Line, PEER_DARK, TURN_FAILED_AT, answers_area};
 use crate::{ControlClient, Reached};
 use ouro_core::{OsRng, random_hex};
 use ouro_daemon::heart::copies;
@@ -28,7 +33,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+/// How long a line stays green before its problem counts as over. The agent working on
+/// ourostack/ouroboros#4566 chose 3 hours on 2026-12-29: the one line measured there came back
+/// between 25 minutes and 2 hours after it cleared. A guess above those, from one Mac.
+const STAYS_GREEN: Duration = Duration::from_secs(3 * 60 * 60);
 
 // Only for matching notices persisted by earlier doctors.
 const OLD_LOGIN: &str = "custody: macOS auto-login is configured, but this session does not prove that its password unlocks the login keychain";
@@ -40,7 +50,8 @@ fn told_before(home: &Path) -> PathBuf {
     home.join(".ouro-cli").join("doctor-told.json")
 }
 
-/// Each red line told in the file at `path`, by its [`key`], until it clears.
+/// Each red line told in the file at `path`, by its [`key`], until the agent hears it cleared. One
+/// with a `green_ms` isn't red now.
 fn kept(path: &Path) -> BTreeMap<String, Value> {
     let kept: BTreeMap<String, Value> = std::fs::read_to_string(path)
         .ok()
@@ -74,8 +85,14 @@ pub(crate) fn infra_told(root: &Path) -> BTreeMap<String, String> {
     let bare = |s: &str| Some(s.strip_prefix(INFRA)?.trim_start().to_string());
     kept(&peers::doctor_said(root))
         .iter()
+        .filter(|(_, v)| v["green_ms"].is_null())
         .filter_map(|(k, v)| Some((bare(k)?, bare(v["says"].as_str()?)?)))
         .collect()
+}
+
+/// When the line told as `key` last came back without a notice, or 0.
+fn seen_back(back: &BTreeMap<String, u64>, key: &str) -> u64 {
+    back.get(key).copied().unwrap_or(0)
 }
 
 /// How a run read what it tells.
@@ -287,6 +304,7 @@ fn receipt_failed(
 /// only true at that moment. `results` says whether its area is green now. While it isn't, another
 /// problem may only hide this one, so the notice doesn't call it over. Nor does it call an area
 /// green that doctor calls unproven, or of which something in `held` was told and has not cleared.
+/// `reds` is how often it turned red, when more than once.
 /// One with no line at all may not have been looked at, as when a sense is off or no daemon runs to
 /// ask.
 fn cleared_line(
@@ -294,6 +312,7 @@ fn cleared_line(
     told: &str,
     since: Option<u64>,
     at: u64,
+    reds: Option<&u64>,
     results: &Read,
     held: &[&String],
 ) -> String {
@@ -330,16 +349,18 @@ fn cleared_line(
         ),
         None => format!("Doctor last noted it at {}. It said then", time(at)),
     };
-    format!("{name}: {now}. {when}: {said}")
+    let often = reds.map_or_else(String::new, |n| format!(" It turned red {n} times."));
+    format!("{name}: {now}.{often} {when}: {said}")
 }
 
 /// The message the agent gets: each newly red line with its fix, what `cleared` (each a
 /// [`cleared_line`]), then what doctor `repaired`, since a repair can change the agent's own files.
+/// `earlier` has what goes before a line the agent was told of before.
 pub(crate) fn message(
     fresh: &[(String, &Member, &Line)],
     cleared: &[String],
     repaired: &[String],
-    told: &BTreeMap<String, String>,
+    earlier: &BTreeMap<String, String>,
     restart: Option<(u64, Vec<String>)>,
     whole: &str,
 ) -> String {
@@ -354,16 +375,15 @@ pub(crate) fn message(
     if !fresh.is_empty() {
         out.push(format!(
             "Doctor: {} red line(s) for you. Reminders after {} hours skip fixes that need a \
-             person or have an open owner. You'll hear when a line clears.",
+             person or have an open owner. You'll hear once a line has stayed green for {} hours. \
+             One that is red again sooner for the same problem is counted until the next reminder, \
+             unless it is about messages.",
             fresh.len(),
-            peers::SAY_AGAIN.as_secs() / 3600
+            peers::SAY_AGAIN.as_secs() / 3600,
+            STAYS_GREEN.as_secs() / 3600
         ));
         for (k, m, l) in fresh {
-            let still = if told.contains_key(k) {
-                "still red, "
-            } else {
-                ""
-            };
+            let still = earlier.get(k).map_or("", String::as_str);
             let fix = match (&l.fix, &l.actor) {
                 (Some(f), Some(a)) => format!(" Fix ({a}): {f}"),
                 (Some(f), None) => format!(" Fix: {f}"),
@@ -543,6 +563,19 @@ pub(crate) fn tell(
         .iter()
         .filter_map(|(k, v)| Some((k.clone(), v["since_ms"].as_u64()?)))
         .collect();
+    // When each was first read green, if it hasn't been seen red since, and how often each turned
+    // red since the agent was first told.
+    let count = |name: &str| -> BTreeMap<String, u64> {
+        kept.iter()
+            .filter_map(|(k, v)| Some((k.clone(), v[name].as_u64()?)))
+            .collect()
+    };
+    let was_green = count("green_ms");
+    let (mut green, mut reds) = (was_green.clone(), count("reds"));
+    // When each last came back with no notice sent. `at` stays when the agent was told, which
+    // reminders count from.
+    let mut back = count("back_ms");
+    let over = |since: u64| now.saturating_sub(since) >= STAYS_GREEN.as_millis() as u64;
     // The agent's daemon woke it for a dark peer itself, so that line is only said again later.
     for (k, _, l) in news(results, &told).0 {
         if l.problem.as_deref() == Some(PEER_DARK) && k.starts_with(&format!("{target} ")) {
@@ -602,6 +635,14 @@ pub(crate) fn tell(
     for key in retries.keys() {
         say_at.remove(key);
     }
+    for (key, &since) in &green {
+        if since <= run.read_ms {
+            say_at.remove(key);
+        } else {
+            // Another run read it green after this one read it red.
+            say_at.insert(key.clone(), now);
+        }
+    }
     let was_red: Vec<(Member, String)> = to_say(results, &say_at, now)
         .into_iter()
         .map(|(_, m, l)| (m.clone(), l.area.clone()))
@@ -633,7 +674,7 @@ pub(crate) fn tell(
     fresh.retain(|(key, _, _)| !unresolved.contains_key(key));
     let mut cleared = news(results, &told).1;
     // Another run may have told of a failure since this one read that line as green.
-    cleared.retain(|k| (run.probe || !probed[k]) && at[k] <= run.read_ms);
+    cleared.retain(|k| (run.probe || !probed[k]) && at[k].max(seen_back(&back, k)) <= run.read_ms);
     for key in cleared.extract_if(.., |key| peers::gap_source(key).is_some()) {
         told.remove(&key);
         at.remove(&key);
@@ -646,6 +687,38 @@ pub(crate) fn tell(
     for k in cleared.extract_if(.., |k| quiet(k)) {
         told.remove(&k);
     }
+    // A sign-in's end, a failed turn and a restart's keychain don't come and go, so each is over at
+    // once.
+    cleared.retain(|k| {
+        ends.contains_key(k)
+            || k.contains(TURN_FAILED_AT)
+            || k.contains(LOGIN_AT_BOOT)
+            || k.ends_with(OLD_LOGIN)
+            || over(*green.entry(k.clone()).or_insert(now))
+    });
+    // One back too soon to be news, which takes no second look to note. It is sent only when its
+    // reminder is due. The agent's daemon woke it for a dark peer itself.
+    let dark = format!("{target} peers: {PEER_DARK}");
+    fresh.retain(|(k, m, l)| {
+        let Some(&since) = green.get(k).filter(|_| told.contains_key(k)) else {
+            return true;
+        };
+        if *k != dark && (l.about_messages || over(since)) {
+            return true;
+        }
+        green.remove(k);
+        *reds.entry(k.clone()).or_insert(1) += 1;
+        let due = *k != dark && reminder_due(l, at[k], now);
+        // Later than the second look, so that a run that read a green before it clears nothing.
+        back.insert(k.clone(), now_ms());
+        if *k == dark {
+            at.insert(k.clone(), now_ms());
+        }
+        told.insert(k.clone(), format!("{} {}: {}", m.agent, l.area, l.says));
+        probed.insert(k.clone(), run.probe || probed.get(k) == Some(&true));
+        due
+    });
+    let (green, reds, back) = (green, reds, back);
     // Red both times, though a fault may word itself anew. A first look that got no report
     // (`doctor`) can't say which of these it would have seen.
     fresh.retain(|(_, m, l)| {
@@ -697,6 +770,24 @@ pub(crate) fn tell(
         .map(|(_, m, l)| format!("{} {}", m.agent, l.area))
         .collect();
     unresolved.extend(retries.clone());
+    let mark = |entry: &mut Value, k: &str, at: Option<&u64>| {
+        // One told after it was green starts over.
+        let anew = green.get(k).is_some_and(|green| at > Some(green));
+        let marks = [
+            ("green_ms", green.get(k).filter(|_| !anew)),
+            ("reds", reds.get(k).filter(|_| !anew)),
+            ("back_ms", back.get(k).filter(|back| Some(*back) > at)),
+        ];
+        let Some(entry) = entry.as_object_mut() else {
+            return;
+        };
+        for (name, value) in marks {
+            match value {
+                Some(value) => entry.insert(name.into(), json!(value)),
+                None => entry.remove(name),
+            };
+        }
+    };
     let record = |told: &BTreeMap<String, String>,
                   at: &BTreeMap<String, u64>,
                   probed: &BTreeMap<String, bool>,
@@ -728,6 +819,7 @@ pub(crate) fn tell(
                 if let Some(first) = since.get(k) {
                     entry["since_ms"] = json!(first);
                 }
+                mark(&mut entry, k, at.get(k));
                 (k.as_str(), entry)
             })
             .collect();
@@ -846,10 +938,36 @@ pub(crate) fn tell(
         ),
         _ => "`ouro-v2 doctor --all`".into(),
     };
-    let held: Vec<&String> = told.keys().filter(|k| !cleared.contains(k)).collect();
+    let held: Vec<&String> = told
+        .keys()
+        .filter(|k| !cleared.contains(k) && !green.contains_key(*k))
+        .collect();
     let gone: Vec<String> = cleared
         .iter()
-        .map(|k| cleared_line(k, &told[k], since.get(k).copied(), at[k], results, &held))
+        .map(|k| {
+            let since = since.get(k).copied();
+            let noted = at[k].max(seen_back(&back, k));
+            cleared_line(k, &told[k], since, noted, reds.get(k), results, &held)
+        })
+        .collect();
+    let earlier: BTreeMap<String, String> = told
+        .keys()
+        .map(|k| {
+            let says = match (green.get(k), reds.get(k)) {
+                (Some(&since), _) => format!(
+                    "red again after it was green at {}, ",
+                    ouro_arc::format_iso8601_utc(since)
+                ),
+                (None, Some(n)) => {
+                    let first = since.get(k).map_or_else(String::new, |&since| {
+                        format!(" since {}", ouro_arc::format_iso8601_utc(since))
+                    });
+                    format!("red {n} times{first}, ")
+                }
+                (None, None) => "still red, ".into(),
+            };
+            (k.clone(), says)
+        })
         .collect();
     // A gap's journaled payload cannot grow when another alert joins a retry.
     let other: Vec<_> = fresh
@@ -881,6 +999,29 @@ pub(crate) fn tell(
     );
     let mut next = told;
     let mut errors: Vec<String> = gap_error.into_iter().collect();
+    // What came and went stays noted when the notice fails.
+    let mut seen = kept.clone();
+    for k in next.keys().filter(|k| green.get(*k) != was_green.get(*k)) {
+        let entry = seen.entry(k.clone()).or_default();
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        entry["says"] = json!(next[k]);
+        entry["at_ms"] = json!(at.get(k));
+        entry["probe"] = json!(probed.get(k));
+        mark(entry, k, at.get(k));
+    }
+    if seen != kept {
+        let noted = serde_json::to_vec_pretty(&seen)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| {
+                let as_old = recorded_at.unwrap_or(std::time::UNIX_EPOCH);
+                peers::write_doctor_said(&own, &bytes, Some(as_old))
+            });
+        if let Err(error) = noted {
+            errors.push(format!("cannot save doctor notice state: {error}"));
+        }
+    }
     let mut sent = 0;
     let mut pending_written = false;
     for (batch, retry) in batches {
@@ -907,7 +1048,7 @@ pub(crate) fn tell(
                     &batch,
                     batch_gone,
                     batch_repaired,
-                    &next,
+                    &earlier,
                     if has_gap { None } else { restart.clone() },
                     &whole,
                 )
@@ -940,7 +1081,7 @@ pub(crate) fn tell(
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("{} {}: {}", member.agent, line.area, line.says));
             // A gap's first send may fail and be retried, and its end isn't told.
-            if !has_gap && !candidate.contains_key(key) {
+            if !has_gap && (!candidate.contains_key(key) || green.contains_key(key)) {
                 candidate_since.insert(key.clone(), now);
             }
             candidate.insert(key.clone(), says);
@@ -1230,7 +1371,7 @@ mod tests {
         assert!(cleared.is_empty());
         assert_eq!(
             message(&fresh, &cleared, &[], &told, None, "`ouro-v2 doctor --all`"),
-            "Doctor: 1 red line(s) for you. Reminders after 6 hours skip fixes that need a person or have an open owner. You'll hear when a line clears.\n\
+            "Doctor: 1 red line(s) for you. Reminders after 6 hours skip fixes that need a person or have an open owner. You'll hear once a line has stayed green for 3 hours. One that is red again sooner for the same problem is counted until the next reminder, unless it is about messages.\n\
              - slugger imessage: latest message 12 min ago, no reply. Fix (agent-runnable): answer the person\n\
              The whole picture: `ouro-v2 doctor --all`."
         );
@@ -1462,7 +1603,7 @@ mod tests {
 
         assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
         let since = age(3 * hour);
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         assert_eq!(
             runs.sent.borrow()[1],
             format!(
@@ -1479,7 +1620,7 @@ mod tests {
         let kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let at = kept.as_object().unwrap().values().next().unwrap()["at_ms"].clone();
         let at = ouro_arc::format_iso8601_utc(at.as_u64().unwrap());
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
         let line = format!(
             "- slugger work: green now. You were first told at {since}. It said at {at}: {says}\n"
@@ -1504,7 +1645,7 @@ mod tests {
         std::fs::write(&path, kept.to_string()).unwrap();
         // A reminder by this version doesn't make one up either.
         assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
         let says = "- slugger mail: green now. Doctor last noted it at ";
         assert!(sent[1].contains(says), "{}", sent[1]);
@@ -1545,7 +1686,7 @@ mod tests {
         assert_eq!(did["sent"], true);
         assert_eq!(did["recorded"], false);
         let green = read(line("mail", true, "mail works"));
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
         let says = "- slugger mail: green now. You were first told at ";
         let told = sent.iter().filter(|text| text.contains(says)).count();
@@ -1561,7 +1702,8 @@ mod tests {
                 line("site: main", true, "answers"),
             ],
         )];
-        let told = |key: &str, held: &[&String]| cleared_line(key, key, Some(0), 0, &up, held);
+        let told =
+            |key: &str, held: &[&String]| cleared_line(key, key, Some(0), 0, None, &up, held);
         let said = told("infra site: main: no answer", &[]);
         assert!(said.starts_with("infra site: main: green now. "), "{said}");
         assert!(said.ends_with("It said then: no answer"), "{said}");
@@ -1582,7 +1724,7 @@ mod tests {
         )];
         let held = "infra site: main: no answer".to_string();
         let key = "infra site: no answer";
-        let said = cleared_line(key, key, Some(0), 0, &read, &[&held]);
+        let said = cleared_line(key, key, Some(0), 0, None, &read, &[&held]);
         assert!(said.starts_with("infra site: green now. "), "{said}");
     }
 
@@ -1597,7 +1739,7 @@ mod tests {
         // No daemon runs, so nobody could be asked about its tool servers.
         let down = vec![(member("slugger"), vec![lanes])];
         assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
-        assert_eq!(runs.run(None, &down, &down)["cleared"], 1);
+        assert_eq!(settled(&runs, &down)["cleared"], 1);
         let sent = runs.sent.borrow();
         assert!(
             sent[1].contains("- slugger mcp: no longer listed. You were first told at "),
@@ -1626,7 +1768,7 @@ mod tests {
             unknown.problem = Some(LOGIN_AT_BOOT.into());
             unknown.unread = true;
             let left = read(if unread { vec![unknown] } else { vec![] });
-            assert_eq!(runs.run(None, &left, &left)["cleared"], 1);
+            assert_eq!(settled(&runs, &left)["cleared"], 1);
             let sent = runs.sent.borrow();
             let says = "- slugger custody: no longer red for this, but not proven green. You were ";
             assert!(sent[1].contains(says), "{}", sent[1]);
@@ -1650,9 +1792,9 @@ mod tests {
         let both = read(vec![failed("a"), failed("b")]);
         runs.run(None, &both, &both);
         let one = read(vec![failed("b")]);
-        assert_eq!(runs.run(None, &one, &one)["cleared"], 1);
+        assert_eq!(settled(&runs, &one)["cleared"], 1);
         let green = read(vec![line("work", true, "nothing stuck")]);
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
         assert!(
             sent[1].contains(
@@ -1699,15 +1841,19 @@ mod tests {
             let runs = runs();
             assert_eq!(runs.run(None, &before, &before)["new_red"], 1);
             let did = runs.run(None, &after, &after);
-            assert_eq!((&did["new_red"], &did["cleared"]), (&json!(1), &json!(1)));
+            assert_eq!(did["new_red"], 1);
+            if did["cleared"] == 0 {
+                assert_eq!(turns(&runs, 3 * HOUR, &after), 1);
+            }
             let sent = runs.sent.borrow();
+            let last = sent.last().unwrap();
             assert!(
-                sent[1].contains("teams: still red, but no longer for this. ")
-                    || sent[1].contains("work: still red, but no longer for this. "),
+                last.contains("teams: still red, but no longer for this. ")
+                    || last.contains("work: still red, but no longer for this. "),
                 "{}",
-                sent[1]
+                last
             );
-            assert!(!sent[1].contains("green now"), "{}", sent[1]);
+            assert!(!last.contains("green now"), "{}", last);
         }
     }
 
@@ -1904,9 +2050,48 @@ mod tests {
         let path = said(runs.home.path());
         let mut kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         for told in kept.as_object_mut().unwrap().values_mut() {
-            told["at_ms"] = json!(told["at_ms"].as_u64().unwrap() - by);
+            for time in ["at_ms", "since_ms", "green_ms", "back_ms"] {
+                if let Some(at) = told[time].as_u64() {
+                    told[time] = json!(at - by);
+                }
+            }
         }
         std::fs::write(&path, kept.to_string()).unwrap();
+    }
+
+    const MINUTE: u64 = 60_000;
+    const HOUR: u64 = 60 * MINUTE;
+
+    /// The lanes answer, and `mail` is green, or red for `problem`.
+    fn mail(problem: Option<&str>) -> Read {
+        let mut mail = line("mail", problem.is_none(), problem.unwrap_or("connected"));
+        mail.problem = problem.map(str::to_string);
+        vec![(member("slugger"), vec![line("lanes", true, "ok"), mail])]
+    }
+
+    /// Runs over `found`, `later` after the run before, and answers how many turns that started.
+    fn turns(runs: &Runs, later: u64, found: &Read) -> usize {
+        if said(runs.home.path()).exists() {
+            age(runs, later);
+        }
+        let before = runs.sent.borrow().len();
+        runs.run(None, found, found);
+        runs.sent.borrow().len() - before
+    }
+
+    /// Runs over `green`, which must call nothing over yet, and again once it has stayed so.
+    fn settled(runs: &Runs, green: &Read) -> Value {
+        let did = runs.run(None, green, green);
+        assert_eq!(did["cleared"], 0);
+        let path = said(runs.home.path());
+        let mut kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for told in kept.as_object_mut().unwrap().values_mut() {
+            if let Some(at) = told["green_ms"].as_u64() {
+                told["green_ms"] = json!(at - STAYS_GREEN.as_millis() as u64);
+            }
+        }
+        std::fs::write(&path, kept.to_string()).unwrap();
+        runs.run(None, green, green)
     }
 
     #[test]
@@ -2317,7 +2502,7 @@ mod tests {
             );
         }
         let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 3);
+        assert_eq!(settled(&runs, &green)["cleared"], 3);
         assert_eq!(runs.run(None, &red, &red)["new_red"], 3);
         // What an older version kept has no time: it was told by the file's last write,
         // and that file was elsewhere.
@@ -2331,7 +2516,7 @@ mod tests {
         // Nor whether only a run that probes could see it, so only one of those clears it.
         assert_eq!(runs.run(None, &green, &green)["cleared"], 0);
         runs.probe.set(true);
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 3);
+        assert_eq!(settled(&runs, &green)["cleared"], 3);
     }
 
     #[test]
@@ -2924,7 +3109,7 @@ mod tests {
         std::fs::write(
             &legacy,
             json!({"slugger mail: mail is off":{
-                "says":"slugger mail: mail is off","at_ms":1,"probe":false
+                "says":"slugger mail: mail is off","at_ms":1,"probe":false,"green_ms":2
             }})
             .to_string(),
         )
@@ -3355,7 +3540,7 @@ mod tests {
         assert_eq!(resumed["cleared"], 0);
         assert!(runs.sent.borrow()[2].contains("still red, no answer for 2 h"));
         let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 3);
+        assert_eq!(settled(&runs, &green)["cleared"], 3);
         assert_eq!(runs.run(None, &open, &open)["new_red"], 3);
     }
 
@@ -3564,7 +3749,7 @@ mod tests {
         }
         // Doctor didn't tell it, so it can't say when the agent was told.
         let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
         let says = "- slugger peers: no longer listed. Doctor last noted it at ";
         assert!(sent[0].contains(says), "{}", sent[0]);
@@ -3808,7 +3993,7 @@ mod tests {
         assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
         assert_eq!(runs.run(None, &green, &green)["cleared"], 0);
         runs.probe.set(true);
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
     }
 
     #[test]
@@ -3936,7 +4121,7 @@ mod tests {
             "{did}"
         );
         let passed = mail_mx(Some(true), "succeeded");
-        assert_eq!(runs.run(None, &passed, &passed)["cleared"], 2);
+        assert_eq!(settled(&runs, &passed)["cleared"], 2);
     }
 
     #[test]
@@ -3950,7 +4135,7 @@ mod tests {
         runs.read_ms.set(Some(before));
         assert_eq!(runs.run(None, &passed, &passed)["cleared"], 0);
         runs.read_ms.set(None);
-        assert_eq!(runs.run(None, &passed, &passed)["cleared"], 1);
+        assert_eq!(settled(&runs, &passed)["cleared"], 1);
     }
 
     #[test]
@@ -4023,7 +4208,7 @@ mod tests {
             assert_eq!(now, json!({format!("slugger custody: {problem}"): was}));
 
             let green = found(true, "something else");
-            let did = runs.run(None, &green, &green);
+            let did = settled(&runs, &green);
             assert_eq!(did["cleared"], 1, "{says}: {did}");
         }
     }
@@ -4080,7 +4265,13 @@ mod tests {
             (found(true, true, false), vec![end_key]),
             (found(true, true, true), Vec::new()),
         ] {
-            assert_eq!(runs.run(None, &state, &state)["cleared"], 1);
+            // Only the backup has to stay green first.
+            let did = if remaining.len() == 2 {
+                settled(&runs, &state)
+            } else {
+                runs.run(None, &state, &state)
+            };
+            assert_eq!(did["cleared"], 1);
             let kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             let keys: Vec<_> = kept.as_object().unwrap().keys().cloned().collect();
             let mut expected = remaining;
@@ -4104,5 +4295,387 @@ mod tests {
         let mut both = failed;
         both[0].1[0] = line("doctor", false, "no answer");
         assert_eq!(runs.run(None, &only_doctor, &both)["new_red"], 1);
+    }
+
+    #[test]
+    fn a_line_that_clears_and_soon_comes_back_red_for_the_same_problem_is_one_turn() {
+        let runs = runs();
+        let (red, green) = (mail(Some("off")), mail(None));
+        assert_eq!(turns(&runs, 0, &red), 1);
+        // The gaps seen were between 25 minutes and 2 hours.
+        for (later, found) in [
+            (30 * MINUTE, &green),
+            (25 * MINUTE, &red),
+            (30 * MINUTE, &green),
+            (2 * HOUR, &red),
+        ] {
+            assert_eq!(turns(&runs, later, found), 0, "{:?}", runs.sent.borrow());
+        }
+    }
+
+    #[test]
+    fn another_problem_on_a_line_that_comes_and_goes_is_told_at_once() {
+        let runs = runs();
+        assert_eq!(turns(&runs, 0, &mail(Some("off"))), 1);
+        assert_eq!(turns(&runs, 30 * MINUTE, &mail(None)), 0);
+        assert_eq!(turns(&runs, 30 * MINUTE, &mail(Some("refused"))), 1);
+        assert!(runs.sent.borrow()[1].contains("- slugger mail: refused"));
+    }
+
+    #[test]
+    fn a_red_after_a_long_quiet_spell_is_told_at_once() {
+        for heard_it_cleared in [true, false] {
+            let runs = runs();
+            let (red, green) = (mail(Some("off")), mail(None));
+            assert_eq!(turns(&runs, 0, &red), 1);
+            assert_eq!(turns(&runs, 30 * MINUTE, &green), 0);
+            if heard_it_cleared {
+                assert_eq!(turns(&runs, 3 * HOUR, &green), 1);
+                assert!(runs.sent.borrow()[1].contains("slugger mail: green now"));
+            }
+            assert_eq!(turns(&runs, 4 * HOUR, &red), 1);
+            let sent = runs.sent.borrow();
+            let last = sent.last().unwrap();
+            assert!(
+                last.contains("- slugger mail: ") && !last.contains("still red"),
+                "{last}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_message_that_waits_is_told_however_soon_after_the_last_one() {
+        let sense = |code: &str, says: &str| json!({"senses": [{"sense": "mail", "ok": false, "code": code, "says": says}]});
+        let finding = |code: &str, says: &str| {
+            json!({"self_healing": {}, "diagnostics": [{"severity": "warning", "code": code,
+                "actor": "agent-runnable", "message": says}]})
+        };
+        let reported = |says: &str| sense("sense_reports_error", says);
+        for (area, data) in [
+            (
+                "mail",
+                sense(
+                    "sense_message_unanswered",
+                    "the latest message came in 12 min ago and has no reply; no turn started for it",
+                ),
+            ),
+            (
+                "mail",
+                sense(
+                    "sense_sends_unconfirmed",
+                    "1 reply was sent with no delivery receipt, so people may not have them",
+                ),
+            ),
+            (
+                "mail",
+                sense(
+                    "sense_model_rejected",
+                    "connected, but the model provider refuses the agent's sign-in, so messages are taken in and go unanswered",
+                ),
+            ),
+            (
+                "mail",
+                reported("3 mail sends failed in a row, so people aren't getting replies"),
+            ),
+            (
+                "mail",
+                reported(
+                    "3 sends to Teams failed in a row, so people on Teams aren't hearing back (last error: 502)",
+                ),
+            ),
+            (
+                "work",
+                finding(
+                    "outbound_send_unresolved",
+                    "1 outbound send(s) were attempted more than 5 min ago and never got a receipt",
+                ),
+            ),
+            (
+                "work",
+                finding(
+                    "turn_stuck",
+                    "1 turn(s) from senses have been incomplete for more than 10 min (the oldest for 12 min)",
+                ),
+            ),
+            (
+                "imessage",
+                finding(
+                    "imessage_send_failing",
+                    "sense-imessage has 1 consecutive outbound send failure(s)",
+                ),
+            ),
+        ] {
+            let mut red = mail(None);
+            red[0].1.truncate(1);
+            let lines = crate::doctor_report::lines(&data).into_iter();
+            red[0].1.extend(lines.filter(|l| l.area == area));
+            let mut green = red.clone();
+            green[0].1[1] = line(area, true, "fine");
+            let runs = runs();
+            assert_eq!(turns(&runs, 0, &red), 1);
+            assert_eq!(turns(&runs, 30 * MINUTE, &green), 0);
+            assert_eq!(turns(&runs, 30 * MINUTE, &red), 1);
+            let again = format!("- slugger {area}: red again after it was green at ");
+            assert!(runs.sent.borrow()[1].contains(&again));
+        }
+    }
+
+    #[test]
+    fn a_green_read_before_the_line_came_back_does_not_undo_that() {
+        let runs = runs();
+        let (red, green) = (mail(Some("off")), mail(None));
+        assert_eq!(turns(&runs, 0, &red), 1);
+        assert_eq!(turns(&runs, HOUR, &green), 0);
+        assert_eq!(turns(&runs, HOUR, &red), 0);
+        runs.read_ms.set(Some(now_ms() - MINUTE));
+        assert_eq!(turns(&runs, 0, &green), 0);
+        let kept: Value =
+            serde_json::from_slice(&std::fs::read(said(runs.home.path())).unwrap()).unwrap();
+        let mail = &kept["slugger mail: off"];
+        assert_eq!(
+            (&mail["reds"], &mail["green_ms"]),
+            (&json!(2), &Value::Null)
+        );
+    }
+
+    #[test]
+    fn a_peer_that_goes_dark_again_has_woken_the_agent_already() {
+        let runs = runs();
+        let peers = |ok: bool| {
+            let mut found = mail(None);
+            let mut peers = line("peers", ok, if ok { "both answer" } else { "dark: peer" });
+            peers.problem = (!ok).then(|| PEER_DARK.into());
+            found[0].1.push(peers);
+            found
+        };
+        assert_eq!(turns(&runs, 0, &peers(false)), 0);
+        for _ in 0..3 {
+            assert_eq!(turns(&runs, HOUR, &peers(true)), 0);
+            assert_eq!(turns(&runs, HOUR, &peers(false)), 0);
+        }
+        assert_eq!(turns(&runs, HOUR, &peers(true)), 0);
+        assert_eq!(turns(&runs, 4 * HOUR, &peers(false)), 0);
+        assert_eq!(turns(&runs, 6 * HOUR, &peers(false)), 1);
+    }
+
+    #[test]
+    fn a_line_that_came_back_while_a_notice_failed_is_not_red_again_later() {
+        let runs = runs();
+        assert_eq!(turns(&runs, 0, &mail(Some("off"))), 1);
+        assert_eq!(turns(&runs, HOUR, &mail(None)), 0);
+        age(&runs, HOUR);
+        let mut both = mail(Some("off"));
+        both[0].1.push(line("voice", false, "voice is off"));
+        let did = tell(
+            "slugger",
+            &[member("slugger")],
+            &mut both.clone(),
+            runs.home.path(),
+            Run {
+                read_ms: now_ms(),
+                ..Run::default()
+            },
+            &|_| both.clone(),
+            &|_, _| Err("it waits for a credential".into()),
+        );
+        assert_eq!(did["new_red"], 1);
+        // Red ever since, and `voice` has recovered.
+        assert_eq!(turns(&runs, 3 * HOUR, &mail(Some("off"))), 0);
+    }
+
+    #[test]
+    fn a_red_only_the_second_look_sees_has_come_back() {
+        let runs = runs();
+        let with = |mail_is: Option<&str>, voice: bool| {
+            let mut found = mail(mail_is);
+            found[0].1.push(line("voice", voice, "voice is off"));
+            found
+        };
+        assert_eq!(turns(&runs, 0, &with(Some("off"), true)), 1);
+        assert_eq!(turns(&runs, HOUR, &with(None, true)), 0);
+        age(&runs, HOUR);
+        // Another line's red is why there is a second look.
+        let did = runs.run(None, &with(None, false), &with(Some("off"), false));
+        assert_eq!(did["new_red"], 1);
+        assert_eq!(turns(&runs, 3 * HOUR, &with(Some("off"), false)), 0);
+    }
+
+    #[test]
+    fn only_a_probe_says_that_what_a_probe_told_stayed_green() {
+        let runs = runs();
+        let (red, green) = (mail(Some("off")), mail(None));
+        runs.probe.set(true);
+        assert_eq!(turns(&runs, 0, &red), 1);
+        assert_eq!(turns(&runs, HOUR, &green), 0);
+        runs.probe.set(false);
+        assert_eq!(turns(&runs, 4 * HOUR, &green), 0);
+        runs.probe.set(true);
+        assert_eq!(turns(&runs, 0, &green), 1);
+    }
+
+    #[test]
+    fn a_red_only_the_first_look_sees_has_not_come_back() {
+        let runs = runs();
+        let (red, green) = (mail(Some("off")), mail(None));
+        assert_eq!(turns(&runs, 0, &red), 1);
+        assert_eq!(turns(&runs, HOUR, &green), 0);
+        runs.run(None, &red, &green);
+        age(&runs, 3 * HOUR);
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert!(!runs.sent.borrow()[1].contains("turned red"));
+    }
+
+    #[test]
+    fn a_failed_service_is_kept_with_its_latest_failure_and_only_while_it_fails() {
+        let runs = runs();
+        let root = member("slugger").local_root(Some(runs.home.path()));
+        let failed = mail_mx(Some(false), FAILED);
+        runs.run(None, &failed, &failed);
+        assert_eq!(infra_told(&root).len(), 1);
+        let passed = mail_mx(Some(true), "succeeded");
+        runs.run(None, &passed, &passed);
+        assert!(infra_told(&root).is_empty());
+        let later = FAILED.replace("T05:30", "T07:30");
+        let failed = mail_mx(Some(false), &later);
+        assert_eq!(turns(&runs, HOUR, &failed), 0);
+        let told = infra_told(&root);
+        assert!(
+            told.values().all(|says| says.contains("T07:30")),
+            "{told:?}"
+        );
+        assert_eq!(told.len(), 1);
+        // Those words are from when it came back, which is later than when it was told.
+        assert_eq!(turns(&runs, HOUR, &passed), 0);
+        assert_eq!(turns(&runs, 3 * HOUR, &passed), 1);
+        let last = runs.sent.borrow()[1].clone();
+        assert!(
+            last.contains("It turned red 2 times. You were first told at "),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn a_line_that_stays_red_is_said_again_after_six_hours_though_it_once_came_back() {
+        let runs = runs();
+        let (red, green) = (mail(Some("off")), mail(None));
+        assert_eq!(turns(&runs, 0, &red), 1);
+        assert_eq!(turns(&runs, 5 * HOUR, &red), 0);
+        assert_eq!(turns(&runs, HOUR, &red), 1);
+        assert_eq!(turns(&runs, HOUR, &green), 0);
+        assert_eq!(turns(&runs, HOUR, &red), 0);
+        // Six hours after the agent was last told, and not after it came back.
+        assert_eq!(turns(&runs, 3 * HOUR, &red), 0);
+        assert_eq!(turns(&runs, HOUR, &red), 1);
+        assert!(runs.sent.borrow()[1].contains("still red, "));
+        assert!(runs.sent.borrow()[2].contains("- slugger mail: red 2 times since "));
+    }
+
+    #[test]
+    fn a_line_that_never_stops_coming_and_going_is_said_again_every_six_hours() {
+        for (actor, expected) in [
+            ("agent-runnable", vec![0, 6 * HOUR, 12 * HOUR]),
+            ("human-required", vec![0]),
+        ] {
+            let runs = runs();
+            let (mut red, green) = (mail(Some("off")), mail(None));
+            red[0].1[1].actor = Some(actor.into());
+            let told: Vec<u64> = (0..=26)
+                .filter(|step| {
+                    let found = if step % 2 == 0 { &red } else { &green };
+                    turns(&runs, if *step == 0 { 0 } else { 30 * MINUTE }, found) == 1
+                })
+                .map(|step| step * 30 * MINUTE)
+                .collect();
+            assert_eq!(told, expected, "{actor}: {:?}", runs.sent.borrow());
+            for (text, times) in runs.sent.borrow().iter().skip(1).zip([7, 13]) {
+                let says = format!("- slugger mail: red {times} times since ");
+                assert!(text.contains(&says), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reminder_that_fails_as_a_line_comes_back_is_sent_by_the_next_run() {
+        let runs = runs();
+        let (red, green) = (mail(Some("off")), mail(None));
+        assert_eq!(turns(&runs, 0, &red), 1);
+        assert_eq!(turns(&runs, 5 * HOUR, &green), 0);
+        age(&runs, HOUR);
+        let did = tell(
+            "slugger",
+            &[member("slugger")],
+            &mut red.clone(),
+            runs.home.path(),
+            Run {
+                read_ms: now_ms(),
+                ..Run::default()
+            },
+            &|_| red.clone(),
+            &|_, _| Err("it waits for a credential".into()),
+        );
+        assert_eq!((&did["new_red"], &did["sent"]), (&json!(1), &json!(false)));
+        assert_eq!(turns(&runs, 30 * MINUTE, &red), 1);
+        assert!(runs.sent.borrow()[1].contains("- slugger mail: red 2 times since "));
+        assert_eq!(turns(&runs, 30 * MINUTE, &red), 0);
+    }
+
+    #[test]
+    fn a_line_a_probe_saw_come_back_is_cleared_by_a_probe() {
+        let runs = runs();
+        let (red, green) = (mail(Some("off")), mail(None));
+        assert_eq!(turns(&runs, 0, &red), 1);
+        assert_eq!(turns(&runs, HOUR, &green), 0);
+        runs.probe.set(true);
+        assert_eq!(turns(&runs, HOUR, &red), 0);
+        runs.probe.set(false);
+        assert_eq!(turns(&runs, HOUR, &green), 0);
+        assert_eq!(turns(&runs, 4 * HOUR, &green), 0);
+        runs.probe.set(true);
+        assert_eq!(turns(&runs, 0, &green), 0);
+        assert_eq!(turns(&runs, 4 * HOUR, &green), 1);
+        assert!(runs.sent.borrow()[1].contains("green now"));
+    }
+
+    #[test]
+    fn another_problem_that_only_waits_to_be_called_over_leaves_its_area_green() {
+        let runs = runs();
+        let read = |problems: &[&str]| {
+            let mut lines = vec![line("lanes", true, "ok")];
+            lines.extend(problems.iter().map(|says| line("mcp", false, says)));
+            if problems.is_empty() {
+                lines.push(line("mcp", true, "both run"));
+            }
+            vec![(member("slugger"), lines)]
+        };
+        assert_eq!(turns(&runs, 0, &read(&["`x` is down", "`y` is down"])), 1);
+        assert_eq!(turns(&runs, HOUR, &read(&["`y` is down"])), 0);
+        assert_eq!(turns(&runs, 2 * HOUR, &read(&[])), 0);
+        // The first has stayed green for three hours, and the second for one.
+        assert_eq!(turns(&runs, HOUR, &read(&[])), 1);
+        let sent = runs.sent.borrow();
+        assert!(
+            sent[1].contains("- slugger mcp: green now. "),
+            "{}",
+            sent[1]
+        );
+    }
+
+    /// The version before this one kept neither when a line was green nor how often it was red.
+    #[test]
+    fn what_an_older_version_told_is_neither_told_again_nor_lost() {
+        let (red, green) = (mail(Some("off")), mail(None));
+        for (found, later) in [(&red, 0), (&green, 1)] {
+            let runs = runs();
+            let path = said(runs.home.path());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let at = now_ms() - HOUR;
+            let kept = json!({"slugger mail: off": {"says": "slugger mail: off", "at_ms": at,
+                "since_ms": at, "probe": false}});
+            std::fs::write(&path, kept.to_string()).unwrap();
+            assert_eq!(turns(&runs, 0, found), 0);
+            let now: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(now["slugger mail: off"]["since_ms"], at);
+            assert_eq!(turns(&runs, 3 * HOUR, found), later);
+        }
     }
 }
