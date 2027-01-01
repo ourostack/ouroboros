@@ -5,6 +5,7 @@
 
 use crate::credentials::is_copilot;
 use crate::heart::git::{SYNC_STALE_MS, git_in, run_until};
+use crate::heart::sync_now;
 use crate::providers::{LiveLanes, parse_lane_fallbacks};
 use ouro_arc::format_iso8601_utc;
 use ouro_core::policy::{PolicyDecision, PolicyEngine};
@@ -239,11 +240,18 @@ fn sync(bundle: &Path, now_ms: u64, guest: bool) -> Value {
     let remote = settings["remote"].as_str().unwrap_or("origin");
     let last = json_file(&bundle.join("state/bundle-sync.json"));
     let age = last["at_ms"].as_u64().map(|at| now_ms.saturating_sub(at));
+    let now = sync_now::says(bundle);
     let problem = match age {
+        None if now.is_some() => Some("its first sync hasn't finished yet".to_string()),
         None => Some("it hasn't run yet".to_string()),
-        Some(age) if age > SYNC_STALE_MS => {
-            Some(format!("it stopped: it last ran {} h ago", age / 3_600_000))
-        }
+        Some(age) if age > SYNC_STALE_MS => Some(format!(
+            "{} {} h ago",
+            match now {
+                Some(_) => "no sync has finished since",
+                None => "it stopped: it last ran",
+            },
+            age / 3_600_000
+        )),
         Some(_) => last["problem"].as_str().map(|why| match guest {
             true => "the last try failed".into(),
             false => why.into(),
@@ -256,6 +264,7 @@ fn sync(bundle: &Path, now_ms: u64, guest: bool) -> Value {
         "last_tried": when(&last["at_ms"]),
         "last_pushed": when(&last["pushed"]["at_ms"]),
         "problem": problem,
+        "now": now,
     })
 }
 

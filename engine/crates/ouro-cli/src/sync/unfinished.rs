@@ -47,7 +47,7 @@ fn starts_as_script(mut file: impl Read) -> bool {
 }
 
 /// `starts_as_script` for a committed file, where blank space before the `#!` doesn't count.
-fn started_as_script(file: &mut dyn Read) -> io::Result<bool> {
+fn started_as_script(file: &mut dyn BufRead) -> io::Result<bool> {
     let mut blank = true;
     let mut start = Vec::new();
     for byte in file.bytes() {
@@ -129,6 +129,7 @@ impl Repo<'_> {
     /// with those: a caller mustn't leave before its helper, nor a file before its last user.
     /// It runs the same number of git commands for any number of files.
     pub(super) fn find_unfinished(&self, changed: &[String]) -> Result<Unfinished, String> {
+        self.at("looking for scripts that are still being changed");
         let now = SystemClock.now_ms();
         let changed: BTreeSet<&str> = changed.iter().map(String::as_str).collect();
         let mut rest = Vec::new();
@@ -252,7 +253,7 @@ impl Repo<'_> {
     fn read_blobs<T: Send + 'static>(
         &self,
         ids: BTreeSet<&str>,
-        take: impl Fn(&mut dyn Read) -> io::Result<T> + Send + 'static,
+        take: impl Fn(&mut dyn BufRead) -> io::Result<T> + Send + 'static,
     ) -> BTreeMap<String, Option<T>> {
         if ids.is_empty() {
             return BTreeMap::new();
@@ -333,6 +334,7 @@ impl Repo<'_> {
             index: Some(index),
             unfinished: self.unfinished,
             scripts: RefCell::default(),
+            now: self.now,
         };
         let held = self.unfinished.borrow();
         let mut add = vec!["--literal-pathspecs", "add", "-A", "-f", "--"];
@@ -716,9 +718,74 @@ mod tests {
         assert!(!on_main(&w).contains("run.py"));
     }
 
+    /// Windows allows no such names.
+    #[cfg(unix)]
+    #[test]
+    fn a_deleted_script_waits_whatever_its_path_holds() {
+        let w = World::new();
+        let names = [
+            " first",
+            "two\nlines",
+            "two\nlines.py",
+            "a\tb",
+            "caf\u{e9}",
+            "blank",
+        ];
+        for name in names {
+            fs::write(w.bundle().join(name), "#!/bin/sh\n").unwrap();
+        }
+        fs::write(w.bundle().join("blank"), "\n\t #!/bin/sh\n").unwrap();
+        fs::write(w.bundle().join("plain\nnote"), "text #!").unwrap();
+        fs::write(w.bundle().join("empty"), "").unwrap();
+        w.sh(
+            "cd twin.ouro && git add -A && git -c user.name=o -c user.email=o@x commit -qm old
+              git push -q origin main
+              echo new > never.py && git add never.py && rm never.py",
+        );
+        for name in names.iter().chain(&["plain\nnote", "empty"]) {
+            fs::remove_file(w.bundle().join(name)).unwrap();
+        }
+        assert!(w.sync(), "{:?}", w.line());
+        let waiting = last_waiting(&w);
+        assert_eq!(waiting, BTreeSet::from(names.map(String::from)));
+    }
+
+    #[cfg(unix)]
+    fn last_waiting(w: &World) -> BTreeSet<String> {
+        let record = fs::read_to_string(w.bundle().join("state/bundle-sync.json")).unwrap();
+        let record: Value = serde_json::from_str(&record).unwrap();
+        record["unfinished"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn a_staged_file_deleted_before_the_first_commit_stops_nothing() {
+        let w = World::new();
+        w.sh(
+            "cd twin.ouro && git checkout -q --orphan fresh && git branch -qD main
+              git branch -qm main && echo 1 > gone.py && git add -A && rm gone.py",
+        );
+        assert!(!w.sync());
+        let said = w.line().1;
+        // It got as far as the remote's own history, which shares nothing with this one.
+        assert!(
+            !said.contains("ls-tree") && !said.contains("rev-parse"),
+            "{said}"
+        );
+        assert_eq!(
+            w.sh("git -C twin.ouro ls-tree -r --name-only HEAD"),
+            ".gitignore\nagent.json"
+        );
+    }
+
     #[cfg(unix)]
     mod counted {
         use super::*;
+        use crate::patience::eventually;
         use std::os::unix::fs::PermissionsExt;
 
         /// Runs the calling test again with a `git` that first runs `stand_in`, a shell script.
@@ -744,6 +811,58 @@ mod tests {
                 .unwrap();
             assert!(status.success());
             None
+        }
+
+        #[test]
+        fn doctor_names_the_step_a_running_sync_is_at() {
+            let held = r#"case "$*" in *ls-remote*)
+                touch "$OURO_TEST_GIT_NOTES/asking"
+                while [ ! -e "$OURO_TEST_GIT_NOTES/go" ]; do sleep 0.05; done;; esac"#;
+            let Some(notes) = with_git(held) else {
+                return;
+            };
+            let w = World::new();
+            std::thread::scope(|threads| {
+                let sync = threads.spawn(|| w.sync());
+                let asking = eventually(|| notes.join("asking").exists());
+                let said = w.line().1;
+                fs::write(notes.join("go"), "").unwrap();
+                assert!(asking && sync.join().unwrap());
+                let step = "it has been asking the git remote what it has";
+                assert!(said.contains(step), "{said}");
+            });
+            let (ok, said, _) = w.line();
+            assert!(ok && !said.contains("has been running"), "{said}");
+        }
+
+        #[test]
+        fn a_deleted_script_waits_when_git_cannot_read_what_it_was() {
+            let broken = r#"case "$*" in *"cat-file --batch") exit 1;; esac"#;
+            if with_git(broken).is_none() {
+                return;
+            }
+            let w = World::new();
+            w.sh(
+                "cd twin.ouro && printf '#!/bin/sh\n' > tool && echo 1 > part.py
+                  echo 'import part' > caller.py && echo 1 > note.md
+                  git add -A && git -c user.name=o -c user.email=o@x commit -qm old
+                  git push -q origin main && rm tool part.py note.md && echo 2 > caller.py
+                  echo '{\"unfinished\": {\"part.py\": 1}}' > state/bundle-sync.json",
+            );
+            assert!(w.sync(), "{:?}", w.line());
+            let main = on_main(&w);
+            assert!(main.contains("tool") && main.contains("part.py"), "{main}");
+            // Not for longer than any other script.
+            w.sh(
+                "cd twin.ouro && git checkout -q caller.py
+                  echo '{\"unfinished\": {\"part.py\": 1, \"tool\": 1, \"note.md\": 1}}' > state/bundle-sync.json",
+            );
+            assert!(w.sync(), "{:?}", w.line());
+            let main = on_main(&w);
+            assert!(
+                !main.contains("tool") && !main.contains("part.py"),
+                "{main}"
+            );
         }
 
         #[test]
