@@ -2620,6 +2620,7 @@ impl ToolExecutor for DaemonTools {
             )
             .with_effect(Effect::Read, false),
             super::shared_login::descriptor(),
+            super::chat_secrets::descriptor(),
         ]
     }
 
@@ -2638,26 +2639,32 @@ impl ToolExecutor for DaemonTools {
                 .as_str()
                 .ok_or_else(|| "`text` is required".to_string())
                 .and_then(|text| {
-                    self.desk
-                        .append(
-                            DeskKind::Diary,
-                            &ouro_arc::day_from_ms(self.clock.now_ms()),
-                            text,
-                        )
-                        .map(|p| format!("appended to {}", p.display()))
-                        .map_err(|e| e.to_string())
+                    ouro_arc::with_hidden_history(&self.bundle_root.join("state"), text, |hidden| {
+                        self.desk
+                            .append(
+                                DeskKind::Diary,
+                                &ouro_arc::day_from_ms(self.clock.now_ms()),
+                                hidden,
+                            )
+                            .map_err(|e| e.to_string())
+                    })
+                    .map_err(|e| e.to_string())?
+                    .map(|p| format!("appended to {}", p.display()))
                 }),
             "friend_note_write" => {
                 match (call.input["friend"].as_str(), call.input["text"].as_str()) {
-                    (Some(friend), Some(text)) => self
-                        .desk
-                        .append(
-                            DeskKind::Notes,
-                            &format!("friend-{friend}"),
-                            &self.dated(text),
-                        )
-                        .map(|p| format!("appended to {}", p.display()))
-                        .map_err(|e| e.to_string()),
+                    (Some(friend), Some(text)) => ouro_arc::with_hidden_history(
+                        &self.bundle_root.join("state"),
+                        &self.dated(text),
+                        |hidden| {
+                            self.desk
+                                .append(DeskKind::Notes, &format!("friend-{friend}"), hidden)
+                                .map_err(|e| e.to_string())
+                        },
+                    )
+                    .map_err(|e| e.to_string())
+                    .and_then(|result| result)
+                    .map(|p| format!("appended to {}", p.display())),
                     _ => Err("`friend` and `text` are required".into()),
                 }
             }
@@ -2678,6 +2685,15 @@ impl ToolExecutor for DaemonTools {
             "mail_sender" => self.mail_sender(&call.input, ctx),
             "set_time_zone" => self.set_time_zone(&call.input, ctx),
             "shared_login" => super::shared_login::run(&self.bundle_root, &call.input, ctx, cancel),
+            "keep_secret" => super::chat_secrets::run(
+                &self.bundle_root,
+                self.store.as_deref(),
+                &self.redactor,
+                self.host().as_ref(),
+                &call.input,
+                ctx,
+                cancel,
+            ),
             other => Err(format!(
                 "unknown tool `{other}` in session {}",
                 ctx.session_id
