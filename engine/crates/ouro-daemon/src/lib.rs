@@ -43,7 +43,7 @@ mod waiting;
 #[cfg(test)]
 mod chat_attempt_tests;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use control_api::patience;
 use hands::{chat_history, outbound_record};
 use heart::hand_off::{self, InTurn};
