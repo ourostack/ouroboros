@@ -69,6 +69,7 @@ describe("what the merge queue tests of the engine", () => {
     const shas = files.map(commit)
     if (alreadyOnMain) git(origin, "branch", "-f", "main", shas[alreadyOnMain - 1])
     git(dir, "clone", "-q", "--depth=2", "--branch=queue", `file://${origin}`, checkout)
+    git(checkout, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*") // as actions/checkout sets it
     const { engine, same } = outputs(
       runStep(workflow, "Detect engine changes", {
         EVENT_NAME: "merge_group",
@@ -112,6 +113,11 @@ describe("what the merge queue tests of the engine", () => {
 
   it.each(["rust-v2.yml", "rust-v2-sim.yml"])("%s doesn't test an engine change again once it's on main", (workflow) => {
     expect(detect(workflow, ["engine/a.rs", "docs/b.md"], 1).engine).toBe("false")
+  })
+
+  it("leaves no origin/main in rust-v2-sim's checkout, which the engine's build would read", () => {
+    expect(detect("rust-v2-sim.yml", ["engine/a.rs"]).engine).toBe("true")
+    expect(git(checkout, "branch", "-r", "--list", "origin/main")).toBe("")
   })
 })
 
