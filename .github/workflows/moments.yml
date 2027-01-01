@@ -426,8 +426,8 @@ jobs:
     if: github.event_name == 'pull_request' || inputs.play == 'heard-once'
     name: a remark made once, saved and gone by later
     runs-on: ubuntu-latest
-    # Chosen 1 January 2027 by the agent building #4130: a cold build, and 150 live turns a model at
-    # ten rounds, which took about 7 minutes a model on a Mac. A guess for here.
+    # Chosen 1 January 2027 by the agent building #4130: a cold build, and about 130 live turns a
+    # model at ten rounds, which took 5 to 10 minutes a model on a Mac. A guess for here.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
