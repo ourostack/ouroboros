@@ -3323,6 +3323,98 @@ fn a_lost_reminder_of_an_asker_with_no_chat_is_on_the_board() {
     assert!(!w.board().contains(&row));
 }
 
+/// A reminder for Nora's chat, or for nobody's, that the model refuses. `tell` answers the chat's
+/// turn about it.
+fn refused_reminder(
+    for_a_chat: bool,
+    wrote_first: bool,
+    tell: impl Fn(&str) -> Reply + Send + Sync + 'static,
+) -> World {
+    // The reminder's prompt quotes the chat, so it is told from the chat's own turns first.
+    let chat = move |request: &ModelRequest| {
+        let prompt = newest_prompt(request);
+        let to_nora = json!({
+            "sense": "teams", "conversation_id": "conv-nora", "text": "Pay the fare.",
+        });
+        if prompt.contains(NEWS) || prompt.contains("Nobody has told them.") {
+            Some(tell(&prompt))
+        } else if !prompt.contains("Say the fare is due") {
+            None
+        } else if wrote_first && !has_result(request) {
+            Some(Ok(call("write", "send_message", to_nora)))
+        } else {
+            Some(Err(ModelError::Refused("cyber".into())))
+        }
+    };
+    let w = nora_asked_with(|_, _| Ok(say("Tram A is 2 euros cheaper.")), chat);
+    w.run_on();
+    let arc = w.arc();
+    let now = w.clock.now_ms();
+    let words = "Say the fare is due.".to_string();
+    let mut reminder = arc.wake_task("rem-1".into(), "Fare".into(), words, "family", now);
+    if for_a_chat {
+        reminder.target_sense = Some("teams".into());
+        reminder.target_conversation_id = Some("conv-nora".into());
+    }
+    arc.create_scheduled_task(&reminder).unwrap();
+    drop(arc);
+    w.run_on();
+    w
+}
+
+#[test]
+fn a_refused_reminder_is_told_in_the_chat_it_was_for() {
+    let tell = |prompt: &str| {
+        Ok(say(match prompt.contains("A reminder of yours") {
+            true => "Your reminder was blocked.",
+            false => "Tram A it is.",
+        }))
+    };
+    let w = refused_reminder(true, false, tell);
+    let told = ["On it.", "Tram A it is.", "Your reminder was blocked."];
+    assert_eq!(w.texts(), told);
+    assert_eq!(w.status("rem-1"), "failed");
+    let woken = |w: &World| {
+        let tasks = w.arc().list_scheduled_tasks().unwrap();
+        (tasks.iter()).any(|t| t.id.starts_with("cut-off-refused-rem-1"))
+    };
+    assert!(!woken(&w), "one turn tells them, not two");
+    let news = w.news().pop().unwrap();
+    for part in ["its category `cyber`", "`rem-1`", "no finished step"] {
+        assert!(news.contains(part), "{part}: {news}");
+    }
+    assert!(!news.contains("the fare is due"), "{news}");
+
+    let w = refused_reminder(false, false, tell);
+    assert_eq!(w.texts(), told[..2], "it was for no chat");
+    assert!(woken(&w), "so the agent hears of it");
+    let w = refused_reminder(true, true, tell);
+    assert_eq!(
+        w.texts(),
+        [told[0], told[1], "Pay the fare."],
+        "it had written"
+    );
+}
+
+/// Refusing that turn as well leaves the fixed line, once.
+#[test]
+fn a_refused_reminder_is_told_though_its_telling_is_refused_too() {
+    let w = refused_reminder(true, false, |prompt| {
+        match prompt.contains("Tram A is 2 euros cheaper.") {
+            true => Ok(say("Tram A it is.")),
+            false => Err(ModelError::Refused("cyber".into())),
+        }
+    });
+    let texts = w.texts();
+    assert_eq!(texts.len(), 3, "{texts:#?}");
+    let told = &texts[2];
+    assert!(told.contains("pass on a reminder I set up "), "{told}");
+    assert!(
+        !told.contains("the job") && !told.contains("fare"),
+        "{told}"
+    );
+}
+
 #[test]
 fn a_try_that_finished_is_told_though_another_was_refused() {
     let w = world(model(|prompt, _| {
