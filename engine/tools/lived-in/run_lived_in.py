@@ -6213,10 +6213,11 @@ def scenario_ah(ctx: Context) -> ScenarioResult:
                     f"the friend sees it {seen[answer]} time(s); the journal says {sends}")
             r.check("it_is_not_left_open", sends and all(s[0] != "attempted" for s in sends),
                     f"the journal says {sends}")
+            away_requests = w.model.requests_where(when_user_ends_with(away_ask))
             r.check("a_message_sent_meanwhile_was_answered_once",
                     away["status"] == 503 and answered and seen[away_answer] == 1
-                    and len(w.model.asked(away_ask)) == 1,
-                    f"{seen[away_answer]} answer(s), {len(w.model.asked(away_ask))} model run(s), "
+                    and len(away_requests) == 1,
+                    f"{seen[away_answer]} answer(s), {len(away_requests)} model run(s), "
                     f"its one webhook got HTTP {away['status']}")
             r.check("a_later_message_was_answered_once", later and seen[after_answer] == 1,
                     f"{seen[after_answer]} answer(s)")
