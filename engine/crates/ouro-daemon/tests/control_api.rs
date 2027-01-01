@@ -320,7 +320,7 @@ fn fetch_url_is_registered_trust_gated_and_ssrf_hardened() {
         req.trust = low_trust;
         let turn = daemon.run_turn_arc(&req, Arc::clone(&model)).unwrap();
         assert!(
-            turn.text.contains("friend trust") || turn.text.contains("requires Friend"),
+            turn.text.contains("Friend trust or higher"),
             "expected trust denial for {low_trust:?}, got: {}",
             turn.text
         );
@@ -1377,7 +1377,7 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
             .run_turn_arc(&denied_req, Arc::clone(&model))
             .unwrap();
         assert!(
-            turn.text.contains("friend trust") || turn.text.contains("requires Friend"),
+            turn.text.contains("Friend trust or higher"),
             "expected trust denial for {low_trust:?}, got: {}",
             turn.text
         );

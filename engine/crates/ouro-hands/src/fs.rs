@@ -589,25 +589,22 @@ pub(crate) fn reach(
                 String::new()
             }
         )),
-        _ if trust.is_guest()
-            && place.is_private(ctx, &at)
-            && !own_temp
-            && (access == Access::Write || !is_sent_here(place, ctx, &at)) =>
-        {
-            Err(format!(
-                "`{requested}` is private: this turn began with a guest ({trust:?} trust), who can open only {} and the files sent in this chat, by the path they came with. Fix: write in this chat's own folder, `{}`; the owner can open a folder to this chat with `open_folder`. Otherwise, {}.",
-                listed(&place.open_to(&place.chat(ctx))),
-                place.temp(ctx).display(),
-                ctx.private_fix()
-            ))
-        }
+        // Before the private check: Own trust would not be enough for a file that is both.
         Ok(path)
             if trust < Trust::Family
                 && access == Access::Write
                 && !own_temp
                 && place.is_fixed(ctx, &path) =>
         {
-            let why = format!("`{requested}` can't be changed in a {trust:?}-trust turn");
+            let needed = if place.is_owners(&path) {
+                Trust::Family
+            } else {
+                Trust::Own
+            };
+            let why = format!(
+                "changing `{requested}` needs {}, and this turn has {trust:?} trust",
+                needed.at_least()
+            );
             Err(if place.is_psyche(&path) {
                 format!(
                     "{why}: such a turn may have read a stranger's words, and these files instruct you in your owner's turns. They're still yours to change from a Family turn, such as your heartbeat. Fix: if this turn taught you something about yourself, note in your diary what happened and where it came from, and decide there."
@@ -618,6 +615,18 @@ pub(crate) fn reach(
                     place.temp(ctx).display()
                 )
             })
+        }
+        _ if trust.is_guest()
+            && place.is_private(ctx, &at)
+            && !own_temp
+            && (access == Access::Write || !is_sent_here(place, ctx, &at)) =>
+        {
+            Err(format!(
+                "`{requested}` is private, so opening it needs Own or Family trust; this turn has {trust:?} trust, which opens only {} and the files sent in this chat, by the path they came with. Fix: write in this chat's own folder, `{}`; the owner can open a folder to this chat with `open_folder`. Otherwise, {}.",
+                listed(&place.open_to(&place.chat(ctx))),
+                place.temp(ctx).display(),
+                ctx.private_fix()
+            ))
         }
         Ok(path)
             if trust < Trust::Family
@@ -663,6 +672,19 @@ fn git_folders(dir: &Path, out: &mut Vec<PathBuf>) {
 pub fn listed(names: &[String]) -> String {
     let names: Vec<_> = names.iter().map(|n| format!("`{n}`")).collect();
     names.join(", ")
+}
+
+/// `tool`, which changes files, saying which files need more trust than the rest.
+pub(crate) fn changes_files(tool: ToolDescriptor) -> ToolDescriptor {
+    let owners = OWNERS.map(|name| format!("`{name}`")).join(", ");
+    tool.needing_for(
+        format!(
+            "a file outside the workspace or in your bundle's {owners} (this chat's own folder aside)"
+        ),
+        Trust::Family,
+    )
+    .needing_for("any other private file or open folder in your bundle", Trust::Own)
+    .needing_for("a repository's own files in an editor session", Trust::Family)
 }
 
 fn is_sent_here(place: &Place, ctx: &ToolContext, path: &Path) -> bool {
@@ -1272,7 +1294,7 @@ impl ToolExecutor for FsTools {
         vec![
             ToolDescriptor::new(
                 "read_file",
-                "Read a text file as numbered lines: the first 2000 lines or 64 KiB by default.",
+                "Read a text file as numbered lines: the first 2000 lines or 64 KiB by default. With Friend trust or lower, the agent's own folder opens only `skills`, folders the owner opened to this chat and files sent here.",
                 schema(
                     &["path"],
                     json!({
@@ -1283,7 +1305,7 @@ impl ToolExecutor for FsTools {
                     }),
                 ),
             ),
-            ToolDescriptor::new(
+            changes_files(ToolDescriptor::new(
                 "write_file",
                 "Create or overwrite a UTF-8 text file, creating parent directories. Returns the bytes written and replaced. To add to a file, use append_file. For a new habit, write habits/<id>.md under your agent bundle with --- frontmatter; the harness records who asked, not you.",
                 schema(
@@ -1294,8 +1316,8 @@ impl ToolExecutor for FsTools {
                     }),
                 ),
             )
-            .with_effect(Effect::Write, false),
-            ToolDescriptor::new(
+            .with_effect(Effect::Write, false)),
+            changes_files(ToolDescriptor::new(
                 "append_file",
                 "Add UTF-8 text to the end of a file, on a new line, creating it if missing. For a file too long for one call: write_file its start, then append_file each next part. Returns the bytes added.",
                 schema(
@@ -1306,8 +1328,8 @@ impl ToolExecutor for FsTools {
                     }),
                 ),
             )
-            .with_effect(Effect::Write, false),
-            ToolDescriptor::new(
+            .with_effect(Effect::Write, false)),
+            changes_files(ToolDescriptor::new(
                 "edit_file",
                 "Replace exact text in a file. It fails when `old` is missing, or matches more than once without replace_all; a miss shows the closest lines and what differs. Returns the count and the line each replacement starts on.",
                 schema(
@@ -1320,7 +1342,7 @@ impl ToolExecutor for FsTools {
                     }),
                 ),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)),
             ToolDescriptor::new(
                 "glob",
                 "List workspace files matching a glob (`*` and `?` within one segment, `**` across directories, `{a,b}` either one), sorted, skipping `.git`, at most 500.",

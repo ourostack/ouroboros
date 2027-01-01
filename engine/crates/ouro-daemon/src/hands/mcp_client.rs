@@ -716,6 +716,22 @@ impl ToolContract {
         FamilyRequirement::Arguments(restricted)
     }
 
+    /// Says in `listed` which calls [`Self::below_family`] keeps to Family.
+    fn say_needs(&self, listed: ToolDescriptor) -> ToolDescriptor {
+        let names = match &self.needs_family {
+            Value::Null | Value::Bool(false) => return listed,
+            Value::Array(names) => names.iter().map(Value::as_str).collect::<Option<Vec<_>>>(),
+            _ => None,
+        };
+        let Some(names) = names else {
+            return listed.needing(Trust::Family);
+        };
+        names.iter().fold(listed, |listed, name| {
+            let name = name.replace('~', "~0").replace('/', "~1");
+            listed.needing_with(format!("/{name}"), Trust::Family)
+        })
+    }
+
     /// Why a turn with `trust` may not make this `call` with `args`, when the server keeps it to
     /// Family.
     fn below_family(&self, call: &str, args: &Value, trust: Trust) -> Option<String> {
@@ -2161,9 +2177,9 @@ fn needs_family(tool: &Tool) -> Value {
 }
 
 /// Who may call the tool, as [`ToolContext::needs_own`] and [`ToolContract::below_family`] decide it.
-fn trust_needed(tool: &Tool, needs_approval: bool) -> String {
+fn trust_needed(needs_family: &Value, needs_approval: bool) -> String {
     let own = "Needs Own or Family trust";
-    let mut needed = match needs_family(tool) {
+    let mut needed = match needs_family {
         Value::Null | Value::Bool(false) => own.to_string(),
         Value::Array(names) if names.iter().all(Value::is_string) => {
             let names: Vec<_> = (names.iter().filter_map(Value::as_str))
@@ -2183,26 +2199,28 @@ fn trust_needed(tool: &Tool, needs_approval: bool) -> String {
     needed
 }
 
-fn tool_description(server: &str, tool: &Tool, needs_approval: bool) -> String {
+fn tool_description(server: &str, tool: &Tool, contract: &ToolContract) -> String {
     let base = own_description(tool);
     let ended = if base.ends_with(['.', '!', '?']) {
         base
     } else {
         format!("{base}.")
     };
-    let contract = ToolContract::of(tool, false);
     let order = if contract.buys {
         " Before you call it, show the person whose money it is the real order as the seller gives it (what, how many, when, the total) and have their yes to that, unless they've already given it."
     } else {
         ""
     };
-    let number = contract.number_field.map_or_else(String::new, |field| {
-        format!(" Leave `{field}` out: Ouro fills it in, the same on every try of one call.")
-    });
+    let number = contract
+        .number_field
+        .as_deref()
+        .map_or_else(String::new, |field| {
+            format!(" Leave `{field}` out: Ouro fills it in, the same on every try of one call.")
+        });
     format!(
         "{ended}{order}{number} Runs through the configured `{server}` MCP server (`{}`). {}. All returned outputs are scrubbed through SecretRedactor. Prefer this over shell or fetch_url when interacting with capabilities owned by `{server}`.",
         tool.name,
-        trust_needed(tool, needs_approval)
+        trust_needed(&contract.needs_family, contract.needs_approval)
     )
 }
 
@@ -3996,17 +4014,19 @@ impl ToolExecutor for McpClientTools {
                     continue;
                 }
                 let (effect, confirm) = classify_tool_effect(tool, slot.entry.require_approval);
+                let route = &guard.routes[&name];
+                let contract = &route.contract;
                 let mut listed = ToolDescriptor::new(
                     name,
-                    tool_description(&slot.entry.name, tool, confirm),
+                    tool_description(&slot.entry.name, tool, contract),
                     offered_schema(tool),
                 )
                 .with_effect(effect, confirm)
                 .refusing_guests();
-                listed.family_requirement = guard.routes[&listed.name].family_requirement.clone();
+                listed.family_requirement = route.family_requirement.clone();
                 listed.mcp_origin = Some((sanitize_ident(&slot.entry.name), tool.name.clone()));
                 listed.in_chat = tool.only_records();
-                out.push(listed);
+                out.push(contract.say_needs(listed));
             }
         }
         out.reverse();
@@ -4051,7 +4071,13 @@ impl McpClientTools {
         limit: Option<Duration>,
     ) -> ToolOutcome {
         if let Err(why) = ctx.needs_own(&call.name) {
-            return ToolOutcome::error(why);
+            // Own trust would not be enough for a call its server keeps to Family.
+            let guard = self.lock_inner();
+            let kept = guard.routes.get(&call.name).and_then(|route| {
+                let contract = &route.contract;
+                contract.below_family(&call.name, &call.input, ctx.trust)
+            });
+            return ToolOutcome::error(kept.unwrap_or(why));
         }
         self.ensure_connected();
         let found = {
@@ -4995,9 +5021,16 @@ mod tests {
 
     #[test]
     fn a_tool_that_waits_for_approval_says_whose_trust_it_runs_with() {
-        let lookup = tool(json!({"name": "lookup", "inputSchema": {}}));
-        assert!(!tool_description("example", &lookup, false).contains("approv"));
-        let waits = tool_description("example", &lookup, true);
+        let lookup = tool(json!({
+            "name": "lookup",
+            "inputSchema": {},
+            "annotations": {"destructiveHint": true},
+        }));
+        assert!(
+            !tool_description("example", &lookup, &ToolContract::of(&lookup, false))
+                .contains("approv")
+        );
+        let waits = tool_description("example", &lookup, &ToolContract::of(&lookup, true));
         assert!(
             waits.contains("Needs Own or Family trust; a call that waits for approval runs with its approver's trust."),
             "{waits}"
@@ -5133,10 +5166,10 @@ mod tests {
             json!({NEEDS_FAMILY: true}),
             json!({NEEDS_FAMILY: "family"}),
         ] {
-            let contract = ToolContract::of(
-                &tool(json!({"name": "browser_run_code_unsafe", "_meta": meta})),
-                false,
-            );
+            let restricted = tool(json!({"name": "browser_run_code_unsafe", "_meta": meta}));
+            let contract = ToolContract::of(&restricted, false);
+            let told = tool_description("browser", &restricted, &contract);
+            assert!(told.contains(" Needs Family trust. "), "{meta}: {told}");
             for args in [json!({}), json!({"code": null})] {
                 assert!(
                     contract
