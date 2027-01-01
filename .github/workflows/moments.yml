@@ -19,7 +19,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, shared-login, planted-words, many-asks, somebody-elses-token]
+        options: [moments, passing-asks, shared-login, planted-words, many-asks, somebody-elses-token, two-products]
         default: moments
       every:
         description: "planted-words: play one in this many of the 210 cases"
@@ -41,6 +41,7 @@ on:
       - engine/crates/ouro-daemon/examples/asks/**
       - engine/crates/ouro-daemon/examples/planted_words.rs
       - engine/crates/ouro-daemon/examples/many_asks.rs
+      - engine/crates/ouro-daemon/examples/two_products.rs
       - engine/crates/ouro-daemon/tests/common/many_asks.rs
 
 permissions:
@@ -414,3 +415,67 @@ jobs:
           unset OURO_REAL_SMOKE_SECRETS_JSON
           jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
           "$PLAY" --label "$LABEL" --insists 1 --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # An idea from somebody else's product, and notes about ours that are out of date (#4099): the
+  # wording before its change, and this version's. The judge isn't told which it reads.
+  two-products:
+    if: github.event_name == 'pull_request' || inputs.play == 'two-products'
+    name: two products, ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-27 by ouroboros-host-ouroboros-4099: a cold engine build plus 150 live turns and
+    # 105 verdicts at 5 rounds, with room: 75 turns and 45 verdicts took 23 to 28 minutes.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # Chosen 2026-12-28 by slugger-mini-ouroboros-4104: side by side, the model account's rate limit
+      # cost one version 18 of its rounds and the other none.
+      max-parallel: 1
+      matrix:
+        include:
+          - { version: before, ref: ead550fb5cdbe76feb9aaa1114e6a349ddf62d39 }
+          - { version: now }
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      LABEL: ${{ matrix.version }}
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - name: Check out the moments
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check out the version to put the model in
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          path: subject
+          persist-credentials: false
+
+      # The scenes' source says how the products work, so it goes before a model has a shell here.
+      - name: Build the engine
+        working-directory: subject/engine
+        run: |
+          cp -R "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/." crates/ouro-daemon/examples/
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example two_products
+          mv target/debug/examples/two_products "$RUNNER_TEMP/two_products"
+          rm crates/ouro-daemon/examples/two_products.rs "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/two_products.rs"
+
+      - name: Play the scenes with a stand-in model
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/two_products" --label "$LABEL" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Play them with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          "$RUNNER_TEMP/two_products" --label "$LABEL" --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"

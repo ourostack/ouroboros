@@ -1,6 +1,6 @@
-//! The state file: every AHP session with its chats and their finished turns. A chat URI is
-//! the Sense Protocol `conversation_id`, so keeping it across a restart keeps each client
-//! session reaching the same Ouroboros conversation. The file is written whole to a sibling
+//! The state file: every AHP session with its chats, finished turns and pending messages. A
+//! chat URI is the Sense Protocol `conversation_id`, so keeping it across a restart keeps each
+//! client session reaching the same Ouroboros conversation. The file is written whole to a sibling
 //! temporary file and renamed into place, so a crash leaves the previous version. A file that
 //! does not parse stops the sense instead of silently forgetting every session.
 
@@ -47,6 +47,12 @@ struct SavedChat {
     turns: Vec<Value>,
     /// Turn and pending-message ids already accepted, so a client's retry stays a no-op.
     seen: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    queued: Vec<super::QueuedItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steering: Option<super::QueuedItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inflight: Vec<super::QueuedItem>,
 }
 
 /// Earlier versions saved response parts tagged `type` instead of AHP's `kind`, which clients
@@ -125,6 +131,9 @@ impl State {
                 modified_at: c.modified_at.clone(),
                 turns: c.turns.clone(),
                 seen,
+                queued: c.queued.iter().cloned().collect(),
+                steering: c.steering.as_ref().map(|s| s.item.clone()),
+                inflight: c.inflight.clone(),
             }
         };
         StateFile {
@@ -188,6 +197,14 @@ impl State {
                 chat.turns = c.turns.into_iter().skip(excess).map(retag_parts).collect();
                 chat.loaded_from = chat.turns.len().saturating_sub(super::SNAPSHOT_TURNS);
                 chat.seen = c.seen.into_iter().collect();
+                // No turn runs yet, so a steering message is next in line, after the message it
+                // was meant to follow.
+                chat.queued = c
+                    .inflight
+                    .into_iter()
+                    .chain(c.steering)
+                    .chain(c.queued)
+                    .collect();
                 self.chats.insert(c.uri, chat);
             }
             if let Some(primary) = self.sessions.iter_mut().find(|p| s.primary && p.primary) {

@@ -11,7 +11,7 @@ pub mod health_publisher;
 pub mod keychain;
 pub mod media;
 pub mod offset;
-pub use ouro_core::polled;
+pub use ouro_core::{accept, polled};
 pub mod protocol;
 mod retired;
 pub mod testing;
@@ -47,8 +47,21 @@ macro_rules! sense_version_asked {
             env!("OURO_BUILD_LINEAGE"),
             "\x1e"
         ));
+        std::hint::black_box(concat!(
+            "\x1eouro-v2-code:",
+            env!("CARGO_BIN_NAME"),
+            ":",
+            env!("OURO_BUILD_CODE"),
+            "\x1e"
+        ));
+        $crate::built_from(env!("OURO_BUILD_CODE"));
         $crate::version_asked(env!("CARGO_BIN_NAME"), env!("OURO_BUILD_COMMIT"))
     }};
+}
+
+/// Records which source the sense was built from, which each heartbeat carries to the daemon.
+pub fn built_from(code: &'static str) {
+    ouro_core::build::set_code(code);
 }
 
 /// The first thing a sense binary's `main` does: makes a panic end the process, records the

@@ -7,7 +7,8 @@ in ten hours, 18 passed (#5604). So a build asks for a Mac, and the Mac tests wh
 
   queue_macos.py work --minutes <n> <command>   tests one piece after another in this checkout, and waits for more
   queue_macos.py settle --commit <c>            says `rust-v2` passed once both halves of it have
-  queue_macos.py ask                            asks for another Mac when a build needs one, and says what a Mac that died left unsaid
+  queue_macos.py ask                            asks for another Mac when a build needs one, says what a Mac that died left unsaid,
+                                                and ends releases that wait for a Mac they could only waste
 
 One build's tests are cut into pieces (PIECES), and each Mac takes a piece, so a build takes minutes and not half an hour. It has
 passed when every piece has. queue_macos_tests.sh says what's in a piece.
@@ -52,6 +53,9 @@ WAIT = 30  # seconds between looks at whether the queue changed, for a Mac with 
 LOOK_ANYWAY = 90  # and between full looks, which cost more of what a workflow may ask GitHub in an hour
 # Minutes for one piece. The whole took about 38 on 30 December 2026, so a piece that's still going hangs.
 LONGEST = 40
+RELEASES, MAC_RELEASE = "rust-v2-release.yml", "build (macOS)"
+# What a release compares before it builds a commit newer than its own: `why_not` in release_mac.py.
+ITS_WAY = (f".github/workflows/{RELEASES}", "engine/tools/release_mac.py")
 # What the Mac tests are made of. Two builds with the same of these have passed together.
 TESTED = ("engine", ".github/workflows/rust-v2.yml", ".github/workflows/rust-v2-macos.yml")
 
@@ -356,9 +360,9 @@ def reconcile(builds):
 
 
 def failed_tests(log):
-    """Their names, as `cargo test` and as cargo-nextest say them."""
-    said = re.findall(r"^test (.+?) \.\.\. FAILED$|^ *(?:TRY \d+ )?(?:FAIL|SIGABRT|SIGKILL|SIGSEGV|TIMEOUT|LEAK-FAIL) \[.+?\] (?:\([ \d/]+\) )?\S+ (.+)$", re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", log), re.M)
-    return list(dict.fromkeys(a or b for a, b in said))[:20]
+    """Their names, as `cargo test`, cargo-nextest and the lived-in gate say them."""
+    said = re.findall(r"^\[lived-in\] (error: .+|scenario \w+: FAIL .+)$|^test (.+?) \.\.\. FAILED$|^ *(?:TRY \d+ )?(?:FAIL|SIGABRT|SIGKILL|SIGSEGV|TIMEOUT|LEAK-FAIL) \[.+?\] (?:\([ \d/]+\) )?\S+ (.+)$", re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", log), re.M)
+    return list(dict.fromkeys(next(filter(None, names)) for names in said))[:20]
 
 
 def show(builds):
@@ -539,6 +543,52 @@ def ask(builds, commit):
     return max(min(more, IN_LINE - in_line), 0), in_line
 
 
+def give_way(main):
+    """The releases that should stop waiting for a Mac. Each was asked for before the way to release changed, so it can't build main's
+    newest commit, and since the last release a Mac failed on what that older way still builds. The rest of them would fail too, one
+    Mac after another, ahead of the release that may have the fix (#5152). Until their way fails they stay: what they build is worth a
+    Mac. They stay too until one that can build the newest waits for a Mac itself."""
+    path = f"{REPO()}/actions/workflows/{RELEASES}/runs?event=push&branch=main"
+    waiting = api(f"{path}&status=queued&per_page=100")["workflow_runs"]
+    if not waiting:
+        return []
+    fetch(*{r["head_sha"] for r in waiting})
+    way = lambda r: run("git", "ls-tree", r["head_sha"], "--", *ITS_WAY)
+    now = run("git", "ls-tree", main, "--", *ITS_WAY)
+    able = [r for r in waiting if way(r) == now]
+    older = [r for r in waiting if r not in able and any(r["id"] < a["id"] for a in able)]
+    if not older:
+        return []
+    out = max((r["published_at"] for r in api(f"{REPO()}/releases?per_page=30") if r["tag_name"].startswith("v2-") and r["published_at"]), default="")
+    failures = [r for r in api(f"{path}&status=failure&per_page=10")["workflow_runs"] if r["updated_at"] > out]
+    failures = [r for r in failures if any(j["conclusion"] == "failure" and j["completed_at"] > out for j in release_macs(r))]
+    if not failures or not any(waits_for_a_mac(r) for r in able):
+        return []
+    fetch(*{r["head_sha"] for r in failures})
+    failed = {way(r) for r in failures}
+    return [r for r in older if way(r) in failed]
+
+
+def end_releases(main):
+    """It comes after the asking and never fails it."""
+    try:
+        for r in give_way(main):
+            if waits_for_a_mac(r):  # its Mac may have come since
+                run("gh", "api", "-X", "POST", f"{REPO()}/actions/runs/{r['id']}/cancel")
+                print(f"Release run {r['id']} ({r['head_sha'][:9]}) gave up its place for a Mac: it can't build the newest commit, and what it can build failed.")
+    except (subprocess.SubprocessError, ValueError, KeyError) as error:  # another build may have just done it
+        print(f"couldn't look for releases to end: {getattr(error, 'stderr', '') or error}", file=sys.stderr)
+
+
+def release_macs(r):
+    return [j for j in api(f"{REPO()}/actions/runs/{r['id']}/jobs?per_page=100")["jobs"] if j["name"] == MAC_RELEASE]
+
+
+def waits_for_a_mac(r):
+    """It asks for its Mac once the other systems' builds are on their way, and says so in a job of its own."""
+    return any(j["status"] == "queued" for j in release_macs(r))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("what", choices=["work", "settle", "ask"])
@@ -563,6 +613,8 @@ def main():
                 run("gh", "workflow", "run", "rust-v2-macos.yml", "--repo", os.environ["GITHUB_REPOSITORY"], "--ref", os.environ["ASK_FROM"])
             except subprocess.SubprocessError as error:
                 print(f"couldn't ask for one: {getattr(error, 'stderr', '') or error}", file=sys.stderr)
+        if not TRIAL:
+            end_releases(builds[0]["commit"])
 
 
 if __name__ == "__main__":

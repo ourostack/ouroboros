@@ -44,7 +44,7 @@ flowchart LR
 | `--sense-socket <path>` or `--stdio` | How the sense reaches the daemon. Pass exactly one. |
 | `--token-file <path>` | The token the daemon issued for the `ahp` sense. |
 | `--listen 127.0.0.1:<port>` | Where the app connects. Loopback only; the default picks a free port. |
-| `--state-file <path>` | Keeps sessions, chats and finished turns across restarts. Without it, nothing is saved. |
+| `--state-file <path>` | Keeps sessions, chats, finished turns and waiting messages across restarts. Without it, nothing is saved. |
 | `--staging-dir <path>` | Where files attached to prompts are staged for the daemon, which accepts them only under `<bundle>/state/senses/`. Without it: `<bundle>/state/senses/ahp-staging` for a state file in `<bundle>/state/senses/ahp/`, else `ahp-staging` beside the state file. |
 | `--working-dir <path>` | A working directory to show on the primary session. Repeat for more than one. |
 
@@ -82,7 +82,7 @@ The status is 200 when `ok` is true and 503 when it is false. A non-loopback `Ho
 
 **Replies stream.** Ouroboros's reply appears as it is written. When the turn ends, the app gets only text it has not been shown yet. If the final reply differs from what streamed, it arrives as a new part whose action carries `_meta["ouro.replaces"]` with the id of the part it supersedes.
 
-**Approvals are tool calls.** When Ouroboros needs approval before acting, the app shows a tool call waiting for confirmation, with the card's title, details and its Approve and Deny options. The choice goes back to the daemon with the digest the daemon issued for that approval, so an answer can only approve the exact action it was shown. An answer whose approve-or-deny flag disagrees with the option picked, or that names an option the card does not have, is refused. The answered card ends its turn, and Ouroboros's continued reply arrives as a turn of its own. A card still waiting when the app disconnects stays open, so the app can answer it after it reconnects.
+**Approvals are tool calls.** When Ouroboros needs approval before acting, the app shows a tool call waiting for confirmation, with the card's title, details and its Approve and Deny options. The choice goes back to the daemon with the digest the daemon issued for that approval, so an answer can only approve the exact action it was shown. An answer whose approve-or-deny flag disagrees with the option picked, or that names an option the card does not have, is refused. The card stays open until the daemon takes the answer. While the daemon is away the answer is kept and sent when it is back, the turn says that it waits, and stopping the turn takes it back. If the daemon refuses it, the turn says why and the card can be answered again. The answered card ends its turn, and Ouroboros's continued reply arrives as a turn of its own. A card still waiting when the app disconnects stays open, so the app can answer it after it reconnects.
 
 **Stop works mid-turn.** Stopping a turn tells the daemon at once, and the daemon stops the model and its tools. A new prompt sent right after a stop reaches the daemon after the stop, and any late text from the stopped turn is dropped.
 
@@ -90,7 +90,7 @@ The status is 200 when `ok` is true and 503 when it is false. A non-loopback `Ho
 
 **Attached files reach Ouroboros.** Files attached inline to a prompt are staged (see `--staging-dir`) and reach the model, up to 10 files of 25 MiB each, and a prompt can be a picture alone. A file's type comes from its bytes where they show it, and a type the daemon does not accept is refused. Attachments sent as links are not fetched; the model reads a line naming each attachment it did not get.
 
-**History survives restarts.** With `--state-file`, the session and chat links the app holds keep working after a restart, and each chat keeps reaching the same Ouroboros conversation. A chat shows its latest 50 turns, and the app pages in older ones (`fetchTurns`).
+**History survives restarts.** With `--state-file`, the session and chat links the app holds keep working after a restart, and each chat keeps reaching the same Ouroboros conversation. Queued and steering messages the daemon had not taken yet are sent after the restart, in order, each once. One the daemon cannot take within 15 seconds of its turn shows as failed, and is not sent later. A chat shows its latest 50 turns, and the app pages in older ones (`fetchTurns`).
 
 **A slow app never holds anything up.** Each connection has its own outgoing queue. Streamed text still waiting to be sent merges into one message, so a slow app gets fewer, larger updates. An app that falls more than 4,096 messages or 32 MiB behind is disconnected, and it catches up from a fresh snapshot when it reconnects. Its stop requests, the daemon and other apps are never kept waiting.
 
@@ -131,5 +131,5 @@ ACP defines `refusal` as a turn whose prompt is left out of everything the agent
 - **Loopback `ws://` only.** `wss://` is not implemented, and non-loopback addresses are refused.
 - **No replay log.** A reconnecting app gets fresh snapshots of the sessions and chats it was subscribed to instead of the actions it missed.
 - **A stop can race a reply.** A reply the daemon began before the stop reached it can still arrive, as a separate turn.
-- **A sense restart drops what is waiting.** Queued and pending steering messages are not kept, and a turn still running when the sense stops is saved as cancelled (a crash loses it).
+- **A sense restart ends the running turn.** It is saved as cancelled (a crash loses it), and an approval answer the daemon had not taken yet is not kept. Without `--state-file`, queued and steering messages are lost too.
 - **Staged files stay.** Files staged for attachments are not cleaned up; a file sent again reuses its staged copy.

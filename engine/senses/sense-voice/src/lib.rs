@@ -146,6 +146,8 @@ impl VoiceSense {
     ) -> std::io::Result<Self> {
         let media_live = control.media_actuator().is_some();
         let can = capabilities_of(&*control);
+        // `/audio/` serves nothing but audio, and only by signed link.
+        let unreached = cfg.audio_root_dir.join("unreached");
         let pending = Arc::new(PendingCallRegistry::new(512));
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(VoiceHandler::new(
@@ -172,6 +174,7 @@ impl VoiceSense {
             Arc::clone(&client),
             Arc::clone(&telemetry),
         )?;
+        handler.resume(&client, unreached);
         let health_upkeep = (!media_live).then(|| {
             let (status, detail) = handler.down_health();
             telemetry.emit(
@@ -216,7 +219,13 @@ impl VoiceSense {
     /// Runs until the host shuts the sense down, or whatever started this process ends it with a
     /// signal, as a restart does. Either way it stops as [`Self::stop`] does.
     pub fn run(self) {
+        self.run_and_say(|| {});
+    }
+
+    /// [`Self::run`], calling `listening` as soon as a signal would stop it that way.
+    pub fn run_and_say(self, listening: impl FnOnce()) {
         let told = signals::watch();
+        listening();
         while !self.shutdown.wait(Duration::from_millis(100)) {
             if told.load(Ordering::SeqCst) != 0 {
                 break;

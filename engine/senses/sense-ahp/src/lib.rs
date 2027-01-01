@@ -63,9 +63,9 @@
 //! - `chat/pendingMessageSet` of kind steering starts a turn when the chat is idle.
 //! - Attachments sent as links (`resource`) are not fetched, and staged files are not cleaned
 //!   up; a file sent again reuses its staged copy.
-//! - A turn still running when the sense stops is saved as cancelled (a crash loses it), and
-//!   queued and pending steering messages are not kept. Each chat keeps its last 200
-//!   finished turns. Without a state file nothing is saved.
+//! - A turn still running when the sense stops is saved as cancelled (a crash loses it), but
+//!   queued and pending steering messages are restored and delivered with the same idempotency
+//!   key. Each chat keeps its last 200 finished turns. Without a state file nothing is saved.
 
 mod conn;
 mod envelope;
@@ -98,7 +98,7 @@ use ouro_sense_sdk::{
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -119,7 +119,8 @@ pub struct AhpSenseConfig {
     pub heartbeat_override: Option<Duration>,
     /// How long one message is retried while a retry may help (the host has no credit free,
     /// is not connected, or refuses it as retryable) before its turn fails or, for a steering
-    /// message, the running turn is told it is still pending.
+    /// message, the running turn is told it is still pending. An approval answer is retried
+    /// until the host takes it, and the running turn is told after this long that it waits.
     pub delivery_timeout: Duration,
 }
 
@@ -268,8 +269,31 @@ impl AhpSense {
 fn deliver_loop(hub: &Hub, client: &SenseClient, work: &Receiver<Delivery>, timeout: Duration) {
     // The last prompt turn per chat that reached the host, and its message's key.
     let mut reached: HashMap<String, (String, String)> = HashMap::new();
-    while let Ok(item) = work.recv() {
+    // Answers the host has yet to take. They wait here, so they never hold up other chats.
+    let mut answers: Vec<Answer> = Vec::new();
+    loop {
+        let item = if answers.is_empty() {
+            work.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            work.recv_timeout(ANSWER_RETRY)
+        };
+        answers.retain_mut(|answer| !answer.settle(hub, client, timeout));
+        let item = match item {
+            Ok(item) => item,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         match item {
+            Delivery::Inbound(job) if job.approval.is_some() => {
+                let mut answer = Answer {
+                    job: *job,
+                    since: Instant::now(),
+                    told: false,
+                };
+                if !answer.settle(hub, client, timeout) {
+                    answers.push(answer);
+                }
+            }
             Delivery::Inbound(job) => {
                 let job = *job;
                 if deliver(hub, client, &job, timeout)
@@ -303,17 +327,59 @@ fn deliver_loop(hub: &Hub, client: &SenseClient, work: &Receiver<Delivery>, time
     }
 }
 
-/// Sends one job, trying again until `timeout` while a retry may help ([`retry_may_help`]).
+/// How often a waiting answer is tried again. Chosen on 2026-12-31 for #5950, as a judgement:
+/// soon enough to feel immediate once the host is back, and seldom enough not to flood it.
+const ANSWER_RETRY: Duration = Duration::from_millis(250);
+
+const NOT_ACCEPTED: &str = "the Ouroboros host did not accept it";
+
+/// An approval answer on its way to the host.
+struct Answer {
+    job: InboundJob,
+    since: Instant,
+    /// The running turn was told that the answer waits.
+    told: bool,
+}
+
+impl Answer {
+    /// Tries once. True when nothing is left to do: the host took it or refused it for good,
+    /// or its turn ended.
+    fn settle(&mut self, hub: &Hub, client: &SenseClient, timeout: Duration) -> bool {
+        let chat = &self.job.chat;
+        let Some(id) = &self.job.approval else {
+            return true;
+        };
+        if !hub.is_answer_wanted(chat, id) {
+            return true;
+        }
+        match client.send_inbound(&self.job.params) {
+            Ok(ack) if ack.accepted => hub.approval_delivered(chat, id),
+            Ok(_) => hub.answer_refused(chat, id, NOT_ACCEPTED),
+            Err(e) if !retry_may_help(&e) => hub.answer_refused(chat, id, &e.to_string()),
+            Err(e) => {
+                if !self.told && self.since.elapsed() >= timeout {
+                    self.told = true;
+                    hub.answer_waits(chat, id, &e.to_string());
+                }
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Sends one message, trying again until `timeout` while a retry may help ([`retry_may_help`]).
 /// A retry reuses the idempotency key, so the host never takes a message twice. True once the
 /// host acknowledged it. A failure is never silent: a prompt's turn ends with `chat/error`,
 /// and a steering message stays pending or is refused in the running turn (see
-/// `Hub::steering_failed`). Nothing is sent once its turn ended or a client removed its
+/// `Hub::steering_failed`). Nothing is sent once a client cancelled its turn or removed its
 /// steering message.
 fn deliver(hub: &Hub, client: &SenseClient, job: &InboundJob, timeout: Duration) -> bool {
-    let wanted = || match (&job.steering, &job.turn_id) {
-        (Some(id), _) => hub.is_steering_pending(&job.chat, id),
-        (None, Some(turn)) => hub.is_turn_open(&job.chat, turn),
-        (None, None) => true,
+    let wanted = || match (&job.steering, &job.pending, &job.turn_id) {
+        (Some(id), _, _) => hub.is_steering_pending(&job.chat, id),
+        (None, Some(id), _) => hub.is_pending_wanted(&job.chat, id),
+        (None, None, Some(turn)) => hub.is_turn_open(&job.chat, turn),
+        (None, None, None) => true,
     };
     let deadline = Instant::now() + timeout;
     let (failure, retry) = loop {
@@ -324,10 +390,12 @@ fn deliver(hub: &Hub, client: &SenseClient, job: &InboundJob, timeout: Duration)
             Ok(ack) if ack.accepted => {
                 if let Some(id) = &job.steering {
                     hub.steering_delivered(&job.chat, id);
+                } else if let Some(id) = &job.pending {
+                    hub.pending_delivered(&job.chat, id);
                 }
                 return true;
             }
-            Ok(_) => break ("the Ouroboros host did not accept it".to_string(), false),
+            Ok(_) => break (NOT_ACCEPTED.to_string(), false),
             Err(e) => e,
         };
         let retry = retry_may_help(&error);
@@ -339,7 +407,7 @@ fn deliver(hub: &Hub, client: &SenseClient, job: &InboundJob, timeout: Duration)
     if let Some(id) = &job.steering {
         hub.steering_failed(&job.chat, id, &failure, retry);
     } else if let Some(turn) = &job.turn_id {
-        hub.delivery_failed(&job.chat, turn, &failure);
+        hub.delivery_failed(&job.chat, turn, job.pending.as_deref(), &failure);
     }
     false
 }

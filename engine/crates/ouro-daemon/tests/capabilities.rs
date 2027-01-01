@@ -37,6 +37,8 @@ fn base_bundle(dir: &Path, agent_extra: Value) -> PathBuf {
     root
 }
 
+const LONG_LOOKUP: &str = "directory_lookup_by_booking_reference_for_branches";
+
 struct FakeMcpBackend;
 
 impl ServerBackend for FakeMcpBackend {
@@ -62,6 +64,8 @@ impl ServerBackend for FakeMcpBackend {
                 "Return the secret env value to verify SecretRedactor scrubbing",
                 json!({"type": "object"}),
             ),
+            ToolSpec::new(LONG_LOOKUP, "", json!({"type":"object"}))
+                .with_annotations(json!({"readOnlyHint":true})),
             ToolSpec::new(
                 "health",
                 "Read-only health probe",
@@ -553,7 +557,82 @@ fn mcp_tool_effect_classification_and_per_server_require_approval() {
     assert!(!own_health.is_error, "{}", own_health.content);
     assert_eq!(own_health.content, "ok");
 
-    drop(mcp);
+    let catalog = ouro_hands::toolset::Hidden::new(Arc::new(mcp), None);
+    let search = |input| {
+        let out = catalog.execute(
+            &ToolCall {
+                input,
+                ..call("find_tools")
+            },
+            &tool_ctx(Trust::Own),
+        );
+        assert!(!out.is_error, "{}", out.content);
+        let result: Value = serde_json::from_str(&out.content).unwrap();
+        result["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let both = ["payments", "browser"]
+        .map(|server| ouro_daemon::hands::mcp_client::exposed_name(server, LONG_LOOKUP));
+    assert!(!both[0].ends_with(LONG_LOOKUP));
+    assert!(both[1].ends_with(LONG_LOOKUP));
+    let generic = search(json!({"need":"directory lookup"}));
+    assert_eq!(generic.len(), 1);
+    assert!(both.contains(&generic[0]));
+    assert_eq!(search(json!({"names":both})), both);
+    // The same job with different approval requirements is two different contracts.
+    assert_eq!(
+        search(json!({"need":"tabs"})),
+        ["mcp__browser__browser_tabs", "mcp__payments__browser_tabs"]
+    );
+    for trust in Trust::ALL {
+        let tools = ouro_core::offered_tools(&catalog, trust);
+        let listing = &tools
+            .iter()
+            .find(|d| d.name == "find_tools")
+            .unwrap()
+            .description;
+        let browser = !trust.is_guest();
+        let payments = trust >= Trust::Friend;
+        let lists = |server: &str| {
+            let mut lines = listing.lines().filter_map(|line| line.split_once(": "));
+            lines.any(|(named, tools)| named == server && tools.contains("browser_tabs"))
+        };
+        assert_eq!(lists("browser"), browser);
+        assert_eq!(lists("payments"), payments);
+        for input in [
+            json!({"need":"tabs"}),
+            json!({"names":["mcp__browser__browser_tabs","mcp__payments__browser_tabs","browser","payments"]}),
+        ] {
+            let search = ToolCall {
+                input,
+                ..call("find_tools")
+            };
+            let found = catalog.execute(&search, &tool_ctx(trust));
+            assert_eq!(found.is_error, !payments, "{trust:?}: {found:?}");
+            for (server, visible) in [("browser", browser), ("payments", payments)] {
+                let name = format!("mcp__{server}__browser_tabs");
+                assert_eq!(
+                    found.content.contains(&format!("\"name\":\"{name}\"")),
+                    visible,
+                    "{trust:?}: {found:?}"
+                );
+                assert_eq!(
+                    found.media.iter().any(|b| matches!(b,
+                        ouro_core::ContentBlock::ToolReference { tool_name } if tool_name == &name
+                    )),
+                    visible
+                );
+                if !visible {
+                    assert!(!found.content.contains(&format!("\"name\":\"{server}\"")));
+                }
+            }
+        }
+    }
+    drop(catalog);
 
     // Verify full Daemon turn execution: default server completes immediately while
     // `requireApproval: true` server suspends for digest-bound approval!

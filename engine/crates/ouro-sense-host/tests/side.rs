@@ -268,11 +268,10 @@ enum Wrote {
     After,
 }
 
-/// "On it" can't answer what the turn read after it said so. If that turn then fails, and nothing
-/// recovers it, what it read later is still owed, even if that came while "On it" was still being
-/// delivered. What it had read by then is not (ouroboros#4701).
+/// "On it" answers nothing the turn read, before or after it said so. If that turn then fails, and
+/// nothing recovers it, all of it is still owed.
 #[test]
-fn what_a_turn_read_after_it_last_wrote_is_still_owed_when_it_fails() {
+fn all_a_turn_read_is_still_owed_when_it_fails_after_a_note() {
     for (outage, retryable) in [(true, true), (false, true), (false, false)] {
         for wrote in [Wrote::Before, Wrote::AsItCame, Wrote::After] {
             let gate = Arc::new(Gate::default());
@@ -329,13 +328,9 @@ fn what_a_turn_read_after_it_last_wrote_is_still_owed_when_it_fails() {
                 .flat_map(|chat| &chat.messages)
                 .map(|m| m.inbound_key.clone())
                 .collect();
-            let left: &[&str] = if wrote == Wrote::After {
-                &[]
-            } else {
-                &["chat:chat-dm:k2"]
-            };
+            let both = ["chat:chat-dm:k1", "chat:chat-dm:k2"];
             assert_eq!(
-                owed, left,
+                owed, both,
                 "outage {outage}, retryable {retryable}, {wrote:?}"
             );
             client.shutdown();

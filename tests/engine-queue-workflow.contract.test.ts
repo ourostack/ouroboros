@@ -119,13 +119,13 @@ it("compares the advisories of a run by hand with main and with where its branch
   expect(runStep("rust-v2.yml", "Detect engine changes", { EVENT_NAME: "workflow_dispatch", COMMIT_SHA: "abc" })).toBe("engine=true\nbase=main...abc")
 })
 
-it("lets a run by hand start, by granting it all that the engine tests' jobs ask for", () => {
+it.each(["rust-v2-by-hand.yml", "rust-v2-pull-request.yml"])("lets %s start, by granting it all that the engine tests' jobs ask for", (caller) => {
   const asked = (workflow: string): string[] => {
     const text = readFileSync(join(process.cwd(), ".github", "workflows", workflow), "utf8")
     const blocks = [...text.matchAll(/^( *)permissions:\n((?:\1  .+\n)+)/gm)]
     return blocks.flatMap(([, , block]) => block!.trim().split(/\n */))
   }
-  const granted = asked("rust-v2-by-hand.yml").flatMap((each) => [each, each.replace("write", "read")])
+  const granted = asked(caller).flatMap((each) => [each, each.replace("write", "read")])
   expect(asked("rust-v2.yml")).toContain("checks: write")
   expect(granted).toEqual(expect.arrayContaining(asked("rust-v2.yml")))
 })
@@ -233,32 +233,46 @@ describe("the slices of the engine's tests", () => {
     expect(listed.filter((slice) => !excluded.includes(slice))).toEqual(Array.from({ length: slices }, (_, at) => at + 1))
   })
 
+  // GitHub reads one that doesn't exist as empty, so a step that asks for it never runs, and nothing says so.
+  it("leave no step that asks for a matrix value they don't have", () => {
+    const asked = [...text.matchAll(/\bmatrix\.(\w+)/g)].map(([, name]) => name!)
+    expect([...new Set(asked)].sort()).toEqual(["os", "slice"])
+  })
+
   it("are dealt out by the numbers the jobs have", () => {
     expect(match(/( cargo nextest run .*)\n/)).toBe(' cargo nextest run --workspace --locked --partition "hash:${{ matrix.slice }}/$SLICES"')
   })
 })
 
 describe.each([
-  // In the merge queue `rust-v2` also needs a Mac's pass, which this job hasn't seen. A skip would let the change land without it.
-  ["rust-v2.yml", "rust-v2", ["rust", "install", "audit"], "passes"],
-  ["rust-v2-sim.yml", "rust-v2-sim", ["sim-and-eval", "lived-in"], "skipped"],
-] as const)("the required check at the end of %s", (workflow, check, tests, whenAllPassed) => {
+  ["rust-v2.yml", "failed", "rust-v2 failed", ["rust", "install", "audit"], "Say what didn't pass"],
+  ["rust-v2-sim.yml", "gate", "rust-v2-sim", ["sim-and-eval", "lived-in"], "Evaluate rust-v2-sim gate"],
+] as const)("the closing job of %s", (workflow, id, check, tests, step) => {
   const text = readFileSync(join(process.cwd(), ".github", "workflows", workflow), "utf8")
-  const gate = text.slice(text.indexOf("\n  gate:\n"))
+  const gate = text.slice(text.indexOf(`\n  ${id}:\n`))
+
+  const holds = (expression: string, changes: string, engine: string, results: string[]): boolean => {
+    const values: Record<string, string> = { "changes.result": changes, "changes.outputs.engine": engine, "github.event_name": "merge_group" }
+    tests.forEach((job, at) => (values[`${job}.result`] = results[at]!))
+    return new Function(`return ${expression
+      .replace(/github\.event_name|(?:needs|jobs)\.[\w.-]+/g, (name) => JSON.stringify(values[name.replace(/^(needs|jobs)\./, "")]))
+      .replace("always()", "true")
+      .replace(/([!=])=/g, "$1==")}`)() as boolean
+  }
 
   // Whether the job runs and, if it does, whether its step passes. GitHub counts a skipped job as a pass.
   const report = (changes: string, engine: string, results: string[]): "skipped" | "passes" | "fails" => {
+    const runs = holds(/\n    if: >-\n((?: {6}.*\n)+)/.exec(gate)![1]!, changes, engine, results)
+    // What a pull request's `rust-v2` goes by has to say the same.
+    const passed = /\n      passed:\n(?:.*\n){2} +\$\{\{([^}]+)\}\}/.exec(text)?.[1]
+    if (workflow === "rust-v2.yml") expect(holds(passed!, changes, engine, results)).toBe(!runs)
+    if (!runs) return "skipped"
+    mkdirSync(checkout, { recursive: true })
     const values: Record<string, string> = { "needs.changes.result": changes, "needs.changes.outputs.engine": engine }
     tests.forEach((job, at) => (values[`needs.${job}.result`] = results[at]!))
-    const condition = (/\n    if: >-\n((?: {6}.*\n)+)/.exec(gate) ?? /\n    if: (.+)\n/.exec(gate))![1]!
-      .replace(/needs\.[\w.-]+/g, (name) => JSON.stringify(values[name]))
-      .replace("always()", "true")
-      .replace(/==/g, "===")
-    if (!(new Function(`return ${condition}`)() as boolean)) return "skipped"
-    mkdirSync(checkout, { recursive: true })
     const env = Object.fromEntries([...gate.matchAll(/^ {10}(\w+): \$\{\{ (needs\.\S+) \}\}$/gm)].map(([, key, name]) => [key!, values[name!]!]))
     try {
-      runStep(workflow, `Evaluate ${check} gate`, env)
+      runStep(workflow, step, env)
       return "passes"
     } catch {
       return "fails"
@@ -266,9 +280,9 @@ describe.each([
   }
   const all = (result: string): string[] => tests.map(() => result)
 
-  it("passes when everything passed, or there was nothing to test", () => {
-    expect(report("success", "true", all("success"))).toBe(whenAllPassed)
-    expect(report("success", "false", all("skipped"))).toBe(whenAllPassed)
+  it("is skipped when everything passed, or there was nothing to test", () => {
+    expect(report("success", "true", all("success"))).toBe("skipped")
+    expect(report("success", "false", all("skipped"))).toBe("skipped")
   })
 
   it("fails for anything else", () => {
@@ -280,10 +294,73 @@ describe.each([
     expect(report("success", "", all("skipped"))).toBe("fails")
   })
 
-  it("reports the required name where its own pass is enough", () => {
-    const name = /\n    name: (.+)\n/.exec(gate)![1]!
-    // GitHub reports a skipped job's name unevaluated, so one that can be skipped has a plain one.
-    if (whenAllPassed === "skipped") expect(name).toBe(check)
-    else expect(name).toBe(`\${{ github.event_name == 'merge_group' && '${check} on Linux and Windows' || '${check}' }}`)
+  it("has a plain name, because GitHub reports a skipped job's name unevaluated", () => {
+    expect(/\n    name: (.+)\n/.exec(gate)![1]).toBe(check)
+  })
+})
+
+describe("the job that waits for Linux and Windows in the merge queue", () => {
+  // Each answer is the run's other jobs at one look, and the last one repeats. GitHub lists posted checks with them.
+  const wait = (...answers: string[]): { result: string; looks: number } => {
+    const bin = join(dir, "bin")
+    mkdirSync(bin)
+    mkdirSync(checkout, { recursive: true })
+    answers.forEach((answer, at) => {
+      const jobs = answer.split(", ").map((job) => {
+        const [name, conclusion] = job.split(": ")
+        const link = name!.startsWith("posted ") ? "https://github.com/o/r/runs/2" : "https://github.com/o/r/actions/runs/1/job/2"
+        return { name: name!.replace("posted ", ""), conclusion: conclusion === "going" ? null : conclusion, html_url: link }
+      })
+      const own = { name: "rust-v2 on Linux and Windows", conclusion: null, html_url: "https://github.com/o/r/actions/runs/1/job/1" }
+      writeFileSync(join(dir, `answer-${at + 1}`), answer === "refused" ? "" : JSON.stringify({ jobs: [own, ...jobs] }))
+    })
+    writeFileSync(
+      join(bin, "gh"),
+      `#!/usr/bin/env bash
+n=$(($(cat "${dir}/looks" 2>/dev/null || echo 0) + 1)); echo "$n" > "${dir}/looks"
+[ "$n" -le ${answers.length} ] || n=${answers.length}
+[ -s "${dir}/answer-$n" ] || exit 1
+while [ "$1" != --jq ]; do shift; done
+exec jq -r "$2" "${dir}/answer-$n"
+`,
+    )
+    writeFileSync(join(bin, "timeout"), '#!/usr/bin/env bash\nshift\nexec "$@"\n')
+    for (const command of ["gh", "timeout"]) chmodSync(join(bin, command), 0o755)
+    const { result } = outputs(runStep("rust-v2.yml", "Wait for Linux and Windows", { PATH: `${bin}${delimiter}${process.env.PATH}`, LOOK_SECONDS: "0", GITHUB_RUN_ID: "1", GITHUB_RUN_ATTEMPT: "1" }))
+    return { result: result!, looks: Number(readFileSync(join(dir, "looks"), "utf8")) }
+  }
+
+  it.each<[string, string[], string, number]>([
+    ["passes only once GitHub has worked out that everything did", ["changes: success, slice 1: success, slice 2: going", "changes: success, slice 1: success, slice 2: success", "slice 1: success, rust-v2 failed: skipped"], "success", 3],
+    ["passes when there was nothing to test", ["changes: success, rust: skipped, rust-v2 failed: skipped"], "success", 1],
+    ["fails at the first failure, while others go on", ["changes: success, slice 1: failure, slice 2: going"], "failure", 1],
+    ["fails for one that was cancelled", ["slice 1: cancelled, rust-v2 failed: going"], "failure", 1],
+    ["never passes beside a failure", ["slice 1: timed_out, rust-v2 failed: skipped"], "failure", 1],
+    ["isn't failed by a Mac's check, which GitHub lists here too", ["posted rust-v2 on macOS: neutral, slice 1: going", "posted rust-v2 on macOS: failure, slice 1: success, rust-v2 failed: skipped"], "success", 2],
+    ["isn't passed by a check that was posted", ["posted rust-v2 failed: skipped, slice 1: going", "slice 1: failure"], "failure", 2],
+    ["looks again when GitHub doesn't answer", ["refused", "rust-v2 failed: going", "rust-v2 failed: skipped"], "success", 3],
+  ])("%s", (_, answers, result, looks) => {
+    expect(wait(...answers)).toEqual({ result, looks })
+  })
+
+  it("isn't failed by a step that only helps, such as a download that hangs", () => {
+    const job = /\n  others:\n([\s\S]+)$/.exec(readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2.yml"), "utf8"))![1]!
+    const steps = job.split(/\n {6}- /).slice(1)
+    const decides = steps.filter((step) => !/^ {8}continue-on-error: true\n/m.test(step)).map((step) => /name: (.+)/.exec(step)![1])
+    expect(decides).toEqual(["Wait for Linux and Windows", "Pass if they did"])
+    for (const step of steps.filter((step) => step.includes("continue-on-error"))) expect(step).toMatch(/^ {8}timeout-minutes: [1-5]\n/m)
+  })
+})
+
+describe("a pull request's required check `rust-v2`", () => {
+  const text = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2-pull-request.yml"), "utf8")
+
+  // A skip passes, and in the merge queue that would land a change no Mac has seen.
+  it("never runs in the merge queue", () => {
+    expect(/\non:\n((?: .*\n)+)/.exec(text)![1]).toBe("  pull_request:\n")
+  })
+
+  it("is skipped only when rust-v2.yml said that everything passed", () => {
+    expect(text).toContain("\n    name: rust-v2\n    needs: tests\n    if: always() && needs.tests.outputs.passed != 'true'\n")
   })
 })

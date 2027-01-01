@@ -4,7 +4,7 @@
 
 use crate::common::*;
 use ouro_arc::{SideEffectAttempt, SideEffectStatus, TurnStatus};
-use ouro_sense_host::runner::TurnReply;
+use ouro_sense_host::runner::{ApprovalPrompt, TurnReply};
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -336,6 +336,82 @@ fn an_answer_whose_thread_is_refused_goes_to_the_main_chat_once() {
         assert!(rig.host.wait_idle(T));
         assert_eq!(turns.lock().unwrap()[1], "thanks");
         client.shutdown();
+    }
+}
+
+/// The sense never began it, so it has no record to look up, and the thread is still there.
+#[test]
+fn an_imessage_reply_or_card_that_came_too_late_is_sent_when_asked_again() {
+    /// Refuses the first `late` sends before they begin, and has no record of any send.
+    struct Behind {
+        late: usize,
+        asked: Mutex<Vec<OutboundParams>>,
+        lookups: AtomicUsize,
+    }
+    impl SenseHandler for Behind {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(p);
+            if asked.len() <= self.late {
+                return Err(RpcError::too_late());
+            }
+            Ok(DeliveryReceipt {
+                external_message_id: "ext-1".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+        fn recover_outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            Err(RpcError::new(code::UNCONFIRMED, "no local record"))
+        }
+    }
+    // It is asked three times at most, so the third reply is late every time.
+    for (late, card) in [(1, false), (2, false), (3, false), (1, true), (2, true)] {
+        let runner = FnRunner::new(move |_, _| match card {
+            true => TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: "cp1".into(),
+                digest: "dig1".into(),
+                summary: ANSWER.into(),
+                min_trust: ouro_core::exec::Trust::Friend,
+                expires_at_ms: u64::MAX,
+            }),
+            false => TurnReply::Text(ANSWER.into()),
+        });
+        let rig = rig_with(runner, |cfg| {
+            imessage(cfg);
+            cfg.outbound_retry_ms = vec![0, 0];
+        });
+        let phone = Arc::new(Behind {
+            late,
+            asked: Mutex::default(),
+            lookups: AtomicUsize::new(0),
+        });
+        let client = connect_as(&rig, "imessage", phone.clone());
+        assert!(rig.host.wait_idle(T));
+        let mut question = inbound("imessage", "c1", "dana-ext", "t1", "tell me");
+        question.transport_meta["message_id"] = "m2".into();
+        question.transport_meta["reply_to"] = serde_json::json!({"message_id": "m1"});
+        client.send_inbound(&question).unwrap();
+        assert!(rig.host.wait_idle(T));
+
+        let asked = phone.asked.lock().unwrap().clone();
+        let key = &asked[0].idempotency_key;
+        let same = asked.iter().filter(|p| p.idempotency_key == *key);
+        assert_eq!(same.count(), 3.min(late + 1), "{asked:?}");
+        // A card stays in the main chat.
+        let thread = (!card).then_some("m2");
+        assert!(
+            (asked.iter()).all(|p| p.text.contains(ANSWER) && p.in_reply_to.as_deref() == thread),
+            "{asked:?}"
+        );
+        let delivered = rig.store.side_effect_payload("decisions:delivered:cp1");
+        assert_eq!(delivered.unwrap().is_some(), card);
+        assert_eq!(phone.lookups.load(Ordering::SeqCst), 0);
+        let sent = rig.store.get_side_effect(key).unwrap().unwrap();
+        assert_eq!(sent.status == SideEffectStatus::Receipt, late < 3);
+        client.shutdown();
+        rig.host.shutdown();
     }
 }
 
@@ -1864,6 +1940,35 @@ fn the_sweep_resends_a_recent_stuck_answer_and_gives_up_a_stale_one_telling_the_
     client.shutdown();
 }
 
+/// Behind a long upload in its chat, a send can wait for longer than the sweep gives one. Asking for
+/// it again would hold up the sweep's thread, and with it the other chats' replays.
+#[test]
+fn the_sweep_leaves_a_send_that_is_still_waiting_for_its_answer() {
+    let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
+    let runner = FnRunner::new(|_, _| TurnReply::Text(ANSWER.into()));
+    let rig = rig_on(clock.clone(), runner, |_| {});
+    let (arrived, sending) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let sense = Scripted::new(move |_, _| {
+        arrived.send(()).unwrap();
+        let _ = held.lock().unwrap().recv_timeout(T);
+        Ok(())
+    });
+    let client = connect_scripted(&rig, sense.clone());
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("t1", "tell me")).unwrap();
+    sending.recv_timeout(T).unwrap();
+
+    clock.advance(120_000);
+    let swept = rig.host.sweep_stuck_outbound();
+    release.send(()).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(swept, 0);
+    assert_eq!(sense.seen.lock().unwrap().len(), 1, "asked for once");
+    client.shutdown();
+}
+
 /// A host whose voice sense can be sent the same reply twice, as in production.
 fn call_rig() -> Rig {
     rig_with(streaming_runner(Arc::default()), |c| {
@@ -2109,7 +2214,30 @@ fn a_short_note_before_a_tool_call_is_shown_and_a_silent_one_is_not() {
     }
 }
 
-/// Holds replies while it is told that sends are paused, as the iMessage sense does.
+/// The senses hold what the agent starts and let its answers go, except the answer to messages
+/// owed from before an update.
+#[test]
+fn a_pause_holds_what_the_agent_starts_and_not_its_answers() {
+    let owed = format!("out:{}2.0.1:question:1", ouro_arc::OWED_REPLAY_PREFIX);
+    for (key, waits) in [
+        ("out:telegram:telegram:question:1", false),
+        ("notice:telegram:telegram:question:1", false),
+        ("stream:telegram:telegram:question:1", false),
+        (owed.as_str(), true),
+        ("owner-notice:telegram:telegram:question:1:1", true),
+        ("tool:send_message:1", true),
+        ("check-in", true),
+    ] {
+        let p: OutboundParams = serde_json::from_value(serde_json::json!({
+            "agent": "a", "nonce": "n", "seq": 1, "idempotency_key": key,
+            "transport": "telegram", "conversation_id": "1", "kind": "message", "text": "Hi"
+        }))
+        .unwrap();
+        assert_eq!(p.waits_for_resume(), waits, "{key}");
+    }
+}
+
+/// Holds every reply while paused, as a sense from before replies passed a pause does.
 struct HoldsWhilePaused {
     paused: AtomicBool,
     /// Runs at each refusal, given how many there have been.

@@ -31,6 +31,7 @@ use crate::hands::outbound_record::{
 };
 use crate::hands::self_facts::{self, LanesNow};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
+use crate::heart::hand_off::sub_agent_heeds;
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
@@ -71,7 +72,7 @@ use ouro_providers::{
     BuildContext, CopilotProvider, ProviderSettings, TransportConfig, UreqTransport,
 };
 use ouro_sandbox::{Sandbox, SandboxSpec};
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord, to_dial};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::relay::{Handed, Relayed};
@@ -1572,6 +1573,26 @@ impl DaemonTools {
         }
     }
 
+    /// The call that was put in the chat this turn talks in, and its key, when `input` is that one.
+    fn call_put_here(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<(String, Value), String> {
+        let to = input["to"].as_str().map(str::trim);
+        let on = input["call_id"].as_str().filter(|on| !on.trim().is_empty());
+        (self.host().filter(|_| ctx.subagent_depth == 0))
+            .and_then(|host| host.call_put_to(cancel, to.filter(|_| on.is_none())))
+            .ok_or_else(|| {
+                format!(
+                    "`voice_call` phones someone in your name, which needs Family trust or a call \
+                     another of your sessions put in this chat; effective trust is {:?}",
+                    ctx.trust
+                )
+            })
+    }
+
     /// Phones `to` through the voice sense and waits to hear whether they picked up. The call
     /// itself runs as its own session, which the receipt names.
     fn voice_call(
@@ -1581,18 +1602,21 @@ impl DaemonTools {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> Result<String, String> {
-        if ctx.trust < Trust::Family {
-            return Err(format!(
-                "`voice_call` phones someone in your name, which needs Family trust; effective trust is {:?}",
-                ctx.trust
-            ));
-        }
         let filled = |field: &str| {
             input[field]
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         };
+        // The call another session put in this chat is made once: its key is that message's, whatever
+        // the turn says in it and however often the turn is run. Somebody trusted less gets no other.
+        let put = match self.call_put_here(input, ctx, cancel) {
+            Err(why) if ctx.trust < Trust::Family => return Err(why),
+            put => put
+                .ok()
+                .filter(|_| ctx.trust < Trust::Family || filled("call_id").is_none()),
+        };
+        let trust = ctx.trust.max(Trust::Family);
         if let Some(on) = filled("call_id") {
             let answer = filled("answer").map(|text| {
                 // The same call to this tool, made again, gives the same answer.
@@ -1600,17 +1624,23 @@ impl DaemonTools {
                 let once = self.call_key("voice_call", &ctx.session_id, id, text);
                 json!({"text": text, "once": once})
             });
-            return self.on_the_phone(Phoned::Call(on.into()), answer, cancel);
+            let call = put.map_or_else(|| Phoned::Call(on.into()), |(key, _)| Phoned::Key(key));
+            return self.on_the_phone(call, answer, cancel);
         }
         let to = required_str(input, "to")?.trim();
+        let to = (put.as_ref()).map_or(to, |(_, call)| call["to"].as_str().unwrap_or(to));
         let purpose = input["purpose"].as_str().map(str::trim).unwrap_or("");
-        let content = phoned_by(input);
-        let key = self.call_key(
-            "voice_call",
-            &ctx.session_id,
-            action_id(ctx, call_id),
-            &content,
+        // Who was called and why, for the turn that hears them ring back. A call put here keeps
+        // what it was put here for, so that it is the same call however the turn words it.
+        let call = (put.as_ref()).map_or_else(
+            || json!({"to": to, "purpose": purpose}),
+            |(_, call)| call.clone(),
         );
+        let content = phoned_by(&call);
+        let key = put.as_ref().map(|(key, _)| key.clone()).unwrap_or_else(|| {
+            let id = action_id(ctx, call_id);
+            self.call_key("voice_call", &ctx.session_id, id, &content)
+        });
         // One made for another machine goes no further, as with a message. An older machine gives no
         // opening.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
@@ -1618,17 +1648,56 @@ impl DaemonTools {
             true => required_str(input, "opening")?.trim(),
             false => input["opening"].as_str().unwrap_or_default().trim(),
         };
-        if let Some(copies) = self.copies.get().filter(|_| made_here) {
+        let copies = self.copies.get().filter(|_| made_here);
+        let input = json!({
+            "sense": VOICE_SENSE, "to": to, "purpose": call["purpose"], "opening": opening
+        });
+        // Somebody with a chat is rung only from it, so that no two of the agent's sessions talk to
+        // them at once. A call that already began goes on as it did.
+        let begun = |host: &Host| -> ouro_arc::Result<bool> {
+            Ok(host.store().get_side_effect(&key)?.is_some()
+                || copies.is_some_and(|c| c.left_already(&ctx.session_id, &key, &input)))
+        };
+        let host = self.host().filter(|_| made_here);
+        let before = host.as_ref().map(|h| h.put_before(&key)).transpose();
+        if let Some((sense, chat)) = before.map_err(|e| e.to_string())?.flatten() {
+            return Ok(handed_over(&sense, &chat, ALREADY_HANDED));
+        }
+        if let Some(host) = host.filter(|_| put.is_none())
+            && let Some((sense, asked)) = host.chat_of(to, &ctx.session_id)
+            && !begun(&host).map_err(|e| e.to_string())?
+        {
+            let why = match purpose {
+                "" => String::new(),
+                why => format!("\nWhy: {why}"),
+            };
+            let call = json!({"to": to_dial(to), "purpose": purpose});
+            let text = format!(
+                "It wants to ring the person here, at {}. Nobody was rung. This was so at {}.\n\
+                 First words: {opening}{why}\n\nWhether they're rung is decided here: ring them with \
+                 `voice_call`, write to them instead, or leave it. If that session needs to know \
+                 what came of it, tell it.",
+                to_dial(to),
+                ouro_arc::format_iso8601_utc(self.clock.now_ms()),
+            );
+            let from = (ctx.session_id.as_str(), ctx.trust);
+            let goes = host.put_call_in_chat(&sense, &asked, from, &key, &text, call)?;
+            let mut note =
+                "nobody was rung: it goes in their chat, and whether to ring is decided there"
+                    .to_string();
+            if let Err(why) = goes {
+                note += &format!(". It waits there for now, since {why}");
+            }
+            return Ok(handed_over(&sense, &asked.conversation_id, &note));
+        }
+        if let Some(copies) = copies {
             let here = self.host().is_some_and(|h| phones(&h));
-            let input = json!({
-                "sense": VOICE_SENSE, "to": to, "purpose": purpose, "opening": opening
-            });
             if copies.carries(here, &ctx.session_id, &key, &input) {
                 return copies
                     .send_through_another(
                         For::VoiceCall,
                         &ctx.session_id,
-                        ctx.trust,
+                        trust,
                         &key,
                         &input,
                         &[],
@@ -1657,8 +1726,6 @@ impl DaemonTools {
         // The voice holds the call by itself only for somebody who stays with it, and another
         // machine's turn can't.
         let follows = made_here && host.offers(VOICE_SENSE, ActionName::VoiceFollow);
-        // Who was called and why, for the turn that hears them ring back.
-        let call = json!({"to": to, "purpose": purpose});
         let began =
             store.begin_side_effect_with_payload(&attempt, &call, None, self.clock.now_ms());
         let earlier = match began.map_err(|e| e.to_string())? {
@@ -2470,10 +2537,11 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .refusing_guests(),
             ToolDescriptor::new(
                 "arc_query",
-                "Query your memory, `state/ouro.db`, read-only with secrets redacted. Row JSON fields and names like `ts`, `sense` and `session_id` work as columns: `SELECT received_at, sense, conversation_id, text FROM inbound_journal` (what people wrote to you). `read_as` says where each came from. To search by words, use `recall_memory`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`. Needs Own or Family trust.",
+                "Query your memory, `state/ouro.db`, read-only with secrets redacted. Row JSON fields and names like `ts`, `sense` and `session_id` work as columns: `SELECT received_at, sense, conversation_id, text FROM inbound_journal` (what people wrote to you). `read_as` says where each came from. To search by words, use `look_up`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2490,7 +2558,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .refusing_guests(),
             ToolDescriptor::new(
                 "sense_status",
                 "Look here before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up. The daemon's live state as JSON: who can start a turn and what each trust may do (`who_can_reach_you`), which companies and copies a chat reaches (`where_it_goes`), senses with who they let in and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, model lanes, friction backlog and `state/ouro.db` size. `not_known` lists what it can't tell: say so. Secrets are redacted; a guest's turn gets no paths or machine names.",
@@ -2570,7 +2639,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "voice_call",
-                "Phone someone in your own voice, from your own number. They hear `opening` once they've said hello. If your voice can hold the call, it does, from `purpose`, and `outcome` is `asks` (a `question`: they're waiting, so answer at once with `call_id` and `answer`), `over` (all both sides said) or `on` (a message came for you; `call_id` alone goes back to the call). Otherwise it says whether they picked up (voicemail counts), and the call is its own session, named in the receipt. A number still ringing isn't rung twice. Another of your machines may phone (`via`), in up to 4 minutes. Family only.",
+                "Phone someone in your voice, from your own number. They hear `opening` after their hello. If your voice holds the call, `outcome` is `asks` (a `question`: answer at once with `call_id` and `answer`), `over` (all both sides said) or `on` (a message came for you; `call_id` alone returns to the call). Otherwise it says if they picked up (voicemail counts); the call is its own session. Another of your machines may phone (`via`). Somebody with a chat is rung from it; from elsewhere your reason goes there (`handed`). In a chat, ring only its person; `hand_off` the rest. Family, or a call put here.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2582,7 +2651,9 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat()
+            .checking_trust(),
             family_request::descriptor(),
             ToolDescriptor::new(
                 "steer_session",
@@ -3790,6 +3861,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
             Some(scope) => cancel.with_foreground_scope(scope),
             None => cancel,
         };
+        sub_agent_heeds(&self.rt.store, &parent.session_id, &cancel);
         // Held under the id every lookup of this spawner uses, so it reaches what it starts.
         self.children.start(
             &id,

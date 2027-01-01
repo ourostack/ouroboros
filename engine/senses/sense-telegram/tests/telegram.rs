@@ -17,9 +17,44 @@ use std::time::Duration;
 
 type CallLog = Arc<Mutex<Vec<(String, Value)>>>;
 
+#[path = "../../paused-tests.rs"]
+mod paused_tests;
 mod received;
 #[path = "../../reset-tests.rs"]
 mod reset_tests;
+
+#[test]
+fn a_paused_agent_still_answers_on_telegram() {
+    let (tg, calls) = start_mock_tg().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let host = paused_tests::host(dir.path(), "telegram", "telegram", "4242");
+    let mut cfg = TelegramConfig::webhook("123:BOTTOKEN", "127.0.0.1:0", "hook");
+    cfg.api_root = format!("http://{tg}");
+    cfg.allow_loopback_http = true;
+    let sense = TelegramSense::start(
+        cfg,
+        paused_tests::TOKEN,
+        Arc::new(paused_tests::connector(&host)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(paused_tests::WAIT));
+    let url = format!("http://{}/webhook", sense.local_addr().unwrap());
+    let say = |id: &str, text: &str| {
+        let id: u64 = id.parse().unwrap();
+        let update = json!({"update_id": id, "message": {
+            "message_id": id, "date": 1_700_000_000, "text": text,
+            "from": {"id": 4242, "is_bot": false}, "chat": {"id": 8888, "type": "private"}}});
+        ureq::post(&url)
+            .set("X-Telegram-Bot-Api-Secret-Token", "hook")
+            .send_string(&update.to_string())
+            .unwrap();
+    };
+    let sent = || format!("{:?}", calls.lock().unwrap());
+    paused_tests::check(&host, "telegram", "8888", say, sent);
+    sense.stop();
+    host.shutdown();
+}
 
 #[test]
 fn resets_leave_telegram_answering() {
@@ -668,7 +703,8 @@ fn a_refused_poll_is_reported_and_clears_once_telegram_hands_over_messages() {
     assert_eq!(reaches(HealthStatus::Running).0, HealthStatus::Running);
 }
 
-/// Other people's messages, with files or without, don't wait for a file to go up.
+/// Other chats' messages, with files or without, don't wait for a file to go up. The same chat's
+/// do, so it reads in the order it was written.
 #[test]
 fn a_file_going_up_holds_up_no_other_message() {
     use std::io::{Read, Write};
@@ -744,12 +780,16 @@ fn a_file_going_up_holds_up_no_other_message() {
     send(903, "2", false);
     is_going.recv_timeout(Duration::from_secs(10)).unwrap();
     send(904, "2", true);
-    for id in [902, 903, 904] {
+    for id in [903, 904] {
         let answer = host.recv_response(id, Duration::from_secs(10));
         assert!(matches!(answer, Some(Ok(_))), "{id}: {answer:?}");
     }
+    let early = host.recv_response(902, Duration::from_millis(200));
+    assert!(early.is_none(), "{early:?}");
     release.send(()).unwrap();
-    let answer = host.recv_response(901, Duration::from_secs(10));
-    assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
+    for id in [901, 902] {
+        let answer = host.recv_response(id, Duration::from_secs(10));
+        assert!(matches!(answer, Some(Ok(_))), "{id}: {answer:?}");
+    }
     sense.stop();
 }

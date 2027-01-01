@@ -5,6 +5,7 @@
 //! promises and the relevant past episodes on its own user message while `system` stays
 //! byte-identical.
 
+use crate::patience::{PATIENCE as WAIT, until as wait_for};
 use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask, lifecycle_open};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -37,10 +38,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const WAIT: Duration = Duration::from_secs(20);
 /// How long a parked turn waits to be let go: longer than the test's own waits, each up to
 /// `WAIT`, add up to. It only ends a test that failed before letting its turn go.
-const PARKED: Duration = Duration::from_secs(300);
+const PARKED: Duration = Duration::from_secs(900);
 /// 2026-12-10T09:00:00Z.
 const NOW: u64 = 1_796_893_200_000;
 const SAM_PHONE: &str = "+15550100001";
@@ -224,14 +224,6 @@ fn events(daemon: &Daemon, component: &str, name: &str) -> Vec<TelemetryEvent> {
 
 fn engine_saw(daemon: &Daemon, name: &str) -> bool {
     !events(daemon, "engine", name).is_empty()
-}
-
-fn wait_for(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 /// The plugin's side: every message the host delivered, as `(conversation_id, text)`.

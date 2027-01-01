@@ -179,16 +179,30 @@ pub(crate) fn interrupted_sends(
 
 /// What turn `key` delivered with `send_message`, read from the saved history (a turn that
 /// failed keeps every step it finished).
-pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
+pub(crate) fn delivered(history: &[Message], key: &str) -> Vec<Delivered> {
+    let sent = delivered_by(history, |turn| turn == key);
+    sent.into_iter().map(|(_, d)| d).collect()
+}
+
+/// What every try at the message `message` delivered with `send_message`, whichever build ran it,
+/// each with the key of the turn that sent it.
+pub(crate) fn delivered_about(history: &[Message], message: &str) -> Vec<(String, Delivered)> {
+    delivered_by(history, |turn| ouro_arc::answers(turn) == message)
+}
+
+fn delivered_by(mut history: &[Message], ours: impl Fn(&str) -> bool) -> Vec<(String, Delivered)> {
     let mut sent = Vec::new();
-    while let Some(start) = history.iter().position(|m| turn_key(m) == Some(key)) {
+    let next = |m: &Message| turn_key(m).filter(|key| ours(key)).map(str::to_string);
+    while let Some((start, key)) =
+        (history.iter().enumerate()).find_map(|(i, m)| Some((i, next(m)?)))
+    {
         let this = &history[start..];
         let end = this
             .iter()
             .skip(1)
             .position(|m| turn_key(m).is_some())
             .map_or(this.len(), |i| i + 1);
-        sent.extend(deliveries(&this[..end]));
+        sent.extend((deliveries(&this[..end]).into_iter()).map(|d| (key.clone(), d)));
         history = &this[end..];
     }
     sent
@@ -335,7 +349,7 @@ pub(crate) fn find(
     let mut added = None;
     let last = history[..end].iter().rposition(|m| !m.proactive_outbound);
     if let Some(at) = last.filter(|at| *at > latest && history[*at].has_tool_use()) {
-        let calls = history[at].tool_uses();
+        let calls = history[at].tool_uses_in_execution_order();
         let waiting = store.list_approvals(None)?.into_iter().find(|cp| {
             cp.session_id == req.session && calls.iter().any(|(id, ..)| *id == cp.tool_call.id)
         });

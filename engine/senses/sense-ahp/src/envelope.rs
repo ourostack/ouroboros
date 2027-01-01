@@ -6,6 +6,7 @@ use base64::Engine as _;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use ouro_sense_sdk::media::{extension_for_mime, sniff_mime};
 use ouro_sense_sdk::{AttachmentRef, ContentBlock, InboundParams};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -246,7 +247,7 @@ pub fn inbound_for(
 }
 
 /// A message's attachments once staged.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Attachments {
     /// The staged files, in the message's order, as the host receives them.
     pub refs: Vec<AttachmentRef>,
@@ -258,7 +259,7 @@ pub struct Attachments {
 }
 
 /// An attachment that was not forwarded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skipped {
     /// Its label, or its type when it has none.
     pub label: String,

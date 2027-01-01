@@ -290,6 +290,7 @@ impl RestartBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patience::until as eventually;
 
     /// `script` run by the platform's shell.
     fn shell(script: &str) -> (String, Vec<String>) {
@@ -297,14 +298,6 @@ mod tests {
             ("cmd".into(), vec!["/C".into(), script.into()])
         } else {
             ("sh".into(), vec!["-c".into(), script.into()])
-        }
-    }
-
-    fn eventually(what: &str, check: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !check() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

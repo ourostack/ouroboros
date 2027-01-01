@@ -19,7 +19,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const CALL_TOKEN_TTL_MS: u64 = 120_000;
-const STREAM_FAILURE_LINE: &str = "Sorry, I couldn't connect this call. Please try again.";
+/// What Twilio tells someone whose call the sense can't hold, before the line ends.
+pub(crate) const CANT_TALK_LINE: &str = "Sorry, I can't talk right now. Please call again later.";
 
 /// Starts the name of a mark whose reply ended before all of it was said.
 pub(crate) const CUT_SHORT: &str = "cut:";
@@ -102,7 +103,7 @@ pub(crate) fn escape_xml(s: &str) -> String {
 pub fn stream_failure_twiml() -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Say>{}</Say><Hangup/></Response>",
-        escape_xml(STREAM_FAILURE_LINE)
+        escape_xml(CANT_TALK_LINE)
     )
 }
 

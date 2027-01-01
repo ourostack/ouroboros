@@ -67,7 +67,9 @@ const DEFAULT_MAX_RUNS_PER_TICK: usize = 8;
 /// How long after the host took up a person's turn new background turns still wait for it to get
 /// ready. Turns on one very busy Mac took 38 s at the median and 101 s at most, 30 December 2026.
 const PERSON_FIRST_MS: u64 = 2 * 60 * 1000;
-/// A background turn this late starts all the same, so a day full of chats never stops them.
+/// Once background turns have been held back this long they start all the same, so a day full of
+/// chats never stops them. A reminder this late has no time left to keep. The five minutes are from
+/// 62624ec21f; ourostack/ouroboros#5891 made them count from the first wait, not from when it was due.
 const LATE_ENOUGH_MS: u64 = 5 * 60 * 1000;
 const MAX_SUMMARY_CHARS: usize = 1_000;
 /// Runs a reminder with a delivery target gets before it is reported as undelivered.
@@ -394,21 +396,28 @@ pub(crate) fn check_habits(
         .and_then(|s| s["running_habits"].as_array())
         .unwrap_or(&empty);
     let process_waits = live.and_then(|s| s["habit_process_waits"].as_array());
-    let after_person = match live.and_then(|s| s.get("habits_after_person")) {
-        Some(ids) => ids.clone(),
-        None => json!(
-            *daemon
-                .habits_after_person
-                .lock()
+    // Since when a habit was held back for a person. A clock set back can leave that in the future.
+    let held_since = |id: &str| {
+        let since = match live {
+            None => (daemon.habits_after_person.lock())
                 .unwrap_or_else(PoisonError::into_inner)
-        ),
+                .get(id)
+                .copied(),
+            // An older daemon says only which it holds back, so they count from when they were due.
+            Some(s) if s.get("habits_held_since_ms").is_none() => s["habits_after_person"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|held| held == id))
+                .then_some(0),
+            Some(s) => s["habits_held_since_ms"][id].as_u64(),
+        };
+        since.filter(|at| *at <= now_ms)
     };
     // One held back for a person's turn is on time until it would start all the same.
     let among_copies = live
         .and_then(|s| s["habit_copies_take_ms"].as_u64())
         .unwrap_or_else(|| daemon.copies().map_or(0, |c| c.habits_take_ms()));
     let allowed_ms = |id: &str| {
-        let held = (after_person.as_array()).is_some_and(|ids| ids.iter().any(|held| held == id));
+        let held = held_since(id).is_some();
         // The copies agree between two looks of the scheduler.
         let copies = if among_copies > 0 {
             among_copies + interval
@@ -527,9 +536,10 @@ pub(crate) fn check_habits(
                 format!("in a turn with Family trust, change {place} to {instead}"),
             ));
         } else if active
-            && let Some(at) = due
-                .next_ms
-                .filter(|at| now_ms.saturating_sub(*at) > allowed_ms(&rec.id))
+            && let Some(at) = due.next_ms.filter(|at| {
+                let from = held_since(&rec.id).map_or(*at, |since| since.max(*at));
+                now_ms.saturating_sub(from) > allowed_ms(&rec.id)
+            })
             && !daemon.is_session_busy(&format!("habit:{}", rec.id))
             && !running_here
                 .iter()
@@ -806,8 +816,26 @@ fn build_habit_prompt(
     req
 }
 
-fn late_enough(due_ms: u64, now_ms: u64) -> bool {
-    now_ms.saturating_sub(due_ms) >= LATE_ENOUGH_MS
+/// The background turns held back for people, look after look, until one finds nobody waiting. It
+/// counts from the first of those looks, not from when a run was due: after an outage everything
+/// is late, and a person who writes then must still come first.
+#[derive(Clone, Copy)]
+struct Hold {
+    since_ms: u64,
+    looked_ms: u64,
+}
+
+impl Hold {
+    /// The hold as of a look at `now_ms`. After a sleep, a pause or a clock set back it starts anew.
+    fn look(before: Option<Self>, now_ms: u64) -> Self {
+        let goes_on = before.filter(|h| {
+            h.since_ms <= now_ms && now_ms.saturating_sub(h.looked_ms) < PERSON_FIRST_MS
+        });
+        Self {
+            since_ms: goes_on.map_or(now_ms, |h| h.since_ms),
+            looked_ms: now_ms,
+        }
+    }
 }
 
 /// The conversation a one-shot reminder must reach (`target_sense` and
@@ -1166,6 +1194,8 @@ pub struct BackgroundScheduler {
     swept_at_ms: AtomicU64,
     /// A due task let a person's turn get ready first, and is looked at again once that is over.
     held_back: AtomicBool,
+    /// How long the due tasks and the due habits have been held back for people.
+    holds: [Mutex<Option<Hold>>; 2],
     /// When this last saw to the update job, in ms; 0 before the first.
     update_job_at_ms: AtomicU64,
     /// The jobs that wait for a yes.
@@ -1204,6 +1234,7 @@ impl BackgroundScheduler {
             waiting: Default::default(),
             swept_at_ms: AtomicU64::new(0),
             held_back: AtomicBool::new(false),
+            holds: Default::default(),
             update_job_at_ms: AtomicU64::new(0),
             asks: Default::default(),
             github: crate::heart::notes::on_github,
@@ -1270,6 +1301,19 @@ impl BackgroundScheduler {
         self.went_on();
         let now_ms = self.daemon.clock().now_ms();
         self.start_auto_update(now_ms);
+        let mut recovery_errors = Vec::new();
+        if let Some(copies) = self.daemon.copies() {
+            let ready = !self.daemon.is_paused() && self.held_up(1, now_ms).is_none();
+            if let Err(error) = copies.take_in_watches(&self.daemon, ready) {
+                recovery_errors.push(error.to_string());
+            }
+        }
+        if !recovery_errors.is_empty() {
+            return TickReport {
+                errors: recovery_errors,
+                ..TickReport::default()
+            };
+        }
         let monitors = crate::heart::monitors::scan(&self.daemon, now_ms);
         self.went_on();
         let mut report = TickReport {
@@ -1339,20 +1383,43 @@ impl BackgroundScheduler {
         (self.daemon.sense_host()).is_some_and(|host| host.someone_waits(PERSON_FIRST_MS))
     }
 
-    /// The due tasks that let a person's turn get ready first. One that writes to someone keeps to
-    /// its time.
-    fn held_back(&self, tasks: &[ScheduledTask], now_ms: u64) -> Vec<String> {
-        if !self.person_first() {
-            return Vec::new();
-        }
+    /// Since when the due tasks or habits let people's turns get ready first, if they still do.
+    /// Ask only when some are due and their model can be asked: other time isn't waiting for people.
+    fn holds(&self, which: usize, now_ms: u64) -> Option<u64> {
+        let mut hold = (self.holds[which].lock()).unwrap_or_else(PoisonError::into_inner);
+        *hold = (self.person_first()).then(|| Hold::look(*hold, now_ms));
+        hold.map(|h| h.since_ms)
+            .filter(|since| now_ms - since < LATE_ENOUGH_MS)
+    }
+
+    /// None of the due tasks or habits waits for a person now, so the next that does starts anew.
+    fn holds_nothing(&self, which: usize) {
+        *(self.holds[which].lock()).unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// The due tasks that let a person's turn get ready first. A reminder that writes to someone
+    /// keeps to its time, unless that has passed. News of a job has no time to keep.
+    fn held_back(&self, arc: &ArcStore, tasks: &[ScheduledTask], now_ms: u64) -> Vec<String> {
+        let keeps_time = |t: &ScheduledTask, due: u64| {
+            reminder_target(t).is_some()
+                && now_ms.saturating_sub(due) < LATE_ENOUGH_MS
+                && !crate::heart::hand_off::is_of_one(&t.id)
+                && crate::heart::monitors::of(arc, &t.id).is_none()
+        };
         let held = tasks.iter().filter(|t| {
             t.enabled
                 && t.status == "active"
-                && reminder_target(t).is_none()
-                && (t.next_run_ms).is_some_and(|due| due <= now_ms && !late_enough(due, now_ms))
+                && (t.next_run_ms).is_some_and(|due| due <= now_ms && !keeps_time(t, due))
         });
         let held: Vec<String> = held.map(|t| t.id.clone()).collect();
-        if !held.is_empty() && !self.held_back.swap(true, Ordering::SeqCst) {
+        if held.is_empty() {
+            self.holds_nothing(TASKS);
+            return held;
+        }
+        if self.holds(TASKS, now_ms).is_none() {
+            return Vec::new();
+        }
+        if !self.held_back.swap(true, Ordering::SeqCst) {
             self.emit(
                 TelemetryEvent::new("scheduler", "person_first", Level::Debug, now_ms)
                     .attr("tasks", held.len() as u64),
@@ -1611,23 +1678,35 @@ impl BackgroundScheduler {
         let held_up = waiting.is_some();
         self.waits(TASKS, waiting);
         if held_up {
+            self.holds_nothing(TASKS);
             return;
         }
 
-        // A copied database also has what another machine's handed-off jobs go on by.
+        // A copied database also has another machine's watches, its handed-off jobs and what those
+        // go on by.
         let elsewhere = arc.elsewhere();
         let other_tasks: Vec<_> = tasks
             .iter()
             .filter(|t| elsewhere(t.machine_id.as_deref()))
             .cloned()
             .collect();
-        let kept_elsewhere = match hand_off::owned(arc, &other_tasks) {
+        let mut kept_elsewhere = match hand_off::owned(arc, &other_tasks) {
             Ok(ids) => ids,
             Err(e) => {
                 report.errors.push(e.to_string());
                 return;
             }
         };
+
+        let kept = other_tasks
+            .into_iter()
+            .filter(|t| hand_off::keeps_record(arc, &t.id));
+        kept_elsewhere.extend(kept.map(|t| t.id));
+        // Those never run here, so none of them waits for a person here either.
+        let tasks: Vec<_> = tasks
+            .into_iter()
+            .filter(|t| !kept_elsewhere.contains(&t.id))
+            .collect();
 
         // Every copy of the agent has its tasks: one of them runs each.
         let copies = self.daemon.copies();
@@ -1643,7 +1722,7 @@ impl BackgroundScheduler {
             }
             // Asked again before each run: the one before may have taken a while.
             let mut skipped_task_ids = seen_task_ids.clone();
-            let held = self.held_back(&tasks, now_ms);
+            let held = self.held_back(arc, &tasks, now_ms);
             skipped_task_ids.extend(kept_elsewhere.iter().cloned());
             let left = copies.map_or(Ok(Vec::new()), |c| {
                 c.take_in_tasks()?;
@@ -2366,19 +2445,18 @@ impl BackgroundScheduler {
                 let (id, claim) = (&claimed.task.id, &claimed.claim_token);
                 let held = waiting_on.is_some();
                 if let Some(job) = &job {
-                    let stopped = match (failed, waiting_on, outcome_str.as_str()) {
+                    let stopped = match (failed, &waiting_on, outcome_str.as_str()) {
                         (Some(why), ..) => Some(why),
-                        (_, Some(tool), _) => Some(format!(
-                            "it waits for approval to run `{tool}`; once that is decided, tell it to go on"
-                        )),
-                        (_, _, "completed") => None,
+                        (_, Some(_), _) | (_, _, "completed") => None,
                         (_, _, other) => Some(format!("its turn ended `{other}`")),
                     };
+                    let waits = stopped.is_none() && waiting_on.is_some();
                     let went = Went {
                         key: &key,
                         text: wrote.as_deref(),
                         stopped,
                         refused: outcome_str == "refused",
+                        waits,
                         again: again.is_some(),
                     };
                     report
@@ -2462,6 +2540,7 @@ impl BackgroundScheduler {
         let max_runs = self.config.max_runs_per_tick.max(1);
         let remaining = Arc::new(AtomicUsize::new(max_runs));
         let mut started_any = false;
+        let mut may_wait = false;
         let habit_records = match arc.list(KIND_HABITS) {
             Ok(list) => list,
             Err(e) => {
@@ -2492,13 +2571,6 @@ impl BackgroundScheduler {
                 held_back().remove(&rec.id);
                 continue;
             };
-            // A habit's first run doesn't wait.
-            let after_person =
-                due.last_ms.is_some() && !late_enough(due_ms, now_ms) && self.person_first();
-            if after_person {
-                held_back().insert(rec.id.clone());
-                continue;
-            }
             let Some(mut run) = HabitRun::reserve(&self.daemon, &rec.id) else {
                 continue;
             };
@@ -2513,6 +2585,14 @@ impl BackgroundScheduler {
                 held += 1;
                 waiting = Some(wait);
                 continue;
+            }
+            // A habit's first run doesn't wait.
+            if due.last_ms.is_some() {
+                may_wait = true;
+                if let Some(since) = self.holds(HABITS, now_ms) {
+                    held_back().insert(rec.id.clone(), since);
+                    continue;
+                }
             }
             let trust = match resolve_habit_trust(&rec.body) {
                 Ok(trust) => trust,
@@ -2603,6 +2683,9 @@ impl BackgroundScheduler {
             } else {
                 started_any |= self.run_habit(arc, &rec, &req, &remaining, report) > 0;
             }
+        }
+        if !may_wait {
+            self.holds_nothing(HABITS);
         }
         waiting
     }
@@ -2993,6 +3076,7 @@ impl HabitRunner for LiveHabitRunner {
             )),
             tools,
         ]));
+        let tools = version.discovery(tools);
         let lock = self.lock_for(&session);
         let Ok(_guard) = lock.try_lock() else {
             return Err(format!("habit `{habit_id}` is already running"));
@@ -3039,6 +3123,7 @@ impl HabitRunner for LiveHabitRunner {
         cfg.max_tokens = lane_cfg.max_tokens;
         cfg.effort = lane_cfg.effort;
         cfg.thinking = lane_cfg.thinking.clone();
+        cfg.never_stand_in.clone_from(&bundle.agent.never_stand_in);
 
         let budget = crate::context_budget(&model_name, cfg.max_tokens, &bundle.agent.context);
         let mut evidence = format!(
@@ -3167,7 +3252,15 @@ impl HabitRunner for LiveHabitRunner {
                 );
             }
         };
-        let handed_off = InTurn::begin(&self.store, &self.redactor, &session, &cancel, trust);
+        let handed_off = InTurn::begin(
+            &self.store,
+            &self.redactor,
+            &session,
+            &cancel,
+            trust,
+            None,
+            false,
+        );
         let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
         let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());
@@ -3190,10 +3283,7 @@ impl HabitRunner for LiveHabitRunner {
             observer,
         );
         own_jobs.end(&history);
-        handed_off.end(
-            &history,
-            outcome.as_ref().is_ok_and(crate::answered_or_waits),
-        );
+        handed_off.end(&history, outcome.as_ref(), self.clock.now_ms());
         let outcome = outcome.map_err(|e| e.to_string())?;
         let new_gen = persist_session_history_cas(
             &self.store,

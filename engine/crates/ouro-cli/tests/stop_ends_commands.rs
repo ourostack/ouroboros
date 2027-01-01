@@ -1,24 +1,14 @@
 //! A daemon that stops takes the foreground commands of its turns with it, so the turn that goes
 //! on in the next daemon never repeats what one left behind is still doing.
 
+use crate::patience::until_some as wait_for;
 use ouro_daemon::{ControlClient, read_descriptor};
 use serde_json::json;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
-
-fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
-    let give_up = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(found) = look() {
-            return found;
-        }
-        assert!(Instant::now() < give_up, "never: {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
+use std::time::Duration;
 
 #[cfg(unix)]
 fn signal(signal: &str, pid: &str) -> bool {

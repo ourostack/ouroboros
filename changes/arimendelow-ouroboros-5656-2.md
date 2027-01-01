@@ -1,0 +1,1 @@
+- Whoever rings while the agent's daemon is stopped or restarting no longer hears silence. If it isn't back within five seconds of the greeting and their answer, they hear "Sorry, I can't talk right now. Please call again later." and the line ends. Once it is back, also after an update, the agent is told that they rang and what they heard.

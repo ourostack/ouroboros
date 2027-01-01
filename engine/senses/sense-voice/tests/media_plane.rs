@@ -1316,7 +1316,7 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
         .into_string()
         .unwrap();
     assert!(
-        twiml.contains("<Say>Sorry, I couldn&apos;t connect this call"),
+        twiml.contains("<Say>Sorry, I can&apos;t talk right now"),
         "{twiml}"
     );
 
@@ -2090,6 +2090,93 @@ fn a_model_that_cannot_be_reached_ends_the_call_instead_of_leaving_dead_air() {
     sense.stop();
 }
 
+#[test]
+fn a_caller_the_host_cannot_be_told_of_hears_so_and_the_agent_learns_they_rang() {
+    let (_cloud, cloud_addr) = FakeCloud::start();
+    let audio = tempfile::tempdir().unwrap();
+    let start = || {
+        let telemetry = Arc::new(MemorySink::default());
+        let bridge =
+            TwilioRealtimeBridge::new(bridge_config(cloud_addr), Arc::clone(&telemetry) as _);
+        let folder = audio.path().to_path_buf();
+        let cfg = VoiceConfig::new("assistant", "127.0.0.1:0", BASE_URL, TWILIO_TOKEN, folder);
+        let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+        let doors = connector.share();
+        let sense = VoiceSense::start(
+            cfg,
+            "tok-voice",
+            Arc::new(connector),
+            Arc::new(bridge),
+            telemetry,
+        )
+        .unwrap();
+        assert!(sense.client().wait_connected(WAIT));
+        (sense, host, doors)
+    };
+    let (sense, host, doors) = start();
+    let listen = sense.local_addr().unwrap();
+    let hang_up = |refusals| {
+        MockHost::refuse_next(&doors, refusals);
+        host.drop_connection();
+        assert!(wait_until(WAIT, || !sense
+            .client()
+            .wait_connected(Duration::ZERO)));
+    };
+
+    // The host is back before anyone would give up: the call goes on.
+    hang_up(3);
+    let mut caller = dial_in(listen, "CA-BLIP");
+    assert_eq!(inbound_text(&host), "[call connected]");
+    assert!(!caller.closed_within(Duration::from_secs(6)));
+    caller.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    assert!(caller.closed());
+
+    // The host stays away: the line ends with a word of why.
+    hang_up(1000);
+    let mut caller = dial_in(listen, "CA-DOWN");
+    assert!(caller.closed_within(Duration::from_secs(10)));
+    let ended = [("CallSid", "CA-DOWN"), ("CallStatus", "in-progress")];
+    let twiml = webhook(listen, "/stream-ended", &ended);
+    assert!(
+        twiml.contains("<Say>Sorry, I can&apos;t talk right now. Please call again later.</Say>")
+            && twiml.contains("<Hangup/>"),
+        "{twiml}"
+    );
+
+    // Somebody hangs up before that. Nobody is waiting then, so the host is left to its back-off.
+    let unreached = audio.path().join("unreached");
+    let mut caller = dial_in(listen, "CA-GONE");
+    std::thread::sleep(Duration::from_millis(500));
+    caller.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    assert!(caller.closed());
+    assert!(unreached.join("CAGONE.json").exists());
+    std::thread::sleep(Duration::from_secs(2));
+    let tries = || sense.client().counters()["reconnects"];
+    let before = tries();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(tries() - before <= 3, "{}", tries() - before);
+
+    // An update starts the sense again along with the host, which then hears of both calls and
+    // how the first ended, once.
+    sense.stop();
+    let (sense, host, _doors) = start();
+    let told: Vec<String> = (0..3).map(|_| inbound_text(&host)).collect();
+    let rang = told.iter().filter(|text| *text == "[call connected]");
+    assert_eq!(rang.count(), 2, "{told:?}");
+    assert!(
+        told.iter()
+            .any(|t| t.contains("Sorry, I can't talk right now.") && t.contains("the line ended")),
+        "{told:?}"
+    );
+    let empty = || std::fs::read_dir(&unreached).unwrap().next().is_none();
+    assert!(wait_until(WAIT, empty));
+    sense.stop();
+    let (sense, host, _doors) = start();
+    let again = host.recv_method(method::INBOUND, Duration::from_millis(500));
+    assert!(again.is_none(), "{again:?}");
+    sense.stop();
+}
+
 /// An actuator whose `detach` says it was entered, then holds the stream's thread there until
 /// the test lets it go, so the test can look at the call mid-teardown.
 struct HeldDetach {
@@ -2281,6 +2368,69 @@ fn malformed_requests_get_a_plain_http_error() {
     assert!(send(b"NOT HTTP\r\n\r\n").starts_with("HTTP/1.1 400 Bad Request"));
     assert!(send(b"GET / HTTP/1.1\r\n").starts_with("HTTP/1.1 400 Bad Request"));
     assert!(send(b"GET /nowhere HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404 Not Found"));
+    sense.stop();
+}
+
+/// Sends all of `request`, then reads to the end of the reply. A connection that is reset instead
+/// of ended is an error.
+fn send_then_read(addr: SocketAddr, request: &[u8]) -> std::io::Result<String> {
+    let mut caller = TcpStream::connect(addr)?;
+    caller.set_read_timeout(Some(Duration::from_secs(30)))?;
+    caller.write_all(request)?;
+    let mut reply = String::new();
+    std::io::Read::read_to_string(&mut caller, &mut reply)?;
+    Ok(reply)
+}
+
+#[test]
+fn a_caller_refused_while_still_sending_reads_the_refusal_and_then_the_end() {
+    let (_host, sense, _audio) = start_sense(
+        Arc::new(UnconfiguredCallControl::default()),
+        Arc::new(MemorySink::default()),
+    );
+    let listen = sense.local_addr().unwrap();
+    let sent = "x".repeat(8 * 1024 * 1024);
+    for (head, status, why) in [
+        (
+            format!("Content-Length: {}\r\n\r\n", sent.len()),
+            "413 Payload Too Large",
+            "payload too large",
+        ),
+        (
+            "Content-Length: nope\r\n\r\n".into(),
+            "400 Bad Request",
+            "bad content-length",
+        ),
+        (
+            "X-Long: ".into(),
+            "431 Request Header Fields Too Large",
+            "request head too large",
+        ),
+        (
+            "Transfer-Encoding: chunked\r\n\r\n".into(),
+            "401 Unauthorized",
+            "unauthorized",
+        ),
+        (
+            "Upgrade: websocket\r\nSec-WebSocket-Key: k\r\n\r\n".into(),
+            "404 Not Found",
+            "not found",
+        ),
+    ] {
+        let method = if status.starts_with("404") {
+            "GET"
+        } else {
+            "POST"
+        };
+        let request = format!("{method} /incoming HTTP/1.1\r\n{head}{sent}");
+        let reply =
+            send_then_read(listen, request.as_bytes()).unwrap_or_else(|e| panic!("{status}: {e}"));
+        assert!(
+            reply.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+            "{reply}"
+        );
+        assert!(reply.ends_with(&format!("\r\n\r\n{why}")), "{reply}");
+    }
     sense.stop();
 }
 
@@ -4482,6 +4632,70 @@ fn a_call_that_ended_while_the_host_was_away_is_told_of_before_the_voice_stops()
     assert!(said[1].contains("Tell Sam I'm late."), "{said:?}");
 }
 
+/// The daemon is stopped while the voice may hold calls: a caller is greeted, then told, and the
+/// agent still gets each call from its start to its end, though an update stops the voice too.
+#[test]
+fn a_caller_the_voice_would_hold_is_told_when_the_host_is_away_and_the_call_is_kept_whole() {
+    let talks = |bridge: &mut BridgeConfig| bridge.talks = true;
+    let ((cloud, host, sense, audio), connector) = phone_line_and_connector(true, None, talks);
+    cloud.has_read(1);
+    let listen = sense.local_addr().unwrap();
+    MockHost::refuse_next(&connector, 1000);
+    host.drop_connection();
+    assert!(wait_until(WAIT, || !sense
+        .client()
+        .wait_connected(Duration::ZERO)));
+
+    let mut caller = dial_in(listen, "CA-DOWN");
+    hears_it_out(&mut caller, "open:CA-DOWN");
+    assert!(caller.closed_within(Duration::from_secs(10)));
+    // This one doesn't wait for that, and the voice stops before the host is back.
+    let mut caller = dial_in(listen, "CA-GONE");
+    hears_it_out(&mut caller, "open:CA-GONE");
+    caller.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    assert!(caller.closed());
+    // And this one is still on the line as it stops.
+    let mut caller = dial_in(listen, "CA-STAYS");
+    hears_it_out(&mut caller, "open:CA-STAYS");
+
+    let messages = |call: &str| -> Vec<Value> {
+        let file = std::fs::read(audio.path().join("unreached").join(call));
+        file.ok()
+            .and_then(|file| serde_json::from_slice(&file).ok())
+            .unwrap_or_default()
+    };
+    let stopping = std::thread::spawn(move || sense.stop());
+    assert!(wait_until(WAIT, || messages("CASTAYS.json").len() == 2));
+    caller.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    assert!(caller.closed());
+    stopping.join().unwrap();
+
+    let kept = |call: &str| {
+        let messages = messages(call);
+        let keys = messages.iter().map(|m| m["idempotency_key"].as_str());
+        keys.map(|key| key.unwrap().to_string()).collect::<Vec<_>>()
+    };
+    // Nobody hung up on the agent here, and it isn't told so.
+    let over = messages("CADOWN.json").pop().unwrap().to_string();
+    assert!(over.contains("you couldn't be reached"), "{over}");
+    assert_eq!(
+        kept("CASTAYS.json"),
+        ["voice:connected:CA-STAYS", "voice:over:CA-STAYS"]
+    );
+    assert_eq!(
+        kept("CADOWN.json"),
+        [
+            "voice:connected:CA-DOWN",
+            "voice:unreached:CA-DOWN",
+            "voice:over:CA-DOWN"
+        ]
+    );
+    assert_eq!(
+        kept("CAGONE.json"),
+        ["voice:connected:CA-GONE", "voice:over:CA-GONE"]
+    );
+}
+
 #[test]
 fn what_cannot_be_said_on_a_call_is_kept_from_the_model() {
     let (cloud, host, sense, _audio) = a_line_that_talks();
@@ -4723,7 +4937,6 @@ fn a_call_until_a_signal() {
     });
     cloud.they_say("late", "Tell Sam I'm late.");
     std::thread::sleep(Duration::from_millis(200));
-    println!("the call is on");
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let (id, message) = next_message(&host);
@@ -4736,7 +4949,8 @@ fn a_call_until_a_signal() {
             std::thread::sleep(4 * WAIT);
             ouro_sense_sdk::SenseHandler::shutdown(&*shutdown, "test");
         });
-        sense.run();
+        // Before it listens, the signal would end it with nothing said.
+        sense.run_and_say(|| println!("the call is on"));
     });
     drop(caller);
 }

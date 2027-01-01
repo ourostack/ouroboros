@@ -363,7 +363,10 @@ def at_it(before=None):
     """The runs that build releases ahead, or wait for their Macs, asked for before this one."""
     runs = api(f"actions/workflows/{MACS}/runs?event=workflow_dispatch&branch=main&per_page=30")["workflow_runs"]
     young = time.time() - STAYS * 60
-    there = [r["id"] for r in runs if r["status"] != "completed" and (not before or r["id"] < before) and calendar.timegm(time.strptime(r["run_started_at"], "%Y-%m-%dT%H:%M:%SZ")) > young]
+    there = [r for r in runs if r["status"] != "completed" and (not before or r["id"] < before) and calendar.timegm(time.strptime(r["run_started_at"], "%Y-%m-%dT%H:%M:%SZ")) > young]
+    # One asked for before the way to build changed leaves as soon as its Mac comes: `round_`.
+    queue.fetch("+refs/heads/main:refs/remotes/origin/main", *{r["head_sha"] for r in there})
+    there = [r["id"] for r in there if same_way(r["head_sha"], "refs/remotes/origin/main")]
     # Each run has a Mac for each target. One whose other Mac is through already doesn't do.
     return [run for run in there if all(j["status"] != "completed" for j in numbers.jobs(run) if j["name"].startswith("releases ahead"))]
 

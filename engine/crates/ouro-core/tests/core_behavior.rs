@@ -924,7 +924,7 @@ fn own_trust_gate_names_the_effective_trust_without_calling_a_friend_a_guest() {
     let mut ctx = parent_ctx();
     for trust in [Trust::Stranger, Trust::Acquaintance, Trust::Friend] {
         ctx.trust = trust;
-        let error = ctx.needs_own("recall_memory").unwrap_err();
+        let error = ctx.needs_own("look_up").unwrap_err();
         assert!(error.contains("needs Own or Family trust"), "{error}");
         assert!(
             error.contains(&format!("this turn has {trust:?} trust")),
@@ -934,7 +934,7 @@ fn own_trust_gate_names_the_effective_trust_without_calling_a_friend_a_guest() {
     }
     for trust in [Trust::Own, Trust::Family] {
         ctx.trust = trust;
-        assert!(ctx.needs_own("recall_memory").is_ok());
+        assert!(ctx.needs_own("look_up").is_ok());
     }
 }
 

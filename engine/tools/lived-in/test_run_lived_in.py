@@ -132,6 +132,18 @@ class BlueBubblesMockTests(unittest.TestCase):
         for invalid in ({"where": []}, {"limit": 0}, {"with": []}):
             self.assertEqual(post_json(url, {**query, **invalid})[0], 400)
 
+    def test_the_message_list_can_be_read_and_is_empty_until_a_scenario_keeps_one(self) -> None:
+        bb = self.start()
+        url = f"{bb.url}/api/v1/message/query?password=pw-123"
+        ask = {"limit": 1, "where": [{"statement": "message.ROWID >= :row", "args": {"row": 0}}]}
+        empty = {"count": 0, "total": 0, "offset": 0, "limit": 1}
+        status, page = post_json(url, ask)
+        self.assertEqual((status, page["data"], page["metadata"]), (200, [], empty))
+        bb.history = [{"guid": "late"}]
+        self.assertEqual(post_json(url, ask)[1]["data"], [{"guid": "late", "originalROWID": 1}])
+        between = {"limit": 200, "where": [{"statement": "message.ROWID >= :row AND message.ROWID <= :end", "args": {"row": 2, "end": 9}}]}
+        self.assertEqual(post_json(url, between)[1]["data"], [])
+
     def test_a_successful_edit_changes_what_the_recipient_sees(self) -> None:
         bb = self.start()
         guid = self.send(bb, "Here is the plan (")
@@ -836,6 +848,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(["af,ae"]), ["AE", "AF"])
         self.assertIs(li.SCENARIOS["AE"], li.scenario_ae)
         self.assertIs(li.SCENARIOS["AF"], li.scenario_af)
+        self.assertIs(li.SCENARIOS["AH"], li.scenario_ah)
         with self.assertRaises(ValueError):
             li.parse_scenarios(["Q"])
 
@@ -1150,6 +1163,11 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(env["LANG"], "C")
         for gone in ("HTTPS_PROXY", "http_proxy", "OURO_AGENT", "GITHUB_TOKEN", "XDG_CONFIG_HOME"):
             self.assertNotIn(gone, env)
+
+    def test_the_world_says_it_goes_without_the_job_a_build_mac_hasnt_got(self) -> None:
+        with mock.patch.dict(os.environ, HOUSESITTER_CONFIG="/this/macs/own"), li.World("K", li.Context(Path("."))) as world:
+            said = json.loads(Path(world.env["HOUSESITTER_CONFIG"]).read_text())
+        self.assertEqual(said, {"fleet": {"kind": "work"}})
 
     def test_the_world_has_a_photo_pair_without_downloading_it(self) -> None:
         with li.World("R", li.Context(Path("."))) as world:

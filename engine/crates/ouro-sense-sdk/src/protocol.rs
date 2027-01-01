@@ -125,6 +125,21 @@ impl RpcError {
                 .as_ref()
                 .is_some_and(|data| data["reason"] == "call_ended")
     }
+
+    /// Said instead of starting a send so late that the host would call it failed while it goes.
+    pub fn too_late() -> Self {
+        let mut e = Self::new(
+            code::RETRYABLE,
+            "it waited too long behind an earlier message to this chat, so it wasn't sent",
+        );
+        e.data = Some(serde_json::json!({"nothing_sent": true, "too_late": true}));
+        e
+    }
+
+    /// Whether this is [`Self::too_late`]: the sense never began the send, so it has no record of it.
+    pub fn is_too_late(&self) -> bool {
+        self.data.as_ref().is_some_and(|d| d["too_late"] == true)
+    }
 }
 
 impl std::fmt::Display for RpcError {
@@ -357,11 +372,18 @@ pub struct HealthReport {
     /// The git commit the sense binary was built from; empty from a sense built before this.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub commit: String,
+    /// Which source it was built from (`ouro_core::build::code`); empty when that isn't known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
 }
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
+
+/// Set beside [`HostMeta`] on what starts a send: a send whose turn in its chat's line comes later
+/// than this many ms after it arrived is refused, not started.
+pub const START_WITHIN: &str = "start_within_ms";
 
 /// Replay protection carried by every host-to-plugin frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -509,6 +531,20 @@ pub struct OutboundParams {
     pub composed_ui: Option<ComposedUi>,
     #[serde(default)]
     pub attachments: Vec<AttachmentRef>,
+}
+
+impl OutboundParams {
+    /// Whether a pause holds this. A paused agent still answers whoever writes to it, so its
+    /// turns' answers, notices and streamed text go out. What it starts itself waits for the
+    /// resume (word to its owner of another chat's failure too, `owner-notice:`), and so does its
+    /// answer to messages owed from before (`owed:`), which nobody is
+    /// waiting at the keyboard for.
+    pub fn waits_for_resume(&self) -> bool {
+        !["out:", "notice:", "stream:"]
+            .iter()
+            .filter_map(|kind| self.idempotency_key.strip_prefix(kind))
+            .any(|turn| !turn.starts_with("owed:"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -149,6 +149,7 @@ impl AssembledPrompt {
             thinking: None,
             effort: None,
             fallback: None,
+            never_stand_in: Vec::new(),
             silent_chat: None,
             ends_turn: Default::default(),
             beside_another: false,
@@ -341,16 +342,17 @@ fn assemble_with(input: &PromptInput<'_>, placement: VolatilePlacement) -> Assem
 
     let mut tools = input.tools.clone();
     sort_tool_descriptors(&mut tools);
-    let catalog = serde_json::to_string(&tools).unwrap_or_default();
+    let visible = &tools[..tools.partition_point(|tool| !tool.defer_loading)];
+    let catalog = serde_json::to_string(visible).unwrap_or_default();
     let digest: String = Sha256::digest(catalog.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
     let tool_bp = ToolCatalogBreakpoint {
-        tool_count: tools.len(),
-        last_tool: tools.last().map(|t| t.name.clone()),
+        tool_count: visible.len(),
+        last_tool: visible.last().map(|t| t.name.clone()),
         digest,
-        cache_control: (!tools.is_empty()).then(CacheControl::ephemeral),
+        cache_control: (!visible.is_empty()).then(CacheControl::ephemeral),
     };
 
     let conversation = apply_conversation_cache_checkpoint(&mut messages, input.volatile_suffix);
@@ -362,7 +364,8 @@ fn assemble_with(input: &PromptInput<'_>, placement: VolatilePlacement) -> Assem
             .collect::<Vec<_>>()
             .join("\n"),
     )]);
-    let tool_tokens = catalog.len().div_ceil(4);
+    let tool_tokens =
+        catalog.len().div_ceil(4) + crate::context::replayed_schema_tokens(&messages, &tools);
     let used = system_tokens + tool_tokens + estimate_tokens(&messages);
 
     AssembledPrompt {

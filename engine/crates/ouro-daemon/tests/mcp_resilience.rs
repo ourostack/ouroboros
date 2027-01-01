@@ -3,6 +3,7 @@
 //! `mock_mcp_server`) that fails in the way its `MOCK_MODE` says, and logs every start and
 //! every tool call to its `MOCK_DIR`, so the tests can count processes and side effects.
 
+use crate::patience::until as eventually;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::MemorySink;
 use ouro_core::{
@@ -305,14 +306,6 @@ fn server(mcp: &McpClientTools, name: &str) -> Value {
 
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
-}
-
-fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !check() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 /// The process was reaped: it is gone, not a zombie waiting for its parent.

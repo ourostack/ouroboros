@@ -86,7 +86,7 @@ pub(crate) fn leave(root: &Path, error: &AxErrorShape) {
             Ok(())
         });
     if let Err(e) = kept {
-        eprintln!("cannot keep why the daemon did not start: {e}");
+        crate::printing::say_err!("cannot keep why the daemon did not start: {e}");
     }
 }
 

@@ -2,7 +2,7 @@
 
 #[cfg(unix)]
 mod ends_on_panic;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod keychain;
 mod mail;
 mod mail_health;

@@ -2,6 +2,7 @@
 //! opens: its turns wait, status says what for, and each is answered once the store opens. A turn
 //! whose provider refuses the credential waits the same way, for one that works.
 
+use crate::patience::{PATIENCE, until_some as until};
 use ouro_arc::{ArcStore, InboundEvent, ScheduledTask, TurnStatus};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::redact::SecretRedactor;
@@ -20,8 +21,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Longer than any check here should take; a wait this long means the test is broken.
-const PATIENCE: Duration = Duration::from_secs(60);
 const MESSAGE: &str = "mcp-v1:desk:1";
 const REMINDER: &str = "scheduled:rem-1:1000";
 
@@ -99,17 +98,6 @@ fn provider() -> (String, Arc<Mutex<Vec<String>>>) {
         }
     });
     (url, asked)
-}
-
-fn until<T>(what: &str, look: impl Fn() -> Option<T>) -> T {
-    let give_up = Instant::now() + PATIENCE;
-    loop {
-        if let Some(found) = look() {
-            return found;
-        }
-        assert!(Instant::now() < give_up, "never: {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 struct World {

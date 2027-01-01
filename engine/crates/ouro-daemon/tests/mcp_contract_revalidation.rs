@@ -55,6 +55,9 @@ const FLOAT_ARRAY_BOUNDS: &str = "float_array_bounds";
 const DESTRUCTIVE: &str = "destructive";
 /// Every process adds tools whose `_meta` keeps some or all of their calls to Family trust.
 const NEEDS_FAMILY: &str = "needs_family";
+/// Every process asks whose turn calls `do_thing`, and logs what it hears.
+const WANTS_TURN: &str = "wants_turn";
+const UNRESTRICTED_TWIN: &str = "unrestricted_twin";
 /// Inert browser-named tools, with no executable input or browser implementation.
 const BROWSER: &str = "browser";
 const BROWSER_META: &str = "browser_meta";
@@ -133,7 +136,124 @@ fn v1_tools() -> Vec<Value> {
 /// Version 2's tools: version 1's, changed as `change` says.
 fn v2_tools(change: &str) -> Vec<Value> {
     let mut tools = v1_tools();
+    if matches!(change, NEEDS_FAMILY | UNRESTRICTED_TWIN) {
+        let by_id =
+            json!({"type":"object","required":["id"],"properties":{"id":{"type":"string"}}});
+        let lookup = |keys: &[&str]| {
+            json!({
+                "type":"object",
+                "properties":{"id":{"type":"string"},"email":{"type":"string"},"alias":{"type":"string"}},
+                "anyOf":keys.iter().map(|key| json!({"required":[key]})).collect::<Vec<_>>()
+            })
+        };
+        let split = |required: bool, ty: Value| {
+            let need = if required { json!(["id"]) } else { json!([]) };
+            json!({"allOf":[
+                {"anyOf":[{"required":need}]},
+                {"anyOf":[{"properties":{"id":{"type":ty}}}]}
+            ]})
+        };
+        let nested = |required: bool, ty: Value| {
+            let mut by_id =
+                json!({"properties":{"id":{"type":"string"}},"additionalProperties":false});
+            if required {
+                by_id["required"] = json!(["id"]);
+            }
+            json!({
+                "$defs":{"by_id":by_id},
+                "oneOf":[
+                    {"$ref":"#/$defs/by_id"},
+                    {"allOf":[{"properties":{"id":{"type":ty}},"additionalProperties":false}]}
+                ]
+            })
+        };
+        for (name, schema) in [
+            ("restricted", nested(false, json!("integer"))),
+            ("omission", nested(true, json!("integer"))),
+            ("nullvalue", nested(false, json!(["integer", "null"]))),
+            (
+                "closed",
+                json!({"oneOf":[
+                    {"properties":{"id":{"type":"string"}},"additionalProperties":false},
+                    {"properties":{"id":{"type":"integer"}},"additionalProperties":false}
+                ]}),
+            ),
+            (
+                "omittable",
+                json!({"oneOf":[
+                    {"required":["id"],"properties":{"id":{"type":"string"}},"additionalProperties":false},
+                    {"properties":{"id":{"type":"integer"}},"additionalProperties":false}
+                ]}),
+            ),
+            (
+                "nullok",
+                json!({"oneOf":[
+                    {"properties":{"id":{"type":"string"}},"additionalProperties":false},
+                    {"properties":{"id":{"type":["integer","null"]}},"additionalProperties":false}
+                ]}),
+            ),
+            (
+                "exclusive",
+                json!({"oneOf":[
+                    {"properties":{"id":{"type":"string"}}},
+                    {"properties":{"id":{"type":"integer"}}}
+                ]}),
+            ),
+            (
+                "optional",
+                json!({"oneOf":[
+                    {"required":["id"],"properties":{"id":{"type":"string"}}},
+                    {"properties":{"id":{"type":"integer"}}}
+                ]}),
+            ),
+            (
+                "nullable",
+                json!({"oneOf":[
+                    {"properties":{"id":{"type":"string"}}},
+                    {"properties":{"id":{"type":["integer","null"]}}}
+                ]}),
+            ),
+            ("itineraries", split(true, json!("string"))),
+            ("passes", split(false, json!("string"))),
+            ("vouchers", split(true, json!(["string", "null"]))),
+            ("lookup", lookup(&["id", "email"])),
+            ("directory", lookup(&["id", "email", "alias"])),
+            ("tickets", by_id.clone()),
+            (
+                "bookings",
+                json!({"properties":{"id":{"type":"string"}},"allOf":[{"required":["id"]}]}),
+            ),
+            (
+                "rentals",
+                json!({"$defs":{"args":by_id},"$ref":"#/$defs/args"}),
+            ),
+            (
+                "receipts",
+                json!({"allOf":[{"required":["id"]},{"properties":{"id":{"type":["string","null"]}}}]}),
+            ),
+            (
+                "invoices",
+                json!({"$defs":{"args":{"properties":{"id":{"type":"string"}}}},"$ref":"#/$defs/args"}),
+            ),
+        ] {
+            let mut tool = json!({
+                "name":name,
+                "inputSchema":schema,
+                "annotations":{"readOnlyHint":true}
+            });
+            if change == NEEDS_FAMILY {
+                let restricted = if matches!(name, "lookup" | "directory") {
+                    json!(["id", "email"])
+                } else {
+                    json!(["id"])
+                };
+                tool["_meta"] = json!({"ouro.bot/needs-family":restricted});
+            }
+            tools.push(tool);
+        }
+    }
     match change {
+        UNRESTRICTED_TWIN => {}
         BROWSER | BROWSER_META => {
             tools.push(json!({
                 "name": "browser_navigate",
@@ -154,6 +274,9 @@ fn v2_tools(change: &str) -> Vec<Value> {
             tools.push(restricted);
         }
         NEEDS_FAMILY => {
+            tools[0]["_meta"] = json!({"ouro.bot/needs-family": true});
+            tools[1]["_meta"] = json!({"ouro.bot/needs-family": ["mode"]});
+            tools[2]["_meta"] = json!({"ouro.bot/needs-family": false});
             for (name, needs) in [
                 ("set_trust", json!(true)),
                 ("onboard", json!(["trustLevel"])),
@@ -171,6 +294,7 @@ fn v2_tools(change: &str) -> Vec<Value> {
                 tools.push(json!({"name": name, "inputSchema": {"type": "object"}}));
             }
         }
+        WANTS_TURN => tools[2]["_meta"] = json!({"ouro.bot/wants-turn": true}),
         REMOVED => tools.retain(|t| t["name"] != "read_item"),
         NOT_REPEATABLE => {
             tools[2]["annotations"] = json!({"idempotentHint": false, "destructiveHint": true});
@@ -306,9 +430,15 @@ fn mock_versioned_server() {
     let change = std::env::var("MOCK_V2").unwrap();
     let start = record_start(&dir);
     let version = if start == 1 { 1 } else { 2 };
-    let tools = if version == 1
-        && ![NEEDS_FAMILY, BROWSER, BROWSER_META, TWINS].contains(&change.as_str())
-    {
+    let from_the_start = [
+        NEEDS_FAMILY,
+        WANTS_TURN,
+        UNRESTRICTED_TWIN,
+        BROWSER,
+        BROWSER_META,
+        TWINS,
+    ];
+    let tools = if version == 1 && !from_the_start.contains(&change.as_str()) {
         v1_tools()
     } else {
         v2_tools(&change)
@@ -335,6 +465,8 @@ fn mock_versioned_server() {
                 let tool = message["params"]["name"].as_str().unwrap_or_default();
                 let args = &message["params"]["arguments"];
                 append_line(&dir.join("calls.log"), &format!("{start} {tool} {args}"));
+                let turn = &message["params"]["_meta"]["bot.ouroboros/turn"];
+                append_line(&dir.join("turns.log"), &format!("{start} {tool} {turn}"));
                 if stop == DIE_MID_CALL && start == 1 {
                     std::process::exit(1);
                 }
@@ -459,7 +591,7 @@ fn call(mcp: &McpClientTools, tool: &str, input: Value, approved: bool) -> ToolO
 
 fn call_as(
     trust: Trust,
-    mcp: &McpClientTools,
+    mcp: &dyn ToolExecutor,
     tool: &str,
     input: Value,
     approved: bool,
@@ -1295,6 +1427,155 @@ fn a_standing_grant_runs_the_call_once_the_policy_knows_it_needs_approval() {
     );
 }
 
+/// Whether `find_tools` lists `name`: under a line that starts with its server.
+fn lists(listing: &str, name: &str) -> bool {
+    let (server, tool) = name
+        .strip_prefix("mcp__")
+        .unwrap()
+        .split_once("__")
+        .unwrap();
+    listing.lines().any(|line| {
+        line.split_once(": ").is_some_and(|(servers, tools)| {
+            servers.split(", ").any(|s| s == server) && tools.split(", ").any(|t| t == tool)
+        })
+    })
+}
+
+#[test]
+fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
+    let restricted = tempfile::tempdir().unwrap();
+    let ordinary = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        restricted.path(),
+        vec![
+            mock_entry("a", restricted.path(), "", NEEDS_FAMILY, false),
+            mock_entry("b", ordinary.path(), "", UNRESTRICTED_TWIN, false),
+        ],
+    );
+    let catalog = ouro_hands::toolset::Hidden::new(Arc::new(mcp), None);
+    let find = |trust, input| {
+        let out = call_as(trust, &catalog, "find_tools", input, false);
+        assert!(!out.is_error, "{}", out.content);
+        let reply: Value = serde_json::from_str(&out.content).unwrap();
+        let names = reply["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let references = out
+            .media
+            .iter()
+            .filter_map(|part| match part {
+                ouro_core::ContentBlock::ToolReference { tool_name } => Some(tool_name.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(references, names);
+        names
+    };
+    let both = ["mcp__a__ping", "mcp__b__ping"];
+    let tools = ouro_core::offered_tools(&catalog, Trust::Own);
+    let listing = &tools
+        .iter()
+        .find(|t| t.name == "find_tools")
+        .unwrap()
+        .description;
+    assert!(!lists(listing, both[0]) && lists(listing, both[1]));
+    let usable = find(Trust::Own, json!({"need":"ping"}));
+    assert_eq!(usable, [both[1]]);
+    assert!(!call_as(Trust::Own, &catalog, &usable[0], json!({}), false).is_error);
+    assert!(calls(restricted.path()).is_empty());
+    assert_eq!(calls(ordinary.path()), ["1 ping {}"]);
+    assert_eq!(find(Trust::Own, json!({"names":both})), [both[1]]);
+    assert_eq!(find(Trust::Family, json!({"names":both})), both);
+    assert_eq!(find(Trust::Family, json!({"need":"ping"})), both);
+    let family_tools = ouro_core::offered_tools(&catalog, Trust::Family);
+    let family_listing = &family_tools
+        .iter()
+        .find(|t| t.name == "find_tools")
+        .unwrap()
+        .description;
+    for name in [
+        "tickets",
+        "bookings",
+        "rentals",
+        "lookup",
+        "itineraries",
+        "exclusive",
+        "closed",
+        "restricted",
+    ] {
+        let names = ["a", "b"].map(|server| format!("mcp__{server}__{name}"));
+        let [a, b] = &names;
+        assert!(!lists(listing, a) && lists(listing, b));
+        assert!(lists(family_listing, a) && lists(family_listing, b));
+        for query in [json!({"need":name}), json!({"names":names})] {
+            assert_eq!(find(Trust::Own, query.clone()), [b.as_str()]);
+            assert_eq!(find(Trust::Family, query), names);
+        }
+        let args = json!({"id":"sample"});
+        assert!(call_as(Trust::Own, &catalog, a, json!({}), false).is_error);
+        assert!(call_as(Trust::Own, &catalog, a, json!({"id":null}), false).is_error);
+        assert!(call_as(Trust::Own, &catalog, a, args.clone(), false).is_error);
+        assert!(!call_as(Trust::Own, &catalog, b, args.clone(), false).is_error);
+        assert!(!call_as(Trust::Family, &catalog, a, args, false).is_error);
+    }
+    let email = json!({"email":"sample@example.test"});
+    let unavailable = call_as(
+        Trust::Own,
+        &catalog,
+        "find_tools",
+        json!({"names":["mcp__a__lookup"]}),
+        false,
+    );
+    assert!(unavailable.is_error && unavailable.media.is_empty());
+    assert!(call_as(Trust::Own, &catalog, "mcp__a__lookup", email.clone(), false).is_error);
+    assert!(!call_as(Trust::Own, &catalog, "mcp__b__lookup", email.clone(), false).is_error);
+    assert!(!call_as(Trust::Family, &catalog, "mcp__a__lookup", email, false).is_error);
+    let directory = ["mcp__a__directory", "mcp__b__directory"];
+    assert!(directory.iter().all(|name| lists(listing, name)));
+    assert_eq!(find(Trust::Own, json!({"need":"directory"})), directory);
+    assert_eq!(find(Trust::Own, json!({"names":directory})), directory);
+    assert!(
+        !call_as(
+            Trust::Own,
+            &catalog,
+            directory[0],
+            json!({"alias":"sample"}),
+            false
+        )
+        .is_error
+    );
+    for (name, args) in [
+        ("omission", json!({})),
+        ("nullvalue", json!({"id":null})),
+        ("omittable", json!({})),
+        ("nullok", json!({"id":null})),
+        ("optional", json!({})),
+        ("nullable", json!({"id":null})),
+        ("invoices", json!({})),
+        ("passes", json!({})),
+        ("receipts", json!({"id":null})),
+        ("vouchers", json!({"id":null})),
+    ] {
+        let names = ["a", "b"].map(|server| format!("mcp__{server}__{name}"));
+        assert!(names.iter().all(|tool| lists(listing, tool)));
+        assert_eq!(find(Trust::Own, json!({"need":name})), names);
+        assert_eq!(find(Trust::Own, json!({"names":names})), names);
+        assert!(!call_as(Trust::Own, &catalog, &names[0], args, false).is_error);
+    }
+    // A conditional restriction changes the contract; an explicit false does not.
+    assert_eq!(
+        find(Trust::Own, json!({"need":"read"})),
+        ["mcp__a__read_item", "mcp__b__read_item"]
+    );
+    assert_eq!(
+        find(Trust::Own, json!({"need":"thing"})),
+        ["mcp__a__do_thing"]
+    );
+}
+
 #[test]
 fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
     let dir = tempfile::tempdir().unwrap();
@@ -1351,6 +1632,27 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
     // The field can't lower Ouro's own floor.
     let open = call_as(Trust::Stranger, &mcp, "mcp__mock__open", json!({}), false);
     assert!(open.is_error, "{}", open.content);
+}
+
+#[test]
+fn a_server_that_asks_hears_whose_turn_it_is_on_a_repeated_call_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = mock_entry("mock", dir.path(), DIE_MID_CALL, WANTS_TURN, false);
+    let mcp = mcp_tools(dir.path(), vec![entry]);
+    for (trust, tool) in [(Trust::Family, "do_thing"), (Trust::Own, "read_item")] {
+        let tool = format!("mcp__mock__{tool}");
+        let out = call_as(trust, &mcp, &tool, json!({"id": "a"}), false);
+        assert!(!out.is_error, "{}", out.content);
+    }
+    let turn = r#"{"session_id":"cli:contract","trust":"family"}"#;
+    assert_eq!(
+        read_lines(&dir.path().join("turns.log")),
+        [
+            format!("1 do_thing {turn}"),
+            format!("2 do_thing {turn}"),
+            "2 read_item null".into()
+        ]
+    );
 }
 
 #[test]

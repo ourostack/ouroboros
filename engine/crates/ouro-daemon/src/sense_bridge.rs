@@ -30,7 +30,7 @@ pub use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, OmissionBatcher, ReplyTo,
-    ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner, Unplaced,
+    ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner, Unplaced, Wrote,
 };
 pub use ouro_sense_host::transcribe::{Transcriber, Whisper};
 #[cfg(any(unix, windows))]
@@ -638,6 +638,20 @@ impl TurnRunner for DaemonTurnRunner {
             .any(|d| d.is_to(&to.sense, &to.conversation_id)))
     }
 
+    fn wrote(&self, session: &str, message: &str, to: &ReplyTo) -> Vec<Wrote> {
+        // A history that can't be read leaves the message owed, which is the safe way round.
+        let history = self.daemon.load_history(session).unwrap_or_default();
+        crate::resume::delivered_about(&history, message)
+            .into_iter()
+            .filter(|(_, d)| d.is_to(&to.sense, &to.conversation_id))
+            .map(|(by, d)| Wrote {
+                by,
+                confirmed: (d.at_ms).is_some_and(|at| at != ouro_sense_sdk::DELIVERY_UNCONFIRMED),
+                text: d.text,
+            })
+            .collect()
+    }
+
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         self.run_inbound(req, &format!("sense:{}", random_hex(&OsRng, 12)), on_delta)
     }
@@ -1017,7 +1031,11 @@ pub fn ensure_sense_token(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                // Setting it again would make the file look changed to a restart.
+                let mode = path.metadata().map(|m| m.permissions().mode() & 0o777);
+                if !matches!(mode, Ok(0o600)) {
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
             }
             return Ok((path, trimmed.to_string()));
         }
@@ -1567,6 +1585,7 @@ pub(crate) fn senses_with_pauses(
                 "status": h.status,
                 "detail": h.detail,
                 "commit": h.commit,
+                "code": h.code,
                 "cannot": h.cannot,
                 "inbound_busy": busy,
                 "live": h.live,

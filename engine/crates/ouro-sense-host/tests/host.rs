@@ -496,6 +496,37 @@ fn an_a2a_sender_passes_friend_only_as_a_peer_the_sense_vouches_for() {
 }
 
 #[test]
+fn a_refused_sense_is_said_once_until_it_gets_in() {
+    use ouro_sense_sdk::transport::{FrameReader, FrameWriter, duplex};
+    let rig = rig_with(echo_runner(), |_| {});
+    let gets_in = |token: &str| {
+        let (mut plugin, host_end) = duplex();
+        let h = rig.host.clone();
+        let served = std::thread::spawn(move || h.serve_connection(host_end));
+        let mut out = FrameWriter::new(std::mem::replace(&mut plugin.writer, Box::new(Vec::new())));
+        out.send(&hello("voice", token)).unwrap();
+        let mut frames = FrameReader::new(plugin.reader, 1 << 20);
+        let answer = frames.next_frame().unwrap();
+        let ok = matches!(answer, Some(Frame::Response { outcome: Ok(_), .. }));
+        (plugin.closer)();
+        drop(out);
+        served.join().unwrap();
+        ok
+    };
+    let said = || {
+        let names = rig.sink.names();
+        names
+            .iter()
+            .filter(|n| n.ends_with("auth_rejected"))
+            .count()
+    };
+    assert!(!gets_in("wrong") && !gets_in("wrong"));
+    assert_eq!(said(), 1);
+    assert!(gets_in("tok-voice") && !gets_in("wrong"));
+    assert_eq!(said(), 2, "it had got in since");
+}
+
+#[test]
 fn wrong_token_never_connects() {
     let rig = rig_with(echo_runner(), |_| {});
     let (client, _rec) = connect(&rig.host, "chat", "not-the-token", text_caps());
@@ -839,9 +870,10 @@ fn a_refusal_after_approval_names_the_original_sender_even_across_restart() {
 }
 
 /// After an approval, what the turn sends is kept under the turn that asked. A failure after that
-/// finds it there, so nobody is told that there was no answer, and none is owed.
+/// finds it there, so nobody is told that there was no answer. It may have been only a note, so the
+/// answer is still owed.
 #[test]
-fn a_turn_that_wrote_after_an_approval_and_then_failed_is_not_owed() {
+fn a_turn_that_wrote_after_an_approval_and_then_failed_is_never_called_unanswered() {
     let failed = || TurnReply::Failed {
         retryable: false,
         outage: false,
@@ -865,8 +897,11 @@ fn a_turn_that_wrote_after_an_approval_and_then_failed_is_not_owed() {
     client.send_inbound(&dm("approval", "1")).unwrap();
     assert!(rig.host.wait_idle(T));
     let owed = rig.store.owed_inbound(0).unwrap();
-    assert!(owed.is_empty(), "{owed:?}");
-    let told = rec.texts().iter().any(|text| text.contains("answer"));
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    let told = rec
+        .texts()
+        .iter()
+        .any(|text| text.contains("haven't answered"));
     assert!(!told, "{:?}", rec.texts());
     client.shutdown();
 }

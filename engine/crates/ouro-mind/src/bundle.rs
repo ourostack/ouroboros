@@ -136,8 +136,12 @@ pub struct AgentConfig {
     /// Whether the agent has the built-in Desk: on unless `"desk": false`.
     pub desk: bool,
     pub desks: BTreeMap<String, Value>,
+    /// Tool names shown in full before the first search; absent means the engine defaults.
+    pub front_tools: Option<Vec<String>>,
     /// Other plugins of Desk's repository whose skills the agent wants, by name.
     pub plugins: Vec<String>,
+    /// The models that never take over a turn that another model's provider blocked (`neverStandIn`).
+    pub never_stand_in: Vec<String>,
     /// How long a turn nobody waits on may stand still (`scheduler` in `agent.json`).
     pub scheduler: SchedulerSettings,
     /// Whether the daemon installs a newer `v2-*` release by itself at a lull: on unless
@@ -226,6 +230,13 @@ fn non_blank(v: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The strings listed under `key`.
+fn strings(obj: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
+    let listed = obj.get(key).and_then(Value::as_array);
+    let listed = listed.into_iter().flatten().filter_map(Value::as_str);
+    listed.map(str::to_string).collect()
+}
+
 fn parse_auto_update(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> bool {
     match obj.get("autoUpdate") {
         None => true,
@@ -241,6 +252,23 @@ fn parse_auto_update(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> b
             false
         }
     }
+}
+
+fn parse_front_tools(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> Option<Vec<String>> {
+    let value = obj.get("frontTools")?;
+    let names = value
+        .as_array()
+        .and_then(|a| a.iter().map(|v| non_blank(Some(v))).collect());
+    if names.is_none() {
+        diags.push(Diagnostic::new(
+            Severity::Warning,
+            codes::FRONT_TOOLS_INVALID,
+            "`frontTools` in agent.json must be a list of tool names. Using the default tools.",
+            RepairActor::AgentRunnable,
+            "Use nonempty names, for example \"frontTools\": [\"shell\", \"read_file\"], or remove the setting.",
+        ));
+    }
+    names
 }
 
 fn first_key<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
@@ -456,7 +484,9 @@ const READ_KEYS: &[&str] = &[
     "vault",
     "desk",
     "desks",
+    "frontTools",
     "plugins",
+    "neverStandIn",
     "autoUpdate",
     "presence",
     "scheduler",
@@ -886,19 +916,14 @@ impl Bundle {
             inner,
             provider_fallback,
             desk: obj.get("desk") != Some(&Value::Bool(false)),
+            front_tools: parse_front_tools(&obj, &mut diagnostics),
             desks: obj
                 .get("desks")
                 .and_then(Value::as_object)
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
-            plugins: obj
-                .get("plugins")
-                .and_then(Value::as_array)
-                .map(|names| {
-                    let names = names.iter().filter_map(Value::as_str);
-                    names.map(str::to_string).collect()
-                })
-                .unwrap_or_default(),
+            plugins: strings(&obj, "plugins"),
+            never_stand_in: strings(&obj, "neverStandIn"),
             scheduler: parse_scheduler(&obj, &mut diagnostics),
             auto_update: parse_auto_update(&obj, &mut diagnostics),
         };

@@ -2,8 +2,11 @@
 //! One thread does both without ever blocking on a write: a client that stops reading only
 //! slows its own output, and its cancels and other frames are still read and acted on.
 
+#![deny(clippy::disallowed_methods)]
+
 use crate::hub::Hub;
 use crate::outbox::Outbox;
+use ouro_sense_sdk::accept::finish_refusal;
 use ouro_sense_sdk::polled::PolledStream;
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -11,7 +14,7 @@ use std::time::Duration;
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::http::{HeaderValue, StatusCode};
 use tungstenite::protocol::WebSocketConfig;
-use tungstenite::{Error, Message};
+use tungstenite::{Error, HandshakeError, Message};
 
 const POLL: Duration = Duration::from_millis(10);
 /// The longest one write waits for a client that is not reading.
@@ -85,12 +88,12 @@ fn forbidden() -> ErrorResponse {
     resp
 }
 
-pub(crate) fn serve(stream: TcpStream, hub: &Hub) {
+pub(crate) fn serve(stream: Arc<TcpStream>, hub: &Hub) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     if crate::health::is_health_request(&stream) {
-        crate::health::respond(stream, hub);
+        crate::health::respond(&stream, hub);
         return;
     }
     let cfg = WebSocketConfig::default()
@@ -102,9 +105,15 @@ pub(crate) fn serve(stream: TcpStream, hub: &Hub) {
         }
         Ok(response)
     };
-    let stream = PolledStream::new(stream);
-    let Ok(mut ws) = tungstenite::accept_hdr_with_config(stream, check_headers, Some(cfg)) else {
-        return;
+    let polled = PolledStream::new(Arc::clone(&stream));
+    let mut ws = match tungstenite::accept_hdr_with_config(polled, check_headers, Some(cfg)) {
+        Ok(ws) => ws,
+        Err(e) => {
+            if let HandshakeError::Failure(Error::Http(_)) = e {
+                finish_refusal(&stream);
+            }
+            return;
+        }
     };
     let _ = ws.get_ref().get_ref().set_read_timeout(Some(POLL));
     let _ = ws.get_ref().get_ref().set_write_timeout(Some(WRITE_SLICE));

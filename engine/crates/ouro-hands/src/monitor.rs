@@ -32,6 +32,7 @@ pub struct Request {
     debounce_ms: u64,
     target: Option<(String, String)>,
     title: Option<String>,
+    portable: bool,
 }
 
 fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
@@ -109,6 +110,11 @@ impl Request {
                 return Err("`target_sense` and `target_conversation_id` go together".into());
             }
         };
+        let portable = match input.get("portable") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(portable)) => *portable,
+            Some(_) => return Err("`portable` must be true or false".into()),
+        };
         Ok(Self {
             wake_on,
             pattern,
@@ -119,6 +125,7 @@ impl Request {
             debounce_ms: number(input, "debounce_seconds", 0, 0)?.saturating_mul(1_000),
             target,
             title: None,
+            portable,
         })
     }
 
@@ -200,6 +207,11 @@ impl Request {
             job_id: job_id.to_string(),
             command: command.to_string(),
             cwd: cwd.to_string(),
+            portable: self.portable,
+            copy_epoch: 0,
+            control_epoch: 0,
+            copy_seen: Vec::new(),
+            copy_reason: None,
             wake_on: self.wake_on,
             pattern: self.pattern,
             expires_at_ms,
@@ -252,6 +264,7 @@ impl Request {
             json!({
                 "job_id": job_id,
                 "watch_id": id,
+                "portable": self.portable,
                 "note": format!(
                     "running in the background with no model turn; wakes you when {until} ({times}), \
                      or at {expires} when it expires. list_scheduled_tasks shows it; tune_watch pauses or resumes it, \

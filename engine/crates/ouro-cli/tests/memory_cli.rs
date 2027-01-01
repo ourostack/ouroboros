@@ -347,7 +347,7 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
 }
 
 #[test]
-fn memory_search_ranks_cites_and_redacts_as_recall_memory_does() {
+fn memory_search_ranks_cites_and_redacts_as_look_up_does() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     seed_memory(&root);

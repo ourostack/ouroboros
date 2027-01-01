@@ -214,12 +214,16 @@ impl ModelExecutor for Offered {
 #[test]
 fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them() {
     let w = world();
-    let offered = Offered::default();
-    w.daemon
-        .run_turn(&TurnRequest::new("cli", "hello"), &offered)
-        .unwrap();
-    let tools = offered.0.into_inner().unwrap();
-    for name in ["recall_memory", "track_promise", "arc_query", "desk_search"] {
+    let [friends, tools] = [Trust::Friend, Trust::Own].map(|trust| {
+        let offered = Offered::default();
+        let mut turn = TurnRequest::new("cli", "hello");
+        turn.trust = trust;
+        w.clock.advance(10);
+        w.daemon.run_turn(&turn, &offered).unwrap();
+        offered.0.into_inner().unwrap()
+    });
+    for name in ["look_up", "track_promise", "arc_query", "desk_search"] {
+        assert!(friends.iter().all(|tool| tool.name != name), "{name}");
         let description = &tools
             .iter()
             .find(|tool| tool.name == name)
@@ -250,7 +254,7 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
     );
 
     for (name, input) in [
-        ("recall_memory", json!({"query": "Robin"})),
+        ("look_up", json!({"query": "Robin"})),
         (
             "track_promise",
             json!({"action": "open", "promise": "Write"}),
@@ -286,9 +290,10 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
 fn a_guest_turn_answers_from_its_own_chat() {
     let w = world();
     let offered = Offered::default();
-    w.daemon
-        .run_turn(&TurnRequest::new(SAM, "hello"), &offered)
-        .unwrap();
+    // Asked of every tool there is, even one a guest isn't shown and has to name for itself.
+    let mut turn = TurnRequest::new(SAM, "hello");
+    turn.trust = Trust::Family;
+    w.daemon.run_turn(&turn, &offered).unwrap();
     let mut tools = offered.0.into_inner().unwrap();
     // These ask the internet, not the agent.
     tools.retain(|tool| !tool.name.starts_with("web_"));
@@ -443,7 +448,7 @@ fn a_friend_who_asks_for_something_private_gets_a_way_to_it_that_works() {
         tool.description
     );
     let look_ups = [
-        ("recall_memory", json!({"query": "marmalade"})),
+        ("look_up", json!({"query": "marmalade"})),
         ("read_file", json!({"path": "quince/robin.md"})),
     ];
     for (tool, input) in &look_ups {
@@ -1585,9 +1590,10 @@ fn one_large_measure_cuts_a_chat_with_guests_once_and_growth_cuts_it_again() {
 fn what_guests_say_after_a_whole_measure_counts_toward_the_limit() {
     let w = world();
     let group = |trust, asked: &str| {
-        // Counts a request much as a provider would, instructions and tools included.
+        // Counts a request much as a provider would, instructions and loaded tools included.
         let model = ScriptedModel::new(Box::new(move |request, _| {
-            let fixed = json!([request.system, request.tools]).to_string().len() / 4;
+            let loaded: Vec<_> = request.tools.iter().filter(|t| !t.defer_loading).collect();
+            let fixed = json!([request.system, loaded]).to_string().len() / 4;
             let chat = ouro_core::message::estimate_tokens(&request.messages);
             Ok(vec![
                 ModelEvent::Block(ContentBlock::text("Yes.")),

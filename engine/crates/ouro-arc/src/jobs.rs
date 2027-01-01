@@ -349,6 +349,21 @@ pub struct JobMonitor {
     pub job_id: String,
     pub command: String,
     pub cwd: String,
+    /// The command only reads a durable condition or history and needs no source-machine files,
+    /// directories or sign-in. Undeclared commands are never restarted on another copy.
+    #[serde(default)]
+    pub portable: bool,
+    /// Advances only when another copy takes this watch, so a returning owner can relinquish it.
+    #[serde(default)]
+    pub copy_epoch: u64,
+    /// Explicit pause/resume changes travel independently of the machine that owns the job.
+    #[serde(default)]
+    pub control_epoch: u64,
+    /// Matching lines already represented by a wake, for replaying history on another copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_seen: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_reason: Option<String>,
     pub wake_on: WakeOn,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,

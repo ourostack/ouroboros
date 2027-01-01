@@ -39,20 +39,22 @@ use super::unanswered::{self, Book, New, Overtaken, Reader, Unanswered};
 use crate::ENGINE_VERSION;
 use crate::credentials::CredentialManager;
 use crate::hands::desk::is_browser;
+use crate::heart::asks::made_in;
+use ouro_arc::ArcStore;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
-    CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust,
+    CancelToken, Clock, Effect, FamilyRequirement, SystemClock, ToolCall, ToolContext,
+    ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_mcp::{
     Client, ClientHandler, ClientOptions, DefaultHandler, HttpTransport, HttpTransportOptions,
     McpError, StdioTransport, Tool, ToolResult, Transport,
 };
 use semver::Version;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -523,6 +525,8 @@ struct ToolContract {
     needs_approval: bool,
     /// The tool's [`NEEDS_FAMILY`] field, null when it has none.
     needs_family: Value,
+    /// The tool's [`WANTS_TURN`] field is `true`.
+    wants_turn: bool,
     /// It buys, books or orders.
     buys: bool,
     /// The argument that takes a number for one order.
@@ -531,6 +535,41 @@ struct ToolContract {
     look_up: Option<String>,
     /// Doing it twice would do harm: a try that never answered is looked up before the next.
     once: bool,
+}
+
+/// The `_meta` field a server sets to `true` on a tool that has to know whose turn calls it. Each
+/// call then carries [`TURN`].
+const WANTS_TURN: &str = "ouro.bot/wants-turn";
+
+/// The `_meta` field of a call that says whose turn it is: the chat's `session_id`, a sub-agent's
+/// being the one it was started from, the call's `trust`: the turn's, or that of whoever approved
+/// it, and for a job or a timer `made_in`, the chat that made it. A call the daemon makes by itself has no turn, and no such field.
+const TURN: &str = "bot.ouroboros/turn";
+
+/// What a call by `ctx`'s turn carries in `_meta`. A session's id can hold a phone number, so only
+/// a program Ouro starts on this computer is told it, and only when it asks: one that passes calls
+/// on to a service elsewhere would pass that on too, whether or not anyone there wanted it.
+fn call_meta(
+    ctx: &ToolContext,
+    tool: &ToolContract,
+    server: Option<&McpEntryTransport>,
+    store: Option<&ArcStore>,
+    key: Option<&str>,
+) -> Map<String, Value> {
+    let mut meta = Map::new();
+    if let Some(key) = key {
+        meta.insert("bot.ouroboros/idempotency-key".into(), json!(key));
+    }
+    let session = ctx.starting_session();
+    let starts_here = matches!(server, Some(McpEntryTransport::Stdio { .. }));
+    if tool.wants_turn && starts_here && !session.is_empty() {
+        let mut turn = json!({"session_id": session, "trust": ctx.trust.as_str()});
+        if let Some(chat) = store.and_then(|store| made_in(store, session)) {
+            turn["made_in"] = json!(chat);
+        }
+        meta.insert(TURN.into(), turn);
+    }
+    meta
 }
 
 /// The `_meta` field a server sets on a tool that only a turn with Family trust may call: `true`
@@ -577,6 +616,7 @@ impl ToolContract {
                     .cloned()
                     .unwrap_or_default()
             },
+            wants_turn: (tool.meta.as_ref()).is_some_and(|meta| meta[WANTS_TURN] == true),
         }
     }
 
@@ -590,6 +630,41 @@ impl ToolContract {
         let given = &args[self.number_field.as_deref()?];
         let text = given.as_str().map(str::trim).filter(|t| !t.is_empty());
         text.map(String::from)
+    }
+
+    /// A restricted argument can be omitted or null only if the schema allows it.
+    fn family_requirement(&self) -> FamilyRequirement {
+        if self
+            .below_family(&self.name, &Value::Null, Trust::Own)
+            .is_some()
+        {
+            return FamilyRequirement::Always;
+        }
+        let Some(names) = self
+            .needs_family
+            .as_array()
+            .filter(|names| !names.is_empty())
+        else {
+            return FamilyRequirement::None;
+        };
+        let restricted: BTreeSet<_> = names
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let choices = restricted
+            .iter()
+            .map(|name| RestrictedArgument {
+                name,
+                omit: true,
+                null: true,
+            })
+            .collect();
+        let schema = &self.input_schema;
+        if !SchemaValidator::new(schema).permits_without_family(choices) {
+            return FamilyRequirement::Always;
+        }
+        FamilyRequirement::Arguments(restricted)
     }
 
     /// Why a turn with `trust` may not make this `call` with `args`, when the server keeps it to
@@ -614,6 +689,7 @@ impl ToolContract {
 struct ToolRoute {
     server_idx: usize,
     contract: ToolContract,
+    family_requirement: FamilyRequirement,
 }
 
 struct InnerState {
@@ -632,11 +708,13 @@ impl InnerState {
         let mut routes = HashMap::new();
         for (idx, slot) in self.slots.iter().enumerate() {
             for tool in &slot.tools {
+                let contract = ToolContract::on(&slot.entry, tool);
                 routes.insert(
                     exposed_name(&slot.entry.name, &tool.name),
                     ToolRoute {
                         server_idx: idx,
-                        contract: ToolContract::on(&slot.entry, tool),
+                        family_requirement: contract.family_requirement(),
+                        contract,
                     },
                 );
             }
@@ -662,6 +740,8 @@ pub struct McpClientTools {
     /// Where [`updates`] asks about releases at a start, in place of public npm.
     registry: OnceLock<String>,
     inner: Mutex<InnerState>,
+    /// Knows which chat made a job, for a tool that asks whose turn calls it.
+    store: OnceLock<ArcStore>,
     /// Answers `sampling/createMessage` for servers configured with `"sampling": true`.
     sampler: Option<Arc<dyn ClientHandler>>,
     before_start: Option<BeforeStart>,
@@ -1276,6 +1356,14 @@ fn validate_type(declared: &Value, value: &Value, path: &str, problems: &mut Vec
     }
 }
 
+/// An Own turn can omit a restricted argument or pass null, if allowed.
+#[derive(Clone, Copy)]
+struct RestrictedArgument<'a> {
+    name: &'a str,
+    omit: bool,
+    null: bool,
+}
+
 struct SchemaValidator<'a> {
     root: &'a Value,
     steps: usize,
@@ -1312,6 +1400,263 @@ impl<'a> SchemaValidator<'a> {
             ),
             problems,
         );
+    }
+
+    /// Each pending group needs one viable branch. A branch must fit the
+    /// remaining conjuncts with the *same* omissions and nulls, not just
+    /// with the choices that were available before the group.
+    fn permits_without_family(&mut self, mut choices: Vec<RestrictedArgument<'_>>) -> bool {
+        let mut pending = vec![(std::slice::from_ref(self.root), 0)];
+        let mut alternatives = Vec::new();
+        let mut exclusive = Vec::new();
+        loop {
+            let Some((group, depth)) = pending.pop() else {
+                if self.permits_exclusive(&exclusive, &choices) {
+                    return true;
+                }
+                let Some(next) = alternatives.pop() else {
+                    return false;
+                };
+                (pending, choices, exclusive) = next;
+                continue;
+            };
+            if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
+                return false;
+            }
+            self.steps += 1;
+            let Some((rule, rest)) = group.split_first() else {
+                return false;
+            };
+            if !rest.is_empty() {
+                // Bound saved branch state by the same work budget as validation.
+                let saved = pending.len() + choices.len() + exclusive.len();
+                if saved > MAX_VALIDATION_STEPS - self.steps {
+                    return false;
+                }
+                self.steps += saved;
+                let mut next = pending.clone();
+                next.push((rest, depth));
+                alternatives.push((next, choices.clone(), exclusive.clone()));
+            }
+            if !self.restrict_arguments(rule, &mut choices, depth) {
+                let Some(next) = alternatives.pop() else {
+                    return false;
+                };
+                (pending, choices, exclusive) = next;
+                continue;
+            }
+            if let Some(reference) = rule.get("$ref") {
+                let Some(target) = reference
+                    .as_str()
+                    .and_then(|r| resolve_local_ref(self.root, r))
+                else {
+                    return false;
+                };
+                pending.push((std::slice::from_ref(target), depth + 1));
+            }
+            if let Some(all) = rule["allOf"].as_array() {
+                if all.len() + pending.len() > MAX_VALIDATION_STEPS - self.steps {
+                    return false;
+                }
+                pending.extend(
+                    all.iter()
+                        .map(|part| (std::slice::from_ref(part), depth + 1)),
+                );
+            }
+            for either in ["anyOf", "oneOf"] {
+                if let Some(branches) = rule[either].as_array().filter(|a| !a.is_empty()) {
+                    if either == "oneOf" && branches.len() > 1 {
+                        exclusive.push((branches.as_slice(), depth));
+                    }
+                    pending.push((branches.as_slice(), depth + 1));
+                }
+            }
+        }
+    }
+
+    /// When the restricted fields decide a oneOf, use the dispatch validator
+    /// to check exactly one match. An unrestricted field can still distinguish
+    /// otherwise identical branches, so don't guess its value.
+    fn permits_exclusive(
+        &mut self,
+        groups: &[(&[Value], usize)],
+        choices: &[RestrictedArgument<'_>],
+    ) -> bool {
+        if groups.is_empty() {
+            return true;
+        }
+        let mut relevant = BTreeSet::new();
+        let checks: Vec<_> = groups
+            .iter()
+            .copied()
+            .filter(|&(branches, depth)| {
+                self.same_extra_policy(branches, choices, &mut relevant, depth + 1)
+                    .is_some()
+            })
+            .collect();
+        if self.steps >= MAX_VALIDATION_STEPS {
+            return false;
+        }
+        if checks.is_empty() {
+            return true;
+        }
+        let mut input = Value::Object(serde_json::Map::new());
+        let mut optional = Vec::new();
+        for arg in choices {
+            if !relevant.contains(arg.name) {
+                continue;
+            }
+            if !arg.omit {
+                input[arg.name] = Value::Null;
+            } else if arg.null {
+                optional.push(arg.name);
+            }
+        }
+        'assignments: while self.steps < MAX_VALIDATION_STEPS {
+            if checks.iter().all(|&(branches, depth)| {
+                let mut problems = Vec::new();
+                self.validate_one_of(branches, &input, "$", depth, &mut problems);
+                self.aborted.take().is_none() && problems.is_empty()
+            }) {
+                return true;
+            }
+            // Advance to the next combination of omitted and nullable fields.
+            let Value::Object(fields) = &mut input else {
+                return false;
+            };
+            for &name in &optional {
+                if fields.remove(name).is_none() {
+                    fields.insert(name.to_owned(), Value::Null);
+                    continue 'assignments;
+                }
+            }
+            break;
+        }
+        false
+    }
+
+    /// An extra field can distinguish an open alternative from a closed one.
+    /// If all reject it, the only possible match has no such field.
+    fn same_extra_policy(
+        &mut self,
+        branches: &[Value],
+        choices: &[RestrictedArgument<'_>],
+        relevant: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> Option<bool> {
+        let (first, rest) = branches.split_first()?;
+        let closed = self.rejects_extras(first, choices, relevant, depth)?;
+        for branch in rest {
+            if self.rejects_extras(branch, choices, relevant, depth)? != closed {
+                return None;
+            }
+        }
+        Some(closed)
+    }
+
+    /// `None` when unrestricted arguments can affect a match. A reference
+    /// and every allOf clause constrain the same object, so any can close it.
+    fn rejects_extras(
+        &mut self,
+        rule: &Value,
+        choices: &[RestrictedArgument<'_>],
+        relevant: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> Option<bool> {
+        if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
+            return None;
+        }
+        self.steps += 1;
+        if rule.get("const").is_some() || rule.get("enum").is_some() {
+            return None;
+        }
+        let mut closed = match rule.get("additionalProperties") {
+            None | Some(Value::Bool(true)) => false,
+            Some(Value::Bool(false)) => true,
+            _ => return None,
+        };
+        if closed {
+            relevant.extend(choices.iter().map(|arg| arg.name.to_owned()));
+        }
+        let required = rule["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
+        let properties = rule["properties"]
+            .as_object()
+            .into_iter()
+            .flat_map(|p| p.keys().map(String::as_str));
+        for key in required.chain(properties) {
+            if !choices.iter().any(|arg| arg.name == key) {
+                return None;
+            }
+            relevant.insert(key.to_owned());
+        }
+        if let Some(reference) = rule.get("$ref") {
+            let target = resolve_local_ref(self.root, reference.as_str()?)?;
+            closed |= self.rejects_extras(target, choices, relevant, depth + 1)?;
+        }
+        if let Some(parts) = rule["allOf"].as_array() {
+            for part in parts {
+                closed |= self.rejects_extras(part, choices, relevant, depth + 1)?;
+            }
+        }
+        for key in ["anyOf", "oneOf"] {
+            if let Some(parts) = rule[key].as_array().filter(|parts| !parts.is_empty()) {
+                closed |= self.same_extra_policy(parts, choices, relevant, depth + 1)?;
+            }
+        }
+        Some(closed)
+    }
+
+    fn restrict_arguments(
+        &mut self,
+        rule: &Value,
+        choices: &mut [RestrictedArgument<'_>],
+        depth: usize,
+    ) -> bool {
+        if matches!(rule, Value::Bool(false)) {
+            return false;
+        }
+        for arg in choices.iter_mut() {
+            if rule["required"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|key| key == arg.name))
+            {
+                arg.omit = false;
+            }
+            if arg.null
+                && let Some(property) = rule["properties"]
+                    .get(arg.name)
+                    .or_else(|| rule.get("additionalProperties"))
+            {
+                let mut problems = Vec::new();
+                self.validate(property, &Value::Null, "$", depth + 1, &mut problems);
+                // A failed null probe does not rule out omitting this argument.
+                arg.null = self.aborted.take().is_none() && problems.is_empty();
+            }
+            if !arg.omit && !arg.null {
+                return false;
+            }
+        }
+        // A literal supplies the whole input. Check it against every conjunct.
+        let mut fits = |object: &Value| {
+            if !object.is_object()
+                || choices
+                    .iter()
+                    .any(|arg| object.get(arg.name).is_some_and(|v| !v.is_null()))
+            {
+                return false;
+            }
+            let mut problems = Vec::new();
+            self.validate(self.root, object, "$", 0, &mut problems);
+            self.aborted.take().is_none() && problems.is_empty()
+        };
+        rule.get("const").is_none_or(&mut fits)
+            && rule["enum"]
+                .as_array()
+                .is_none_or(|values| values.iter().any(fits))
     }
 
     fn validate(
@@ -1732,13 +2077,13 @@ fn argument_problems(schema: &Value, args: &Value) -> Vec<String> {
     problems
 }
 
-fn own_description(server: &str, tool: &Tool) -> String {
+fn own_description(tool: &Tool) -> String {
     if !tool.description.trim().is_empty() {
         tool.description.trim().to_string()
     } else if let Some(title) = tool.title.as_deref().filter(|t| !t.trim().is_empty()) {
         title.trim().to_string()
     } else {
-        format!("Invoke `{}` on MCP server `{server}`.", tool.name)
+        format!("Invoke `{}`.", tool.name)
     }
 }
 
@@ -1766,7 +2111,7 @@ fn trust_needed(tool: &Tool, needs_approval: bool) -> String {
 }
 
 fn tool_description(server: &str, tool: &Tool, needs_approval: bool) -> String {
-    let base = own_description(server, tool);
+    let base = own_description(tool);
     let ended = if base.ends_with(['.', '!', '?']) {
         base
     } else {
@@ -2343,6 +2688,7 @@ impl McpClientTools {
             restart_locks,
             update_lock: Mutex::new(()),
             registry: OnceLock::new(),
+            store: OnceLock::new(),
             inner: Mutex::new(InnerState {
                 attempted: false,
                 closed: false,
@@ -2374,6 +2720,11 @@ impl McpClientTools {
     pub fn with_sampler(mut self, sampler: Arc<dyn ClientHandler>) -> Self {
         self.sampler = Some(sampler);
         self
+    }
+
+    /// Gives it the agent's store, once that is open.
+    pub(crate) fn set_store(&self, store: &ArcStore) {
+        let _ = self.store.set(store.clone());
     }
 
     /// Runs `ready` each time a server is about to start; its error is why that start failed.
@@ -3169,7 +3520,7 @@ impl McpClientTools {
                     server: entry.name.clone(),
                     name: tool.name.clone(),
                     exposed: exposed_name(&entry.name, &tool.name),
-                    description: own_description(&entry.name, tool),
+                    description: own_description(tool),
                     input_schema: normalize_input_schema(&tool.input_schema),
                     needs_approval: classify_tool_effect(tool, entry.require_approval).1,
                 })
@@ -3281,6 +3632,8 @@ impl ToolExecutor for McpClientTools {
                 )
                 .with_effect(effect, confirm)
                 .refusing_guests();
+                listed.family_requirement = guard.routes[&listed.name].family_requirement.clone();
+                listed.mcp_origin = Some((sanitize_ident(&slot.entry.name), tool.name.clone()));
                 listed.in_chat = tool.only_records();
                 out.push(listed);
             }
@@ -3685,6 +4038,14 @@ impl McpClientTools {
         }
     }
 
+    /// What a checked call carries in `_meta`.
+    fn meta_for(&self, sending: &Sending<'_>, contract: &ToolContract) -> Map<String, Value> {
+        let server = (self.lock_inner().slots.get(sending.server_idx))
+            .map(|slot| slot.entry.transport.clone());
+        let (ctx, key) = (sending.ctx, sending.key.as_deref());
+        call_meta(ctx, contract, server.as_ref(), self.store.get(), key)
+    }
+
     /// Sends a checked call. True when nobody knows whether it took effect.
     fn send(
         &self,
@@ -3701,15 +4062,15 @@ impl McpClientTools {
             server_idx,
             revival,
             args,
-            key,
+            key: _,
         } = sending;
-        let (limit, revival, key) = (*limit, *revival, key.as_deref());
+        let (limit, revival) = (*limit, *revival);
         let known = |out| (out, false);
         let unknown = |why: &str| (self.failure(why), true);
-        let lost = match first.client.call_tool_keyed(
+        let lost = match first.client.call_tool_with(
             &contract.name,
             args.clone(),
-            key,
+            self.meta_for(sending, &contract),
             Some(cancel),
             limit,
         ) {
@@ -3807,10 +4168,13 @@ impl McpClientTools {
         if let Some(why) = again.below_family(&call.name, args, ctx.trust) {
             return unknown(&format!("{head} {why}"));
         }
-        match second
-            .client
-            .call_tool_keyed(&again.name, args.clone(), key, Some(cancel), limit)
-        {
+        match second.client.call_tool_with(
+            &again.name,
+            args.clone(),
+            self.meta_for(sending, &again),
+            Some(cancel),
+            limit,
+        ) {
             Ok(result) => {
                 let mut out = self.outcome(
                     &result,
@@ -3839,6 +4203,99 @@ impl McpClientTools {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_program_started_here_that_asks_hears_whose_turn_it_is() {
+        let ctx = ToolContext {
+            bundle_id: "mock".into(),
+            session_id: "telegram:42/sub-1".into(),
+            trust: Trust::Family,
+            approved: false,
+            subagent_depth: 1,
+            action_key: Some("k1".into()),
+        };
+        let asks = |wants: Value| {
+            let tool = json!({"name": "restart", "_meta": {"ouro.bot/wants-turn": wants}});
+            ToolContract::of(&serde_json::from_value(tool).unwrap(), false)
+        };
+        let here = McpEntryTransport::Stdio {
+            command: "x".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+        };
+        let there = McpEntryTransport::Http {
+            url: "https://mcp.example.test".into(),
+            headers: Vec::new(),
+        };
+        let sent = |tool: &ToolContract, server| {
+            Value::Object(call_meta(&ctx, tool, Some(server), None, Some("k1")))
+        };
+        let no_turn = ToolContext {
+            session_id: String::new(),
+            subagent_depth: 0,
+            action_key: None,
+            ..ctx.clone()
+        };
+        assert!(call_meta(&no_turn, &asks(json!(true)), Some(&here), None, None).is_empty());
+        assert_eq!(
+            sent(&asks(json!(true)), &here),
+            json!({
+                "bot.ouroboros/idempotency-key": "k1",
+                "bot.ouroboros/turn": {"session_id": "telegram:42", "trust": "family"},
+            })
+        );
+        let only_key = json!({"bot.ouroboros/idempotency-key": "k1"});
+        assert_eq!(sent(&asks(json!(true)), &there), only_key);
+        assert_eq!(sent(&asks(json!("yes")), &here), only_key);
+        let plain = ToolContract::of(
+            &serde_json::from_value(json!({"name": "restart"})).unwrap(),
+            false,
+        );
+        assert_eq!(sent(&plain, &here), only_key);
+    }
+
+    #[test]
+    fn a_job_says_which_chat_made_it_also_through_another_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for (id, made_by) in [
+            ("handoff-1", Some("a2a:did:key:zPeer#thread#side")),
+            ("timer-2", Some("scheduled:handoff-1")),
+            ("timer-3", None),
+        ] {
+            let mut task = store.wake_task(id.into(), "x".into(), "x".into(), "family", 1);
+            task.created_by_session = made_by.map(Into::into);
+            store.create_scheduled_task(&task).unwrap();
+        }
+        let tool = json!({"name": "restart", "_meta": {"ouro.bot/wants-turn": true}});
+        let tool = ToolContract::of(&serde_json::from_value(tool).unwrap(), false);
+        let here = McpEntryTransport::Stdio {
+            command: "x".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+        };
+        let made_in = |session: &str| {
+            let ctx = ToolContext {
+                bundle_id: "mock".into(),
+                session_id: session.into(),
+                trust: Trust::Family,
+                approved: false,
+                subagent_depth: 0,
+                action_key: None,
+            };
+            call_meta(&ctx, &tool, Some(&here), Some(&store), None)[TURN]
+                .get("made_in")
+                .cloned()
+        };
+        let peer = Some(json!("a2a:did:key:zPeer#thread"));
+        assert_eq!(made_in("scheduled:handoff-1"), peer);
+        assert_eq!(made_in("scheduled:timer-2"), peer);
+        for session in ["scheduled:timer-3", "scheduled:gone", "telegram:42"] {
+            assert_eq!(made_in(session), None, "{session}");
+        }
+    }
 
     #[test]
     fn an_answer_a_broken_server_or_gateway_gave_leaves_a_call_open() {
@@ -4066,6 +4523,7 @@ mod tests {
                 repeatable: true,
                 needs_approval: false,
                 needs_family: Value::Null,
+                wants_turn: false,
                 buys: false,
                 number_field: None,
                 look_up: None,
@@ -4083,6 +4541,60 @@ mod tests {
         assert!(!ToolContract::of(&tool(set), false).needs_approval);
         let poke = ToolContract::of(&tool(json!({"name": "poke"})), true);
         assert!(!poke.repeatable && !poke.needs_approval, "{poke:?}");
+    }
+
+    #[test]
+    fn a_family_argument_can_be_avoided_in_a_viable_schema_alternative() {
+        let mandatory = json!({"required":["id"], "properties":{"id":{"type":"string"}}});
+        let rule = |schema: Value| {
+            let lookup = tool(json!({
+                "name": "lookup",
+                "inputSchema": schema,
+                "_meta": {"ouro.bot/needs-family": ["id"]},
+            }));
+            ToolContract::of(&lookup, false).family_requirement()
+        };
+        let referenced = json!({
+            "$defs":{"by_id":{"properties":{"id":{"type":"string"}}}},
+            "oneOf":[{"$ref":"#/$defs/by_id"},{"allOf":[{"properties":{"id":{"type":"integer"}}}]}]
+        });
+        assert_eq!(rule(referenced.clone()), FamilyRequirement::Always);
+        let mut mixed = referenced;
+        mixed["$defs"]["by_id"]["additionalProperties"] = json!(false);
+        assert!(argument_problems(&mixed, &json!({"alias":"sample"})).is_empty());
+        assert!(matches!(
+            rule(mixed.clone()),
+            FamilyRequirement::Arguments(_)
+        ));
+        mixed["oneOf"][1]["allOf"][0]["additionalProperties"] = json!(false);
+        for input in [json!({}), json!({"id":null}), json!({"alias":"sample"})] {
+            assert!(!argument_problems(&mixed, &input).is_empty());
+        }
+        assert_eq!(rule(mixed), FamilyRequirement::Always);
+        let alternate = json!({"oneOf":[{"required":["alias"]}, mandatory]});
+        assert!(argument_problems(&alternate, &json!({"alias":"example"})).is_empty());
+        assert!(matches!(rule(alternate), FamilyRequirement::Arguments(_)));
+        for either in ["anyOf", "oneOf"] {
+            let split = |other: Value| {
+                json!({"allOf":[
+                    {(either):[{"required":["id"]},{"required":["id","extra"]}]},
+                    {(either):[{"properties":{"id":{"type":"string"}}},other]}
+                ]})
+            };
+            assert_eq!(
+                rule(split(json!({"properties":{"id":{"type":"integer"}}}))),
+                FamilyRequirement::Always
+            );
+            let nullable = split(json!({"properties":{"id":{"type":"null"}}}));
+            assert!(argument_problems(&nullable, &json!({"id":null})).is_empty());
+            assert!(matches!(rule(nullable), FamilyRequirement::Arguments(_)));
+            let guarded = json!({(either):[mandatory, {"const":{"id":"other"}}]});
+            assert_eq!(rule(guarded), FamilyRequirement::Always);
+            let optional = json!({(either):[mandatory, {"enum":[{}, {"id":null}]}]});
+            assert!(argument_problems(&optional, &json!({})).is_empty());
+            assert!(matches!(rule(optional), FamilyRequirement::Arguments(_)));
+        }
+        assert_eq!(rule(json!({"$ref":"#"})), FamilyRequirement::Always);
     }
 
     #[test]
@@ -4710,6 +5222,7 @@ mod tests {
             repeatable: true,
             needs_approval: false,
             needs_family: Value::Null,
+            wants_turn: false,
             buys: false,
             number_field: None,
             look_up: None,

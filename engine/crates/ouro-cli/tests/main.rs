@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../../test-support/patience.rs"]
+mod patience;
 #[cfg(windows)]
 mod windows_vault_auth;
 
@@ -11,6 +13,7 @@ mod chat_repl_streaming;
 #[cfg(unix)]
 mod chat_status;
 mod cli;
+mod closed_pipes;
 mod control_plane;
 mod daemon_chat_streaming;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -35,3 +38,5 @@ mod two_machines;
 mod up_after_down;
 #[cfg(windows)]
 mod windows_daemon_record;
+#[cfg(windows)]
+mod windows_down;

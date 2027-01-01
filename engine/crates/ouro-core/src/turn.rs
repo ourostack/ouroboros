@@ -28,7 +28,7 @@ use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use crate::waiting::{NOT_SENT, Wait, Waiting};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -58,6 +58,11 @@ pub const GO_ON: &str = "[You were cut off before you finished. The steps you co
 
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with it";
+
+/// Result text for a change skipped because the job was told something its turn hasn't read.
+const TOLD_SKIP: &str = "this did not run: the conversation this job came from said something new. \
+    Read it when it comes, then re-plan. If you are a sub-agent it won't come to you: change \
+    nothing more, and end with what is done and what is left";
 
 /// Added when the skipped call could have said it is safe to finish first.
 const STEERED_FINISH: &str = "If it still stands, run it now; with `repeatable: true` a call that is safe to run twice is finished before new guidance is read";
@@ -113,6 +118,8 @@ pub struct TurnConfig {
     pub chat: Option<serde_json::Value>,
     /// Message-sense chats only; jobs, calls and local entry points leave this off.
     pub hedge_silent_model: bool,
+    /// The models that are never asked in place of one that was blocked.
+    pub never_stand_in: Vec<String>,
     /// Only a host providing the built-in terminal action opts in to silent completion.
     pub rest_enabled: bool,
     /// The host needs a final result, even after tools ran. A deliberate rest still ends the turn.
@@ -180,6 +187,7 @@ impl TurnConfig {
             waiting: None,
             chat: None,
             hedge_silent_model: false,
+            never_stand_in: Vec::new(),
             rest_enabled: false,
             expects_result: false,
             cause: None,
@@ -1662,6 +1670,8 @@ pub fn resume_turn_durable_with_liveness(
                         .or(checkpoint.assistant_message_id.as_deref());
                     let batch = CallBatch {
                         calls: &calls,
+                        history,
+                        turn_start: current_turn_start(history),
                         start: checkpoint.call_index,
                         results: checkpoint.completed.clone(),
                         forced: Some((checkpoint.tool_call.clone(), answer.approved)),
@@ -5746,8 +5756,8 @@ fn message_tool_calls(msg: &Message) -> Result<Vec<ToolCall>, TurnError> {
             "history does not end in tool calls".into(),
         ));
     }
-    let mut calls: Vec<ToolCall> = msg
-        .tool_uses()
+    let calls = msg
+        .tool_uses_in_execution_order()
         .into_iter()
         .map(|(id, name, input)| ToolCall {
             id: id.into(),
@@ -5755,8 +5765,66 @@ fn message_tool_calls(msg: &Message) -> Result<Vec<ToolCall>, TurnError> {
             input: input.clone(),
         })
         .collect();
-    calls.sort_by_key(|call| call.name == "rest");
     Ok(calls)
+}
+
+/// Consume each result once, in execution order, even when callers reuse ids.
+fn paired_results<'a>(
+    message: &'a Message,
+    results: &'a [ContentBlock],
+) -> Vec<(&'a str, Option<&'a ContentBlock>)> {
+    let mut answers = HashMap::<&str, Vec<_>>::new();
+    for block in results.iter().rev() {
+        if let ContentBlock::ToolResult { tool_use_id, .. } = block {
+            answers.entry(tool_use_id).or_default().push(block);
+        }
+    }
+    message
+        .tool_uses_in_execution_order()
+        .into_iter()
+        .map(|(id, name, _)| (name, answers.get_mut(id).and_then(Vec::pop)))
+        .collect()
+}
+
+/// A tool installed during a pause may own the old search name. Rebind only
+/// recorded searches in the request copy, never the journal or installed calls.
+pub fn replay_searches<'a>(
+    history: &'a [Message],
+    tools: &[ToolDescriptor],
+) -> std::borrow::Cow<'a, [Message]> {
+    let mut replay = std::borrow::Cow::Borrowed(history);
+    let Some(search) = tools.iter().find(|t| t.is_tool_search) else {
+        return replay;
+    };
+    let marked = |block: &ContentBlock| {
+        matches!(
+            block,
+            ContentBlock::ToolResult {
+                tool_search: true,
+                ..
+            }
+        )
+    };
+    for (at, pair) in history.windows(2).enumerate() {
+        if pair[0].role != Role::Assistant || !pair[1].content.iter().any(marked) {
+            continue;
+        }
+        let previous = paired_results(&pair[0], &pair[1].content)
+            .into_iter()
+            .find(|(_, answer)| answer.is_some_and(marked));
+        if let Some((old, _)) = previous
+            && old != search.name
+        {
+            for block in &mut replay.to_mut()[at].content {
+                if let ContentBlock::ToolUse { name, .. } = block
+                    && name == old
+                {
+                    name.clone_from(&search.name);
+                }
+            }
+        }
+    }
+    replay
 }
 
 fn pending_calls(history: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
@@ -5962,15 +6030,66 @@ fn drive(
     usage: &mut Usage,
     dctx: &mut DriveContext<'_, '_, '_>,
 ) -> Result<TurnOutcome, TurnError> {
+    let mut fallback = None;
+    let outcome = drive_on(deps, cfg, history, usage, dctx, &mut fallback);
+    record_block(deps, cfg, fallback.map(|(to, _)| to), &outcome);
+    outcome
+}
+
+/// Emits how a turn's block ended, once for the turn.
+fn record_block(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    fallback: Option<crate::exec::ModelFallback>,
+    outcome: &Result<TurnOutcome, TurnError>,
+) {
+    let refused = match outcome {
+        Err(TurnError::Model(ModelError::Refused(category))) => Some(category),
+        _ => None,
+    };
+    if refused.is_none() && fallback.is_none() {
+        return;
+    }
+    let by = (fallback.as_ref()).filter(|f| refused.is_none() && f.answered);
+    let by = by.map(|f| f.to.clone());
+    let mut tried = fallback.map(|f| f.tried).unwrap_or_default();
+    if let Some(category) = refused {
+        let asked = deps.cancel.models_tried();
+        if asked.len() > tried.len() {
+            tried = asked;
+        }
+        if tried.is_empty() {
+            tried.push(crate::exec::TriedModel {
+                model: cfg.model.clone(),
+                outcome: category.clone(),
+            });
+        }
+    }
+    let now = deps.clock.now_ms();
+    deps.telemetry.emit(
+        TelemetryEvent::model_blocked("engine", now, cfg.lane.as_str(), &tried, by.as_deref())
+            .attr("session_id", cfg.session_id.as_str()),
+    );
+}
+
+/// Runs the turn's steps. Once the model is blocked, `fallback` holds who answers the rest of the
+/// turn, and the category it was for.
+fn drive_on(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    usage: &mut Usage,
+    dctx: &mut DriveContext<'_, '_, '_>,
+    fallback: &mut Option<(crate::exec::ModelFallback, String)>,
+) -> Result<TurnOutcome, TurnError> {
     let mut breaker = LoopBreaker::default();
     let mut ran_tool = dctx.prior_tool_effect;
     let mut empty_retried = false;
     // Steps in a row that wrote a call out as text.
     let mut wrote_calls = 0;
     let mut emitted_prior_step = false;
-    // Once the model is blocked, who answers the rest of the turn, and where its readers were told.
-    let mut fallback: Option<(crate::exec::ModelFallback, String)> = None;
-    let mut labelled_step = false;
+    // Who the readers of the streamed steps were last told of.
+    let mut labelled_step = String::new();
     // How long the person this turn answers (`cfg.waiting`) has waited.
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether words beside a `rest` were already handed back this turn ([`WORDS_NOT_SENT`]).
@@ -6025,12 +6144,19 @@ fn drive(
         // The reply this step goes on with, when the output token limit cut it.
         let so_far = mid_reply(history).0;
         let continuing = so_far.is_some();
-        let mut req_messages = history.clone();
+        let mut tools = offered_tools(deps.tools, cfg.trust);
+        sort_tool_descriptors(&mut tools);
+        let mut req_messages = replay_searches(history, &tools).into_owned();
         for message in &mut req_messages {
             message.read_notes.clear();
             message.group_all_family = None;
             message.pending_trim = None;
             message.wait = None;
+            for block in &mut message.content {
+                if let ContentBlock::ToolResult { tool_search, .. } = block {
+                    *tool_search = false;
+                }
+            }
         }
         // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
         // may be signed for another route, which refuses the request.
@@ -6038,9 +6164,6 @@ fn drive(
             m.content.retain(|b| !b.is_thinking());
         }
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
-        let mut tools = offered_tools(deps.tools, cfg.trust);
-        sort_tool_descriptors(&mut tools);
-
         let with_choice;
         let goes_on = cfg.goes_on.as_ref();
         let cfg = match crate::effort::chosen_effort(history, dctx.turn_start, goes_on) {
@@ -6060,7 +6183,10 @@ fn drive(
         }
 
         let mut request = ModelRequest::new(&cfg.lane, &cfg.model, req_messages);
-        request.system = system;
+        request.system.clone_from(&system);
+        if let Some((to, _)) = &fallback {
+            append_uncached_system_note(&mut request.system, to.note());
+        }
         request.tools = tools;
         // The budget is looked at between steps, so one step must not write many times over it.
         let bounded = cfg.token_budget.map(|_| DEFAULT_MAX_TOKENS);
@@ -6068,6 +6194,7 @@ fn drive(
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
         request.fallback = fallback.as_ref().map(|(to, _)| to.clone());
+        request.never_stand_in.clone_from(&cfg.never_stand_in);
         request.silent_chat = cfg.hedge_silent_model.then(|| cfg.session_id.clone());
         let answers_a_chat = cfg.rest_enabled && cfg.chat.is_some();
         let asks_again =
@@ -6092,6 +6219,8 @@ fn drive(
         let mut overtaken;
         let mut response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
+            // A tool's own model, such as a memory search, may have left its list there.
+            deps.cancel.set_models_tried(Vec::new());
             let sent = match deps.model.complete(&request, deps.cancel) {
                 // The older model gets the blocked request as it is or not at all.
                 Err(ModelError::InvalidRequest(why)) if !request.is_handed_over() => {
@@ -6113,7 +6242,10 @@ fn drive(
                     category,
                     fallback: to,
                 }) => {
-                    request.fallback = Some(take_over(deps, cfg, &mut fallback, category, to)?);
+                    let to = take_over(deps, cfg, fallback, category, *to)?;
+                    request.system.clone_from(&system);
+                    append_uncached_system_note(&mut request.system, to.note());
+                    request.fallback = Some(to);
                     continue;
                 }
                 Err(err) => {
@@ -6122,19 +6254,11 @@ fn drive(
                     {
                         return Err(fence.lost_error());
                     }
-                    // The older model can't be asked after all, so what stands is the block.
-                    if let Some((_, category)) = &fallback
-                        && request.is_handed_over()
-                        && matches!(
-                            err,
-                            ModelError::UnsupportedModel(_)
-                                | ModelError::InvalidRequest(_)
-                                | ModelError::ContextOverflow(_)
-                        )
-                    {
-                        return Err(ModelError::Refused(category.clone()).into());
-                    }
-                    return Err(err.into());
+                    let to = after_a_stand_in(deps, cfg, fallback, &request, err)?;
+                    request.system.clone_from(&system);
+                    append_uncached_system_note(&mut request.system, to.note());
+                    request.fallback = Some(to);
+                    continue;
                 }
             };
             // Alive until the reply's first words: what comes before them (usage, thinking) says
@@ -6193,6 +6317,10 @@ fn drive(
                                 separate = true;
                                 emitted_prior_step = true;
                             }
+                            Err(_) if request.is_handed_over() => {
+                                separate = true;
+                                emitted_prior_step = true;
+                            }
                             Err(_) => {}
                         }
                     }
@@ -6212,7 +6340,10 @@ fn drive(
                     category,
                     fallback: to,
                 }) => {
-                    request.fallback = Some(take_over(deps, cfg, &mut fallback, category, to)?);
+                    let to = take_over(deps, cfg, fallback, category, *to)?;
+                    request.system.clone_from(&system);
+                    append_uncached_system_note(&mut request.system, to.note());
+                    request.fallback = Some(to);
                     continue;
                 }
                 Err(err) => {
@@ -6221,7 +6352,11 @@ fn drive(
                     {
                         return Err(fence.lost_error());
                     }
-                    return Err(err.into());
+                    let to = after_a_stand_in(deps, cfg, fallback, &request, err)?;
+                    request.system.clone_from(&system);
+                    append_uncached_system_note(&mut request.system, to.note());
+                    request.fallback = Some(to);
+                    continue;
                 }
             }
         };
@@ -6229,7 +6364,7 @@ fn drive(
             fence.verify_still_owner()?;
         }
         usage.add(&response.usage);
-        if let Some((to, _)) = &mut fallback {
+        if let Some((to, _)) = fallback.as_mut() {
             to.answered = true;
         }
         deps.telemetry.emit(
@@ -6422,7 +6557,7 @@ fn drive(
         // Some chats show this as a message of its own, others only the turn's last words.
         if let (Some((to, _)), Some(cb)) = (&fallback, dctx.observer.on_delta.as_deref_mut())
             && said
-            && !std::mem::replace(&mut labelled_step, true)
+            && std::mem::replace(&mut labelled_step, to.label()) != to.label()
         {
             cb(&format!("\n\n{}", to.label()));
         }
@@ -6441,6 +6576,8 @@ fn drive(
             && steps_left;
         let batch = CallBatch {
             calls: &calls,
+            history,
+            turn_start: dctx.turn_start,
             start: 0,
             results: Vec::new(),
             forced: None,
@@ -6532,7 +6669,30 @@ fn drive(
     }
 }
 
-/// Hands the rest of a turn whose model was blocked to `to`, once: a second refusal stands. A turn
+/// Who answers after `err`, when that came from a model asked in a blocked one's place: the next
+/// one, or nobody, and then what stands is the block. Any other error stays what it is.
+fn after_a_stand_in(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    fallback: &mut Option<(crate::exec::ModelFallback, String)>,
+    request: &ModelRequest,
+    err: ModelError,
+) -> Result<crate::exec::ModelFallback, TurnError> {
+    let Some((to, category)) = fallback.clone() else {
+        return Err(err.into());
+    };
+    if !request.is_handed_over() || !err.passes_over_a_stand_in() {
+        return Err(err.into());
+    }
+    let (tried, next) = to.passed_over();
+    deps.cancel.set_models_tried(tried);
+    match next {
+        Some(next) => take_over(deps, cfg, fallback, category, next),
+        None => Err(ModelError::Refused(category).into()),
+    }
+}
+
+/// Hands the rest of a turn whose model was blocked to `to`, which is told so in the request. A turn
 /// that goes on after an approval or a restart starts on its own model again.
 fn take_over(
     deps: &TurnDeps,
@@ -6541,7 +6701,8 @@ fn take_over(
     category: String,
     to: crate::exec::ModelFallback,
 ) -> Result<crate::exec::ModelFallback, TurnError> {
-    if fallback.is_some() {
+    // Each model is asked once, so this ends.
+    if (fallback.as_ref()).is_some_and(|(last, _)| to.tried.len() <= last.tried.len()) {
         return Err(ModelError::Refused(category).into());
     }
     deps.telemetry.emit(
@@ -6616,11 +6777,20 @@ pub fn finished_reply(turn: &[Message]) -> Option<String> {
     let mut said = turn.iter().rev().filter(|m| !m.proactive_outbound);
     let last = said.next()?;
     if last.role == Role::User {
-        let calls = said.next()?.tool_uses();
-        let rested = last.content.iter().any(|b| {
-            matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: false, .. }
-                if calls.iter().any(|(id, name, _)| *name == "rest" && tool_use_id == id))
-        });
+        let rested = paired_results(said.next()?, &last.content)
+            .into_iter()
+            .any(|pair| {
+                matches!(
+                    pair,
+                    (
+                        "rest",
+                        Some(ContentBlock::ToolResult {
+                            is_error: false,
+                            ..
+                        })
+                    )
+                )
+            });
         return rested.then(|| crate::SILENT_REPLY.into());
     }
     if last.has_tool_use() {
@@ -6956,6 +7126,97 @@ fn execute_group(
         .collect())
 }
 
+/// Only a previous model step could have shown a search result. Read the paired
+/// calls and answers, so an approval can resume in another process. The last
+/// assistant message is the current batch; its completed calls can consume, but
+/// cannot introduce, matches for their siblings.
+fn untried_matches(
+    history: &[Message],
+    mut start: usize,
+    completed: &[ContentBlock],
+) -> HashSet<String> {
+    // Approval recovery starts at the last user-role message. A harness
+    // continuation is still part of the same turn, never a new request.
+    while start > 0 && history[start].id.is_none()
+        && history[start].content.iter().any(|block| matches!(block,
+            ContentBlock::Text { text, .. } if [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, GO_ON, NOT_SENT]
+                .iter().any(|prefix| text.starts_with(*prefix))))
+    {
+        start = current_turn_start(&history[..start]);
+    }
+    // A restarted turn gets another opening with the same journal key. Other
+    // requests in this chat can have run between its attempts.
+    let mut earlier = Vec::new();
+    let opening = |m: &Message| {
+        m.id.as_deref()
+            .is_some_and(|id| id.starts_with(crate::effort::TURN_MARK))
+    };
+    if opening(&history[start]) {
+        let mut end = start;
+        for (i, message) in history[..start].iter().enumerate().rev() {
+            if opening(message) {
+                if message.id == history[start].id {
+                    earlier.push(i..end);
+                }
+                end = i;
+            }
+        }
+    }
+    let mut used = HashSet::new();
+    let current = (start..history.len()).rev();
+    for index in current.chain(earlier.into_iter().flat_map(|span| span.rev())) {
+        let message = &history[index];
+        if message.role != Role::Assistant {
+            continue;
+        }
+        let results = history.get(index + 1).map_or(completed, |m| &m.content[..]);
+        let calls = paired_results(message, results);
+        if index + 1 < history.len()
+            && let Some((media, failed)) = calls.iter().rev().find_map(|(_, result)| match result {
+                Some(ContentBlock::ToolResult {
+                    tool_search: true,
+                    media,
+                    is_error,
+                    ..
+                }) => Some((media, *is_error)),
+                _ => None,
+            })
+        {
+            if failed {
+                return HashSet::new();
+            }
+            return media
+                .iter()
+                .filter_map(|part| match part {
+                    ContentBlock::ToolReference { tool_name }
+                        if !used.contains(tool_name.as_str()) =>
+                    {
+                        Some(tool_name.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        for (name, result) in calls {
+            if matches!(
+                result,
+                Some(ContentBlock::ToolResult {
+                    is_error: false,
+                    ..
+                })
+            ) {
+                used.insert(name);
+            }
+        }
+    }
+    HashSet::new()
+}
+
+struct SearchMatches<'a> {
+    search: Option<&'a str>,
+    untried: HashSet<String>,
+}
+
 /// Redacts a finished call's output, runs the post-tool hook, records telemetry and appends
 /// the result, with any context the call's hooks added after it.
 fn settle(
@@ -6965,6 +7226,7 @@ fn settle(
     out: ToolOutcome,
     pre_context: &[String],
     results: &mut Vec<ContentBlock>,
+    found: &mut SearchMatches<'_>,
 ) {
     let ToolOutcome {
         content,
@@ -6988,14 +7250,24 @@ fn settle(
     let mut context = pre_context.to_vec();
     context.extend(post.injected_context);
     let content = with_hook_context(content, &context);
-    deps.telemetry.emit(
-        event(deps, cfg, "tool_call", Level::Debug)
-            .attr("tool", call.name.as_str())
-            .attr("is_error", is_error),
-    );
-    results.push(ContentBlock::tool_result_with_media(
-        &call.id, content, is_error, media,
-    ));
+    let mut usage = event(deps, cfg, "tool_call", Level::Debug)
+        .attr("tool", call.name.as_str())
+        .attr("is_error", is_error);
+    let tool_search = found.search == Some(call.name.as_str());
+    if tool_search {
+        usage = usage.attr("tool_search", true);
+    } else if !is_error && found.untried.remove(&call.name) {
+        usage = usage.attr("after_search", true);
+    }
+    deps.telemetry.emit(usage);
+    results.push(ContentBlock::ToolResult {
+        tool_use_id: call.id.clone(),
+        content,
+        tool_search,
+        is_error,
+        cache_control: None,
+        media,
+    });
 }
 
 /// Counts `call`, which took `took` and whose result is the last of `results`, and says there how
@@ -7030,6 +7302,8 @@ fn note_repeat(
 
 struct CallBatch<'a> {
     calls: &'a [ToolCall],
+    history: &'a [Message],
+    turn_start: usize,
     start: usize,
     results: Vec<ContentBlock>,
     forced: Option<(ToolCall, bool)>,
@@ -7068,6 +7342,8 @@ fn process_calls(
 ) -> CallStep {
     let CallBatch {
         calls,
+        history,
+        turn_start,
         start,
         mut results,
         mut forced,
@@ -7085,6 +7361,14 @@ fn process_calls(
         deps.cancel.answers(Arc::clone(message));
     }
     let descriptors = deps.tools.descriptors();
+    let search = descriptors
+        .iter()
+        .find(|d| d.is_tool_search)
+        .map(|d| d.name.as_str());
+    let mut found = SearchMatches {
+        search,
+        untried: untried_matches(history, turn_start, &results),
+    };
     // Unknown tools group with reads: policy refuses them before anything runs.
     let is_read = |name: &str| {
         descriptors
@@ -7182,6 +7466,20 @@ fn process_calls(
             }
         } else {
             let tool = descriptors.iter().find(|d| d.name == calls[i].name);
+            if tool.is_some_and(|d| d.yields_to_warning(&calls[i].input))
+                && deps.cancel.has_unread_words()
+            {
+                deps.telemetry.emit(
+                    event(deps, cfg, "tool_calls_preempted", Level::Info)
+                        .attr("tool", calls[i].name.as_str())
+                        .attr("skipped", calls.len() - i),
+                );
+                skipped(calls, i, &mut results, TOLD_SKIP);
+                return CallStep {
+                    step: Step::Steered(results),
+                    forced_disposition,
+                };
+            }
             let yielding = tool.filter(|d| {
                 d.yields_to_guidance(&calls[i].input) && deps.cancel.has_steering()
                     || d.yields_to_warning(&calls[i].input) && deps.cancel.holds_changes()
@@ -7248,7 +7546,15 @@ fn process_calls(
             // redact model-visible output and mutate `is_error = true`: a succeeded side effect
             // whose output was redacted by a hook still executed and MUST record `Executed`.
             let raw_executor_failed = out.is_error;
-            settle(deps, cfg, &member.call, out, &member.context, &mut results);
+            settle(
+                deps,
+                cfg,
+                &member.call,
+                out,
+                &member.context,
+                &mut results,
+                &mut found,
+            );
             // Redacting the receipt in a post hook doesn't undo a successful rest or tapback.
             if is_rest(&member.call) && !raw_executor_failed {
                 skipped(calls, i + 1, &mut results, "the turn already rested");
@@ -7346,7 +7652,7 @@ fn process_calls(
         }
         if let Err(e) = deps.approvals.put(&cp) {
             let out = ToolOutcome::error(format!("approval could not be recorded: {e}"));
-            settle(deps, cfg, &call, out, &[], &mut results);
+            settle(deps, cfg, &call, out, &[], &mut results, &mut found);
             i += 1;
             if let Some(reason) = note_repeat(breaker, &call, Duration::ZERO, &mut results) {
                 skipped(calls, i, &mut results, "tool loop broken");

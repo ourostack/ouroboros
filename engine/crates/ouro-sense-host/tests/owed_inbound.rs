@@ -20,7 +20,7 @@ use ouro_sense_host::config::{HostConfig, TransportBinding};
 use ouro_sense_host::contacts::{Card, Contacts};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Host, HostParts, OWED_WINDOW_MS, owed_orientation};
-use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
+use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner, Wrote};
 use ouro_sense_sdk::*;
 use serde_json::json;
 use std::sync::{Arc, Mutex, mpsc};
@@ -311,6 +311,53 @@ fn a_recovery_turn_that_answered_with_send_message_settles_the_chat() {
     stop(d, client);
 }
 
+/// The turn said "on it" and failed, and its recovery sent the answer. The message is settled only
+/// if that answer is known to have arrived.
+#[test]
+fn a_recovery_answer_that_may_not_have_arrived_leaves_the_message_owed() {
+    for arrive in [vec![true], vec![false], vec![false, true]] {
+        let lost = arrive.contains(&false);
+        let (runner, _) = model(|req| match req.clean_context {
+            true => TurnReply::Sent,
+            false => refused_outright(),
+        });
+        runner
+            .wrote
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *runner.sends_arrive.lock().unwrap() = arrive;
+        let d = start(None, "v1", runner, T15);
+        let (client, _) = connected(&d);
+        send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+        assert_eq!(owed(&d).is_empty(), !lost);
+        stop(d, client);
+    }
+}
+
+/// The same for a later build's try, where every message it sent has to have arrived. One that may
+/// not have is asked about once on each build, never again and again.
+#[test]
+fn a_later_answer_that_may_not_have_arrived_leaves_the_message_owed() {
+    for arrive in [vec![true], vec![false], vec![false, true]] {
+        let lost = arrive.contains(&false);
+        let d = start(None, "v1", model(|_| refused_outright()).0, T15);
+        let (client, _) = connected(&d);
+        send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+        let mut dir = stop(d, client);
+        for build in ["v2", "v3"] {
+            let (runner, seen) = model(|_| TurnReply::Sent);
+            *runner.sends_arrive.lock().unwrap() = arrive.clone();
+            let d = start(Some(dir), build, runner, T15 + HOUR);
+            let (client, _) = connected(&d);
+            assert!(d.rig.host.wait_idle(T));
+            over(&d, 3 * HOUR);
+            let tries = usize::from(lost || build == "v2");
+            assert_eq!(owed_turns(&seen).len(), tries, "{build}, lost: {lost}");
+            assert_eq!(owed(&d).is_empty(), !lost, "{build}");
+            dir = stop(d, client);
+        }
+    }
+}
+
 #[test]
 fn a_recovery_turn_quotes_the_chats_other_owed_messages_and_answers_by_default() {
     // The recovery turn fails on the first message, then answers on the second.
@@ -544,8 +591,13 @@ fn held_by_a_pause() -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
     held_by_a_pause_on(fixed_build())
 }
 
-fn held_by_a_pause_on(
+fn held_by_a_pause_on(build: (Arc<FnRunner>, Seen)) -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
+    held_by_a_pause_shown(build, text_caps())
+}
+
+fn held_by_a_pause_shown(
     (next_build, seen): (Arc<FnRunner>, Seen),
+    caps: Capabilities,
 ) -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
     let (runner, _) = poisoned_build();
     let d = start(None, "v1", runner, T15);
@@ -557,7 +609,8 @@ fn held_by_a_pause_on(
     let d = start_with(Some(dir), "v2", next_build, T15 + HOUR, |cfg| {
         cfg.outbound_retry_ms = vec![0, 0];
     });
-    let (client, rec) = connected(&d);
+    let (client, rec) = connect(&d.rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
     assert!(d.rig.host.wait_idle(T));
     assert!(owed_turns(&seen).is_empty(), "held while paused");
     (d, client, rec, seen)
@@ -582,9 +635,14 @@ fn resume(d: &Daemon, rec: &Recorder, flag: &str) {
 
 #[test]
 fn a_reply_held_by_a_second_pause_goes_out_once_at_the_next_resume() {
-    for flag in ["paused", "paused:chat"] {
+    // The last waited too long behind another message, so the sense never began it.
+    for (flag, error) in [
+        ("paused", RpcError::paused("sense is paused")),
+        ("paused:chat", RpcError::paused("sense is paused")),
+        ("paused", RpcError::too_late()),
+    ] {
         let (d, client, rec, _) = held_by_a_pause();
-        paused_during_the_next_send(&d, &rec, flag, RpcError::paused("sense is paused"));
+        paused_during_the_next_send(&d, &rec, flag, error);
         resume(&d, &rec, "paused");
         assert_eq!(sent_to(&rec, GROUP).len(), 1, "{flag}: tried once");
         assert_eq!(owed(&d).len(), 1, "{flag}: still owed");
@@ -598,6 +656,141 @@ fn a_reply_held_by_a_second_pause_goes_out_once_at_the_next_resume() {
         assert_eq!(sent_to(&rec, GROUP).len(), 1, "{flag}: answered once");
         stop(d, client);
     }
+}
+
+/// Its first words are in the chat already, so writing it again would show it twice.
+#[test]
+fn a_streamed_reply_whose_end_came_too_late_is_not_written_again() {
+    let seen: Seen = Arc::default();
+    let kept = seen.clone();
+    let streams = FnRunner::new(move |req, on_delta| {
+        kept.lock().unwrap().push(req.clone());
+        on_delta("Sorry Juno, ");
+        TurnReply::Text("Sorry Juno, I'm here.".into())
+    });
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..text_caps()
+    };
+    let (d, client, rec, seen) = held_by_a_pause_shown((streams, seen), caps);
+    paused_during_the_next_send(&d, &rec, "paused", RpcError::too_late());
+    resume(&d, &rec, "paused");
+    let ended = |o: &OutboundParams| o.kind == OutboundKind::StreamFinal;
+    assert!(rec.outbound.lock().unwrap().iter().any(ended));
+    resume(&d, &rec, "paused");
+    assert_eq!(owed_turns(&seen).len(), 1, "written once");
+    stop(d, client);
+}
+
+#[test]
+fn a_question_sent_in_a_pause_is_answered_apart_from_an_owed_turn_still_running() {
+    let (came, hears) = std::sync::mpsc::channel();
+    let hears = std::sync::Mutex::new(hears);
+    let (d, client, rec, seen) = held_by_a_pause_on(model(move |req| {
+        if req.text.contains("Where do we meet?") {
+            return TurnReply::Text("At the library.".into());
+        }
+        // Were the question to join this turn, it would be here soon after it came.
+        if hears.lock().unwrap().recv_timeout(T).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            req.cancel.take_steering();
+        }
+        TurnReply::Text("Yes, still here.".into())
+    }));
+    d.rig
+        .store
+        .set_flag("paused", false, T15 + HOUR + 1)
+        .unwrap();
+    d.rig.host.notify_pause(false);
+    d.rig.host.poll_outage_replays();
+    wait_for("the owed turn runs", || {
+        let turns = d.rig.host.active_turns_snapshot();
+        turns.iter().any(|t| t.steerable)
+    });
+    d.rig
+        .store
+        .set_flag("paused", true, T15 + HOUR + 2)
+        .unwrap();
+    *rec.holding.lock().unwrap() = true;
+    client
+        .send_inbound(&in_group("e2", "juno-ext", "Where do we meet?"))
+        .unwrap();
+    came.send(()).unwrap();
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, GROUP), ["At the library."]);
+    assert_eq!(seen.lock().unwrap().len(), 2, "a turn of its own");
+    stop(d, client);
+}
+
+#[test]
+fn a_question_that_joined_an_owed_turn_is_answered_when_a_pause_holds_that_answer() {
+    let (d, client, rec, seen) = held_by_a_pause_on(model(|req| {
+        if req.text.contains("Where do we meet?") {
+            return TurnReply::Text("At the library.".into());
+        }
+        let until = std::time::Instant::now() + T;
+        while req.cancel.take_steering().is_empty() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        TurnReply::Text("Yes, and at the library.".into())
+    }));
+    let (store, sense) = (d.rig.store.clone(), Arc::downgrade(&rec));
+    let joined = Arc::new(Mutex::new(false));
+    let saw = joined.clone();
+    *rec.during.lock().unwrap() = Some(Box::new(move || {
+        *saw.lock().unwrap() = store.joined_turn("chat:chat-dm:e2").unwrap().is_some();
+        store.set_flag("paused", true, T15 + HOUR + 2).unwrap();
+        *sense.upgrade().unwrap().holding.lock().unwrap() = true;
+    }));
+    (d.rig.store)
+        .set_flag("paused", false, T15 + HOUR + 1)
+        .unwrap();
+    d.rig.host.notify_pause(false);
+    d.rig.host.poll_outage_replays();
+    wait_for("the owed turn runs", || {
+        let turns = d.rig.host.active_turns_snapshot();
+        turns.iter().any(|t| t.steerable)
+    });
+    client
+        .send_inbound(&in_group("e2", "juno-ext", "Where do we meet?"))
+        .unwrap();
+    wait_for("answered in the pause", || {
+        sent_to(&rec, GROUP) == ["At the library."]
+    });
+    assert!(d.rig.host.wait_idle(T));
+    assert!(*joined.lock().unwrap(), "it had joined the owed turn");
+    let now = d.rig.store.joined_turn("chat:chat-dm:e2").unwrap();
+    assert_eq!(now, None, "the owed turn's answer no longer counts as its");
+    assert_eq!(seen.lock().unwrap().len(), 2, "a turn of its own");
+    stop(d, client);
+}
+
+#[test]
+fn a_question_whose_senders_check_was_cut_off_is_answered_in_a_pause_after_a_reconnect() {
+    let (runner, _) = fixed_build();
+    let now = ouro_core::exec::SystemClock.now_ms();
+    let d = start(None, "v1", runner, now);
+    let connect = || {
+        let mut caps = text_caps();
+        caps.actions = vec![ActionName::PersonVouch.as_str().into()];
+        let (client, rec) = connect(&d.rig.host, "chat", "tok-chat", caps);
+        assert!(client.wait_connected(T));
+        *rec.action_result.lock().unwrap() = Some(json!({"known": true}));
+        *rec.holding.lock().unwrap() = true;
+        (client, rec)
+    };
+    d.rig.store.set_flag("paused", true, now).unwrap();
+    let (client, rec) = connect();
+    *rec.action_error.lock().unwrap() =
+        Some(RpcError::new(code::RETRYABLE, "the sense disconnected"));
+    send(&d, &client, &in_group("e1", "colleague-ext", "Thursday?"));
+    assert!(sent_to(&rec, GROUP).is_empty());
+    client.shutdown();
+
+    let (client, rec) = connect();
+    wait_for("answered", || sent_to(&rec, GROUP).len() == 1);
+    assert!(d.rig.host.wait_idle(T));
+    stop(d, client);
 }
 
 #[test]
@@ -693,6 +886,8 @@ fn a_pause_during_the_write_before_an_owed_turn_holds_it_through_a_restart_until
     let (runner, seen) = fixed_build();
     let d = start(Some(dir), "v2", runner, T15 + HOUR);
     let (client, _) = connected(&d);
+    // The connect looks for owed messages by itself, and has to find the pause.
+    assert!(d.rig.host.wait_idle(T));
     let store = &d.rig.store;
     store.set_flag("paused", false, T15 + HOUR).unwrap();
     paused_mid_write(&d.rig, T15 + HOUR + 1, || {
@@ -1360,27 +1555,311 @@ fn a_try_after_the_agent_wrote_there_is_shown_what_it_said() {
     stop(d, client);
 }
 
-/// An outage stops the first try, the second answers with `send_message` and is then cut off too.
-/// The message has its answer, so nothing asks for another.
-#[test]
-fn a_message_answered_by_a_try_that_then_failed_is_not_tried_again() {
-    let (runner, seen) = model(|req| match req.session_id.contains(GROUP) {
-        true => unreachable_model(),
-        false => TurnReply::Text("ok".into()),
+/// Juno asks, the turn sends `sent` with `send_message`, and every try fails with `failed` until
+/// `well`. Then the model says `then`, and complains if it isn't shown what that turn sent.
+fn wrote_then_failed(
+    well: &Arc<Mutex<bool>>,
+    sent: &str,
+    failed: fn() -> TurnReply,
+    then: TurnReply,
+) -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
+    let w2 = well.clone();
+    let shown = format!("before it failed: \"{sent}\"");
+    let (runner, seen) = model(move |req| match *w2.lock().unwrap() {
+        true if !req.text.contains(&shown) => TurnReply::Text("What did I say?".into()),
+        true => then.clone(),
+        false => failed(),
     });
     let wrote = runner.clone();
+    wrote.words.lock().unwrap().text = sent.into();
+    *wrote.wrote_as.lock().unwrap() = Some("chat:chat-dm:e1".into());
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    wrote.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    d.rig
+        .host
+        .send_proactive("chat", GROUP, sent, "p1")
+        .unwrap();
+    (d, client, rec, seen)
+}
+
+fn refused_outright() -> TurnReply {
+    TurnReply::Failed {
+        retryable: false,
+        outage: false,
+        detail: POISONED.into(),
+    }
+}
+
+/// "On it" is no answer, however the turn that said it ends and with or without a turn that
+/// recovers it. The next try is shown it and gives the answer, once.
+#[test]
+fn a_note_before_a_failure_leaves_the_answer_owed() {
+    for failed in [unreachable_model, stood_still, refused_outright] {
+        let well = Arc::new(Mutex::new(false));
+        let answer = TurnReply::Text("Yes, Thursday works.".into());
+        let (d, client, rec, seen) = wrote_then_failed(&well, "On it, one moment.", failed, answer);
+        over(&d, 2 * HOUR);
+        assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+        assert_eq!(sent_to(&rec, GROUP), ["On it, one moment."]);
+        *well.lock().unwrap() = true;
+        over(&d, 2 * HOUR);
+        let sent = sent_to(&rec, GROUP);
+        assert_eq!(sent, ["On it, one moment.", "Yes, Thursday works."]);
+        let tries = owed_turns(&seen);
+        let last = tries.last().unwrap();
+        assert!(last.contains("On it, one moment."), "{last}");
+        assert!(last.contains("A promise isn't an answer"), "{last}");
+        assert!(owed(&d).is_empty());
+        stop(d, client);
+    }
+}
+
+/// What it sent was the whole answer. The try that is shown it, whatever else went to the chat
+/// since, leaves it there, and no later build asks again.
+#[test]
+fn an_answer_before_a_failure_is_not_said_again() {
+    let well = Arc::new(Mutex::new(false));
+    let (d, client, rec, seen) = wrote_then_failed(
+        &well,
+        "Yes, Thursday works.",
+        refused_outright,
+        TurnReply::Silent,
+    );
+    let later = ["Bins go out.", "Rain at six.", "Milk is low."];
+    for words in later {
+        let sent = d.rig.host.send_proactive("chat", GROUP, words, words);
+        sent.unwrap();
+    }
+    *well.lock().unwrap() = true;
+    over(&d, HOUR);
+    assert_eq!(owed_turns(&seen).len(), 1);
+    assert!(owed(&d).is_empty(), "it judged they have their answer");
+    assert_eq!(over(&d, 3 * HOUR), 0);
+    let sent = sent_to(&rec, GROUP);
+    assert_eq!(sent[0], "Yes, Thursday works.");
+    assert_eq!(sent[1..], later);
+    let dir = stop(d, client);
+    let (runner, seen) = fixed_build();
+    let d = start(Some(dir), "v2", runner, T15 + 5 * HOUR);
+    let (client, rec) = connected(&d);
+    over(&d, HOUR);
+    assert!(owed_turns(&seen).is_empty());
+    assert!(sent_to(&rec, GROUP).is_empty());
+    stop(d, client);
+}
+
+/// What it sent may not have arrived, so the agent's silence about it settles nothing.
+#[test]
+fn an_answer_that_may_not_have_arrived_stays_owed() {
+    let well = Arc::new(Mutex::new(false));
+    let words = "Yes, Thursday works.";
+    let (runner, seen) = model({
+        let well = well.clone();
+        move |_| match *well.lock().unwrap() {
+            true => TurnReply::Silent,
+            false => refused_outright(),
+        }
+    });
+    *runner.words.lock().unwrap() = Wrote {
+        by: String::new(),
+        text: words.into(),
+        confirmed: false,
+    };
+    runner
+        .wrote
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
-    send(
-        &d,
-        &client,
-        &inbound("chat-dm", OWNER_CHAT, "alice-ext", "o1", "hi"),
-    );
     send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    *well.lock().unwrap() = true;
+    over(&d, HOUR);
+    let tries = owed_turns(&seen);
+    let shown = format!("\"{words}\" (it may not have arrived");
+    assert!(tries.last().unwrap().contains(&shown), "{tries:?}");
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    stop(d, client);
+}
+
+/// The oldest of eleven owed messages, the one the agent said "on it" about, doesn't fit in the
+/// brief. Silence about the ten that do says nothing of it, so it gets a try of its own.
+#[test]
+fn silence_never_settles_a_message_the_brief_left_out() {
+    let well = Arc::new(Mutex::new(false));
+    let w2 = well.clone();
+    let (runner, seen) = model(move |_| match *w2.lock().unwrap() {
+        true => TurnReply::Silent,
+        false => refused_outright(),
+    });
+    let wrote = runner.clone();
+    *wrote.wrote_as.lock().unwrap() = Some("chat:chat-dm:e1".into());
     wrote.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    for n in 1..=11 {
+        let words = format!("Question {n}?");
+        send(&d, &client, &in_group(&format!("e{n}"), "juno-ext", &words));
+    }
+    *well.lock().unwrap() = true;
+    let before = owed_turns(&seen).len();
     over(&d, 2 * HOUR);
-    assert!(owed_turns(&seen).is_empty(), "{:?}", owed_turns(&seen));
+    let tries = &owed_turns(&seen)[before..];
+    assert_eq!(tries.len(), 2, "{tries:?}");
+    assert!(tries[0].contains("1 older ones not shown"), "{tries:?}");
+    assert!(!tries[0].contains("> Question 1?"), "{tries:?}");
+    assert!(tries[1].contains("> Question 1?"), "{tries:?}");
+    assert_eq!(owed(&d), [(GROUP.to_string(), 10)]);
+    stop(d, client);
+}
+
+/// An answer to the ten that fit says nothing of the one that didn't, so that one is answered next.
+#[test]
+fn an_answer_never_settles_a_message_the_brief_left_out() {
+    let well = Arc::new(Mutex::new(false));
+    let w2 = well.clone();
+    let (runner, seen) = model(move |req| match *w2.lock().unwrap() {
+        true if req.text.contains("> Question 1?") => {
+            TurnReply::Text("And yes to the first.".into())
+        }
+        true => TurnReply::Text("Yes to all ten.".into()),
+        false => refused_outright(),
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    for n in 1..=11 {
+        let words = format!("Question {n}?");
+        send(&d, &client, &in_group(&format!("e{n}"), "juno-ext", &words));
+    }
+    *well.lock().unwrap() = true;
+    let before = owed_turns(&seen).len();
+    over(&d, 2 * HOUR);
+    let tries = &owed_turns(&seen)[before..];
+    assert_eq!(tries.len(), 2, "{tries:?}");
+    assert!(tries[0].contains("1 older ones not shown"), "{tries:?}");
+    assert_eq!(
+        sent_to(&rec, GROUP),
+        ["Yes to all ten.", "And yes to the first."]
+    );
     assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The same when the oldest was answered and that answer may not have arrived: it is asked about at
+/// the next connect.
+#[test]
+fn silence_never_settles_a_lost_reply_the_brief_left_out() {
+    silence_leaves_the_oldest(false);
+}
+
+/// Nor when none of the eleven answers is known to have arrived.
+#[test]
+fn silence_never_settles_the_oldest_of_many_lost_replies() {
+    silence_leaves_the_oldest(true);
+}
+
+fn silence_leaves_the_oldest(all_answered: bool) {
+    let (runner, _) = model(move |req| match req.text.contains("Question 1?") {
+        true if !req.text.contains("Question 2?") => TurnReply::Text("Yes.".into()),
+        _ if all_answered => TurnReply::Text("Yes.".into()),
+        _ => refused_outright(),
+    });
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.senses[0].idempotent_outbound = false;
+    });
+    let (client, rec) = connected(&d);
+    *rec.refusal.lock().unwrap() = Some(RpcError::new(code::INTERNAL_ERROR, "closed"));
+    for n in 1..=11 {
+        let words = format!("Question {n}?");
+        send(&d, &client, &in_group(&format!("e{n}"), "juno-ext", &words));
+    }
+    let mut dir = stop(d, client);
+
+    for (asked, left) in [(false, 11), (true, 10)] {
+        let (runner, seen) = model(|_| TurnReply::Silent);
+        let d = start(Some(dir), "v2", runner, T15 + HOUR);
+        let (client, _) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        let tries = owed_turns(&seen);
+        assert_eq!(tries.len(), 1, "{tries:?}");
+        assert_eq!(tries[0].contains("> Question 1?"), asked, "{tries:?}");
+        assert_eq!(owed(&d), [(GROUP.to_string(), left)]);
+        dir = stop(d, client);
+    }
+}
+
+/// The recovery turn is told of the note and that it is no answer, and its silence settles the
+/// message, unless the note may not have arrived. So does its answer.
+#[test]
+fn a_recovery_turn_judges_what_was_sent_before_the_failure() {
+    let whole = "Yes, Thursday works.";
+    for (words, then, confirmed, sent) in [
+        (whole, TurnReply::Silent, true, 0),
+        (whole, TurnReply::Silent, false, 0),
+        ("Let me look.", TurnReply::Text(whole.into()), true, 1),
+    ] {
+        let (runner, seen) = model(move |req| match req.clean_context {
+            true => then.clone(),
+            false => refused_outright(),
+        });
+        *runner.words.lock().unwrap() = Wrote {
+            by: String::new(),
+            text: words.into(),
+            confirmed,
+        };
+        runner
+            .wrote
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let d = start(None, "v1", runner, T15);
+        let (client, rec) = connected(&d);
+        send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+        let seen = seen.lock().unwrap().clone();
+        let brief = &seen.iter().find(|r| r.clean_context).unwrap().text;
+        assert!(brief.contains("A promise isn't an answer"), "{brief}");
+        assert!(brief.contains(&format!("- \"{words}\"")), "{brief}");
+        assert!(!brief.contains("nothing was sent"), "{brief}");
+        assert_eq!(sent_to(&rec, GROUP).len(), sent);
+        assert_eq!(owed(&d).is_empty(), confirmed);
+        assert_eq!(over(&d, 3 * HOUR), 0, "not asked again");
+        stop(d, client);
+    }
+}
+
+/// The first message's turn said nothing. Silence about the second, which had "on it", says
+/// nothing of the first, so neither is taken as answered.
+#[test]
+fn silence_about_one_message_never_settles_an_older_one() {
+    let (runner, _) = model(
+        move |req| match req.clean_context && req.text.contains("Friday") {
+            true => TurnReply::Silent,
+            false => refused_outright(),
+        },
+    );
+    *runner.wrote_as.lock().unwrap() = Some("chat:chat-dm:e2".into());
+    runner
+        .wrote
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 2)]);
+    stop(d, client);
+}
+
+/// A new message comes before the next try. Its turn is shown what was sent about the owed one.
+#[test]
+fn a_new_message_is_told_what_was_sent_about_an_owed_one() {
+    let well = Arc::new(Mutex::new(false));
+    let both = TurnReply::Text("Yes to both.".into());
+    let (d, client, _, seen) =
+        wrote_then_failed(&well, "On it, one moment.", refused_outright, both);
+    *well.lock().unwrap() = true;
+    send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+    let told = seen.lock().unwrap().last().unwrap().text.clone();
+    assert!(told.contains("Friday"), "{told}");
+    assert!(told.contains("On it, one moment."), "{told}");
+    assert!(told.contains("A promise isn't an answer"), "{told}");
     stop(d, client);
 }
 
@@ -1756,9 +2235,10 @@ fn a_refusal_of_a_later_message_leaves_the_owed_one_owed() {
     stop(d, client);
 }
 
-/// A try answers with `send_message` and then crashes. What it was shown has its answer.
+/// A try writes with `send_message` and then crashes. That may have been only a note, so the message
+/// stays owed and is tried again.
 #[test]
-fn a_message_answered_by_a_try_that_then_crashed_is_not_tried_again() {
+fn a_message_a_try_wrote_about_before_it_crashed_is_still_owed() {
     let (runner, seen) = model(|req| match req.text.contains("[harness: owed]") {
         true => panic!("it crashes"),
         false => stood_still(),
@@ -1771,17 +2251,17 @@ fn a_message_answered_by_a_try_that_then_crashed_is_not_tried_again() {
     wrote.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
     over(&d, 5 * HOUR);
     let tries = owed_turns(&seen).len();
-    assert!((1..=3).contains(&tries), "{tries}");
-    assert!(owed(&d).is_empty());
+    assert!(tries > 3, "{tries}");
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
     stop(d, client);
 }
 
 /// The first try says "on it" and meets an outage. A second message fails for good before the next
 /// try, which is shown it and fails too, or ends with nothing to add. "On it" was no answer to the
-/// second one, so it stays owed.
+/// second one, so it stays owed, and so does the first when its try fails.
 #[test]
 fn what_an_earlier_try_said_does_not_settle_a_later_message() {
-    for ends in ["fails", "adds nothing"] {
+    for (ends, left) in [("fails", 2), ("adds nothing", 1)] {
         let phase = Arc::new(Mutex::new("out"));
         let p2 = phase.clone();
         let (runner, _) = model(move |_| match *p2.lock().unwrap() {
@@ -1806,7 +2286,7 @@ fn what_an_earlier_try_said_does_not_settle_a_later_message() {
         assert_eq!(later(&d, 20_000), 1, "the first message's next try");
         assert_eq!(
             owed(&d),
-            [(GROUP.to_string(), 1)],
+            [(GROUP.to_string(), left)],
             "{ends}: the second is owed"
         );
         *phase.lock().unwrap() = "well";

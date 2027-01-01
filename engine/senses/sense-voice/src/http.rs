@@ -2,6 +2,8 @@
 //! websocket upgrade keeps its `TcpStream` and can be read and written from one polling loop.
 //! Every plain request gets one response and the connection closes.
 
+use ouro_sense_sdk::accept::finish_refusal;
+use ouro_sense_sdk::polled;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -153,10 +155,15 @@ fn serve_connection(mut stream: TcpStream, max_body: usize, service: &Arc<dyn Ht
         Ok(Incoming::Request(req)) => {
             let resp = service.request(req);
             let _ = write_response(&mut stream, &resp);
+            // A body sent without a length was never read.
+            if (400..500).contains(&resp.status) {
+                finish_refusal(&stream);
+            }
         }
         Ok(Incoming::Upgrade { request, leftover }) => service.upgrade(request, stream, leftover),
         Err(resp) => {
             let _ = write_response(&mut stream, &resp);
+            finish_refusal(&stream);
         }
     }
 }
@@ -172,7 +179,7 @@ pub fn read_request(stream: &mut TcpStream, max_body: usize) -> Result<Incoming,
         if buf.len() > MAX_HEAD_BYTES {
             return Err(HttpResponse::text(431, "request head too large"));
         }
-        match stream.read(&mut chunk) {
+        match read_some(stream, &mut chunk) {
             Ok(0) | Err(_) => return Err(HttpResponse::text(400, "incomplete request")),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
@@ -215,13 +222,20 @@ pub fn read_request(stream: &mut TcpStream, max_body: usize) -> Result<Incoming,
     let mut body = leftover;
     body.truncate(length);
     while body.len() < length {
-        match stream.read(&mut chunk) {
+        match read_some(stream, &mut chunk) {
             Ok(0) | Err(_) => return Err(HttpResponse::text(400, "incomplete body")),
             Ok(n) => body.extend_from_slice(&chunk[..n.min(length - body.len())]),
         }
     }
     request.body = body;
     Ok(Incoming::Request(request))
+}
+
+/// Waits before it reads, because on Windows a socket whose read timed out isn't safe to read again,
+/// and [`finish_refusal`] does.
+fn read_some(stream: &mut TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+    polled::wait(stream)?;
+    stream.read(buf)
 }
 
 fn find_head_end(buf: &[u8]) -> Option<usize> {

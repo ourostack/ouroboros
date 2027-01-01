@@ -27,11 +27,19 @@ fn main() {
         .or_else(|| std::env::var("OURO_BUILD_COMMIT").ok())
         .unwrap_or_default();
     println!("cargo:rustc-env=OURO_BUILD_COMMIT={commit}");
+    let package = env::var("CARGO_PKG_NAME").unwrap_or_default();
+    let code = Some(package)
+        .filter(|package| package.starts_with("sense-"))
+        .and_then(|package| code::code(Path::new("../.."), &package))
+        .unwrap_or_default();
+    println!("cargo:rustc-env=OURO_BUILD_CODE={code}");
     lineage(&commit);
 }
 
 use std::{env, path::Path};
 
+#[path = "crates/ouro-cli/src/build_code.rs"]
+mod code;
 #[path = "crates/ouro-cli/src/build_source.rs"]
 mod source;
 

@@ -29,7 +29,7 @@ use crate::util::lock;
 use crate::{PROTOCOL_VERSION, SUPPORTED_VERSIONS};
 use ouro_core::{Alive, CancelToken, exec::MAX_SHELL_TIMEOUT_MS};
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -293,9 +293,22 @@ impl Client {
         cancel: Option<&CancelToken>,
         limit: Option<Duration>,
     ) -> Result<ToolResult> {
+        let meta = key.map(|key| ("bot.ouroboros/idempotency-key".into(), json!(key)));
+        self.call_tool_with(name, arguments, meta.into_iter().collect(), cancel, limit)
+    }
+
+    /// [`Self::call_tool_keyed`] with all that goes in the call's `_meta`.
+    pub fn call_tool_with(
+        &self,
+        name: &str,
+        arguments: Value,
+        meta: Map<String, Value>,
+        cancel: Option<&CancelToken>,
+        limit: Option<Duration>,
+    ) -> Result<ToolResult> {
         let mut params = json!({"name": name, "arguments": arguments});
-        if let Some(key) = key {
-            params["_meta"] = json!({"bot.ouroboros/idempotency-key": key});
+        if !meta.is_empty() {
+            params["_meta"] = Value::Object(meta);
         }
         decode(self.inner.request("tools/call", params, cancel, limit)?)
     }

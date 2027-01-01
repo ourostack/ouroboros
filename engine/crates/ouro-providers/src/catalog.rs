@@ -181,12 +181,13 @@ pub fn output_limit(req: &ModelRequest, discovered: Option<u32>) -> u32 {
 }
 
 /// How long a request's prompt is, with an image counted as the tokens it stands for and not as
-/// its bytes.
+/// its bytes, and without the tools a turn has only the names of.
 fn prompt_bytes(req: &ModelRequest) -> usize {
     let system: usize = req.system.iter().map(|s| s.text.len()).sum();
     let tools: usize = req
         .tools
         .iter()
+        .filter(|t| !t.defer_loading)
         .map(|t| t.name.len() + t.description.len() + t.input_schema.to_string().len())
         .sum();
     // It counts four bytes to a token.
@@ -342,6 +343,10 @@ struct Discovered {
     supported_reasoning_efforts: Option<Vec<String>>,
     tool_calling: Option<bool>,
     endpoint: Option<EndpointFamily>,
+    /// Who made it, when the listing says and it is no experiment.
+    maker: Option<String>,
+    /// How the listing ranks it for a chat with tools: 2 powerful, 1 versatile, 0 neither.
+    strength: u8,
 }
 
 fn first_u32(item: &Value, pointers: &[&str]) -> Option<u32> {
@@ -420,6 +425,21 @@ fn parse_model(item: &Value, preference: &[EndpointFamily]) -> Discovered {
                 .collect::<Vec<_>>()
         });
     Discovered {
+        maker: (item["vendor"].as_str())
+            .filter(|v| !v.is_empty() && *v != "Experimental")
+            .map(str::to_string),
+        strength: match item["model_picker_category"].as_str() {
+            // One its owner hasn't been given, or nobody may pick, isn't offered in its own right.
+            _ if item["model_picker_enabled"] != true
+                || item["policy"]["state"] == "disabled"
+                || flag(item, "/capabilities/supports/tool_calls") != Some(true) =>
+            {
+                0
+            }
+            Some("powerful") => 2,
+            Some("versatile") => 1,
+            _ => 0,
+        },
         context_window: first_u32(
             item,
             &[
@@ -641,6 +661,11 @@ impl ModelCatalog {
         self.fetch(self.settled()).1
     }
 
+    /// Tests a backup sign-in without publishing its models to the active lanes' catalog.
+    pub fn lists_models(&self) -> Result<bool, ModelError> {
+        Ok(self.fetch_listing()?.keys().any(|id| !id.trim().is_empty()))
+    }
+
     /// Asks `/models` now: the URL it asked and the ids it lists, sorted. What `doctor` checks a
     /// lane's model against.
     pub fn offered(&self) -> Result<(String, Vec<String>), ModelError> {
@@ -771,10 +796,16 @@ impl ModelCatalog {
         ids.iter().map(|id| self.info(id)).collect()
     }
 
-    /// The ids of the last listing, without asking for a new one. `None` before there is one.
-    pub(crate) fn known_ids(&self) -> Option<Vec<String>> {
-        let ids: Vec<String> = self.state().models.keys().cloned().collect();
-        (!ids.is_empty()).then_some(ids)
+    /// What the last listing offers, without asking for a new one. `None` before there is one.
+    pub(crate) fn known_models(&self) -> Option<Vec<crate::refusal_fallback::Offered>> {
+        let state = self.state();
+        let offer = |(id, found): (&String, &Discovered)| crate::refusal_fallback::Offered {
+            id: id.clone(),
+            maker: found.maker.clone(),
+            strength: found.strength,
+        };
+        let models: Vec<_> = state.models.iter().map(offer).collect();
+        (!models.is_empty()).then_some(models)
     }
 
     pub fn status(&self) -> CatalogStatus {

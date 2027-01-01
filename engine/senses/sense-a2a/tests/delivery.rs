@@ -1060,3 +1060,16 @@ fn the_sense_publishes_its_own_did_in_its_bundle_for_buddies_to_read_over_ssh() 
     assert!(!dir.path().join("a2a").exists());
     assert_eq!(published_own_did(&loose), None);
 }
+
+/// A paused agent still answers a peer, and what it starts itself waits.
+#[test]
+fn a_paused_agent_answers_a_peer_and_starts_nothing() {
+    let took = r#"{"jsonrpc":"2.0","id":$ID,"result":{"kind":"message","parts":[]}}"#;
+    let (url, asked) = peer(vec![(200, took)]);
+    let rig = Rig::new(Some(&url), None);
+    rig.handler.pause(true);
+    assert!(rig.send("tool:send_message:1").unwrap_err().is_paused());
+    assert!(asked.lock().unwrap().is_empty());
+    rig.send("out:a2a:a2a:question:1").unwrap();
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}

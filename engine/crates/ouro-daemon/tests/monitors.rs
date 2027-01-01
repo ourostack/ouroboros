@@ -1,6 +1,7 @@
 //! Job monitors end to end: `shell` with `wake_on` starts a real sandboxed background job, the
 //! scheduler watches it with no model turn, and wakes the agent through a scheduled task.
 
+use crate::patience::eventually as wait_for;
 use ouro_arc::{
     JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, TASK_WATCHING,
     parse_iso8601_utc_ms,
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn make_bundle(dir: &Path) -> PathBuf {
     let root = dir.join("watcher.ouro");
@@ -244,17 +245,6 @@ impl World {
     }
 }
 
-fn wait_for(mut done: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < end {
-        if done() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    false
-}
-
 #[cfg(unix)]
 #[test]
 fn a_read_that_goes_on_wakes_the_agent_once_it_can_have_the_answer() {
@@ -373,7 +363,7 @@ fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss(
         let id = w.monitor(
             "echo start >> starts; if [ -f checkpoint ]; then echo READY-three; else \
              touch checkpoint; echo READY-one; while [ -f checkpoint ] && [ ! -f more ]; do sleep 0.1; done; \
-             echo READY-two; fi; sleep 60",
+             echo READY-two; fi; sleep 600",
             json!({"wake_on":"line", "match":"^READY", "max_wakes":3, "prompt":"Check site/build"}),
         ).unwrap();
         w.wait_output(&id, "READY-one");
@@ -891,7 +881,8 @@ mod related_alarms {
         let exit = run(
             json!({"command":"echo finished", "wake_on":"exit", "prompt":"Check boats/dock#4"}),
         );
-        assert_eq!(exit.as_object().unwrap().len(), 4);
+        assert_eq!(exit.as_object().unwrap().len(), 5);
+        assert_eq!(exit["portable"], false);
         assert!(exit.get("related_alarms").is_none());
     }
 
@@ -2599,18 +2590,17 @@ fn a_running_scheduler_wakes_the_agent_within_seconds_not_at_its_next_tick() {
         Arc::clone(&daemon),
         Arc::clone(&model) as Arc<dyn ModelExecutor>,
         SchedulerConfig {
-            tick_interval: Duration::from_secs(30),
+            // Far longer than the wait below, so only the job's end can wake it.
+            tick_interval: Duration::from_secs(600),
             run_on_start: false,
             ..SchedulerConfig::default()
         },
     )
     .spawn();
-    let started = Instant::now();
     assert!(wait_for(|| model
         .all()
         .iter()
         .any(|p| p.contains("Report it."))));
-    assert!(started.elapsed() < Duration::from_secs(10));
     handle.stop();
     assert!(arc.get_scheduled_task(&id).unwrap().unwrap().body.status == "completed");
 }

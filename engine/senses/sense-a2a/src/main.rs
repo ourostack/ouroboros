@@ -499,7 +499,7 @@ fn join_relay(agent: &BundleAgent, relay: &str, invite: &str) -> Result<String, 
         })?;
     set_relay(peers_file, Some(client.url()))?;
     Ok(format!(
-        "{} is registered with the relay at {}, named in {}. A peer on the same relay needs this DID in its peers file, and this agent needs the peer's. Then restart the agent: ouro-v2 restart --bundle {}",
+        "{} is registered with the relay at {}, named in {}. A peer on the same relay needs this DID in its peers file, and this agent needs the peer's. Then restart the agent: ouro-v2 restart --sense a2a --bundle {}",
         me.did,
         client.url(),
         peers_file.display(),
@@ -530,7 +530,7 @@ fn leave_relay(agent: &BundleAgent) -> Result<String, String> {
         Err(e) => format!(". Before that, give each peer a `url` or take it out: {e}"),
     };
     Ok(format!(
-        "{} is off the relay at {relay}. Restart the agent: ouro-v2 restart --bundle {}{next}",
+        "{} is off the relay at {relay}. Restart the agent: ouro-v2 restart --sense a2a --bundle {}{next}",
         agent.me.did,
         agent.bundle.display()
     ))
@@ -584,7 +584,7 @@ fn change_key(home: &Path, id: &str, bundle: &Path) -> Result<String, String> {
         })
         .map_err(|e| e.to_string())?;
     let mut lines = vec![format!(
-        "changed the key for `{id}` from {} to {}. The running agent signs with the old key until you restart it: ouro-v2 restart --bundle {}",
+        "changed the key for `{id}` from {} to {}. The running agent signs with the old key until you restart it: ouro-v2 restart --sense a2a --bundle {}",
         old.did,
         new.did,
         bundle.display()
@@ -1224,7 +1224,11 @@ mod tests {
         let said = change_key(&home, "slugger", &bundle).unwrap();
         let new = did();
         assert_ne!(new, old);
-        assert!(said.contains(&old) && said.contains(&new) && said.contains("ouro-v2 restart"));
+        assert!(
+            said.contains(&old)
+                && said.contains(&new)
+                && said.contains("ouro-v2 restart --sense a2a")
+        );
         assert!(said.contains("ouro vault escrow --agent slugger"), "{said}");
         assert_eq!(published_own_did(&state).as_deref(), Some(new.as_str()));
         let kept = own_handoffs(&bundle).unwrap();

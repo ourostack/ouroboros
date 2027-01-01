@@ -1745,21 +1745,70 @@ impl ArcStore {
     }
 
     /// A replay can finish after another turn in the same chat. Only sends bound
-    /// to this turn's own tool calls count, regardless of the inbound key's shape.
+    /// to the tool calls of this turn, or of another try at the message it answers, count.
     pub fn echoes_imessage(&self, turn: &str, chat: &str, text: &str) -> Result<bool> {
+        let message = crate::owed::answers(turn);
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
-                "SELECT json_extract(p.payload, '$.text') FROM side_effect_journal j
+                "SELECT json_extract(p.payload, '$.text'), json_extract(owner.body, '$')
+                 FROM side_effect_journal j
                  JOIN side_effect_payloads p USING (idempotency_key)
                  JOIN runtime_blobs owner ON owner.key = 'send-turn:' || j.idempotency_key
-                 WHERE owner.body = json_quote(?1)
+                 WHERE (owner.body IN (json_quote(?1), json_quote(?3))
+                        OR substr(json_extract(owner.body, '$'), 1, length(?4)) = ?4)
                    AND j.action = 'sense.outbound' AND j.status IN ('attempted', 'unknown', 'receipt')
                    AND json_extract(p.payload, '$.transport') = 'imessage'
                    AND json_extract(p.payload, '$.conversation_id') = ?2",
             )?;
-            let mut rows = stmt.query(params![turn, chat])?;
+            let replay = crate::owed::OWED_REPLAY_PREFIX;
+            let mut rows = stmt.query(params![turn, chat, message, replay])?;
             while let Some(row) = rows.next()? {
+                let owner: Option<String> = row.get(1)?;
+                if owner.is_none_or(|owner| crate::owed::answers(&owner) != message) {
+                    continue;
+                }
                 if row.get::<_, Option<String>>(0)?.is_some_and(|sent| sent.trim() == text.trim()) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    /// Whether another try at the message that `send` is about already got these words, with these
+    /// files, to the chat. What this same turn sent doesn't count: it may mean to say it twice.
+    pub fn sent_by_another_try(
+        &self,
+        send: &str,
+        chat: &str,
+        text: &str,
+        attachments: &Value,
+    ) -> Result<bool> {
+        self.read_transaction(|tx| {
+            let owner =
+                "SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = 'send-turn:' || ?1";
+            let turn: Option<String> = tx
+                .conn()
+                .query_row(owner, [send], |r| r.get(0))
+                .optional()?;
+            let Some(turn) = turn else {
+                return Ok(false);
+            };
+            let mut stmt = tx.conn().prepare(
+                "SELECT json_extract(owner.body, '$')
+                 FROM side_effect_journal j
+                 JOIN side_effect_payloads p USING (idempotency_key)
+                 JOIN runtime_blobs owner ON owner.key = 'send-turn:' || j.idempotency_key
+                 WHERE j.action = 'sense.outbound' AND j.status = 'receipt'
+                   AND json_extract(p.payload, '$.transport') = 'imessage'
+                   AND json_extract(p.payload, '$.conversation_id') = ?1
+                   AND json_extract(p.payload, '$.text') = ?2
+                   AND coalesce(json_extract(p.payload, '$.attachments'), '[]') = ?3",
+            )?;
+            let mut rows = stmt.query(params![chat, text, attachments.to_string()])?;
+            while let Some(row) = rows.next()? {
+                let other: String = row.get(0)?;
+                if other != turn && crate::owed::answers(&other) == crate::owed::answers(&turn) {
                     return Ok(true);
                 }
             }

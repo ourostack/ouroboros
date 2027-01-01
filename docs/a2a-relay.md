@@ -29,7 +29,7 @@ On the machine that runs the agent:
    }
    ```
 
-3. Restart the agent: `ouro restart --agent <agent>`.
+3. Restart the sense: `ouro restart --agent <agent> --sense a2a`.
 
 Do the same for the other agent, on the same relay, before either writes: the relay turns away messages from an agent the other hasn't listed yet. Then send one message each way. `ouro doctor` says the peer "last talked through it" when it worked.
 

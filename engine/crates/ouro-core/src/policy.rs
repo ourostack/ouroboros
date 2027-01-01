@@ -1123,7 +1123,7 @@ impl PolicyEngine {
         let Some(desc) = desc else {
             return PolicyDecision::Deny(format!("unknown tool `{}`", call.name));
         };
-        if desc.effect != Effect::Read && trust < Trust::Friend {
+        if desc.effect != Effect::Read && !desc.checks_trust && trust < Trust::Friend {
             return PolicyDecision::Deny(format!(
                 "`{}` changes things and needs friend trust; effective trust is {:?}",
                 desc.name, trust

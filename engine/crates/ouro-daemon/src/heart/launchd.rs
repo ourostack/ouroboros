@@ -215,6 +215,30 @@ impl Service {
         run("launchctl", &["print", &self.target()]).is_ok()
     }
 
+    /// The command its plist runs, once it can be read.
+    pub fn command(&self, run: Runner<'_>) -> Option<Vec<String>> {
+        let plist = self.plist.to_string_lossy();
+        plist_arguments(&run("plutil", &["-convert", "json", "-o", "-", &plist]).ok()?)
+    }
+
+    /// The command launchd has loaded for it, which an edited plist doesn't change until a reload, and
+    /// how long its process has run, to the second.
+    pub fn running(&self, run: Runner<'_>) -> Option<(Vec<String>, Duration)> {
+        let printed = run("launchctl", &["print", &self.target()]).ok()?;
+        let mut lines = printed.lines().map(str::trim);
+        let pid = lines.clone().find_map(|l| l.strip_prefix("pid = "))?;
+        lines.find(|l| *l == "arguments = {")?;
+        let command = lines.take_while(|l| *l != "}").map(String::from).collect();
+        let etime = run("ps", &["-o", "etime=", "-p", pid]).ok()?;
+        // `[[days-]hours:]minutes:seconds`.
+        let (days, clock) = etime.trim().split_once('-').unwrap_or(("0", etime.trim()));
+        let seconds = clock.split(':').try_fold(0, |sum: u64, part| {
+            part.parse::<u64>().ok().map(|part| sum * 60 + part)
+        })?;
+        let age = Duration::from_secs(days.parse::<u64>().ok()? * 86_400 + seconds);
+        Some((command, age))
+    }
+
     /// Whether launchd would load this job again once it is booted out.
     pub fn loadable(&self, run: Runner<'_>) -> Result<(), String> {
         check_gui(run, &self.domain).map_err(|e| format!("can't load {}: {e}", self.label))?;

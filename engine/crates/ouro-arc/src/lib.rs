@@ -118,5 +118,5 @@ pub use store::{
     KIND_PRESENCE, KIND_SCHEDULED_TASKS, Lane, OnTrial, Record, Records, TYPED_KINDS, Tx,
     bundle_db_path, not_live_db,
 };
-pub use store::{PRIVATE_STATE, close_state};
+pub use store::{KIND_MODEL_BLOCKS, PRIVATE_STATE, close_state};
 pub use util::day_from_ms;

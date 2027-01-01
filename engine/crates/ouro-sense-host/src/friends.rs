@@ -66,6 +66,16 @@ pub fn same_address(a: &str, b: &str) -> bool {
     handles_match_phone_or_ci(a, b)
 }
 
+/// `number` the way a phone line dials it, when its country is known.
+pub fn to_dial(number: &str) -> String {
+    let whole = |digits: &String| {
+        number.trim_start().starts_with('+') || digits.len() == 11 && digits.starts_with('1')
+    };
+    normalize_phone_handle(number)
+        .filter(whole)
+        .map_or_else(|| number.to_owned(), |digits| format!("+{digits}"))
+}
+
 /// `raw` from a contact card the way iMessage writes an address, or `None` when it isn't a whole
 /// number or an email. A number without its country code is taken for one only at the 10 digits
 /// [`same_address`] reads as North American.
@@ -297,7 +307,7 @@ const CHANNELS: [&str; 7] = [
 ];
 
 /// Where a caller's number is looked up.
-const CALLER: [&str; 3] = ["voice", "voice_pstn", "imessage"];
+pub(crate) const CALLER: [&str; 3] = ["voice", "voice_pstn", "imessage"];
 
 /// The kinds of id with which `a` and `b` both claim one sender. A group chat they are both in is
 /// none.

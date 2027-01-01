@@ -31,6 +31,8 @@ mod models_switch;
 mod monitors;
 mod one_being;
 mod owed_inbound;
+#[path = "../../../test-support/patience.rs"]
+mod patience;
 mod peers;
 mod personal_continuity;
 mod proactive_send;

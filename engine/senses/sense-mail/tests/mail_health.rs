@@ -197,9 +197,13 @@ impl Rig {
 
     /// Asks the sense to email `to` and returns whether it reported the send done.
     fn reply(&self, id: u64, to: &str) -> bool {
+        self.send(id, to, &format!("mail-out-{id}"))
+    }
+
+    fn send(&self, id: u64, to: &str, key: &str) -> bool {
         let out = OutboundParams {
             meta: self.host.meta(),
-            idempotency_key: format!("mail-out-{id}"),
+            idempotency_key: key.into(),
             transport: "mail".into(),
             conversation_id: to.into(),
             thread_id: None,
@@ -526,6 +530,17 @@ fn failing_reads_or_sends_in_a_row_turn_health_503_without_their_error_text() {
     rig.stop();
 }
 
+/// A paused agent still answers whoever mails it, and mail it starts itself waits.
+#[test]
+fn a_paused_agent_answers_mail_and_starts_none() {
+    let rig = start(true);
+    let paused = json!({"paused": true});
+    assert!(rig.host.push(method::PAUSE, &paused, None));
+    assert!(!rig.send(1, FRIEND, "tool:send_message:1"));
+    assert!(rig.send(2, FRIEND, "out:mail:mail:question:1"));
+    rig.stop();
+}
+
 #[test]
 fn health_answers_this_machine_only_and_only_get_health() {
     let rig = start(true);
@@ -648,4 +663,67 @@ fn a_stopped_health_server_frees_its_port() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Sends all of `request`, then reads to the end of the reply. A connection that is reset instead
+/// of ended is an error.
+fn send_then_read(addr: SocketAddr, request: &[u8]) -> io::Result<String> {
+    let mut caller = TcpStream::connect(addr)?;
+    caller.set_read_timeout(Some(Duration::from_secs(30)))?;
+    caller.write_all(request)?;
+    let mut reply = String::new();
+    caller.read_to_string(&mut reply)?;
+    Ok(reply)
+}
+
+#[test]
+fn a_caller_refused_while_still_sending_reads_the_refusal_and_then_the_end() {
+    let rig = start(true);
+    let sent = "x".repeat(8 * 1024 * 1024);
+    for (request, status, why) in [
+        (
+            format!("GET /health HTTP/1.1\r\nX-Long: {sent}"),
+            "400 Bad Request",
+            "bad request",
+        ),
+        (
+            format!(
+                "POST /health HTTP/1.1\r\nContent-Length: {}\r\n\r\n{sent}",
+                sent.len()
+            ),
+            "405 Method Not Allowed",
+            "use GET",
+        ),
+    ] {
+        let reply = send_then_read(rig.addr(), request.as_bytes())
+            .unwrap_or_else(|e| panic!("{status}: {e}"));
+        assert!(
+            reply.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+            "{reply}"
+        );
+        assert!(
+            reply.ends_with(&format!(r#""problem":"{why}"}}"#)),
+            "{reply}"
+        );
+    }
+    rig.stop();
+}
+
+#[test]
+fn a_caller_past_the_connection_limit_reads_why_and_then_the_end() {
+    let rig = start(true);
+    let _served: Vec<_> = (0..16)
+        .map(|_| TcpStream::connect(rig.addr()).unwrap())
+        .collect();
+    let request = format!(
+        "GET /health HTTP/1.1\r\nX-Long: {}",
+        "x".repeat(8 * 1024 * 1024)
+    );
+    let reply = send_then_read(rig.addr(), request.as_bytes()).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+    assert!(
+        reply.ends_with(r#""problem":"too many callers at once; ask again"}"#),
+        "{reply}"
+    );
+    rig.stop();
 }

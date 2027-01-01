@@ -233,6 +233,10 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Leave out of the cache what no run can use
+        if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        run: python3 tools/trim_cargo_cache.py
+
       # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
       # main's within minutes, and only main's can be read by all of them (#3074).
       - name: Save main's cargo cache
@@ -297,6 +301,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Leave out of the cache what no run can use
+        if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        run: python3 tools/trim_cargo_cache.py
+
       # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
       # main's within minutes, and only main's can be read by all of them (#3074).
       - name: Save main's cargo cache
@@ -311,7 +319,7 @@ jobs:
 
   # Summary gate for required branch/merge-queue status checks. It passes when `changes` reports no
   # watched paths changed, or when `sim-and-eval` and `lived-in` succeed. A pass is a skip, which
-  # needs no machine: rust-v2.yml's gate says why, and why the name is plain text.
+  # needs no machine. The name is plain text, because GitHub doesn't work out a skipped job's name.
   gate:
     name: rust-v2-sim
     needs: [changes, sim-and-eval, lived-in]

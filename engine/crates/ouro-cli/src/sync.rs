@@ -1931,7 +1931,9 @@ fn clear_dead_lock(root: &Path) {
                 .is_some_and(|age| age > DEAD_LOCK)
     });
     if dead && fs::remove_file(&lock).is_ok() {
-        eprintln!("bundle sync: removed an index.lock that a git process left behind");
+        crate::printing::say_err!(
+            "bundle sync: removed an index.lock that a git process left behind"
+        );
     }
 }
 
@@ -2042,7 +2044,7 @@ fn cycle(
         && let Err(why) = repo.long(&["push", "--quiet", remote, &format!(":{own}")])
     {
         // Harmless there, and the next pass tries again.
-        eprintln!("bundle sync: could not remove {own}: {why}");
+        crate::printing::say_err!("bundle sync: could not remove {own}: {why}");
     }
     let sizes = repo.git(&["count-objects", "-v"])?;
     let kib: u64 = sizes
@@ -2083,7 +2085,7 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
         Err(why) => {
             let trying_again = may_pass(&why) && before["problem"].is_null();
             if before["problem"] != json!(why) {
-                eprintln!("bundle sync: {why}");
+                crate::printing::say_err!("bundle sync: {why}");
             }
             json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why, "trying_again": trying_again})
         }
@@ -2098,7 +2100,7 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     if let Err(e) = fs::write(&pending, format!("{now:#}\n"))
         .and_then(|()| fs::rename(&pending, record_path(root)))
     {
-        eprintln!("bundle sync: could not record what happened: {e}");
+        crate::printing::say_err!("bundle sync: could not record what happened: {e}");
     }
     ok
 }
@@ -2256,8 +2258,12 @@ mod tests {
                 .output()
                 .unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
-            assert!(out.status.success(), "{script}: {err}");
             let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{script}\nstatus: {}\nstdout:\n{said}\nstderr:\n{err}",
+                out.status
+            );
             said.replace("\r\n", "\n").trim().to_string()
         }
 
@@ -2286,6 +2292,24 @@ mod tests {
             assert_eq!(self.sh("git -C remote.git show main:diary.md"), "local");
             assert_eq!(self.sh("git -C remote.git show main:b.md"), "remote");
             assert_eq!(self.sh("git -C twin.ouro status --porcelain"), "");
+        }
+    }
+
+    #[test]
+    fn a_failed_fixture_reports_its_status_and_both_output_streams() {
+        let w = World::new();
+        for stderr in ["", "fixture stderr"] {
+            let script = format!("printf 'fixture stdout'; printf '{stderr}' >&2; exit 7");
+            let failure = std::panic::catch_unwind(|| w.sh(&script)).unwrap_err();
+            let message = failure.downcast_ref::<String>().unwrap();
+            assert!(message.contains(&script), "{message}");
+            assert!(
+                message.contains("status: exit code: 7")
+                    || message.contains("status: exit status: 7"),
+                "{message}"
+            );
+            assert!(message.contains("stdout:\nfixture stdout"), "{message}");
+            assert!(message.contains(&format!("stderr:\n{stderr}")), "{message}");
         }
     }
 
@@ -2902,11 +2926,21 @@ exec cat
                at=$(git rev-parse HEAD) to=$(git rev-parse origin/main)
                echo files $at $to $to > state/bundle-sync-interrupted
                printf 'new\377\376\303' > a.bin && git reset -q --mixed origin/main");
+        let partial = b"new\xff\xfe\xc3";
+        assert_eq!(fs::read(w.bundle().join("a.bin")).unwrap(), partial);
+        assert_eq!(
+            w.sh("git -C remote.git show main:a.bin | od -An -tx1 | tr -d ' \\r\\n'"),
+            "6e6577fffec3a9656e64"
+        );
         let remote = w.sh("git -C remote.git rev-parse main");
         assert_eq!(w.sh("git -C twin.ouro rev-parse HEAD"), remote);
-        assert!(!w.sync());
-        assert!(w.line().1.contains("`a.bin`"), "{:?}", w.line());
-        assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
+        for _ in 0..2 {
+            assert!(!w.sync(), "{:?}", w.line());
+            assert!(w.line().1.contains("`a.bin`"), "{:?}", w.line());
+            assert_eq!(fs::read(w.bundle().join("a.bin")).unwrap(), partial);
+            assert!(w.bundle().join(INTERRUPTED).exists());
+            assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
+        }
     }
 
     #[test]

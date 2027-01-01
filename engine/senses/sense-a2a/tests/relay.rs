@@ -3,6 +3,7 @@
 
 use crate::delivery::{endpoint, message};
 use crate::handoff::Bundle;
+pub(crate) use crate::patience::until;
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
     AttachmentRef, Frame, HealthStatus, Limits, NullSink, SenseHandler, code, method, now_ms,
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Default)]
 struct Mailbox {
@@ -169,14 +170,6 @@ impl FakeRelay {
 
     pub(crate) fn waiting_for(&self, did: &str) -> usize {
         self.state.lock().unwrap().boxes[did].queue.len()
-    }
-}
-
-pub(crate) fn until(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !done() {
-        assert!(Instant::now() < deadline, "never happened: {what}");
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

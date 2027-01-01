@@ -1,6 +1,7 @@
 //! A message Teams got a 200 for reaches the agent once, whatever the sense or the host does.
 
 use crate::common::*;
+use crate::patience::until;
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, Limits, RpcError, code};
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const T: Duration = Duration::from_secs(20);
 /// Long enough for a second copy of a message to show itself.
@@ -74,7 +75,9 @@ impl Sink {
 
     /// What it took, once it has `n` and no more follow.
     fn exactly(&self, n: usize) -> Vec<InboundParams> {
-        until(|| self.taken.lock().unwrap().len() >= n);
+        until("enough messages arrive", || {
+            self.taken.lock().unwrap().len() >= n
+        });
         std::thread::sleep(QUIET);
         let taken = self.taken.lock().unwrap().clone();
         assert_eq!(taken.len(), n, "{taken:?}");
@@ -86,14 +89,6 @@ fn said(p: &InboundParams) -> String {
     match &p.content_blocks[..] {
         [ouro_sense_sdk::ContentBlock::Text { text }] => text.clone(),
         other => format!("{other:?}"),
-    }
-}
-
-fn until(done: impl Fn() -> bool) {
-    let give_up = Instant::now() + T;
-    while !done() {
-        assert!(Instant::now() < give_up, "it never happened");
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -171,7 +166,9 @@ fn start_without_a_host(dir: &Path, fake: &Fake) -> (Process, String) {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    until(|| std::net::TcpStream::connect(listen).is_ok());
+    until("the sense listens", || {
+        std::net::TcpStream::connect(listen).is_ok()
+    });
     (Process(sense), format!("http://{listen}/api/messages"))
 }
 
@@ -262,7 +259,9 @@ fn a_message_handed_over_twice_keeps_its_key() {
     let file = kept(staging.path()).pop().expect("saved before the 200");
     let before = std::fs::read(&file).unwrap();
     sink.set_down(false);
-    until(|| kept(staging.path()).is_empty());
+    until("nothing is kept any more", || {
+        kept(staging.path()).is_empty()
+    });
     drop(first);
 
     std::fs::write(&file, before).unwrap();
@@ -271,7 +270,9 @@ fn a_message_handed_over_twice_keeps_its_key() {
     let (once, twice) = (sink.exactly(1), again.exactly(1));
     assert_eq!(once[0].idempotency_key, twice[0].idempotency_key);
     assert_eq!(once[0].attachments, twice[0].attachments);
-    until(|| kept(staging.path()).is_empty());
+    until("nothing is kept any more", || {
+        kept(staging.path()).is_empty()
+    });
 }
 
 /// Teams' link to a file works for a while only, so a file that is here isn't fetched again.
@@ -283,7 +284,7 @@ fn a_file_already_fetched_outlives_its_link() {
     let sink = Sink::is_down();
     let first = webhook(staging.path(), &sink);
     assert_eq!(post(&first, &with_file(&fake, "f1", "read this")), 200);
-    until(|| *sink.tries.lock().unwrap() > 0);
+    until("the message is tried", || *sink.tries.lock().unwrap() > 0);
     drop(first);
 
     fake.fail_next_get(404);
@@ -314,7 +315,9 @@ fn words_sent_while_the_host_is_away_arrive_once_and_in_order() {
     assert_eq!(post(&hook, &message(svc, "t3", "I mean it")), 200);
     sink.exactly(4);
     assert_eq!(sink.texts(), ["send it", "wait", "don't", "I mean it"]);
-    until(|| kept(staging.path()).is_empty());
+    until("nothing is kept any more", || {
+        kept(staging.path()).is_empty()
+    });
 }
 
 #[test]
@@ -346,10 +349,12 @@ fn only_a_final_refusal_ends_the_wait() {
     *sink.refusal.lock().unwrap() = Some(code::INTERNAL_ERROR);
     let hook = webhook(staging.path(), &sink);
     assert_eq!(post(&hook, &with_file(&fake, "f1", "read this")), 200);
-    until(|| *sink.tries.lock().unwrap() > 2);
+    until("the message is tried", || *sink.tries.lock().unwrap() > 2);
     assert_eq!(kept(staging.path()).len(), 1);
     *sink.refusal.lock().unwrap() = Some(code::FORBIDDEN);
-    until(|| kept(staging.path()).is_empty());
+    until("nothing is kept any more", || {
+        kept(staging.path()).is_empty()
+    });
     let tries = *sink.tries.lock().unwrap();
     std::thread::sleep(QUIET);
     assert_eq!(*sink.tries.lock().unwrap(), tries);
@@ -474,9 +479,11 @@ fn one_bad_message() {
     let sink = Arc::new(Buggy::default());
     let hook = webhook(staging.path(), &sink);
     assert_eq!(post(&hook, &with_file(&fake, "f1", "bad")), 200);
-    until(|| *sink.tries.lock().unwrap() == 3);
+    until("the message is tried", || *sink.tries.lock().unwrap() == 3);
     assert_eq!(post(&hook, &with_file(&fake, "f2", "good")), 200);
-    until(|| sink.taken.texts() == ["good"]);
+    until("the good message arrives", || {
+        sink.taken.texts() == ["good"]
+    });
     std::thread::sleep(QUIET);
     assert_eq!(*sink.tries.lock().unwrap(), 3, "left for the next start");
     assert_eq!(kept(staging.path()).len(), 1);

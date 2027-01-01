@@ -184,7 +184,7 @@ pub struct IMessageHandler {
     shutdown: Arc<ShutdownSignal>,
     paused: AtomicBool,
     delivery_dir: Option<PathBuf>,
-    deliveries: Mutex<Option<Book>>,
+    deliveries: Mutex<Option<Arc<Book>>>,
     receipts: Mutex<BoundedMap<Result<DeliveryReceipt, RpcError>>>,
     streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
     typing: Mutex<TypingBook>,
@@ -223,7 +223,7 @@ impl IMessageHandler {
     /// send's disk waits (#3691). A failure is logged here, and the first send tries again.
     pub(crate) fn open_delivery_book(&self) {
         match Book::open(self.delivery_dir.as_deref()) {
-            Ok(book) => *lock(&self.deliveries) = Some(book),
+            Ok(book) => *lock(&self.deliveries) = Some(Arc::new(book)),
             Err(why) => self.emit(
                 "delivery_log_not_open",
                 Level::Warn,
@@ -235,11 +235,13 @@ impl IMessageHandler {
         }
     }
 
-    fn delivery_book<'a>(&self, book: &'a mut Option<Book>) -> Result<&'a Book, RpcError> {
-        match book {
-            Some(open) => Ok(open),
-            None => Ok(book.insert(Book::open(self.delivery_dir.as_deref()).map_err(storage)?)),
+    fn delivery_book(&self) -> Result<Arc<Book>, RpcError> {
+        let mut book = lock(&self.deliveries);
+        if let Some(open) = &*book {
+            return Ok(Arc::clone(open));
         }
+        let opened = Book::open(self.delivery_dir.as_deref()).map_err(storage)?;
+        Ok(Arc::clone(book.insert(Arc::new(opened))))
     }
 
     /// Where this sense listens for BlueBubbles' events, secret included; set once at start.
@@ -268,7 +270,7 @@ impl IMessageHandler {
     }
 
     /// Stops all active typing keepalives and sends BlueBubbles stop-typing calls for every
-    /// active chat (used on pause, disconnect, and shutdown).
+    /// active chat (used on disconnect and shutdown).
     pub fn stop_all_typing(&self) {
         let active: Vec<String> = lock(&self.typing)
             .active
@@ -482,8 +484,7 @@ impl IMessageHandler {
         mode: SendMode,
     ) -> Result<DeliveryReceipt, RpcError> {
         let started = Instant::now();
-        let mut books = lock(&self.deliveries);
-        let book = self.delivery_book(&mut books)?;
+        let book = self.delivery_book()?;
         let mut delivery = book.lookup(&self.api, p, mode != SendMode::New)?;
         if let Some(receipt) = delivery.receipt {
             return Ok(receipt);
@@ -491,7 +492,7 @@ impl IMessageHandler {
         if mode == SendMode::Check && delivery.not_started {
             return Err(target_not_looked_up("it did not answer in time"));
         }
-        if self.paused.load(Ordering::SeqCst) {
+        if p.waits_for_resume() && self.paused.load(Ordering::SeqCst) {
             return Err(RpcError::paused("sense is paused"));
         }
         let mut text = p.text.clone();
@@ -734,8 +735,7 @@ impl IMessageHandler {
         let files = if parts.is_empty() {
             Vec::new()
         } else {
-            let mut books = lock(&self.deliveries);
-            let book = self.delivery_book(&mut books)?;
+            let book = self.delivery_book()?;
             let mut delivery = book.lookup(&self.api, p, false)?;
             delivery.reply_to = s.reply_to.clone();
             self.post_parts(p, &mut delivery, &parts, started, SendMode::New)
@@ -947,7 +947,10 @@ impl SenseHandler for IMessageHandler {
         {
             return r;
         }
-        if p.kind == OutboundKind::StreamStart && self.paused.load(Ordering::SeqCst) {
+        if p.kind == OutboundKind::StreamStart
+            && p.waits_for_resume()
+            && self.paused.load(Ordering::SeqCst)
+        {
             return Err(RpcError::paused("sense is paused"));
         }
         // A send ends the chat's typing indicator whether it lands or fails. The keepalive
@@ -983,9 +986,6 @@ impl SenseHandler for IMessageHandler {
     fn typing(&self, p: TypingParams) {
         match p.state {
             TypingState::Start => {
-                if self.paused.load(Ordering::SeqCst) {
-                    return;
-                }
                 let now = now_ms();
                 let mut keep = TypingKeepalive::new(self.cfg.typing_refresh_ms);
                 keep.tick(now);
@@ -1109,9 +1109,6 @@ impl SenseHandler for IMessageHandler {
 
     fn pause(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
-        if paused {
-            self.stop_all_typing();
-        }
     }
 
     /// BlueBubbles answers, iMessage is signed in, and events are posted to this sense.

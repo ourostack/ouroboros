@@ -8,16 +8,27 @@
 // same file list, so each file runs on exactly one shard; the merge job checks
 // that with checkShardLists before it trusts the merged coverage.
 //
-// Refresh the weights from a single-runner coverage job log:
-//   node .github/scripts/coverage-shards.cjs weights <job.log> > .github/coverage-shard-weights.json
+// Refresh the weights from a run's shards:
+//   gh run download <run> -p 'coverage-shard-*' -D shards
+//   node .github/scripts/coverage-shards.cjs weights shards > .github/coverage-shard-weights.json
 const fs = require("fs")
+const path = require("path")
 
 // Files the weights file does not know yet (new tests) get the median weight.
-function assignShards(files, weights, count) {
+function weigher(files, weights) {
   const known = files.map((file) => weights[file]).filter((value) => typeof value === "number").sort((a, b) => a - b)
   const fallback = known.length > 0 ? known[Math.floor(known.length / 2)] : 1
-  const weightOf = (file) => (typeof weights[file] === "number" ? weights[file] : fallback)
-  const order = [...files].sort((a, b) => weightOf(b) - weightOf(a) || (a < b ? -1 : a > b ? 1 : 0))
+  return (file) => (typeof weights[file] === "number" ? weights[file] : fallback)
+}
+
+function longestFirst(files, weights) {
+  const weightOf = weigher(files, weights)
+  return [...files].sort((a, b) => weightOf(b) - weightOf(a) || (a < b ? -1 : a > b ? 1 : 0))
+}
+
+function assignShards(files, weights, count) {
+  const weightOf = weigher(files, weights)
+  const order = longestFirst(files, weights)
   const shards = Array.from({ length: count }, () => ({ files: [], load: 0 }))
   for (const file of order) {
     let target = shards[0]
@@ -53,35 +64,20 @@ function checkShardLists(lists, count) {
   return problems
 }
 
-// Per-file wall seconds from a coverage job log. The suite runs one file at a
-// time (maxWorkers: 1), so the gap between consecutive file result lines is
-// that file's wall time, imports and coverage instrumentation included.
-function weightsFromLog(text) {
-  const lines = text.replace(/\x1b\[[0-9;]*m/g, "").split("\n")
-  const result = /^(\S+?)Z?\s+[✓×↓❯] (src\/\S+\.tsx?) /u
-  const weights = {}
-  let previous = null
-  for (const line of lines) {
-    if (previous === null) {
-      if (/^\S+\s+RUN\s+v\d/u.test(line) && !line.includes("packages/")) previous = Date.parse(line.slice(0, line.indexOf(" ")))
-      continue
-    }
-    const match = result.exec(line)
-    if (!match || match[2] in weights) continue
-    const at = Date.parse(match[1].endsWith("Z") ? match[1] : `${match[1]}Z`)
-    weights[match[2]] = Math.round((at - previous) / 100) / 10
-    previous = at
-  }
-  return Object.fromEntries(Object.entries(weights).sort(([a], [b]) => (a < b ? -1 : 1)))
+// Every shard's seconds.json (see coverage-file-seconds.mjs) in one sorted record.
+function weightsFromShards(dir) {
+  const parts = fs.readdirSync(dir).map((name) => path.join(dir, name, "seconds.json")).filter((file) => fs.existsSync(file))
+  const seconds = Object.assign({}, ...parts.map((file) => JSON.parse(fs.readFileSync(file, "utf8"))))
+  return Object.fromEntries(Object.entries(seconds).sort(([a], [b]) => (a < b ? -1 : 1)))
 }
 
 if (require.main === module) {
-  const [command, file] = process.argv.slice(2)
-  if (command !== "weights" || !file) {
-    console.error("usage: coverage-shards.cjs weights <job.log>")
+  const [command, dir] = process.argv.slice(2)
+  if (command !== "weights" || !dir) {
+    console.error("usage: coverage-shards.cjs weights <folder of shards>")
     process.exit(2)
   }
-  process.stdout.write(`${JSON.stringify(weightsFromLog(fs.readFileSync(file, "utf8")), null, 1)}\n`)
+  process.stdout.write(`${JSON.stringify(weightsFromShards(dir), null, 1)}\n`)
 }
 
-module.exports = { assignShards, checkShardLists, weightsFromLog }
+module.exports = { assignShards, checkShardLists, longestFirst, weightsFromShards }

@@ -10,8 +10,54 @@ use std::time::{Duration, Instant};
 
 type PostEvent = (&'static str, &'static str);
 
+#[path = "../../paused-tests.rs"]
+mod paused_tests;
 #[path = "../../reset-tests.rs"]
 mod reset_tests;
+
+#[test]
+fn a_paused_agent_still_answers_on_imessage() {
+    let mut ids = 1..;
+    let (bb, calls, _) = mock_with(move |path, _| {
+        (path == "/api/v1/message/text").then(|| {
+            let guid = format!("bb-sent-{}", ids.next().unwrap());
+            json!({"status": 200, "data": {"guid": guid}})
+        })
+    })
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (chat, person) = ("iMessage;-;+15550199", "+15550199");
+    let host = paused_tests::host(dir.path(), "imessage", "imessage", person);
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb}"),
+        "password",
+        "hook",
+        dir.path().join("staging"),
+    );
+    let sense = IMessageSense::start(
+        cfg,
+        paused_tests::TOKEN,
+        Arc::new(paused_tests::connector(&host)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(paused_tests::WAIT));
+    let url = format!("http://{}/webhook", sense.local_addr().unwrap());
+    let say = |id: &str, text: &str| {
+        let body = json!({"type": "new-message", "data": {
+            "guid": id, "isFromMe": false, "chatGuid": chat, "handle": {"address": person},
+            "text": text, "dateCreated": ouro_sense_sdk::now_ms()}});
+        ureq::post(&url)
+            .set("X-BlueBubbles-Secret", "hook")
+            .send_string(&body.to_string())
+            .unwrap();
+    };
+    let sent = || format!("{:?}", calls.lock().unwrap());
+    paused_tests::check(&host, "imessage", chat, say, sent);
+    sense.stop();
+    host.shutdown();
+}
 
 #[test]
 fn resets_leave_imessage_answering() {
@@ -134,7 +180,7 @@ impl Posts {
 }
 
 // The SDK bumps this counter just before calling the handler, releasing the counter lock
-// first. Never inspect the handler's delivery book: the send holds it across HTTP.
+// first.
 fn dispatched(sense: &IMessageSense) -> u64 {
     sense
         .client()
@@ -2379,7 +2425,7 @@ fn send_health_never_leaks_passwords_or_tokens_in_last_error() {
 }
 
 #[test]
-fn imessage_typing_keepalive_cleans_up_on_reply_stream_expiry_pause_and_disconnect() {
+fn imessage_typing_keepalive_cleans_up_on_reply_stream_expiry_and_disconnect() {
     use ouro_sense_sdk::{SenseHandler, TypingParams, TypingState};
     use sense_imessage::{
         BlueBubblesApi, BlueBubblesConfig, IMessageHandler, OutboundConfig, ShutdownSignal,
@@ -2483,11 +2529,12 @@ fn imessage_typing_keepalive_cleans_up_on_reply_stream_expiry_pause_and_disconne
     handler.tick(start_ts + 125_000);
     assert_eq!(count_typing("DELETE"), 2, "expired typing must send DELETE");
 
-    // 3. Pause clears active typing with DELETE .../typing.
+    // 3. A paused agent still answers, so it still shows that it is typing.
+    handler.pause(true);
     handler.typing(tp(TypingState::Start));
     assert_eq!(count_typing("POST"), 4);
-    handler.pause(true);
-    assert_eq!(count_typing("DELETE"), 3, "pause must send DELETE");
+    handler.typing(tp(TypingState::Stop));
+    assert_eq!(count_typing("DELETE"), 3);
     handler.pause(false);
 
     // 4. End-to-end disconnect cleanup: dropping the host connection triggers DELETE .../typing via upkeep.
@@ -3724,4 +3771,63 @@ fn a_streamed_message_that_ends_in_parts_names_each() {
     let texts = count_calls(&calls, "/message/text");
     assert!(texts > 1);
     assert_eq!(receipt.other_message_ids.len(), texts - 1);
+}
+
+/// BlueBubbles takes one chat's file slowly. A text to another chat goes out meanwhile.
+#[test]
+fn a_file_going_up_holds_up_no_other_chat() {
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let addr = server.server_addr().to_ip().unwrap();
+    let (going, is_going) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(released));
+    std::thread::spawn(move || {
+        for mut req in server.incoming_requests() {
+            let (going, released) = (going.clone(), Arc::clone(&released));
+            std::thread::spawn(move || {
+                let _ = std::io::copy(req.as_reader(), &mut std::io::sink());
+                let guid = if req.url().starts_with("/api/v1/message/attachment") {
+                    let _ = going.send(());
+                    let _ = released.lock().unwrap().recv();
+                    "file-1"
+                } else {
+                    "text-1"
+                };
+                let body = json!({"status": 200, "data": {"guid": guid}}).to_string();
+                let _ = req.respond(tiny_http::Response::from_string(body));
+            });
+        }
+    });
+    let staging = tempfile::tempdir().unwrap();
+    let file = staging.path().join("note.txt");
+    std::fs::write(&file, b"note").unwrap();
+    let mut cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{addr}"),
+        "password",
+        "secret",
+        staging.path().to_path_buf(),
+    );
+    cfg.outbound.verdict_wait = Duration::ZERO;
+    let (host, connector) = MockHost::new("beside", Limits::default(), true);
+    let sense =
+        IMessageSense::start(cfg, "beside", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    let wait = Duration::from_secs(10);
+    assert!(sense.client().wait_connected(wait));
+
+    let mut upload = garden_reply("upload", Some(&file));
+    upload.in_reply_to = None;
+    upload.text.clear();
+    assert!(host.push(method::OUTBOUND, &upload, Some(1)));
+    is_going.recv_timeout(wait).unwrap();
+    let mut text = garden_reply("text", None);
+    text.in_reply_to = None;
+    text.conversation_id = "meadow".into();
+    assert!(host.push(method::OUTBOUND, &text, Some(2)));
+    let meanwhile = host.recv_response(2, wait);
+    release.send(()).unwrap();
+    assert!(matches!(meanwhile, Some(Ok(_))), "{meanwhile:?}");
+    let uploaded = host.recv_response(1, wait);
+    assert!(matches!(uploaded, Some(Ok(_))), "{uploaded:?}");
+    sense.stop();
 }

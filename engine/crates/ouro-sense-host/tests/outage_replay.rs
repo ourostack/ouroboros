@@ -432,6 +432,31 @@ fn a_turn_whose_sense_is_away_is_replayed_by_its_reconnect_instead() {
 }
 
 #[test]
+fn a_pause_holds_a_failed_turn_through_a_reconnect_and_not_a_new_question() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |_| {});
+    let (client, _) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    client.shutdown();
+    wait_for("the sense to go", || !rig.host.is_connected("chat"));
+    provider.set_down(false);
+    rig.host.notices().set_paused(true, START_MS).unwrap();
+
+    clock.advance(15_000);
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("m2", "what now?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["answer: what now?"]);
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+
+    rig.host.notices().set_paused(false, START_MS + 1).unwrap();
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts()[1], "answer: are you there?");
+    client.shutdown();
+}
+
+#[test]
 fn a_turn_another_machine_took_in_before_the_database_was_copied_is_left_to_it() {
     let provider = Arc::new(Provider::default());
     let (rig, clock) = rig(provider.runner(), |_| {});
@@ -562,8 +587,48 @@ fn closing_a_failed_stream_does_not_count_as_telling_the_person() {
     assert!(rig.host.wait_idle(T));
     let last = rec.outbound.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last.kind, OutboundKind::Message);
-    assert_eq!(last.idempotency_key, format!("notice:{KEY}:2:2"));
+    assert_eq!(last.idempotency_key, format!("owner-notice:{KEY}:2:2"));
     assert!(last.text.contains("couldn't reach my model"));
+    client.shutdown();
+}
+
+#[test]
+fn a_later_notice_whose_message_is_gone_goes_to_the_main_chat() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |c| {
+        c.outage_replay.backoff_ms = vec![301_000];
+        c.outbound_retry_ms = vec![];
+    });
+    let (client, rec) = connected(&rig, text_caps());
+    provider.set_down(true);
+    let mut asked = dm("m1", "are you there?");
+    asked.transport_meta = json!({"message_id": "7", "reply_to": {"message_id": "6"}});
+    // Its first notice is held back, so the retry sends one.
+    let earlier = Notice {
+        channel: "chat-dm:c1".into(),
+        dedupe_key: "provider-outage".into(),
+        text: "earlier notice".into(),
+    };
+    rig.host.notices().admit_reply(&earlier, START_MS).unwrap();
+    client.send_inbound(&asked).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert!(keys(&rec).is_empty());
+    let sense = Arc::downgrade(&rec);
+    *rec.during.lock().unwrap() = Some(Box::new(move || {
+        let sense = sense.upgrade().unwrap();
+        let mut gone = RpcError::new(code::TERMINAL, "the message is gone");
+        gone.data = Some(json!({"nothing_sent": true}));
+        *sense.refusal.lock().unwrap() = Some(gone);
+    }));
+    clock.advance(301_000);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+    let sent = rec.outbound.lock().unwrap().clone();
+    let first = sent[0].idempotency_key.clone();
+    assert!(first.starts_with("owner-notice:"), "{first}");
+    assert!(sent[0].in_reply_to.is_some());
+    assert_eq!(sent[1].idempotency_key, format!("{first}:whole"));
+    assert!(sent[1].in_reply_to.is_none());
     client.shutdown();
 }
 

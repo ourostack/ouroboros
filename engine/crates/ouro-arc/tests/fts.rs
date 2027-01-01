@@ -34,6 +34,7 @@ fn bundled_sqlite_enables_fts5_and_migrates_memory_fts_table() {
              CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
              CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
              CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
+             CREATE TABLE side_effect_journal (attempted_at_ms, resolved_at_ms);
              PRAGMA user_version = 2;",
         )
         .unwrap();
@@ -375,7 +376,7 @@ fn the_newest_entry_on_a_subject_leads_and_older_ones_say_so() {
         now_ms,
     };
     let early = |hit: &ouro_arc::MemoryHit| hit.updated_at_ms < 1_796_200_000_000; // 2026-12-02
-    let early = store.recall_memory(Some("gatefold"), &options, &early);
+    let early = store.look_up(Some("gatefold"), &options, &early);
     assert_eq!(early.unwrap()[0].id, "friend-ari.md");
 
     // Entries that share only some of the words are not one subject.
@@ -405,7 +406,7 @@ fn recalled(day: &str, lines: &str, query: &str, also: &[&str]) -> Vec<ouro_arc:
     };
     let also: Vec<String> = also.iter().map(|word| word.to_string()).collect();
     store
-        .recall_memory_worded(Some(query), &also, &options, &|_| true)
+        .look_up_worded(Some(query), &also, &options, &|_| true)
         .unwrap()
 }
 

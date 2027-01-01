@@ -404,21 +404,28 @@ class Pieces(unittest.TestCase):
     def test_together_the_pieces_run_every_test_once(self):
         ran = {}
         with tempfile.TemporaryDirectory() as temp:
-            for tool in "cargo", "rustup":
+            for tool in "cargo", "rustup", "codesign", "python3":
                 with open(os.path.join(temp, tool), "w") as f:
-                    f.write(f'#!/bin/bash\necho "RAN {tool} $*"\n')
+                    f.write(f'#!/bin/bash\necho "RAN {tool} $*"\n[[ -z "${{BREAKS:-}}" || "$*" != *"$BREAKS"* ]]\n')
                 os.chmod(os.path.join(temp, tool), 0o755)
             root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
             env = {k: v for k, v in os.environ.items() if k not in ("RUNNER_ENVIRONMENT", "PIECE")} | {"PATH": f"{temp}:{os.environ['PATH']}"}
             for piece in None, "1/1", *[f"{k + 1}/{q.PIECES}" for k in range(q.PIECES)]:
                 said = subprocess.run(["bash", "engine/tools/queue_macos_tests.sh"], cwd=root, env=env | ({"PIECE": piece} if piece else {}), capture_output=True, text=True, check=True).stdout
-                ran[piece] = [line for line in said.splitlines() if line.startswith("RAN cargo")]
+                ran[piece] = [line for line in said.splitlines() if line.startswith(("RAN cargo", "RAN python3"))]
+            # The gate's failure is the piece's (#6164).
+            failed = subprocess.run(["bash", "engine/tools/queue_macos_tests.sh"], cwd=root, env=env | {"PIECE": f"{q.PIECES}/{q.PIECES}", "BREAKS": "run_lived_in"}, capture_output=True, text=True)
         self.assertEqual(ran["1/1"], ran[None])
         cut = [re.search(r"nextest run --workspace --locked .*--partition hash:(\d+)/(\d+)$", ran[f"{k + 1}/{q.PIECES}"][0]).groups() for k in range(q.PIECES - 1)]
         self.assertEqual(cut, [(str(k + 1), str(q.PIECES - 1)) for k in range(q.PIECES - 1)])
         last = ran[f"{q.PIECES}/{q.PIECES}"]
         self.assertEqual([c for c in ran[None] if c not in last], ["RAN cargo test --locked --workspace"])
         self.assertEqual([c for c in last if c not in ran[None]], ["RAN cargo test --locked --workspace --doc"])
+        self.assertIn("RAN python3 tools/lived-in/run_lived_in.py --mode strict --bin-dir target/debug", last)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        steps = failed.stdout.splitlines()
+        self.assertIn("run_lived_in.py", steps[-1])  # nothing after it ran
+        self.assertTrue(steps[-2].startswith("RAN codesign --force --options runtime"), steps[-2])
 
 
 def here(path):
@@ -430,6 +437,83 @@ def build(number, engine, mac=(), others=None, whole=()):
     piece = {"mac_passed_at": "5" if mac == "P" else "", "failed": 3 if mac == "F" else 0, "failed_at": "3" if mac == "F" else "", "failed_last": "6" if mac == "F" else "", "failed_lately": False, "going": False}
     return {"number": number, "commit": f"c{number}", "tested": engine, "mac": [], "said_at": "", "pieces": [dict(piece) for _ in range(q.PIECES)], "whole": [{"conclusion": c, "title": t} for c, t in whole], "others": [{"conclusion": others}] if others else [],
             "same": False, "passed_at": "5" if mac == "P" else "", "out": others == "FAILURE"}
+
+
+class GiveWay(unittest.TestCase):
+    """Releases 1 and 2 were asked for before the way to release changed, 3 and 4 after. 9 is one that failed."""
+
+    def setUp(self):
+        self.macs = {n: "queued" for n in (1, 2, 3, 4)}
+        self.ways = {1: "old", 2: "old", 3: "new", 4: "new", 9: "old"}
+        self.waiting, self.failed_at, self.failed_job = [1, 2, 3, 4], "05", q.MAC_RELEASE
+        self.ended = []
+
+    def api(self, path):
+        if "/jobs" in path:
+            n = int(re.search(r"runs/(\d+)/", path)[1])
+            if n == 9:
+                return {"jobs": [{"name": self.failed_job, "status": "completed", "conclusion": "failure", "completed_at": self.failed_at}]}
+            return {"jobs": [{"name": q.MAC_RELEASE, "status": self.macs[n], "conclusion": None, "completed_at": None}]}
+        if "/releases?" in path:
+            return [{"tag_name": "v1-9", "published_at": "08"}, {"tag_name": "v2-2.0.1", "published_at": "04"}]
+        return {"workflow_runs": [{"id": n, "head_sha": str(n), "updated_at": "09"} for n in ([9] if "status=failure" in path else self.waiting)]}
+
+    def run_(self, *command):
+        if command[0] == "git":
+            return self.ways[int(command[2])]
+        self.ended.append(int(re.search(r"runs/(\d+)/cancel", command[-1])[1]))
+
+    def ends(self):
+        self.ended = []
+        with mock.patch.multiple(q, api=self.api, fetch=lambda *_: None, run=self.run_), mock.patch.dict(os.environ, GITHUB_REPOSITORY="o/r"), mock.patch("builtins.print"):
+            q.end_releases("4")
+        return self.ended
+
+    def test_releases_that_would_fail_again_leave_their_places_to_one_that_can_build_the_newest(self):
+        self.assertEqual(self.ends(), [1, 2])
+
+    def test_they_stay_while_what_they_build_hasnt_failed(self):
+        self.failed_at = "03"  # before the last release, in a run that ended after it
+        self.assertEqual(self.ends(), [])
+        self.failed_at, self.failed_job = "05", "build (windows)"
+        self.assertEqual(self.ends(), [])
+        self.failed_job = q.MAC_RELEASE
+        for way in "new", "a third":  # then the older one may be all that still works
+            self.ways[9] = way
+            self.assertEqual(self.ends(), [])
+
+    def test_only_those_of_the_way_that_failed_go(self):
+        self.ways[2] = "a third"
+        self.assertEqual(self.ends(), [1])
+
+    def test_they_stay_until_one_that_can_build_the_newest_waits_for_its_mac(self):
+        self.waiting = [1, 2]
+        self.assertEqual(self.ends(), [])
+        self.waiting, self.macs[3], self.macs[4] = [1, 2, 3, 4], "in_progress", "completed"
+        self.assertEqual(self.ends(), [])
+
+    def test_one_whose_mac_has_come_goes_on(self):
+        self.macs[1], self.macs[2] = "in_progress", "completed"
+        self.assertEqual(self.ends(), [])
+
+    def test_a_failed_look_doesnt_fail_the_asking(self):
+        self.ways = {}
+        self.assertEqual(self.ends(), [])
+        with mock.patch.object(q, "give_way", mock.Mock(side_effect=subprocess.CalledProcessError(1, "gh", stderr="no"))), mock.patch("builtins.print"):
+            q.end_releases("4")
+
+    def test_with_none_waiting_nothing_goes(self):
+        self.waiting = []
+        self.assertEqual(self.ends(), [])
+
+    def test_it_goes_by_what_a_release_goes_by(self):
+        """`why_not` in release_mac.py compares these two before it builds a commit newer than its own."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(q.__file__)), "release_mac.py")) as file:
+            said = file.read()
+        self.assertIn('f".github/workflows/{WORKFLOW}", "engine/tools/release_mac.py"]', said)
+        self.assertIn(f'WORKFLOW = "{q.RELEASES}"', said)
+        self.assertIn(f'"{q.MAC_RELEASE}"', said)
+        self.assertEqual(q.ITS_WAY, (f".github/workflows/{q.RELEASES}", "engine/tools/release_mac.py"))
 
 
 class Say(unittest.TestCase):
@@ -445,14 +529,6 @@ class Say(unittest.TestCase):
         self.assertEqual(self.says(build(1, "e1", "P", others="SUCCESS")), [("c1", q.WHOLE, "success", "Linux and Windows passed, and Macs passed all of the same engine")])
         self.assertEqual(self.says(build(1, "e0", others="SUCCESS"))[0][2:], ("success", "Linux and Windows passed, and main has the same engine"))
         self.assertEqual(self.says(build(1, "e1", "P"), build(2, "e1", others="SUCCESS"))[0][:3], ("c2", q.WHOLE, "success"))
-
-    def test_the_queues_own_jobs_never_say_rust_v2(self):
-        """Only `settle` may, because it looks for a Mac's pass. A job with that name would let a change land on Linux and Windows alone."""
-        with open(os.path.join(os.path.dirname(__file__), "../../.github/workflows/rust-v2.yml")) as f:
-            gate = re.search(r"\n  gate:\n(.+?)\n    steps:\n", f.read(), re.S)[1]
-        self.assertIn(f"name: ${{{{ github.event_name == 'merge_group' && '{q.OTHERS}' || ", gate)
-        # Skipped, its name isn't worked out, so it would never report.
-        self.assertRegex(gate, r"(?m)^    if: always\(\)$")
 
     def test_it_says_a_thing_once(self):
         self.assertEqual(self.says(build(1, "e1", "P", others="SUCCESS", whole=[("SUCCESS", "")])), [])
@@ -472,15 +548,22 @@ class Say(unittest.TestCase):
         found = q.checks({"mac": {"nodes": [{"mac": mac}, {"mac": mac}]}, "others": {"nodes": []}, "whole": None, "any": {"nodes": [{"mac": mac, "others": others, "whole": {"nodes": []}}]}})
         self.assertEqual({half: [c["databaseId"] for c in of] for half, of in found.items()}, {"mac": [163705120482, 163706129697], "others": [163702568714], "whole": []})
 
-    def test_no_other_job_in_the_queue_says_rust_v2(self):
+    def test_no_job_in_the_queue_says_rust_v2(self):
+        """Only `settle` may, because it looks for a Mac's pass. A job with that name would let a change land on Linux and Windows
+        alone, also when it's skipped."""
         workflow = here("../../.github/workflows/rust-v2.yml")
         names = [name.strip("'\"") for name in re.findall(r"(?m)^    name: (.+)$", workflow)]
         self.assertNotRegex(workflow, r"(?m)^  rust-v2:")
-        self.assertIn("rust-v2, both halves", names)
-        self.assertNotIn(q.WHOLE, names)
-        for job in "ask", "whole":  # what's tested mustn't bring the tool that says it passed
-            self.assertIn("ref: main\n", re.search(rf"\n  {job}:\n(.+?)(?=\n  \w+:\n|\Z)", workflow, re.S)[1])
-        self.assertIn("queue_macos.py ask", workflow)
+        self.assertFalse([name for name in names if name == q.WHOLE or f"'{q.WHOLE}'" in name])
+        job = re.search(r"\n  others:\n(.+?)(?=\n  \w+:\n|\Z)", workflow, re.S)[1]
+        self.assertIn(f"name: {q.OTHERS}\n", job)
+        # What's tested mustn't bring the tool that says it passed.
+        self.assertEqual(re.findall(r"uses: (.+)", job), ["actions/checkout@v6"] * 2)
+        self.assertEqual(re.findall(r"(?m)^        with: (.+)", job), ["&main-tools", "*main-tools"])
+        self.assertEqual(re.findall(r"git fetch .+", job), ["git fetch --quiet --depth=1 --filter=blob:none origin main && git checkout --quiet --detach FETCH_HEAD || echo \"Going on with main's tools from the start of this job.\""])
+        self.assertIn("ref: main\n", job)
+        self.assertEqual(re.findall(r"queue_macos\.py (\w+)", job), ["ask", "settle"])
+        self.assertEqual(workflow.count("checks: write"), 1)
 
     def test_the_mac_runs_what_a_build_of_its_own_ran(self):
         self.assertRegex(here("queue_macos_tests.sh"), r"(?m)^ *cargo test --locked --workspace$")
@@ -537,6 +620,8 @@ class Say(unittest.TestCase):
         self.assertEqual(q.failed_tests(log), ["a::c"])
         log = "        PASS [   0.1s] (1/9) ouro-core a::b\n  TRY 1 FAIL [   0.1s] (2/9) ouro-core a::c\n        \x1b[31mFAIL\x1b[0m [  12.0s] ( 3/99) ouro-daemon::ouro-daemon copies::d\n     SIGABRT [   0.1s] ouro-core a::e\n"
         self.assertEqual(q.failed_tests(log), ["a::c", "copies::d", "a::e"])
+        log = "[lived-in] scenario J: PASS in 3.1s\n[lived-in] scenario K: FAIL in 12.0s (doctor_is_green)\n[lived-in] error: could not download Desk\n"
+        self.assertEqual(q.failed_tests(log), ["scenario K: FAIL in 12.0s (doctor_is_green)", "error: could not download Desk"])
 
 
 if __name__ == "__main__":

@@ -42,10 +42,30 @@ fn told_before(home: &Path) -> PathBuf {
 
 /// Each red line told in the file at `path`, by its [`key`], until it clears.
 fn kept(path: &Path) -> BTreeMap<String, Value> {
-    std::fs::read_to_string(path)
+    let kept: BTreeMap<String, Value> = std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    named_backups(kept)
+}
+
+fn named_backups(kept: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    kept.into_iter()
+        .map(|(k, v)| (named_backup(&k, &v).unwrap_or(k), v))
+        .collect()
+}
+
+/// The [`key`] now of a vault backup an older version told of. It reads what was said, since the
+/// older key left out any word with a digit in it.
+fn named_backup(key: &str, kept: &Value) -> Option<String> {
+    let (agent, _) = key.split_once(" custody: ")?;
+    let said = kept["says"].as_str().or(kept.as_str())?;
+    let says = said.strip_prefix(&format!("{agent} custody: "))?;
+    let problem = crate::doctor_custody::backup_problem_said(says)?;
+    Some(format!(
+        "{agent} {}",
+        peers::problem("custody", Some(&problem), "")
+    ))
 }
 
 /// The red [`INFRA`] lines the agent in `root` was told of and that haven't cleared: which problem
@@ -126,6 +146,13 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
             || lines
                 .iter()
                 .any(|l| !l.ok && line.starts_with(&format!("{}:", answers_area(&l.area))))
+            || lines.iter().filter(|l| l.unread || !l.ok).any(|l| {
+                let told = line.strip_prefix(&format!("{}: ", l.area));
+                l.problem
+                    .as_deref()
+                    .zip(told)
+                    .is_some_and(|(now, told)| crate::doctor_custody::may_still_be(now, told))
+            })
     })
 }
 
@@ -430,6 +457,7 @@ pub(crate) fn tell(
             }
         }
     }
+    kept = named_backups(kept);
     let mut unresolved = BTreeMap::new();
     let mut retries = BTreeMap::new();
     let mut gap_error = None;
@@ -3462,13 +3490,21 @@ mod tests {
                 "mcpServers": servers});
             std::fs::write(root.join("agent.json"), config.to_string()).unwrap();
             let daemon = ouro_daemon::Daemon::open(&root).unwrap();
+            let sign_ins = ouro_providers::BuildContext {
+                transport: std::sync::Arc::new(ouro_providers::FakeTransport::new()),
+                clock: std::sync::Arc::new(ouro_core::ManualClock::new(1_000)),
+                sink: std::sync::Arc::new(ouro_core::telemetry::NullSink),
+            };
             let data = crate::doctor_report::report_with(
                 None,
                 &daemon,
                 "slugger",
                 true,
-                |_| vec![],
-                |_| vec![],
+                crate::doctor_report::ProviderChecks {
+                    offers: |_: &ouro_daemon::Daemon| vec![],
+                    ask_models: |_: &ouro_daemon::Daemon| vec![],
+                    sign_ins: &sign_ins,
+                },
                 &|_, _| Err(crate::doctor_build::NoAnswer::NotNow("offline".into())),
             );
             crate::doctor_report::lines(&data)
@@ -3932,6 +3968,127 @@ mod tests {
             assert_eq!(runs.run(None, &found, &found)["sent"], false);
             let now: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(now, kept);
+        }
+    }
+
+    #[test]
+    fn a_vault_backup_an_older_version_told_of_is_neither_repeated_nor_cleared() {
+        // As v2-2.0.4 worded each, and the problem it is now.
+        for (says, problem) in [
+            (
+                "whether the agent's vault holds the `m2` credential is unknown: the vault is locked",
+                "`m2` vault backup",
+            ),
+            (
+                "v2 couldn't read the agent's vault, so whether it holds the `m2` credential is unknown",
+                "`m2` vault backup",
+            ),
+            (
+                "the `m2` credential has no copy in the vault v2 reads",
+                "`m2` vault backup missing",
+            ),
+            (
+                "the `m2` credential has no copy in the agent's vault: `providers/m2` is missing",
+                "`m2` vault backup missing",
+            ),
+            (
+                "the agent's vault holds a copy of the `m2` credential (`providers/m2`), but v2 doesn't read that provider's from there",
+                "`m2` vault backup untested",
+            ),
+            (
+                "the `m2` credential can't be backed up to a vault: agent.json names no vault for this agent",
+                "`m2` vault backup without a vault",
+            ),
+        ] {
+            let found = |ok: bool, problem: &str| {
+                let mut custody = line("custody", ok, says);
+                custody.problem = Some(problem.into());
+                vec![(
+                    member("slugger"),
+                    vec![line("lanes", true, "answered"), custody],
+                )]
+            };
+            let runs = runs();
+            runs.probe.set(true);
+            let path = said(runs.home.path());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let old = format!("slugger {}", peers::problem("custody", None, says));
+            let was = json!({"says": format!("slugger custody: {says}"), "at_ms": now_ms() - 3_600_000, "probe": true});
+            std::fs::write(&path, json!({old: was.clone()}).to_string()).unwrap();
+
+            let red = found(false, problem);
+            let did = runs.run(None, &red, &red);
+            assert_eq!(did["sent"], false, "{says}: {did}");
+            let now: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(now, json!({format!("slugger custody: {problem}"): was}));
+
+            let green = found(true, "something else");
+            let did = runs.run(None, &green, &green);
+            assert_eq!(did["cleared"], 1, "{says}: {did}");
+        }
+    }
+
+    #[test]
+    fn migrating_a_backup_keeps_login_and_expiry_warnings_independent() {
+        let says = "v2 couldn't read the agent's vault, so whether it holds the `github-copilot` credential is unknown";
+        let found = |backup_ok, login_ok, end_ok| {
+            let mut backup = line("custody", backup_ok, says);
+            backup.problem = Some("`github-copilot` vault backup".into());
+            backup.unread = !backup_ok;
+            let mut login = line("custody", login_ok, "login keychain needs checking");
+            login.problem = Some("login_keychain_at_restart".into());
+            let mut end = line("copilot", end_ok, "the sign-in ends");
+            end.problem = Some(format!("{}github-copilot", peers::SIGN_IN_ENDS));
+            end.ends_ms = (!end_ok).then_some(10_000);
+            vec![(
+                member("slugger"),
+                vec![line("lanes", true, "answered"), backup, login, end],
+            )]
+        };
+        let runs = runs();
+        runs.probe.set(true);
+        let path = said(runs.home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let red = found(false, false, false);
+        let old = format!("slugger {}", peers::problem("custody", None, says));
+        let backup_key = key("slugger", &red[0].1[1]);
+        let login_key = key("slugger", &red[0].1[2]);
+        let end_key = key("slugger", &red[0].1[3]);
+        let at = now_ms() - 3_600_000;
+        let backup =
+            json!({"says": format!("slugger custody: {says}"), "at_ms": at, "probe": true});
+        let login = json!({"says": "slugger custody: login keychain needs checking", "at_ms": at, "probe": true});
+        let end = json!({"says": "slugger copilot: the sign-in ends", "at_ms": at, "probe": true, "ends_ms": 10_000, "quiet": null});
+        std::fs::write(
+            &path,
+            json!({old: backup.clone(), login_key.clone(): login.clone(), end_key.clone(): end.clone()}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(runs.run(None, &red, &red)["sent"], false);
+        let kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            kept,
+            json!({backup_key: backup, login_key.clone(): login, end_key.clone(): end})
+        );
+        let migrated = kept;
+
+        for (state, remaining) in [
+            (
+                found(true, false, false),
+                vec![login_key.clone(), end_key.clone()],
+            ),
+            (found(true, true, false), vec![end_key]),
+            (found(true, true, true), Vec::new()),
+        ] {
+            assert_eq!(runs.run(None, &state, &state)["cleared"], 1);
+            let kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let keys: Vec<_> = kept.as_object().unwrap().keys().cloned().collect();
+            let mut expected = remaining;
+            expected.sort();
+            assert_eq!(keys, expected);
+            for key in expected {
+                assert_eq!(kept[&key], migrated[&key]);
+            }
         }
     }
 

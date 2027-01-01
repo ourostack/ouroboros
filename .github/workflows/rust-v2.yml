@@ -3,11 +3,13 @@ name: rust-v2
 # Ouroboros v2 engine (engine/): format, lint and test on every OS before a change to it merges. Pull requests
 # run Linux and Windows. In the merge queue this does too, and rust-v2-macos.yml adds macOS; the required check
 # `rust-v2` is said there once both halves have passed.
-# Uses a fast path-detection job (`changes`) and a closing job (`rust-v2`),
-# so the check can be required on main without stalling non-engine PRs or merge-queue builds.
+# Uses a fast path-detection job (`changes`), so the check can be required on main without stalling non-engine PRs or
+# merge-queue builds.
+#
+# No job here may be named `rust-v2`. GitHub counts a skipped required check as passed, and in the merge queue that would land a
+# change no Mac has seen. Pull requests get theirs from rust-v2-pull-request.yml, which never runs in the queue.
 
 on:
-  pull_request:
   merge_group:
   push:
     branches:
@@ -15,12 +17,18 @@ on:
     paths:
       - "engine/**"
       - ".github/workflows/rust-v2.yml"
-  # By hand: rust-v2-by-hand.yml.
+  # Pull requests: rust-v2-pull-request.yml. By hand: rust-v2-by-hand.yml.
   workflow_call:
     inputs:
       system:
         type: string
-        required: true
+        default: ""
+    outputs:
+      passed:
+        description: Says true when everything passed or there was nothing to test. Anything else, or nothing at all, is a failure.
+        value: >-
+          ${{ jobs.changes.result == 'success' && (jobs.changes.outputs.engine == 'false' ||
+          jobs.changes.outputs.engine == 'true' && jobs.rust.result == 'success' && jobs.install.result == 'success' && jobs.audit.result == 'success') }}
 
 permissions:
   contents: read
@@ -42,7 +50,8 @@ env:
 jobs:
   changes:
     name: rust-v2 changes
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    # Everything waits for this one, and this machine comes sooner: about a minute on 1 January 2027, while the queue's own line took over two.
+    runs-on: ubuntu-24.04-arm
     # In the merge queue it can wait for the check ahead: see "Wait for the engine tests ahead".
     timeout-minutes: ${{ github.event_name == 'merge_group' && 115 || 3 }}
     defaults:
@@ -351,9 +360,9 @@ jobs:
       # Half of the daemon tests' time on Windows went on waiting for the disk to flush SQLite's commits, and in
       # its slow spells one commit took up to 2 seconds, so tests ran out of time (#5850). A flush only keeps saved
       # work through a power cut or a system crash, which no daemon test causes. The flag joins those in
-      # engine/.cargo/config.toml, because a variable set here replaces that file's.
+      # engine/.cargo/config.toml, because a variable set here replaces that file's. Every slice has some of these tests.
       - name: Don't flush the daemon tests' databases to disk
-        if: matrix.os == 'windows-latest' && startsWith(matrix.part, 'daemon')
+        if: matrix.os == 'windows-latest'
         shell: bash
         run: |
           flags=$(sed -n 's/^LIBSQLITE3_FLAGS = "\(.*\)"\r*$/\1/p' .cargo/config.toml)
@@ -440,6 +449,11 @@ jobs:
           python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
           test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"
 
+      - name: Leave out of the cache what no run can use
+        if: github.ref == 'refs/heads/main' && matrix.slice == 1 && steps.cargo.outputs.cache-hit != 'true'
+        shell: bash # a Mac has only python3
+        run: $(command -v python3 || command -v python) tools/trim_cargo_cache.py
+
       # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
       # main's within minutes, and only main's can be read by all of them (#3074).
       - name: Save main's cargo cache
@@ -468,6 +482,9 @@ jobs:
 
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Check what the saved cargo caches leave out
+        run: python3 tools/test_trim_cargo_cache.py
 
       - name: Check a local install and a running daemon across builds
         run: python3 -u tools/test_v2_install.py -v
@@ -537,105 +554,112 @@ jobs:
           RUSTUP_TOOLCHAIN: stable
         run: python3 engine/tools/audit_lock.py --base "$BASE" --base "$QUEUE_BASE"
 
-  # The required check for pull requests and the merge queue. Passes when `changes` reports nothing to test; otherwise
-  # requires the cross-OS `rust` matrix, `install` and `audit` to succeed.
-  gate:
-    # In the merge queue it's one of two halves (see `whole`), so there it has a name of its own. A skipped `rust-v2` lets a change
-    # land, and this job hasn't seen a Mac. It runs every time, because a skipped job's name isn't worked out (#3074), so the check
-    # wouldn't report.
-    name: ${{ github.event_name == 'merge_group' && 'rust-v2 on Linux and Windows' || 'rust-v2' }}
+  # Whether everything above passed, worked out by GitHub without a machine: skipped when it did, or when there was nothing to
+  # test. It takes a machine only to fail. `always()`, because without it one cancelled or failed job would skip this one too.
+  failed:
+    name: rust-v2 failed
     needs: [changes, rust, install, audit]
-    if: always()
-    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    if: >-
+      always() && github.event_name != 'pull_request' &&
+      !(needs.changes.result == 'success' && (needs.changes.outputs.engine == 'false' ||
+      needs.changes.outputs.engine == 'true' && needs.rust.result == 'success' && needs.install.result == 'success' && needs.audit.result == 'success'))
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 3
     defaults:
       run:
-        shell: bash
         working-directory: .
     steps:
-      - name: Evaluate rust-v2 gate
+      - name: Say what didn't pass
         env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          ENGINE_CHANGED: ${{ needs.changes.outputs.engine }}
-          RUST_RESULT: ${{ needs.rust.result }}
-          INSTALL_RESULT: ${{ needs.install.result }}
-          AUDIT_RESULT: ${{ needs.audit.result }}
+          RESULTS: changes=${{ needs.changes.result }} engine=${{ needs.changes.outputs.engine }} rust=${{ needs.rust.result }} install=${{ needs.install.result }} audit=${{ needs.audit.result }}
         run: |
-          echo "rust-v2 gate inputs: changes=${CHANGES_RESULT} engine=${ENGINE_CHANGED} rust=${RUST_RESULT} install=${INSTALL_RESULT} audit=${AUDIT_RESULT}"
-
-          if [ "$CHANGES_RESULT" != "success" ]; then
-            echo "::error::rust-v2 gate failed: changes job did not succeed (result=${CHANGES_RESULT})"
-            exit 1
-          fi
-
-          if [ "$ENGINE_CHANGED" = "false" ]; then
-            echo "rust-v2 gate passed: nothing here needs the heavy Rust jobs; they were skipped."
-            exit 0
-          fi
-
-          if [ "$ENGINE_CHANGED" != "true" ]; then
-            echo "::error::rust-v2 gate failed: unexpected changes.outputs.engine='${ENGINE_CHANGED}'"
-            exit 1
-          fi
-
-          if [ "$RUST_RESULT" = "success" ] && [ "$INSTALL_RESULT" = "success" ] && [ "$AUDIT_RESULT" = "success" ]; then
-            echo "rust-v2 gate passed: rust, local install and rustsec advisories succeeded."
-            exit 0
-          fi
-
-          echo "::error::rust-v2 gate failed: engine changes require rust (got ${RUST_RESULT}), install (got ${INSTALL_RESULT}) and audit (got ${AUDIT_RESULT}) to succeed."
+          echo "::error::rust-v2 needs changes, and then rust, install and audit, to succeed: $RESULTS"
           exit 1
 
+  # The queue's side of it, on one machine that it asks for while the tests wait for theirs, so nothing waits for a machine once
+  # they have passed. It can say `rust-v2`, so it runs main's tools and never what's being tested. The tests can't do this on a
+  # machine of their own: a job's token is there for all of its steps.
+  #
   # A Mac takes most of an hour to come, so it's asked for at once. It tests whichever build needs it by then: rust-v2-macos.yml.
-  ask:
-    name: rust-v2, ask for a Mac
+  #
+  # Then it waits for the tests here. It says `rust-v2` when a Mac has passed the same engine already, or when one of these failed.
+  # Otherwise the Mac that passes it says so, whichever build asked for that Mac. If this job dies, its own check has failed, and
+  # the next look from rust-v2-macos.yml says `rust-v2` failed.
+  others:
+    name: rust-v2 on Linux and Windows
     if: github.event_name == 'merge_group'
-    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
-    timeout-minutes: 5
-    # A build doesn't fail because this couldn't ask. The next one asks too, and rust-v2-macos.yml looks every 15 minutes.
-    continue-on-error: true
+    runs-on: ubuntu-24.04-arm
+    # 240 min: Claude 1-1, the merge queue's own limit for a build (ruleset 28263131), so it never ends before the build; certain.
+    timeout-minutes: 240
     permissions:
       contents: read
       checks: write
       actions: write
     defaults:
       run:
-        working-directory: .
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: main
-          filter: blob:none
-          sparse-checkout: engine/tools
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          ASK_FROM: main
-          COMMIT: ${{ github.event.merge_group.head_sha }}
-        run: python3 engine/tools/queue_macos.py ask --commit "$COMMIT"
-
-  # Says `rust-v2` for this build when a Mac has passed the same engine already, or when it failed above. Otherwise the Mac
-  # that passes it says so, whichever build asked for that Mac.
-  whole:
-    name: rust-v2, both halves
-    needs: gate
-    if: ${{ always() && github.event_name == 'merge_group' }}
-    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-      checks: write
-    defaults:
-      run:
         shell: bash
         working-directory: .
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COMMIT: ${{ github.event.merge_group.head_sha }}
     steps:
-      - uses: actions/checkout@v6
-        with:
+      # Only the tests decide whether this passes, so a step here that fails or hangs stops nothing else. The next build asks for a
+      # Mac too, and rust-v2-macos.yml looks every 15 minutes and says what this couldn't.
+      - name: Get main's tools
+        id: tools
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/checkout@v6
+        with: &main-tools
           ref: main
           filter: blob:none
           sparse-checkout: engine/tools
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          COMMIT: ${{ github.event.merge_group.head_sha }}
-        run: python3 engine/tools/queue_macos.py settle --commit "$COMMIT"
+      - name: Get main's tools again after a hang
+        if: steps.tools.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/checkout@v6
+        with: *main-tools
+      - name: Ask for a Mac
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          ASK_FROM: main
+        run: python3 engine/tools/queue_macos.py ask --commit "$COMMIT"
+
+      - name: Wait for Linux and Windows
+        id: wait
+        env:
+          LOOK_SECONDS: 15
+        run: |
+          # Every other job counts, so the first failure is said at once. `rust-v2 failed` is skipped only when all of them passed.
+          # GitHub also lists checks that were posted from elsewhere, such as a Mac's. Only a job of this build has /job/ in its link.
+          while :; do
+            result="$(timeout 30 gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '
+              [.jobs[] | select((.html_url | contains("/job/")) and .name != "rust-v2 on Linux and Windows")]
+              | if any(.conclusion | IN(null, "success", "skipped") | not) then "failure"
+                elif any(.name == "rust-v2 failed" and .conclusion == "skipped") then "success"
+                else empty end')" || result=""
+            case "$result" in success|failure) break ;; esac
+            sleep "$LOOK_SECONDS"
+          done
+          echo "result=$result" | tee -a "$GITHUB_OUTPUT"
+
+      # This job's own check ends only after it, so the result is written first. Then a Mac that passes meanwhile sees it, or this sees
+      # the Mac's. When neither could say `rust-v2`, the next look from rust-v2-macos.yml does.
+      - name: Say rust-v2 if both halves are known
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          RESULT: ${{ steps.wait.outputs.result }}
+        run: |
+          three_times() { for pause in 2 5 0; do timeout 60 "$@" && return; sleep "$pause"; done; return 1; }
+          three_times gh api "repos/$GITHUB_REPOSITORY/check-runs" -f name="rust-v2 on Linux and Windows" -f head_sha="$COMMIT" -f status=completed -f conclusion="$RESULT" \
+            -f "details_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" -f "output[title]=Linux and Windows: $RESULT" -f "output[summary]=From this build's own jobs." --jq .id
+          # main's tools as they are now, because the tests can take an hour. Those from the start do when GitHub doesn't answer.
+          three_times git fetch --quiet --depth=1 --filter=blob:none origin main && git checkout --quiet --detach FETCH_HEAD || echo "Going on with main's tools from the start of this job."
+          python3 engine/tools/queue_macos.py settle --commit "$COMMIT"
+      - name: Pass if they did
+        env:
+          RESULT: ${{ steps.wait.outputs.result }}
+        run: test "$RESULT" = success

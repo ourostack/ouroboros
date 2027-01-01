@@ -663,7 +663,7 @@ impl SenseHandler for A2AHandler {
         {
             return Ok(r);
         }
-        if self.paused.load(Ordering::SeqCst) {
+        if p.waits_for_resume() && self.paused.load(Ordering::SeqCst) {
             return Err(RpcError::paused("a2a sense is paused"));
         }
         let asked = &p.conversation_id;

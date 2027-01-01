@@ -134,7 +134,12 @@ fn daemon_limits(soft: u64, hard: Option<u64>, expected: u64) {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert_eq!(descriptor.pid, daemon.0.id());
-    let status = client.status().unwrap();
+    // On a busy Mac a daemon that has just started can take over 2 seconds for its first full status.
+    let status = client
+        .clone()
+        .with_read_timeout(ControlClient::DEFAULT_READ_TIMEOUT)
+        .status()
+        .unwrap();
     let files = &status["process_files"];
     assert_eq!(files["pid"], daemon.0.id(), "{status}");
     assert_eq!(files["soft_limit"], expected, "{status}");
@@ -147,20 +152,28 @@ fn daemon_limits(soft: u64, hard: Option<u64>, expected: u64) {
     );
 
     // A fresh CLI reader has a deliberately different limit from the daemon.
-    let output = isolated("python3", home.path())
-        .args([
-            "-c",
-            "import os,resource,sys; resource.setrlimit(resource.RLIMIT_NOFILE,(128,128)); os.execv(sys.argv[1],sys.argv[1:])",
-            exe,
-            "status",
-            "--json",
-            "--bundle",
-        ])
-        .arg(&root)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{:?}", output);
-    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let answer = loop {
+        let output = isolated("python3", home.path())
+            .args([
+                "-c",
+                "import os,resource,sys; resource.setrlimit(resource.RLIMIT_NOFILE,(128,128)); os.execv(sys.argv[1],sys.argv[1:])",
+                exe,
+                "status",
+                "--json",
+                "--bundle",
+            ])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        // `status` gave up before the daemon answered.
+        if answer["data"]["daemon_silent"].is_null() || Instant::now() > deadline {
+            break answer;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
     assert_eq!(
         answer["data"]["process_files"]["pid"],
         daemon.0.id(),

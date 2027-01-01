@@ -21,8 +21,8 @@ use ouro_core::{
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
-    report_at, say_stopped_from, turn_of,
+    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, HandedNotes, Here, Place, Turn,
+    health, report, report_at, say_stopped_from, turn_of,
 };
 use ouro_daemon::sense_bridge::{DaemonTurnRunner, host_config_from_daemon};
 use ouro_daemon::senses::peers;
@@ -78,6 +78,7 @@ struct Model {
     looks_up: Option<&'static str>,
     /// Its provider refuses this copy's sign-in.
     refused: AtomicBool,
+    unready: AtomicBool,
 }
 
 /// Counts its calls on every copy.
@@ -116,6 +117,13 @@ impl ModelCall {
 }
 
 impl ModelExecutor for Model {
+    fn not_yet(&self) -> Option<ouro_core::NotYet> {
+        self.unready.load(SeqCst).then(|| ouro_core::NotYet {
+            provider: "synthetic".into(),
+            why: "fictional provider is unavailable".into(),
+        })
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -239,6 +247,8 @@ struct World {
     /// What the copies' schedulers still do.
     ticks: Mutex<Vec<JoinHandle<()>>>,
     vault: Option<AskVault>,
+    /// How the copies hear each other without git. `None` in [`World::with_remote`].
+    handed: Option<HandedNotes>,
 }
 
 struct Copy {
@@ -254,7 +264,9 @@ struct Copy {
 }
 
 impl World {
-    /// Two machines' bundles of one agent, with an hourly habit that has never run.
+    /// Two machines' bundles of one agent, with an hourly habit that has never run. Their copies
+    /// hand each other their notes, since starting git for each one takes most of a test's time on
+    /// a Mac. What they leave for each other besides, such as calls, goes through the remote.
     fn new() -> Self {
         let world = Self {
             dir: tempfile::tempdir().unwrap(),
@@ -269,12 +281,46 @@ impl World {
             mcp_limit: None,
             ticks: Mutex::default(),
             vault: None,
+            handed: Some(HandedNotes::default()),
         };
         init_remote(world.dir.path());
         for machine in ["mini", "studio"] {
             world.bundle(machine);
         }
         world
+    }
+
+    /// The same, with the notes on the remote as an agent's are: for tests of what git does with
+    /// them, of a remote out of reach, and of what reads them from disk, as doctor does.
+    fn with_remote() -> Self {
+        Self {
+            handed: None,
+            ..Self::new()
+        }
+    }
+
+    /// Where the copies' notes meet.
+    fn notes_remote(&self) -> PathBuf {
+        assert!(
+            self.handed.is_none(),
+            "no note of this world goes through git: start it with `World::with_remote`"
+        );
+        self.dir.path().join("remote.git")
+    }
+
+    /// Takes the remote away from every copy.
+    fn lose_remote(&self) {
+        move_dir(&self.notes_remote(), &self.dir.path().join("away"));
+    }
+
+    fn find_remote(&self) {
+        move_dir(&self.dir.path().join("away"), &self.notes_remote());
+    }
+
+    /// What doctor reads on `machine` of the copies' notes.
+    fn report(&self, machine: &str) -> Value {
+        self.notes_remote();
+        report(&self.root(machine), self.clock.now_ms())
     }
 
     fn root(&self, machine: &str) -> std::path::PathBuf {
@@ -331,8 +377,14 @@ impl World {
         self.start_as(machine, machine, &format!("host-{machine}"))
     }
 
-    /// Where `machine`'s copy writes its notes, as machine `id` on host `host`.
+    /// Where to read or write the notes of `machine`'s copy from outside it.
     fn place(&self, machine: &str, id: &str, host: &str) -> Place {
+        self.notes_remote();
+        self.place_of(machine, id, host)
+    }
+
+    /// Where `machine`'s copy writes its notes, as machine `id` on host `host`.
+    fn place_of(&self, machine: &str, id: &str, host: &str) -> Place {
         Place {
             bundle: self.root(machine),
             remote: "origin".into(),
@@ -367,6 +419,7 @@ impl World {
             tool: Arc::clone(&self.tool),
             looks_up: self.looks_up,
             refused: AtomicBool::new(false),
+            unready: AtomicBool::new(false),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
         let host = if self.one_turn == Some(machine) {
@@ -389,9 +442,9 @@ impl World {
             build_sense_host(daemon.clone(), executor.clone(), LaneName::Outward, vec![]).unwrap()
         };
         let (seen, asked) = (host.clone(), Arc::downgrade(&daemon));
-        let place = self.place(machine, id, on);
+        let place = self.place_of(machine, id, on);
         let store = daemon.arc_store().unwrap();
-        let copies = Arc::new(Copies::new(
+        let copies = Copies::new(
             place,
             store.clone(),
             clock,
@@ -404,7 +457,11 @@ impl World {
                 here
             }),
             daemon.telemetry_sink(),
-        ));
+        );
+        let copies = Arc::new(match &self.handed {
+            Some(handed) => copies.with_handed_notes(handed.clone()),
+            None => copies,
+        });
         daemon.set_copies(copies.clone());
         copies.make_calls_with(&daemon);
         daemon.attach_sense_host(host.clone());
@@ -449,23 +506,30 @@ impl World {
     /// Lets time pass for the copies that are up, each on a thread of its own as on its own
     /// machine.
     fn pass(&self, ms: u64, up: &[&Copy]) {
-        // Long waits go a minute at a time: every step runs git for each copy.
+        // Long waits go a minute at a time.
         let step = if ms > 6 * MINUTE { MINUTE } else { 15 * SECOND };
         for _ in 0..ms.div_ceil(step) {
             self.clock.advance(step);
-            std::thread::scope(|s| {
-                for copy in up {
+            let ran = std::thread::scope(|s| {
+                let ticks = up.iter().map(|copy| {
                     s.spawn(|| {
                         copy.copies.beat();
                         let report = copy.scheduler.tick();
                         assert!(report.errors.is_empty(), "{:?}", report.errors);
-                        if step == MINUTE {
-                            // A daemon says at once what it began; the next step is too late.
-                            copy.copies.beat();
-                        }
-                    });
-                }
+                        !report.tasks_ran.is_empty() || !report.habits_ran.is_empty()
+                    })
+                });
+                let ticks: Vec<_> = ticks.collect();
+                let ran = ticks.into_iter().map(|tick| tick.join().unwrap());
+                ran.collect::<Vec<_>>()
             });
+            if ran.contains(&true) {
+                // A daemon says at once what it began. At the next step another copy's turn to act
+                // may have come too. A note of the same moment as its last isn't news.
+                self.clock.advance(1);
+                let ran = up.iter().zip(ran).filter(|(_, ran)| *ran);
+                ran.for_each(|(copy, _)| copy.copies.beat());
+            }
         }
     }
 
@@ -2324,7 +2388,14 @@ fn a_task_cancelled_on_one_copy_runs_on_none() {
 /// A second machine set up from a copy of the first one's database, while the first runs on. Two
 /// names, so that each is first in the usual order for some of the work.
 fn set_up_from_a_copy(home: &'static str, second: &'static str) -> (World, Copy, Copy) {
-    let w = World::new();
+    set_up_from_a_copy_in(World::new(), home, second)
+}
+
+fn set_up_from_a_copy_in(
+    w: World,
+    home: &'static str,
+    second: &'static str,
+) -> (World, Copy, Copy) {
     let first = w.start(home);
     w.pass(MINUTE, &[&first]);
     for bundle in [home, second] {
@@ -2408,7 +2479,7 @@ fn waits_until_it_can_hear(
     mend: impl Fn(&World, &str),
 ) {
     for (home, second, dies) in [("mini", "studio", false), ("studio", "mini", true)] {
-        let mut w = World::new();
+        let mut w = World::with_remote();
         // Notes are dated by git, so this runs at the real time.
         w.clock = Arc::new(ManualClock::new(now_ms()));
         prepare(&mut w);
@@ -2466,7 +2537,7 @@ fn start_for(w: &mut World, machine: &'static str) -> Copy {
 #[test]
 fn work_waits_for_its_machine_when_the_remote_is_lost_after_it_was_heard() {
     let (home, second) = ("mini", "studio");
-    let (w, first, copy) = set_up_from_a_copy(home, second);
+    let (w, first, copy) = set_up_from_a_copy_in(World::with_remote(), home, second);
     w.pass(4 * MINUTE, &[&first, &copy]);
     let remote = |at: &str| git(&w.root(second), &["remote", "set-url", "origin", at]);
     let due: Vec<String> = (0..24).map(|i| format!("due-{i}-")).collect();
@@ -2503,7 +2574,7 @@ fn work_waits_for_its_machine_when_the_remote_is_lost_after_it_was_heard() {
     first.copies.beat();
     w.clock.advance(SECOND);
     first.copies.beat();
-    remote(w.dir.path().join("remote.git").to_str().unwrap());
+    remote(w.notes_remote().to_str().unwrap());
     w.pass(20 * MINUTE, &[&copy]);
     assert!(did.iter().all(|id| asked(&copy, id) == 0), "done on {home}");
     assert!(left.iter().all(|id| asked(&copy, id) == 1), "{home} died");
@@ -2520,7 +2591,7 @@ fn work_waits_for_its_machine_while_the_remote_is_out_of_reach() {
         "notes_out_of_reach",
         |_| (),
         |w, second| point(w, second, "../../remote.git"),
-        |w, second| point(w, second, w.dir.path().join("remote.git").to_str().unwrap()),
+        |w, second| point(w, second, w.notes_remote().to_str().unwrap()),
     );
 }
 
@@ -2664,6 +2735,691 @@ fn a_copied_task_not_yet_due_when_its_machine_dies_runs_once_on_the_other() {
     }
 }
 
+fn orphaned_command_watch(first: &Copy, now: u64, portable: bool) {
+    let mut task: ScheduledTask = serde_json::from_value(json!({
+        "id": "orphan-watch", "title": "Fictional delivery",
+        "prompt": "remember fictional delivery", "schedule": "when a line matches READY",
+        "enabled": true, "one_shot": true, "status": "watching"
+    }))
+    .unwrap();
+    task.status = ouro_arc::TASK_WATCHING.into();
+    task.next_run_ms = None;
+    task.created_at_ms = Some(now);
+    task.created_by_session = Some("cli".into());
+    task.trust = Some("Family".into());
+    task.machine_id = Some(first.machine.into());
+    first.store.create_scheduled_task(&task).unwrap();
+    first
+        .store
+        .put_record(
+            ouro_arc::KIND_JOB_MONITORS,
+            &task.id,
+            &json!({
+                "job_id": "fictional-lost-job",
+                "command": if portable { "echo READY fictional delivery" } else { "fictional-command-that-must-not-run" },
+                "cwd": first.daemon.bundle().root().to_str().unwrap(),
+                "wake_on": "line", "pattern": "^READY", "expires_at_ms": now + 60 * MINUTE,
+                "max_wakes": 1, "portable": portable
+            }),
+        )
+        .unwrap();
+}
+
+fn watch_before_loss(portable: bool) -> (World, Copy, Copy) {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    orphaned_command_watch(&first, w.clock.now_ms(), portable);
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    second.copies.beat();
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    (w, first, second)
+}
+
+#[test]
+fn a_watch_whose_machine_died_still_wakes_the_agent_from_the_other() {
+    let (w, first, second) = watch_before_loss(true);
+    w.pass(2 * MINUTE, &[&second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    w.pass(4 * MINUTE, &[&second]);
+    assert_eq!(first.requests_with(|b| matches!(b, ouro_core::ContentBlock::Text { text, .. } if text.contains("remember fictional delivery"))), 0);
+    assert_eq!(total(&[&second], "remember fictional delivery"), 1);
+    assert_eq!(second.asked("READY fictional delivery"), 1);
+}
+
+#[test]
+fn a_watch_that_cannot_move_wakes_the_agent_once_and_says_why() {
+    let (w, first, second) = watch_before_loss(false);
+    w.pass(8 * MINUTE, &[&second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+    assert_eq!(second.asked("not declared portable"), 1);
+    assert_eq!(second.asked("fictional-command-that-must-not-run"), 1);
+    assert!(second.store.list_jobs(None).unwrap().is_empty());
+    w.pass(4 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+    assert!(first.store.list_jobs(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_machine_that_comes_back_does_not_wake_the_agent_for_the_same_thing_again() {
+    let (w, first, second) = watch_before_loss(true);
+    w.pass(6 * MINUTE, &[&second]);
+    assert_eq!(total(&[&second], "remember fictional delivery"), 1);
+    w.pass(4 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+    assert!(first.store.list_jobs(None).unwrap().is_empty());
+    let task = first
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.body.machine_id.as_deref(), Some("studio"));
+}
+
+#[test]
+fn a_paused_or_unready_copy_takes_no_orphaned_command_watch() {
+    for paused in [true, false] {
+        let (w, first, second) = watch_before_loss(true);
+        if paused {
+            second
+                .store
+                .set_flag("paused", true, w.clock.now_ms())
+                .unwrap();
+        } else {
+            second.model.unready.store(true, SeqCst);
+        }
+        w.pass(5 * MINUTE, &[&second]);
+        assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+        assert!(second.store.list_jobs(None).unwrap().is_empty());
+        assert!(
+            second
+                .store
+                .get_scheduled_task("orphan-watch")
+                .unwrap()
+                .is_none()
+        );
+        second
+            .store
+            .set_flag("paused", false, w.clock.now_ms())
+            .unwrap();
+        second.model.unready.store(false, SeqCst);
+        w.pass(3 * MINUTE, &[&second]);
+        assert_eq!(total(&[&second], "remember fictional delivery"), 1);
+    }
+}
+
+#[test]
+fn an_explicitly_paused_or_cancelled_orphaned_command_is_not_started() {
+    for status in [ouro_arc::TASK_PAUSED, "cancelled"] {
+        let (w, first, second) = watch_before_loss(true);
+        let rec = first
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap();
+        let mut task = rec.body;
+        task.status = status.into();
+        task.enabled = false;
+        first
+            .store
+            .cas_update(
+                ouro_arc::KIND_SCHEDULED_TASKS,
+                &rec.id,
+                rec.generation,
+                &serde_json::to_value(task).unwrap(),
+            )
+            .unwrap();
+        w.clock.advance(30 * SECOND);
+        first.copies.beat();
+        second.copies.beat();
+        w.pass(5 * MINUTE, &[&second]);
+        assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+        assert!(second.store.list_jobs(None).unwrap().is_empty());
+    }
+}
+
+/// A durable, fictional condition, queried only over loopback. The first request can finish
+/// while its daemon is absent; a later request still finds the same event.
+struct FictionalCondition {
+    address: SocketAddr,
+    ready: Arc<AtomicBool>,
+    later: Option<Arc<AtomicBool>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FictionalCondition {
+    fn new() -> Self {
+        Self::with_history(false)
+    }
+
+    fn with_history(history: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (ready, stop) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let later = history.then(|| Arc::new(AtomicBool::new(false)));
+        let (r, s) = (ready.clone(), stop.clone());
+        let next = later.clone();
+        let thread = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            while !s.load(SeqCst) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        let (r, s, next) = (r.clone(), s.clone(), next.clone());
+                        requests.push(std::thread::spawn(move || {
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(30)))
+                            .unwrap();
+                        let mut request = Vec::new();
+                        let mut chunk = [0; 4096];
+                        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let read = socket.read(&mut chunk).unwrap();
+                            assert!(read > 0);
+                            request.extend_from_slice(&chunk[..read]);
+                        }
+                        while !r.load(SeqCst) && !s.load(SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        if s.load(SeqCst) {
+                            return;
+                        }
+                        let body = if next.is_some() { "READY event A\nREADY event B\n" } else { "READY fictional delivery\n" };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let write = |socket: &mut TcpStream, bytes: &[u8]| {
+                        if let Err(error) = socket.write_all(bytes) {
+                            assert!(matches!(
+                                error.kind(),
+                                std::io::ErrorKind::BrokenPipe
+                                    | std::io::ErrorKind::ConnectionReset
+                            ));
+                        }
+                        };
+                        write(&mut socket, response.as_bytes());
+                        if let Some(next) = next {
+                            write(&mut socket, b"READY event A\n");
+                            while !next.load(SeqCst) && !s.load(SeqCst) {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            if !s.load(SeqCst) {
+                                write(&mut socket, b"READY event B\n");
+                            }
+                        } else {
+                            write(&mut socket, body.as_bytes());
+                        }
+                        }));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("fictional source: {error}"),
+                }
+            }
+            for request in requests {
+                request.join().unwrap();
+            }
+        });
+        Self {
+            address,
+            ready,
+            later,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn watch(&self, copy: &Copy) -> (String, String) {
+        let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+        let input = json!({
+            "command": format!("{curl} --fail --silent http://{}/condition", self.address),
+            "wake_on": "line", "match": "^READY", "portable": true,
+            "prompt": "remember fictional delivery"
+        });
+        let result = tool_on(copy, "shell", input.clone()).unwrap();
+        assert_eq!(result["portable"], true, "{result}");
+        eprintln!("fictional caller: shell {input}\nreal tool result: {result}");
+        (
+            result["watch_id"].as_str().unwrap().into(),
+            result["job_id"].as_str().unwrap().into(),
+        )
+    }
+}
+
+impl Drop for FictionalCondition {
+    fn drop(&mut self) {
+        self.stop.store(true, SeqCst);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn a_command_event_in_the_missed_interval_is_found_on_the_other_copy() {
+    let w = World::new();
+    let condition = FictionalCondition::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    let (id, old_job) = condition.watch(&first);
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    second.copies.beat();
+    w.pass(MINUTE, &[&second]);
+    condition.ready.store(true, SeqCst);
+    w.pass(MINUTE, &[&second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    w.pass(4 * MINUTE, &[&second]);
+    assert_eq!(second.asked("READY fictional delivery"), 1);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+    w.pass(3 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+    assert_eq!(
+        first
+            .store
+            .get_scheduled_task(&id)
+            .unwrap()
+            .unwrap()
+            .body
+            .machine_id
+            .as_deref(),
+        Some("studio")
+    );
+    assert_ne!(
+        tool_on(&first, "job_status", json!({"job_id": old_job})).unwrap()["status"],
+        "running"
+    );
+    let calls = second.model.asked.lock().unwrap();
+    for call in calls
+        .iter()
+        .filter_map(|c| c.last.as_ref())
+        .filter(|m| says(m, "READY fictional delivery"))
+    {
+        eprintln!(
+            "real surviving-agent input: {}",
+            serde_json::to_string(call).unwrap()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_returning_copy_stops_only_its_obsolete_command_before_the_event() {
+    let w = World::new();
+    let condition = FictionalCondition::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    let (id, old_job) = condition.watch(&first);
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    second.copies.beat();
+    w.pass(4 * MINUTE, &[&second]);
+    let monitor = second
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, &id)
+        .unwrap()
+        .unwrap()
+        .body;
+    let new_job = monitor["job_id"].as_str().unwrap();
+    assert_ne!(new_job, old_job);
+    assert_eq!(
+        tool_on(&second, "job_status", json!({"job_id": new_job})).unwrap()["status"],
+        "running"
+    );
+    w.pass(MINUTE, &[&first, &second]);
+    assert_ne!(
+        tool_on(&first, "job_status", json!({"job_id": old_job})).unwrap()["status"],
+        "running"
+    );
+    assert_eq!(
+        tool_on(&second, "job_status", json!({"job_id": new_job})).unwrap()["status"],
+        "running"
+    );
+    condition.ready.store(true, SeqCst);
+    w.pass(3 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+}
+
+#[test]
+fn a_repeatable_but_host_bound_command_is_not_restarted_on_another_copy() {
+    let (w, first, second) = watch_before_loss(false);
+    let mut rec = first
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+        .unwrap()
+        .unwrap();
+    rec.body.as_object_mut().unwrap().remove("portable");
+    rec.body["repeatable"] = json!(true);
+    rec.body["cwd"] = json!("fictional-directory-only-on-the-first-computer");
+    first
+        .store
+        .cas_update(
+            ouro_arc::KIND_JOB_MONITORS,
+            &rec.id,
+            rec.generation,
+            &rec.body,
+        )
+        .unwrap();
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    second.copies.beat();
+    w.pass(5 * MINUTE, &[&second]);
+    assert_eq!(second.asked("remember fictional delivery"), 1);
+    assert_eq!(second.asked("not declared portable"), 1);
+    assert!(second.store.list_jobs(None).unwrap().is_empty());
+}
+
+#[test]
+fn an_invalid_portable_declaration_refuses_before_starting_the_command() {
+    let w = World::new();
+    let first = w.start("mini");
+    let error = tool_on(
+        &first,
+        "shell",
+        json!({
+            "command": "fictional-command-that-must-not-run", "wake_on": "exit", "portable": "yes"
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("`portable` must be true or false"),
+        "{error}"
+    );
+    assert!(first.store.list_jobs(None).unwrap().is_empty());
+    eprintln!("real caller refusal: {error}");
+}
+
+#[test]
+fn an_orphaned_watch_keeps_buffered_and_queued_events_without_running_its_command() {
+    for queued in [false, true] {
+        let (w, first, second) = watch_before_loss(false);
+        let mut rec = first
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+            .unwrap()
+            .unwrap();
+        if queued {
+            rec.body["wakes"] = json!(1);
+            rec.body["wake"] = json!({
+                "reason": "matched", "lines": ["READY saved event"], "last": true,
+                "at_ms": w.clock.now_ms(), "attempts": 0
+            });
+        } else {
+            rec.body["matched"] = json!(["READY saved event"]);
+            rec.body["matched_since_ms"] = json!(w.clock.now_ms());
+        }
+        first
+            .store
+            .cas_update(
+                ouro_arc::KIND_JOB_MONITORS,
+                &rec.id,
+                rec.generation,
+                &rec.body,
+            )
+            .unwrap();
+        w.clock.advance(30 * SECOND);
+        first.copies.beat();
+        second.copies.beat();
+        w.pass(5 * MINUTE, &[&second]);
+        assert_eq!(second.asked("READY saved event"), 1);
+        assert_eq!(second.asked("not declared portable"), 1);
+        assert_eq!(second.asked("No line matched"), 0);
+        assert!(second.store.list_jobs(None).unwrap().is_empty());
+        w.pass(2 * MINUTE, &[&first, &second]);
+        assert_eq!(total(&[&first, &second], "READY saved event"), 1);
+    }
+}
+
+#[test]
+fn a_watch_turn_already_running_is_not_transferred_as_a_command_watch() {
+    let (w, first, second) = watch_before_loss(true);
+    let rec = first
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap();
+    let mut task = rec.body;
+    task.status = "running".into();
+    task.next_run_ms = Some(w.clock.now_ms());
+    first
+        .store
+        .cas_update(
+            ouro_arc::KIND_SCHEDULED_TASKS,
+            &rec.id,
+            rec.generation,
+            &serde_json::to_value(task).unwrap(),
+        )
+        .unwrap();
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    second.copies.beat();
+    w.pass(5 * MINUTE, &[&second]);
+    assert!(second.store.list_jobs(None).unwrap().is_empty());
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    assert!(
+        second
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn cancelling_a_note_only_orphan_prevents_its_command_and_its_wake() {
+    for portable in [true, false] {
+        let (w, first, second) = watch_before_loss(portable);
+        assert!(
+            second
+                .store
+                .get_scheduled_task("orphan-watch")
+                .unwrap()
+                .is_none()
+        );
+        w.clock.advance(4 * MINUTE);
+        second.copies.beat();
+        let cancelled = tool_on(
+            &second,
+            "cancel_scheduled_task",
+            json!({"id": "orphan-watch"}),
+        )
+        .unwrap();
+        assert_eq!(cancelled["cancelled"], true);
+        assert!(
+            second
+                .store
+                .get_scheduled_task("orphan-watch")
+                .unwrap()
+                .is_none()
+        );
+        w.pass(3 * MINUTE, &[&second]);
+        assert!(second.store.list_jobs(None).unwrap().is_empty());
+        assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+        w.pass(2 * MINUTE, &[&first, &second]);
+        assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    }
+}
+
+#[test]
+fn a_watch_stays_note_only_while_its_owner_answers() {
+    let (w, first, second) = watch_before_loss(false);
+    w.pass(2 * MINUTE, &[&first, &second]);
+    assert!(
+        second
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        second
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(second.asked("remember fictional delivery"), 0);
+}
+
+#[test]
+fn a_returning_running_watch_turn_is_not_overwritten_by_an_older_takeover_snapshot() {
+    let (w, first, second) = watch_before_loss(false);
+    let rec = first
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap();
+    let mut task = rec.body;
+    task.status = "running".into();
+    task.next_run_ms = Some(w.clock.now_ms() + 60 * MINUTE);
+    first
+        .store
+        .cas_update(
+            ouro_arc::KIND_SCHEDULED_TASKS,
+            &rec.id,
+            rec.generation,
+            &serde_json::to_value(task).unwrap(),
+        )
+        .unwrap();
+    w.pass(5 * MINUTE, &[&second]);
+    w.pass(MINUTE, &[&first, &second]);
+    let task = first
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(task.machine_id.as_deref(), Some("mini"));
+    assert_eq!(task.status, "running");
+}
+
+#[test]
+fn a_cancelled_source_keeps_its_owner_after_takeover() {
+    let (w, first, second) = watch_before_loss(false);
+    w.pass(5 * MINUTE, &[&second]);
+    for copy in [&first, &second] {
+        tool_on(copy, "cancel_scheduled_task", json!({"id": "orphan-watch"})).unwrap();
+    }
+    w.pass(MINUTE, &[&first, &second]);
+    let task = first
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(task.machine_id.as_deref(), Some("mini"));
+    assert_eq!(task.status, "cancelled");
+}
+
+#[test]
+fn a_pause_not_yet_published_survives_takeover_and_return_until_explicit_resume() {
+    let (w, first, second) = watch_before_loss(true);
+    let rec = first
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap();
+    let mut task = rec.body;
+    task.status = "paused".into();
+    task.enabled = false;
+    let mut monitor = first
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+        .unwrap()
+        .unwrap();
+    monitor.body["paused_from"] = json!({"status": "watching", "next_run_ms": null});
+    monitor.body["resume_job"] = json!(true);
+    monitor.body["control_epoch"] = json!(1);
+    first
+        .store
+        .transaction(|tx| {
+            tx.cas_update(
+                ouro_arc::KIND_SCHEDULED_TASKS,
+                &rec.id,
+                rec.generation,
+                &serde_json::to_value(task).unwrap(),
+            )?;
+            tx.cas_update(
+                ouro_arc::KIND_JOB_MONITORS,
+                &monitor.id,
+                monitor.generation,
+                &monitor.body,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    w.clock.advance(4 * MINUTE);
+    second.copies.beat();
+    w.clock.advance(2 * MINUTE);
+    second.copies.beat();
+    let report = second.scheduler.tick();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    w.clock.advance(30 * SECOND);
+    second.copies.beat();
+    first.copies.beat();
+    first.scheduler.tick();
+    w.pass(2 * MINUTE, &[&first, &second]);
+    for copy in [&first, &second] {
+        assert_eq!(
+            copy.store
+                .get_scheduled_task("orphan-watch")
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "paused"
+        );
+    }
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    tool_on(
+        &second,
+        "tune_watch",
+        json!({"id": "orphan-watch", "status": "watching"}),
+    )
+    .unwrap();
+    w.pass(2 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+}
+
+#[test]
+fn a_portable_standing_watch_replays_missed_history_without_repeating_an_answered_event() {
+    let w = World::new();
+    let condition = FictionalCondition::with_history(true);
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    condition.ready.store(true, SeqCst);
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let result = tool_on(&first, "shell", json!({
+        "command": format!("{curl} --no-buffer --fail --silent http://{}/condition", condition.address),
+        "wake_on": "line", "match": "^READY", "portable": true, "max_wakes": 2,
+        "prompt": "remember fictional delivery"
+    })).unwrap();
+    w.pass(MINUTE, &[&first, &second]);
+    let id = result["watch_id"].as_str().unwrap();
+    assert_eq!(total(&[&first], "remember fictional delivery"), 1);
+    w.pass(MINUTE, &[&second]);
+    condition.later.as_ref().unwrap().store(true, SeqCst);
+    w.pass(5 * MINUTE, &[&second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 2);
+    assert_eq!(second.asked("Matched lines:\nREADY event A"), 0);
+    assert_eq!(second.asked("Matched lines:\nREADY event B"), 1);
+    assert_eq!(
+        second
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, id)
+            .unwrap()
+            .unwrap()
+            .body["wakes"],
+        2
+    );
+    w.pass(2 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 2);
+}
+
 /// The database was copied while the task ran, so its copy there reads as interrupted; then the
 /// run failed on its own machine, which will try again.
 #[test]
@@ -2735,7 +3491,7 @@ fn a_task_whose_copied_database_never_knew_its_machine_learns_it_from_the_other_
 
 #[test]
 fn a_copy_on_its_own_answers_at_once_and_knows_the_others_by_their_notes() {
-    let w = World::new();
+    let w = World::with_remote();
     let a = w.start("mini");
     w.pass(3 * MINUTE, &[&a]);
     assert!(a.copies.alone());
@@ -2744,7 +3500,7 @@ fn a_copy_on_its_own_answers_at_once_and_knows_the_others_by_their_notes() {
     assert_eq!((a.asked("question one"), a.sent()), (1, 1));
 
     // Without its remote it still answers.
-    move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
+    w.lose_remote();
     w.pass(5 * MINUTE, &[&a]);
     a.hear(w.message("two"));
     w.pass_for_chats(MINUTE, &[&a]);
@@ -2798,7 +3554,7 @@ fn a_name_shown_in_a_note_is_told_from_the_same_letters_in_its_sealed_text() {
 #[test]
 fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor() {
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
-    let mut w = World::new();
+    let mut w = World::with_remote();
     // Git dates the note that can't be read, so this clock starts at the real time too.
     w.clock = Arc::new(ManualClock::new(now));
     std::fs::remove_file(w.root("studio").join("state/copies.key")).unwrap();
@@ -2811,7 +3567,7 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     w.pass(2 * MINUTE, &[&a, &b]);
     let out = Command::new("git")
         .arg("--git-dir")
-        .arg(w.dir.path().join("remote.git"))
+        .arg(w.notes_remote())
         .args(["log", "--all", "--format=%ae %ce%n%B"])
         .output()
         .unwrap();
@@ -2824,7 +3580,7 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     });
     let private = ["15550199", "bins", "imessage", "mini"];
     assert_eq!(shown(&said, &keys, &private), None);
-    let seen = report(&w.root("mini"), w.clock.now_ms());
+    let seen = w.report("mini");
     let seen = seen.as_array().unwrap();
     assert!(
         seen.iter()
@@ -2855,9 +3611,9 @@ fn notes_kept(w: &World, machine: &str) -> usize {
 
 #[test]
 fn a_copy_whose_bundle_is_a_partial_clone_drops_old_notes_but_not_right_after_it_starts() {
-    let w = World::new();
+    let w = World::with_remote();
     git(
-        &w.dir.path().join("remote.git"),
+        &w.notes_remote(),
         &["config", "uploadpack.allowFilter", "true"],
     );
     let set = |on: &str, value: &str| git(&w.root("mini"), &["config", on, value]);
@@ -2891,28 +3647,20 @@ fn a_copy_whose_bundle_is_a_partial_clone_drops_old_notes_but_not_right_after_it
 
 #[test]
 fn doctor_hears_of_the_copies_and_a_clean_stop() {
-    let w = World::new();
-    assert_eq!(
-        report(&w.root("mini"), T0),
-        json!([]),
-        "no notes kept here yet"
-    );
+    let w = World::with_remote();
+    assert_eq!(w.report("mini"), json!([]), "no notes kept here yet");
     let (a, b) = (w.start("mini"), w.start("studio"));
     // Real beats this time, for the last note.
     let (beat_a, beat_b) = (a.copies.start(), b.copies.start());
     let until = std::time::Instant::now() + Duration::from_secs(30);
-    while a.copies.alone()
-        || report(&w.root("mini"), T0)
-            .as_array()
-            .is_none_or(Vec::is_empty)
-    {
+    while a.copies.alone() || w.report("mini").as_array().is_none_or(Vec::is_empty) {
         assert!(std::time::Instant::now() < until);
         a.copies.beat();
     }
     drop(beat_b);
     a.copies.beat();
     drop(beat_a);
-    let said = report(&w.root("mini"), w.clock.now_ms());
+    let said = w.report("mini");
     let studio = said.as_array().unwrap().iter();
     let studio = studio.clone().find(|c| c["name"] == "studio").unwrap();
     assert_eq!(
@@ -2925,13 +3673,13 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
 /// A daemon that a signal ended sent no last note, so `down` leaves it from what is on disk.
 #[test]
 fn a_copy_whose_daemon_is_gone_is_said_to_have_stopped() {
-    let w = World::new();
+    let w = World::with_remote();
     let (a, b) = (w.start("mini"), w.start("studio"));
     b.copies.beat();
     a.copies.beat();
     b.copies.beat();
     let studio = |w: &World| {
-        let said = report(&w.root("mini"), w.clock.now_ms());
+        let said = w.report("mini");
         let mut all = said.as_array().unwrap().iter();
         all.find(|c| c["name"] == "studio").unwrap().clone()
     };
@@ -2968,7 +3716,7 @@ fn a_copy_whose_daemon_is_gone_is_said_to_have_stopped() {
 /// The read it cuts off itself doesn't mean that its last note can't get through.
 #[test]
 fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {
-    let w = World::new();
+    let w = World::with_remote();
     let (a, b) = (w.start("mini"), w.start("studio"));
     b.copies.beat();
     let reading = w.dir.path().join("reading");
@@ -2983,7 +3731,7 @@ fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {
     }
     drop(beating);
     a.copies.beat();
-    let said = report(&w.root("mini"), w.clock.now_ms());
+    let said = w.report("mini");
     let mut studio = said.as_array().unwrap().iter();
     let studio = studio.find(|c| c["name"] == "studio").unwrap();
     assert_eq!(studio["stopped"], true, "{studio}");
@@ -2995,7 +3743,7 @@ use ouro_daemon::heart::copies::{Kind, had_elsewhere_at};
 #[test]
 fn a_machine_gone_for_weeks_still_says_what_last_worked_there() {
     const DAYS: u64 = 24 * 60 * MINUTE;
-    let w = World::new();
+    let w = World::with_remote();
     let b = w.start("studio");
     b.copies.beat();
     // It comes up again with nothing connected, and says so.
@@ -3031,7 +3779,7 @@ fn a_machine_gone_for_weeks_still_says_what_last_worked_there() {
 /// The network may come up between the first look at the notes and this copy's own.
 #[test]
 fn a_first_note_waits_until_the_last_one_was_read() {
-    let w = World::new();
+    let w = World::with_remote();
     let b = w.start("studio");
     b.copies.beat();
     std::fs::remove_dir_all(w.root("studio").join("state/copies.git")).unwrap();
@@ -3061,11 +3809,11 @@ fn a_first_note_waits_until_the_last_one_was_read() {
 /// The notes may be fetched, and git then fail to list them.
 #[test]
 fn a_first_note_waits_until_the_last_one_could_be_listed() {
-    let w = World::new();
+    let w = World::with_remote();
     let b = w.start("studio");
     b.copies.beat();
     // What isn't a note has no date, and stops the listing.
-    let remote = w.dir.path().join("remote.git");
+    let remote = w.notes_remote();
     let file = w.dir.path().join("not-a-note");
     std::fs::write(&file, "not a note").unwrap();
     let blob = Command::new("git")
@@ -3100,7 +3848,7 @@ fn a_first_note_waits_until_the_last_one_could_be_listed() {
 /// A copy on its own seldom writes a note, and its machine may stop without a last one.
 #[test]
 fn a_copy_on_its_own_says_at_once_what_newly_works() {
-    let w = World::new();
+    let w = World::with_remote();
     let b = w.start("studio");
     let servers = Arc::new(Mutex::new(vec![("notes".to_string(), Some(false))]));
     let up = Arc::clone(&servers);
@@ -3135,7 +3883,7 @@ fn as_an_older_build_wrote_it(w: &World, machine: &str, senses: Value, answers: 
     use base64::engine::general_purpose::STANDARD as BASE64;
     use chacha20poly1305::aead::Aead;
     use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
-    let remote = w.dir.path().join("remote.git");
+    let remote = w.notes_remote();
     let name = format!("refs/ouro/copies/{machine}");
     let said = |args: &[&str]| {
         let mut run = Command::new("git");
@@ -3166,7 +3914,7 @@ fn as_an_older_build_wrote_it(w: &World, machine: &str, senses: Value, answers: 
 /// The Ouro on the old machine is updated on its last day, and nothing connects after that.
 #[test]
 fn a_new_build_keeps_what_the_old_builds_note_said() {
-    let w = World::new();
+    let w = World::with_remote();
     let b = w.start("studio");
     b.copies.beat();
     let whereabouts = For::Whereabouts.tool();
@@ -3216,7 +3964,7 @@ fn a_new_build_keeps_what_the_old_builds_note_said() {
 
 #[test]
 fn a_machine_that_was_off_when_the_key_was_replaced_says_that_it_lost_its_record() {
-    let w = World::new();
+    let w = World::with_remote();
     let b = w.start("studio");
     b.copies.beat();
     for machine in ["studio", "mini"] {
@@ -3250,7 +3998,7 @@ fn a_machine_that_was_off_when_the_key_was_replaced_says_that_it_lost_its_record
 /// As above, and the machine that was off is then replaced by one its home folder was copied to.
 #[test]
 fn a_machine_copied_from_one_whose_note_cannot_be_read_says_so() {
-    let w = World::new();
+    let w = World::with_remote();
     w.start_as("studio", "studio", "host-studio").copies.beat();
     w.bundle("laptop");
     for machine in ["studio", "mini", "laptop"] {
@@ -3276,7 +4024,7 @@ fn a_machine_copied_from_one_whose_note_cannot_be_read_says_so() {
 /// Migration Assistant copies the home folder, so both Macs have the same machine id.
 #[test]
 fn a_machine_copied_from_another_says_what_worked_on_that_one() {
-    let w = World::new();
+    let w = World::with_remote();
     let old = w.start_as("studio", "studio", "host-studio");
     old.copies.beat();
     let new = w.start_as("mini", "studio", "host-mini");
@@ -3300,7 +4048,7 @@ fn doctor_counts_one_machine_once_whatever_its_copies_are_called() {
         ("studio", "host-mini", COPIES_ONE_MACHINE, 2),
         ("mini", "host-studio", COPIES_TOO_FEW, 1),
     ] {
-        let w = World::new();
+        let w = World::with_remote();
         let a = w.start_as("mini", "mini", "host-mini");
         let b = w.start_as("studio", studio_id, studio_host);
         w.pass(3 * MINUTE, &[&a, &b]);
@@ -3320,7 +4068,7 @@ fn doctor_counts_one_machine_once_whatever_its_copies_are_called() {
 fn a_sign_in_that_ends_is_left_to_the_copy_that_was_told() {
     use ouro_daemon::heart::copies::end_left_to_another;
     use ouro_daemon::senses::peers::{ELSEWHERE, HELD, doctor_said};
-    let w = World::new();
+    let w = World::with_remote();
     let (a, b) = (w.start("mini"), w.start("studio"));
     w.pass(3 * MINUTE, &[&a, &b]);
     let key = "twin copilot: sign_in_ends github-copilot";
@@ -3354,7 +4102,7 @@ fn a_sign_in_that_ends_is_left_to_the_copy_that_was_told() {
 fn a_copy_that_had_time_to_ask_about_a_sign_in_is_not_asked_over_when_it_goes_down() {
     use ouro_daemon::heart::copies::end_left_to_another;
     use ouro_daemon::senses::peers::{ELSEWHERE, doctor_said};
-    let w = World::new();
+    let w = World::with_remote();
     let (a, b) = (w.start("mini"), w.start("studio"));
     w.pass(3 * MINUTE, &[&a, &b]);
     let key = "twin copilot: sign_in_ends github-copilot";
@@ -3445,7 +4193,7 @@ fn a_new_copy_gets_the_key_from_the_vault_before_it_does_anything() {
 
 #[test]
 fn a_vault_out_of_reach_at_first_is_asked_again_and_its_key_wins() {
-    let mut w = World::new();
+    let mut w = World::with_remote();
     // Notes are dated by git, so this test runs at the real time.
     w.clock = Arc::new(ManualClock::new(
         std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64,
@@ -3583,7 +4331,7 @@ mod machine_loss {
     /// As when a restarted daemon hasn't read the notes yet.
     #[test]
     fn a_loss_declared_before_the_first_beat_keeps_what_last_worked_here() {
-        let w = World::new();
+        let w = World::with_remote();
         let mut b = w.start("studio");
         b.copies.beat();
         // The backup has a watch the other machine kept.
@@ -3873,7 +4621,7 @@ mod machine_loss {
 
     #[test]
     fn a_returning_copy_carries_on_only_until_it_reads_the_declaration() {
-        let w = World::new();
+        let w = World::with_remote();
         let a = w.start("mini");
         watch(&a, "gone", T0);
         a.copies.beat();
@@ -3896,7 +4644,7 @@ mod machine_loss {
         let back = w.start("mini");
         back.copies.beat();
         assert_eq!(status(&back, "gone"), "watching");
-        remote(w.dir.path().join("remote.git").to_str().unwrap());
+        remote(w.notes_remote().to_str().unwrap());
         back.copies.beat();
         assert_eq!(status(&back, "gone"), "cancelled");
         assert_eq!(status(&b, "new"), "watching");
@@ -4003,7 +4751,7 @@ mod machine_loss {
 fn a_cut_off_run_the_notes_no_longer_reach_is_given_up_and_the_next_one_runs() {
     // It was down for long, or next to a copy with much to do.
     for (down, others) in [(26 * 60 * MINUTE, 0), (3 * 60 * MINUTE, 300)] {
-        let w = World::new();
+        let w = World::with_remote();
         let (gone, left) = (w.start("mini"), w.start("studio"));
         w.pass(5 * MINUTE, &[&gone, &left]);
         let cut = w.clock.now_ms();
@@ -4032,7 +4780,7 @@ fn a_cut_off_run_the_notes_no_longer_reach_is_given_up_and_the_next_one_runs() {
             1,
             "{others}: the next one ran"
         );
-        let doctor = ouro_daemon::heart::copies::report(&w.root("mini"), w.clock.now_ms());
+        let doctor = w.report("mini");
         let here = doctor
             .as_array()
             .unwrap()
@@ -4074,14 +4822,13 @@ fn a_recurring_task_cut_off_long_ago_waits_for_its_next_time() {
 
 #[test]
 fn a_copy_that_acts_without_the_remote_logs_it_once_each_time() {
-    let w = World::new();
+    let w = World::with_remote();
     let (a, b) = (w.start("mini"), w.start("studio"));
     a.daemon.capture_test_telemetry();
     b.daemon.capture_test_telemetry();
     w.pass(3 * MINUTE, &[&a, &b]);
-    let (remote, away) = (w.dir.path().join("remote.git"), w.dir.path().join("away"));
     for times in 1..=2 {
-        move_dir(&remote, &away);
+        w.lose_remote();
         w.pass(6 * MINUTE, &[&a, &b]);
         for copy in [&a, &b] {
             let mut said = copy.daemon.telemetry();
@@ -4090,7 +4837,7 @@ fn a_copy_that_acts_without_the_remote_logs_it_once_each_time() {
             let age = said[times - 1].attrs["notes_age_s"].as_u64().unwrap();
             assert!((180..300).contains(&age), "{age}");
         }
-        move_dir(&away, &remote);
+        w.find_remote();
         w.pass(3 * MINUTE, &[&a, &b]);
     }
 }
@@ -4908,12 +5655,12 @@ enum Notes {
 #[test]
 fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both_whatever_the_notes_say() {
     for notes in [Notes::SayAnswered, Notes::RemoteAway, Notes::FirstStopped] {
-        let w = World::new();
+        let w = World::with_remote();
         let (a, b) = (w.start("mini"), w.start("studio"));
         let mut reach = w.reach(&[&a, &b]);
         w.pass(3 * MINUTE, &[&a, &b]);
         if notes == Notes::RemoteAway {
-            move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
+            w.lose_remote();
             w.pass(MINUTE, &[&a, &b]);
         }
         let (message, sealed) = (
@@ -5274,7 +6021,7 @@ mod reconnect {
     #[cfg(unix)]
     #[test]
     fn a_text_can_arrive_before_the_connection_kick_finishes_reading() {
-        let w = World::new();
+        let w = World::with_remote();
         let mut studio = without_imessage(&w);
         let (_studio, release) =
             hold_git(&w, &studio, "remote.origin.uploadpack", "git-upload-pack");
@@ -5298,7 +6045,7 @@ mod reconnect {
     #[cfg(unix)]
     #[test]
     fn reconnect_during_the_first_absence_push_waits_even_if_the_push_fails() {
-        let w = World::new();
+        let w = World::with_remote();
         let mut studio = w.start("studio");
         w.takes_teams_for_imessage(&mut studio);
         studio.copies.beat();
@@ -5487,10 +6234,10 @@ mod reconnect {
     #[test]
     fn alone_after_reconnecting_answers_on_the_first_read_or_after_silence_offline() {
         for offline in [false, true] {
-            let w = World::new();
+            let w = World::with_remote();
             let mut studio = without_imessage(&w);
             if offline {
-                move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
+                w.lose_remote();
             }
             w.clock.advance(3 * MINUTE + SECOND);
             studio.sense = w.phone(studio.machine, &studio.host, &studio.sent);
@@ -5646,7 +6393,10 @@ fn sending_until(
 
 /// Two copies that have heard each other, Teams being on the first alone.
 fn teams_on_the_first() -> (World, Copy, Copy, Chatting) {
-    let w = World::new();
+    teams_on_the_first_in(World::new())
+}
+
+fn teams_on_the_first_in(w: World) -> (World, Copy, Copy, Chatting) {
     let (first, second) = (w.start("mini"), w.start("studio"));
     let teams = w.teams_on(&first);
     w.pass(MINUTE, &[&first, &second]);
@@ -6386,7 +7136,7 @@ fn a_withdrawn_call_with_a_lost_answer_is_not_a_fresh_send_on_takeover() {
 }
 
 fn takeover_after_lost_answer(crashed_before_withdrawal: bool) {
-    let (w, first, second, teams) = teams_on_the_first();
+    let (w, first, second, teams) = teams_on_the_first_in(World::with_remote());
     let hook = refusing(&w, "answers");
     let send = sending(&second, "ready", "call-1");
     let left = until_left(&w);
@@ -6402,7 +7152,7 @@ fn takeover_after_lost_answer(crashed_before_withdrawal: bool) {
         let (commit, at) = left.split_once(' ').unwrap();
         let put_back = Command::new("git")
             .arg("--git-dir")
-            .arg(w.dir.path().join("remote.git"))
+            .arg(w.notes_remote())
             .args(["update-ref", at, commit])
             .status();
         assert!(put_back.unwrap().success());
@@ -6439,11 +7189,7 @@ fn takeover_after_lost_answer(crashed_before_withdrawal: bool) {
     );
     third.store.set_flag("paused", false, now).unwrap();
     // While it can't see what was left, it neither sends this nor says that nobody did.
-    let (remote, away) = (
-        w.dir.path().join("remote.git"),
-        w.dir.path().join("away.git"),
-    );
-    move_dir(&remote, &away);
+    w.lose_remote();
     let send = sending(&third, "ready", "call-1");
     let until = std::time::Instant::now() + Duration::from_secs(60);
     while !send.is_finished() {
@@ -6453,7 +7199,7 @@ fn takeover_after_lost_answer(crashed_before_withdrawal: bool) {
     }
     let said = send.join().unwrap().unwrap_err();
     assert!(!said.never_sent, "{said:?}");
-    move_dir(&away, &remote);
+    w.find_remote();
     w.pass(MINUTE, &up);
     // The first machine did send it, and says so though Teams has left it.
     let said = until_sent(&w, &up, sending(&third, "ready", "call-1")).unwrap();
@@ -6466,7 +7212,7 @@ fn takeover_after_lost_answer(crashed_before_withdrawal: bool) {
     assert_eq!(teams.sent.lock().unwrap().as_slice(), ["ready"]);
     let routes = Command::new("git")
         .arg("--git-dir")
-        .arg(w.dir.path().join("remote.git"))
+        .arg(w.notes_remote())
         .args(["for-each-ref", "refs/ouro/unconfirmed"])
         .output()
         .unwrap();
@@ -6512,13 +7258,12 @@ fn a_message_whose_receipt_was_lost_is_not_known_and_asking_again_brings_the_rec
 
 #[test]
 fn a_call_its_sender_could_not_take_back_is_not_made_hours_later() {
-    let (w, first, second, teams) = teams_on_the_first();
+    let (w, first, second, teams) = teams_on_the_first_in(World::with_remote());
     let send = sending(&second, "dinner?", "call-1");
     until_left(&w);
-    let (remote, away) = (w.dir.path().join("remote.git"), w.dir.path().join("away"));
-    move_dir(&remote, &away);
+    w.lose_remote();
     assert!(!until_sent(&w, &[&second], send).unwrap_err().never_sent);
-    move_dir(&away, &remote);
+    w.find_remote();
     w.pass(60 * MINUTE, &[&second]);
     w.pass(MINUTE, &[&first, &second]);
     first.copies.make_calls();
@@ -6527,7 +7272,7 @@ fn a_call_its_sender_could_not_take_back_is_not_made_hours_later() {
 
 #[test]
 fn a_message_no_copy_can_send_is_said_to_be_unsent_and_why() {
-    let w = World::new();
+    let w = World::with_remote();
     let (first, second) = (w.start("mini"), w.start("studio"));
     w.pass(MINUTE, &[&first, &second]);
     let said = sending(&second, "ready", "a").join().unwrap().unwrap_err();
@@ -6544,7 +7289,7 @@ fn a_message_no_copy_can_send_is_said_to_be_unsent_and_why() {
         "{said:?}"
     );
     // One whose notes can't be read lately may have it.
-    move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
+    w.lose_remote();
     w.pass(6 * MINUTE, &[&second]);
     let said = sending(&second, "ready", "c").join().unwrap().unwrap_err();
     assert!(
@@ -6571,10 +7316,10 @@ fn until_answered(copies: &[&Copy]) {
 /// the remote doesn't change what they do (see the test above).
 #[test]
 fn with_the_remote_out_of_reach_a_message_both_copies_hear_is_answered_by_both() {
-    let w = World::new();
+    let w = World::with_remote();
     let (a, b) = (w.start("mini"), w.start("studio"));
     w.pass(3 * MINUTE, &[&a, &b]);
-    move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
+    w.lose_remote();
     let lost = w.clock.now_ms();
     w.pass(MINUTE, &[&a, &b]);
     for c in [&a, &b] {
@@ -6676,12 +7421,10 @@ fn a_task_held_back_here_lets_the_next_one_run() {
 }
 
 /// The result of `tool` called on `daemon` from a Family turn.
-#[cfg(unix)]
 fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
     tool_in("cli", daemon, tool, input)
 }
 
-#[cfg(unix)]
 fn tool_in(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
     let mut req = TurnRequest::new(chat, &format!("/tool {tool} {input}"));
     req.trust = Trust::Family;
@@ -6734,7 +7477,6 @@ fn send_message_records_one_failure_before_handoff_when_paused_or_offline_everyw
     }
 }
 
-#[cfg(unix)]
 fn tool_on(copy: &Copy, tool: &str, input: Value) -> Result<Value, String> {
     tool_by(&copy.daemon, tool, &input)
 }
@@ -6977,6 +7719,11 @@ fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
     w.bundle("laptop");
     // This one has the watches' records, and the other only what the notes say of them.
     let (copied, told) = (w.start("studio"), w.start("laptop"));
+    for copy in [&copied, &told] {
+        copy.store
+            .set_flag("paused", true, w.clock.now_ms())
+            .unwrap();
+    }
     w.pass(2 * MINUTE, &[&gone, &copied, &told]);
     let status = |copy: &Copy, id: &str| {
         let all = json!({"include_completed": true});
@@ -6989,7 +7736,7 @@ fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
         list["scheduled_tasks"].to_string().contains(id)
     };
 
-    // Silence alone ends nothing.
+    // With no eligible receiver, silence alone ends nothing.
     w.pass(5 * MINUTE, &[&copied, &told]);
     for copy in [&copied, &told] {
         assert_eq!(
@@ -7325,6 +8072,10 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
     // Its machine goes quiet.
     let (id, job) = watch_on(&first, "sleep 600");
     w.pass(MINUTE, &up);
+    second
+        .store
+        .set_flag("paused", true, w.clock.now_ms())
+        .unwrap();
     w.pass(5 * MINUTE, &[&second]);
     assert_eq!(listed(&second, &id).0, "unknown");
     let list = tool_on(&second, "list_scheduled_tasks", json!({"id": id})).unwrap();
@@ -7345,7 +8096,7 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
 #[cfg(unix)]
 #[test]
 fn a_watch_is_not_said_to_have_ended_because_a_machine_that_never_ran_it_does_not_list_it() {
-    let w = World::new();
+    let w = World::with_remote();
     let first = w.start("mini");
     w.pass(MINUTE, &[&first]);
     let input = json!({"command": "sleep 600", "wake_on": "exit"});
@@ -7357,7 +8108,7 @@ fn a_watch_is_not_said_to_have_ended_because_a_machine_that_never_ran_it_does_no
         .unwrap()
         .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
         .unwrap();
-    let remote = w.dir.path().join("remote.git");
+    let remote = w.notes_remote();
     git(&remote, &["update-ref", "-d", "refs/ouro/copies/mini"]);
     let (second, third) = (w.start("studio"), w.start("air"));
     w.pass(MINUTE, &[&second, &third]);

@@ -84,11 +84,45 @@ fn a_failed_group_turn_tells_the_owner_in_their_chat_and_says_nothing_in_the_gro
          I'll keep trying."
     );
     let notice = rec.outbound.lock().unwrap()[1].clone();
-    assert_eq!(notice.idempotency_key, "notice:chat:chat-dm:g1:1:1");
+    assert_eq!(notice.idempotency_key, "owner-notice:chat:chat-dm:g1:1:1");
     assert_eq!(notice.transport, "chat-dm");
     // Journaled under its key, so a replay never sends it twice.
     let journaled = rig.store.get_side_effect(&notice.idempotency_key).unwrap();
     assert!(journaled.is_some_and(|r| r.receipt.is_some()));
+    client.shutdown();
+}
+
+#[test]
+fn word_to_the_owner_left_in_doubt_waits_out_its_senses_pause_over_a_reconnect() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    let (store, sense) = (rig.store.clone(), Arc::downgrade(&rec));
+    *rec.during.lock().unwrap() = Some(Box::new(move || {
+        store.set_flag("paused:chat", true, 1).unwrap();
+        *sense.upgrade().unwrap().refusal.lock().unwrap() =
+            Some(RpcError::new(code::INTERNAL_ERROR, "may have landed"));
+    }));
+    client
+        .send_inbound(&group_message("g1", "please fail", None))
+        .unwrap();
+    wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+
+    let (client, rec) = connected(&rig);
+    wait_for("recovery to end", || rig.host.idle_counts() == (0, 0));
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+    assert!(sent_to(&rec, OWNER_CHAT).is_empty(), "held");
+
+    rig.store.set_flag("paused:chat", false, 2).unwrap();
+    let (client, rec) = connected(&rig);
+    wait_for("sent after the resume", || {
+        let sent = rec.outbound.lock().unwrap();
+        sent.iter()
+            .any(|o| o.idempotency_key == "owner-notice:chat:chat-dm:g1:1:1")
+    });
     client.shutdown();
 }
 
@@ -128,6 +162,26 @@ fn a_call_the_owner_made_since_is_not_their_own_chat() {
     let chat = rig.host.owners_own_chat();
     assert_eq!(chat, Some(("chat".into(), OWNER_CHAT.into())));
     voice.shutdown();
+    client.shutdown();
+}
+
+#[test]
+fn word_to_the_owner_is_not_sent_again_once_its_sense_is_paused() {
+    let rig = rig_with(failing_on_fail(), |c| c.outbound_retry_ms = vec![0, 0]);
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    let (store, sense) = (rig.store.clone(), Arc::downgrade(&rec));
+    *rec.during.lock().unwrap() = Some(Box::new(move || {
+        store.set_flag("paused:chat", true, 1).unwrap();
+        *sense.upgrade().unwrap().refusal.lock().unwrap() =
+            Some(RpcError::new(code::RETRYABLE, "busy"));
+    }));
+    client
+        .send_inbound(&group_message("g1", "please fail", None))
+        .unwrap();
+    wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, OWNER_CHAT).len(), 2, "sent once");
     client.shutdown();
 }
 
@@ -236,7 +290,8 @@ fn a_notice_goes_in_the_thread_the_owner_wrote_in_and_nowhere_else() {
 }
 
 /// On 2026-12-25 an answer went out with `send_message`, the next model call failed, and the owner
-/// read that there was no answer.
+/// read that there was no answer. It may as well have been only "on it" (ouroboros#5475), so the
+/// notice says what is known and the message stays owed.
 #[test]
 fn a_turn_that_wrote_to_its_chat_before_it_failed_is_never_called_unanswered() {
     for outage in [false, true] {
@@ -263,8 +318,11 @@ fn a_turn_that_wrote_to_its_chat_before_it_failed_is_never_called_unanswered() {
         message.thread_id = (!outage).then(|| "t1".into());
         client.send_inbound(&message).unwrap();
         assert!(rig.host.wait_idle(T));
-        assert_eq!(rec.texts().len(), 1, "no notice: {:?}", rec.texts());
-        assert!(rig.store.owed_inbound(0).unwrap().is_empty(), "not owed");
+        let told = rec.texts();
+        assert_eq!(told.len(), 2, "one notice: {told:?}");
+        assert!(told[1].contains("so you may have your answer"), "{told:?}");
+        assert!(!told[1].contains("haven't answered"), "{told:?}");
+        assert_eq!(rig.store.owed_inbound(0).unwrap().len(), 1, "still owed");
         let briefs = briefs.lock().unwrap();
         assert!(briefs.iter().all(|b| !b.contains("nothing was sent")));
         assert_eq!(briefs.len(), if outage { 1 } else { 2 });

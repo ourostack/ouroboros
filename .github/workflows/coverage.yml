@@ -40,8 +40,9 @@ env:
 # waited a median of 4 minutes and pushes, still in the pull requests' line, 15 (#3074). Keep pull requests off that name.
 # integration-eval-sandbox and changes are the exceptions: they use ubuntu-24.04, and pull requests use that too.
 jobs:
-  # Most changes touch only engine/, and the 22 machines the tests below ask for then hold up everybody who waits for one. So
-  # they're asked for only when something a TypeScript check reads has changed since main, which passed them.
+  # Most changes touch only engine/, and the machines the integration and package tests ask for then hold up everybody who waits
+  # for one. So they're asked for only when something a TypeScript check reads has changed since main, which passed them.
+  # coverage-shard asks the same question itself, because waiting for this job's machine first took up to 6 minutes.
   # On ubuntu-24.04, because the tests now wait for this job, and few jobs ask for that name: on 31 December pull requests waited
   # a median of 1 minute for one, and 11 for ubuntu-latest.
   changes:
@@ -71,7 +72,8 @@ jobs:
 
       # In the merge queue the pull requests ahead count too: a pass here can land them all (#3074). On main and by hand
       # everything runs. The script comes from the base: a change to it can't decide that its own tests aren't needed.
-      - name: What the TypeScript checks read
+      - &look
+        name: What the TypeScript checks read
         id: look
         env:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event_name == 'merge_group' && 'origin/main' || '' }}
@@ -161,53 +163,116 @@ jobs:
           node .github/scripts/prepass-failure-notice.cjs
           gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" || true
 
-  # The vitest coverage suite split across 16 runners (about 2 to 3 minutes of
-  # tests each, six runners took 4 to 5 and twelve about 3.5; one runner took 26+). A pull request
-  # waits for the slowest shard, and its whole run, publish included, has to fit
-  # in 10 minutes. The split is by measured file duration, see
-  # .github/scripts/coverage-shards.cjs. Thresholds are checked only on the
-  # merged coverage, in the coverage job. The shards don't wait for the pre-pass:
-  # the coverage job still fails on a failed pre-pass.
+  # The vitest coverage suite, split over four runners by measured file duration (.github/scripts/coverage-shards.cjs), with four
+  # files at once on each. A runner costs half a minute before its first test and, when many are asked for, minutes of waiting, so
+  # few full ones finish sooner than many: on 1 January 2027 sixteen that ran one file at a time took up to 3.5 minutes each, and
+  # four like these up to 3.2.
+  #
+  # Nobody waits for a second machine either. The shard that finds all four results there runs the gate (`merge`) where it is and
+  # says `passed`, and then the coverage job has nothing left to do. When two find them, both run it, on the same results, and
+  # both must pass: a gate that fails, fails its shard. When none can run it, nothing is said and the coverage job does. A
+  # shard's failed tests go under another name, so they never count as a result. The shards don't wait for the pre-pass: a failed
+  # one still fails the coverage job.
   coverage-shard:
-    needs: changes
-    if: needs.changes.outputs.typescript == 'true'
+    if: github.event_name != 'schedule'
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
-    # A shard takes 2 minutes, and the slowest of 8,734 took 10. One whose machine is lost only ends here, or up to
+    # A shard takes 3 minutes and the gate 1. One whose machine is lost only ends here, or up to
     # 5 minutes later when GitHub has to force it, and the merge queue waits for it.
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
     strategy:
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        shard: [1, 2, 3, 4]
+    # One value for all four shards: GitHub keeps the last that isn't empty. Each is true of the whole run, whoever says it.
+    # main only grows, so what one shard finds already there, and so not needed, stays not needed.
+    outputs:
+      verdict: ${{ steps.look.outputs.typescript == 'false' && 'not-needed' || steps.gate.outputs.verdict }}
     steps:
       - *checkout-full
       - *checkout-full-again
+      - *look
 
-      - &leave-out
-        name: Leave out what no TypeScript check reads
-        if: github.event_name != 'push'
+      - name: Leave out what no TypeScript check reads
+        if: steps.look.outputs.typescript == 'true' && github.event_name != 'push'
         run: node .github/scripts/typescript-checks.cjs leave-out
 
       - name: Setup Node
+        if: steps.look.outputs.typescript == 'true'
         uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
 
       - name: Install Dependencies
+        if: steps.look.outputs.typescript == 'true'
         run: bash scripts/ci-install.sh
 
       - name: Run Coverage Shard
-        run: node .github/scripts/coverage-gate-sharded.cjs shard --index ${{ matrix.shard }} --count 16 --out .coverage-shard
+        id: tests
+        if: steps.look.outputs.typescript == 'true'
+        run: node .github/scripts/coverage-gate-sharded.cjs shard --index ${{ matrix.shard }} --count 4 --out .coverage-shard
 
       - name: Upload Coverage Shard
-        if: always()
+        if: always() && steps.look.outputs.typescript == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-shard-${{ matrix.shard }}
+          name: ${{ steps.tests.outcome == 'success' && 'coverage-shard' || 'failed-coverage-shard' }}-${{ matrix.shard }}
           path: .coverage-shard
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 3
+          overwrite: true
+
+      # Only in a run's first attempt: a later one still has the results of the attempt before.
+      - name: See whether every shard's result is here
+        id: arrived
+        if: steps.look.outputs.typescript == 'true' && github.run_attempt == '1'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          here=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '[.artifacts[].name | select(test("^coverage-shard-[0-9]+$"))] | unique | length')
+          echo "$here of 4 results are here"
+          if [ "$here" = 4 ]; then echo "all=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Download Coverage Shards
+        id: download
+        if: steps.arrived.outputs.all == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: coverage-shard-*
+          path: .coverage-shards
+
+      - name: Put the files back as they were checked out
+        id: clean
+        if: steps.arrived.outputs.all == 'true' && steps.download.outcome == 'success'
+        continue-on-error: true
+        run: |
+          git reset --quiet --hard
+          git clean -ffdxq -e node_modules -e .coverage-shards
+          root=$(node -p "require('path').join(require('os').tmpdir(), 'ouroboros-test-runs', 'ouroboros-agent-harness')")
+          rm -rf "$root"
+          echo "root=$root" >> "$GITHUB_OUTPUT"
+
+      # No continue-on-error: another gate's pass must not hide that this one failed.
+      - name: Run Coverage Gate
+        id: gate
+        if: steps.clean.outputs.root != '' && steps.clean.outcome == 'success'
+        run: |
+          node .github/scripts/coverage-gate-sharded.cjs merge --shards .coverage-shards --count 4 --static-checked
+          echo "verdict=passed" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Coverage Gate Artifacts
+        if: always() && steps.clean.outputs.root != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-gate-artifacts
+          path: ${{ steps.clean.outputs.root }}
+          if-no-files-found: ignore
           overwrite: true
 
   # Lint and the changelog gate, beside the shards instead
@@ -233,20 +298,20 @@ jobs:
       - name: Lint and changelog gate
         run: node .github/scripts/coverage-gate-sharded.cjs static
 
-  # The required `coverage` check and the gate itself: the shards' merged
-  # coverage against the real thresholds and the nerves audit over every
+  # The required `coverage` check: the shards' merged coverage against the real thresholds and the nerves audit over every
   # shard's capture, once the pre-pass and the static checks have passed.
   coverage:
     needs:
-      - changes
       - prepass
       - static-checks
       - coverage-shard
-    # Skipped only when no test was needed and the rest passed: GitHub counts a skipped required check as a pass, and that needs
-    # no machine. Anything else runs it, so it reports a failure.
+    # GitHub counts a skipped required check as a pass, and that needs no machine. So this is skipped only when everything it
+    # needs passed, all four shards included, and a shard said that the gate passed or that no test was needed. Anything else runs
+    # it, to run the gate or to report the failure. After a rerun it runs the gate again, whatever the attempt before said.
     if: >-
       !cancelled() && github.event_name != 'schedule' &&
-      !(needs.changes.result == 'success' && needs.changes.outputs.typescript == 'false' && needs.prepass.result == 'success' && needs.static-checks.result == 'success')
+      !(needs.prepass.result == 'success' && needs.static-checks.result == 'success' && needs.coverage-shard.result == 'success' &&
+      (needs.coverage-shard.outputs.verdict == 'not-needed' || (needs.coverage-shard.outputs.verdict == 'passed' && github.run_attempt == '1')))
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
@@ -275,7 +340,7 @@ jobs:
           path: .coverage-shards
 
       - name: Run Coverage Gate
-        run: node .github/scripts/coverage-gate-sharded.cjs merge --shards .coverage-shards --count 16 --static-checked
+        run: node .github/scripts/coverage-gate-sharded.cjs merge --shards .coverage-shards --count 4 --static-checked
 
       - name: Resolve Coverage Artifact Root
         if: always()
@@ -295,6 +360,7 @@ jobs:
           name: coverage-gate-artifacts
           path: ${{ env.COVERAGE_ARTIFACT_ROOT }}
           if-no-files-found: ignore
+          overwrite: true
 
   integration-hermetic:
     needs: changes
@@ -305,7 +371,10 @@ jobs:
       - *checkout-full
       - *checkout-full-again
 
-      - *leave-out
+      - &leave-out
+        name: Leave out what no TypeScript check reads
+        if: github.event_name != 'push'
+        run: node .github/scripts/typescript-checks.cjs leave-out
 
       - name: Setup Node
         uses: actions/setup-node@v6
