@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 fn ctx() -> ToolContext {
     ToolContext {
