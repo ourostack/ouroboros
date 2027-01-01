@@ -19,7 +19,7 @@
 //! last written, which every run that told what it had does.
 
 use crate::doctor_fleet::{INFRA, Member, Owner, REPAIRED};
-use crate::doctor_report::{HABITS, LOGIN_AT_BOOT, Line, PEER_DARK};
+use crate::doctor_report::{HABITS, LOGIN_AT_BOOT, Line, PEER_DARK, answers_area};
 use crate::{ControlClient, Reached};
 use ouro_core::{OsRng, random_hex};
 use ouro_daemon::heart::copies;
@@ -122,6 +122,10 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
             || lines
                 .iter()
                 .any(|l| (l.untried.iter()).any(|p| line == peers::problem(&l.area, Some(p), "")))
+            // A sense red for something else says nothing about how long people wait.
+            || lines
+                .iter()
+                .any(|l| !l.ok && line.starts_with(&format!("{}:", answers_area(&l.area))))
     })
 }
 
@@ -2437,6 +2441,17 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn slow_answers_have_not_cleared_while_their_sense_is_red_for_something_else() {
+        let now = |imessage| {
+            let lines = vec![line("lanes", true, "ok"), line("imessage", imessage, "x")];
+            [(member("slugger"), lines)]
+        };
+        let told = "slugger imessage answers: sense_answers_slow";
+        assert!(unread(told, &now(false)));
+        assert!(!unread(told, &now(true)));
     }
 
     #[test]
