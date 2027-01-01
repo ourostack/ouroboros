@@ -160,10 +160,34 @@ mod independent_3632 {
                 saved.wait();
             })
         });
-        let data = collect(&bundle, &reader, &ctx);
+        let mut data = collect(&bundle, &reader, &ctx);
         if let Some(writer) = writer {
             writer.join().unwrap();
         }
+        let lane = |lane: &ouro_mind::Lane| {
+            json!({
+                "provider": lane.provider,
+                "model": lane.model,
+                "complete": lane.is_complete(),
+            })
+        };
+        data["lanes"] = json!({
+            "outward": lane(&bundle.agent.outward),
+            "inner": lane(&bundle.agent.inner),
+        });
+        data["probe"] = json!({"lanes": probes.iter().map(|probe| json!({
+            "lane": probe.lane,
+            "provider": probe.provider,
+            "model": probe.model,
+            "fallback": probe.fallback,
+            "answered_ms": probe.answered.as_ref().ok(),
+        })).collect::<Vec<_>>()});
+        let complete_rows = crate::doctor_report::lines(&data);
+        assert!(
+            complete_rows
+                .iter()
+                .any(|line| line.area == "lanes" && line.ok && !line.unread)
+        );
         let rows: Vec<_> = crate::doctor_report::lines(&data)
             .into_iter()
             .filter(|line| line.area == "custody")
@@ -289,7 +313,7 @@ mod independent_3632 {
         });
         assert_eq!(receipt["compiled_commit"], COMMIT);
         eprintln!("RECEIPT_3632 {receipt}");
-        rows
+        complete_rows
     }
 
     #[test]
