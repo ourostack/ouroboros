@@ -251,6 +251,14 @@ To time the engine, idle or while the machine is busy, use `ouro-v2 time-turns`.
 
 After restoring `state/ouro.db`, you can list and read conversations without starting the daemon or recreating `state/sessions`. The list uses the database history where one exists and includes histories saved only on disk. It orders stored conversations by their latest journal entry and disk-only conversations by file time. Conversations with no known time come last, in session ID order. Counts and previews exclude refused turns. If a history needs the journal to check for refusals and the journal is unavailable, the command reports an error rather than showing unchecked messages.
 
+#### Secrets given in a chat
+
+The sense host saves known-shaped keys in the agent's vault before hiding stored text. For a password with no known shape, the agent calls `keep_secret` once with exactly the secret, including text it reads in a quote or image. A successful result gives a `chat-secrets/` vault reference; `keep_secret` with `item` reads it in a later turn. The current turn can still use the original. The person is told what succeeded and that their own chat app still shows the original.
+
+Only a save confirmed by reading the same vault item enables hiding. A failed save leaves the original usable and asks for a retry. A confirmed save with incomplete cleanup says `saved: true, hidden: false`; it does not claim every copy is hidden. Hiding covers SQLite text, its full-text index, session mirrors, text under the agent's state and continuity snapshots, and backups in its managed backup folder. Store writes and session mirrors filter later writes from in-flight contexts. Startup reloads only references this store wrote, not unrelated vault items.
+
+This is data minimization, not credential rotation or a migration of live archives. It cannot erase the person's chat app, exported or externally copied backups, private Git history, arbitrary files outside agent-owned state, or secrets in image pixels. Image recognition and whether a model chooses the tool are not guaranteed by text matching. A binary copy containing literal secret bytes reports incomplete cleanup rather than corrupting the file. Ordinary long identifiers are not classified by length; explicitly identified values are matched with alphanumeric boundaries so substrings of unrelated identifiers remain intact. The separate private-link, promise-truncation and provider-backup policies remain unchanged.
+
 A running daemon checks its lane providers' listings at startup and every six hours. When one lists a later release of a lane's model, the next Family turn is told once, with the `models --use` command; `state/models-told.json` remembers what it was told.
 
 A pause or resume holds even when the daemon froze while writing to its database: it is saved in `state/pause.json`, which the daemon reads beside the database, and the later choice stands.
