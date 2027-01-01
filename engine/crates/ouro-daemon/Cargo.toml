@@ -11,6 +11,8 @@ autotests = false
 stand-in = ["ouro-vault/stand-in"]
 # Only test probes inspect the attributes of recent events.
 test-telemetry = []
+# Only the copies' tests pass notes between copies in memory, without git.
+handed-notes = []
 
 [dependencies]
 ouro-core.workspace = true
@@ -55,7 +57,7 @@ rustix = { workspace = true, features = ["process"] }
 uds_windows.workspace = true
 
 [dev-dependencies]
-ouro-daemon = { path = ".", features = ["test-telemetry"] }
+ouro-daemon = { path = ".", features = ["handed-notes", "test-telemetry"] }
 ouro-vault = { workspace = true, features = ["stand-in"] }
 # The copies' tests build each Teams and A2A message, and seal each A2A reply, with the senses'
 # own code, so what they count is what a person or a peer would see.
