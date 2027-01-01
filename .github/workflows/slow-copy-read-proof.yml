@@ -37,6 +37,11 @@ jobs:
           cargo test --locked -p ouro-daemon --test ouro-daemon --no-run --message-format=json > proof/build.jsonl
           jq -r 'select(.reason == "compiler-artifact" and .target.name == "ouro-daemon" and .executable != null) | .executable' proof/build.jsonl | tail -1 > proof/executable
           test -s proof/executable
+          executable="$(cat proof/executable)"
+          "$executable" --list > proof/test-inventory.log
+          grep -Fx 'copies::only_one_has::a_slow_read_on_another_machine_goes_on_there_and_its_answer_arrives: test' proof/test-inventory.log
+          # Unchanged main c4b2c4a566d3 has nine original controls in this module.
+          test "$(grep -c '^copies::only_one_has::.*: test$' proof/test-inventory.log)" = 9
       - name: Thirty-six rounds, six independent processes at a time
         run: |
           executable="$(cat proof/executable)"
@@ -86,6 +91,14 @@ jobs:
           path: engine/proof
       - name: Require zero failures
         run: |
+          # One header plus the requested 36 six-way rounds and 15 original serial controls.
+          test "$(wc -l < proof/parallel.csv)" = "$((36 * 6 + 1))"
+          test "$(wc -l < proof/serial.csv)" = "$((15 + 1))"
           awk -F, 'NR>1 && $3!=0 {bad=1} END {exit bad}' proof/parallel.csv
           awk -F, 'NR>1 && $2!=0 {bad=1} END {exit bad}' proof/serial.csv
           test "$(cat proof/controls.status)" = 0
+          for log in proof/parallel-*.log proof/serial-*.log; do
+            grep -Fx 'running 1 test' "$log"
+            grep -E '^test result: ok\. 1 passed; 0 failed;' "$log"
+          done
+          grep -E '^test result: ok\. 9 passed; 0 failed;' proof/controls.log
