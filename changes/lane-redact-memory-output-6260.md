@@ -1,0 +1,1 @@
+Memory lookup now hides a key found on the line below its label, saved secrets containing the literal `[...]` omission mark, and saved secrets longer than a title used as record ids. The memory-selection model receives the same protected text, while matching, filtering and the records selected remain unchanged.
