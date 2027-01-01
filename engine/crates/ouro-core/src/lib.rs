@@ -8,6 +8,7 @@ pub mod accept;
 pub mod breaker;
 pub mod build;
 pub mod console;
+pub mod copied_label;
 pub mod cut;
 pub mod effort;
 pub mod exec;

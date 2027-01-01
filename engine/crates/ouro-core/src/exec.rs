@@ -2256,19 +2256,17 @@ impl ModelFallback {
     /// What whoever reads the answer is told, so that no model speaks for another in silence. When
     /// one gave its own reason, so is what each of them answered: one yes isn't everyone's.
     pub fn label(&self) -> String {
-        let mut label = format!(
-            "[Answered by {}, because a safety check stopped {}.",
-            model_name(&self.to),
-            model_name(&self.from)
-        );
+        use crate::copied_label::{ALSO, SAID, START, WHY};
+        let (to, from) = (model_name(&self.to), model_name(&self.from));
+        let mut label = format!("{START}{to}{WHY}{from}.");
         let mut asked = self.tried.iter().filter(|t| t.was_listed());
         let reasoned = asked.clone().any(TriedModel::gave_a_reason);
         if let Some(Said::Model(said)) = asked.next().and_then(|first| first.said.as_ref()) {
-            label.push_str(&format!(" It said, in its own words: “{said}”."));
+            label.push_str(&format!("{SAID}{said}”."));
         }
         let others: Vec<_> = asked.map(TriedModel::describe).collect();
         if reasoned && !others.is_empty() {
-            label.push_str(&format!(" Also asked: {}.", others.join("; ")));
+            label.push_str(&format!("{ALSO}{}.", others.join("; ")));
         }
         label.push(']');
         label

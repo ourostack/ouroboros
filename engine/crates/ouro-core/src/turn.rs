@@ -132,6 +132,9 @@ pub struct TurnConfig {
     pub chat: Option<serde_json::Value>,
     /// Message-sense chats only; jobs, calls and local entry points leave this off.
     pub hedge_silent_model: bool,
+    /// Whether what it writes before a tool call is then a finished message of its own there, and
+    /// not the start of one long reply.
+    pub steps_are_messages: bool,
     /// The models that are never asked in place of one that was blocked.
     pub never_stand_in: Vec<String>,
     /// Only a host providing the built-in terminal action opts in to silent completion.
@@ -211,6 +214,7 @@ impl TurnConfig {
             waiting: None,
             chat: None,
             hedge_silent_model: false,
+            steps_are_messages: false,
             never_stand_in: Vec::new(),
             rest_enabled: false,
             expects_result: false,
@@ -271,9 +275,13 @@ pub struct TurnObserver<'a> {
 }
 
 impl TurnObserver<'_> {
-    /// Marks the end of a step that calls tools, if it `said` anything.
-    fn step_end(&mut self, said: bool) {
+    /// Marks the end of a step that calls tools, if it `said` anything, after the `line` that says
+    /// who wrote it.
+    fn step_end(&mut self, said: bool, line: Option<String>) {
         if said && let Some(cb) = self.on_delta.as_deref_mut() {
+            if let Some(line) = line {
+                cb(&format!("\n\n{line}"));
+            }
             cb(STEP_END);
         }
     }
@@ -6504,6 +6512,7 @@ fn drive_on(
                     continue;
                 }
             };
+            let stream = crate::copied_label::dropped_from(stream);
             // Alive until the reply's first words: what comes before them (usage, thinking) says
             // nothing about how long the model will think next.
             let begun = asking.clone();
@@ -6773,19 +6782,13 @@ fn drive_on(
                     dctx.commit_history,
                     dctx.ownership_fence,
                 )?;
-                if let (Some((to, _)), Some(cb)) =
-                    (&fallback, dctx.observer.on_delta.as_deref_mut())
-                    && std::mem::replace(&mut labelled_step, to.label()) != to.label()
-                {
-                    cb(&format!("\n\n{}", to.label()));
-                }
-                dctx.observer.step_end(true);
+                let line = step_line(fallback.as_ref().map(|(to, _)| to), cfg, &mut labelled_step);
+                dctx.observer.step_end(true, line);
                 continue;
             }
         }
-        if let Some((to, _)) = &fallback {
-            label_sends(&mut message, &history[dctx.turn_start..], &to.label());
-        }
+        let line = fallback.as_ref().map(|(to, _)| to.label());
+        label_sends(&mut message, line.as_deref());
         let calls = message_tool_calls(&message).unwrap_or_default();
         timer.model = Some(timer.began.elapsed());
         if calls.is_empty() && stop == StopReason::WroteCall {
@@ -6807,7 +6810,10 @@ fn drive_on(
                     let now = deps.clock.now_ms();
                     wait.iter_mut().for_each(|wait| wait.wrote(now));
                 }
-                dctx.observer.step_end(on_screen);
+                let line = on_screen.then(|| {
+                    step_line(fallback.as_ref().map(|(to, _)| to), cfg, &mut labelled_step)
+                });
+                dctx.observer.step_end(on_screen, line.flatten());
             }
             history.push(Message {
                 wait,
@@ -6940,14 +6946,9 @@ fn drive_on(
         if dctx.ownership_fence.is_none() {
             commit_step(history, dctx.observer, dctx.commit_history, None)?;
         }
-        // Some chats show this as a message of its own, others only the turn's last words.
-        if let (Some((to, _)), Some(cb)) = (&fallback, dctx.observer.on_delta.as_deref_mut())
-            && said
-            && std::mem::replace(&mut labelled_step, to.label()) != to.label()
-        {
-            cb(&format!("\n\n{}", to.label()));
-        }
-        dctx.observer.step_end(said);
+        let line =
+            said.then(|| step_line(fallback.as_ref().map(|(to, _)| to), cfg, &mut labelled_step));
+        dctx.observer.step_end(said, line.flatten());
         let assistant_message_index = history.len() - 1;
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         // Handed back once, so an agent that writes a note beside every `rest` still ends its turn.
@@ -7304,36 +7305,30 @@ fn take_over(
     Ok(to)
 }
 
-/// Adds `label` to what `message` sends to each chat that hasn't had it yet in `turn`.
-fn label_sends(message: &mut Message, turn: &[Message], label: &str) {
-    let chat = |input: &serde_json::Value| {
-        let part = |key: &str| input[key].as_str().unwrap_or_default().trim().to_string();
-        let (sense, id) = (part("sense"), part("conversation_id"));
-        // A chat also goes by its session's name, `<sense>:<conversation>`.
-        let bare = id.strip_prefix(&sense).and_then(|id| id.strip_prefix(':'));
-        (bare.unwrap_or(&id).trim().to_string(), sense)
-    };
-    let failed = |call: &str| {
-        turn.iter().flat_map(|m| &m.content).any(|b| {
-            matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: true, .. }
-                if tool_use_id == call)
-        })
-    };
-    let mut told: std::collections::HashSet<_> = turn
-        .iter()
-        .flat_map(Message::tool_uses)
-        .filter(|(id, name, input)| {
-            *name == "send_message"
-                && input["text"].as_str().is_some_and(|t| t.ends_with(label))
-                && !failed(id)
-        })
-        .map(|(_, _, input)| chat(input))
-        .collect();
+/// The line that ends a step shown as it is written, when a stand-in wrote it. Where each step is a
+/// message of its own, each has it. Where they make up one reply, only the first has, and its end.
+fn step_line(
+    stand_in: Option<&crate::exec::ModelFallback>,
+    cfg: &TurnConfig,
+    last: &mut String,
+) -> Option<String> {
+    let label = stand_in?.label();
+    let new = std::mem::replace(last, label.clone()) != label;
+    (cfg.steps_are_messages || new).then_some(label)
+}
+
+/// Ends every message that `message` sends with `label`, when a stand-in wrote it, and drops any
+/// that the model wrote there itself. Each message is read by itself, so a second one without the
+/// line would look like the usual model's.
+fn label_sends(message: &mut Message, label: Option<&str>) {
     for block in &mut message.content {
         let ContentBlock::ToolUse { name, input, .. } = block else {
             continue;
         };
-        let said = input["text"].as_str().unwrap_or_default();
+        if name != "send_message" {
+            continue;
+        }
+        let said = crate::copied_label::without(input["text"].as_str().unwrap_or_default());
         // One that says nothing is turned away, and stays that way.
         let files = (input["attachments"].as_array()).is_some_and(|files| !files.is_empty());
         let says = !said.trim().is_empty()
@@ -7342,9 +7337,10 @@ fn label_sends(message: &mut Message, turn: &[Message], label: &str) {
                     &input["text"],
                     serde_json::Value::Null | serde_json::Value::String(_)
                 ));
-        if name == "send_message" && says && !told.contains(&chat(input)) {
-            told.insert(chat(input));
+        if says && let Some(label) = label {
             input["text"] = format!("{said}\n\n{label}").trim_start().into();
+        } else if input["text"].as_str().is_some_and(|text| text != said) {
+            input["text"] = said.to_string().into();
         }
     }
 }

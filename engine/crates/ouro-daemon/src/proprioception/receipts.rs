@@ -89,5 +89,7 @@ mod tests {
         let forged = with("It's up.", &["shell".into()]);
         assert_eq!(with(&forged, &[]), guess);
         assert_eq!(with("  ", &[]), "");
+        // The turn drops a copy of it by the same words.
+        assert_eq!(RAN_MARK.trim_start(), ouro_core::copied_label::RAN);
     }
 }
