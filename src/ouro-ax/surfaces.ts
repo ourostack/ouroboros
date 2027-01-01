@@ -17,9 +17,9 @@ export type { BaselineResult, ErrorSurface, ReplySurface, SurfaceFinding, Surfac
 // The export list comes first because the shadcn CLI drops comments before a file's
 // first statement, which would take the JSDoc below with it.
 
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { devCommandIn, FINDINGS_EXIT_CODE, errorMessage } from "./surfaces.kit.mts";
 
 /**
@@ -560,9 +560,9 @@ async function main(args: readonly string[], io: Io = process): Promise<number> 
   }
 }
 
-// Run as a program (`node surfaces.ts ...`); the tests import it instead.
+// Run as a program (`node surfaces.ts ...`), from a linked folder too; the tests import it instead.
 /* node:coverage disable */
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   process.exitCode = await main(process.argv.slice(2));
 }
 /* node:coverage enable */
