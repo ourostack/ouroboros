@@ -24,12 +24,19 @@ const RENAMED: Readonly<Record<string, Translate>> = {
     return rest === "--fix" || rest === "--fix --probe" ? `ouro repair --agent ${agent}` : null
   },
   // It names its file, and an agent only inside it.
+  "mcp": (rest, agent) => (/^(?:list|call)(?: |$)/.test(rest) ? `ouro mcp ${rest} --agent ${agent}` : null),
   "hatch": (rest) => (/^--answers \S/.test(rest) ? `ouro hatch ${rest}` : null),
   "down": alone((agent) => `ouro stop --agent ${agent}`),
   "status": alone((agent) => `ouro status --agent ${agent}`),
   "time-turns": (rest) => `ouro time-turns ${rest}`.trimEnd(),
   "up": alone((agent) => `ouro up --agent ${agent}`),
   "update": (rest) => (rest === "" || rest === "--check" ? `ouro update ${rest}`.trimEnd() : null),
+}
+
+/** What `ouro`'s own command of that name passes on to ouro-v2 as typed (V2_ONLY_FLAGS in cli-parse.ts). */
+const HANDED_OVER: Readonly<Record<string, RegExp>> = {
+  auth: /^--provider \S+(?: --(?:second|check|delete|from-vault|replace|credential-stdin|json))+$/,
+  doctor: /^(?:--probe|--sense \S+)(?: --json)?$/,
 }
 
 const SAME = new Set(V2_COMMANDS.filter((command) => command.v2 === "agent").map((command) => command.name))
@@ -39,7 +46,13 @@ const WORD = /(?:'[^']*'|\\.|[^\s'\\])+/g
 /** The agent ouro-v2's own examples name, such as `ouro-v2 cancel --agent me --session cli --json`. */
 const EXAMPLE_AGENT = "me"
 
+/** With no `agent` known, only what names its own agent or needs none is said. */
 function asOuro(typed: string, agent: string): string | null {
+  const instead = asOuroFor(typed, agent)
+  return agent === "" && instead?.split(" ").includes("''") ? null : instead
+}
+
+function asOuroFor(typed: string, agent: string): string | null {
   const words: string[] = typed.match(WORD) ?? []
   let named = shellArg(agent)
   for (const flag of ["--agent", "--bundle"]) {
@@ -56,9 +69,12 @@ function asOuro(typed: string, agent: string): string | null {
   const name = SAME.has(two) ? two : words[0] ?? ""
   const rest = words.slice(name.split(" ").length).join(" ")
   if (SAME.has(name)) return `ouro ${name}${rest && ` ${rest}`} --agent ${named}`
-  // These put other things in their JSON than ouro-v2 does, so a line that says what to look for there would be wrong.
-  if (words.includes("--json")) return null
-  return RENAMED[name]?.(rest, named) ?? null
+  const renamed = words.includes("--json") ? undefined : RENAMED[name]?.(rest, named)
+  if (renamed) return renamed
+  if (HANDED_OVER[name]?.test(rest)) return `ouro ${name} --agent ${named} ${rest}`
+  // `ouro` puts other things in its JSON than ouro-v2 does, so a line that says what to look for there would be wrong.
+  // With --probe its doctor gives ouro-v2's own answer, which has all that one has.
+  return name === "doctor" && rest === "--json" ? `ouro doctor --agent ${named} --probe --json` : null
 }
 
 /** `text` from ouro-v2 about `agent`, with each command it suggests given as the `ouro` one that does the same. */
@@ -79,12 +95,16 @@ export function sayOuro(text: string, agent: string): string {
       return `\`${instead}\` to see why`
     })
     .replace(/(?:sign in with `ouro auth [^`\n]+`, or )?(?:pipe (?:the|its) credential into|store the credential with) `(ouro-v2 auth [^`\n]+)`/g, (whole, command: string) => {
+      // The one in reserve comes from another app or account, so it is piped in.
+      if (/ --second(?: |$)/.test(command)) return whole
       if (!/(?:^| )--provider github-copilot(?: |$)/.test(command) || !/(?:^| )--credential-stdin(?: |$)/.test(command)) return whole
       const instead = asOuro(command.slice("ouro-v2 ".length).replace(/(?:^| )--credential-stdin(?= |$)/, ""), agent)
       if (instead === null) return whole
       changed += 1
       return `sign in with \`${instead}\``
     })
+    // `ouro repair` shows each repair as it makes it, and has no rehearsal.
+    .replace(/`ouro-v2 doctor [^`\n]*--fix --dry-run` lists them, (`ouro-v2 doctor [^`\n]*--fix` makes them)/g, "$1")
     // "`…` there" and "`…` on attic" are for another machine, which may be a container without `ouro`.
     .replace(/(`)ouro-v2 ([^`\n]+)(`)(?! (?:there|on)\b)/g, swap)
     .replace(/(: )ouro-v2 ([^`\n]+?)(\.?)$/gm, swap)
@@ -92,4 +112,20 @@ export function sayOuro(text: string, agent: string): string {
     emitNervesEvent({ component: "daemon", event: "daemon.v2_commands_said_as_ouro", message: "named ouro commands in ouro-v2's answer", meta: { agent, changed } })
   }
   return said
+}
+
+/** `sayOuro` for what stops `ouro chat` and `ouro msg`, which take a credential only from what the agent has. */
+export function sayOuroOfATurn(text: string, agent: string): string {
+  return sayOuro(text.replace(/, pass `--credential-stdin`, or use `--synthetic`/g, ""), agent)
+}
+
+/** Where ouro-v2's JSON has its own words. Others hold what somebody else wrote, such as a task's title or a server's output. */
+const ITS_WORDS = new Set(["fix", "says", "message", "error", "why"])
+
+/** One of ouro-v2's JSON answers, with its own words in it said as sayOuro says them. */
+export function sayOuroIn<T>(value: T, agent: string, key = ""): T {
+  if (typeof value === "string") return (ITS_WORDS.has(key) ? sayOuro(value, agent) : value) as T
+  if (Array.isArray(value)) return value.map((one: unknown) => sayOuroIn(one, agent, key)) as T
+  if (typeof value !== "object" || value === null) return value
+  return Object.fromEntries(Object.entries(value).map(([name, one]) => [name, sayOuroIn(one, agent, name)])) as T
 }

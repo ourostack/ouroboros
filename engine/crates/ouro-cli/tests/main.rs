@@ -35,3 +35,5 @@ mod two_machines;
 mod up_after_down;
 #[cfg(windows)]
 mod windows_daemon_record;
+#[cfg(windows)]
+mod windows_down;

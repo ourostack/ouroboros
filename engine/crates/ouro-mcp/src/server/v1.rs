@@ -173,8 +173,9 @@ fn turn_card(code: &str, agent: &str) -> (String, String) {
         "daemon-not-running" => (
             "The Ouro daemon isn't running, so the agent never got this.".into(),
             format!(
-                "Start it with `ouro-v2 up --bundle ~/AgentBundles/{agent}.ouro` (or restart the service that runs it), then \
-                 call send_message again."
+                "Start it with `ouro-v2 up --agent {}` (or restart the service that runs it), then \
+                 call send_message again.",
+                ouro_core::ouro_cli::shell_word(agent)
             ),
         ),
         "turn-timed-out" => (
@@ -190,8 +191,9 @@ fn turn_card(code: &str, agent: &str) -> (String, String) {
             "The agent's turn failed; the line below is the reason.".into(),
             format!(
                 "If the reason names a provider, credential or vault, the agent's human must \
-                 fix it (`ouro-v2 doctor --agent {agent}` shows what is wrong); otherwise call \
-                 send_message again once."
+                 fix it (`ouro-v2 doctor --agent {}` shows what is wrong); otherwise call \
+                 send_message again once.",
+                ouro_core::ouro_cli::shell_word(agent)
             ),
         ),
     }
@@ -218,8 +220,9 @@ fn unreadable(tool: &str, what: &str, detail: &str, agent: &str) -> ToolCallResu
         Some(detail),
         &format!(
             "The bundle for this server's --agent may be missing or unreadable: run \
-             `ouro-v2 status --agent {agent}` and check ~/AgentBundles/{agent}.ouro; if it's \
-             missing, the MCP config names the wrong agent."
+             `ouro-v2 status --agent {}` and check ~/AgentBundles/{agent}.ouro; if it's \
+             missing, the MCP config names the wrong agent.",
+            ouro_core::ouro_cli::shell_word(agent)
         ),
     )
 }
@@ -722,10 +725,7 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("\nno daemon.json\n"), "{t}");
-        assert!(
-            t.contains("`ouro-v2 up --bundle ~/AgentBundles/keeper.ouro`"),
-            "{t}"
-        );
+        assert!(t.contains("`ouro-v2 up --agent keeper`"), "{t}");
         assert_eq!(out["structuredContent"]["code"], "daemon-not-running");
     }
 

@@ -19,8 +19,11 @@ on:
       - main
   workflow_dispatch:
 
+# Main's runs share one group, so only one asks for a Mac at a time and the newest push waits behind it. GitHub drops the
+# ones between. A pull request is measured against its base in its own run, so nothing needs main's numbers for every push.
+# The one that asked isn't dropped for a newer push: it would lose its place in the line for a Mac.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event_name == 'push' && 'main' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

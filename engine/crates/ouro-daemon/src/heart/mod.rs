@@ -2,9 +2,10 @@
 //! the tools the agent uses to set its own rhythm, the promise sweep, and the upkeep that keeps
 //! `state/` bounded.
 
-mod asks;
+pub(crate) mod asks;
 mod cares;
 pub mod copies;
+pub(crate) mod family_reviews;
 pub mod git;
 pub mod launchd;
 pub mod monitors;

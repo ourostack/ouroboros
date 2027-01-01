@@ -1083,7 +1083,7 @@ pub fn runtime_diagnostics(
     thresholds: &SelfHealingThresholds,
     redactor: &SecretRedactor,
 ) -> Vec<Diagnostic> {
-    let root = bundle_root.display();
+    let root = ouro_core::ouro_cli::path_word(bundle_root);
     let mut out = Vec::new();
     if counters.state_db == StateDb::Unreadable {
         let detail = sanitize_diagnostic(
@@ -1445,6 +1445,7 @@ impl SelfHealingScorecard {
                 format!("{} replies without a receipt", senses())
             }
             sense_codes::SENSE_MESSAGE_UNANSWERED => format!("{} message unanswered", senses()),
+            sense_codes::SENSE_ANSWERS_SLOW => format!("{} answers slow", senses()),
             other => other.replace('_', " "),
         }
     }

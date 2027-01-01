@@ -305,7 +305,7 @@ pub(crate) fn report_is_paid_turn(report: &TurnReport) -> bool {
 pub(crate) fn resolve_task_trust(task: &ScheduledTask) -> Trust {
     match task.trust.as_deref().and_then(Trust::parse) {
         Some(trust) => trust,
-        _ if task.id.starts_with("refusal-") => Trust::Stranger,
+        _ if task.id.starts_with(REFUSAL) => Trust::Stranger,
         _ if task.one_shot || task.target_sense.is_some() => Trust::Family,
         _ => Trust::Own,
     }
@@ -657,18 +657,21 @@ impl Daemon {
     }
 
     /// An approval can arrive from someone else. Recover only the opening request's
-    /// identity and address, never the approver's or the text of the conversation.
+    /// identity and address, never the approver's or the text of the conversation. Beside it is
+    /// the friend who asked, by id.
     pub(crate) fn resumed_habit_origin(
         &self,
         store: &ArcStore,
         session: &str,
         key: Option<&str>,
-    ) -> ouro_arc::Result<Option<ouro_arc::HabitOrigin>> {
+    ) -> ouro_arc::Result<(Option<ouro_arc::HabitOrigin>, Option<String>)> {
         // `run_habit_now` runs a habit without a key or a journal row.
         let unasked = session
             .starts_with("habit:")
             .then_some(ouro_arc::HabitOrigin::SelfMade);
-        let Some(key) = key else { return Ok(unasked) };
+        let Some(key) = key else {
+            return Ok((unasked, None));
+        };
         let key = ouro_arc::answers(key);
         let sql = "SELECT json_object(
             'session', payload ->> '$.session',
@@ -679,10 +682,10 @@ impl Daemon {
             'friend', payload ->> '$.friend_id', 'name', payload ->> '$.sender_name'
         ) FROM inbound_journal WHERE idempotency_key = ?1";
         let Some(row) = store.find_payload(sql, &[key])? else {
-            return Ok(unasked);
+            return Ok((unasked, None));
         };
         let Some(sense) = row["sense"].as_str() else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let session = match row["chat"].as_str() {
             Some(chat) => format!("{sense}:{chat}"),
@@ -701,7 +704,7 @@ impl Daemon {
                 row["name"].as_str().map(str::to_owned),
             ),
         };
-        Ok(self.new_habit_origin(&req, None))
+        Ok((self.new_habit_origin(&req, None), req.friend_id))
     }
 }
 
@@ -836,20 +839,123 @@ fn wait_for_a_model(arc: &ArcStore, task_id: &str) -> u64 {
 }
 
 /// Which run of a reminder this is: one more than the runs its receipts record. A store that
-/// can't be read counts as the last attempt, so retries stay bounded.
+/// can't be read counts as the last attempt, so retries stay bounded. The cut-off runs of one that
+/// [`tells_of_lost`] don't count.
 fn reminder_attempt(
     arc: &ArcStore,
     task_id: &str,
     since_ms: u64,
 ) -> std::result::Result<u32, String> {
+    let until_heard = tells_of_lost(task_id);
     let earlier = arc
         .list_habit_receipts(Some(task_id))
         .map_err(|e| e.to_string())?
         .iter()
         .filter(|r| r.kind == "scheduled_task" && r.ran_at_ms >= since_ms)
-        .filter(|r| r.outcome != NO_MODEL)
+        .filter(|r| r.outcome != NO_MODEL && !(until_heard && r.outcome == GIVEN_UP))
         .count();
     Ok(u32::try_from(earlier).unwrap_or(u32::MAX).saturating_add(1))
+}
+
+/// How a run ended that restarts kept cutting off, or whose daemon stopped before it settled a
+/// failure.
+const GIVEN_UP: &str = "abandoned";
+
+/// How the id of a task that tells of one that was cut off begins ([`tell_cut_off`]).
+pub(super) const CUT_OFF: &str = "cut-off-";
+
+/// How the id of a task that says a message was refused begins. It may do nothing else, so no
+/// other task tells of it.
+const REFUSAL: &str = "refusal-";
+
+const MAY_HAVE_ACTED: &str = "An earlier run of this was cut off before it was done. It may \
+     already have sent or changed something, so check what it did before you do it again.\n";
+
+/// Whether this task is there to tell of what was lost. Restarts that cut it off use up none of its
+/// tries, so it runs until it is heard or fails as any other can.
+fn tells_of_lost(task_id: &str) -> bool {
+    task_id.starts_with(CUT_OFF) || task_id.starts_with(REFUSAL)
+}
+
+/// Whether an earlier run of `task` since `since_ms` was given up. For a task that repeats, only
+/// its last run counts.
+pub(super) fn was_cut_off(arc: &ArcStore, task: &ScheduledTask, since_ms: u64) -> bool {
+    let runs = arc.list_habit_receipts(Some(&task.id)).unwrap_or_default();
+    let counted = if task.one_shot { runs.len() } else { 1 };
+    runs.iter()
+        .filter(|r| r.kind == "scheduled_task" && r.ran_at_ms >= since_ms)
+        .take(counted)
+        .any(|r| r.outcome == GIVEN_UP)
+}
+
+/// Whether a model refused a run of `task` since `since_ms`. What it was for isn't put to one again.
+pub(super) fn was_refused(arc: &ArcStore, task: &ScheduledTask, since_ms: u64) -> bool {
+    let runs = arc.list_habit_receipts(Some(&task.id)).unwrap_or_default();
+    runs.iter()
+        .any(|r| r.kind == "scheduled_task" && r.ran_at_ms >= since_ms && r.outcome == "refused")
+}
+
+/// Wakes the agent once about a run of `task` that was cut off and won't be tried again. `found` is
+/// what its watch had to say, and `at_ms` tells its wakes apart.
+pub(super) fn tell_cut_off(
+    daemon: &Daemon,
+    task: &ScheduledTask,
+    at_ms: u64,
+    found: &str,
+) -> crate::Result<()> {
+    let (arc, id, title) = (daemon.arc_store()?, &task.id, &task.title);
+    let trust = resolve_task_trust(task);
+    let read = match trust {
+        Trust::Family => " Read it with `peek_session` before you do anything again.",
+        _ => "",
+    };
+    let why = arc
+        .latest_habit_receipt(id)?
+        .map_or(String::new(), |r| match r.summary.trim() {
+            "" => format!(" Its last run ended `{}`.", r.outcome),
+            said => format!(" Its last run: {said}"),
+        });
+    let chat = reminder_target(task).map_or(String::new(), |(sense, chat)| {
+        format!("It was to reach {sense} conversation `{chat}`.\n")
+    });
+    let prompt = format!(
+        "`{title}` ({id}) was cut off before it was done, and what it had to do won't be tried \
+         again by itself.{why}\nIt may \
+         already have done part of its work: what it did is in session `scheduled:{id}`.{read} If \
+         that work may be what stops the daemon, don't do that part again. Do what still matters, \
+         leave what is out of date, and tell whoever still waits.\n{chat}\nWhat it was for:\n\
+         {found}{}",
+        task.prompt.trim()
+    );
+    // The chat still waits for a job's news, so telling it is what settles this one too.
+    let (target_sense, target_conversation_id) = match hand_off::is_of_one(id) {
+        true => (
+            task.target_sense.clone(),
+            task.target_conversation_id.clone(),
+        ),
+        false => (None, None),
+    };
+    let told = ScheduledTask {
+        created_by_session: hand_off::notice_from(&arc, task),
+        target_sense,
+        target_conversation_id,
+        ..arc.wake_task(
+            format!("{CUT_OFF}{id}-{at_ms}"),
+            format!("Cut off: {title}"),
+            daemon.redactor().redact(&prompt),
+            trust.as_str(),
+            daemon.clock().now_ms(),
+        )
+    };
+    match arc.create_local_task(&told, None) {
+        // The daemon stopped after it was made and before `task` was settled.
+        Err(ouro_arc::ArcError::AlreadyExists { .. }) => {}
+        made => {
+            made?;
+        }
+    }
+    daemon.mark_snapshots_dirty();
+    Ok(())
 }
 
 const WAITING_FOR_CHAT: &str = "Waiting for the busy chat to send the reminder.";
@@ -1475,6 +1581,9 @@ impl BackgroundScheduler {
             self.undo_quiet_hours(arc, now_ms, report);
             self.went_on();
         }
+        if let Err(e) = self.daemon.start_family_reviews(arc, now_ms) {
+            report.errors.push(e.to_string());
+        }
 
         let tasks = match arc.list_scheduled_tasks() {
             Ok(tasks) => tasks,
@@ -1805,6 +1914,8 @@ impl BackgroundScheduler {
             Ok(None) => {}
             Err(e) => report.errors.push(e),
         }
+        // A wake that no chat waits for and that was cut off: the scan runs it again, or tells of it.
+        let scan_has_it = monitor.is_some() && target.is_none();
         // Each wake of a monitor is delivered afresh: only its own runs count as attempts.
         let wake_ms = monitor
             .as_ref()
@@ -1821,6 +1932,8 @@ impl BackgroundScheduler {
         } else {
             1
         };
+        let cut_off =
+            !claimed.task.id.starts_with(REFUSAL) && was_cut_off(arc, &claimed.task, wake_ms);
         // A guest's task reads only the chat it was made in.
         let shown = task_target_session(&claimed.task).filter(|chat| {
             !resolve_task_trust(&claimed.task).is_guest()
@@ -1849,30 +1962,31 @@ impl BackgroundScheduler {
             }
             recent
         });
-        let monitor = monitor
+        let watched = monitor.and_then(|m| m.wake.clone().map(|wake| (m, wake)));
+        let monitor = watched
             .as_ref()
-            .and_then(|m| {
-                let wake = m.wake.as_ref()?;
+            .map(|(m, wake)| {
                 let mut said = crate::heart::monitors::wake_lines(m, wake, &claimed.task.id);
                 if let Some(session) = &claimed.task.created_by_session {
                     said.push_str(&format!("It was started in session `{session}`.\n"));
                 }
-                Some(said)
+                said
             })
             .or_else(|| job.as_ref().map(|job| job.answers(&claimed.task.id)))
             .unwrap_or_else(|| slower_than_set(arc, &run_session, &claimed.task.schedule, now_ms));
         let prompt = build_scheduled_task_prompt(
             &claimed.task,
             now_ms,
-            attempt,
+            // Nobody knows whether one that was cut off delivered it.
+            if cut_off { 1 } else { attempt },
             recent.as_deref(),
-            &monitor,
+            &format!("{}{monitor}", if cut_off { MAY_HAVE_ACTED } else { "" }),
         );
         let mut req = TurnRequest::new(&run_session, &prompt);
         req.lane = scheduler_lane(&self.daemon);
         req.trust = resolve_task_trust(&claimed.task);
         req.transport = Some("scheduler".into());
-        req.clean_context = claimed.task.id.starts_with("refusal-");
+        req.clean_context = claimed.task.id.starts_with(REFUSAL);
         req.expects_result = job.is_some();
         let key = occurrence_key(arc, &run_session, occurrence_ms);
         req.inbound_key = Some(key.clone());
@@ -1962,6 +2076,13 @@ impl BackgroundScheduler {
         } else {
             false
         };
+        let backoff = |outcome: &str| {
+            // One tried until it has run waits the longest: it may be what stops the daemon.
+            if outcome == GIVEN_UP && tells_of_lost(&claimed.task.id) {
+                return REMINDER_RETRY_BACKOFF_MS.last();
+            }
+            REMINDER_RETRY_BACKOFF_MS.get(attempt.saturating_sub(1) as usize)
+        };
         let verdict = target.as_ref().map(|(sense, conv)| {
             // The turn may still name it by the DID its notes hold.
             let there = |d: &Delivered| {
@@ -2009,15 +2130,17 @@ impl BackgroundScheduler {
                 (None, "completed") => {
                     "the turn ended without a successful `send_message`".to_string()
                 }
+                (None, GIVEN_UP) => format!("whether it was sent isn't known: {summary}"),
                 (None, other) => {
                     format!("the turn ended `{other}` without a successful `send_message`")
                 }
             };
-            let backoff = usize::try_from(attempt.saturating_sub(1))
-                .ok()
-                .and_then(|i| REMINDER_RETRY_BACKOFF_MS.get(i));
+            let backoff = backoff(&outcome_str);
+            let until_heard = outcome_str == GIVEN_UP && tells_of_lost(&claimed.task.id);
             match backoff {
-                Some(wait_ms) if waiting_on.is_none() && attempt < MAX_REMINDER_ATTEMPTS => {
+                Some(wait_ms)
+                    if waiting_on.is_none() && (attempt < MAX_REMINDER_ATTEMPTS || until_heard) =>
+                {
                     ReminderVerdict::Retry {
                         at_ms: finished_ms.saturating_add(*wait_ms),
                         why,
@@ -2039,6 +2162,11 @@ impl BackgroundScheduler {
                             "Reminder `{title}` ({id}) was not delivered to {sense} \
                              conversation `{conv}`: {why}. {asked} `ouro-v2 \
                              approvals`; the reminder will not run again on its own."
+                        )
+                    } else if cut_off || outcome_str == GIVEN_UP {
+                        format!(
+                            "Reminder `{title}` ({id}) may or may not have reached {sense} \
+                             conversation `{conv}`: {why}. Check that chat before it is sent again."
                         )
                     } else {
                         format!(
@@ -2065,7 +2193,13 @@ impl BackgroundScheduler {
             if outcome_str == "completed" {
                 outcome_str = "undelivered".into();
             }
-            summary = truncate_summary(&format!("Not delivered: {why}."));
+            summary = truncate_summary(&match outcome_str.as_str() {
+                GIVEN_UP => why.clone(),
+                _ if cut_off => format!(
+                    "An earlier run was cut off and may have sent it. This one didn't: {why}."
+                ),
+                _ => format!("Not delivered: {why}."),
+            });
         }
         if let Some(ReminderVerdict::Rested(reason)) = &verdict {
             outcome_str = "rested".into();
@@ -2104,6 +2238,35 @@ impl BackgroundScheduler {
                 report.errors.push(e.to_string());
             }
         }
+        // It was cut off, and won't run again. A handed-off job says so itself.
+        // The agent is woken first. A job's wake is left to the board when a model refused it, or
+        // when what tells of the lost one ends unheard too.
+        let unsent = matches!(verdict, Some(ReminderVerdict::Undelivered { .. }))
+            && waiting_on.is_none()
+            && outcome_str != "refused";
+        let stopped_early = matches!(
+            task_outcome.as_str(),
+            "failed" | "loop_broken" | "budget_exceeded" | "timed_out"
+        );
+        let lost = claimed.task.one_shot
+            && job.is_none()
+            && !scan_has_it
+            && !tells_of_lost(&claimed.task.id)
+            && (task_outcome == GIVEN_UP || (cut_off && (stopped_early || unsent)));
+        let tell = || {
+            let still_on = |t: ScheduledTask| {
+                t.status == "running" && t.claim_token.as_ref() == Some(&claimed.claim_token)
+            };
+            let task = arc.get_scheduled_task(&claimed.task.id)?;
+            if !lost || !task.is_some_and(|t| still_on(t.body)) {
+                return Ok(());
+            }
+            let found = watched.as_ref().map(|(monitor, wake)| {
+                crate::heart::monitors::found_lines(monitor, wake, &claimed.task.id)
+            });
+            let found = found.unwrap_or_default();
+            tell_cut_off(&self.daemon, &claimed.task, occurrence_ms, &found)
+        };
         let (target_sense, target_conv) = target.clone().unwrap_or_default();
         let mut retry_at_ms = None;
         let mut diagnostic = None;
@@ -2148,15 +2311,26 @@ impl BackgroundScheduler {
             }) => {
                 // One held for approval may still tell them once it is decided.
                 if waiting_on.is_none()
+                    && !lost
                     && let Err(e) = hand_off::wake_lost(arc, &claimed.task.id, finished_ms)
                 {
                     report.errors.push(e);
                 }
-                if let Err(e) = arc.complete_scheduled_task(
-                    &claimed.task.id,
-                    &claimed.claim_token,
-                    "undelivered",
-                ) {
+                let settled = match tell() {
+                    Ok(()) => arc
+                        .complete_scheduled_task(
+                            &claimed.task.id,
+                            &claimed.claim_token,
+                            "undelivered",
+                        )
+                        .map(|_| ()),
+                    // Still due, so the next pass tells of it.
+                    Err(e) => {
+                        report.errors.push(e.to_string());
+                        arc.release_scheduled_task_claim(&claimed).map(|_| ())
+                    }
+                };
+                if let Err(e) = settled {
                     report.errors.push(e.to_string());
                 }
                 self.emit(
@@ -2180,8 +2354,10 @@ impl BackgroundScheduler {
             None | Some(ReminderVerdict::Delivered | ReminderVerdict::Rested(_)) => {
                 // A task that runs once and tells no one gets the retries a reminder gets, and
                 // waits out a model that can't answer: its line reaches no one else.
-                let again = (task_outcome == "failed" && claimed.task.one_shot && !no_result)
-                    .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
+                let given_up = task_outcome == GIVEN_UP && job.is_none() && !scan_has_it;
+                let failed_once = task_outcome == "failed" && !no_result;
+                let again = (claimed.task.one_shot && (given_up || failed_once))
+                    .then(|| backoff(&task_outcome))
                     .flatten()
                     .copied();
                 let again = out_wait_ms
@@ -2213,6 +2389,7 @@ impl BackgroundScheduler {
                 if verdict.is_none()
                     && again.is_none()
                     && !held
+                    && !lost
                     && !matches!(task_outcome.as_str(), "completed" | "rested")
                     && let Err(e) = hand_off::wake_lost(arc, id, finished_ms)
                 {
@@ -2220,9 +2397,16 @@ impl BackgroundScheduler {
                 }
                 let settled = match again {
                     Some(at_ms) => arc.retry_scheduled_task(id, claim, at_ms).map(|_| ()),
-                    None => arc
-                        .complete_scheduled_task(id, claim, &task_outcome)
-                        .map(|_| ()),
+                    None => match tell() {
+                        Ok(()) => arc
+                            .complete_scheduled_task(id, claim, &task_outcome)
+                            .map(|_| ()),
+                        // Still due, so the next pass tells of it.
+                        Err(e) => {
+                            report.errors.push(e.to_string());
+                            arc.release_scheduled_task_claim(&claimed).map(|_| ())
+                        }
+                    },
                 };
                 retry_at_ms = again;
                 if let Err(e) = settled {
@@ -3005,10 +3189,7 @@ impl HabitRunner for LiveHabitRunner {
             ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
             observer,
         );
-        own_jobs.end(
-            &history,
-            outcome.as_ref().is_ok_and(crate::answered_or_waits),
-        );
+        own_jobs.end(&history);
         handed_off.end(
             &history,
             outcome.as_ref().is_ok_and(crate::answered_or_waits),

@@ -293,6 +293,21 @@ fn concurrent_writers_preserve_every_call_and_answer_once() {
         .copy
         .fetch::<Answer>(&format!("{ANSWERS}here/"))
         .unwrap();
+    // Writers that push the same object at once can have a push refused on Windows, so none may share one.
+    let repo = remote.dir.path().join("remote.git");
+    let refs = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["for-each-ref", "--format=%(objectname)"])
+        .output()
+        .unwrap();
+    let refs = String::from_utf8(refs.stdout).unwrap();
+    assert_eq!(
+        refs.lines().count(),
+        3 * 8,
+        "a call, its marker and its answer each"
+    );
+    assert_eq!(refs.lines().collect::<HashSet<_>>().len(), 3 * 8, "{refs}");
     let expected: HashSet<_> = (0..8).map(|n| remote.call(n).id).collect();
     assert_eq!(calls.len(), 8);
     assert_eq!(answers.len(), 8);

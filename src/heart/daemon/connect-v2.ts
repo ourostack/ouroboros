@@ -12,6 +12,7 @@ import { agentBundleRoot, askForKey, canAskPerson, connectRefusal, createHumanCo
 import { normalizeConnectTarget } from "./cli-parse"
 import type { ConnectTarget, OuroCliCommand, OuroCliDeps } from "./cli-types"
 import { shellArg } from "./mcp-canary"
+import { sayOuro, sayOuroIn } from "./say-ouro"
 import { renderTerminalWizard, type TerminalWizardItem, type TerminalWizardNextStep } from "./terminal-ui"
 import { readJsonObject } from "./v2-bundle"
 import { V2_PROVIDERS, v2AuthArgs } from "./v2-daemon"
@@ -159,12 +160,12 @@ function v2Asker(agent: string, deps: OuroCliDeps): AskV2 {
   return async (...args) => {
     const line = [...args, "--json", "--bundle", bundleRoot]
     const answer = await v2Runner(deps)(line)
-    if (!answer) throw v2Missing(`${agent} runs on ouro-v2`, "its connections can't be read and nothing was changed", line.map(shellArg).join(" "))
+    if (!answer) throw v2Missing(`${agent} runs on ouro-v2`, "its connections can't be read and nothing was changed")
     try {
       const said = JSON.parse(answer.stdout) as { data?: V2Data | null; error?: { problem?: string; message?: string } | null }
-      return { data: said.data ?? {}, problem: said.error?.problem ?? said.error?.message ?? "" }
+      return { data: sayOuroIn(said.data ?? {}, agent), problem: sayOuro(said.error?.problem ?? said.error?.message ?? "", agent) }
     } catch {
-      return { data: {}, problem: (answer.stderr || answer.stdout).trim() || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing` }
+      return { data: {}, problem: sayOuro((answer.stderr || answer.stdout).trim(), agent) || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing` }
     }
   }
 }
@@ -592,7 +593,7 @@ async function connectMail(agent: string, command: ConnectCommand, deps: OuroCli
 }
 
 function voiceFlag(command: ConnectCommand): string | undefined {
-  return command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : command.speechModel !== undefined ? "--speech-model" : a2aFlag(command)
+  return command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : command.speechModel !== undefined ? "--speech-model" : command.realtimeModel !== undefined ? "--realtime-model" : a2aFlag(command)
 }
 
 /** The port `ouro-v2` takes calls on when nothing says another, as v1's setup steps named it. */
@@ -661,7 +662,7 @@ async function v1Voice(agent: string, deps: OuroCliDeps): Promise<{ had: V1Voice
 }
 
 /** Has ouro-v2 check the phone line and set up what isn't. What isn't given stays as ouro-v2 has it here. */
-function setUpVoice(agent: string, listen: string, line: { account?: string; publicUrl?: string; number?: string; voice?: string; speechModel?: string }, secrets: PhoneSecrets, v1: { was: string[]; keys?: PhoneSecrets }, deps: OuroCliDeps): Promise<string> {
+function setUpVoice(agent: string, listen: string, line: { account?: string; publicUrl?: string; number?: string; voice?: string; speechModel?: string; realtimeModel?: string }, secrets: PhoneSecrets, v1: { was: string[]; keys?: PhoneSecrets }, deps: OuroCliDeps): Promise<string> {
   return runOnV2(agent, "senses", [
     "--connect", "voice", "--listen", listen,
     ...(line.account ? ["--account-sid", line.account] : []),
@@ -669,6 +670,7 @@ function setUpVoice(agent: string, listen: string, line: { account?: string; pub
     ...(line.number ? ["--number", line.number] : []),
     ...(line.voice ? ["--voice", line.voice] : []),
     ...(line.speechModel ? ["--speech-model", line.speechModel] : []),
+    ...(line.realtimeModel ? ["--realtime-model", line.realtimeModel] : []),
   ], "nothing was changed", deps, JSON.stringify({ ...secrets, v1: v1.keys, was: v1.was }))
 }
 
@@ -732,7 +734,7 @@ async function connectVoice(agent: string, command: ConnectCommand, deps: OuroCl
     secrets = {}
     if (!now) deps.writeStdout(`Using the Twilio account and OpenAI key ${agent} had on v1. For new ones, add --api-key-file <path, or /dev/stdin>.`)
   }
-  return setUpVoice(agent, listen, { account, publicUrl, number: command.number, voice: command.voice ?? had.voice, speechModel: command.speechModel }, secrets, { was: had.was, keys: now ? undefined : kept }, deps)
+  return setUpVoice(agent, listen, { account, publicUrl, number: command.number, voice: command.voice ?? had.voice, speechModel: command.speechModel, realtimeModel: command.realtimeModel }, secrets, { was: had.was, keys: now ? undefined : kept }, deps)
 }
 
 function a2aFlag(command: ConnectCommand): string | undefined {

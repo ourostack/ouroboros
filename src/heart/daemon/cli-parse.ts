@@ -345,6 +345,7 @@ export function usage(): string {
     "  ouro mail backfill-indexes [--agent <name>] [--foreground]",
     "  ouro mail sweep-orphans [--agent <name>] [--live]",
     "  ouro mail sync-cache [--agent <name>]",
+    "  ouro auth --provider <provider> [--agent <name>] [--credential-stdin] [--second] [--check] [--delete] [--from-vault] [--replace] [--json]",
     "  ouro auth verify [--agent <name>] [--provider <provider>]",
     "  ouro vault create [--agent <name>] --email <email> [--server <url>] [--store <store>]",
     "  ouro vault replace [--agent <name>] [--email <email>] [--server <url>] [--store <store>]",
@@ -489,7 +490,8 @@ export function usage(): string {
     "  ouro version",
     "  ouro clone <remote> [--agent <name>]",
     "  ouro sync [--agent <name>]",
-    "  ouro doctor",
+    "  ouro doctor [--agent <name>] [--category <name>] [--strict] [--json]",
+    "  ouro doctor [--agent <name>] [--probe] [--sense <name>] [--json]",
     "  ouro logs prune [--agent <name>]",
     "  ouro hatch [--agent <name>] [--human <name>] [--provider <provider>] [--answers <json-file>] [--secret-file <path>] [--no-chat]",
     "  ouro self-update [--unattended]",
@@ -716,6 +718,18 @@ function parseMailboxCommand(args: string[]): OuroCliCommand {
 
 /** A command ouro-v2 does: the agent is read here, and every other word goes to ouro-v2 as typed. */
 type V2Command = Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" | "v2.keep" }>
+
+/** Flags with which a command of `ouro`'s own asks for something ouro-v2 alone does, so the whole line goes there. */
+const V2_ONLY_FLAGS: Readonly<Record<"auth" | "doctor", RegExp>> = {
+  auth: /^--(?:second|check|delete|from-vault|replace|credential-stdin)$/,
+  doctor: /^--(?:probe|sense(?:=.*)?)$/,
+}
+
+/** What to call the command in an error, such as `doctor --probe`; null when `ouro` does the line itself. */
+function v2Only(name: "auth" | "doctor", args: string[]): string | null {
+  const flag = args.find((word) => V2_ONLY_FLAGS[name].test(word))
+  return flag ? `${name} ${flag.split("=")[0]}` : null
+}
 
 /** A command ouro-v2 does that changes nothing. */
 function parseV2Read(name: string, args: string[]): V2Command {
@@ -1051,6 +1065,8 @@ function parseHatchCommand(args: string[]): OuroCliCommand {
 }
 
 function parseAuthCommand(args: string[]): OuroCliCommand {
+  const forV2 = v2Only("auth", args)
+  if (forV2) return parseV2Command(forV2, ["auth", ...args])
   const first = args[0]
   // Support both positional (`auth verify`) and flag (`auth --verify`) forms
   if (first === "verify" || first === "--verify") {
@@ -1584,9 +1600,9 @@ function extractRotateMissingMailKeysFlag(args: string[]): { rest: string[]; rot
 }
 
 // Where a channel listens, its address on the web (for A2A the one its card advertises, D-038), where BlueBubbles or the mail service answers, which Teams bot, who gets its mail, and the phone line it answers.
-function extractAddressFlags(args: string[]): { rest: string[]; host?: string; port?: number; publicUrl?: string; serverUrl?: string; appId?: string; tenant?: string; mayWrite?: string; accountSid?: string; number?: string; voice?: string; speechModel?: string } {
+function extractAddressFlags(args: string[]): { rest: string[]; host?: string; port?: number; publicUrl?: string; serverUrl?: string; appId?: string; tenant?: string; mayWrite?: string; accountSid?: string; number?: string; voice?: string; speechModel?: string; realtimeModel?: string } {
   const rest: string[] = []
-  const flags: { host?: string; port?: number; publicUrl?: string; serverUrl?: string; appId?: string; tenant?: string; mayWrite?: string; accountSid?: string; number?: string; voice?: string; speechModel?: string } = {}
+  const flags: { host?: string; port?: number; publicUrl?: string; serverUrl?: string; appId?: string; tenant?: string; mayWrite?: string; accountSid?: string; number?: string; voice?: string; speechModel?: string; realtimeModel?: string } = {}
   for (let i = 0; i < args.length; i += 1) {
     const value = args[i + 1]
     if (args[i] === "--host" && value) { flags.host = value; i += 1; continue }
@@ -1596,6 +1612,7 @@ function extractAddressFlags(args: string[]): { rest: string[]; host?: string; p
     if (args[i] === "--number" && value) { flags.number = value; i += 1; continue }
     if (args[i] === "--voice" && value) { flags.voice = value; i += 1; continue }
     if (args[i] === "--speech-model" && value) { flags.speechModel = value; i += 1; continue }
+    if (args[i] === "--realtime-model" && value) { flags.realtimeModel = value; i += 1; continue }
     if (args[i] === "--tenant" && value) { flags.tenant = value; i += 1; continue }
     if (args[i] === "--server-url" && value) { flags.serverUrl = value; i += 1; continue }
     if (args[i] === "--public-url" && value) {
@@ -1626,7 +1643,7 @@ function extractApiKeyFileFlag(args: string[]): { rest: string[]; apiKeyFile?: s
 }
 
 function parseConnectCommand(args: string[]): OuroCliCommand {
-  const usageText = "Usage: ouro connect [providers|search|perplexity|embeddings|teams|imessage|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys] [search|telegram|imessage|teams|mail|voice: --api-key-file <path>] [imessage: --server-url <url> --port <port>] [a2a: --host <address> --port <port> --public-url <url>] [teams: --app-id <id> --tenant <id> --port <port> --public-url <url>] [mail: --may-write <address, domain or nobody> --server-url <url> --port <port>] [voice: --account-sid <AC…> --public-url <url> --number <number> --voice <name> --speech-model <model> --port <port>]"
+  const usageText = "Usage: ouro connect [providers|search|perplexity|embeddings|teams|imessage|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys] [search|telegram|imessage|teams|mail|voice: --api-key-file <path>] [imessage: --server-url <url> --port <port>] [a2a: --host <address> --port <port> --public-url <url>] [teams: --app-id <id> --tenant <id> --port <port> --public-url <url>] [mail: --may-write <address, domain or nobody> --server-url <url> --port <port>] [voice: --account-sid <AC…> --public-url <url> --number <number> --voice <name> --speech-model <model> --realtime-model <model> --port <port>]"
   const { agent, rest: afterAgent } = extractAgentFlag(args)
   const address = extractAddressFlags(afterAgent)
   const keyFlag = extractApiKeyFileFlag(address.rest)
@@ -1639,7 +1656,7 @@ function parseConnectCommand(args: string[]): OuroCliCommand {
   if (address.host !== undefined && target !== "a2a") throw new Error("--host requires `ouro connect a2a`.")
   if (address.publicUrl !== undefined && target !== "a2a" && target !== "teams" && target !== "voice") throw new Error("--public-url requires `ouro connect a2a`, `ouro connect teams` or `ouro connect voice`.")
   if (address.port !== undefined && target !== "a2a" && target !== "bluebubbles" && target !== "teams" && target !== "mail" && target !== "voice") throw new Error("--port requires `ouro connect a2a`, `ouro connect imessage`, `ouro connect teams`, `ouro connect mail` or `ouro connect voice`.")
-  if ((address.accountSid !== undefined || address.number !== undefined || address.voice !== undefined || address.speechModel !== undefined) && target !== "voice") throw new Error("--account-sid, --number, --voice and --speech-model require `ouro connect voice`.")
+  if ((address.accountSid !== undefined || address.number !== undefined || address.voice !== undefined || address.speechModel !== undefined || address.realtimeModel !== undefined) && target !== "voice") throw new Error("--account-sid, --number, --voice, --speech-model and --realtime-model require `ouro connect voice`.")
   if ((address.appId !== undefined || address.tenant !== undefined) && target !== "teams") throw new Error("--app-id and --tenant require `ouro connect teams`.")
   if (address.serverUrl !== undefined && target !== "bluebubbles" && target !== "mail") throw new Error("--server-url requires `ouro connect imessage` or `ouro connect mail`.")
   if (address.mayWrite !== undefined && target !== "mail") throw new Error("--may-write requires `ouro connect mail`.")
@@ -1660,6 +1677,7 @@ function parseConnectCommand(args: string[]): OuroCliCommand {
     ...(address.number !== undefined ? { number: address.number } : {}),
     ...(address.voice !== undefined ? { voice: address.voice } : {}),
     ...(address.speechModel !== undefined ? { speechModel: address.speechModel } : {}),
+    ...(address.realtimeModel !== undefined ? { realtimeModel: address.realtimeModel } : {}),
     ...(mailFlags.rotateMissingMailKeys ? { rotateMissingMailKeys: true } : {}),
   }
 }
@@ -3441,6 +3459,12 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     if (tail.includes("--fix")) {
       const { agent } = extractAgentFlag(tail)
       throw new Error(`ouro doctor only checks, so nothing was changed. To fix what it finds, run: ouro repair${agent ? ` --agent ${shellArg(agent)}` : ""}`)
+    }
+    const deeper = v2Only("doctor", tail)
+    if (deeper) {
+      const beside = ["--category", "--strict"].find((flag) => tail.some((word) => word === flag || word.startsWith(`${flag}=`)))
+      if (beside) throw Object.assign(new Error(`${beside} is for Ouro's own checks, and --probe and --sense are for one agent's. Run: ouro doctor --agent <name> --probe`), { code: "usage" })
+      return parseV2Read(deeper, args)
     }
     const json = tail.includes("--json")
     const hasCategoryFlag = tail.includes("--category")

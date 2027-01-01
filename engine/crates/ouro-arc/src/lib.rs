@@ -54,7 +54,10 @@ pub use export::{
     DebouncedSnapshotExporter, ExportOptions, ExportReceipt, SUMMARY_FILE, export_snapshots,
     export_snapshots_with_options, rebuild_from_snapshots,
 };
-pub use family_requests::{FamilyDecision, FamilyRequest, FamilyReview, TargetSession};
+pub use family_requests::{
+    FamilyDecision, FamilyRequest, FamilyReview, PendingFamilyRequest, TargetSession,
+    family_review_task,
+};
 pub use fts::{
     Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, KIND_DIARY, KIND_FRIENDS, KIND_NOTES,
     MAX_MEMORY_LIMIT, MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit, MemorySearchOptions,
@@ -73,10 +76,11 @@ pub use jobs::{
     NewJob, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
 };
 pub use journals::{
-    ApprovalStop, AttemptOutcome, CallMade, ForwardedReminder, InboundEvent, InboundOutcome,
-    RecentTurn, ReconcileResult, RecoveryDecision, ReminderHandoffs, ReminderRelay, ReplayTurn,
-    SENT_ELSEWHERE, SideEffectAttempt, SideEffectRecord, SideEffectRecovery, SideEffectStatus,
-    SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart, TurnStatus,
+    ApprovalStop, AttemptOutcome, CallMade, ForwardedReminder, HAS_STEPPED, InboundEvent,
+    InboundOutcome, RecentTurn, ReconcileResult, RecoveryDecision, ReminderHandoffs, ReminderRelay,
+    ReplayTurn, SENT_ELSEWHERE, SideEffectAttempt, SideEffectRecord, SideEffectRecovery,
+    SideEffectStatus, SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart,
+    TurnStatus,
 };
 pub use machine::UNKNOWN_MACHINE;
 pub use machine_work::{LEFT_ELSEWHERE, MachineWork, WatchWork};
@@ -111,8 +115,8 @@ pub use schema::SCHEMA_VERSION;
 pub use store::{
     ArcStore, KIND_CARES, KIND_CONTEXT_LOSS_SENTINEL, KIND_EPISODES, KIND_EVOLUTION_CASES,
     KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS,
-    KIND_PRESENCE, KIND_SCHEDULED_TASKS, Lane, Record, Records, TYPED_KINDS, Tx, bundle_db_path,
-    not_live_db,
+    KIND_PRESENCE, KIND_SCHEDULED_TASKS, Lane, OnTrial, Record, Records, TYPED_KINDS, Tx,
+    bundle_db_path, not_live_db,
 };
 pub use store::{PRIVATE_STATE, close_state};
 pub use util::day_from_ms;

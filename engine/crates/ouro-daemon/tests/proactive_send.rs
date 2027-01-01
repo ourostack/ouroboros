@@ -313,6 +313,7 @@ fn connect(host: &Host, sense: &str, token: &str, outbox: Arc<impl SenseHandler>
             token,
             Capabilities {
                 reactions: true,
+                media_upload: sense == "a2a",
                 ..Default::default()
             },
         ),
@@ -322,6 +323,221 @@ fn connect(host: &Host, sense: &str, token: &str, outbox: Arc<impl SenseHandler>
     );
     assert!(plugin.wait_connected(WAIT));
     plugin
+}
+
+#[test]
+fn a_late_a2a_acknowledgment_is_unconfirmed_then_peek_confirms_without_resending() {
+    use ouro_arc::{MomentKind, SideEffectStatus};
+    use sense_a2a::{A2AHandler, A2AIdentity, PeerEndpoint, ShutdownSignal};
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+
+    struct Delayed {
+        handler: A2AHandler,
+        release: Mutex<mpsc::Receiver<()>>,
+        sent: Mutex<Vec<String>>,
+    }
+    impl SenseHandler for Delayed {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.sent.lock().unwrap().push(p.text.clone());
+            let result = self.handler.outbound(p);
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+            result
+        }
+        fn outbound_receipt(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.handler.outbound_receipt(p)
+        }
+    }
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a2a", server.server_addr());
+    let received = Arc::new(AtomicUsize::new(0));
+    let counted = received.clone();
+    let (stop, stopped) = mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let mut request = server.recv_timeout(WAIT).unwrap().unwrap();
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        let request_body: Value = serde_json::from_str(&body).unwrap();
+        counted.fetch_add(1, Ordering::SeqCst);
+        request
+            .respond(tiny_http::Response::from_string(
+                json!({
+                    "jsonrpc":"2.0", "id":request_body["id"],
+                    "result":{"status":{"state":"TASK_STATE_SUBMITTED"}}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        // Keep the address alive to notice an accidental receipt-check resend.
+        while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            if let Some(request) = server.recv_timeout(Duration::from_millis(100)).unwrap() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                request
+                    .respond(tiny_http::Response::from_string("{}"))
+                    .unwrap();
+            }
+        }
+    });
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let did = A2AIdentity::generate().unwrap().did;
+    let handler = A2AHandler::new(
+        A2AIdentity::generate().unwrap(),
+        HashMap::from([(
+            did.clone(),
+            PeerEndpoint {
+                peer_did: did.clone(),
+                name: None,
+                direct_url: Some(url),
+            },
+        )]),
+        None,
+        Arc::new(ShutdownSignal::default()),
+        Arc::new(NullSink),
+    );
+    let (release, wait) = mpsc::channel();
+    let delayed = Arc::new(Delayed {
+        handler,
+        release: Mutex::new(wait),
+        sent: Mutex::new(vec![]),
+    });
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let plugin = connect(&host, "a2a", &token, delayed.clone());
+    let call = |id: &str, name: &str, input: Value| {
+        let model = Arc::new(SeeingModel::default());
+        let mut req = TurnRequest::new("synthetic-sender", &format!("/tool {name} {input}"));
+        req.trust = Trust::Family;
+        req.inbound_key = Some(id.into());
+        world.daemon.run_turn_arc(&req, model.clone()).unwrap();
+        let requests = model.requests.lock().unwrap();
+        requests
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .rev()
+            .flat_map(|m| &m.content)
+            .find_map(|block| match block {
+                ouro_core::ContentBlock::ToolResult {
+                    is_error, content, ..
+                } => Some((*is_error, content.clone())),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let session = format!("a2a:{did}");
+    let (error, result) = call(
+        "late-send",
+        "send_message",
+        json!({
+            "sense":"a2a", "conversation_id":did, "text":"Synthetic dinner update."
+        }),
+    );
+    release.send(()).unwrap();
+    assert!(error && result.contains("delivery unconfirmed"), "{result}");
+    assert!(result.contains("may already have arrived"), "{result}");
+    assert!(result.contains("Do not resend before checking"), "{result}");
+    assert!(!result.contains("failed to deliver"), "{result}");
+    let store = world.daemon.arc_store().unwrap();
+    let first = store.checked_sends(&session).unwrap();
+    let sent = delayed.sent.lock().unwrap()[0].clone();
+    assert!(sent.starts_with("Synthetic dinner update."), "{sent}");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].kind, MomentKind::Unconfirmed);
+    let key = first[0].key.clone();
+    assert_eq!(
+        store.get_side_effect(&key).unwrap().unwrap().status,
+        SideEffectStatus::Unknown
+    );
+    for id in ["confirm", "confirm-again"] {
+        let (error, result) = call(id, "peek_session", json!({"session":session}));
+        assert!(!error, "{result}");
+        let peek: Value = serde_json::from_str(&result).unwrap();
+        let entries = peek["newest_first"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{peek}");
+        assert_eq!(entries[0]["kind"], "sent", "{peek}");
+        assert_eq!(entries[0]["text"].as_str(), Some(sent.as_str()));
+        assert!(entries[0]["id"].as_str().unwrap().starts_with("direct:"));
+        eprintln!("peek_session: {peek}");
+    }
+    let confirmed = store.checked_sends(&session).unwrap();
+    assert_eq!(confirmed[0].at_ms, first[0].at_ms);
+    assert_eq!(confirmed[0].key, key);
+    assert_eq!(
+        store.get_side_effect(&key).unwrap().unwrap().status,
+        SideEffectStatus::Receipt
+    );
+    assert_eq!(received.load(Ordering::SeqCst), 1);
+    assert_eq!(delayed.sent.lock().unwrap().len(), 1);
+    eprintln!("send_message: {result}; synthetic peer received once");
+    plugin.shutdown();
+    stop.send(()).unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_late_text_only_a2a_receipt_does_not_tell_a_guest_that_files_arrived() {
+    struct TextOnly;
+    impl SenseHandler for TextOnly {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Err(RpcError::new(
+                code::UNCONFIRMED,
+                "synthetic late acknowledgment",
+            ))
+        }
+        fn outbound_receipt(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Ok(DeliveryReceipt {
+                external_message_id: format!("a2a-text-only:direct:{}", p.idempotency_key),
+                delivered_at: 1_000,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let plugin = connect(&host, "a2a", &token, Arc::new(TextOnly));
+    let file = world.root.join("private-filename.txt");
+    std::fs::write(&file, "synthetic file").unwrap();
+    let call = json!({
+        "sense":"a2a", "conversation_id":PEER, "text":"Synthetic caption.",
+        "attachments":[file]
+    });
+    let mut req = TurnRequest::new("synthetic-sender", &format!("/tool send_message {call}"));
+    req.trust = Trust::Family;
+    world
+        .daemon
+        .run_turn_arc(&req, world.model.clone())
+        .unwrap();
+    let session = format!("a2a:{PEER}");
+    let before = world
+        .daemon
+        .arc_store()
+        .unwrap()
+        .checked_sends(&session)
+        .unwrap();
+    assert_eq!(before[0].kind, ouro_arc::MomentKind::Unconfirmed);
+    let confirmed = host.check_sends(&session).unwrap();
+    assert_eq!(confirmed[0].kind, ouro_arc::MomentKind::Sent);
+    assert!(
+        confirmed[0].text.contains("files were not delivered"),
+        "{confirmed:?}"
+    );
+    let mut req = TurnRequest::new(&session, "What arrived?");
+    req.trust = Trust::Friend;
+    let model = Arc::new(SeeingModel::default());
+    world.daemon.run_turn_arc(&req, model.clone()).unwrap();
+    let requests = model.requests.lock().unwrap();
+    let shown = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
+    assert!(shown.contains("files were not delivered"), "{shown}");
+    assert!(!shown.contains("[you sent a file here]"), "{shown}");
+    assert!(!shown.contains("private-filename.txt"), "{shown}");
+    assert!(!shown.contains("from synthetic-sender"), "{shown}");
+    plugin.shutdown();
 }
 
 fn keep_off_board(root: &Path, entries: Value) {
@@ -649,14 +865,11 @@ fn a_text_from_an_unknown_number_never_reaches_the_model_and_family_turns_hear_o
     world.deliver_from(FAMILY_PHONE, "chat-ari", "anything new?");
     world.outbox.wait_for(2);
     let family = shown("anything new?");
-    // The one in the group is behind that chat's newer send, which the first look only counts.
-    for told in [
-        "imessage:chat-new <1m ago: a stranger, +15550100999, wrote",
-        "- 1 earlier in imessage chat with Guest: peek_session",
-    ] {
-        assert!(family.contains(told), "{told}: {family}");
-    }
+    // Theirs and the one in the group. The call beside the count says who wrote.
+    let told = "- chats where someone wrote and got no turn since you last looked: 2. `peek_session {\"since\":\"stranger:";
+    assert!(family.contains(told), "{family}");
     assert!(!family.contains("is this the assistant"), "{family}");
+    assert!(!family.contains("that rested"), "{family}");
 }
 
 #[test]
@@ -2398,6 +2611,7 @@ fn a_retry_that_finds_its_answer_saved_still_says_what_ran() {
                     in_reply_to: None,
                 }),
                 clean_context: false,
+                answers: None,
                 inbound_key: Some("a2a:twice".into()),
             },
             &mut |_| {},
@@ -2667,7 +2881,8 @@ fn a_peer_that_changed_its_key_keeps_its_chat_and_its_old_address() {
 }
 
 /// Runs a job that books a table, and answers with what came of the call, but first fails that
-/// answer as often as it is told to. The job `last` first cancels its own later runs.
+/// answer as often as it is told to. The job `last` first cancels its own later runs, and the job
+/// `party` books with more words than one message shows.
 struct Booker(Arc<AtomicUsize>);
 
 impl ModelExecutor for Booker {
@@ -2684,6 +2899,11 @@ impl ModelExecutor for Booker {
                 .unwrap()
                 .text()
                 .contains("didn't run");
+        let party = (request.messages.iter()).any(|m| m.text().contains("Book party"));
+        let what = match party {
+            true => json!({"for": "nine", "note": party_note()}),
+            false => json!({"for": "two"}),
+        };
         let left = |n: usize| n.checked_sub(1);
         if came_of_it
             && self
@@ -2707,12 +2927,24 @@ impl ModelExecutor for Booker {
                 ModelEvent::Stop(StopReason::EndTurn),
             ],
             false => [
-                ModelEvent::Block(Block::tool_use("book-1", "book", json!({"for": "two"}))),
+                ModelEvent::Block(Block::tool_use("book-1", "book", what)),
                 ModelEvent::Stop(StopReason::ToolUse),
             ],
         };
         Ok(Box::new(events.into_iter().map(Ok)))
     }
+}
+
+/// The call that these parts of a request show, put together.
+fn shown_in<'a>(parts: impl Iterator<Item = &'a String>) -> Value {
+    let shown: String = parts
+        .map(|m| m.split("```").nth(1).unwrap().trim_matches('\n'))
+        .collect();
+    serde_json::from_str(&shown).unwrap()
+}
+
+fn party_note() -> String {
+    (0..600).map(|n| format!("guest{n} ")).collect()
 }
 
 /// Ari's chat, where jobs `ids` were made and each now waits to book, asked about there.
@@ -2775,6 +3007,26 @@ impl World {
     fn job_said(&self, id: &str) -> String {
         let history = self.history(&format!("scheduled:{id}"));
         history.into_iter().map(|(_, text)| text + "\n").collect()
+    }
+
+    fn in_store(&self, sql: &str) {
+        let store = rusqlite::Connection::open(ouro_arc::bundle_db_path(&self.root)).unwrap();
+        store.execute_batch(sql).unwrap();
+    }
+
+    /// Leaves the request, or its `part` such as `:1`, as a send that came to `status`.
+    fn request_is(&self, status: &str, part: &str) {
+        let at = self
+            .daemon
+            .arc_store()
+            .unwrap()
+            .list_approvals(None)
+            .unwrap();
+        self.in_store(&format!(
+            "UPDATE side_effect_journal SET status = '{status}', receipt = NULL \
+             WHERE idempotency_key = 'ask:{}{part}'",
+            at[0].id
+        ));
     }
 
     fn waiting(&self) -> usize {
@@ -2904,6 +3156,158 @@ fn a_question_nothing_confirmed_is_answered_by_its_number() {
 }
 
 #[test]
+fn a_yes_from_before_its_request_was_out_approves_nothing() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    // As it stands while the message is still on its way.
+    world.request_is("attempted", "");
+    let shown = world.ari_says("approve 101");
+    assert!(shown.contains("approved and denied nothing"), "{shown}");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1);
+
+    world.request_is("unknown", "");
+    let shown = world.ari_says("approve");
+    assert!(shown.contains("one that may not have arrived"), "{shown}");
+    assert!(
+        !shown.contains("101"),
+        "only the request shows its number: {shown}"
+    );
+    assert!(world.ari_says("approve 101").contains("[This approved"));
+    clock.advance(60 * 1000);
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+}
+
+#[test]
+fn a_long_request_is_shown_whole_before_a_yes_counts() {
+    let (world, clock) = World::at_send_time();
+    let scheduler = jobs_made_in("imessage:ari", &["party"], &world, &clock, Arc::default());
+    let asked: Vec<String> = (world.outbox.sent().into_iter().map(|s| s.1)).collect();
+    let (last, parts) = asked.split_last().unwrap();
+    assert!(parts.len() > 1, "{asked:?}");
+    let would_run = json!({"for": "nine", "note": party_note()});
+    assert_eq!(shown_in(parts.iter()), would_run);
+    assert!(last.contains("approve 101"), "{last}");
+    assert!(!parts.iter().any(|part| part.contains("101)")), "{parts:?}");
+
+    // Without one of its parts no yes counts.
+    world.request_is("cleared", ":1");
+    let shown = world.ari_says("approve 101");
+    assert!(shown.contains("approved and denied nothing"), "{shown}");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1);
+
+    world.request_is("unknown", ":1");
+    world.in_store(
+        "INSERT INTO runtime_blobs(key, body) SELECT 'send-check:' || idempotency_key, \
+             '{\"detail\": \"\", \"partial\": 1}' \
+         FROM side_effect_journal WHERE idempotency_key GLOB 'ask:*:1'",
+    );
+    let shown = world.ari_says("approve 101");
+    assert!(shown.contains("approved and denied nothing"), "{shown}");
+
+    world.request_is("receipt", ":1");
+    assert!(world.ari_says("approve 101").contains("[This approved"));
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+}
+
+#[test]
+fn a_job_whose_call_cannot_be_shown_is_told_nobody_was_asked() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    // As if its arguments had been damaged before anyone was asked.
+    world.in_store(
+        "DELETE FROM side_effect_payloads WHERE idempotency_key LIKE '%ask:%'; \
+         DELETE FROM side_effect_journal WHERE idempotency_key LIKE '%ask:%'; \
+         UPDATE approvals SET body = json_set(body, '$.tool_call.input', json('{}'));",
+    );
+    let asked = world.outbox.sent().len();
+    clock.advance(61_000);
+    scheduler.tick();
+    assert_eq!(world.outbox.sent().len(), asked);
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    let job = world.job_said("dinner");
+    assert!(job.contains("Nobody could be asked in time"), "{job}");
+}
+
+#[test]
+fn the_rest_of_a_long_request_waits_for_the_part_before_it() {
+    let (world, clock) = World::at_send_time();
+    let scheduler = jobs_made_in("imessage:ari", &["party"], &world, &clock, Arc::default());
+    let asked = world.outbox.sent();
+    // As if the daemon had stopped once the first part was out.
+    world.in_store(
+        "DELETE FROM side_effect_journal WHERE idempotency_key GLOB 'ask:*' \
+             AND idempotency_key NOT GLOB 'ask:*:0';",
+    );
+    scheduler.tick();
+    assert_eq!(world.outbox.sent()[asked.len()..], asked[1..]);
+}
+
+#[test]
+fn in_a_group_only_the_person_who_asked_for_the_job_answers_for_it() {
+    let (world, clock) = World::at_send_time();
+    let sam = json!({
+        "id": "friend-sam", "name": "Sam", "trustLevel": "family",
+        "externalIds": [{"provider": "imessage", "externalId": "+15550100003"}],
+    });
+    write_file(&world.root, "friends/friend-sam.json", &sam.to_string());
+    let say = |sender: &str, text: &str| {
+        let message = InboundParams {
+            idempotency_key: world.next_key("inbound"),
+            transport: "imessage".into(),
+            conversation_id: "club".into(),
+            thread_id: None,
+            sender_external_id: sender.into(),
+            sent_at: 1_000,
+            content_blocks: vec![ContentBlock::Text { text: text.into() }],
+            attachments: vec![],
+            transport_meta: json!({"is_group": true, "chat_name": "Book club"}),
+        };
+        let plugin = world.plugin.as_ref().unwrap();
+        assert!(plugin.send_inbound(&message).unwrap().accepted);
+        assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+        let requests = world.model.requests.lock().unwrap();
+        let mut shown = requests.iter().rev().map(|r| r.messages.last().unwrap());
+        shown.find(|m| m.role == Role::User).unwrap().text()
+    };
+    // Nothing says who asked for lunch.
+    let jobs = ["dinner", "lunch"];
+    let scheduler = jobs_made_in("imessage:club", &jobs, &world, &clock, Arc::default());
+    let store = world.daemon.arc_store().unwrap();
+    store.task_asked_by("dinner", "friend-ari").unwrap();
+    let asked = world.outbox.sent();
+    let number = |job: &str| {
+        let (_, text) = (asked.iter())
+            .find(|(_, text)| text.contains(&format!("\"{job}\" is waiting for a yes")))
+            .unwrap();
+        ["101", "102"]
+            .into_iter()
+            .find(|n| text.contains(n))
+            .unwrap()
+    };
+    let (dinner, lunch) = (number("Book dinner"), number("Book lunch"));
+
+    for word in ["approve", "deny"] {
+        let shown = say("+15550100003", &format!("{word} {dinner}"));
+        assert!(
+            shown.contains("only the person who asked for the job"),
+            "{shown}"
+        );
+    }
+    let shown = say(FAMILY_PHONE, &format!("approve {lunch}"));
+    assert!(shown.contains("ouro-v2 approvals"), "{shown}");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 2);
+
+    let shown = say(FAMILY_PHONE, &format!("approve {dinner}"));
+    assert!(shown.contains("[This approved"), "{shown}");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1);
+}
+
+#[test]
 fn a_job_made_beside_a_busy_chat_asks_in_that_chat() {
     let (world, clock) = World::at_send_time();
     jobs_made_in(
@@ -2916,9 +3320,8 @@ fn a_job_made_beside_a_busy_chat_asks_in_that_chat() {
     assert_eq!(world.outbox.wait_for(1)[0].0, "ari");
 }
 
-#[test]
-fn a_cancelled_job_asks_nothing_more_and_never_goes_on() {
-    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+/// The chat that made the job `dinner` cancels it.
+fn cancel_dinner(world: &World, clock: &Arc<ouro_core::ManualClock>) {
     let store = world.daemon.arc_store().unwrap();
     let tools = ouro_daemon::ScheduleTools::new(store.into(), clock.clone());
     let ctx = ToolContext {
@@ -2936,6 +3339,12 @@ fn a_cancelled_job_asks_nothing_more_and_never_goes_on() {
     };
     let done = tools.execute(&call, &ctx);
     assert!(!done.is_error, "{done:?}");
+}
+
+#[test]
+fn a_cancelled_job_asks_nothing_more_and_never_goes_on() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    cancel_dinner(&world, &clock);
     let before = world.job_said("dinner");
     scheduler.tick();
     assert_eq!(world.waiting(), 0);
@@ -3083,6 +3492,114 @@ fn a_job_whose_daemon_stopped_during_the_approved_call_goes_on() {
     assert!(world.job_said("dinner").contains("Done with the table."));
 }
 
+/// A job's turn went on after the yes, and its daemon stopped: while it ran when `running`, else
+/// once it had failed. Its model fails as often as the count says, and the job asked with the id.
+fn stopped_as_it_went_on(
+    running: bool,
+) -> (
+    World,
+    Arc<ouro_core::ManualClock>,
+    ouro_daemon::BackgroundScheduler,
+    Arc<AtomicUsize>,
+    String,
+) {
+    let (world, clock) = World::at_send_time();
+    let left = Arc::new(AtomicUsize::new(usize::MAX));
+    let scheduler = jobs_made_in("imessage:ari", &["dinner"], &world, &clock, left.clone());
+    let store = world.daemon.arc_store().unwrap();
+    let id = store.list_approvals(None).unwrap()[0].id.clone();
+    let turn = || {
+        let turn = store.turn_attempt(&format!("asks_owed:{id}:0"));
+        turn.unwrap().map(|t| t.status)
+    };
+    world.ari_says("approve 101");
+    for _ in 0..4 {
+        if turn().is_none() {
+            scheduler.tick();
+            clock.advance(60 * 60 * 1000);
+        }
+    }
+    assert_eq!(turn(), Some(ouro_arc::TurnStatus::Pending));
+
+    // As the daemon that ran it left it.
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root)).unwrap();
+    let gone = r#"{"boot": "gone", "owner_pid": 999999999, "owner_start": 0}"#;
+    let changed = db.execute(
+        "UPDATE inbound_journal SET payload = json_set(payload, '$.owner', json(?1), \
+         '$.command', json('false')) WHERE idempotency_key LIKE 'asks_owed:%'",
+        [gone],
+    );
+    assert_eq!(changed.unwrap(), 1);
+    if running {
+        let changed = db.execute(
+            "UPDATE turn_attempts SET status = 'running', last_error = NULL \
+             WHERE inbound_key LIKE 'asks_owed:%'",
+            [],
+        );
+        assert_eq!(changed.unwrap(), 1);
+    }
+    (world, clock, scheduler, left, id)
+}
+
+/// The next daemon goes on with that same turn, whose model first fails `fails` more times, and
+/// nothing else runs or tells of it.
+fn check_stopped_as_it_went_on(running: bool, fails: usize) {
+    let (world, clock, scheduler, left, id) = stopped_as_it_went_on(running);
+    let store = world.daemon.arc_store().unwrap();
+    let turn = |round: u32| {
+        let turn = store.turn_attempt(&format!("asks_owed:{id}:{round}"));
+        turn.unwrap().map(|t| t.status)
+    };
+    left.store(fails, Ordering::SeqCst);
+    let resumed = world.daemon.interrupted_turns().unwrap();
+    assert!(resumed.is_empty(), "run beside the scheduler: {resumed:?}");
+    assert_eq!(turn(0), Some(ouro_arc::TurnStatus::Pending));
+    for _ in 0..=fails {
+        assert!(!world.job_said("dinner").contains("Done with the table."));
+        scheduler.tick();
+        clock.advance(60 * 60 * 1000);
+    }
+    let said = world.job_said("dinner");
+    assert_eq!(said.matches("Done with the table.").count(), 1, "{said}");
+    assert_eq!(turn(0), Some(ouro_arc::TurnStatus::Completed));
+    assert_eq!(turn(1), None, "the job was run again");
+    assert!(store.counters_with_prefix("asks_owed:").unwrap().is_empty());
+    let tasks = store.list_scheduled_tasks().unwrap();
+    let told = |t: &ouro_arc::ScheduledTask| t.title == "Messages were left unanswered";
+    assert!(!tasks.iter().any(told), "{tasks:?}");
+}
+
+#[test]
+fn a_job_cut_off_as_it_went_on_is_finished_once() {
+    check_stopped_as_it_went_on(true, 0);
+}
+
+#[test]
+fn a_job_cut_off_as_it_went_on_that_then_fails_is_finished_once() {
+    check_stopped_as_it_went_on(true, 1);
+}
+
+#[test]
+fn a_job_that_failed_before_its_daemon_stopped_is_finished_once() {
+    check_stopped_as_it_went_on(false, 0);
+}
+
+#[test]
+fn a_job_cancelled_after_a_restart_cut_it_off_never_goes_on() {
+    let (world, clock, scheduler, left, id) = stopped_as_it_went_on(true);
+    left.store(0, Ordering::SeqCst);
+    assert!(world.daemon.interrupted_turns().unwrap().is_empty());
+    cancel_dinner(&world, &clock);
+    scheduler.tick();
+    // One left pending would be run by the next daemon.
+    let store = world.daemon.arc_store().unwrap();
+    let turn = store.turn_attempt(&format!("asks_owed:{id}:0")).unwrap();
+    assert_eq!(turn.unwrap().status, ouro_arc::TurnStatus::Completed);
+    clock.advance(60 * 60 * 1000);
+    scheduler.tick();
+    assert!(!world.job_said("dinner").contains("Done with the table."));
+}
+
 #[test]
 fn a_job_nobody_could_be_asked_about_is_told_so() {
     let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
@@ -3119,4 +3636,365 @@ fn an_approval_nobody_answers_tells_its_job() {
             .ari_says("approve 101")
             .contains("approved and denied nothing")
     );
+}
+
+/// Books for a request left for Family, then records `end`. Without a yes it only ends.
+struct Reviewer {
+    end: Value,
+    /// What it books.
+    what: Value,
+    /// Breaks once it has this many results or more.
+    breaks_at: AtomicUsize,
+    /// How often it was asked to go on with the request.
+    asked: AtomicUsize,
+    /// How many bookings it was last shown.
+    booked: AtomicUsize,
+}
+
+impl Reviewer {
+    fn new(end: Value, breaks_at: usize) -> Arc<Self> {
+        Arc::new(Self {
+            end,
+            what: json!({"for": "two"}),
+            breaks_at: breaks_at.into(),
+            asked: 0.into(),
+            booked: 0.into(),
+        })
+    }
+}
+
+impl ModelExecutor for Reviewer {
+    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
+        let said: String = request.messages.iter().map(|m| m.text() + "\n").collect();
+        let events = |block, stop| {
+            let events = [ModelEvent::Block(block), ModelEvent::Stop(stop)];
+            Ok(Box::new(events.into_iter().map(Ok)) as ModelStream)
+        };
+        // Other work may come due while hours pass.
+        if !said.contains("started to settle it") {
+            return events(Block::text("Nothing."), StopReason::EndTurn);
+        }
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let (_, id) = said.split_once(r#"{"id":""#).unwrap();
+        let id = id.split('"').next().unwrap();
+        let blocks = request.messages.iter().flat_map(|m| &m.content);
+        let results: Vec<_> = blocks
+            .filter(|b| matches!(b, Block::ToolResult { .. }))
+            .map(|b| format!("{b:?}"))
+            .collect();
+        let booked = results.iter().filter(|r| r.contains("booked")).count();
+        self.booked.store(booked, Ordering::SeqCst);
+        let results = results.len();
+        if results >= self.breaks_at.load(Ordering::SeqCst) {
+            return Err(ModelError::Invalid("no answer today".into()));
+        }
+        let mut settle = self.end.clone();
+        settle["id"] = json!(id);
+        let (block, stop) = match results {
+            _ if said.contains("didn't run") => {
+                (Block::text("Left it undone."), StopReason::EndTurn)
+            }
+            0 => (
+                Block::tool_use("book-1", "book", self.what.clone()),
+                StopReason::ToolUse,
+            ),
+            1 => (
+                Block::tool_use("settle-1", "family_request", settle),
+                StopReason::ToolUse,
+            ),
+            _ => (Block::text("Settled."), StopReason::EndTurn),
+        };
+        events(block, stop)
+    }
+}
+
+impl World {
+    /// What `family_request` answers a turn of `session`, whole: a turn's own report cuts a long
+    /// result short.
+    fn family_request(&self, session: &str, trust: Trust, input: Value) -> Value {
+        let mut req = TurnRequest::new(session, &format!("/tool family_request {input}"));
+        req.trust = trust;
+        req.inbound_key = Some(self.next_key("turn"));
+        let report = self.daemon.run_turn(&req, &SyntheticModel).unwrap();
+        assert!(report.text.contains("tool result: "), "{report:?}");
+        let arc = self.daemon.arc_store().unwrap();
+        let saved = arc.session_history_blob(session).unwrap().unwrap();
+        let saved: Vec<Value> = serde_json::from_str(&saved).unwrap();
+        let blocks = saved.iter().rev().filter_map(|m| m["content"].as_array());
+        let mut blocks = blocks.flatten();
+        let shown = blocks.find(|b| b["type"] == "tool_result").unwrap();
+        serde_json::from_str(shown["content"].as_str().unwrap()).unwrap()
+    }
+
+    fn request_as_family_reads_it(&self, id: &str) -> Value {
+        self.family_request("cli:read", Trust::Family, json!({"id": id}))
+    }
+
+    fn state_of_the_request(&self) -> String {
+        let listed = self.family_request("cli", Trust::Family, json!({}));
+        listed["pending"][0]["state"].as_str().unwrap().into()
+    }
+}
+
+/// A guest's request whose own turn waits to book, after Ari, the owner, was asked about it.
+fn a_review_that_waits() -> (
+    World,
+    Arc<ouro_core::ManualClock>,
+    ouro_daemon::BackgroundScheduler,
+    String,
+) {
+    a_review_by(Reviewer::new(json!({"status": "done"}), usize::MAX))
+}
+
+/// [`a_review_that_waits`], whose turns are `reviewer`'s.
+fn a_review_by(
+    reviewer: Arc<Reviewer>,
+) -> (
+    World,
+    Arc<ouro_core::ManualClock>,
+    ouro_daemon::BackgroundScheduler,
+    String,
+) {
+    let (world, clock) = World::at_send_time();
+    let ari = json!({
+        "id": "friend-ari", "name": "Ari", "trustLevel": "family", "kind": "human",
+        "externalIds": [
+            {"provider": "imessage", "externalId": FAMILY_PHONE},
+            {"provider": "local", "externalId": "ari"},
+        ],
+    });
+    write_file(&world.root, "friends/friend-ari.json", &ari.to_string());
+    world.ari_says("Hi");
+    // The guest wrote last, and still isn't the one who is asked.
+    world.inbound("guest", "Could you book a table?");
+    let ask = json!({"step": "Book the table", "why": "A guest asked", "evidence": "The chat"});
+    let left = world.family_request("imessage:guest", Trust::Friend, ask);
+    let scheduler = ouro_daemon::BackgroundScheduler::new(
+        Arc::clone(&world.daemon),
+        reviewer,
+        ouro_daemon::SchedulerConfig::default(),
+    );
+    scheduler.tick();
+    let sent = world.outbox.wait_for(3);
+    assert!(sent[2..].iter().all(|(to, _)| to == "ari"), "{sent:?}");
+    let (_, asked) = sent.last().unwrap();
+    assert!(asked.contains("Run `book`"), "{asked}");
+    let id = left["id"].as_str().unwrap().to_string();
+    (world, clock, scheduler, id)
+}
+
+/// Somebody at Family trust isn't the owner for being that, so nobody is guessed at.
+#[test]
+fn a_family_review_with_no_owner_on_record_asks_nobody() {
+    let (world, _) = World::at_send_time();
+    world.ari_says("Hi");
+    world.inbound("guest", "Could you book a table?");
+    let ask = json!({"step": "Book the table", "why": "A guest asked", "evidence": "The chat"});
+    let left = world.family_request("imessage:guest", Trust::Friend, ask);
+    let sent = world.outbox.sent().len();
+    let scheduler = ouro_daemon::BackgroundScheduler::new(
+        Arc::clone(&world.daemon),
+        Reviewer::new(json!({"status": "done"}), usize::MAX),
+        ouro_daemon::SchedulerConfig::default(),
+    );
+    for _ in 0..3 {
+        scheduler.tick();
+    }
+    assert_eq!(world.outbox.sent().len(), sent, "{:?}", world.outbox.sent());
+    assert_eq!(world.waiting(), 1, "the step waits for `approvals`");
+    let shown = world.request_as_family_reads_it(left["id"].as_str().unwrap());
+    assert!(shown["owners_chat"].is_null(), "{shown}");
+    assert_eq!(shown["asked_in"]["conversation_id"], "guest", "{shown}");
+    assert_eq!(shown["status"], "pending", "{shown}");
+}
+
+/// With no message kept from a chat, a connected sense can still answer in it, but nothing says
+/// that one person reads it.
+#[test]
+fn a_chat_with_no_message_kept_is_answered_only_if_its_sense_is_connected() {
+    let (world, _) = World::at_send_time();
+    let ask = json!({"step": "Book the table", "why": "A guest asked", "evidence": "The chat"});
+    let left = world.family_request("imessage:newcomer#t1", Trust::Friend, ask.clone());
+    assert_eq!(left["answer_coming"], true, "{left}");
+    let shown = world.request_as_family_reads_it(left["id"].as_str().unwrap());
+    let to = &shown["asked_in"];
+    assert_eq!(to["sense"], "imessage", "{to}");
+    assert_eq!(to["conversation_id"], "newcomer", "{to}");
+    assert_eq!(to["thread"], "t1", "{to}");
+    assert!(to["readers"].as_str().unwrap().contains("group"), "{to}");
+
+    let left = world.family_request("glasses:newcomer", Trust::Friend, ask);
+    assert_eq!(left["answer_coming"], false, "{left}");
+}
+
+#[test]
+fn a_family_review_that_needs_a_yes_asks_the_owner_and_goes_on() {
+    let (world, _, scheduler, id) = a_review_that_waits();
+    scheduler.tick();
+    assert_eq!(world.outbox.sent().len(), 3, "asked once");
+    // The turn is told both chats by the records, so a question for Ari can't go to the guest.
+    let shown = world.request_as_family_reads_it(&id);
+    assert_eq!(shown["owners_chat"]["conversation_id"], "ari", "{shown}");
+    assert_eq!(shown["asked_in"]["conversation_id"], "guest", "{shown}");
+    assert_eq!(
+        world.state_of_the_request(),
+        "its own turn waits for a person's yes"
+    );
+    world.ari_says("approve");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    let receipt = world.family_request("imessage:guest", Trust::Friend, json!({"id": id}));
+    assert_eq!(receipt["status"], "done");
+    let guest = world.outbox.sent();
+    let guest = guest.iter().filter(|(to, _)| to == "guest").count();
+    assert_eq!(guest, 1, "only the reply to what the guest wrote");
+}
+
+#[test]
+fn a_family_review_shows_the_owner_all_of_it_and_takes_a_yes_from_nobody_else() {
+    let what = json!({"for": "nine", "note": party_note()});
+    let mut reviewer = Reviewer::new(json!({"status": "done"}), usize::MAX);
+    Arc::get_mut(&mut reviewer).unwrap().what = what.clone();
+    let (world, _, scheduler, _) = a_review_by(reviewer);
+    let sent = world.outbox.sent();
+    let (last, parts) = sent[2..].split_last().unwrap();
+    assert_eq!(shown_in(parts.iter().map(|(_, text)| text)), what);
+    assert!(last.1.contains("approve 101"), "{last:?}");
+
+    world.request_is("cleared", ":1");
+    let shown = world.ari_says("approve 101");
+    assert!(shown.contains("approved and denied nothing"), "{shown}");
+    world.request_is("receipt", ":1");
+
+    world.inbound("guest", "approve 101");
+    // Her chat has become a group since.
+    let in_a_group = InboundParams {
+        idempotency_key: world.next_key("inbound"),
+        transport: "imessage".into(),
+        conversation_id: "ari".into(),
+        thread_id: None,
+        sender_external_id: FAMILY_PHONE.into(),
+        sent_at: 1_000,
+        content_blocks: vec![ContentBlock::Text {
+            text: "approve 101".into(),
+        }],
+        attachments: vec![],
+        transport_meta: json!({"is_group": true}),
+    };
+    let plugin = world.plugin.as_ref().unwrap();
+    assert!(plugin.send_inbound(&in_a_group).unwrap().accepted);
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1);
+
+    assert!(world.ari_says("approve 101").contains("[This approved"));
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+}
+
+#[test]
+fn a_family_review_nobody_answers_ends_and_says_so() {
+    let (world, clock, scheduler, _) = a_review_that_waits();
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    assert_eq!(
+        world.state_of_the_request(),
+        "its own turn ended without settling it"
+    );
+}
+
+#[test]
+fn a_late_yes_does_nothing_once_another_session_settled_the_request() {
+    for mut end in [
+        json!({"status": "done"}),
+        json!({"status": "declined", "reason": "Not needed"}),
+        json!({"status": "waiting", "reason": "Robin has it"}),
+    ] {
+        let (world, _, scheduler, id) = a_review_that_waits();
+        end["id"] = json!(id);
+        world.family_request("cli", Trust::Family, end.clone());
+        let session = ouro_arc::family_review_task(&id);
+        let before = world.job_said(&session);
+        let shown = world.ari_says("approve 101");
+        assert!(
+            shown.contains("settled or put on hold elsewhere"),
+            "{shown}"
+        );
+        world.ari_says("approve");
+        scheduler.tick();
+        assert_eq!(world.waiting(), 0, "{end}");
+        assert_eq!(world.job_said(&session), before, "{end}");
+    }
+}
+
+#[test]
+fn a_review_that_breaks_after_its_yes_goes_on_only_when_nothing_was_recorded() {
+    for end in [
+        json!({"status": "done"}),
+        json!({"status": "declined", "reason": "Not needed"}),
+        json!({"status": "waiting", "reason": "Robin has it"}),
+    ] {
+        let reviewer = Reviewer::new(end.clone(), 2);
+        let (world, clock, scheduler, id) = a_review_by(Arc::clone(&reviewer));
+        world.ari_says("approve");
+        scheduler.tick();
+        let shown = json!({"id": id});
+        let receipt = world.family_request("imessage:guest", Trust::Friend, shown);
+        match end.get("status") {
+            Some(s) if s == "waiting" => assert_eq!(receipt["waiting"], end["reason"]),
+            status => assert_eq!(receipt.get("status"), status),
+        }
+        let before = reviewer.asked.load(Ordering::SeqCst);
+        reviewer.breaks_at.store(usize::MAX, Ordering::SeqCst);
+        for _ in 0..4 {
+            clock.advance(2 * 3_600_000);
+            scheduler.tick();
+        }
+        assert_eq!(reviewer.asked.load(Ordering::SeqCst), before, "{end}");
+        assert_eq!(world.waiting(), 0, "{end}");
+    }
+
+    let reviewer = Reviewer::new(json!({"status": "done"}), 1);
+    let (world, clock, scheduler, id) = a_review_by(Arc::clone(&reviewer));
+    world.ari_says("approve");
+    scheduler.tick();
+    reviewer.breaks_at.store(usize::MAX, Ordering::SeqCst);
+    for _ in 0..4 {
+        clock.advance(2 * 3_600_000);
+        scheduler.tick();
+    }
+    let receipt = world.family_request("imessage:guest", Trust::Friend, json!({"id": id}));
+    assert_eq!(receipt["status"], "done");
+    assert_eq!(reviewer.booked.load(Ordering::SeqCst), 1);
+    let sent = world.outbox.sent();
+    let again = sent.iter().any(|(_, t)| t.contains("approve 102"));
+    assert!(!again, "{sent:?}");
+}
+
+/// The turn that went on after the yes settled the request and then broke.
+#[test]
+fn a_review_that_breaks_once_it_settled_its_request_leaves_no_turn_to_run_again() {
+    let reviewer = Reviewer::new(json!({"status": "done"}), 1);
+    let (world, clock, scheduler, id) = a_review_by(Arc::clone(&reviewer));
+    world.ari_says("approve");
+    scheduler.tick();
+    reviewer.breaks_at.store(2, Ordering::SeqCst);
+    for _ in 0..4 {
+        clock.advance(2 * 3_600_000);
+        scheduler.tick();
+    }
+    let receipt = world.family_request("imessage:guest", Trust::Friend, json!({"id": id}));
+    assert_eq!(receipt["status"], "done");
+    // One left pending would be run by the next daemon.
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root)).unwrap();
+    let states: Vec<String> = db
+        .prepare("SELECT status FROM turn_attempts WHERE inbound_key LIKE 'asks_owed:%'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(states, ["completed"]);
 }

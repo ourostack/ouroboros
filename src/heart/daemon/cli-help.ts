@@ -131,8 +131,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   doctor: {
     category: "Lifecycle",
-    description: "Check this machine's Ouro and its agents, with the fix for each problem; --agent checks one ouro-v2 agent; ouro repair fixes what it can",
-    usage: "ouro doctor [--agent <name>] [--category <name>] [--strict] [--json]",
+    description: "Check this machine's Ouro and its agents, with the fix for each problem; --agent checks one ouro-v2 agent, --probe also tries its models and senses, and --sense checks one sense; ouro repair fixes what it can",
+    usage: "ouro doctor [--agent <name>] [--category <name>] [--strict] [--json] | ouro doctor [--agent <name>] [--probe] [--sense <name>] [--json]",
     example: "ouro doctor",
   },
   help: {
@@ -286,8 +286,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   auth: {
     category: "Auth",
-    description: "Set up or verify agent credentials. To give an API key, pass --api-key-file <path> (use /dev/stdin to pipe it); the key is never taken from the command line. An agent on v1 takes one that way for Anthropic only, with an optional --base-url <url> (for example a credit gateway).",
-    usage: "ouro auth [verify] [--agent <name>] [--provider <provider>] [--api-key-file <path> [--base-url <url>]]",
+    description: "Set up or verify agent credentials. To give an API key, pass --api-key-file <path> (use /dev/stdin to pipe it); the key is never taken from the command line. An agent on v1 takes one that way for Anthropic only, with an optional --base-url <url> (for example a credit gateway). For an agent on ouro-v2, --second keeps another GitHub Copilot sign-in in reserve, --from-vault takes the one in its vault, and --check and --delete look at or remove the one on this machine.",
+    usage: "ouro auth [verify] [--agent <name>] [--provider <provider>] [--api-key-file <path> [--base-url <url>]] | ouro auth --provider <provider> [--agent <name>] [--credential-stdin] [--second] [--check] [--delete] [--from-vault] [--replace] [--json]",
     example: "ouro auth",
     subcommands: ["verify"],
   },
@@ -709,8 +709,8 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro connect mail --agent <agent>",
   },
   "connect voice": {
-    description: "Let people phone an agent; on ouro-v2 it takes a Twilio account with a phone number, an OpenAI API key and the https address of a tunnel to this Mac, tests them, keeps both secrets in the keychain, starts answering, and points the number here. The file for --api-key-file has the Twilio auth token and the OpenAI key, each on its own line, or only the one to change. --number chooses among several numbers; --voice is the OpenAI voice it speaks with; --speech-model is the OpenAI model that reads its replies, which a new line gets by itself when the key can use one, and `none` takes it away. It takes no Azure OpenAI key: docs/migrations/v1-to-v2-cutover.md, section 3.6, has the steps for Azure. Run it again to check that the number still leads here",
-    usage: "ouro connect voice [--agent <name>] [--account-sid <AC…>] [--public-url <url>] [--api-key-file <path>] [--number <number>] [--voice <name>] [--speech-model <model>] [--port <port>]",
+    description: "Let people phone an agent; on ouro-v2 it takes a Twilio account with a phone number, an OpenAI API key and the https address of a tunnel to this Mac, tests them, keeps both secrets in the keychain, starts answering, and points the number here. The file for --api-key-file has the Twilio auth token and the OpenAI key, each on its own line, or only the one to change. --number chooses among several numbers; --voice is the OpenAI voice it speaks with; --speech-model is the OpenAI model that reads its replies, which a new line gets by itself when the key can use one, and `none` takes it away; --realtime-model is the OpenAI model that holds calls by itself, so callers don't wait for each reply, with the same default and `none`. It takes no Azure OpenAI key: docs/migrations/v1-to-v2-cutover.md, section 3.6, has the steps for Azure. Run it again to check that the number still leads here",
+    usage: "ouro connect voice [--agent <name>] [--account-sid <AC…>] [--public-url <url>] [--api-key-file <path>] [--number <number>] [--voice <name>] [--speech-model <model>] [--realtime-model <model>] [--port <port>]",
     example: "ouro connect voice --agent <agent>",
   },
   "connect a2a": {
@@ -914,7 +914,7 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro vault shared-login --agent <agent>",
   },
   "vault provider-credential": {
-    description: "Pass the agent's Copilot credential between the v2 daemon and its vault, using this machine's saved unlock. The daemon runs it alone when the keychain has lost v2's copy, and saves what it gets back there; it writes the credential only to a pipe. ouro-v2 auth runs it with --save-from to put a copy of the credential it was given in the vault; that prints no value.",
+    description: "Pass the agent's Copilot credential between the v2 daemon and its vault, using this machine's saved unlock. The daemon runs it alone when the keychain has lost v2's copy, and saves what it gets back there; it writes the credential only to a pipe. ouro auth runs it with --save-from to put a copy of the credential it was given in the vault; that prints no value.",
     usage: "ouro vault provider-credential [--agent <name>] [--save-from <file>]",
     example: "ouro vault provider-credential --agent <agent>",
   },

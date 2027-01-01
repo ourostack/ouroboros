@@ -5,7 +5,7 @@
 use crate::error::Result;
 use crate::store::ArcStore;
 use crate::util::to_i64;
-use rusqlite::{Row, ToSql, params};
+use rusqlite::{OptionalExtension, Row, ToSql, params};
 use serde_json::Value;
 
 /// What a wake can say about an unknown send without reading out its contents.
@@ -109,6 +109,9 @@ pub const UNIFIED_THREAD_TRANSPORTS: &[&str] = &["imessage"];
 /// Every moment in the span `?1` (session) `?2`-`?5` (since, until) `?6` (own); `?8` is
 /// [`UNIFIED_THREAD_TRANSPORTS`] as JSON. A `cleared` send reached nobody only if its target refused
 /// it: older builds cleared one that may have arrived, once it was a day old.
+///
+/// The later of a send's two times is never earlier than `at`, so the bound on it drops nothing. It
+/// lets SQLite use the index `side_effect_at`.
 const MOMENTS_SQL: &str = "\
 WITH moments AS (
   SELECT CASE WHEN j.status = 'cleared' AND refused.name IS NOT NULL THEN 'not_sent'
@@ -121,8 +124,10 @@ WITH moments AS (
          NULL AS sender,
          CASE WHEN check_note.key IS NOT NULL THEN
               iif(j.status = 'unknown' OR j.status = 'cleared' AND refused.name IS NULL, json_extract(check_note.body, '$.detail') || char(10), '') ||
-              coalesce((SELECT group_concat('[' || json_extract(a.value, '$.name') || ']', char(10))
-                        FROM json_each(p.payload, '$.attachments') a) || char(10), '') ||
+              CASE WHEN json_extract(j.receipt, '$.external_message_id') LIKE 'a2a-text-only:%'
+                   THEN '[Only the text arrived; files were not delivered]' || char(10)
+                   ELSE coalesce((SELECT group_concat('[' || json_extract(a.value, '$.name') || ']', char(10))
+                                  FROM json_each(p.payload, '$.attachments') a) || char(10), '') END ||
               coalesce(json_extract(p.payload, '$.text'), '')
               WHEN j.action = 'steer' AND EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name = 'steer-read:' || j.idempotency_key)
@@ -137,6 +142,7 @@ WITH moments AS (
   WHERE (j.action IN ('sense.outbound', 'rest') OR j.action = 'steer' AND NOT ?6)
     AND (j.status = 'receipt' OR (NOT ?6 AND j.status IN ('unknown', 'cleared') AND check_note.key IS NOT NULL))
     AND at BETWEEN ?2 AND ?4
+    AND max(coalesce(j.resolved_at_ms, j.attempted_at_ms), j.attempted_at_ms) >= ?2
   UNION ALL
   SELECT iif(json_type(payload, '$.params.transport_meta.relay') IS NULL, 'received', 'handed'),
          idempotency_key,
@@ -200,6 +206,19 @@ FROM inbound_journal
 WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') IN (?2, ?3)
 ORDER BY seq DESC LIMIT 1";
 
+/// Whether each message kept from a chat says it is a group, where it says either way. Mail, A2A
+/// and the like have no groups, so nothing said there is a one-to-one chat.
+const GROUP_SQL: &str = "\
+SELECT max(coalesce(said, 0)), max(said IS NOT NULL OR transport NOT IN ('telegram', 'teams'))
+FROM (SELECT transport, coalesce(json_extract(payload, '$.params.transport_meta.is_group'),
+        CASE transport
+        WHEN 'telegram' THEN json_extract(payload, '$.params.transport_meta.chat_type')
+             <> 'private'
+        WHEN 'teams' THEN json_extract(payload, '$.params.transport_meta.conversation_type')
+             <> 'personal' END) AS said
+      FROM inbound_journal
+      WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2)";
+
 const ANSWER_SQL: &str = "\
 WITH ids AS (
   SELECT CAST(json_extract(receipt, '$.external_message_id') AS TEXT) AS id
@@ -244,7 +263,7 @@ impl ArcStore {
         )
     }
 
-    /// The moments with message id or journal key `id`, in `session` or in any. Some transports
+    /// The moments with message id or journal key `id`, in `session` or in any, newest first. Some transports
     /// number each chat's messages from one, so an id alone can name several.
     pub fn moments_named(&self, id: &str, session: Option<&str>) -> Result<Vec<Moment>> {
         let span = Span {
@@ -253,7 +272,7 @@ impl ArcStore {
         };
         self.moments(
             &span,
-            "SELECT * FROM spanned WHERE key = ?7 OR message_id = ?7",
+            "SELECT * FROM spanned WHERE key = ?7 OR message_id = ?7 ORDER BY at DESC, key DESC",
             &id,
         )
     }
@@ -538,6 +557,42 @@ impl ArcStore {
         })
     }
 
+    /// Whether a chat has one person in it, going by every message kept from it: a reaction may not
+    /// say what kind of chat it came from. `false` when any says it's a group, or when none says.
+    pub fn is_one_to_one(&self, transport: &str, conversation_id: &str) -> Result<bool> {
+        self.read_transaction(|tx| {
+            let row = tx
+                .conn()
+                .query_row(GROUP_SQL, [transport, conversation_id], |r| {
+                    Ok((r.get::<_, Option<bool>>(0)?, r.get::<_, Option<bool>>(1)?))
+                })?;
+            Ok(row == (Some(false), Some(true)))
+        })
+    }
+
+    /// The sense that last brought a message in from the chat a session is named after, and that
+    /// chat's own id, without the thread a session may add. Either may hold a `#`, so the longest
+    /// name a message came from is the chat. `None` when no sense ever brought one.
+    pub fn sense_and_chat(&self, transport: &str, named: &str) -> Result<Option<(String, String)>> {
+        let shorter = named.rmatch_indices('#').map(|(at, _)| &named[..at]);
+        self.read_transaction(|tx| {
+            for chat in std::iter::once(named).chain(shorter) {
+                let sense = tx.conn().query_row(
+                    "SELECT json_extract(payload, '$.sense_id') FROM inbound_journal
+                     WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
+                         AND json_type(payload, '$.sense_id') = 'text'
+                     ORDER BY seq DESC LIMIT 1",
+                    [transport, chat],
+                    |r| r.get(0),
+                );
+                if let Some(sense) = sense.optional()? {
+                    return Ok(Some((sense, chat.to_string())));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     /// What the chat's newest inbound message says of it: a group's name, in a 1:1 chat the
     /// sender's id on the transport, and the tenant it came from. The first two are `None` for a
     /// group without a name, and when nothing has arrived there.
@@ -642,6 +697,112 @@ mod tests {
             })
             .unwrap();
         assert!(plan[0].contains("USING INDEX inbound_chat"), "{plan:?}");
+    }
+
+    /// Old rows here can't be read, and the plan shows that the index finds the recent ones.
+    #[test]
+    fn recent_moments_are_found_without_opening_the_older_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let rest = |n: u64| {
+            let why = serde_json::json!({"session": "habit:tidy", "reason": format!("rest {n}")});
+            store.record_rest(&format!("tidy:{n}"), &why, n).unwrap();
+        };
+        (1..=5).for_each(rest);
+        let drop_index = |tx: &crate::store::Tx<'_>| {
+            tx.conn().execute_batch("DROP INDEX side_effect_at")?;
+            Ok(())
+        };
+        store.transaction(drop_index).unwrap();
+        let since = |store: &ArcStore, at| {
+            let span = Span {
+                since: Some(Mark::at(at)),
+                own: true,
+                ..Span::default()
+            };
+            let said = store.timeline(&span);
+            said.map(|said| said.into_iter().map(|m| m.text).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            since(&store, 4).unwrap(),
+            ["rest 5", "rest 4"],
+            "without it"
+        );
+        drop(store);
+        // An older database gets it when it is opened.
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        store
+            .lock_conn()
+            .execute_batch(
+                "PRAGMA ignore_check_constraints = ON; \
+                 UPDATE side_effect_journal SET receipt = 'unreadable' WHERE resolved_at_ms < 4; \
+                 PRAGMA ignore_check_constraints = OFF;",
+            )
+            .unwrap();
+        assert_eq!(since(&store, 4).unwrap(), ["rest 5", "rest 4"]);
+        assert!(since(&store, 1).is_err(), "an old one can't be opened");
+        let plan: Vec<String> = store
+            .read_transaction(|tx| {
+                let sql = format!("EXPLAIN QUERY PLAN {MOMENTS_SQL}SELECT * FROM spanned ORDER BY at DESC, key DESC LIMIT ?7");
+                let mut stmt = tx.conn().prepare(&sql)?;
+                let steps = stmt
+                    .query_map(params![None::<&str>, 4, "", 9, "", true, -1, "[]"], |r| {
+                        r.get(3)
+                    })?;
+                Ok(steps.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH j USING INDEX side_effect_at")),
+            "{plan:#?}"
+        );
+    }
+
+    /// A send that was once uncertain goes by when it was tried, any other by when it was settled. The
+    /// clock can step back between the two.
+    #[test]
+    fn a_checked_send_goes_by_when_it_was_tried_even_if_its_verdict_is_dated_earlier() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for (key, tried, settled, checked) in [
+            ("before", 3, 9, true),
+            ("both", 6, 7, true),
+            ("stepped back", 8, 2, true),
+            ("never in doubt", 3, 9, false),
+        ] {
+            let add = |tx: &crate::store::Tx<'_>| {
+                tx.conn().execute(
+                    "INSERT INTO side_effect_journal (idempotency_key, action, digest, \
+                     supports_idempotency, can_reconcile, status, attempts, receipt, \
+                     attempted_at_ms, resolved_at_ms, generation) \
+                     VALUES (?1, 'sense.outbound', '', 1, 1, 'receipt', 1, '{}', ?2, ?3, 1)",
+                    params![key, tried, settled],
+                )?;
+                tx.conn().execute(
+                    "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, \
+                     json_object('text', 'hi', 'transport', 'imessage', 'conversation_id', 'c'))",
+                    params![key],
+                )?;
+                tx.conn().execute(
+                    "INSERT INTO runtime_blobs (key, body) \
+                     SELECT 'send-check:' || ?1, json_object('detail', ?1) WHERE ?2",
+                    params![key, checked],
+                )?;
+                Ok(())
+            };
+            store.transaction(add).unwrap();
+        }
+        let span = Span {
+            since: Some(Mark::at(5)),
+            own: true,
+            ..Span::default()
+        };
+        let keys = store.timeline(&span).unwrap().into_iter().map(|m| m.key);
+        assert_eq!(
+            keys.collect::<Vec<_>>(),
+            ["never in doubt", "stepped back", "both"]
+        );
     }
 
     #[test]

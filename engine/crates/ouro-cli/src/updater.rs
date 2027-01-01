@@ -566,6 +566,52 @@ pub trait ReleaseTransport {
     }
 }
 
+/// A release's archive, with the address it came from.
+pub(crate) type Archive = (String, Vec<u8>);
+
+/// `inner`, with an archive [`fetch_archive`] downloaded ahead. The update checks it against the
+/// release's checksums like any other, and one that fails is downloaded again at the next try.
+pub(crate) struct Fetched<'a> {
+    inner: &'a dyn ReleaseTransport,
+    archive: std::cell::RefCell<Option<Archive>>,
+}
+
+impl<'a> Fetched<'a> {
+    pub(crate) fn new(inner: &'a dyn ReleaseTransport, archive: Option<Archive>) -> Self {
+        Self {
+            inner,
+            archive: archive.into(),
+        }
+    }
+}
+
+impl ReleaseTransport for Fetched<'_> {
+    fn get_json(&self, url: &str) -> Result<Value, String> {
+        self.inner.get_json(url)
+    }
+    fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        match self.archive.borrow_mut().take_if(|(from, _)| from == url) {
+            Some((_, bytes)) => Ok(bytes),
+            None => self.inner.get_bytes(url, max_bytes),
+        }
+    }
+    fn tag_list(&self, repo: &str) -> Result<Vec<u8>, String> {
+        self.inner.tag_list(repo)
+    }
+}
+
+/// Downloads `tag`'s archive for `target`, for [`Fetched`].
+pub(crate) fn fetch_archive(
+    transport: &dyn ReleaseTransport,
+    tag: &str,
+    target: ReleaseTarget,
+) -> Result<Archive, String> {
+    let release = tagged_release(transport, DEFAULT_REPO, tag)?.ok_or(NO_RELEASES)?;
+    let (archive, _) = select_assets(&release, target)?;
+    let bytes = transport.get_bytes(&archive.download_url, MAX_ARCHIVE_BYTES)?;
+    Ok((archive.download_url.clone(), bytes))
+}
+
 fn tag_list_url(repo: &str) -> String {
     format!("https://github.com/{repo}.git/git-upload-pack")
 }
@@ -3199,6 +3245,75 @@ mod tests {
         eprintln!(
             "::notice title=Priority candidate proof::same-tag different-commit valid-checksum archive refused without changing the install; unchanged priority build installed"
         );
+    }
+
+    /// The job downloads a release when it sees it and installs it half a minute later.
+    #[test]
+    fn an_archive_downloaded_ahead_is_checked_and_not_downloaded_again() {
+        struct Counts(MockTransport, std::cell::Cell<usize>);
+        impl ReleaseTransport for Counts {
+            fn get_json(&self, url: &str) -> Result<Value, String> {
+                self.0.get_json(url)
+            }
+            fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+                self.1.set(
+                    self.1.get() + usize::from(url.ends_with(".tar.gz") || url.ends_with(".zip")),
+                );
+                self.0.get_bytes(url, max_bytes)
+            }
+        }
+        let target = current_target().unwrap();
+        let tag = "v2-2.0.99";
+        let asset = target.archive_name(tag);
+        let at = |name: &str| {
+            format!("https://github.com/{DEFAULT_REPO}/releases/download/{tag}/{name}")
+        };
+        let archive = build_mock_archive(target, tag, &[("ouro-v2", &release_bytes(tag))]);
+        let sums = format!("{}  {asset}\n", sha256_hex(&archive));
+        let github = Counts(
+            MockTransport {
+                json_map: published(&[json!({"tag_name": tag, "assets": [
+                    {"name": asset, "browser_download_url": at(&asset)},
+                    {"name": CHECKSUMS_ASSET_NAME, "browser_download_url": at(CHECKSUMS_ASSET_NAME)}
+                ]})]),
+                bytes_map: BTreeMap::from([
+                    (at(&asset), archive),
+                    (at(CHECKSUMS_ASSET_NAME), sums.into_bytes()),
+                ]),
+            },
+            std::cell::Cell::default(),
+        );
+        for (damaged, downloads) in [(false, 1), (true, 2)] {
+            github.1.set(0);
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(target.main_binary_name()),
+                release_bytes("v2-2.0.1"),
+            )
+            .unwrap();
+            let opts = UpdateOptions {
+                current_version: "v2-2.0.1".into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: false,
+                install_dir: Some(dir.path().into()),
+                target,
+            };
+            let mut ahead = fetch_archive(&github, tag, target).unwrap();
+            if damaged {
+                ahead.1.pop();
+            }
+            let transport = Fetched::new(&github, Some(ahead));
+            let first = run_pinned_update(&opts, &transport, None);
+            assert_eq!(first.is_err(), damaged);
+            if damaged {
+                // The next try downloads it again.
+                run_pinned_update(&opts, &transport, None).unwrap();
+            }
+            assert_eq!(github.1.get(), downloads, "{damaged}");
+            let installed = std::fs::read(dir.path().join(target.main_binary_name())).unwrap();
+            assert_eq!(installed, release_bytes(tag));
+        }
     }
 
     #[test]

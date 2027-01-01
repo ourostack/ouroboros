@@ -204,7 +204,7 @@ impl Unlocks {
             VaultErrorKind::Locked,
             format!(
                 "the vault is locked on this machine; a person opens it with `ouro vault unlock --agent {}`",
-                at.agent
+                ouro_core::ouro_cli::shell_word(&at.agent)
             ),
         ))
     }
@@ -235,7 +235,7 @@ fn refused(at: &Address) -> VaultError {
         VaultErrorKind::WrongSecret,
         format!(
             "the vault server refused the unlock secret saved on this machine; a person saves the right one with `ouro vault unlock --agent {}`",
-            at.agent
+            ouro_core::ouro_cli::shell_word(&at.agent)
         ),
     )
 }

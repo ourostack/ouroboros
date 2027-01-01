@@ -17,6 +17,7 @@ use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, 
 use ouro_mind::prompt::turn_context_of;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,7 @@ fn make_bundle(dir: &Path) -> PathBuf {
 struct Prompts {
     prompts: Mutex<Vec<String>>,
     context: Mutex<String>,
+    refuses: AtomicBool,
 }
 
 impl Prompts {
@@ -70,6 +72,9 @@ impl ModelExecutor for Prompts {
             .lock()
             .unwrap()
             .push(text.strip_prefix(context).unwrap_or(&text).to_string());
+        if self.refuses.load(Ordering::Relaxed) {
+            return Err(ModelError::Refused("not this".into()));
+        }
         SyntheticModel.complete(req, cancel)
     }
 }
@@ -112,6 +117,22 @@ fn open_world(dir: tempfile::TempDir, root: PathBuf) -> World {
         daemon,
         model,
         scheduler,
+    }
+}
+
+/// The same bundle and clock under a new daemon.
+fn restarted(w: World) -> World {
+    let daemon = Daemon::open(&w.root).unwrap().with_clock(w.clock.clone());
+    let daemon = Arc::new(daemon);
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&w.model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    World {
+        daemon,
+        scheduler,
+        ..w
     }
 }
 
@@ -182,6 +203,17 @@ impl World {
             .unwrap()
             .body
             .status
+    }
+
+    fn heard_together(&self, ids: &[&str]) {
+        let jobs: Vec<_> = ids.iter().map(|id| self.record(id).job_id).collect();
+        let prompts = self.model.all();
+        assert!(
+            prompts
+                .iter()
+                .any(|prompt| jobs.iter().all(|job| prompt.contains(job))),
+            "watch news was not delivered together: {prompts:?}"
+        );
     }
 
     fn tune(&self, id: &str, status: &str) -> Value {
@@ -380,11 +412,13 @@ fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss(
     w.daemon.run_turn(&req, &board).unwrap();
     let seen = board.context.into_inner().unwrap();
     assert!(
-        seen.contains(&format!("watch {id} is paused: \"Check site/build\"")),
+        seen.contains("- paused watches: 1. `list_scheduled_tasks {}`"),
         "{seen}"
     );
     assert!(
-        !seen.contains("wakes me") && !seen.contains("may cover some"),
+        !seen.contains("set to wake me: 0")
+            && !seen.contains("keeping an ask")
+            && !seen.contains("may cover some"),
         "{seen}"
     );
     let quiet = || {
@@ -600,10 +634,11 @@ fn a_paused_watch_never_restarts_a_finished_or_expired_command() {
     w.tune(&expired, "watching");
     w.tune(&finished, "watching");
     w.tune(event, "watching");
-    assert_eq!(w.scheduler.tick().tasks_ran.len(), 3);
+    assert_eq!(w.scheduler.tick().tasks_ran.len(), 2);
+    w.heard_together(&[&expired, &finished]);
     assert_eq!(w.record(event).wake.unwrap().reason, "expired");
-    assert_eq!(w.record(&expired).wake.unwrap().reason, "expired");
-    assert_eq!(w.record(&finished).wake.unwrap().exit_code, Some(4));
+    assert_eq!(w.record(&expired).ended.unwrap().reason, "expired");
+    assert_eq!(w.record(&finished).ended.unwrap().exit_code, Some(4));
     assert_eq!(w.arc().list_jobs(None).unwrap().len(), 2);
 }
 
@@ -2210,11 +2245,11 @@ fn a_job_the_machines_restart_ended_is_started_again_and_any_other_end_is_told()
     assert_eq!(w.job(&shut_down).exit_code, Some(143));
     let first_job = w.record(&shut_down).job_id;
 
-    let mut fired = w.scheduler.tick().monitors_fired;
-    fired.sort();
-    let mut told = [finished, signalled];
-    told.sort();
-    assert_eq!(fired, told);
+    let fired = w.scheduler.tick().monitors_fired;
+    assert_eq!(fired.len(), 1);
+    assert!([&finished, &signalled].contains(&&fired[0]));
+    assert_eq!(w.model.all().len(), 1);
+    w.heard_together(&[&finished, &signalled]);
     let monitor = w.record(&shut_down);
     assert_eq!(monitor.relaunches, 1);
     assert_ne!(monitor.job_id, first_job);
@@ -2270,12 +2305,12 @@ fn a_standing_watch_whose_command_was_killed_is_started_again() {
     assert_eq!(w.job(&killed).exit_code, Some(137));
     let first_job = w.record(&killed).job_id;
 
-    let mut fired = w.scheduler.tick().monitors_fired;
-    fired.sort();
+    let fired = w.scheduler.tick().monitors_fired;
     assert_eq!(w.record(&last_wake).relaunches, 0);
-    let mut told = [finished, waited_for, last_wake];
-    told.sort();
-    assert_eq!(fired, told);
+    assert_eq!(fired.len(), 1);
+    assert!([&finished, &waited_for, &last_wake].contains(&&fired[0]));
+    assert_eq!(w.model.all().len(), 1);
+    w.heard_together(&[&finished, &waited_for, &last_wake]);
     let monitor = w.record(&killed);
     assert_eq!((monitor.relaunches, monitor.done), (1, false));
     assert_ne!(monitor.job_id, first_job);
@@ -2623,6 +2658,118 @@ fn a_wake_cut_off_by_a_restart_runs_again_a_few_times() {
     assert!(w.record(&id).done);
 }
 
+/// Gives up the run of `id` that is due, which three daemons in a row stopped in.
+fn cut_off_wake(mut w: World, id: &str, due: u64) -> World {
+    let session = format!("scheduled:{id}");
+    let key = format!("{session}:{due}");
+    let mut payload = serde_json::to_value(TurnRequest::new(&session, "wake")).unwrap();
+    payload["inbound_key"] = json!(key);
+    payload["owner"] = json!({"boot": "gone", "owner_pid": 999_999_999, "owner_start": 0});
+    let arc = w.arc();
+    let event = ouro_arc::InboundEvent {
+        transport: "scheduler",
+        idempotency_key: &key,
+        payload: &payload,
+    };
+    arc.record_inbound(&event, due).unwrap();
+    for _ in 0..3 {
+        arc.recover_incomplete(9).unwrap();
+        arc.begin_turn(&key, 9, due).unwrap();
+    }
+    w.clock
+        .advance(due.saturating_sub(w.daemon.clock().now_ms()));
+    // The next daemon, with one pass for each task that is due.
+    w = restarted(w);
+    w.daemon.interrupted_turns().unwrap();
+    w.scheduler.tick();
+    scan(&w.daemon, w.daemon.clock().now_ms());
+    w
+}
+
+/// Three daemons in a row stopped in each run of the wake, so each is given up. The agent hears
+/// what the watch found all the same, and a standing watch watches on.
+#[test]
+fn a_wake_restarts_always_cut_off_is_told_with_what_the_watch_found() {
+    for wakes in [1, 2] {
+        let mut w = world();
+        let watch = json!({"wake_on": "line", "match": "^READY", "max_wakes": wakes,
+                           "prompt": "Tell Sam it is ready."});
+        let Some(id) = w.monitor("echo READY one; sleep 600", watch) else {
+            return;
+        };
+        w.wait_output(&id, "READY one");
+        let now = w.daemon.clock().now_ms();
+        assert_eq!(scan(&w.daemon, now).fired, [id.as_str()]);
+        let told = |w: &World| {
+            let mut tasks = w.arc().list_scheduled_tasks().unwrap();
+            tasks.retain(|t| t.id.starts_with("cut-off-"));
+            tasks
+        };
+        let mut runs = 0;
+        while let Some(due) = (w.arc().get_scheduled_task(&id).unwrap().unwrap().body)
+            .next_run_ms
+            .filter(|_| w.record(&id).wake.is_some())
+        {
+            runs += 1;
+            assert!(runs < 10, "it is given up in the end");
+            assert!(told(&w).is_empty());
+            w = cut_off_wake(w, &id, due);
+        }
+        assert_eq!(runs, 3);
+        let told = told(&w);
+        let [one] = &told[..] else {
+            panic!("{told:?}");
+        };
+        for says in [
+            "READY one",
+            "Tell Sam it is ready.",
+            "already have done part",
+            "what it had to do won't be tried again",
+        ] {
+            assert!(one.prompt.contains(says), "{says}: {}", one.prompt);
+        }
+        assert!(!one.prompt.contains("in this turn"), "{}", one.prompt);
+        assert_eq!(one.created_by_session.as_deref(), Some("cli"));
+        assert_eq!(w.record(&id).done, wakes == 1);
+        w.clock.advance(1_000);
+        w.scheduler.tick();
+        let heard = w.model.all();
+        assert!(heard.iter().any(|p| p.contains("READY one")), "{heard:?}");
+        w.call("cancel_scheduled_task", json!({"id": id}));
+        scan(&w.daemon, w.daemon.clock().now_ms());
+    }
+}
+
+#[test]
+fn a_wake_cut_off_and_refused_is_not_put_to_a_model_by_another_task() {
+    // Which of its three runs is cut off.
+    for cut_off in [0, 2] {
+        let mut w = world();
+        let watch = json!({"wake_on": "line", "match": "^READY"});
+        let Some(id) = w.monitor("echo READY one; sleep 600", watch) else {
+            return;
+        };
+        w.wait_output(&id, "READY one");
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        w.model.refuses.store(true, Ordering::Relaxed);
+        for run in 0..3 {
+            let task = w.arc().get_scheduled_task(&id).unwrap().unwrap().body;
+            let due = task.next_run_ms.unwrap();
+            if run == cut_off {
+                w = cut_off_wake(w, &id, due);
+            } else {
+                let now = w.daemon.clock().now_ms();
+                w.clock.advance(due.saturating_sub(now));
+                w.scheduler.tick();
+                scan(&w.daemon, w.daemon.clock().now_ms());
+            }
+        }
+        assert!(w.record(&id).done);
+        let tasks = w.arc().list_scheduled_tasks().unwrap();
+        assert!(tasks.iter().all(|t| !t.id.starts_with("cut-off-")));
+    }
+}
+
 #[test]
 fn a_paused_daemon_scans_nothing_and_a_job_it_cannot_read_is_left_alone() {
     let w = world();
@@ -2779,10 +2926,10 @@ fn family_turn(w: &World, model: Arc<StartsAJob>) -> bool {
 
 #[test]
 fn a_job_that_exits_while_its_turn_runs_is_told_to_that_turn_and_starts_no_other() {
-    for then in [Then::Reads, Then::ReadsWhileItRuns] {
+    for then in [Then::Reads, Then::ReadsWhileItRuns, Then::FailsLater] {
         let w = world();
         let Some((steps, prompt, id)) = job_that_exits_mid_turn(&w, then, |model| {
-            assert!(family_turn(&w, model));
+            assert_eq!(family_turn(&w, model), then != Then::FailsLater);
         }) else {
             return;
         };
@@ -2803,7 +2950,7 @@ fn a_job_that_exits_while_its_turn_runs_is_told_to_that_turn_and_starts_no_other
 
 #[test]
 fn a_job_whose_turn_ends_or_fails_before_it_is_dealt_with_wakes_and_names_the_session() {
-    for then in [Then::Ends, Then::Fails, Then::FailsLater] {
+    for then in [Then::Ends, Then::Fails] {
         let w = world();
         let Some((_, prompt, _)) = job_that_exits_mid_turn(&w, then, |model| {
             assert_eq!(family_turn(&w, model), then == Then::Ends);
@@ -2847,6 +2994,381 @@ fn a_habit_and_a_sub_agent_hear_of_their_own_jobs_too() {
     }
 }
 
+fn finished_watch(daemon: &Daemon, id: &str, session: &str) {
+    let arc = daemon.arc_store().unwrap();
+    arc.put_record(
+        KIND_SCHEDULED_TASKS,
+        id,
+        &json!({
+            "id": id, "title": id, "prompt": format!("Handle {id}."),
+            "schedule": "when it exits", "next_run_ms": null, "last_run_ms": null,
+            "enabled": true, "one_shot": true, "status": TASK_WATCHING,
+            "created_by_session": session, "created_at_ms": daemon.clock().now_ms(),
+            "trust": "family",
+        }),
+    )
+    .unwrap();
+    arc.put_record(
+        KIND_JOB_MONITORS,
+        id,
+        &json!({
+            "job_id": format!("job-{id}"), "command": "echo finished", "cwd": ".",
+            "wake_on": "exit", "expires_at_ms": u64::MAX, "max_wakes": 1, "wakes": 1,
+            "wake": {
+                "reason": "exited", "lines": [format!("news-{id}")], "exit_code": 0,
+                "last": true, "at_ms": daemon.clock().now_ms()
+            }
+        }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_unrelated_later_chat_turn_does_not_take_over_an_old_watch() {
+    let w = world();
+    finished_watch(&w.daemon, "old", "cli");
+    w.call("list_scheduled_tasks", json!({}));
+    assert!(!w.record("old").done);
+    assert!(w.record("old").wake.is_some());
+    assert_eq!(w.scheduler.tick().tasks_ran, ["old"]);
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+}
+
+struct LongJobWatches {
+    daemon: Arc<Daemon>,
+    steps: Mutex<usize>,
+    fails_before_answering: bool,
+}
+
+impl ModelExecutor for LongJobWatches {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let mut step = self.steps.lock().unwrap();
+        *step += 1;
+        let latest = req.messages.last().unwrap().text();
+        match *step {
+            1 => {
+                for id in ["answered-one", "answered-two", "answered-three"] {
+                    finished_watch(&self.daemon, id, "scheduled:long-job");
+                }
+                assert!(
+                    scan(&self.daemon, self.daemon.clock().now_ms())
+                        .fired
+                        .is_empty()
+                );
+            }
+            2 => {
+                for id in ["answered-one", "answered-two", "answered-three"] {
+                    assert!(latest.contains(&format!("news-{id}")), "{latest}");
+                }
+                if self.fails_before_answering {
+                    return Err(ModelError::Invalid("context full before answering".into()));
+                }
+            }
+            3 if self.fails_before_answering => {
+                let history = req.messages.iter().map(|m| m.text()).collect::<String>();
+                for id in ["answered-one", "answered-two", "answered-three"] {
+                    assert!(history.contains(&format!("news-{id}")), "{history}");
+                }
+                return Ok(Box::new(
+                    [
+                        Ok(ModelEvent::TextDelta("Handled the saved news.".into())),
+                        Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                    ]
+                    .into_iter(),
+                ));
+            }
+            4 => {
+                for id in ["unread-one", "unread-two"] {
+                    finished_watch(&self.daemon, id, "scheduled:long-job");
+                }
+                return Err(ModelError::Invalid("context full after more work".into()));
+            }
+            5 => {
+                for id in ["unread-one", "unread-two"] {
+                    assert!(latest.contains(&format!("news-{id}")), "{latest}");
+                }
+                assert!(!latest.contains("news-answered-"), "{latest}");
+                return Ok(Box::new(
+                    [
+                        Ok(ModelEvent::TextDelta("Handled the remaining news.".into())),
+                        Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                    ]
+                    .into_iter(),
+                ));
+            }
+            _ => {}
+        }
+        Ok(Box::new(
+            [
+                Ok(ModelEvent::Block(ContentBlock::tool_use(
+                    format!("step-{step}"),
+                    "list_scheduled_tasks",
+                    json!({}),
+                ))),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]
+            .into_iter(),
+        ))
+    }
+}
+
+fn long_job_with_watches(w: &World, fails_before_answering: bool) -> BackgroundScheduler {
+    w.arc()
+        .put_record(
+            KIND_SCHEDULED_TASKS,
+            "long-job",
+            &json!({
+                "id": "long-job", "title": "Long job", "prompt": "Work while watching.",
+                "schedule": "once", "next_run_ms": w.daemon.clock().now_ms(), "last_run_ms": null,
+                "enabled": true, "one_shot": true, "status": "active", "trust": "family",
+            }),
+        )
+        .unwrap();
+    BackgroundScheduler::new(
+        Arc::clone(&w.daemon),
+        Arc::new(LongJobWatches {
+            daemon: Arc::clone(&w.daemon),
+            steps: Mutex::new(0),
+            fails_before_answering,
+        }),
+        SchedulerConfig {
+            max_runs_per_tick: 1,
+            ..SchedulerConfig::default()
+        },
+    )
+}
+
+fn stop_long_job_retry(w: &World) {
+    let arc = w.arc();
+    let rec = arc.get_scheduled_task("long-job").unwrap().unwrap();
+    let mut task = rec.body;
+    task.status = "failed".into();
+    task.enabled = false;
+    task.next_run_ms = None;
+    arc.cas_update(
+        KIND_SCHEDULED_TASKS,
+        "long-job",
+        rec.generation,
+        &serde_json::to_value(task).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn answered_watches_stay_settled_when_their_long_job_fails_and_retries() {
+    let w = world();
+    let scheduler = long_job_with_watches(&w, false);
+    assert_eq!(scheduler.tick().tasks_ran, ["long-job"]);
+    for id in ["answered-one", "answered-two", "answered-three"] {
+        assert!(
+            w.record(id).done,
+            "{id} was answered before the later failure"
+        );
+        assert_eq!(w.status(id), "completed");
+    }
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    for id in ["unread-one", "unread-two"] {
+        assert_eq!(w.status(id), TASK_WATCHING);
+        assert!(w.record(id).wake.is_some());
+    }
+    w.clock.advance(60_000);
+    assert_eq!(scheduler.tick().tasks_ran, ["long-job"]);
+    assert_eq!(w.status("long-job"), "completed");
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    for id in ["unread-one", "unread-two"] {
+        assert!(w.record(id).done);
+    }
+    assert!(w.model.all().is_empty(), "no watch started another session");
+}
+
+#[test]
+fn unanswered_watches_share_one_fallback_when_their_job_will_not_retry() {
+    let w = world();
+    let scheduler = long_job_with_watches(&w, false);
+    assert_eq!(scheduler.tick().tasks_ran, ["long-job"]);
+    stop_long_job_retry(&w);
+    let tick = w.scheduler.tick();
+    assert_eq!(tick.tasks_ran.len(), 1, "{tick:?}");
+    let prompts = w.model.all();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    for id in ["unread-one", "unread-two"] {
+        assert!(prompts[0].contains(&format!("news-{id}")), "{prompts:?}");
+    }
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    for id in [
+        "answered-one",
+        "answered-two",
+        "answered-three",
+        "unread-one",
+        "unread-two",
+    ] {
+        assert!(w.record(id).done, "{id}");
+    }
+}
+
+#[test]
+fn a_retry_still_hears_watches_delivered_before_the_failed_model_call() {
+    let w = world();
+    let scheduler = long_job_with_watches(&w, true);
+    assert_eq!(scheduler.tick().tasks_ran, ["long-job"]);
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    w.clock.advance(60_000);
+    assert_eq!(scheduler.tick().tasks_ran, ["long-job"]);
+    assert_eq!(w.status("long-job"), "completed");
+    for id in ["answered-one", "answered-two", "answered-three"] {
+        assert!(w.record(id).done, "{id}");
+    }
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    assert!(w.model.all().is_empty());
+}
+
+#[test]
+fn watches_without_an_answer_survive_a_restart_and_go_together() {
+    let w = world();
+    let scheduler = long_job_with_watches(&w, true);
+    assert_eq!(scheduler.tick().tasks_ran, ["long-job"]);
+    stop_long_job_retry(&w);
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired.len(), 1);
+    let daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
+    let model = Arc::new(Prompts::default());
+    let scheduler = BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
+    let tick = scheduler.tick();
+    assert_eq!(tick.tasks_ran.len(), 1, "{tick:?}");
+    let prompts = model.all();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    for id in ["answered-one", "answered-two", "answered-three"] {
+        assert!(prompts[0].contains(&format!("news-{id}")), "{prompts:?}");
+    }
+    assert!(scheduler.tick().tasks_ran.is_empty());
+}
+
+struct LateWatch(Arc<Daemon>, Mutex<usize>);
+
+impl ModelExecutor for LateWatch {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let mut step = self.1.lock().unwrap();
+        *step += 1;
+        let latest = req.messages.last().unwrap().text();
+        let events = if *step == 1 {
+            for id in ["first", "second"] {
+                assert!(latest.contains(&format!("news-{id}")), "{latest}");
+            }
+            finished_watch(&self.0, "late", "cli:long-job");
+            assert!(scan(&self.0, self.0.clock().now_ms()).fired.is_empty());
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use(
+                    "keep-working",
+                    "list_scheduled_tasks",
+                    json!({}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            assert_eq!(*step, 2);
+            assert!(latest.contains("news-late"), "{latest}");
+            vec![
+                ModelEvent::TextDelta("Handled all three.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+#[test]
+fn concurrent_scans_queue_one_fallback_and_late_news_joins_its_running_turn() {
+    let w = world();
+    for id in ["first", "second"] {
+        finished_watch(&w.daemon, id, "cli:long-job");
+    }
+    let queued = std::thread::scope(|s| {
+        let scans: Vec<_> = (0..2)
+            .map(|_| s.spawn(|| scan(&w.daemon, w.daemon.clock().now_ms())))
+            .collect();
+        scans
+            .into_iter()
+            .map(|s| s.join().unwrap().fired.len())
+            .sum::<usize>()
+    });
+    assert_eq!(queued, 1);
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&w.daemon),
+        Arc::new(LateWatch(Arc::clone(&w.daemon), Mutex::new(0))),
+        SchedulerConfig::default(),
+    );
+    assert_eq!(scheduler.tick().tasks_ran.len(), 1);
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    for id in ["first", "second", "late"] {
+        assert!(w.record(id).done, "{id}");
+    }
+}
+
+struct CancelsGroupedWatch(Arc<Daemon>);
+
+impl ModelExecutor for CancelsGroupedWatch {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let arc = self.0.arc_store().unwrap();
+        let companion = arc
+            .list_scheduled_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|task| task.status == TASK_WATCHING)
+            .unwrap();
+        let latest = req.messages.last().unwrap().text();
+        assert!(
+            latest.contains(&format!("news-{}", companion.id)),
+            "{latest}"
+        );
+        let before: JobMonitor = serde_json::from_value(
+            arc.get_record(KIND_JOB_MONITORS, &companion.id)
+                .unwrap()
+                .unwrap()
+                .body,
+        )
+        .unwrap();
+        assert!(!before.done && before.wake.is_some(), "{before:?}");
+        let mut cancel = TurnRequest::new(
+            "cli:cancel",
+            &format!(
+                "/tool cancel_scheduled_task {}",
+                json!({"id": companion.id})
+            ),
+        );
+        cancel.trust = Trust::Family;
+        self.0
+            .run_turn_arc(&cancel, Arc::new(SyntheticModel))
+            .unwrap();
+        SyntheticModel.complete(req, &CancelToken::new())
+    }
+}
+
+#[test]
+fn cancelling_a_grouped_watch_does_not_repeat_news_its_fallback_turn_has_seen() {
+    let w = world();
+    for id in ["first", "second"] {
+        finished_watch(&w.daemon, id, "cli:long-job");
+    }
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&w.daemon),
+        Arc::new(CancelsGroupedWatch(Arc::clone(&w.daemon))),
+        SchedulerConfig::default(),
+    );
+    assert_eq!(scheduler.tick().tasks_ran.len(), 1);
+    let cancelled: Vec<_> = ["first", "second"]
+        .into_iter()
+        .filter(|id| w.status(id) == "cancelled")
+        .collect();
+    assert_eq!(cancelled.len(), 1);
+    let monitor = w.record(cancelled[0]);
+    assert!(monitor.done && monitor.matched.is_empty(), "{monitor:?}");
+    for id in ["first", "second"] {
+        if id != cancelled[0] {
+            assert_eq!(w.status(id), "completed");
+        }
+    }
+    assert!(scheduler.tick().tasks_ran.is_empty());
+}
+
 /// Starts a job that prints a line and runs on, reads the line's wake, takes one more step, and
 /// then fails.
 struct FailsAfterALine(Arc<Daemon>, Mutex<Vec<String>>);
@@ -2885,7 +3407,7 @@ impl ModelExecutor for FailsAfterALine {
 }
 
 #[test]
-fn a_line_a_failed_turn_had_read_wakes_again_while_its_monitor_watches_on() {
+fn a_line_a_failed_turn_had_answered_stays_settled_while_its_monitor_watches_on() {
     if cfg!(windows) {
         return;
     }
@@ -2899,10 +3421,11 @@ fn a_line_a_failed_turn_had_read_wakes_again_while_its_monitor_watches_on() {
             .is_err()
     );
     assert!(model.1.lock().unwrap()[2].contains("match one"));
-    assert_eq!(w.scheduler.tick().tasks_ran.len(), 1);
-    let prompt = w.model.all().pop().unwrap();
-    assert!(prompt.contains("match one"), "{prompt}");
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    assert!(w.model.all().is_empty());
     let id = w.arc().list(KIND_JOB_MONITORS).unwrap()[0].id.clone();
+    assert!(w.record(&id).wake.is_none());
+    assert_eq!(w.status(&id), TASK_WATCHING);
     let _ = w.daemon.job_manager().unwrap().kill(&w.record(&id).job_id);
 }
 

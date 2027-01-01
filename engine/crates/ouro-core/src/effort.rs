@@ -2,7 +2,9 @@
 
 use crate::exec::Effort;
 use crate::message::{ContentBlock, Message, Role};
-use crate::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
+use crate::turn::{
+    CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT, WROTE_CALL_PROMPT,
+};
 use crate::waiting::NOT_SENT;
 
 /// How the id of the message that opens a turn starts, before the turn's key. A turn picked up
@@ -26,7 +28,13 @@ fn has_any(message: &Message, prompts: &[&str]) -> bool {
 
 /// Whether `message` holds a prompt that has the step before it go on or run again.
 fn same_step(message: &Message) -> bool {
-    let prompts = [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, CUT_CALL_PROMPT, GO_ON];
+    let prompts = [
+        CONTINUE_PROMPT,
+        THOUGHT_ONLY_PROMPT,
+        CUT_CALL_PROMPT,
+        WROTE_CALL_PROMPT,
+        GO_ON,
+    ];
     has_any(message, &prompts)
 }
 
@@ -198,7 +206,12 @@ mod tests {
         assert_eq!(chosen_effort(&history, 0, None), high);
 
         // The step it was raised for is still under way, wherever the turn is read from.
-        for prompt in [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, GO_ON] {
+        for prompt in [
+            CONTINUE_PROMPT,
+            THOUGHT_ONLY_PROMPT,
+            WROTE_CALL_PROMPT,
+            GO_ON,
+        ] {
             let mut cut = history.clone();
             cut.push(Message::user_text(format!("{prompt} And more.")));
             assert_eq!(chosen_effort(&cut, 0, None), high, "{prompt}");

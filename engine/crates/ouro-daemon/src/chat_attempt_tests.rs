@@ -53,7 +53,11 @@ fn only_message_sense_conversations_opt_in_not_calls_local_turns_or_jobs() {
         );
         assert!(
             !daemon
-                .subagent_turn_config(&req, "synthetic", "")
+                .subagent_turn_config(
+                    &req,
+                    &daemon.conversation_turn_config(&req, "synthetic"),
+                    ""
+                )
                 .hedge_silent_model
         );
     }

@@ -36,7 +36,7 @@ pub struct Source {
     pub place: Place,
     #[serde(default, deserialize_with = "known")]
     pub tenant: Option<String>,
-    /// The confirmed friend whose words these are, by id.
+    /// The confirmed friend whose words these are, or who asked for the task, by id.
     #[serde(default, deserialize_with = "known")]
     pub said_by: Option<String>,
     #[serde(default, deserialize_with = "known")]
@@ -167,6 +167,20 @@ impl ArcStore {
 
     pub fn record_source(&self, kind: &str, id: &str) -> Result<Source> {
         self.read_transaction(|tx| tx.saved_source(kind, id))
+    }
+
+    /// Notes that `friend` asked for task `id`, when nothing says who did.
+    pub fn task_asked_by(&self, id: &str, friend: &str) -> Result<()> {
+        self.transaction(|tx| {
+            let mut source = tx.saved_source(KIND_SCHEDULED_TASKS, id)?;
+            if source.said_by.is_none() && tx.get_record(KIND_SCHEDULED_TASKS, id)?.is_some() {
+                source.said_by = Some(friend.into());
+                tx.forget_record_source(KIND_SCHEDULED_TASKS, id)?;
+                let source = serde_json::to_value(source)?;
+                tx.put_record(SOURCES, &record_key(KIND_SCHEDULED_TASKS, id), &source)?;
+            }
+            Ok(())
+        })
     }
 
     /// An old peer's task may arrive before the note with its source. Do not rewrite the

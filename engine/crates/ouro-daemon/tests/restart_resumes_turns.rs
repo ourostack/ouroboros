@@ -46,6 +46,9 @@ const IN_CALL: &str = "mcp-v1:kitchen:1";
 const REMINDER: &str = "scheduled:rem-1:1000";
 const TURNS: [&str; 3] = [AFTER_CALL, IN_CALL, REMINDER];
 
+/// While a bundle has this file, [`start`] takes its build to be on trial.
+const ON_TRIAL: &str = "on-trial";
+
 /// Counts the turns that got stuck. A daemon with none lets every turn finish.
 struct Stuck(Option<(Mutex<usize>, Condvar)>);
 
@@ -60,10 +63,11 @@ impl Stuck {
 
     fn wait_for(&self, turns: usize) {
         let (count, changed) = self.0.as_ref().unwrap();
-        let mut count = count.lock().unwrap();
-        while *count < turns {
-            count = changed.wait(count).unwrap();
-        }
+        let count = count.lock().unwrap();
+        let (count, _) = changed
+            .wait_timeout_while(count, PATIENCE, |count| *count < turns)
+            .unwrap();
+        assert!(*count >= turns, "{count} of {turns} turns got stuck");
     }
 }
 
@@ -153,7 +157,12 @@ fn bundle(dir: &Path) -> PathBuf {
 
 fn start(root: &Path, stuck: Arc<Stuck>) -> (Arc<Daemon>, Arc<NoteModel>, ControlServer) {
     let tool = NoteTool(root.join("notes.txt"), Arc::clone(&stuck));
-    let daemon = Arc::new(Daemon::open(root).unwrap().with_tools(Box::new(tool)));
+    let trial = root.join(ON_TRIAL);
+    let daemon = Daemon::open(root)
+        .unwrap()
+        .with_tools(Box::new(tool))
+        .with_trial(Arc::new(move || trial.exists()));
+    let daemon = Arc::new(daemon);
     let model = Arc::new(NoteModel(stuck, Mutex::default()));
     let config = ControlConfig::default();
     let server = ControlServer::start(Arc::clone(&daemon), model.clone(), None, config).unwrap();
@@ -331,6 +340,69 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
         assert!(Instant::now() < give_up, "{:?}", task());
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Waits until each of `keys` is `end`, and gives how often each was started.
+fn started_until(store: &ArcStore, keys: &[&str], end: TurnStatus) -> Vec<u32> {
+    let give_up = Instant::now() + PATIENCE;
+    let ended = |key: &&str| loop {
+        let turn = store.poll_turn_attempt(key).unwrap().unwrap();
+        if turn.status == end {
+            break turn.attempts;
+        }
+        assert!(Instant::now() < give_up, "{key}: {turn:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    keys.iter().map(ended).collect()
+}
+
+const DIES: &str = "restart_resumes_turns::daemon_that_dies";
+
+#[test]
+fn a_release_that_crashes_at_every_start_ends_no_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    store.create_scheduled_task(&reminder()).unwrap();
+    // The first start is on the old build, which the update's restart cuts off.
+    killed_once_stuck(DIES, &root);
+    store.note_update_cuts_turns().unwrap();
+    std::fs::write(root.join(ON_TRIAL), "").unwrap();
+    for _ in 0..5 {
+        killed_once_stuck(DIES, &root);
+    }
+    std::fs::remove_file(root.join(ON_TRIAL)).unwrap();
+
+    let (_daemon, model, _server) = start(&root, Arc::new(Stuck(None)));
+    let started = started_until(&store, &TURNS, TurnStatus::Completed);
+    assert_eq!(started, [7; TURNS.len()]);
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    let mut noted: Vec<&str> = notes.lines().collect();
+    noted.sort_unstable();
+    assert_eq!(noted, ["desk", "kitchen", "scheduled:rem-1"]);
+    assert_eq!(model.1.lock().unwrap().len(), TURNS.len());
+    for session in noted {
+        let saved = store.session_history_blob(session).unwrap().unwrap();
+        assert_eq!(saved.matches(REPLY).count(), 1, "{saved}");
+    }
+    assert!(told(&store).is_empty());
+}
+
+#[test]
+fn a_turn_that_crashes_a_good_build_is_given_up_though_a_release_was_on_trial_at_its_first_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    store.create_scheduled_task(&reminder()).unwrap();
+    std::fs::write(root.join(ON_TRIAL), "").unwrap();
+    killed_once_stuck(DIES, &root);
+    std::fs::remove_file(root.join(ON_TRIAL)).unwrap();
+    for _ in 0..3 {
+        killed_once_stuck(DIES, &root);
+    }
+    let _running = start(&root, Arc::new(Stuck(None)));
+    let started = started_until(&store, &[AFTER_CALL, IN_CALL], TurnStatus::Abandoned);
+    assert_eq!(started, [4, 4]);
 }
 
 /// When the message below comes in.
@@ -1795,7 +1867,7 @@ fn save(store: &ArcStore, session: &str, history: &[Message]) {
 }
 
 /// Leaves turn `key` as a process that is gone left it: running, with `attempts` starts.
-fn cut_off(store: &ArcStore, session: &str, key: &str, attempts: u32, command: bool) {
+pub(crate) fn cut_off(store: &ArcStore, session: &str, key: &str, attempts: u32, command: bool) {
     cut_off_in(999_999_999, store, session, key, attempts, command);
 }
 
@@ -2389,6 +2461,314 @@ fn a_task_is_settled_by_what_its_turn_did_before_the_restart() {
     assert_eq!(status("sent"), "completed", "{ticked:?}");
     assert_ne!(status("asks"), "active", "it isn't run again: {ticked:?}");
     assert!(model.1.lock().unwrap().is_empty(), "no turn runs again");
+}
+
+/// The daemon that starts once three in a row stopped in the run of `task` that is due, and what
+/// its first pass did.
+fn stopped_three_times(
+    root: &Path,
+    clock: &Arc<ManualClock>,
+    task: &str,
+) -> (BackgroundScheduler, Arc<NoteModel>, Vec<String>) {
+    let stuck = Arc::new(Stuck(None));
+    let store = ArcStore::open_bundle(root).unwrap();
+    let due = observed_task(&store, task).next_run_ms.unwrap();
+    clock.advance(due.saturating_sub(clock.now_ms()));
+    let session = format!("scheduled:{task}");
+    cut_off(&store, &session, &format!("{session}:{due}"), 3, false);
+    let tool = NoteTool(root.join("notes.txt"), Arc::clone(&stuck));
+    let daemon = Daemon::open(root).unwrap().with_clock(clock.clone());
+    let daemon = Arc::new(daemon.with_tools(Box::new(tool)));
+    daemon.interrupted_turns().unwrap();
+    let model = Arc::new(NoteModel(stuck, Mutex::default()));
+    let config = SchedulerConfig {
+        max_runs_per_tick: 1,
+        ..SchedulerConfig::default()
+    };
+    let scheduler = BackgroundScheduler::new(daemon, model.clone(), config);
+    let ticked = scheduler.tick();
+    assert_eq!(ticked.tasks_ran, [task], "{ticked:?}");
+    (scheduler, model, ticked.errors)
+}
+
+/// The tasks that tell of one restarts kept cutting off.
+fn told_of_cut_off(store: &ArcStore, id: &str) -> Vec<ScheduledTask> {
+    let mut tasks = store.list_scheduled_tasks().unwrap();
+    tasks.retain(|t| t.id.starts_with(&format!("cut-off-{id}")));
+    tasks
+}
+
+#[test]
+fn a_one_time_task_given_up_after_restarts_runs_again_knowing_it_may_have_acted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let clock = Arc::new(ManualClock::new(5_000));
+    store.create_scheduled_task(&reminder()).unwrap();
+    // Its call may have gone through: nothing says how it ended.
+    let steps = [asked(REMINDER), call("note", json!({}))];
+    save(&store, "scheduled:rem-1", &steps);
+    let (scheduler, model, _) = stopped_three_times(&root, &clock, "rem-1");
+    let task = observed_task(&store, "rem-1");
+    assert_eq!((&*task.status, task.enabled), ("active", true), "{task:?}");
+    assert!(task.next_run_ms.unwrap() > clock.now_ms(), "not at once");
+    assert!(model.1.lock().unwrap().is_empty());
+
+    clock.advance(task.next_run_ms.unwrap() - clock.now_ms());
+    assert_eq!(scheduler.tick().tasks_ran, ["rem-1"]);
+    assert_eq!(observed_task(&store, "rem-1").status, "completed");
+    let asked = model.1.lock().unwrap();
+    let sent = asked.last().unwrap();
+    let prompt = sent.last().unwrap().text();
+    assert!(prompt.contains("may already have sent"), "{prompt}");
+    assert!(sent.iter().any(Message::has_tool_use), "it sees the call");
+    assert!(told_of_cut_off(&store, "rem-1").is_empty());
+}
+
+#[test]
+fn a_one_time_task_restarts_always_cut_off_is_told_and_so_it_stays_until_heard() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let clock = Arc::new(ManualClock::new(5_000));
+    store.create_scheduled_task(&reminder()).unwrap();
+    let mut to_a_chat = reminder();
+    to_a_chat.id = "rem-2".into();
+    to_a_chat.target_sense = Some("imessage".into());
+    to_a_chat.target_conversation_id = Some("sam".into());
+    for id in ["rem-1", "rem-2"] {
+        if id == "rem-2" {
+            store.create_scheduled_task(&to_a_chat).unwrap();
+        }
+        for _ in 0..2 {
+            stopped_three_times(&root, &clock, id);
+            assert_eq!(observed_task(&store, id).status, "active");
+            assert!(told_of_cut_off(&store, id).is_empty());
+        }
+        let (_, _, errors) = stopped_three_times(&root, &clock, id);
+        assert_eq!(observed_task(&store, id).status, "failed");
+        let unsure = errors
+            .iter()
+            .any(|e| e.contains("may or may not have reached"));
+        assert_eq!(unsure, id == "rem-2", "{errors:?}");
+        let told = told_of_cut_off(&store, id);
+        let [one] = &told[..] else {
+            panic!("{id}: {told:?}");
+        };
+        let session = format!("scheduled:{id}");
+        for says in ["note it", "already have done part", &session] {
+            assert!(one.prompt.contains(says), "{says}: {}", one.prompt);
+        }
+        assert_eq!(one.prompt.contains("`sam`"), id == "rem-2");
+        let unknown = one.prompt.contains("whether it was sent isn't known");
+        assert_eq!(unknown, id == "rem-2", "{}", one.prompt);
+        assert!(!one.prompt.contains("Not delivered"), "{}", one.prompt);
+
+        // However often that one is cut off too, it isn't lost.
+        for _ in 0..5 {
+            stopped_three_times(&root, &clock, &one.id);
+            assert_eq!(observed_task(&store, &one.id).status, "active");
+        }
+        let (daemon, model, _) = quiet(&root);
+        let scheduler = BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
+        assert_eq!(scheduler.tick().tasks_ran, [one.id.as_str()]);
+        assert_eq!(observed_task(&store, &one.id).status, "completed");
+        assert!(!model.1.lock().unwrap().is_empty());
+        assert_eq!(told_of_cut_off(&store, id).len(), 1, "told once");
+    }
+}
+
+/// A model that is asked, and fails. It may have its task cancelled first.
+struct Fails(Option<ArcStore>);
+
+impl ModelExecutor for Fails {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        if let Some(store) = &self.0 {
+            store.cancel_scheduled_task("rem-1").unwrap();
+        }
+        Err(ModelError::Invalid("not supported".into()))
+    }
+}
+
+/// Runs the task that is due with a model that fails.
+fn fails(root: &Path, clock: &Arc<ManualClock>, id: &str, store: Option<ArcStore>) {
+    let due = observed_task(&ArcStore::open_bundle(root).unwrap(), id).next_run_ms;
+    clock.advance(due.unwrap().saturating_sub(clock.now_ms()));
+    let daemon = Daemon::open(root).unwrap().with_clock(clock.clone());
+    let config = SchedulerConfig {
+        max_runs_per_tick: 1,
+        ..SchedulerConfig::default()
+    };
+    let model = Arc::new(Fails(store));
+    let ticked = BackgroundScheduler::new(Arc::new(daemon), model, config).tick();
+    assert_eq!(ticked.tasks_ran, [id], "{ticked:?}");
+}
+
+#[test]
+fn a_task_cut_off_and_then_cancelled_is_not_told_of_and_one_that_then_fails_is() {
+    for cancelled in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let store = ArcStore::open_bundle(&root).unwrap();
+        let clock = Arc::new(ManualClock::new(5_000));
+        store.create_scheduled_task(&reminder()).unwrap();
+        for _ in 0..2 {
+            stopped_three_times(&root, &clock, "rem-1");
+        }
+        let cancels = cancelled.then(|| ArcStore::open_bundle(&root).unwrap());
+        fails(&root, &clock, "rem-1", cancels);
+        let told = told_of_cut_off(&store, "rem-1");
+        assert_eq!(told.is_empty(), cancelled, "{told:?}");
+        let Some(one) = told.first() else { continue };
+        assert!(one.prompt.contains("not supported"), "{}", one.prompt);
+        // Being cut off uses up none of its own tries.
+        for _ in 0..3 {
+            stopped_three_times(&root, &clock, &one.id);
+        }
+        fails(&root, &clock, &one.id, None);
+        assert_eq!(observed_task(&store, &one.id).status, "active");
+    }
+}
+
+#[test]
+fn a_notice_with_a_chat_that_failed_twice_is_still_tried_again_when_restarts_cut_it_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let clock = Arc::new(ManualClock::new(5_000));
+    let mut notice = reminder();
+    notice.id = "cut-off-rem-1-5".into();
+    notice.target_sense = Some("imessage".into());
+    notice.target_conversation_id = Some("sam".into());
+    store.create_scheduled_task(&notice).unwrap();
+    for _ in 0..2 {
+        fails(&root, &clock, &notice.id, None);
+    }
+    for _ in 0..3 {
+        stopped_three_times(&root, &clock, &notice.id);
+        assert_eq!(observed_task(&store, &notice.id).status, "active");
+    }
+    fails(&root, &clock, &notice.id, None);
+    assert_eq!(observed_task(&store, &notice.id).status, "failed");
+}
+
+/// A model whose turn ends with these events, or is refused.
+struct Ends(Option<Vec<ModelEvent>>, Mutex<Vec<Vec<Message>>>);
+
+impl ModelExecutor for Ends {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.1.lock().unwrap().push(req.messages.clone());
+        let refused = || ModelError::Refused("not this".into());
+        Ok(Box::new(
+            self.0.clone().ok_or_else(refused)?.into_iter().map(Ok),
+        ))
+    }
+}
+
+/// One that was refused isn't told of by a turn that would be refused too, and one that waits for
+/// a yes may still send.
+#[test]
+fn a_reminder_cut_off_that_then_ends_without_sending_is_told_of() {
+    let says = ModelEvent::TextDelta(REPLY.into());
+    let signs = ModelEvent::Block(ContentBlock::tool_use("call_0", "sign", json!({})));
+    for (events, told) in [
+        (Some(vec![says, ModelEvent::Stop(StopReason::EndTurn)]), 1),
+        (None, 0),
+        (Some(vec![signs, ModelEvent::Stop(StopReason::ToolUse)]), 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let store = ArcStore::open_bundle(&root).unwrap();
+        let clock = Arc::new(ManualClock::new(5_000));
+        let mut to_a_chat = reminder();
+        to_a_chat.target_sense = Some("imessage".into());
+        to_a_chat.target_conversation_id = Some("sam".into());
+        store.create_scheduled_task(&to_a_chat).unwrap();
+        for _ in 0..2 {
+            stopped_three_times(&root, &clock, "rem-1");
+        }
+        clock.advance(600_000);
+        let tool = NoteTool(root.join("notes.txt"), Arc::new(Stuck(None)));
+        let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+        let daemon = Arc::new(daemon.with_tools(Box::new(tool)));
+        let model = Arc::new(Ends(events, Mutex::default()));
+        let config = SchedulerConfig {
+            max_runs_per_tick: 1,
+            ..SchedulerConfig::default()
+        };
+        let ticked = BackgroundScheduler::new(daemon, model.clone(), config).tick();
+        assert_eq!(
+            observed_task(&store, "rem-1").status,
+            "failed",
+            "{ticked:?}"
+        );
+        let asked = model.1.lock().unwrap();
+        let prompt = asked[0].last().unwrap().text();
+        assert!(prompt.contains("may already have sent"), "{prompt}");
+        assert!(!prompt.contains("did not deliver it"), "{prompt}");
+        let notices = told_of_cut_off(&store, "rem-1");
+        assert_eq!(notices.len(), told, "{ticked:?}");
+        if let Some(one) = notices.first() {
+            let says = "may have sent it. This one didn't";
+            assert!(one.prompt.contains(says), "{}", one.prompt);
+            assert!(!one.prompt.contains("Not delivered"), "{}", one.prompt);
+            let unsure = |e: &String| e.contains("may or may not have reached");
+            assert!(ticked.errors.iter().any(unsure), "{ticked:?}");
+        }
+        let signed = store.list_approvals(None).unwrap().len();
+        let waits = ticked
+            .errors
+            .iter()
+            .any(|e| e.contains("waiting for approval"));
+        assert_eq!(signed > 0, waits, "{ticked:?}");
+    }
+}
+
+#[test]
+fn a_task_cut_off_and_then_stopped_for_going_in_circles_is_told_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let clock = Arc::new(ManualClock::new(5_000));
+    store.create_scheduled_task(&reminder()).unwrap();
+    stopped_three_times(&root, &clock, "rem-1");
+    clock.advance(600_000);
+    let tool = NoteTool(root.join("notes.txt"), Arc::new(Stuck(None)));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let daemon = Arc::new(daemon.with_tools(Box::new(tool)));
+    let again = ModelEvent::Block(ContentBlock::tool_use("call_0", "note", json!({})));
+    let events = vec![again, ModelEvent::Stop(StopReason::ToolUse)];
+    let model = Arc::new(Ends(Some(events), Mutex::default()));
+    let config = SchedulerConfig {
+        max_runs_per_tick: 1,
+        ..SchedulerConfig::default()
+    };
+    let ticked = BackgroundScheduler::new(daemon, model, config).tick();
+    let last = store.latest_habit_receipt("rem-1").unwrap().unwrap();
+    assert_eq!(last.outcome, "loop_broken", "{ticked:?}");
+    assert_eq!(told_of_cut_off(&store, "rem-1").len(), 1, "{ticked:?}");
+}
+
+/// The turn that says a message was refused may do nothing else, and what told of it could.
+#[test]
+fn a_refusals_notice_that_is_cut_off_is_tried_again_and_never_told_by_another_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let clock = Arc::new(ManualClock::new(5_000));
+    for (id, to) in [("refusal-1", None), ("refusal-2", Some("sam"))] {
+        let mut notice = reminder();
+        notice.id = id.into();
+        notice.target_sense = to.map(|_| "imessage".into());
+        notice.target_conversation_id = to.map(str::to_string);
+        store.create_scheduled_task(&notice).unwrap();
+        for _ in 0..5 {
+            stopped_three_times(&root, &clock, id);
+            assert_eq!(observed_task(&store, id).status, "active");
+        }
+        assert!(told_of_cut_off(&store, "").is_empty());
+        store.cancel_scheduled_task(id).unwrap();
+    }
 }
 
 #[test]

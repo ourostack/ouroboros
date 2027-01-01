@@ -74,15 +74,14 @@ impl Steering {
     }
 
     /// Shows `moments` to `session`'s turn, which `starts` or is running, and returns the keys the
-    /// session had not read, and whether this is its first look since `since_ms`, where the
-    /// board's window begins.
+    /// session had not read. The board's window begins at `since_ms`.
     pub(crate) fn look(
         &self,
         reader: (&str, bool),
         moments: &[Moment],
         (since_ms, now_ms): (u64, u64),
         starts: bool,
-    ) -> (HashSet<String>, bool) {
+    ) -> HashSet<String> {
         let old = |at: Option<u64>| at.is_none_or(|at| at < since_ms);
         let mut readers = self.read.lock().unwrap_or_else(PoisonError::into_inner);
         readers.retain(|_, read| {
@@ -94,15 +93,13 @@ impl Steering {
         if starts {
             read.shown.clear();
         }
-        let first = old(read.saved_ms) && (starts || old(read.looked_ms));
         read.looked_ms = Some(now_ms);
-        let unseen = moments
+        moments
             .iter()
             .filter(|m| !read.saved.contains_key(&m.key))
             .filter(|m| read.shown.insert(m.key.clone(), m.at_ms).is_none())
             .map(|m| m.key.clone())
-            .collect();
-        (unseen, first)
+            .collect()
     }
 
     /// Whether `session` last looked with words whole, for a turn that goes on from an approval:

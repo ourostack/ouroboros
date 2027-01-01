@@ -5,6 +5,8 @@ use ouro_core::policy::{
     ApprovalAnswer, ApprovalCheckpoint, ApprovalError, ApprovalStore, verify_answer,
 };
 use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn inbound<'a>(key: &'a str, payload: &'a serde_json::Value) -> InboundEvent<'a> {
     InboundEvent {
@@ -254,6 +256,161 @@ fn only_starts_since_the_last_finished_step_count_toward_the_bound() {
         let last = start == 7;
         assert_eq!(status == TurnStatus::Abandoned, last, "{status:?}");
     }
+}
+
+/// Releases can come out every few minutes, and one model call or command can outlast several.
+#[test]
+fn a_turn_that_only_updates_cut_off_is_never_given_up() {
+    let b = bundle();
+    let s = store_in(b.path());
+    for key in ["cut", "done"] {
+        s.record_inbound(&inbound(key, &json!({"k": key})), 1)
+            .unwrap();
+    }
+    s.begin_turn("done", 2, 10).unwrap();
+    s.complete_turn("done").unwrap();
+    for start in 1..=5 {
+        let started = TurnStart::Started { attempt: start };
+        assert_eq!(s.begin_turn("cut", 2, 10).unwrap(), started);
+        s.note_update_cuts_turns().unwrap();
+        assert_eq!(s.recover_incomplete(2).unwrap().replay.len(), 1);
+    }
+    // One that stops the daemon itself still is, whatever cuts it off in between.
+    for start in [6, 8] {
+        let started = TurnStart::Started { attempt: start };
+        assert_eq!(s.begin_turn("cut", 2, 10).unwrap(), started);
+        let over = s.recover_incomplete(2).unwrap().abandoned;
+        assert_eq!(over.is_empty(), start == 6, "{over:?}");
+        if start == 6 {
+            assert_eq!(
+                s.begin_turn("cut", 2, 10).unwrap(),
+                TurnStart::Started { attempt: 7 }
+            );
+            // Noted twice, as when a restart is asked for again, it still spares one start.
+            s.note_update_cuts_turns().unwrap();
+            s.note_update_cuts_turns().unwrap();
+            assert_eq!(s.turn_attempt("cut").unwrap().unwrap().fruitless, 1);
+            assert_eq!(s.recover_incomplete(2).unwrap().replay.len(), 1);
+        }
+    }
+    assert_eq!(s.turn_attempt("done").unwrap().unwrap().fruitless, 1);
+}
+
+/// launchd starts a release that crashes again and again, before anything can put it back.
+#[test]
+fn starts_on_a_build_that_is_on_trial_do_not_count() {
+    let b = bundle();
+    let trial = Arc::new(AtomicBool::new(true));
+    let asked = Arc::clone(&trial);
+    let s = store_in(b.path()).with_trial(Arc::new(move || asked.load(Ordering::SeqCst)));
+    let start = |key: &str| s.begin_turn(key, 2, 10).unwrap();
+    let fruitless = |key: &str| s.turn_attempt(key).unwrap().unwrap().fruitless;
+    for key in ["cut", "fails", "breaks"] {
+        s.record_inbound(&inbound(key, &json!({"k": key})), 1)
+            .unwrap();
+    }
+    for attempt in 1..=5 {
+        assert_eq!(start("cut"), TurnStart::Started { attempt });
+        // An update that also cuts it off doesn't take a second start away.
+        if attempt % 2 == 0 {
+            s.note_update_cuts_turns().unwrap();
+        }
+        assert_eq!(start_again(&s, "cut"), 0);
+        // Every turn fails on it, though the daemon lives.
+        assert_eq!(start("fails"), TurnStart::Started { attempt });
+        assert_eq!(fruitless("fails"), 0);
+        let status = s.fail_turn("fails", "down", 2).unwrap();
+        assert_ne!(status, TurnStatus::Abandoned);
+    }
+    // One start on trial, and then it stops a good build itself.
+    assert_eq!(start("breaks"), TurnStart::Started { attempt: 1 });
+    assert_eq!(start_again(&s, "breaks"), 0);
+    trial.store(false, Ordering::SeqCst);
+    for (key, before) in [("cut", 5), ("breaks", 1)] {
+        for more in 1..=2 {
+            let attempt = before + more;
+            assert_eq!(start(key), TurnStart::Started { attempt });
+            assert_eq!(fruitless(key), more, "{key}");
+            let over = s.recover_incomplete(2).unwrap().abandoned;
+            assert_eq!(over.iter().any(|t| t == key), more == 2);
+        }
+    }
+    let error = "a turn that asks for no further try gets none, on trial or not";
+    trial.store(true, Ordering::SeqCst);
+    s.record_inbound(&inbound("last", &json!({})), 1).unwrap();
+    start("last");
+    let status = s.fail_turn("last", error, 0).unwrap();
+    assert_eq!(status, TurnStatus::Abandoned);
+}
+
+/// The next start gets the number of one that was put back.
+#[test]
+fn a_spared_start_that_is_put_back_spares_no_other() {
+    let b = bundle();
+    let trial = Arc::new(AtomicBool::new(false));
+    let asked = Arc::clone(&trial);
+    let s = store_in(b.path()).with_trial(Arc::new(move || asked.load(Ordering::SeqCst)));
+    let start = |attempt: u32, on_trial: bool| {
+        trial.store(on_trial, Ordering::SeqCst);
+        let started = s.begin_turn("k", 3, 10).unwrap();
+        assert_eq!(started, TurnStart::Started { attempt });
+    };
+    let counted = || {
+        let turn = s.turn_attempt("k").unwrap().unwrap();
+        (turn.attempts, turn.fruitless)
+    };
+    s.record_inbound(&inbound("k", &json!({})), 1).unwrap();
+    start(1, true);
+    s.defer_waiting_turn("k", 1).unwrap();
+    assert_eq!(counted(), (0, 0));
+    start(1, false);
+    assert_eq!(counted(), (1, 1));
+    s.recover_incomplete(3).unwrap();
+    for on_trial in [true, false] {
+        start(2, on_trial);
+        s.note_update_cuts_turns().unwrap();
+        assert_eq!(counted(), (2, 1));
+        s.defer_waiting_turn("k", 2).unwrap();
+        assert_eq!(counted(), (1, 1));
+    }
+    let has_stepped = || {
+        let replay = s.recover_incomplete(3).unwrap().replay;
+        let (turn, found) = (s.turn_attempt("k").unwrap().unwrap(), &replay[0]);
+        assert_eq!(turn.has_stepped, found.has_stepped());
+        turn.has_stepped
+    };
+    // One start let off and another put back: free starts are no steps.
+    start(2, true);
+    assert!(!has_stepped());
+    start(3, true);
+    s.defer_waiting_turn("k", 3).unwrap();
+    assert_eq!((counted(), has_stepped()), ((2, 1), false));
+    start(3, false);
+    s.note_turn_step("k").unwrap();
+    assert!(has_stepped());
+    start(4, true);
+    assert_eq!((counted(), has_stepped()), ((4, 0), true));
+}
+
+/// A start that finished a step stays counted as a start, on trial or not.
+#[test]
+fn a_start_that_finished_a_step_is_not_put_back() {
+    let b = bundle();
+    let s = store_in(b.path()).with_trial(Arc::new(|| true));
+    s.record_inbound(&inbound("k", &json!({})), 1).unwrap();
+    s.begin_turn("k", 3, 10).unwrap();
+    s.note_turn_step("k").unwrap();
+    s.note_update_cuts_turns().unwrap();
+    s.defer_waiting_turn("k", 1).unwrap();
+    let turn = s.turn_attempt("k").unwrap().unwrap();
+    assert_eq!((turn.attempts, turn.fruitless), (1, 0));
+}
+
+/// The counted starts of `key` once a new daemon has taken its running turn up.
+fn start_again(s: &ArcStore, key: &str) -> u32 {
+    let found = s.recover_incomplete(2).unwrap();
+    let turn = found.replay.iter().find(|t| t.inbound_key == key).unwrap();
+    turn.fruitless()
 }
 
 #[test]
@@ -1989,6 +2146,7 @@ fn side_effect_payload_approval_identity_is_atomic_write_once_and_upgrades_v3() 
              CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
              CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
              CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
+             CREATE TABLE side_effect_journal (attempted_at_ms, resolved_at_ms);
              PRAGMA user_version = 3;",
         )
         .unwrap();
@@ -3050,6 +3208,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
              CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
              CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
              CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
+             CREATE TABLE side_effect_journal (attempted_at_ms, resolved_at_ms);
              PRAGMA user_version = 5;",
         )
         .unwrap();
@@ -3142,6 +3301,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
              CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
              CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
              CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
+             CREATE TABLE side_effect_journal (attempted_at_ms, resolved_at_ms);
              PRAGMA user_version = 6;",
         )
         .unwrap();
@@ -3539,6 +3699,7 @@ fn concurrent_v6_to_v7_migration_never_clobbers_reconciled_or_fresh_v7_authorita
              CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
              CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
              CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
+             CREATE TABLE side_effect_journal (attempted_at_ms, resolved_at_ms);
              PRAGMA user_version = 6;",
         )
         .unwrap();
@@ -3618,6 +3779,7 @@ fn concurrent_v6_to_v7_migration_never_clobbers_reconciled_or_fresh_v7_authorita
              CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
              CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
              CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
+             CREATE TABLE side_effect_journal (attempted_at_ms, resolved_at_ms);
              PRAGMA user_version = 6;",
         )
         .unwrap();

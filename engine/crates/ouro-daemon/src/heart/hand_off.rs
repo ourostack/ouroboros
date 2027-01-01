@@ -9,6 +9,8 @@
 //! is done once it reached the person, for a session that is no chat. While a turn of that session
 //! runs, that turn is told instead ([`InTurn`]) and no other starts. A chat is given the news as a
 //! message of its own ([`Host::put_in_chat`]), and its turn decides what to say.
+//! A reminder whose own turn is refused or keeps failing is left to the board ([`wake_lost`]). One
+//! that restarts cut off wakes the agent first, and is left to the board only if that tells nobody.
 
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
@@ -187,6 +189,14 @@ impl HandOff {
         }
     }
 
+    /// Whether nothing it set up wakes it any more: it ended or stopped early.
+    fn is_over(&self) -> bool {
+        let stopped = |e: &Ended| e.stopped.is_some();
+        self.done
+            || self.ended.as_ref().is_some_and(stopped)
+            || self.news.as_ref().is_some_and(|n| n.kind == Kind::Ended)
+    }
+
     /// The news has reached the asker, or is on its way in a reminder of its own.
     fn told(&mut self) {
         if self.news.take().is_some_and(|n| n.kind == Kind::Ended) {
@@ -318,6 +328,22 @@ fn is_own(id: &str, job: &HandOff, task: &ScheduledTask) -> bool {
             || task.created_by_session.as_deref().and_then(job_in) == Some(id))
 }
 
+/// The session that what tells of cut-off `task` comes from. A reminder a job set for a chat isn't
+/// the job's to go on by, so it comes from where the first job did, and outlives a cancelled one.
+pub(crate) fn notice_from(arc: &ArcStore, task: &ScheduledTask) -> Option<String> {
+    let mut from = task.created_by_session.clone()?;
+    let mut seen = HashSet::new();
+    while task.target_sense.is_some()
+        && let Some(job) = job_in(&from).filter(|id| of(arc, id).is_some())
+    {
+        if !seen.insert(job.to_string()) {
+            return None;
+        }
+        from = arc.get_scheduled_task(job).ok()??.body.created_by_session?;
+    }
+    Some(from)
+}
+
 /// Keeps task `task_id`, about to be scheduled in `session`, with the job that runs there, if one
 /// does.
 pub(crate) fn scheduled(arc: &ArcStore, session: &str, task_id: &str) -> Result<(), String> {
@@ -365,11 +391,7 @@ pub(crate) fn woke(
     if task.as_ref().is_some_and(|t| t.body.status == "cancelled") {
         return Ok(Some("The handed-off job that set it up was cancelled."));
     }
-    let over = job.done
-        || job.ended.is_some_and(|e| e.stopped.is_some())
-        || job.news.is_some_and(|n| n.kind == Kind::Ended)
-        || task.is_none_or(|t| arc.elsewhere()(t.body.machine_id.as_deref()));
-    if over {
+    if job.is_over() || task.is_none_or(|t| arc.elsewhere()(t.body.machine_id.as_deref())) {
         return Ok(None);
     }
     update(arc, &id, |job, _| {
@@ -381,6 +403,82 @@ pub(crate) fn woke(
             woke: true,
         });
         Ok(Some("Given to the handed-off job that waits for it."))
+    })
+}
+
+/// The job that waits for a task, or that was cancelled while it did.
+pub(crate) struct Waiting {
+    job: String,
+    cancelled: bool,
+}
+
+/// The job that each of `tasks` is for and nothing else, by the task's id, as [`woke`] decides it.
+/// Another machine's job may have no record here, or an old one, so its own task is asked too.
+pub(crate) fn woken(
+    arc: &ArcStore,
+    tasks: &[ScheduledTask],
+) -> ouro_arc::Result<HashMap<String, Waiting>> {
+    let jobs = arc.list(KIND_HAND_OFFS)?.into_iter();
+    let jobs: Vec<(String, HandOff)> = jobs
+        .filter_map(|rec| Some((rec.id, serde_json::from_value(rec.body).ok()?)))
+        .collect();
+    let elsewhere = arc.elsewhere();
+    let mut woken = HashMap::new();
+    for task in tasks {
+        let away = elsewhere(task.machine_id.as_deref());
+        let made_in = || {
+            let id = task.created_by_session.as_deref().and_then(job_in)?;
+            (away && is_job(id) && is_own(id, &HandOff::default(), task)).then_some(id)
+        };
+        let kept = jobs.iter().find(|(id, job)| is_own(id, job, task));
+        let Some(id) = kept.map(|(id, _)| id.as_str()).or_else(made_in) else {
+            continue;
+        };
+        let Some(job) = arc.get_scheduled_task(id)?.map(|t| t.body) else {
+            continue;
+        };
+        let cancelled = job.status == "cancelled";
+        let goes_on = !kept.is_some_and(|(_, job)| job.is_over())
+            && if away {
+                ["active", "running", TASK_WATCHING, TASK_PAUSED].contains(&job.status.as_str())
+            } else {
+                !elsewhere(job.machine_id.as_deref())
+            };
+        if cancelled || goes_on {
+            let job = id.to_string();
+            woken.insert(task.id.clone(), Waiting { job, cancelled });
+        }
+    }
+    Ok(woken)
+}
+
+/// How a list says that a task is only for a job, which it names to a turn that may see that job.
+pub(crate) fn wakes_only(arc: &ArcStore, waiting: &Waiting, ctx: &ToolContext) -> String {
+    let job = waiting.job.as_str();
+    let seen = || {
+        let task = arc.get_scheduled_task(job).ok().flatten()?.body;
+        let here = ouro_hands::alarms::visible_chat(arc, ctx)
+            .is_none_or(|chat| task.created_by_session == Some(chat));
+        Some(here && is_shown(&task, ctx.trust))
+    };
+    let who = if job_in(&ctx.session_id) == Some(job) {
+        format!("this handed-off job (`{job}`)")
+    } else if seen() == Some(true) {
+        format!("handed-off job `{job}`")
+    } else {
+        "the handed-off job that set it".into()
+    };
+    if waiting.cancelled {
+        return format!("nobody: {who} was cancelled, so this starts nothing");
+    }
+    format!("only {who}, which goes on with the prompt; no separate work starts")
+}
+
+/// [`wakes_only`] for one task, for the tools that list the alarms related to a new one.
+pub(crate) fn wakes_of(store: Arc<ArcStore>) -> Arc<ouro_hands::alarms::Wakes> {
+    Arc::new(move |task, ctx| {
+        let woken = woken(&store, std::slice::from_ref(task)).ok()?;
+        Some(wakes_only(&store, woken.get(&task.id)?, ctx))
     })
 }
 
@@ -401,10 +499,12 @@ fn waits(arc: &ArcStore, id: &str, job: &HandOff) -> ouro_arc::Result<bool> {
     }))
 }
 
-/// Whether task `id` is a handed-off job or the wake that tells of one.
+/// Whether task `id` is a handed-off job, the wake that tells of one, or what tells of a wake that
+/// was cut off.
 ///
 /// The id says so, because another machine has the wake without the record of its job.
 pub(crate) fn is_of_one(id: &str) -> bool {
+    let id = id.strip_prefix(super::scheduler::CUT_OFF).unwrap_or(id);
     id.strip_prefix("wake-").unwrap_or(id).starts_with(PREFIX)
 }
 
@@ -426,58 +526,83 @@ pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
     resolve_task_trust(task) <= trust || !is_of_one(&task.id)
 }
 
-/// Whether `task` stays with the machine it was made on: a watch, whose job runs there, a
-/// handed-off job, which only that machine tells the asker of, or what such a job goes on by.
+/// Whether `task` stays with the machine it was made on: what `keeps_record` names, or what a
+/// handed-off job goes on by.
 pub(crate) fn stays(arc: &ArcStore, task: &ScheduledTask) -> ouro_arc::Result<bool> {
     Ok(keeps_record(arc, &task.id) || owner(arc, task)?.is_some())
 }
 
-/// Whether task `id` is a watch or a handed-off job of this machine's.
+/// Whether task `id` is one that only this machine can see through: a watch, whose job runs here, a
+/// handed-off job, which only this machine tells the asker of, or the review of a request for
+/// Family, which only this machine has.
 pub(crate) fn keeps_record(arc: &ArcStore, id: &str) -> bool {
-    monitors::of(arc, id).is_some() || of(arc, id).is_some()
+    monitors::of(arc, id).is_some() || of(arc, id).is_some() || arc.reviews_family_request(id)
 }
 
-/// `hand_off` from a turn that would give a habit it makes `origin`. The jobs keep it.
-struct HandingOff {
+/// The tools that make a job, from a turn that would give a habit it makes `origin`. A handed-off
+/// job keeps that, and every job keeps `friend`, who asked for it, by id.
+struct Asked {
     origin: HabitOrigin,
+    friend: Option<String>,
     store: Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 }
 
-/// `tools`, with a job handed off through them keeping `origin`.
+/// `tools`, with the jobs made through them keeping who asked.
 pub(crate) fn asked_by(
     origin: Option<HabitOrigin>,
+    friend: Option<String>,
     store: &Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 ) -> Arc<dyn ToolExecutor> {
     let Some(origin) = origin else {
         return tools;
     };
-    let handing = HandingOff {
+    let asked = Asked {
         origin,
+        friend,
         store: Arc::clone(store),
         tools: Arc::clone(&tools),
     };
-    Arc::new(CompositeTools::new(vec![Arc::new(handing), tools]))
+    Arc::new(CompositeTools::new(vec![Arc::new(asked), tools]))
 }
 
-impl ToolExecutor for HandingOff {
+impl ToolExecutor for Asked {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let mut tools = self.tools.descriptors();
-        tools.retain(|d| d.name == "hand_off");
+        tools.retain(|d| matches!(&*d.name, "hand_off" | "schedule_task" | "shell"));
         tools
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
-        let done = self.tools.execute(call, ctx);
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        let done = self.tools.execute_cancellable(call, ctx, cancel);
+        // A command that isn't watched makes no job, whatever it prints.
+        if call.name == "shell" && call.input["wake_on"].as_str().is_none_or(str::is_empty) {
+            return done;
+        }
         let made: Value = serde_json::from_str(&done.content).unwrap_or_default();
-        let ids = made["handed_off"].as_array().into_iter().flatten();
-        for id in ids.filter_map(Value::as_str) {
+        let handed_off = made["handed_off"].as_array().into_iter().flatten();
+        for id in handed_off.clone().filter_map(Value::as_str) {
             // The job runs without it too: only who asked would be missing from its habits.
             let _ = update(&self.store, id, |job, _| {
                 job.origin = Some(self.origin.clone());
                 Ok(())
             });
+        }
+        if let Some(friend) = &self.friend {
+            for id in handed_off.chain([&made["task"]["id"], &made["watch_id"]]) {
+                // Without it a group can't answer for the job, and `approvals` still can.
+                let _ = id.as_str().map(|id| self.store.task_asked_by(id, friend));
+            }
         }
         done
     }
@@ -1475,17 +1600,23 @@ fn wake(
     Ok(())
 }
 
-/// Reminder `wake_id` won't run again and told nobody, which the board then shows.
-/// Kept before the reminder is settled, so a restart between the two loses nothing. A reminder of
-/// anything but a job of this machine's is left as it is.
+/// Reminder `wake_id`, or what tells that it was cut off, won't run again and told nobody, which the
+/// board then shows. Kept before it is settled, so a restart between the two loses nothing. A
+/// reminder of anything but a handed-off job is left as it is.
 pub(crate) fn wake_lost(arc: &ArcStore, wake_id: &str, now_ms: u64) -> Result<(), String> {
+    // What tells of a reminder that was cut off has its id, and when that was.
+    let wake_id = wake_id
+        .strip_prefix(super::scheduler::CUT_OFF)
+        .and_then(|rest| rest.rsplit_once('-'))
+        .map_or(wake_id, |(wake, _)| wake);
     let Some((id, _)) = wake_id
         .strip_prefix("wake-")
         .and_then(|rest| rest.rsplit_once('-'))
     else {
         return Ok(());
     };
-    if of(arc, id).is_none() {
+    let job = arc.get_record(KIND_HAND_OFFS, id);
+    if job.map_err(|e| e.to_string())?.is_none() {
         return Ok(());
     }
     update(arc, id, |job, _| {
@@ -1829,5 +1960,22 @@ mod turn_tests {
         assert_eq!(scan.fired, ["wake-job-1"]);
         let wake = arc.get_scheduled_task("wake-job-1").unwrap().unwrap();
         assert!(wake.body.prompt.contains("Which one?"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_of_one;
+
+    #[test]
+    fn what_tells_of_a_jobs_lost_wake_is_as_private_as_the_job() {
+        for id in [
+            "handoff-1",
+            "wake-handoff-1-1",
+            "cut-off-wake-handoff-1-1-5",
+        ] {
+            assert!(is_of_one(id), "{id}");
+        }
+        assert!(!is_of_one("cut-off-rem-1-5"));
     }
 }

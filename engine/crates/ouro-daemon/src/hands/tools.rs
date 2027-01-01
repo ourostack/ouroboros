@@ -192,6 +192,13 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
 
 const ALREADY_HANDED: &str = "already handed over by this same call; don't resend it";
 
+/// Why a job's message to a chat went nowhere.
+fn nobody_to_tell(sense: &str, conversation_id: &str) -> String {
+    format!(
+        "nothing was sent: nobody you know has written in {conversation_id} on {sense}, and it isn't named after anyone in your friends. Give what you have to the chat that asked for this job, or use a chat where the person has written"
+    )
+}
+
 /// What `send_message` says of a message the turn running in that chat was given to say.
 fn handed_over(sense: &str, conversation_id: &str, note: &str) -> String {
     json!({
@@ -724,7 +731,7 @@ impl DaemonTools {
             } else if running {
                 "before its running turn's next step, after the calls it has already decided on (`urgent` puts a note ahead of those); nobody in the chat sees it"
             } else {
-                "when it next runs; nobody in the chat sees it"
+                "when it next runs. This started no turn and sent nothing: nobody in the chat sees it, and this note won't wake it. If a person should get something now, send it to them yourself with `send_message`"
             },
             "check": match listed {
                 Ok(()) => "peek_session shows steer_pending until read, then steer_delivered; steer_undelivered means a refused turn never read it".into(),
@@ -1104,11 +1111,10 @@ impl DaemonTools {
                 .filter(|n| *n > 0)
                 .ok_or_else(|| format!("`limit` must be a whole number above 0, not {n}"))?,
         };
-        if let Some(session) = session.as_deref().filter(|s| s.starts_with("imessage:"))
+        if let Some(session) = session.as_deref()
             && let Some(host) = self.host()
         {
-            host.check_imessage_sends(session)
-                .map_err(|e| e.to_string())?;
+            host.check_sends(session).map_err(|e| e.to_string())?;
         }
         let mut moments = store
             .timeline(&Span {
@@ -1235,6 +1241,17 @@ impl DaemonTools {
                 out["chat"] = json!(chat);
             }
         }
+        if session.is_none() {
+            let others = running.iter().filter(|t| t.session_id != ctx.session_id);
+            let others = others.map(|t| {
+                json!({
+                    "session": t.session_id,
+                    "chat": labels.session(&t.session_id).name,
+                    "for_s": now.saturating_sub(t.started_ms) / 1000,
+                })
+            });
+            out["running"] = others.collect();
+        }
         if let Some(session) = session.as_ref().filter(|_| out_of_date.is_none()) {
             out["running"] = running
                 .iter()
@@ -1357,14 +1374,16 @@ impl DaemonTools {
             && sense != receipts::PEERS
             && crate::heart::hand_off::of_job(host.store(), &ctx.session_id)
             && unsent().map_err(|e| e.to_string())?
-            && let Some(mut asked) = crate::heart::hand_off::asked_in(
+        {
+            let asked = crate::heart::hand_off::asked_in(
                 host.store(),
                 &ctx.session_id,
                 sense,
                 conversation_id,
-            )
-            .or_else(|| host.person_in(sense, conversation_id))
-        {
+            );
+            let mut asked = asked
+                .or_else(|| host.person_in(sense, conversation_id))
+                .ok_or_else(|| nobody_to_tell(sense, conversation_id))?;
             if let Some(id) = to.in_reply_to {
                 asked.transport_meta["reply_to"] = json!({"message_id": id});
             }
@@ -2501,7 +2520,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
+                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. An unconfirmed send may have arrived: check before resending. `peek_session` rechecks iMessage and A2A; never resend an unconfirmed iMessage. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
                 json!({
                     "type": "object",
                     "required": [AS_SAID, "sense", "conversation_id"],
@@ -2606,11 +2625,11 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "peek_session",
-                "Read a session newest first; shows a running turn. `on` is the machine; `also_on` others. `kind`: `sent` is yours, `by` which session; `handed` is yours for its turn to say; `unconfirmed` may have arrived. Name the chat to recheck unconfirmed iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received` came in, `by` whom; `rested`: why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` have no max; `older` pages on. Pass on verbatim: pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read a session newest first; shows running turns. `on`, `also_on`: machines. `kind`: `sent` is yours (`by`: session); `handed` is yours for its turn to say; `unconfirmed` may have arrived. Name a chat to check iMessage/A2A sends up to 10m old without resending; A2A reads saved peer acks, absent stays unconfirmed. `not_sent` reached nobody; `received` is inbound (`by`: sender); `rested`: why silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit`: unbounded; `older` pages back. Verbatim: `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "session": {"type": "string", "description": "The session, by its name or its id on the now board. A name several share means the one newest on your board; the result lists the rest in `same_name`. Leave it out to read every session together."},
+                        "session": {"type": "string", "description": "The session, by its name or its id on the now board. A name several share means the one newest on your board; the result lists the rest in `same_name`. Leave it out to read every session together, with each other turn in flight under `running`."},
                         "since": {"type": "string", "description": "From here on: a time (`2026-12-22T00:13:00Z`) or a message id. From the beginning by default."},
                         "until": {"type": "string", "description": "Before here: a time or a message id. Now by default."},
                         "limit": {"type": "integer", "minimum": 1, "description": "How many; 20 by default."},
@@ -3454,6 +3473,7 @@ pub fn build_base_tools_with_credentials(
     .with_reader(spec.reader);
     let skill_tools = SkillTools::new(spec.skills);
     let cards = cards_of(Arc::clone(&spec.store), spec.bundle_root.to_path_buf());
+    let wakes = crate::heart::hand_off::wakes_of(Arc::clone(&spec.store));
     let store = Arc::clone(&spec.store);
     let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
     let fs = FsTools::new(place.clone());
@@ -3467,7 +3487,8 @@ pub fn build_base_tools_with_credentials(
     .with_overflow_dir(overflow_dir)
     .with_redactor(Arc::clone(&spec.redactor))
     .with_clock(Arc::clone(&spec.clock))
-    .with_cards(cards);
+    .with_cards(cards)
+    .with_wakes(wakes);
     let web = WebTools::new().with_agent_name(&agent_name);
     let mut web_search = WebSearchTools::new()
         .with_agent_name(&agent_name)
@@ -3668,9 +3689,7 @@ fn run_child(
             ..TurnObserver::default()
         },
     );
-    // A sub-agent can't wait for an approval: only a finished one has dealt with its jobs.
-    let finished = matches!(result, Ok(TurnOutcome::Completed { .. }));
-    own_jobs.end(&history, finished);
+    own_jobs.end(&history);
     let evidence_refs = successful_tool_ids(&history);
     let (status, summary, usage) = match result {
         Ok(TurnOutcome::Completed { text, usage, .. }) => (SubagentStatus::Completed, text, usage),
@@ -3775,6 +3794,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         cfg.token_budget = spec.max_tokens;
         cfg.deadline_ms = spec.timeout_ms.map(|ms| now.saturating_add(ms));
 
+        let (message, session) = (cfg.message.clone(), cfg.session_id.clone());
         let rt = Arc::clone(&self.rt);
         let children = Arc::clone(&self.children);
         let child_id = id.clone();
@@ -3800,6 +3820,11 @@ impl SubagentSpawner for DaemonSubagentSpawner {
                     let why = format!("the sub-agent hit a bug and stopped: {said}");
                     ended(SubagentStatus::Interrupted, why)
                 });
+                if let Some(message) = message
+                    && result.status != SubagentStatus::Completed
+                {
+                    message.lost(&session);
+                }
                 let finished_at = rt.clock.now_ms();
                 rt.telemetry.emit(
                     TelemetryEvent::new("subagents", "subagent_finished", Level::Info, finished_at)

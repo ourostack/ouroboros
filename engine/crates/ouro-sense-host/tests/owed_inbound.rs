@@ -1427,6 +1427,29 @@ fn a_try_left_unfinished_while_the_sense_stays_connected_is_taken_up_again() {
     stop(d, client);
 }
 
+/// Starts that didn't count against a turn say nothing about the later turn that answers its message.
+#[test]
+fn a_new_try_at_a_message_starts_with_its_own_count() {
+    let (runner, _) = stuck_until(&Arc::default(), "never");
+    let d = start(None, "v1", runner, T15);
+    let (client, _rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    let store = &d.rig.store;
+    let first = "chat:chat-dm:e1";
+    assert_eq!(store.turn_attempt(first).unwrap().unwrap().attempts, 1);
+    store.note_turn_step(first).unwrap();
+    let key = format!("owed:v1:{first}");
+    let tried = (0..HOUR / MINUTE)
+        .find_map(|_| {
+            later(&d, MINUTE);
+            store.turn_attempt(&key).unwrap()
+        })
+        .expect("tried again");
+    assert!(tried.attempts > 0);
+    assert_eq!(tried.fruitless, tried.attempts);
+    stop(d, client);
+}
+
 /// A try waits out an outage while a second message fails for good. Each gets its own answer, once.
 #[test]
 fn a_waiting_try_answers_its_own_message_and_not_one_that_failed_since() {

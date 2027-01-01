@@ -36,7 +36,7 @@ OTHER_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_6
 # What starts a release when it changes: `on.push.paths` in rust-v2-release.yml. A test compares the two.
 MADE_OF = (
     "engine/Cargo.toml", "engine/Cargo.lock", "engine/rust-toolchain.toml", "engine/build-commit.rs", "engine/crates", "engine/senses",
-    "engine/.cargo", ".cargo", "engine/Dockerfile.v2", "engine/.dockerignore", "engine/tools/package-release.py", "engine/tools/release_mac.py",
+    "engine/.cargo", ".cargo", "engine/Dockerfile.v2", "engine/.dockerignore", "engine/tools/package-release.py", "engine/tools/test_release_binaries.py", "engine/tools/release_mac.py",
     "engine/tools/release_ahead.py", "engine/tools/release_ahead_macos.sh", "engine/tools/Register-OuroStartup.ps1", "engine/tools/lived-in",
     ".github/workflows/rust-v2-release.yml", ".github/workflows/rust-v2-release-macos.yml",
 )
@@ -44,7 +44,7 @@ MADE_OF = (
 RECENT = numbers.RECENT
 # How a Mac builds and checks a release. A Mac keeps the copies it began with, so what it makes counts only for a commit that has
 # the same ones: a check that a commit adds is a check its own release has to pass.
-HOW = ("engine/tools/release_ahead.py", "engine/tools/release_ahead_macos.sh", f".github/workflows/{MACS}")
+HOW = ("engine/tools/release_ahead.py", "engine/tools/release_ahead_macos.sh", "engine/tools/package-release.py", f".github/workflows/{MACS}")
 LOOK = 30  # seconds between looks at a build that's still going
 # Minutes a landed commit waits for its build ahead to end. One took 13 to 20 on 31 December 2026 (Slugger). A build that takes
 # longer is stuck, and the release is built after the merge, which only then asks for its Mac.
@@ -255,6 +255,8 @@ def make_room(commit, user, number):
         sudo("dscl", ".", "-create", f"/Users/{user}", key, value)
     sudo("mkdir", "-p", f"{home}/tmp")
     for what in ".rustup", ".cargo":
+        # A new Mac has no ~/.cargo until main's cache brings one, and GitHub may have thrown that cache away.
+        os.makedirs(os.path.expanduser(f"~/{what}"), exist_ok=True)
         sudo("cp", "-cRp", os.path.expanduser(f"~/{what}"), f"{home}/{what}")
     sudo("cp", "-cRp", os.getcwd(), f"{home}/ouroboros")
     sudo("rm", "-rf", f"{home}/ouroboros/engine/target")
@@ -345,6 +347,10 @@ def round_(target, folder, idle, tried):
             print(f"::group::{commit}, {version}", flush=True)
             passed = build(commit, target, version, folder, len(tried))
             said = ("cancelled", "The build left the queue") if passed is None else ("success", "Built") if passed else said
+        except Exception as error:
+            # This run goes on for hours, and its log can't be read before it ends.
+            said = ("neutral", "The Mac couldn't start on it, so this one is built after it lands", f"{type(error).__name__}: {error}"[:2000])
+            raise
         finally:
             print(f"::endgroup::\n{commit[:9]}: {said[1]}", flush=True)
             queue.post(commit, check_name(target), "completed", *said, job=job, check=check)

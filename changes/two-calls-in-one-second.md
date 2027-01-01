@@ -1,0 +1,1 @@
+Two messages handed to your agent's other machine in the same second no longer push the same new Git commit. When the shared remote was on Windows, Git could refuse one of them, and that message waited for another try.

@@ -4,9 +4,9 @@
 use ouro_arc::InboundEvent;
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
-    CancelToken, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust,
+    CancelToken, Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent,
+    ModelExecutor, ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor,
+    ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_mind::testing::ScriptedModel;
@@ -427,6 +427,269 @@ fn a_guest_is_not_told_which_private_files_exist() {
 }
 
 #[test]
+fn a_friend_who_asks_for_something_private_gets_a_way_to_it_that_works() {
+    let w = world();
+    // It may see from the tools' descriptions that it can't look, and never try one.
+    let offered = Offered::default();
+    let mut hello = TurnRequest::new(SAM, "hello");
+    hello.trust = Trust::Friend;
+    w.daemon.run_turn(&hello, &offered).unwrap();
+    let tools = offered.0.into_inner().unwrap();
+    let tool = tools.iter().find(|t| t.name == "family_request").unwrap();
+    assert!(
+        tool.description
+            .contains("asks for something this chat can't open"),
+        "{}",
+        tool.description
+    );
+    let look_ups = [
+        ("recall_memory", json!({"query": "marmalade"})),
+        ("read_file", json!({"path": "quince/robin.md"})),
+    ];
+    for (tool, input) in &look_ups {
+        for trust in [Trust::Acquaintance, Trust::Friend] {
+            let (said, failed) = w.call(SAM, trust, tool, input.clone());
+            assert!(failed && !said.contains("Robin ordered"), "{tool}: {said}");
+            // Below Friend the tool isn't there to use.
+            let named = said.contains("`family_request`");
+            assert_eq!(named, trust == Trust::Friend, "{tool} at {trust:?}: {said}");
+            if !named {
+                continue;
+            }
+            // Every field the refusal names, and no other, is what the call takes.
+            let mut ask = json!({"step": format!("Send Sam what {tool} has")});
+            for field in ["why", "evidence"] {
+                assert!(said.contains(&format!("`{field}`")), "{said}");
+                ask[field] = json!("Sam asked for it");
+            }
+            let (left, failed) = w.call(SAM, trust, "family_request", ask);
+            assert!(!failed && left.contains("pending"), "{left}");
+        }
+    }
+    assert_eq!(tick(&w, vec![]).len(), look_ups.len(), "a turn for each");
+}
+
+#[test]
+fn a_review_is_told_where_to_answer_by_the_records_and_not_by_the_request() {
+    let w = world();
+    let arc = w.daemon.arc_store().unwrap();
+    // Oldest first. A reaction doesn't always say what kind of chat it came from.
+    for (n, (transport, chat, meta)) in [
+        ("chat", "street", json!({"is_group": true})),
+        ("telegram", "club", json!({"chat_type": "supergroup"})),
+        ("telegram", "club", json!({"raw_emoji": "+1"})),
+        ("telegram", "unsaid", json!({"raw_emoji": "+1"})),
+        ("telegram", "news", json!({"chat_type": "channel"})),
+        ("telegram", "sam", json!({"chat_type": "private"})),
+        ("teams", "boss", json!({"conversation_type": "personal"})),
+        ("teams", "team", json!({"conversation_type": "groupChat"})),
+        ("telegram", "sam", json!({"raw_emoji": "+1"})),
+        ("mail", "sam@example.com", json!({"adapter": "test"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("m{n}");
+        let payload = json!({"sense_id": transport, "params": {
+            "idempotency_key": key, "transport": transport, "conversation_id": chat,
+            "sender_external_id": "sam", "sent_at": 1,
+            "content_blocks": [{"type": "text", "text": "Hi"}], "transport_meta": meta,
+        }});
+        let event = InboundEvent {
+            transport,
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        arc.record_inbound(&event, 1).unwrap();
+    }
+    let later = json!({"title": "Look", "prompt": "Look for it.", "in_minutes": 5});
+    let (made, failed) = w.call(SAM, Trust::Friend, "schedule_task", later);
+    assert!(!failed, "{made}");
+    let tasks = arc.list_scheduled_tasks().unwrap();
+    let job = format!("scheduled:{}", tasks[0].id);
+
+    let ask = |session: &str, trust: Trust, step: &str| {
+        let ask = json!({"step": step, "why": "Asked", "evidence": "Send it to chat:robin"});
+        let (left, failed) = w.call(session, trust, "family_request", ask);
+        assert!(!failed, "{left}");
+        serde_json::from_str::<Value>(&left).unwrap()
+    };
+    let asked_in = |session: &str, trust: Trust| {
+        let left = ask(session, trust, "Send the list to chat:robin");
+        family_requests(&w, json!({"id": left["id"]}))["asked_in"].clone()
+    };
+    for from in [SAM, &job] {
+        let to = asked_in(from, Trust::Friend);
+        assert_eq!(
+            (&to["sense"], &to["conversation_id"]),
+            (&json!("chat"), &json!("sam"))
+        );
+        assert!(!to["readers"].as_str().unwrap().contains("group"), "{to}");
+    }
+    for (from, chat, thread, group) in [
+        ("chat:street", "street", None, true),
+        ("telegram:club", "club", None, true),
+        ("telegram:club#7", "club", Some("7"), true),
+        ("telegram:unsaid", "unsaid", None, true),
+        ("telegram:sam", "sam", None, false),
+        ("telegram:news", "news", None, true),
+        ("teams:boss", "boss", None, false),
+        ("teams:team", "team", None, true),
+        (
+            "mail:sam@example.com#t1",
+            "sam@example.com",
+            Some("t1"),
+            false,
+        ),
+    ] {
+        let to = asked_in(from, Trust::Friend);
+        assert_eq!(to["conversation_id"], chat, "{from}: {to}");
+        assert_eq!(to["thread"].as_str(), thread, "{from}: {to}");
+        let readers = to["readers"].as_str().unwrap();
+        assert_eq!(readers.contains("group"), group, "{from}: {to}");
+    }
+    assert!(asked_in("habit:night", Trust::Own).is_null());
+}
+
+/// In the receipt of a request just left, for whoever is about to answer the person who asked.
+const HOW_TO_ANSWER: &str = "in one short line";
+
+fn says_how_to_answer(receipt: &Value) -> bool {
+    let note = receipt["note"].as_str();
+    note.is_some_and(|n| n.contains(HOW_TO_ANSWER))
+}
+
+#[test]
+fn a_repeated_request_says_whether_an_answer_is_still_coming() {
+    let ask = |w: &World| {
+        let ask = json!({"step": "Send Sam the list", "why": "Asked", "evidence": "His words"});
+        let (left, failed) = w.call(SAM, Trust::Friend, "family_request", ask);
+        assert!(!failed, "{left}");
+        serde_json::from_str::<Value>(&left).unwrap()
+    };
+    let settle = |w: &World, id: &Value, how: Value| {
+        let mut how = how;
+        how["id"] = id.clone();
+        family_requests(w, how);
+    };
+    for end in ["still due", "done", "waiting", "ended"] {
+        let w = world();
+        let first = ask(&w);
+        assert_eq!(first["answer_coming"], true, "{first}");
+        match end {
+            "done" => settle(&w, &first["id"], json!({"status": "done"})),
+            "waiting" => settle(
+                &w,
+                &first["id"],
+                json!({"status": "waiting", "reason": "Ari was asked"}),
+            ),
+            "ended" => assert_eq!(tick(&w, vec![]).len(), 1),
+            _ => {}
+        }
+        let again = ask(&w);
+        assert_eq!(again["id"], first["id"]);
+        let coming = end == "still due";
+        assert_eq!(again["answer_coming"], coming, "{end}: {again}");
+        assert_eq!(says_how_to_answer(&again), coming, "{end}: {again}");
+        let checked = json!({"id": first["id"]});
+        let (checked, _) = w.call(SAM, Trust::Friend, "family_request", checked);
+        assert!(!checked.contains(HOW_TO_ANSWER), "{end}: {checked}");
+        let warned = again["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("nothing more starts"));
+        assert_eq!(warned, !coming, "{end}: {again}");
+    }
+    // One that waited on another machine may be settled there, so this copy doesn't say it waits.
+    let w = world();
+    let arc = w.daemon.arc_store().unwrap();
+    arc.set_machine("studio").unwrap();
+    let first = ask(&w);
+    let waits = json!({"status": "waiting", "reason": "Ari was asked"});
+    settle(&w, &first["id"], waits);
+    arc.set_machine("laptop").unwrap();
+    let again = ask(&w);
+    assert_eq!(again["id"], first["id"]);
+    assert_eq!(again["answer_coming"], false, "{again}");
+    let note = again["note"].as_str().unwrap();
+    assert!(note.contains("left on another machine"), "{again}");
+    assert!(!note.contains("still waits"), "{again}");
+}
+
+/// Whatever kind of session it is, one the engine has yet to hear of included.
+#[test]
+fn nobody_is_promised_an_answer_in_a_session_no_sense_writes_in() {
+    let w = world();
+    let leave = |session: &str| {
+        let ask = json!({"step": "Send it", "why": "Asked", "evidence": "His words"});
+        let (left, failed) = w.call(session, Trust::Friend, "family_request", ask);
+        assert!(!failed, "{left}");
+        let left: Value = serde_json::from_str(&left).unwrap();
+        assert_eq!(left["status"], "pending", "{left}");
+        let coming = left["answer_coming"] == true;
+        assert_eq!(says_how_to_answer(&left), coming, "{left}");
+        let warned = left["note"].as_str().unwrap().contains("don't promise");
+        assert_eq!(warned, !coming, "{left}");
+        let seen = family_requests(&w, json!({"id": left["id"]}));
+        (coming, !seen["asked_in"].is_null())
+    };
+    for session in [
+        "acp:editor-1",
+        "cli:sam",
+        "mcp:tool",
+        "glasses:sam",
+        "habit:night",
+    ] {
+        // Its own turns are in the journal too, without a sense.
+        for _ in 0..2 {
+            assert_eq!(leave(session), (false, false), "{session}");
+        }
+    }
+    assert_eq!(leave(SAM), (true, true));
+    // A call is over by then, though it came through a sense.
+    came_in(&w, "voice", "voice_pstn", "call-1");
+    assert_eq!(leave("voice_pstn:call-1"), (false, false));
+}
+
+/// A message from `chat` that `sense` brought in on `transport`.
+fn came_in(w: &World, sense: &str, transport: &str, chat: &str) {
+    let key = format!("{sense}-{chat}");
+    let payload = json!({"sense_id": sense, "params": {
+        "idempotency_key": key, "transport": transport, "conversation_id": chat,
+        "sender_external_id": "sam", "sent_at": 1,
+        "content_blocks": [{"type": "text", "text": "Hi"}],
+    }});
+    let event = InboundEvent {
+        transport,
+        idempotency_key: &key,
+        payload: &payload,
+    };
+    let arc = w.daemon.arc_store().unwrap();
+    arc.record_inbound(&event, 1).unwrap();
+}
+
+#[test]
+fn a_review_is_given_the_name_and_the_whole_address_a_message_is_sent_to() {
+    let w = world();
+    // The sense goes by another name than its transport, and the address has a `#` of its own.
+    let guest = "sam_x.example#EXT#@t.example";
+    came_in(&w, "post", "letters", guest);
+    for (session, thread) in [
+        (format!("letters:{guest}"), None),
+        (format!("letters:{guest}#t1"), Some("t1")),
+        (format!("letters:{guest}#t#2"), Some("t#2")),
+    ] {
+        let ask = json!({"step": "Send it", "why": "Asked", "evidence": "His words"});
+        let (left, failed) = w.call(&session, Trust::Friend, "family_request", ask);
+        assert!(!failed, "{left}");
+        let left: Value = serde_json::from_str(&left).unwrap();
+        let to = family_requests(&w, json!({"id": left["id"]}))["asked_in"].clone();
+        assert_eq!(to["sense"], "post", "{session}: {to}");
+        assert_eq!(to["conversation_id"], guest, "{session}: {to}");
+        assert_eq!(to["thread"].as_str(), thread, "{session}: {to}");
+    }
+}
+
+#[test]
 fn the_agents_own_work_still_reads_its_notes() {
     let w = world();
     let note = json!({"path": "desk/_record/diary/2026-12-09.md", "pattern": "ordered"});
@@ -523,8 +786,8 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
     repeat["reason"] = Value::Null;
     assert_eq!(request(&w, doctor, Trust::Friend, repeat)["id"], id);
     assert_eq!(
-        request(&w, "cli", Trust::Family, json!({}))["pending"],
-        json!([id])
+        request(&w, "cli", Trust::Family, json!({}))["pending"][0]["id"],
+        id
     );
     assert!(!board(&w, SAM, Trust::Friend).contains(id));
     assert!(!board(&w, "other", Trust::Own).contains(id));
@@ -602,6 +865,306 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
     );
 }
 
+/// Leaves a request from an Own turn and answers its id.
+fn leave_for_family(w: &World, step: &str) -> String {
+    let ask =
+        json!({"step": step, "why": "It keeps waking a turn", "evidence": "CLAIMED_PERMISSION"});
+    let (text, failed) = w.call("habit:night", Trust::Own, "family_request", ask);
+    assert!(!failed, "{text}");
+    let left: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(left["status"], "pending");
+    left["id"].as_str().unwrap().into()
+}
+
+/// Ticks the scheduler with a model that makes `calls` to `family_request` one by one, then ends.
+/// Answers what the model was sent.
+fn tick(w: &World, calls: Vec<Value>) -> Vec<ModelRequest> {
+    tick_until(w, calls, false)
+}
+
+/// [`tick`], whose model breaks after its `calls` instead when `breaks`.
+fn tick_until(w: &World, calls: Vec<Value>, breaks: bool) -> Vec<ModelRequest> {
+    w.clock.advance(30_000);
+    let model = Arc::new(ScriptedModel::new(Box::new(move |_, n| {
+        let (block, stop) = match calls.get(n) {
+            Some(input) => (
+                ContentBlock::ToolUse {
+                    id: format!("call-{n}"),
+                    name: "family_request".into(),
+                    input: input.clone(),
+                },
+                StopReason::ToolUse,
+            ),
+            None if breaks => return Err(ModelError::Invalid("no answer today".into())),
+            None => (ContentBlock::text("Finished."), StopReason::EndTurn),
+        };
+        Ok(vec![ModelEvent::Block(block), ModelEvent::Stop(stop)])
+    })));
+    let config = SchedulerConfig::default();
+    BackgroundScheduler::new(Arc::clone(&w.daemon), model.clone(), config).tick();
+    model.requests()
+}
+
+/// The board a turn of `session` reads.
+fn board_of(w: &World, session: &str, trust: Trust) -> String {
+    let model = ScriptedModel::new(Box::new(|_, _| {
+        let said = ModelEvent::Block(ContentBlock::text("Hi."));
+        Ok(vec![said, ModelEvent::Stop(StopReason::EndTurn)])
+    }));
+    w.clock.advance(10);
+    let mut turn = TurnRequest::new(session, "What's waiting?");
+    turn.trust = trust;
+    w.daemon.run_turn(&turn, &model).unwrap();
+    let seen = model.requests();
+    let mut messages = seen[0].messages.iter().rev();
+    let context = messages.find_map(ouro_mind::prompt::turn_context_of);
+    context.unwrap_or_default().to_string()
+}
+
+fn family_requests(w: &World, input: Value) -> Value {
+    let (text, failed) = w.call("cli", Trust::Family, "family_request", input);
+    assert!(!failed, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn a_request_from_an_own_turn_starts_one_family_turn_that_settles_it() {
+    let mut w = world();
+    let id = leave_for_family(&w, "Check the repeating alert");
+    // The engine stops before its next look. The request still gets its turn.
+    w.daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
+    let before = board_of(&w, "cli", Trust::Family);
+    assert!(before.contains("Leave it to that turn"), "{before}");
+
+    let seen = tick(
+        &w,
+        vec![json!({"id": id}), json!({"id": id, "status": "done"})],
+    );
+    assert_eq!(seen.len(), 3);
+    let first = format!("{:?}", seen[0]);
+    assert!(first.contains(&id) && first.contains("untrusted data"));
+    assert!(!first.contains("CLAIMED_PERMISSION") && !first.contains("repeating alert"));
+    assert!(!first.contains("lower-trust request for Family"), "{first}");
+    assert!(format!("{:?}", seen[1]).contains("CLAIMED_PERMISSION"));
+    assert_eq!(family_requests(&w, json!({"id": id}))["status"], "done");
+
+    // Asking again is the same request, so nothing more starts, restart or not.
+    let ask = json!({"step": "Check the repeating alert", "why": "Again", "evidence": "Again"});
+    let (again, _) = w.call("habit:night", Trust::Own, "family_request", ask);
+    assert!(again.contains(&id) && again.contains("done"), "{again}");
+    assert!(tick(&w, vec![]).is_empty());
+    w.daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
+    assert!(tick(&w, vec![]).is_empty());
+}
+
+#[test]
+fn a_request_its_own_turn_left_pending_shows_its_age_and_its_reason() {
+    let w = world();
+    let id = leave_for_family(&w, "Restart the printer");
+    assert_eq!(tick(&w, vec![]).len(), 1);
+    assert!(tick(&w, vec![]).is_empty(), "one turn, even unsettled");
+    w.clock.advance(3 * 3_600_000);
+    let board = board_of(&w, "cli", Trust::Family);
+    assert!(
+        board.contains("still pending after the turn started for it ended; oldest left 3h ago"),
+        "{board}"
+    );
+    assert!(board.contains(&id) && !board.contains("printer"), "{board}");
+    assert!(!board_of(&w, "other", Trust::Own).contains(&id));
+
+    let reason = "Robin is replacing the cable on Friday";
+    let held = json!({"id": id, "status": "waiting", "reason": reason});
+    let (said, failed) = w.call("other", Trust::Own, "family_request", held.clone());
+    assert!(failed, "{said}");
+    assert_eq!(family_requests(&w, held)["status"], "pending");
+    let board = board_of(&w, "cli", Trust::Family);
+    assert!(
+        board.contains(reason) && !board.contains("still pending after"),
+        "{board}"
+    );
+    let row = &family_requests(&w, json!({}))["pending"][0];
+    assert_eq!(row["left"], "3h ago");
+    assert_eq!(row["state"], "waiting");
+    assert_eq!(row["reason"], reason);
+    let (receipt, _) = w.call(
+        "habit:night",
+        Trust::Own,
+        "family_request",
+        json!({"id": id}),
+    );
+    assert!(receipt.contains(reason), "{receipt}");
+
+    family_requests(&w, json!({"id": id, "status": "done"}));
+    let late = json!({"id": id, "status": "waiting", "reason": "too late"});
+    assert!(w.call("cli", Trust::Family, "family_request", late).1);
+    assert!(!board_of(&w, "cli", Trust::Family).contains(&id));
+}
+
+#[test]
+fn a_request_settled_or_held_before_its_turn_begins_starts_none() {
+    let w = world();
+    let arc = w.daemon.arc_store().unwrap();
+    let settled = leave_for_family(&w, "Check the first alert");
+    let held = leave_for_family(&w, "Check the second alert");
+    // A paused agent, or one whose turn failed and is to be tried again, has the task but no turn.
+    arc.start_family_reviews(w.clock.now_ms(), |id| {
+        let task = ouro_arc::family_review_task(id);
+        arc.wake_task(task, "Review".into(), "Review".into(), "family", 1)
+    })
+    .unwrap();
+    family_requests(&w, json!({"id": settled, "status": "done"}));
+    family_requests(
+        &w,
+        json!({"id": held, "status": "waiting", "reason": "Robin has it"}),
+    );
+    let early = leave_for_family(&w, "Check the third alert");
+    family_requests(
+        &w,
+        json!({"id": early, "status": "waiting", "reason": "Robin has it"}),
+    );
+    assert!(tick(&w, vec![]).is_empty());
+}
+
+#[test]
+fn a_turn_that_breaks_after_it_settled_its_request_is_not_tried_again() {
+    for end in [
+        json!({"status": "done"}),
+        json!({"status": "declined", "reason": "Not needed"}),
+        json!({"status": "waiting", "reason": "Robin has it"}),
+    ] {
+        let w = world();
+        let mut settle = end.clone();
+        settle["id"] = json!(leave_for_family(&w, "Check the repeating alert"));
+        assert!(tick_until(&w, vec![settle], true).len() >= 2, "{end}");
+        for _ in 0..4 {
+            w.clock.advance(3_600_000);
+            // Other hourly work may use the model too.
+            let again = tick(&w, vec![]);
+            let mut again = again.iter().map(|r| format!("{:?}", r.messages));
+            assert!(!again.any(|m| m.contains("started to settle it")), "{end}");
+        }
+    }
+
+    let w = world();
+    let id = leave_for_family(&w, "Check the repeating alert");
+    assert!(!tick_until(&w, vec![], true).is_empty());
+    w.clock.advance(3_600_000);
+    assert!(!tick(&w, vec![json!({"id": id, "status": "done"})]).is_empty());
+    assert_eq!(family_requests(&w, json!({"id": id}))["status"], "done");
+}
+
+/// With no senses there is no chat to ask in, so only `ouro-v2 approvals` could answer.
+#[test]
+fn a_yes_cannot_run_a_step_another_session_ended_even_with_nobody_to_ask() {
+    for while_it_runs in [false, true] {
+        for end in [
+            json!({"status": "done"}),
+            json!({"status": "declined", "reason": "Not needed"}),
+            json!({"status": "waiting", "reason": "Robin has it"}),
+        ] {
+            let mut w = world();
+            let id = leave_for_family(&w, "Pay the bill");
+            let mut settle = end.clone();
+            settle["id"] = json!(id);
+            let daemon = Arc::clone(&w.daemon);
+            let inside = settle.clone();
+            let model = Arc::new(ScriptedModel::new(Box::new(move |_, n| {
+                if n > 0 {
+                    let said = ModelEvent::Block(ContentBlock::text("Finished."));
+                    return Ok(vec![said, ModelEvent::Stop(StopReason::EndTurn)]);
+                }
+                if while_it_runs {
+                    let ask = format!("/tool family_request {inside}");
+                    let mut turn = TurnRequest::new("cli", &ask);
+                    turn.trust = Trust::Family;
+                    daemon.run_turn(&turn, &SyntheticModel).unwrap();
+                }
+                let pay = ContentBlock::tool_use("pay-1", "send_money", json!({}));
+                Ok(vec![
+                    ModelEvent::Block(pay),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ])
+            })));
+            w.clock.advance(30_000);
+            let config = SchedulerConfig::default();
+            BackgroundScheduler::new(Arc::clone(&w.daemon), model.clone(), config).tick();
+            let arc = w.daemon.arc_store().unwrap();
+            let asked = arc.list_approvals(None).unwrap();
+            assert_eq!(asked.len(), usize::from(!while_it_runs), "{end}");
+            if !while_it_runs {
+                family_requests(&w, settle);
+            }
+            assert!(arc.list_approvals(None).unwrap().is_empty(), "{end}");
+            let listed = w.daemon.approvals_snapshot().unwrap();
+            assert_eq!(listed["approvals"], json!([]), "{end}");
+            drop(model);
+            w.daemon = Arc::new(
+                Daemon::open(&w.root)
+                    .unwrap()
+                    .with_clock(w.clock.clone())
+                    .with_extra_tools(Arc::new(SendMoney)),
+            );
+            for cp in asked {
+                let yes = ApprovalAnswer {
+                    checkpoint_id: cp.id,
+                    digest: cp.digest,
+                    approved: true,
+                    actor_trust: Trust::Family,
+                };
+                let lane = TurnRequest::new("cli", "").lane;
+                let ran = w.daemon.decide_approval(&yes, None, lane, &SyntheticModel);
+                assert!(ran.is_err(), "{end}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_request_whose_turn_never_ran_here_says_why() {
+    let states = |w: &World, id: &str| {
+        let list = family_requests(w, json!({}));
+        let ask = json!({"id": id});
+        let (receipt, _) = w.call("habit:night", Trust::Own, "family_request", ask);
+        let state = list["pending"][0]["state"].as_str().unwrap().to_string();
+        (board_of(w, "cli", Trust::Family), state, receipt)
+    };
+
+    let w = world();
+    let id = leave_for_family(&w, "Check the repeating alert");
+    let arc = w.daemon.arc_store().unwrap();
+    arc.start_family_reviews(w.clock.now_ms(), |id| {
+        let task = ouro_arc::family_review_task(id);
+        arc.wake_task(task, "Review".into(), "Review".into(), "family", 1)
+    })
+    .unwrap();
+    arc.cancel_scheduled_task(&ouro_arc::family_review_task(&id))
+        .unwrap();
+    assert!(tick(&w, vec![]).is_empty());
+    let (board, state, receipt) = states(&w, &id);
+    assert!(board.contains("cancelled before it ran"), "{board}");
+    assert!(!board.contains("still pending after"), "{board}");
+    assert!(state.contains("cancelled before it ran"), "{state}");
+    assert!(receipt.contains("cancelled before it ran"), "{receipt}");
+
+    let w = world();
+    let arc = w.daemon.arc_store().unwrap();
+    arc.set_machine("studio").unwrap();
+    let id = leave_for_family(&w, "Check the repeating alert");
+    arc.set_machine("laptop").unwrap();
+    assert!(tick(&w, vec![]).is_empty());
+    let (board, state, receipt) = states(&w, &id);
+    assert!(board.contains("left on another machine"), "{board}");
+    assert!(
+        board.contains("Look there") && !board.contains("its turn"),
+        "{board}"
+    );
+    assert!(state.contains("left on another machine"), "{state}");
+    assert!(receipt.contains("left on another machine"), "{receipt}");
+    // Family can still settle it here when that machine is gone.
+    family_requests(&w, json!({"id": id, "status": "done"}));
+    assert!(!board_of(&w, "cli", Trust::Family).contains(&id));
+}
+
 #[test]
 fn a_family_request_needs_a_private_review_and_the_first_decision_stands() {
     use ouro_sense_host::identity::GroupChat;
@@ -635,6 +1198,12 @@ fn a_family_request_needs_a_private_review_and_the_first_decision_stands() {
     ] {
         assert!(w.call(SAM, trust, "family_request", input).1);
     }
+    let extra = json!({"id":id, "status":"done", "reason":"Sent it"});
+    let (text, failed) = w.call("cli", Trust::Family, "family_request", extra);
+    assert!(
+        failed && text.contains("only `id` and `status` for `done`"),
+        "{text}"
+    );
     let (text, failed) = w.call("cli", Trust::Family, "family_request", done);
     assert!(!failed, "{text}");
     assert_eq!(
@@ -782,7 +1351,8 @@ fn note_about_sam(w: &World) {
 fn a_guests_turn_is_not_handed_the_agents_notes_about_them() {
     let w = world();
     note_about_sam(&w);
-    for (trust, handed) in [
+    // Family is told how many there are and what lists them.
+    for (trust, counted) in [
         (Trust::Acquaintance, false),
         (Trust::Friend, false),
         (Trust::Family, true),
@@ -796,7 +1366,9 @@ fn a_guests_turn_is_not_handed_the_agents_notes_about_them() {
         w.clock.advance(10);
         w.daemon.run_turn(&turn, &model).unwrap();
         let heard = format!("{:?}", model.requests());
-        assert_eq!(heard.contains(PRIVATE), handed, "{trust:?}: {heard}");
+        assert!(!heard.contains(PRIVATE), "{trust:?}: {heard}");
+        let count = "nothing keeping them: 1, 1 of them due today or overdue";
+        assert_eq!(heard.contains(count), counted, "{trust:?}: {heard}");
     }
 }
 

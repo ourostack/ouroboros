@@ -142,6 +142,7 @@ pub(crate) fn refusal(command: &str, trust: Trust, bundle: &Path) -> Option<Stri
         }
         _ => "this shell's output is kept in the chat",
     };
+    let agent = ouro_core::ouro_cli::shell_word(agent);
     Some(format!(
         "a vault value goes only through one pipe into the command that uses it, and nothing ran: {why}. Fix: run `ouro vault item get --agent {agent} --item <path> | <command that reads it on stdin>`, with no other operator, `$` or backtick. Put anything longer in a script that reads stdin and pipe to that"
     ))

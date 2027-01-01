@@ -160,7 +160,8 @@ export async function startV2Chat(agent: string, bundleRoot: string, lookup: Our
     message: "handed the chat to ouro-v2",
     meta: { agent, bundleRoot, binary },
   })
-  return await runInTerminal(binary, ["chat", "--bundle", bundleRoot])
+  // The chat draws on its output, and says on the other why it couldn't start.
+  return await runInTerminal(binary, ["chat", "--bundle", bundleRoot], undefined, { agent, errorsOnly: true, chat: true })
 }
 
 /**
@@ -176,14 +177,25 @@ export function v2AuthArgs(provider: string, from: "stdin" | "vault" | "new-in-v
 
 /**
  * The ouro-v2 commands whose answers are about the setup and suggest what to type next. The others print what an agent
- * said, remembers or asks approval for, which must reach the reader as it is.
+ * said, remembers or asks approval for, which must reach the reader as it is, so only their errors are said as `ouro`'s.
  */
 const SUGGESTS = new Set(["auth", "backup", "cancel", "doctor", "models", "restart", "senses"])
 
-/** The agent whose answer should name `ouro` commands, or undefined when it is passed on untouched. */
-function suggestsFor(args: string[]): string | undefined {
-  const bundle = args[args.indexOf("--bundle") + 1]
-  return SUGGESTS.has(args[0]!) && args.includes("--bundle") && !args.includes("--json") && bundle ? path.basename(bundle, ".ouro") : undefined
+/** What these print belongs to somebody else: the coding tool that reads it, or the tool that was called and failed. */
+const NOT_ITS_OWN = /^(?:mcp-serve|acp-serve|mcp call)(?: |$)/
+
+/** Whose answer names `ouro` commands, "" when no agent is known, and whether all of it does or only its errors. */
+interface SaysOuro {
+  agent: string
+  errorsOnly: boolean
+  chat?: true
+}
+
+function suggestsFor(args: string[]): SaysOuro | undefined {
+  if (NOT_ITS_OWN.test(args.slice(0, 2).join(" "))) return undefined
+  const bundle = args.includes("--bundle") ? args[args.indexOf("--bundle") + 1] : undefined
+  const agent = bundle ? path.basename(bundle, ".ouro") : ""
+  return { agent, errorsOnly: !SUGGESTS.has(args[0]!) || agent === "" || args.includes("--json") }
 }
 
 /**
@@ -201,7 +213,7 @@ export async function runV2Command(name: string, args: string[], lookup: OuroV2L
     message: "handed a command to ouro-v2",
     meta: { command: name, binary },
   })
-  return await runInTerminal(binary, args, lookup.input, lookup.aboutAgent ?? suggestsFor(args))
+  return await runInTerminal(binary, args, lookup.input, lookup.aboutAgent === undefined ? suggestsFor(args) : { agent: lookup.aboutAgent, errorsOnly: false })
 }
 
 /** How a captured `ouro-v2` command ended. */
@@ -291,14 +303,15 @@ function passOnAsOuro(from: NodeJS.ReadableStream, to: NodeJS.WritableStream, as
   })
 }
 
-async function runInTerminal(binary: string, args: string[], input?: string, suggestsForAgent?: string): Promise<number> {
+async function runInTerminal(binary: string, args: string[], input?: string, says?: SaysOuro): Promise<number> {
   let asOuro: ((text: string) => string) | undefined
-  if (suggestsForAgent !== undefined) {
+  if (says) {
     // Loaded here because this file is part of every `ouro` start.
-    const { sayOuro } = await import("./say-ouro")
+    const { sayOuro, sayOuroOfATurn } = await import("./say-ouro")
+    const say = says.chat ? sayOuroOfATurn : sayOuro
     const { commandsHere } = await import("./hatch-prompts")
     const ouro = ouroHere()
-    asOuro = (text) => commandsHere(sayOuro(text, suggestsForAgent), ouro)
+    asOuro = (text) => commandsHere(say(text, says.agent), ouro)
   }
   let child: ChildProcess | undefined
   // A coding tool stops its server by signalling this process alone, and must not leave ouro-v2 behind.
@@ -310,12 +323,10 @@ async function runInTerminal(binary: string, args: string[], input?: string, sug
   process.on("SIGHUP", passOn)
   try {
     return await new Promise<number>((resolve, reject) => {
-      const output = asOuro === undefined ? "inherit" : "pipe"
-      child = spawn(binary, args, { stdio: [input === undefined ? "inherit" : "pipe", output, output] })
-      if (asOuro !== undefined) {
-        passOnAsOuro(child.stdout!, process.stdout, asOuro)
-        passOnAsOuro(child.stderr!, process.stderr, asOuro)
-      }
+      const errors = says ? "pipe" : "inherit"
+      child = spawn(binary, args, { stdio: [input === undefined ? "inherit" : "pipe", says?.errorsOnly ? "inherit" : errors, errors] })
+      if (asOuro && !says!.errorsOnly) passOnAsOuro(child.stdout!, process.stdout, asOuro)
+      if (asOuro) passOnAsOuro(child.stderr!, process.stderr, asOuro)
       // One that ends without reading its input says why itself, and its exit code comes back.
       child.stdin?.on("error", () => {}).end(input)
       child.once("error", reject)

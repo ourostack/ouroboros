@@ -173,7 +173,7 @@ describe("ouro connect imessage on ouro-v2", () => {
     })
     expect(vi.mocked(shut.deps.captureV2Command!).mock.calls.map(([args]) => args.slice(0, 2).join(" "))).toEqual(["senses --json", "doctor --json", "doctor --sense"])
     const engine = mac(["imessage"], { ok: false, code: "sense_probe_failed", says: "Its webhook is gone", fix: "run `ouro-v2 doctor --fix`" }, alone)
-    await expect(engine.connect("imessage")).rejects.toThrow("Its webhook is gone. Nothing was changed.")
+    await expect(engine.connect("imessage")).rejects.toThrow("Its webhook is gone. To fix it, run `ouro repair --agent ada`. Nothing was changed.")
     // The menu shows every channel, and off ones have nothing to try.
     const menu = mac(["imessage"], works, alone)
     await menu.connect()

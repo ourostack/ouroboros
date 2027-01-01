@@ -125,17 +125,78 @@ pub fn no_node(stderr: &[u8]) -> Option<&'static str> {
         .then_some("`ouro` can't start: it needs Node 22 or newer, and none was found")
 }
 
-/// `text` as one shell word: as it is when that is safe, else in single quotes.
+/// `text` as one word of a command to paste into a shell here: as it is when that is safe, else quoted.
 pub fn shell_word(text: &str) -> String {
-    let safe = !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-:@%+=,".contains(c));
-    if safe {
+    if cfg!(windows) {
+        windows_word(text)
+    } else {
+        posix_word(text)
+    }
+}
+
+/// `path` as one word of a command to paste into a shell here.
+pub fn path_word(path: &Path) -> String {
+    shell_word(&path.display().to_string())
+}
+
+/// `text` as one word for a Mac's or Linux's shell, such as one reached over SSH.
+pub fn posix_word(text: &str) -> String {
+    if is_bare(text, "/._-:@%+=,") {
         text.to_string()
     } else {
         format!("'{}'", text.replace('\'', r"'\''"))
     }
+}
+
+/// `text` as one word for PowerShell, Command Prompt and Git Bash. All three take double quotes, and
+/// Command Prompt takes no others. A bare backslash is an escape in Git Bash, which also halves a
+/// quoted pair, so a network path works only in the other two.
+fn windows_word(text: &str) -> String {
+    if is_bare(text, "/._-:+") {
+        return text.to_string();
+    }
+    if text.contains(['$', '`', '"', '\u{201c}', '\u{201d}', '\u{201e}']) {
+        // PowerShell reads these inside double quotes, and nothing suits it and Command Prompt.
+        // It takes curly single quotes for straight ones.
+        let mut quoted = String::from("'");
+        for c in text.chars() {
+            quoted.push(c);
+            if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+                quoted.push(c);
+            }
+        }
+        return quoted + "'";
+    }
+    // A program reads a backslash before the closing quote as part of it, unless there are two.
+    let ending = text.len() - text.trim_end_matches('\\').len();
+    format!("\"{text}{}\"", "\\".repeat(ending))
+}
+
+/// `program` as the first word of a command to paste into a shell here. PowerShell prints a first word
+/// that starts with a quote instead of running it, so on Windows only the folders that need quotes get them.
+pub fn program_word(program: &Path) -> String {
+    if cfg!(windows) {
+        // A first word that names a drive or a server never starts with a quote.
+        let whole = std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf());
+        windows_program(&whole.display().to_string())
+    } else {
+        path_word(program)
+    }
+}
+
+fn windows_program(program: &str) -> String {
+    let folders = program.split(['\\', '/']).map(|name| match name {
+        "" => String::new(),
+        name => windows_word(name),
+    });
+    folders.collect::<Vec<_>>().join("\\")
+}
+
+fn is_bare(text: &str, also: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || also.contains(c))
 }
 
 /// The name `ouro --agent` takes for the agent whose bundle is at `root`, quoted for a shell. It is
@@ -146,12 +207,46 @@ pub fn agent_word(root: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::agent_word;
+    use super::{agent_word, posix_word, program_word, windows_program, windows_word};
     use std::path::Path;
+
+    #[test]
+    fn a_word_is_quoted_for_the_shells_of_its_system() {
+        for (text, posix, windows) in [
+            ("ada", "ada", "ada"),
+            ("my agent", "'my agent'", "\"my agent\""),
+            ("", "''", "\"\""),
+            ("a@b", "a@b", "\"a@b\""),
+            (r"C:\b\ada.ouro", r"'C:\b\ada.ouro'", r#""C:\b\ada.ouro""#),
+            (r"C:\my b\", r"'C:\my b\'", r#""C:\my b\\""#),
+            (r"C:\O'Neil", r"'C:\O'\''Neil'", r#""C:\O'Neil""#),
+            (r"C:\$a'b", r"'C:\$a'\''b'", r"'C:\$a''b'"),
+        ] {
+            assert_eq!(posix_word(text), posix);
+            assert_eq!(windows_word(text), windows);
+        }
+        assert_eq!(
+            windows_program(r"C:\my b\ouro-v2.exe"),
+            r#"C:\"my b"\ouro-v2.exe"#
+        );
+        assert_eq!(
+            windows_program("C:/my b/ouro-v2.exe"),
+            r#"C:\"my b"\ouro-v2.exe"#
+        );
+        if cfg!(windows) {
+            let relative = program_word(Path::new("my b/ouro-v2.exe"));
+            assert!(relative.ends_with(r#"\"my b"\ouro-v2.exe"#), "{relative}");
+        }
+    }
 
     #[test]
     fn an_agent_is_named_by_its_folder_and_quoted_when_it_must_be() {
         assert_eq!(agent_word(Path::new("/b/ada.ouro")), "ada");
-        assert_eq!(agent_word(Path::new("/b/my agent.ouro")), "'my agent'");
+        let quoted = if cfg!(windows) {
+            "\"my agent\""
+        } else {
+            "'my agent'"
+        };
+        assert_eq!(agent_word(Path::new("/b/my agent.ouro")), quoted);
     }
 }

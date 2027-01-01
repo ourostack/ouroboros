@@ -4,10 +4,10 @@
 //! The question and its answer are write-once facts beside the host's other decisions
 //! (`decisions.rs`). The scheduler asks, and resumes the job on the answer or on silence.
 
-use super::{Host, InboundApprovalBinding, reply_target, unified_threads};
+use super::{Host, InboundApprovalBinding, reply_target, unified_threads, whole_arguments};
 use crate::identity;
 use crate::runner::ApprovalPrompt;
-use ouro_arc::SideEffectStatus;
+use ouro_arc::{ArcStore, SideEffectStatus};
 use ouro_core::exec::Trust;
 use ouro_core::policy::ApprovalCheckpoint;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
@@ -30,6 +30,26 @@ pub fn ask_send_key(checkpoint_id: &str) -> String {
     format!("ask:{checkpoint_id}")
 }
 
+/// The session whose turn stopped at `checkpoint_id`, once its question has been made.
+pub fn asked_by(store: &ArcStore, checkpoint_id: &str) -> ouro_arc::Result<Option<String>> {
+    let ask = store.side_effect_payload(&ask_key(checkpoint_id))?;
+    Ok(ask.and_then(|a| Some(a["session"].as_str()?.to_string())))
+}
+
+/// Whether the message sent under `key` is out: its sense took it, or may have without saying so.
+/// One still on its way isn't, nor one that is known to have arrived only in part.
+pub fn is_out(store: &ArcStore, key: &str) -> Result<bool, String> {
+    let sent = store.get_side_effect(key).map_err(|e| e.to_string())?;
+    match sent.map(|r| r.status) {
+        Some(SideEffectStatus::Receipt) => Ok(true),
+        Some(SideEffectStatus::Unknown) => {
+            let part = store.arrived_in_part(key).map_err(|e| e.to_string())?;
+            Ok(!part)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// A job's question, as its chat was asked it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ask {
@@ -43,8 +63,24 @@ pub struct Ask {
     pub session: String,
     pub asker_trust: Trust,
     pub summary: String,
-    /// The whole message, kept so that a retry sends the same words.
+    /// The whole message, kept so that a retry sends the same words. Empty when the call's
+    /// arguments can't be read: nobody is asked for a yes to what they can't be shown.
     pub text: String,
+    /// What the job would run, when it is too long for `text`: the messages that go out first.
+    #[serde(default)]
+    pub before: Vec<String>,
+}
+
+impl Ask {
+    /// The messages that ask it, in order, each with the key it is sent under. The last one holds
+    /// the number.
+    pub fn messages(&self) -> impl Iterator<Item = (String, &str)> {
+        let last = ask_send_key(&self.checkpoint_id);
+        let key = last.clone();
+        let before = (self.before.iter().enumerate())
+            .map(move |(nth, text)| (format!("{key}:{nth}"), &**text));
+        before.chain([(last, &*self.text)])
+    }
 }
 
 /// What a person answered.
@@ -124,9 +160,6 @@ impl Host {
         if let Some(ask) = self.asked(&checkpoint.id)? {
             return Ok(ask);
         }
-        let store = &self.inner.store;
-        let count = store.incr_counter("decisions:asked", 1);
-        let number = count.map_err(|e| e.to_string())? + NUMBERED_AFTER;
         let prompt = ApprovalPrompt {
             checkpoint_id: checkpoint.id.clone(),
             digest: checkpoint.digest.clone(),
@@ -138,12 +171,22 @@ impl Host {
             .expires_at_ms
             .saturating_sub(self.now())
             .div_ceil(60_000);
-        let text = format!(
-            "\"{title}\" is waiting for a yes. Request {number}: {}\n\n{}\n\nSend \"approve \
-             {number}\" or \"deny {number}\" within {minutes} min. Without an answer it won't run.",
-            prompt.summary,
-            self.asked_arguments(&prompt),
-        );
+        let store = &self.inner.store;
+        let count = store.incr_counter("decisions:asked", 1);
+        let number = count.map_err(|e| e.to_string())? + NUMBERED_AFTER;
+        let (before, text) = match self.stored_arguments(&prompt) {
+            Some(arguments) => {
+                let (before, arguments) = whole_arguments(&arguments);
+                let text = format!(
+                    "\"{title}\" is waiting for a yes. Request {number}: {}\n\n{arguments}\n\n\
+                     Send \"approve {number}\" or \"deny {number}\" within {minutes} min. Without \
+                     an answer it won't run.",
+                    prompt.summary,
+                );
+                (before, text)
+            }
+            None => Default::default(),
+        };
         let ask = Ask {
             number,
             sense: sense.into(),
@@ -155,6 +198,7 @@ impl Host {
             asker_trust: checkpoint.asker_trust,
             summary: prompt.summary,
             text,
+            before,
         };
         let body = serde_json::to_value(&ask).map_err(|e| e.to_string())?;
         store
@@ -182,8 +226,8 @@ impl Host {
             .transpose()
     }
 
-    /// The questions open in `p`'s chat, each with the id of the message that asked it, or `None`
-    /// when nothing confirmed that message.
+    /// The questions open in `p`'s chat that went out whole, each with the id of the message that
+    /// asked it, or `None` when nothing confirmed that message.
     fn open_asks(
         &self,
         sense: &str,
@@ -201,13 +245,17 @@ impl Host {
             if !here || !cp.stage.is_pending() || self.ask_answer(&cp.id)?.is_some() {
                 continue;
             }
-            let sent = store.get_side_effect_and_payload(&ask_send_key(&cp.id));
-            let sent = sent.map_err(|e| e.to_string())?.0;
-            let Some(sent) = sent.filter(|r| r.status != SideEffectStatus::Cleared) else {
+            let mut out = true;
+            for (key, _) in ask.messages() {
+                out &= is_out(store, &key)?;
+            }
+            if !out {
                 continue;
-            };
+            }
+            let sent = store.get_side_effect(&ask_send_key(&cp.id));
+            let receipt = sent.map_err(|e| e.to_string())?.and_then(|r| r.receipt);
             let id = |r: serde_json::Value| r["external_message_id"].as_str().map(String::from);
-            open.push((ask, sent.receipt.and_then(id)));
+            open.push((ask, receipt.and_then(id)));
         }
         open.sort_by_key(|(ask, _)| ask.number);
         Ok(open)
@@ -258,7 +306,11 @@ impl Host {
         }
         let mut waiting: Vec<_> = open
             .iter()
-            .map(|(ask, _)| format!("{} ({})", ask.number, ask.summary))
+            .map(|(ask, sent)| match sent {
+                Some(_) => format!("{} ({})", ask.number, ask.summary),
+                // Only the request itself may show them its number.
+                None => format!("one that may not have arrived ({})", ask.summary),
+            })
             .collect();
         match words.number {
             // `1` and `2` are the card's own.
@@ -274,7 +326,9 @@ impl Host {
             return Some(AskReading {
                 answers: None,
                 note: "[This approved and denied nothing: no request with that number is open \
-                       here. It was answered already, ran out of time, or its job was cancelled.]"
+                       here. It was answered already, ran out of time, its job was cancelled, what \
+                       it was for was settled or put on hold elsewhere, or not all of it had \
+                       arrived yet: once they can see all of it, they can send this again.]"
                     .into(),
             });
         }
@@ -285,10 +339,11 @@ impl Host {
             answers: None,
             note: format!(
                 "[This approved and denied nothing. Waiting for an answer here: {}. An answer \
-                 needs the number, such as \"approve {}\"{}. If they meant one of these, ask \
-                 which.]",
+                 needs the number in the request, such as \"approve {}\"{}. If they meant one of \
+                 these, ask which.]",
                 waiting.join("; "),
-                open[0].0.number,
+                (open.iter().find(|(_, sent)| sent.is_some()))
+                    .map_or("<number>".into(), |(ask, _)| ask.number.to_string()),
                 match exact {
                     true => ", or a reply to that very message",
                     false => "",
@@ -300,9 +355,9 @@ impl Host {
     fn answer_to(&self, sense: &str, p: &InboundParams, ask: &Ask, approved: bool) -> AskReading {
         let (number, summary) = (ask.number, &ask.summary);
         // A sense's word for a stranger lets them talk, never approve.
-        let trust = (self.inner.config.binding(sense))
-            .and_then(|b| identity::bind_inbound(b, &self.inner.friends, p, || false).ok())
-            .map_or(Trust::Stranger, |sender| sender.effective);
+        let sender = (self.inner.config.binding(sense))
+            .and_then(|b| identity::bind_inbound(b, &self.inner.friends, p, || false).ok());
+        let trust = (sender.as_ref()).map_or(Trust::Stranger, |sender| sender.effective);
         if trust < ask.min_trust {
             return AskReading {
                 answers: None,
@@ -312,6 +367,27 @@ impl Host {
                     ask.min_trust
                 ),
             };
+        }
+        // Someone else trusted may read a group too.
+        if identity::is_group(&p.transport, &p.transport_meta) {
+            let source = self.inner.store.source_for_session(&ask.session, None);
+            let asker = source.ok().and_then(|source| source.said_by);
+            if asker.is_none() || asker != sender.and_then(|sender| sender.friend_id) {
+                let who = match asker {
+                    Some(_) => "only the person who asked for the job can answer it here",
+                    None => {
+                        "nothing says who here asked for the job, so it is answered with \
+                             `ouro-v2 approvals` on the agent's computer"
+                    }
+                };
+                return AskReading {
+                    answers: None,
+                    note: format!(
+                        "[This didn't answer request {number} ({summary}), which still waits: \
+                         {who}.]"
+                    ),
+                };
+            }
         }
         let did = match approved {
             true => "approved",

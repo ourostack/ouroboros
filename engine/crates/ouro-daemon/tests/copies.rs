@@ -662,6 +662,7 @@ fn check_peer_lines(copy: &Copy, lines: Vec<Value>) {
         &|_| Some(String::new()),
         &|_| false,
         &|_, _| Ok(lines.clone()),
+        &|| Err("local status unavailable in this test".into()),
     )
     .unwrap();
 }
@@ -960,6 +961,7 @@ fn peer_warning_can_be_skipped_before_the_watch_finishes_reading_all_peers() {
                 "area":"mail", "ok":false, "says":"down for 3 h", "problem":"offline"
             })])
         },
+        &|| Err("local status unavailable in this test".into()),
     )
     .unwrap();
     assert_eq!(a.asked("mail: down for 3 h"), 0);
@@ -3511,7 +3513,8 @@ fn cut_off_in(store: &ArcStore, session: &str, key: &str, at_ms: u64) {
         payload: &json!({"session": session, "message": "go on"}),
     };
     store.record_inbound(&event, at_ms).unwrap();
-    store.begin_turn(key, 5, at_ms).unwrap();
+    let start = store.begin_turn(key, 5, at_ms).unwrap();
+    assert_eq!(start, ouro_arc::TurnStart::Started { attempt: 1 }, "{key}");
     store.recover_incomplete(5).unwrap();
 }
 
@@ -4102,7 +4105,8 @@ fn every_old_cut_off_run_is_given_up_at_once_though_a_recent_one_waits() {
         cut_off_in(&a.store, "habit:pulse", &run, at_ms);
         run
     };
-    let mut old = [0, 60, 120].map(|m| cut_off(T0 + m * MINUTE)).to_vec();
+    // From before the habit was first due: either copy may have run that one.
+    let mut old = [60, 120, 180].map(|m| cut_off(T0 - m * MINUTE)).to_vec();
     w.clock.advance(30 * 60 * MINUTE);
     let recent = cut_off(w.clock.now_ms());
 
@@ -7054,14 +7058,15 @@ fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
 #[cfg(unix)]
 #[test]
 fn a_cancel_left_for_a_machine_keeps_the_lines_of_a_wake_it_was_cut_off_from() {
-    for stepped in [false, true] {
-        assert_eq!(lines_of_a_wake_cut_off(stepped).is_null(), stepped);
+    for by in ["a crash", "an update", "a crash after a step"] {
+        let given = !lines_of_a_wake_cut_off(by).is_null();
+        assert_eq!(given, by != "a crash after a step", "{by}");
     }
 }
 
 /// What asking again gives of a wake's one line, when a restart cut its turn off.
 #[cfg(unix)]
-fn lines_of_a_wake_cut_off(stepped: bool) -> Value {
+fn lines_of_a_wake_cut_off(by: &str) -> Value {
     let w = World::new();
     let gone = w.start("mini");
     w.pass(MINUTE, &[&gone]);
@@ -7090,8 +7095,10 @@ fn lines_of_a_wake_cut_off(stepped: bool) -> Value {
     );
     let run = format!("scheduled:{id}:{now}");
     cut_off_in(&gone.store, &format!("scheduled:{id}"), &run, now);
-    if stepped {
-        gone.store.note_turn_step(&run).unwrap();
+    match by {
+        "an update" => gone.store.note_update_cuts_turns().unwrap(),
+        "a crash after a step" => gone.store.note_turn_step(&run).unwrap(),
+        _ => {}
     }
     drop(gone);
 
@@ -7809,7 +7816,12 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         let id = made["watch_id"].as_str();
         id.unwrap_or_else(|| panic!("{made}")).to_string()
     };
-    let idle = "nothing I can see is set to wake me for these";
+    let idle =
+        |n: usize| format!("nothing I can see running on them or set to wake me: {n} (a lane");
+    let listed = || {
+        let all = tool_on(&second, "track_promise", json!({"action": "list"})).unwrap();
+        all.as_str().unwrap().to_string()
+    };
     let board = || {
         w.pass(MINUTE, &up);
         let mut req = TurnRequest::new("cli:board", "what is open?");
@@ -7822,10 +7834,7 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         asked.replace("\\\"", "\"")
     };
     let seen = board();
-    assert!(
-        seen.contains(idle) && seen.contains("site/film (last update unknown); site/launch-day (last update unknown); site/sound-day"),
-        "{seen}"
-    );
+    assert!(seen.contains(&idle(3)), "{seen}");
 
     let named = json!({"command": "sleep 600", "wake_on": "exit",
         "prompt": "The film lane ended. Read site/film and site/sound-day."});
@@ -7833,8 +7842,9 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         "max_wakes": 100, "prompt": "A lane needs a move."});
     let ids = [watch(named), watch(lanes)];
     let seen = board();
-    assert!(!seen.contains(idle), "{seen}");
-    assert_eq!(seen.matches("site/sound-day").count(), 1, "{seen}");
+    let unsure = "me: 1 (a lane elsewhere shows only once a watch names its card, and 1 watch names no card and may cover some)";
+    assert!(seen.contains(unsure), "{seen}");
+    let seen = listed();
     for line in [
         "- on site/film (\"on mini: The film lane ended. Read site/film and site/sound-day.\" wakes me)",
         "these watches name no card and may cover some: \"on mini: A lane needs a move.\". Look before starting one: site/launch-day",
@@ -7847,7 +7857,10 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
     }
     let seen = board();
-    assert!(seen.contains(idle) && !seen.contains("on mini:"), "{seen}");
+    assert!(
+        seen.contains(&idle(3)) && !listed().contains("on mini:"),
+        "{seen}"
+    );
 }
 
 #[cfg(unix)]

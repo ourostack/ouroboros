@@ -455,7 +455,12 @@ pub(crate) fn reach(
             Ok(root.canonicalize().map_or(named.clone(), |r| r.join(named)))
         }
         Err(e) if e.ends_with("outside the workspace") => Err(format!(
-            "{e}, which is all a {trust:?}-trust turn can reach. Fix: use a path inside the workspace; the owner's own chats (Family trust) reach any file."
+            "{e}, which is all a {trust:?}-trust turn can reach. Fix: use a path inside the workspace; the owner's own chats (Family trust) reach any file.{}",
+            if trust == Trust::Friend {
+                format!(" Otherwise, {}.", ctx.private_fix())
+            } else {
+                String::new()
+            }
         )),
         _ if trust.is_guest()
             && place.is_private(&at)
@@ -463,8 +468,9 @@ pub(crate) fn reach(
             && (access == Access::Write || !is_sent_here(place, ctx, &at)) =>
         {
             Err(format!(
-                "`{requested}` is private: this turn began with a guest ({trust:?} trust), who can open only `{SHARED}` and the files sent in this chat, by the path they came with. Fix: write in this chat's own folder, `{}`; the owner can ask in their own chat for anything else.",
-                place.temp(ctx).display()
+                "`{requested}` is private: this turn began with a guest ({trust:?} trust), who can open only `{SHARED}` and the files sent in this chat, by the path they came with. Fix: write in this chat's own folder, `{}`. Otherwise, {}.",
+                place.temp(ctx).display(),
+                ctx.private_fix()
             ))
         }
         Ok(path)

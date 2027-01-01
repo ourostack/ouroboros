@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import nodePath, { basename, isAbsolute, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { CLAIM_SET, claimSetText, type Claim, type ClaimSurface, isChecksReport, type ChecksReport, isReservedPersonOnly, type UiEntry, devCommandIn, devCommandsIn, sourceCheckoutTexts, checkFailureCopyAllow, vagueFailureIn, vagueFailuresIn, wordsForPersonIn, wordsForPersonsIn, type FailureCopyAllow, isGenericAudience, isOutcome, OUTCOME_STATES, validateOutcome, hasAnsi, stripAnsi, isWait, validateWait, checkWorkEvent, quietPipes, runCli, defineCli, defineCommand, parse, type FlagSpec, type Input, defineExitCodes, AxError, isAxError, shellWord as typedWord } from "./xray.kit.mts";
 import { isGateSource } from "./xray.kit.mts";
 
@@ -32,7 +32,7 @@ import { isGateSource } from "./xray.kit.mts";
  * @claim "never by importing the interface's code" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::the kit's example tool conforms, and the X-ray acts on nothing)
  * @claim "only against a target that proves it is a mock" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::without proof of a mock, nothing other people see is called, and it does not conform)
  */
-const XRAY_VERSION = "1.13.0";
+const XRAY_VERSION = "1.13.1";
 
 /** Named here because newer `@types/node` releases no longer export `PlatformPath`. */
 type PlatformPath = typeof nodePath;
@@ -373,41 +373,53 @@ function wordProblems(cmd: CliCommand): { words: number; problems: string[] } {
   return { words, problems: [...problems] };
 }
 
+type StateEntry = { path: string; value: string; refusal: boolean };
+
 /**
- * What changed between two state snapshots, element by element: arrays compare by their members.
+ * Compares state snapshots by field; arrays compare by their members.
  *
- * @claim "What changed between two state snapshots" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::a refusal may leave only a record that says it was refused)
+ * @claim "Compares state snapshots by field" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::state delta reports values swapped between fields as an unplanned write)
  */
-function stateDelta(before: readonly string[], after: readonly string[]): { same: boolean; added: string[]; removed: string[] } {
+function stateDelta(before: readonly string[], after: readonly string[]): { same: boolean; added: StateEntry[]; removed: StateEntry[] } {
   const leaves = (snap: readonly string[]) => {
-    const out: string[] = [];
-    const walk = (v: unknown): void => {
-      if (Array.isArray(v)) for (const x of v) out.push(JSON.stringify(x));
-      else if (isRecord(v)) for (const x of Object.values(v)) walk(x);
-      else out.push(JSON.stringify(v));
+    const out: { key: string; entry: StateEntry }[] = [];
+    const saysRefusal = (v: unknown): boolean => typeof v === "string" ? /refus/i.test(v) : Array.isArray(v) ? v.some(saysRefusal) : isRecord(v) ? Object.values(v).some(saysRefusal) : false;
+    const walk = (v: unknown, path: string, index: number): void => {
+      if (Array.isArray(v)) for (const x of v) add(x, path, index);
+      else if (isRecord(v)) for (const [k, x] of Object.entries(v)) {
+        const part = /^[A-Za-z_$][\w$]*$/.test(k) ? `${path ? "." : ""}${k}` : `[${JSON.stringify(k)}]`;
+        walk(x, path + part, index);
+      }
+      else add(v, path, index);
     };
-    for (const s of snap) {
+    const add = (v: unknown, path: string, index: number, raw = false): void => {
+      const value = raw ? String(v) : JSON.stringify(v);
+      const entry = { path: before.length > 1 || after.length > 1 ? `state[${index}]${path && !path.startsWith("[") ? "." : ""}${path}` : path, value, refusal: saysRefusal(v) };
+      out.push({ key: JSON.stringify([index, path, value]), entry });
+    };
+    for (const [index, s] of snap.entries()) {
       const j = parseJson(s);
-      if (j.ok) walk(j.value);
-      else out.push(s);
+      if (j.ok) walk(j.value, "", index);
+      else add(s, "", index, true);
     }
     return out;
   };
-  const count = (xs: string[]) => xs.reduce((m, x) => m.set(x, (m.get(x) ?? 0) + 1), new Map<string, number>());
+  const count = (xs: ReturnType<typeof leaves>) => xs.reduce((m, x) => m.set(x.key, { entry: x.entry, count: (m.get(x.key)?.count ?? 0) + 1 }), new Map<string, { entry: StateEntry; count: number }>());
   const ca = count(leaves(before));
   const cb = count(leaves(after));
-  const added: string[] = [];
-  const removed: string[] = [];
-  for (const [k, n] of cb) for (let i = ca.get(k) ?? 0; i < n; i++) added.push(k);
-  for (const [k, n] of ca) for (let i = cb.get(k) ?? 0; i < n; i++) removed.push(k);
+  const added: StateEntry[] = [];
+  const removed: StateEntry[] = [];
+  for (const [k, { entry, count: n }] of cb) for (let i = ca.get(k)?.count ?? 0; i < n; i++) added.push(entry);
+  for (const [k, { entry, count: n }] of ca) for (let i = cb.get(k)?.count ?? 0; i < n; i++) removed.push(entry);
   return { same: added.length === 0 && removed.length === 0, added, removed };
 }
 
 /** A refusal's footprint: nothing, or only records that say they were refused. */
-function refusalVerdict(delta: { same: boolean; added: string[]; removed: string[] }): { ok: boolean; note: string } {
+function refusalVerdict(delta: { same: boolean; added: StateEntry[]; removed: StateEntry[] }): { ok: boolean; note: string } {
   if (delta.same) return { ok: true, note: "nothing changed" };
-  if (!delta.removed.length && delta.added.every((x) => /refus/i.test(x))) return { ok: true, note: `${delta.added.length} audit record${delta.added.length === 1 ? "" : "s"} of the refusal, nothing else` };
-  return { ok: false, note: `${delta.added.length} added, ${delta.removed.length} removed; first: ${clip((delta.added[0] ?? delta.removed[0])!, 200)}` };
+  if (!delta.removed.length && delta.added.every((x) => x.refusal)) return { ok: true, note: `${delta.added.length} audit record${delta.added.length === 1 ? "" : "s"} of the refusal, nothing else` };
+  const first = (delta.added.find((x) => !x.refusal) ?? delta.removed[0])!;
+  return { ok: false, note: `${delta.added.length} added, ${delta.removed.length} removed; first: ${clip(`${first.path ? `${first.path}: ` : ""}${first.value}`, 200)}` };
 }
 
 const placeholderKey = (p: string) => p.replace(/^<|>$/g, "").split(/[|\s.]/)[0]!.toLowerCase();
@@ -2627,9 +2639,9 @@ async function main(argv: readonly string[], io: Io = { stdout: process.stdout, 
   return runCli(tool, argv, io);
 }
 
-// Run as a program (`node xray.ts ...`); the tests import it instead.
+// Run as a program (`node xray.ts ...`), from a linked folder too; the tests import it instead.
 /* node:coverage disable */
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href && fileURLToPath(import.meta.url)) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   quietPipes(process);
   process.exitCode = await main(process.argv.slice(2));
 }

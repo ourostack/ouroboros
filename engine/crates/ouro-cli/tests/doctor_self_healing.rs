@@ -195,12 +195,7 @@ fn seed_stuck_work(root: &Path) {
 
 /// A bundle's path as a suggested command shows it: Windows paths need quotes.
 fn shown(bundle: &Path) -> String {
-    let path = bundle.display();
-    if cfg!(windows) {
-        format!("'{path}'")
-    } else {
-        path.to_string()
-    }
+    ouro_core::ouro_cli::path_word(bundle)
 }
 
 #[test]
@@ -451,4 +446,58 @@ fn doctor_asks_the_running_daemon_whether_an_old_turn_is_still_moving() {
     turn.join().unwrap().unwrap();
     let left = doctor();
     assert!(stuck(&left), "{left}");
+}
+
+/// The program itself, on a real Mac without Housesitter's job, as GitHub's are.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_says_a_mac_that_gets_texts_lacks_the_job_that_finds_a_dead_line_to_apple() {
+    use std::io::{Read, Write};
+    if Path::new("/Library/LaunchDaemons/bot.ouro.housesitter.push-line.plist").exists() {
+        eprintln!("skipped: this Mac has the job");
+        return;
+    }
+    let health = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/health", health.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for asked in health.incoming() {
+            let mut asked = asked.unwrap();
+            let _ = asked.read(&mut [0; 4096]);
+            let body = json!({"ok": true, "consecutive_send_failures": 0, "rejected_webhooks": 0, "apple_push": "receiving"}).to_string();
+            let _ = write!(
+                asked,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(
+        dir.path(),
+        "texted",
+        json!({"imessage": {"enabled": true, "health_url": url}}),
+    );
+    let config = dir.path().join("housesitter.json");
+    for (kind, said) in [("personal", 1), ("work", 0)] {
+        std::fs::write(&config, json!({"fleet": {"kind": kind}}).to_string()).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["doctor", "--json", "--bundle"])
+            .arg(&root)
+            .env("HOUSESITTER_CONFIG", &config)
+            .output()
+            .unwrap();
+        let doctor: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let lines = doctor["data"]["lines"].as_array().unwrap();
+        let found: Vec<_> = lines.iter().filter(|l| l["area"] == "apple line").collect();
+        assert_eq!(found.len(), said, "{kind}: {doctor}");
+        for line in found {
+            assert_eq!(line["ok"], false);
+            assert!(
+                line["fix"]
+                    .as_str()
+                    .unwrap()
+                    .contains("push-line --install")
+            );
+        }
+    }
 }

@@ -55,6 +55,8 @@ const FLOAT_ARRAY_BOUNDS: &str = "float_array_bounds";
 const DESTRUCTIVE: &str = "destructive";
 /// Every process adds tools whose `_meta` keeps some or all of their calls to Family trust.
 const NEEDS_FAMILY: &str = "needs_family";
+/// Every process asks whose turn calls `do_thing`, and logs what it hears.
+const WANTS_TURN: &str = "wants_turn";
 /// Inert browser-named tools, with no executable input or browser implementation.
 const BROWSER: &str = "browser";
 const BROWSER_META: &str = "browser_meta";
@@ -171,6 +173,7 @@ fn v2_tools(change: &str) -> Vec<Value> {
                 tools.push(json!({"name": name, "inputSchema": {"type": "object"}}));
             }
         }
+        WANTS_TURN => tools[2]["_meta"] = json!({"ouro.bot/wants-turn": true}),
         REMOVED => tools.retain(|t| t["name"] != "read_item"),
         NOT_REPEATABLE => {
             tools[2]["annotations"] = json!({"idempotentHint": false, "destructiveHint": true});
@@ -306,9 +309,8 @@ fn mock_versioned_server() {
     let change = std::env::var("MOCK_V2").unwrap();
     let start = record_start(&dir);
     let version = if start == 1 { 1 } else { 2 };
-    let tools = if version == 1
-        && ![NEEDS_FAMILY, BROWSER, BROWSER_META, TWINS].contains(&change.as_str())
-    {
+    let from_the_start = [NEEDS_FAMILY, WANTS_TURN, BROWSER, BROWSER_META, TWINS];
+    let tools = if version == 1 && !from_the_start.contains(&change.as_str()) {
         v1_tools()
     } else {
         v2_tools(&change)
@@ -335,6 +337,8 @@ fn mock_versioned_server() {
                 let tool = message["params"]["name"].as_str().unwrap_or_default();
                 let args = &message["params"]["arguments"];
                 append_line(&dir.join("calls.log"), &format!("{start} {tool} {args}"));
+                let turn = &message["params"]["_meta"]["bot.ouroboros/turn"];
+                append_line(&dir.join("turns.log"), &format!("{start} {tool} {turn}"));
                 if stop == DIE_MID_CALL && start == 1 {
                     std::process::exit(1);
                 }
@@ -1351,6 +1355,27 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
     // The field can't lower Ouro's own floor.
     let open = call_as(Trust::Stranger, &mcp, "mcp__mock__open", json!({}), false);
     assert!(open.is_error, "{}", open.content);
+}
+
+#[test]
+fn a_server_that_asks_hears_whose_turn_it_is_on_a_repeated_call_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = mock_entry("mock", dir.path(), DIE_MID_CALL, WANTS_TURN, false);
+    let mcp = mcp_tools(dir.path(), vec![entry]);
+    for (trust, tool) in [(Trust::Family, "do_thing"), (Trust::Own, "read_item")] {
+        let tool = format!("mcp__mock__{tool}");
+        let out = call_as(trust, &mcp, &tool, json!({"id": "a"}), false);
+        assert!(!out.is_error, "{}", out.content);
+    }
+    let turn = r#"{"session_id":"cli:contract","trust":"family"}"#;
+    assert_eq!(
+        read_lines(&dir.path().join("turns.log")),
+        [
+            format!("1 do_thing {turn}"),
+            format!("2 do_thing {turn}"),
+            "2 read_item null".into()
+        ]
+    );
 }
 
 #[test]

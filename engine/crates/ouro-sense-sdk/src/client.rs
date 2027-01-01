@@ -687,19 +687,25 @@ fn connection_ended(shared: &Shared, conn: &Arc<Conn>, beat_stop: &(Mutex<bool>,
     shared.emit("disconnected", Level::Warn, &[]);
 }
 
+// 2 s: Slugger 12-31, between looks at whether a call began or ended, well inside the seconds an
+// update takes from its last look at a daemon to restarting it; guess, not measured.
+const LIVE_EVERY: Duration = Duration::from_secs(2);
+
 fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), interval: Duration) {
-    // The host forgot the last report when this connection began, so one with a live call in it
-    // goes at once.
-    let mut wait = if shared.handler.live() > 0 {
-        Duration::ZERO
-    } else {
-        interval
-    };
+    // How many live calls the host knows of. It forgot the last report when this connection began.
+    let mut told = 0;
     loop {
-        if !beat_due(stop, wait) {
+        // An update goes by the last report, so a call that begins or ends goes out at once.
+        let began = Instant::now();
+        while shared.handler.live() == told && began.elapsed() < interval {
+            let left = interval.saturating_sub(began.elapsed());
+            if !beat_due(stop, left.min(LIVE_EVERY)) {
+                return;
+            }
+        }
+        if !beat_due(stop, Duration::ZERO) {
             return;
         }
-        wait = interval;
         let silent = lock(&conn.heard).map(|at| at.elapsed());
         if silent.is_some_and(|silent| silent > interval * crate::SILENT_BEATS) {
             // The socket is open and the daemon behind it is frozen: read as disconnected.
@@ -710,6 +716,7 @@ fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), i
         let cannot = shared.handler.cannot();
         let addresses = shared.handler.addresses();
         let live = shared.handler.live();
+        told = live;
         let report = {
             let st = lock(&shared.state);
             let mut counters = lock(&shared.counters).clone();

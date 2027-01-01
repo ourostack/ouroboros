@@ -172,15 +172,42 @@ impl DaemonDescriptor {
     /// Keep a new daemon from publishing a replacement between the comparison and removal.
     #[cfg(windows)]
     pub fn remove_if_current(&self, root: &Path) -> std::io::Result<()> {
+        self.remove_if_current_with(root, |path| std::fs::remove_file(path))
+    }
+
+    #[cfg(windows)]
+    fn remove_if_current_with(
+        &self,
+        root: &Path,
+        remove: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let path = Self::path_for(root);
-        if !path.try_exists()? {
-            return Ok(());
+        match path.try_exists() {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(error) => {
+                if matches!(path.try_exists(), Ok(false)) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
         }
-        let lock = Startup::lock(root)?;
+        let lock = match Startup::lock(root) {
+            Ok(lock) => lock,
+            Err(_) if matches!(path.try_exists(), Ok(false)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
         if read_descriptor(root).as_ref() != Some(self) {
+            if !path.try_exists()? {
+                return Ok(());
+            }
             return Err(std::io::Error::other("the daemon record changed"));
         }
-        std::fs::remove_file(path)?;
+        if let Err(error) = remove(&path)
+            && path.try_exists()?
+        {
+            return Err(error);
+        }
         drop(lock);
         Ok(())
     }
@@ -1717,6 +1744,23 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                 return HttpResp::json(200, "OK", &json!({"action": action, "tested": tested}));
             }
             if action == "restart" {
+                if body["update"] == true
+                    && let Err(error) = state
+                        .daemon
+                        .arc_store()
+                        .and_then(|arc| Ok(arc.note_update_cuts_turns()?))
+                {
+                    // Then this restart counts against its turns like any other.
+                    state.daemon.telemetry_sink().emit(
+                        TelemetryEvent::new(
+                            "control_api",
+                            "update_not_noted_on_turns",
+                            Level::Warn,
+                            state.daemon.clock().now_ms(),
+                        )
+                        .attr("error", error.to_string()),
+                    );
+                }
                 let bundle = state.daemon.bundle();
                 return restart_reply(launchd::submit_restart(
                     &launchd::system,
@@ -3724,11 +3768,52 @@ mod tests {
             assert!(desc.remove_if_current(dir.path()).is_err());
             drop(starting);
             assert_eq!(read_descriptor(dir.path()), Some(desc.clone()));
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let _held = std::fs::File::options()
+                    .read(true)
+                    // Share reads and writes, but not deletion.
+                    .share_mode(1 | 2)
+                    .open(DaemonDescriptor::path_for(dir.path()))
+                    .unwrap();
+                let error = desc.remove_if_current(dir.path()).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(32));
+                assert_eq!(read_descriptor(dir.path()), Some(desc.clone()));
+            }
         }
         remove_descriptor(dir.path(), 8);
         assert_eq!(read_descriptor(dir.path()), Some(desc));
         remove_descriptor(dir.path(), 7);
         assert_eq!(read_descriptor(dir.path()), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_accepts_a_record_removed_while_its_file_is_still_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let desc = DaemonDescriptor {
+            pid: 7,
+            addr: "127.0.0.1:1".into(),
+            token: "t".into(),
+            agent: "keeper".into(),
+            started_at_ms: T0,
+            windows_process: None,
+            sense_socket: None,
+            sense_socket_id: None,
+        };
+        let path = write_descriptor(dir.path(), &desc).unwrap();
+        let held = std::fs::File::open(&path).unwrap();
+        desc.remove_if_current_with(dir.path(), |path| {
+            // The daemon deletes it after down checked ownership but before down deletes it.
+            std::fs::remove_file(path).unwrap();
+            let error = std::fs::remove_file(path).unwrap_err();
+            assert!(!path.try_exists().unwrap());
+            Err(error)
+        })
+        .unwrap();
+        assert!(held.metadata().unwrap().len() > 0);
+        assert!(!path.try_exists().unwrap());
+        desc.remove_if_current(dir.path()).unwrap();
     }
 
     #[test]
@@ -3813,6 +3898,27 @@ mod tests {
         let e = api.action("restart", &json!({})).unwrap_err();
         assert!(e.starts_with("HTTP 409: no LaunchAgent in"), "{e}");
         assert!(api.health().is_ok());
+    }
+
+    #[test]
+    fn a_restart_for_an_update_never_counts_against_the_turns_it_cuts_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, _clock, daemon, server) = serve(dir.path());
+        let store = daemon.arc_store().unwrap();
+        let event = ouro_arc::InboundEvent {
+            transport: "cli",
+            idempotency_key: "long",
+            payload: &json!({}),
+        };
+        store.record_inbound(&event, 1).unwrap();
+        store.begin_turn("long", 3, 1).unwrap();
+        for (update, counts) in [(false, 1), (true, 0)] {
+            let _ = server
+                .client()
+                .action("restart", &json!({"update": update}));
+            let turn = store.turn_attempt("long").unwrap().unwrap();
+            assert_eq!(turn.fruitless, counts, "{update}");
+        }
     }
 
     #[test]
@@ -4807,7 +4913,8 @@ mod tests {
         assert!(req.trust_source.is_none());
         assert!(req.sender_name.is_none() && req.friend_id.is_none());
         let evidence = daemon.turn_evidence(&req);
-        let child = daemon.subagent_turn_config(&req, "synthetic-1", &evidence);
+        let turn = ouro_core::turn::TurnConfig::new("b", "s", "outward", "synthetic-1");
+        let child = daemon.subagent_turn_config(&req, &turn, &evidence);
         assert!(!child.system.is_empty());
         for block in &child.system {
             assert!(!block.text.contains("Fixture Relay"));

@@ -285,11 +285,11 @@ describe("ouro msg for an ouro-v2 agent", () => {
 
   it("sends nothing and says why when ouro-v2 is missing, the agent hasn't run here, or no agent has the name", async () => {
     const bundlesRoot = tempRoot("Agent Bundles")
-    const bundleRoot = v2Agent(bundlesRoot)
+    v2Agent(bundlesRoot)
     // Housesitter starts the turn itself when it reads "runs on ouro-v2".
     expect((await msg(bundlesRoot, null, "--to", "slugger", "hi")).result).toMatchObject({
       code: "v2-missing",
-      message: expect.stringMatching(new RegExp(`^slugger runs on ouro-v2.*'${bundleRoot}'`, "s")),
+      message: expect.stringMatching(/^slugger runs on ouro-v2, .*so nothing was sent\./),
     })
     writeBundle(bundlesRoot, "cy", { agentJson: V2_AGENT_JSON, meta: { engine: "rust-v2" } })
     const cloned = await msg(bundlesRoot, null, "--to", "cy", "hi")
@@ -405,8 +405,7 @@ describe("chat with an agent that runs on ouro-v2", () => {
     const refusal = await runOuroCli(["chat", "slugger"], deps).catch((error: unknown) => error)
 
     expect(refusal).toMatchObject({ code: "v2-missing" })
-    expect((refusal as Error).message).toContain(`<path to ouro-v2> chat --bundle ${bundleRoot}`)
-    expect((refusal as Error).message).toContain("engine/README.md#install-a-shared-binary")
+    expect((refusal as Error).message).toMatch(/run: ouro update|install-a-release/)
   })
 })
 

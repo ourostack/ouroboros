@@ -398,6 +398,9 @@ pub struct ApprovalCheckpoint {
     /// The trust of the turn that asked: once the call is answered, the turn goes on with no more.
     #[serde(default = "guest")]
     pub asker_trust: Trust,
+    /// The message the turn answers, which is not always the one that opened it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<crate::exec::Answers>,
     /// Index of the suspended call within the assistant message's tool uses.
     pub call_index: usize,
     /// Tool results already produced for earlier calls in the same assistant message.
@@ -473,6 +476,7 @@ impl ApprovalCheckpoint {
             expires_at_ms: now_ms.saturating_add(ttl_ms),
             min_approver_trust: Trust::Friend,
             asker_trust: Trust::Friend,
+            answers: None,
             call_index,
             completed,
             words_unsent: false,

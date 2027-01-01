@@ -120,7 +120,7 @@ impl Copies {
             return Ok(true);
         };
         let turn = self.store.poll_turn_attempt(&task_run(&task.id, due))?;
-        Ok(turn.is_none_or(|t| t.status != TurnStatus::Completed && t.fruitless >= t.attempts))
+        Ok(turn.is_none_or(|t| t.status != TurnStatus::Completed && !t.has_stepped))
     }
 
     /// Drops each cancel that its machine has carried out: a note it wrote since doesn't list
