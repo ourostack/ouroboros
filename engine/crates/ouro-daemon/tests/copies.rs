@@ -9772,9 +9772,7 @@ mod phone {
         assert_eq!(calls_left(&w), "");
     }
 
-    #[test]
-    fn a_phone_call_by_another_copy_says_who_shares_the_number() {
-        let (w, first, second, phone) = phone_on_the_first();
+    fn two_share_the_number(w: &World) {
         for machine in ["mini", "studio"] {
             for (id, name) in [("nora", "Nora"), ("omar", "Omar")] {
                 let who = json!({
@@ -9787,9 +9785,19 @@ mod phone {
                 std::fs::write(file, who.to_string()).unwrap();
             }
         }
-        let daemon = Arc::clone(&second.daemon);
-        let input = json!({"to": "+15550142", "for": "Omar", "opening": "Hi!"});
-        let rings = std::thread::spawn(move || tool_by(&daemon, "voice_call", &input));
+    }
+
+    fn phoning_for(whom: &str, from: &Copy) -> JoinHandle<Result<Value, String>> {
+        let daemon = Arc::clone(&from.daemon);
+        let input = json!({"to": "+15550142", "for": whom, "opening": "Hi!"});
+        std::thread::spawn(move || tool_by(&daemon, "voice_call", &input))
+    }
+
+    #[test]
+    fn a_phone_call_by_another_copy_says_who_shares_the_number() {
+        let (w, first, second, phone) = phone_on_the_first();
+        two_share_the_number(&w);
+        let rings = phoning_for("Omar", &second);
         let receipt = until_sent(&w, &[&first, &second], rings).unwrap();
         assert_eq!(receipt["via"], "mini");
         let rung = phone.rung.lock().unwrap().clone();
@@ -9797,6 +9805,20 @@ mod phone {
         for part in ["Nora and Omar share this number", "this call is for Omar"] {
             assert!(purpose.contains(part), "{part} in {purpose}");
         }
+    }
+
+    #[test]
+    fn a_phone_call_to_a_shared_number_is_the_same_call_however_its_person_is_named() {
+        let (w, first, second, phone) = phone_on_the_first();
+        two_share_the_number(&w);
+        let hook = refusing(&w, "answers");
+        let said = until_sent(&w, &[&first, &second], phoning_for("Omar", &second)).unwrap_err();
+        assert!(said.contains("may have rung"), "{said}");
+        std::fs::remove_file(&hook).unwrap();
+        w.pass(MINUTE, &[&first, &second]);
+        let receipt = until_sent(&w, &[&first, &second], phoning_for("omar", &second)).unwrap();
+        assert_eq!(receipt["outcome"], "answered");
+        assert_eq!(phone.rung.lock().unwrap().len(), 1);
     }
 
     /// The turn that asked for it is on the other machine, so nobody could answer the voice there.
