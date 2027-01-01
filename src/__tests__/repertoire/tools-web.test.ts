@@ -65,7 +65,7 @@ describe("fetch_url", () => {
     webTestHooks.timeoutMs = 20_000
     install()
   })
-  afterEach(() => { fake.current = undefined })
+  afterEach(() => { fake.current = undefined; vi.restoreAllMocks() })
 
   it("is a base tool with a short description", () => {
     expect(def.tool.function.description!.split(/(?<=\.)\s/).length).toBeLessThanOrEqual(2)
@@ -220,7 +220,6 @@ describe("fetch_url", () => {
     const limit = vi.spyOn(AbortSignal, "timeout")
     expect(await run({ url: "https://slow.example.com/" })).toBe("error: timed out after 0.03 seconds fetching https://slow.example.com/ (code: fetch-failed)")
     expect(limit.mock.calls).toEqual([[30]])
-    limit.mockRestore()
   })
 
   it("times out while reading a body that stalls", async () => {

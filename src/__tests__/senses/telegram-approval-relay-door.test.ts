@@ -228,7 +228,8 @@ describe("startApprovalRelaySocket", () => {
 
   it("stops reading and drops a client that keeps streaming past the limit, without stalling", async () => {
     const handle = vi.fn(async () => "denied" as const)
-    const socketPath = await listen(handle)
+    // Twice the test's limit, so the idle timer can't be what drops the client.
+    const socketPath = await listen(handle, 120_000)
     const total = 16 * 1024 * 1024
     const { seen, sent } = await flood(socketPath, total)
     expect(sent).toBeLessThan(total)

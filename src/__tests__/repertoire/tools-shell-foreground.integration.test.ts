@@ -61,7 +61,7 @@ describe("foreground shell process boundary", () => {
       const ready = readFileSync(join(home, "ready"), "utf8").trim()
       expect(ready).toMatch(/^[1-9]\d* [1-9]\d* [1-9]\d*\.$/)
       return ready.slice(0, -1).split(" ").map(Number)
-    }, { timeout: 10000 })
+    })
     for (const pid of pids) expect(process.kill(pid, 0)).toBe(true)
     expect(service.cancelTurn("first")).toBe(true)
     expect((await first).outcome).toBe("aborted")
@@ -70,7 +70,7 @@ describe("foreground shell process boundary", () => {
     expect(output).toHaveBeenCalledWith("long", expect.stringContaining("(code: command-cancelled)\nstdout:\nstarted"))
     await vi.waitFor(() => {
       for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }))
-    }, { timeout: 3000 })
+    })
   })
 
   it.skipIf(process.platform === "win32").each(["", "exec "])("Stop ends a program that starts its own session as the whole command: %ssetsid", async (exec) => {
