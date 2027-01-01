@@ -303,7 +303,7 @@ impl HostOs {
 }
 
 /// Everything the probes found on this host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub os: HostOs,
     pub native: Option<BackendReport>,

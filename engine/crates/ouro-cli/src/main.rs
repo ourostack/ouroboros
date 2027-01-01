@@ -25,6 +25,17 @@ fn main() {
         eprint!("{}", out.stderr);
         std::process::exit(out.exit);
     }
+    // A later version's daemon starts this for each command that has to outlive it. This one only
+    // has to answer, for a daemon of that version that is still there when it is put back.
+    if let [run, folder] = &args[..]
+        && run == "run-command"
+    {
+        let ran = ouro_daemon::Apart::at(folder).run();
+        if let Err(why) = &ran {
+            eprintln!("{why}");
+        }
+        std::process::exit(i32::from(ran.is_err()));
+    }
     let stdout: Box<dyn std::io::Write + Send> = Box::new(std::io::stdout());
     let out = ouro_cli::run_printing(
         &args,

@@ -95,7 +95,8 @@ use ouro_providers::{
     HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, model_context_window,
     output_limit,
 };
-use ouro_sandbox::Sandbox;
+pub use ouro_sandbox::Apart;
+use ouro_sandbox::{Asked, Sandbox, Stands};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{StagedMedia, magic_matches, read_vlm_image_bytes};
 pub use ouro_sense_host::runner::REFUSAL_REPLY;
@@ -861,6 +862,15 @@ fn said_in(send: &Value, receipt: &Value) -> String {
         said.extend(std::iter::repeat_n("[you sent a file here]", files));
     }
     said.join("\n")
+}
+
+/// Where in the bundle the folders of commands that run apart from the daemon are.
+const APART: &str = "state/commands";
+
+/// Ends every command that runs apart from the daemon of the agent in `bundle`, once that daemon is
+/// gone and none comes to wait for them.
+pub fn end_commands(bundle: &Path) {
+    Apart::discard_all(&bundle.join(APART));
 }
 
 struct SharedState {
@@ -4695,6 +4705,100 @@ impl Daemon {
         Ok(())
     }
 
+    /// Ends the commands that run apart from the daemon ([`Apart`]) for a turn that is over. The
+    /// others go on, and their turn waits for them ([`Self::wait_for_commands`]).
+    pub(crate) fn end_unwanted_commands(&self, arc: &ArcStore) {
+        for (command, asked) in Apart::all(&self.bundle().root().join(APART)) {
+            let turn = arc.poll_turn_attempt(&asked.turn);
+            // One that can't be read now is looked at again the next time.
+            let over = turn.is_ok_and(|turn| {
+                turn.is_none_or(|t| {
+                    matches!(
+                        t.status,
+                        ouro_arc::TurnStatus::Completed | ouro_arc::TurnStatus::Abandoned
+                    )
+                })
+            });
+            if over {
+                let _ = command.discard();
+            }
+        }
+    }
+
+    /// The commands turn `key` was cut off in that ran apart from the daemon.
+    fn left_commands(&self, key: &str) -> Vec<(Apart, Asked)> {
+        let mut left = Apart::all(&self.bundle().root().join(APART));
+        left.retain(|(_, asked)| asked.turn == key);
+        left
+    }
+
+    /// Waits for the commands in `left` that the last step in `history` still has open, and keeps
+    /// their results for [`resume::find`]. A clean turn leaves that step out, so its commands are
+    /// ended. `cancel` stops them too.
+    fn wait_for_commands(
+        &self,
+        req: &TurnRequest,
+        shared: &SharedState,
+        key: &str,
+        history: &[Message],
+        left: &[(Apart, Asked)],
+        cancel: &CancelToken,
+    ) -> Result<()> {
+        let stop = CancelToken::new();
+        if req.clean_context {
+            stop.cancel();
+        }
+        let cancel = if req.clean_context { &stop } else { cancel };
+        let running = shared.arc.poll_turn_attempt(key)?;
+        // Read before this check, the number is this attempt's own.
+        let Some(attempt) = running
+            .filter(|_| !cancel.is_abandoned())
+            .map(|t| t.attempts)
+        else {
+            return Ok(());
+        };
+        let mut open = resume::cut_calls(req, key, history);
+        // An earlier attempt may have been cut off between keeping a result and what comes after.
+        let mut told = resume::results_of(history, key);
+        for kept in shared.arc.kept_call_results(key)? {
+            open.retain(|call| kept["tool_use_id"] != **call);
+            told.extend(kept["tool_use_id"].as_str().map(str::to_string));
+        }
+        for (command, asked) in left {
+            if !req.clean_context && !open.contains(&asked.call) {
+                // The agent may have been told where its full output is.
+                let _ = if told.contains(&asked.call) {
+                    command.remove()
+                } else {
+                    command.discard()
+                };
+                continue;
+            }
+            if matches!(command.stands(), Stands::Waits | Stands::Runs) {
+                // A restart while it waits isn't an attempt that failed. One that has ended is no
+                // wait: a turn that ends the daemon each time it goes on is still given up.
+                // Unnoted, it only counts as one.
+                let _ = shared.arc.note_turn_waits(key);
+            }
+            let guest = req.trust.is_guest();
+            let (place, redactor) = (&shared.files, &self.redactor);
+            let out = ouro_hands::wait_for(command, asked, guest, cancel, place, redactor);
+            if req.clean_context {
+                let _ = command.discard();
+                continue;
+            }
+            if cancel.is_abandoned() {
+                // Another attempt has the turn now, and reads what this one left.
+                return Ok(());
+            }
+            let result = ContentBlock::tool_result(&asked.call, out.content, out.is_error);
+            let result = serde_json::to_value(&result).map_err(ArcError::from)?;
+            shared.arc.keep_call_result(key, attempt, &result)?;
+            let _ = command.remove();
+        }
+        Ok(())
+    }
+
     /// At start: the turns the previous run was cut off in, ready to run again, oldest first.
     /// The scheduler runs its own again when it claims their occurrence, and each sense its own
     /// when it connects. One that can't run again is told in the log and by `doctor`. A turn whose
@@ -4766,6 +4870,9 @@ impl Daemon {
             );
         }
         let mut in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
+        if in_doubt.is_none() {
+            Apart::tidy(&self.bundle().root().join(APART));
+        }
         let left = RefCell::new(BTreeMap::new());
         let elsewhere = arc.elsewhere();
         // Nothing is given up in here, so that the agent is told of it first.
@@ -4941,6 +5048,7 @@ impl Daemon {
             }
             Ok(())
         });
+        self.end_unwanted_commands(&arc);
         if let Err(error) = settled {
             // The next start finds them again. The turns that can go on don't wait for that.
             let now = self.clock.now_ms();
@@ -8037,6 +8145,17 @@ impl Daemon {
                 preparation.next(Phase::History);
             }
         }
+        // A turn can end before it gets here, and what it left shouldn't run beside this one.
+        self.end_unwanted_commands(&shared.arc);
+        let (mut mailbox, mut listed) = (mailbox, None);
+        let left = self.left_commands(key);
+        if !left.is_empty() {
+            // Opened early, so the turn can be stopped while it waits.
+            let (cancel, listing) = self.open_mailbox(req, Some(key), mailbox);
+            self.wait_for_commands(req, shared, key, &history, &left, &cancel)?;
+            mailbox = TurnMailbox::Caller(cancel.clone());
+            listed = Some((cancel, listing));
+        }
         // The results a restart just added are in no saved history yet.
         let mut unsaved = None;
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
@@ -8143,8 +8262,11 @@ impl Daemon {
         mailbox.beat();
         preparation.next(Phase::Board);
         let view = view.for_board(req);
-        // List the turn before it reads the board.
-        let (cancel, mut listing) = self.open_mailbox(req, Some(key), mailbox);
+        // List the turn before it reads the board. One that waited for a command is listed already.
+        let (cancel, mut listing) = match listed {
+            Some(listed) => listed,
+            None => self.open_mailbox(req, Some(key), mailbox),
+        };
         let inner_model =
             (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
         let mut board_bytes = 0;

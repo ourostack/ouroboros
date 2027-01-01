@@ -347,3 +347,52 @@ fn a_job_whose_log_is_longer_than_shown_says_so_and_names_the_file() {
         }
     }
 }
+
+#[test]
+fn what_a_command_of_unknown_end_printed_does_not_stay() {
+    use ouro_sandbox::{Apart, Asked, Capabilities, CommandSpec, Ended, HostOs, RunOutput};
+    let dir = tempfile::tempdir().unwrap();
+    let asked = Asked {
+        turn: "k".into(),
+        session: "s".into(),
+        call: "c".into(),
+        spec: SandboxSpec::unsandboxed("owner"),
+        command: CommandSpec::new("/bin/sh", &["-c", "true"], dir.path()),
+        capabilities: Capabilities {
+            os: HostOs::current(),
+            native: None,
+            containers: Vec::new(),
+        },
+        overflow_dir: None,
+    };
+    let command = Apart::ask(&dir.path().join("commands/c"), &asked).unwrap();
+    let full = dir.path().join("full.log");
+    std::fs::write(&full, "as it was printed").unwrap();
+    // Stopped for being late by a daemon that didn't live to say so.
+    let ended: Ended = Ok(RunOutput {
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        stdout_truncated: true,
+        stderr_truncated: false,
+        timed_out: false,
+        cancelled: true,
+        backend: String::new(),
+        fell_back: false,
+        overflow_artifact: Some(full.clone()),
+        cut_streams: Vec::new(),
+    });
+    let ended = serde_json::to_string(&ended).unwrap();
+    std::fs::write(command.folder().join("ended.json"), ended).unwrap();
+    let place = Place::new(dir.path(), dir.path(), None);
+    let (turn, redactor) = (CancelToken::new(), SecretRedactor::new());
+    let told = wait_for(&command, &asked, false, &turn, &place, &redactor);
+    assert!(told.is_error && told.content.contains("may or may not have finished"));
+    assert!(!full.exists() && !command.folder().exists());
+    // Its folder is gone, as when somebody ended it, so nobody may call it unstarted.
+    let told = wait_for(&command, &asked, false, &turn, &place, &redactor);
+    assert!(
+        told.content.contains("may or may not have finished"),
+        "{told:?}"
+    );
+}

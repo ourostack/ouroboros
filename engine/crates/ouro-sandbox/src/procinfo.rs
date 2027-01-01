@@ -162,6 +162,24 @@ fn ps_locale() -> std::io::Result<libc::locale_t> {
     Ok(*LOCALE.get_or_init(|| locale as usize) as libc::locale_t)
 }
 
+/// [`inspect`], with a token that another process reads the same even in another time zone or
+/// locale. [`inspect`]'s own can't change, because older versions saved it.
+#[cfg(target_os = "macos")]
+pub(crate) fn inspect_for_others(pid: u32) -> std::io::Result<Option<ProcInfo>> {
+    Ok(kernel_info(pid)?.map(|info| {
+        let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = info.start;
+        let seconds = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
+        let micros = u64::from(u32::from_ne_bytes([i, j, k, l]));
+        ProcInfo {
+            start_token: seconds.wrapping_mul(1_000_000).wrapping_add(micros),
+            zombie: info.zombie,
+        }
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) use inspect as inspect_for_others;
+
 /// The process with this pid, or `None` when there is none. An error means the look itself failed,
 /// which says nothing about the process.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]

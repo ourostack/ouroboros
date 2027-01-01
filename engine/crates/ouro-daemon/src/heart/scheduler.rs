@@ -1518,8 +1518,9 @@ impl BackgroundScheduler {
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
-    /// in `state/` ([`crate::heart::upkeep`]), so nothing the bundle leaves behind grows forever. It also moves
-    /// what older versions kept elsewhere to where it is read now, old asks onto cards among it.
+    /// in `state/` ([`crate::heart::upkeep`]) and removes what the commands of turns that are over
+    /// left, so nothing the bundle leaves behind grows forever. It also moves what older versions
+    /// kept elsewhere to where it is read now, old asks onto cards among it.
     fn sweep_state(&self) {
         const EVERY_MS: u64 = 60 * 60 * 1000;
         let now_ms = self.daemon.clock().now_ms();
@@ -1548,6 +1549,7 @@ impl BackgroundScheduler {
         if bundle_db_path(root).exists() {
             match self.daemon.arc_store() {
                 Ok(arc) => {
+                    self.daemon.end_unwanted_commands(&arc);
                     (cares_moved, cares_error) =
                         super::cares::move_to_page(&arc, root, &format_iso8601_utc(now_ms));
                 }

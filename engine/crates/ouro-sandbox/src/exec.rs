@@ -6,7 +6,7 @@ use crate::spec::{BackendKind, CommandSpec, ContainerRuntime, Limits, SYSTEM_PAT
 use crate::stop::Foreground;
 use crate::timeout;
 use ouro_core::{Alive, CancelToken};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -42,7 +42,7 @@ pub fn exit_code(status: std::process::ExitStatus) -> Option<i32> {
     status.code()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunOutput {
     pub exit_code: Option<i32>,
     pub stdout: String,
@@ -56,7 +56,7 @@ pub struct RunOutput {
     /// Full captured output when it exceeded the inline cap.
     pub overflow_artifact: Option<PathBuf>,
     /// The streams that said more than `max_capture_bytes`, so their ends were not kept.
-    pub cut_streams: Vec<&'static str>,
+    pub cut_streams: Vec<String>,
 }
 
 pub struct Detached {
@@ -354,7 +354,8 @@ pub(crate) fn run_until(
     let ((out_bytes, out_cut), (err_bytes, err_cut)) = (join(out), join(err));
     let cut_streams = [("stdout", out_cut), ("stderr", err_cut)]
         .into_iter()
-        .filter_map(|(name, cut)| cut.then_some(name))
+        .filter(|(_, cut)| *cut)
+        .map(|(name, _)| name.to_string())
         .collect();
     let out_full = ouro_core::console::read_lossy(&out_bytes);
     let err_full = ouro_core::console::read_lossy(&err_bytes);
@@ -473,7 +474,7 @@ mod tests {
 
     #[test]
     fn output_past_the_limit_is_named_and_keeps_only_whole_letters() {
-        for (cap, kept, cut) in [(3, "aé", vec![]), (2, "a", vec!["stdout"])] {
+        for (cap, kept, cut) in [(3, "aé", vec![]), (2, "a", vec!["stdout".to_string()])] {
             let mut command = Command::new("/bin/sh");
             command.args(["-c", r"printf 'a\303\251'"]);
             let launch = Launch {

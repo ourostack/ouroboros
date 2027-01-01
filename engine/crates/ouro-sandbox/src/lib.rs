@@ -14,6 +14,7 @@
 //! * [`SandboxSpec::unsandboxed`] is the owner's own commands: they run as their terminal would
 //!   run them, and the result's backend is [`BackendKind::Unsandboxed`].
 
+mod apart;
 #[cfg(windows)]
 mod appcontainer;
 mod canary;
@@ -51,6 +52,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+pub use apart::{Apart, Asked, Ended, Stands};
 pub use container::{RealContainerProbe, args as container_args, container_path};
 pub use exec::{ContainerHandle, Detached, Launch, RunOutput, exit_code, kill_tree, try_kill_tree};
 pub use landlock::{
