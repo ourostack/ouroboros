@@ -4,8 +4,8 @@
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, ToolCall,
-    ToolContext, ToolExecutor, Trust,
+    CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream,
+    ToolCall, ToolContext, ToolExecutor, Trust,
 };
 use ouro_daemon::friend_context::build_friend_context;
 use ouro_daemon::{Daemon, MemoryTools, SyntheticModel, TurnRequest};
