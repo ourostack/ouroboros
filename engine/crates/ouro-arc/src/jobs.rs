@@ -427,13 +427,16 @@ pub struct JobMonitor {
 }
 
 /// How many matching lines a monitor let go of, because it keeps only the latest.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LeftOut {
     #[serde(default)]
     pub matched: usize,
     /// Those an earlier run of the command had printed too, counted apart.
     #[serde(default)]
     pub repeats: usize,
+    /// The jobs whose logs have them: a command started again runs as another job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<String>,
 }
 
 impl LeftOut {

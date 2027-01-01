@@ -31,10 +31,16 @@ function commentAt(lines, i) {
 /** Each place `source` cuts something short: the function it is in, its line and whether it says how that is told. */
 function findCuts(file, source) {
   const lines = source.split("\n")
-  const tests = lines.findIndex((line, i) => /^#\[cfg\(test\)\]/.test(line) && /^(?:#\[.*\]\s*)*(?:pub )?mod \w+ \{/.test(lines.slice(i + 1, i + 4).join("")))
+  const testsAt = (i) => /^#\[cfg\(test\)\]/.test(lines[i]) && /^(?:#\[.*\]\s*)*(?:pub )?mod \w+ \{/.test(lines.slice(i + 1, i + 4).join(""))
   const cuts = []
   let inside = "(no function)"
-  lines.slice(0, tests < 0 ? lines.length : tests).forEach((line, i) => {
+  let inTests = false
+  lines.forEach((line, i) => {
+    // Code may follow a module of tests, which ends at the first brace in the first column.
+    if (inTests || testsAt(i)) {
+      inTests = line !== "}"
+      return
+    }
     const code = line.replace(/\/\/.*$/, "")
     const opened = code.match(/^\s*(?:pub(?:\([a-z ]+\))? )?(?:const |async |unsafe )*fn (\w+)/)
     if (opened) inside = opened[1]
@@ -53,13 +59,18 @@ function count(cuts) {
   return files
 }
 
-/** Names each function with more unmarked cuts than the list from before the rule has for it. */
+/** Names each function whose unmarked cuts aren't those the list from before the rule has for it. */
 function checkCuts(cuts, listed) {
   const now = count(cuts)
   const unsaid = cuts.filter((cut) => !cut.said)
   const errors = unsaid
     .filter(({ file, name }) => now[file][name] > ((listed[file] || {})[name] || 0))
     .map(({ file, name, line }) => `${file}:${line}: ${name}: ${FAILURE}`)
+  for (const [file, names] of Object.entries(listed)) {
+    for (const [name, times] of Object.entries(names)) {
+      if (((now[file] || {})[name] || 0) < times) errors.push(`${file}: ${name} is settled; take it off ${LIST} (--write does it)`)
+    }
+  }
   return { errors, left: unsaid.length }
 }
 

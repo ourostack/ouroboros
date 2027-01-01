@@ -819,6 +819,7 @@ pub(super) fn end_cancelled(
         monitor.matched = wake.lines;
         wake.repeats.append(&mut monitor.repeats);
         monitor.repeats = wake.repeats;
+        // Its jobs aren't carried over: the answer to a cancel names none.
         monitor.left_out.matched += wake.left_out.matched;
         monitor.left_out.repeats += wake.left_out.repeats;
     }
@@ -921,6 +922,7 @@ fn read_lines(
         monitor.matched_since_ms.get_or_insert(now_ms);
     }
     let left_out = &mut monitor.left_out;
+    let before = left_out.total();
     for (unsaid, left_out) in [
         (&mut monitor.matched, &mut left_out.matched),
         (&mut monitor.repeats, &mut left_out.repeats),
@@ -929,6 +931,9 @@ fn read_lines(
         // told: the count goes with the lines kept, and `earlier` says it
         unsaid.drain(..over);
         *left_out += over;
+    }
+    if left_out.total() > before && !left_out.jobs.contains(&monitor.job_id) {
+        left_out.jobs.push(monitor.job_id.clone());
     }
     monitor.offset += read.bytes;
     read.caught_up
@@ -1689,14 +1694,14 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
     }
     if !wake.lines.is_empty() {
         text.push_str(&format!("Matched lines:\n{}\n", wake.lines.join("\n")));
-        text.push_str(&earlier(monitor, wake.left_out.matched));
+        text.push_str(&earlier(monitor, wake, wake.left_out.matched));
     }
     if !wake.repeats.is_empty() {
         text.push_str(&format!(
             "An earlier run of the command had already printed these, so they're maybe old news:\n{}\n",
             wake.repeats.join("\n")
         ));
-        text.push_str(&earlier(monitor, wake.left_out.repeats));
+        text.push_str(&earlier(monitor, wake, wake.left_out.repeats));
         if wake.lines.is_empty() && !wake.last {
             text.push_str("This wake isn't counted.\n");
         }
@@ -1737,7 +1742,7 @@ pub(crate) fn found_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &st
 }
 
 /// Says that `n` more lines matched before those a wake shows, and where they may still be.
-fn earlier(monitor: &JobMonitor, n: usize) -> String {
+fn earlier(monitor: &JobMonitor, wake: &MonitorWake, n: usize) -> String {
     let lines = match n {
         0 => return String::new(),
         1 => "1 more line matched".to_string(),
@@ -1747,9 +1752,9 @@ fn earlier(monitor: &JobMonitor, n: usize) -> String {
         "Look at where the events come from for what you missed.".to_string()
     } else {
         format!(
-            "`job_status` with job_id `{}` shows the end of the job's output, and names the file \
-             with all of it when there is more.",
-            monitor.job_id
+            "`job_status` with job_id `{}` shows the end of that job's output, and names the file \
+             with all of it except to guests.",
+            wake.left_out.jobs.join("` or `")
         )
     };
     format!("{lines} before these and can't be shown here. {find}\n")
@@ -1767,7 +1772,7 @@ fn event_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str) -> Strin
         format!(
             "Event (you watch for `{pattern}`):\n{}\n{}",
             wake.lines.join("\n"),
-            earlier(monitor, wake.left_out.matched)
+            earlier(monitor, wake, wake.left_out.matched)
         )
     };
     text.push_str(&still_watching(

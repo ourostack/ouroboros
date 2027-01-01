@@ -26,6 +26,13 @@
   "engine/crates/ouro-core/src/console.rs": {
     "after_cut": 1
   },
+  "engine/crates/ouro-core/src/exec.rs": {
+    "take": 1,
+    "said": 1,
+    "step_note_ids": 1,
+    "finish_guidance": 2,
+    "take_guidance": 1
+  },
   "engine/crates/ouro-core/src/friend_files.rs": {
     "hash": 1
   },

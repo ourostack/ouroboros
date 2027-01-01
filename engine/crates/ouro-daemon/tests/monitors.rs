@@ -1435,8 +1435,8 @@ fn a_wake_says_how_many_matching_lines_it_leaves_out() {
     let job = w.record(&id).job_id;
     let left_out = format!(
         "hit 31\n12 more lines matched before these and can't be shown here. `job_status` with \
-         job_id `{job}` shows the end of the job's output, and names the file with all of it when \
-         there is more.\n"
+         job_id `{job}` shows the end of that job's output, and names the file with all of it \
+         except to guests.\n"
     );
     assert!(prompt.contains("Matched lines:\nhit 12\n"), "{prompt}");
     assert!(prompt.contains(&left_out), "{prompt}");
@@ -1447,6 +1447,23 @@ fn a_wake_says_how_many_matching_lines_it_leaves_out() {
     );
     let (answer, _) = w.call("cancel_scheduled_task", json!({"id": id}));
     assert!(answer.get("unsent_left_out").is_none(), "{answer}");
+
+    // A command started again runs as another job, and the lines are in the first one's log.
+    let killed = "if [ -f ran ]; then sleep 60; fi; touch ran; i=0; while [ $i -lt 32 ]; do \
+                  echo hit $i; i=$((i+1)); done; kill -KILL $$";
+    let line = json!({"wake_on": "line", "match": "hit", "max_wakes": 5});
+    let killed = w.monitor(killed, line).unwrap();
+    let first = w.record(&killed).job_id;
+    assert!(wait_for(|| w.job(&killed).status == JobStatus::Exited));
+    assert_eq!(w.scheduler.tick().monitors_fired, [killed.as_str()]);
+    assert_ne!(w.record(&killed).job_id, first);
+    let prompt = w.model.all().pop().unwrap();
+    let left_out = format!(
+        "12 more lines matched before these and can't be shown here. \
+                            `job_status` with job_id `{first}` shows"
+    );
+    assert!(prompt.contains(&left_out), "{prompt}");
+    w.call("cancel_scheduled_task", json!({"id": killed}));
 
     let made = json!({"title": "Build", "prompt": "Check it", "on_event": "^build"});
     let (made, _) = w.call("schedule_task", made);
