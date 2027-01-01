@@ -7,5 +7,7 @@ mod imessage;
 mod imessage_delight;
 mod late_files;
 mod media_and_quotes;
+#[path = "../../../test-support/patience.rs"]
+mod patience;
 mod rich_text;
 mod stock_helper;

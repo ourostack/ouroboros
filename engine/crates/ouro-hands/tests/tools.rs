@@ -1,3 +1,4 @@
+use crate::patience::eventually as wait_for;
 use ouro_arc::{ArcStore, JobStatus, NewJob};
 use ouro_core::exec::*;
 use ouro_core::hooks::Hooks;
@@ -453,17 +454,6 @@ fn can_sandbox(work: &Path) -> bool {
     Sandbox::detect()
         .select(&spec().reads(work).writes(work))
         .is_ok()
-}
-
-fn wait_for(mut done: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < end {
-        if done() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    false
 }
 
 #[test]
@@ -968,7 +958,7 @@ fn background_jobs_survive_a_restart_and_can_be_killed() {
     let first = manager(state.path(), sandbox.clone());
     let spec = spec().reads(work.path()).writes(work.path());
     let long = first
-        .start(&spec, "echo started; sleep 60", work.path(), &ctx())
+        .start(&spec, "echo started; sleep 600", work.path(), &ctx())
         .unwrap();
     let quick = first
         .start(&spec, "echo quick; exit 3", work.path(), &ctx())

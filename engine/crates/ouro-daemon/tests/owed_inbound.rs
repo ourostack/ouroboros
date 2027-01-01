@@ -6,6 +6,7 @@
 //! the group owes an answer, and when the daemon starts on the fixed build the group gets its
 //! answer with no new message from anyone.
 
+use crate::patience::{PATIENCE as WAIT, until as wait_for};
 use ouro_arc::OWED_REPLAY_PREFIX;
 use ouro_core::{
     CancelToken, Clock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
@@ -27,7 +28,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const WAIT: Duration = Duration::from_secs(30);
 /// 2026-12-20T15:00:00Z.
 const T15: u64 = 1_797_778_800_000;
 const HOUR: u64 = 60 * 60 * 1000;
@@ -286,17 +286,6 @@ impl Running {
     fn requests(&self) -> Vec<String> {
         self.provider.requests.lock().unwrap().clone()
     }
-}
-
-fn wait_for(what: &str, cond: impl Fn() -> bool) {
-    let end = Instant::now() + WAIT;
-    while Instant::now() < end {
-        if cond() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("timed out waiting for {what}");
 }
 
 #[test]

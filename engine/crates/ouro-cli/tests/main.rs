@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../../test-support/patience.rs"]
+mod patience;
 #[cfg(windows)]
 mod windows_vault_auth;
 

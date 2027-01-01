@@ -1,6 +1,7 @@
 //! How replies read on a phone, what a tapback keeps about the message it reacted to, and that
 //! the typing indicator never outlives the work it shows.
 
+use crate::patience::until as wait_until;
 use ouro_sense_sdk::{
     ContentBlock, HostMeta, MemorySink, OutboundKind, OutboundParams, SenseHandler, TelemetrySink,
     TypingParams, TypingState, now_ms,
@@ -898,14 +899,6 @@ fn message(key: &str, text: &str) -> OutboundParams {
         text: text.into(),
         composed_ui: None,
         attachments: vec![],
-    }
-}
-
-fn wait_until(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

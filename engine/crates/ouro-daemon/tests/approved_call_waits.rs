@@ -1,6 +1,7 @@
 //! An approval answered while its tool server is still starting, as right after the daemon
 //! restarts, waits for that start instead of being spent on a tool nobody lists yet.
 
+use crate::patience::until as eventually;
 use ouro_core::{CancelToken, Trust};
 use ouro_daemon::{
     ControlConfig, ControlServer, Daemon, DaemonTurnRunner, SyntheticModel, TurnRequest,
@@ -62,14 +63,6 @@ fn mock_slow_server() {
             _ => json!({}),
         };
         println!("{}", json!({"jsonrpc": "2.0", "id": id, "result": result}));
-    }
-}
-
-fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !check() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

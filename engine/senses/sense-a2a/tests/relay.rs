@@ -3,6 +3,7 @@
 
 use crate::delivery::{endpoint, message};
 use crate::handoff::Bundle;
+pub(crate) use crate::patience::until;
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
     AttachmentRef, Frame, HealthStatus, Limits, NullSink, SenseHandler, code, method, now_ms,
@@ -169,14 +170,6 @@ impl FakeRelay {
 
     pub(crate) fn waiting_for(&self, did: &str) -> usize {
         self.state.lock().unwrap().boxes[did].queue.len()
-    }
-}
-
-pub(crate) fn until(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !done() {
-        assert!(Instant::now() < deadline, "never happened: {what}");
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

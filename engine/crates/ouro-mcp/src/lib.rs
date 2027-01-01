@@ -26,6 +26,10 @@ pub mod oauth;
 pub mod server;
 pub mod util;
 
+#[cfg(test)]
+#[path = "../../../test-support/patience.rs"]
+mod patience;
+
 pub use acp::*;
 pub use client::*;
 pub use error::{McpError, Result};
