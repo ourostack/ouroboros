@@ -460,7 +460,7 @@ export function usage(): string {
     "  ouro backup list [--agent <name>] [--json]",
     "  ouro backup verify <file or name> [--agent <name>] [--json]",
     "  ouro backup [--agent <name>] [--keep <n>] [--out <path>] [--json]",
-    "  ouro restart [--agent <name>] [--json]",
+    "  ouro restart [--agent <name>] [--sense <name>] [--json]",
     "  ouro mind [--agent <name>] [--wait <seconds>] [--json]",
     "  ouro undo-later keep [<number>] [--agent <name>] [--json]",
     "  ouro undo-later <command> --what <the change> [--minutes <n>] [--agent <name>] [--json]",
@@ -484,6 +484,7 @@ export function usage(): string {
     "  ouro mcp canary [--agent <name>] [--json]",
     "  ouro mcp-serve [--agent <name>] [--friend <id>]",
     "  ouro acp-serve [--agent <name>] [--friend-id <id>] [--workbench-mcp [path]] [--observe-only]",
+    "  ouro acp-serve [--agent <name>] [--trust <stranger|acquaintance|friend|own|family>] [--lane <outward|inner>]",
     "  ouro update [--check]",
     "  ouro update <installed-version>",
     "  ouro rollback [<version>] [--force]",
@@ -2404,7 +2405,9 @@ export function parseMcpServeCommand(args: string[]): OuroCliCommand & { socketO
 }
 
 export function parseAcpServeCommand(args: string[]): OuroCliCommand {
-  const usage = "Usage: ouro acp-serve [--agent <name>] [--friend-id <id>] [--socket <path>] [--workbench-mcp [path]] [--observe-only]"
+  const usage = "Usage: ouro acp-serve [--agent <name>] [--friend-id <id>] [--socket <path>] [--workbench-mcp [path]] [--observe-only] [--trust <stranger|acquaintance|friend|own|family>] [--lane <outward|inner>]"
+  const choices: Record<string, string[]> = { "--trust": ["stranger", "acquaintance", "friend", "own", "family"], "--lane": ["outward", "inner"] }
+  const chosen: { trust?: string; lane?: string } = {}
   let agent: string | undefined
   let friendId: string | undefined
   let socketOverride: string | undefined
@@ -2423,6 +2426,12 @@ export function parseAcpServeCommand(args: string[]): OuroCliCommand {
       continue
     }
     const next = args[i + 1]
+    if (Object.hasOwn(choices, token)) {
+      if (!choices[token].includes(next)) throw new Error(`${token} takes one of: ${choices[token].join(", ")}\n${usage}`)
+      chosen[token === "--trust" ? "trust" : "lane"] = next
+      i += 1
+      continue
+    }
     if (token === "--agent" || token === "--friend-id" || token === "--socket") {
       if (!next || next.startsWith("--")) throw new Error(`${token} requires a value\n${usage}`)
       if (token === "--agent") agent = next
@@ -2441,6 +2450,7 @@ export function parseAcpServeCommand(args: string[]): OuroCliCommand {
     ...(socketOverride ? { socketOverride } : {}),
     ...(workbenchMcp !== undefined ? { workbenchMcp } : {}),
     ...(observeOnly ? { observeOnly: true } : {}),
+    ...chosen,
   }
 }
 

@@ -22,7 +22,7 @@ In Ouroboros v2, core `engine/` contains zero commerce, Stripe, or flight-bookin
 
 ## v1 to v2 Cutover Steps
 
-1. Run `ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json` and confirm `state/commerce/` is preserved.
+1. Run `ouro doctor --agent <agent> --json` and confirm `state/commerce/` is preserved.
 2. Pin and enable `commerce` from `plugins/marketplace.json` in `plugins.lock.json` and `agent.json`.
 3. Verify `commerce_access_log` reads existing v1 audit history cleanly and `commerce_card_list` returns card IDs and last-4 digits only (zero PAN/CVC).
 4. Prove the safety gates before live spend:

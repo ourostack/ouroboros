@@ -1243,9 +1243,11 @@ async function serveFromV2(command: Extract<ResolvedOuroCliCommand, { kind: "mcp
   if (v1Flag) {
     throw Object.assign(new Error(`${v1Flag} works only for agents on v1, and ${agent} runs on ouro-v2. Without it, run: ouro ${kind} --agent ${shellArg(agent)}`), { code: "v1-only-flag" })
   }
-  const friend = command.kind === "mcp-serve" && command.friendId ? ["--friend", command.friendId] : []
+  const extra = command.kind === "mcp-serve"
+    ? command.friendId ? ["--friend", command.friendId] : []
+    : [...(command.trust ? ["--trust", command.trust] : []), ...(command.lane ? ["--lane", command.lane] : [])]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
-  const exitCode = await (deps.runV2Command ?? runV2Command)(kind, [kind, "--bundle", bundleRoot, ...friend])
+  const exitCode = await (deps.runV2Command ?? runV2Command)(kind, [kind, "--bundle", bundleRoot, ...extra])
   if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "it can't be served")
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
@@ -10237,6 +10239,11 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   }
 
   if (command.kind === "acp-serve") {
+    // Dropped quietly, the client would get more or less than was asked for.
+    const v2Flag = command.trust ? "--trust" : command.lane ? "--lane" : undefined
+    if (v2Flag) {
+      throw Object.assign(new Error(`${v2Flag} works only for agents on ouro-v2, and ${command.agent} runs on v1. Without it, run: ouro acp-serve --agent ${shellArg(command.agent)}`), { code: "v2-only-flag" })
+    }
     const createAcpServer = deps.createAcpServer ?? (await import("../../senses/acp-server")).createAcpServer
     const resolveFriendId = deps.resolveFrontendFriendId ?? resolveFrontendFriendId
     const friendId = await resolveFriendId({

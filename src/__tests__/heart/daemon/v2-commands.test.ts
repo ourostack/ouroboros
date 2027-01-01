@@ -74,6 +74,7 @@ describe("commands ouro-v2 does", () => {
     [["backup", "verify", "a b.db"], "backup verify"],
     [["backup", "--keep", "14"], "backup"],
     [["restart", "--json"], "restart"],
+    [["restart", "--sense", "mail"], "restart"],
     [["undo-later", "cp a b", "--what", "a new model", "--minutes", "10"], "undo-later"],
     [["undo-later", "keep", "2"], "undo-later keep"],
     [["cancel", "--session", "cli"], "cancel"],
@@ -550,7 +551,8 @@ describe("commands ouro-v2 does", () => {
       const shared = [...flags.matchAll(/\b([A-Z][A-Z_]+),/g)].flatMap(([, constant]) => new RegExp(`const ${constant}: Flag =[^"]*"([^"]+)"`).exec(table)?.[1] ?? [])
       const own = [...flags.matchAll(/Flag::\w+\(\s*"([^"]+)"/g)].map(([, flag]) => flag)
       for (const flag of [...shared, ...own]) {
-        const expected = ONLY_OURO_V2.includes(flag) ? "refuse" : "pass"
+        // One sense can be restarted by anyone; `senses` and others take the flag from ouro alone.
+        const expected = ONLY_OURO_V2.includes(flag) && !(name === "restart" && flag === "sense") ? "refuse" : "pass"
         expect(gateCommandArgs([...name.split(" "), `--${flag}=x`, ...(name === "approvals decide" ? ["--checkpoint=c", "--digest=d", "--why", "x"] : [])]).kind, `ouro ${name} --${flag}`).toBe(expected)
       }
     }
@@ -568,6 +570,7 @@ describe("coding tools and an agent on ouro-v2", () => {
     [["mcp-serve", "--agent", "slugger"], []],
     [["mcp-serve", "--agent", "slugger", "--friend", "ari", "--socket", "/tmp/old.sock"], ["--friend", "ari"]],
     [["acp-serve", "--agent", "slugger", "--socket", "/tmp/old.sock"], []],
+    [["acp-serve", "--agent", "slugger", "--lane", "inner", "--trust", "friend"], ["--trust", "friend", "--lane", "inner"]],
   ])("ouro-v2 serves it for %j", async (args, extra) => {
     const bundlesRoot = home({ slugger: "v2" })
     const { deps, run } = cli(bundlesRoot, { runV2Command: vi.fn(async () => 3).mockResolvedValueOnce(0) })
@@ -596,6 +599,10 @@ describe("coding tools and an agent on ouro-v2", () => {
     const { deps, run } = cli(home({ slugger: "v2" }))
     await expect(run(name, "--agent", "slugger", ...flag)).rejects.toMatchObject({ code: "v1-only-flag", message: expect.stringContaining(flag[0]) })
     expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it.each([["--trust", "friend"], ["--lane", "inner"]])("acp-serve refuses %s for an agent on v1", async (...flag) => {
+    await expect(cli(home({ butler: "v1" })).run("acp-serve", "--agent", "butler", ...flag)).rejects.toMatchObject({ code: "v2-only-flag", message: expect.stringContaining(flag[0]!) })
   })
 
   it("answers its hooks without telling v1's daemon", async () => {

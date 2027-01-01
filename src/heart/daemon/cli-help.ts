@@ -446,7 +446,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   restart: {
     category: "Lifecycle",
     description: "Restart an ouro-v2 agent and its senses on the settings and program now on disk",
-    usage: "ouro restart [--agent <name>] [--json]",
+    usage: "ouro restart [--agent <name>] [--sense <name>] [--json]",
     example: "ouro restart",
   },
   mind: {
@@ -548,7 +548,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   "acp-serve": {
     category: "System",
     description: "Start the ACP frontend adapter for an Ouro agent",
-    usage: "ouro acp-serve [--agent <name>] [--friend-id <id>] [--workbench-mcp [path]] [--observe-only] (an agent on ouro-v2 takes only --agent)",
+    usage: "ouro acp-serve [--agent <name>] [--friend-id <id>] [--workbench-mcp [path]] [--observe-only] | ouro acp-serve [--agent <name>] [--trust <level>] [--lane <outward|inner>] (the second is for an agent on ouro-v2)",
     example: "ouro acp-serve --agent ouroboros",
   },
   setup: {

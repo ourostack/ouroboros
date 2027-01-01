@@ -150,7 +150,7 @@ export type OuroCliCommand =
   | { kind: "git.status" }
   | { kind: "service.uninstall" }
   | { kind: "mcp-serve"; agent?: string; friendId?: string; workbenchMcp?: string | true }
-  | { kind: "acp-serve"; agent?: string; friendId?: string; socketOverride?: string; workbenchMcp?: string | true; observeOnly?: boolean }
+  | { kind: "acp-serve"; agent?: string; friendId?: string; socketOverride?: string; workbenchMcp?: string | true; observeOnly?: boolean; trust?: string; lane?: string }
   | { kind: "setup"; tool: "claude-code" | "codex"; agent?: string }
   | { kind: "plugin.install"; source: string; agent?: string; version?: string }
   | { kind: "plugin.list"; agent?: string }

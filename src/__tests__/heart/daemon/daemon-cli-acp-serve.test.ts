@@ -93,6 +93,9 @@ describe("ouro acp-serve CLI", () => {
     [["--agent", "Boss", "--friend-id"], "--friend-id"],
     [["--agent", "Boss", "--socket"], "--socket"],
     [["--agent", "Boss", "--unknown"], "Usage"],
+    [["--agent", "Boss", "--trust", "boss"], "--trust takes one of"],
+    [["--agent", "Boss", "--lane"], "--lane takes one of"],
+    [["constructor"], "Usage"],
   ])("rejects invalid acp-serve arguments %#", (args, message) => {
     expect(() => parseOuroCommand(["acp-serve", ...args])).toThrow(message)
   })
