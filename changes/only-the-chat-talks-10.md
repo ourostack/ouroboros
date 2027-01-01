@@ -1,0 +1,1 @@
+When your agent passes on news of finished work to one of its chats, it no longer notes that you were told before that chat has told you. It looks again about an hour later and notes what really happened.

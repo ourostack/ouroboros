@@ -188,16 +188,29 @@ fn prompt(untold: &Untold, turn: u64) -> String {
          open, and nothing else tells them. This turn was started for that: {}\n\n\
          Read the card and its log first, as they are now. If the step is settled by now, stop. \
          Don't do the work again. Find who asked and the chat they asked in, and look there \
-         whether they already know. If they do, set the step to `delivered` with what shows it. \
-         If several people asked, settle it only once each of them knows.\n\n\
-         If they don't, tell them there with `send_message`, in your own words: what came of what \
-         they asked, and whatever they need to use it. Then set the step to `delivered`, with when \
-         and where you told them, and the card to done if nothing else on it is left. If you can't \
-         tell whether a message arrived, look in the chat before you send it again.\n\n\
+         whether they already know. If they do, set the step to `delivered` with what shows it.\n\n\
+         If the step or that chat shows that it was handed over there already, don't hand it over \
+         again. Look for what came of it. If the chat told them, set the step to `delivered` with \
+         what shows it. If it decided they don't need it, set the step to `dropped` with its \
+         reason. If it put it off until a time still to come, leave the step `pending` with \
+         `Look again by:` and that time. If nothing shows what it did, that chat still has \
+         it, so don't send it there again either. Leave the step `pending` and say so on it, but \
+         don't give it a new `Look again by:`, or the looks would never end.\n\n\
+         Otherwise, if they don't know, tell them there with `send_message`, in your own words: \
+         what came of what they asked, and whatever they need to use it. If the result says it \
+         was sent, set the step to `delivered`, with when and where you told them. If it says the \
+         message isn't confirmed, or doesn't show whether it arrived, look in the chat before you \
+         settle the step or send it again.\n\n\
+         If the result says `handed`, they haven't been told yet: that chat decides what to say. \
+         Leave the step `pending`, and say on it when you handed it to which chat, with \
+         `Look again by:` and a time about an hour from now.\n\n\
+         If several people asked, do all of this for each of them and their own chat, and \
+         settle the step only once that is settled for all. Set the card to done only when \
+         nothing on it is left open.\n\n\
          If the card says another agent tells them, or somebody else is at it now, leave it to \
-         them. If it has to wait, say on the step what for, with `Look again by:` and a time such \
-         as 2027-01-05T10:00Z: a turn starts then. If you can't find who to tell or how, say on \
-         the step what you tried.",
+         them. If it has to wait for something else, say on the step what for, \
+         with `Look again by:` and a time such as 2027-01-05T10:00Z: a turn starts then. If you \
+         can't find who to tell or how, say on the step what you tried.",
         json!({"card": untold.card, "step": untold.step})
     );
     if turn > 1 {
