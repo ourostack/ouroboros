@@ -99,9 +99,12 @@ impl LaneSampler {
         cancel.set_models_tried(Vec::new());
         let mut answer = ask(request);
         let mut tried = Vec::new();
+        let mut blocked = String::new();
+        let mut nobody_answered = false;
         loop {
             let next = match (&answer, request.fallback.take()) {
-                (Err(ouro_core::ModelError::RefusedForNow { fallback, .. }), _) => {
+                (Err(ouro_core::ModelError::RefusedForNow { category, fallback }), _) => {
+                    blocked.clone_from(category);
                     tried.clone_from(&fallback.tried);
                     Some(fallback.as_ref().clone())
                 }
@@ -115,7 +118,10 @@ impl LaneSampler {
                     break;
                 }
             };
-            let Some(next) = next else { break };
+            let Some(next) = next else {
+                nobody_answered = true;
+                break;
+            };
             request.fallback = Some(next);
             answer = ask(request);
         }
@@ -131,6 +137,11 @@ impl LaneSampler {
                     said: category.said().map(str::to_owned),
                 });
             }
+        }
+        if nobody_answered {
+            answer = Err(ouro_core::ModelError::Refused(
+                ouro_core::Refusal::from(blocked).of_all(&tried),
+            ));
         }
         if !tried.is_empty() {
             let by = request.fallback.as_ref().filter(|_| answer.is_ok());
@@ -394,6 +405,113 @@ mod tests {
         assert_eq!(sink.names(), ["model_blocked"], "one for the whole request");
         assert_eq!(sink.events()[0].attrs["answered_by"], Value::Null);
         assert_eq!(executor.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_blocked_search_is_recorded_without_what_its_turn_was_told() {
+        struct Refuses;
+        impl ModelExecutor for Refuses {
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                Err(ModelError::Refused("bio".into()))
+            }
+        }
+        let lanes = LaneExecutorRegistry::new(Arc::new(Refuses));
+        let sink = Arc::new(ouro_core::telemetry::MemorySink::default());
+        let sampler = LaneSampler::new(Arc::new(Mutex::new(Some(lanes))), "inner-model")
+            .with_telemetry(sink.clone());
+        let token = CancelToken::new();
+        token.set_models_tried(vec![TriedModel {
+            model: "other-model".into(),
+            outcome: "cyber".into(),
+            said: None,
+        }]);
+        let request = sampling_request(&ask(0.2), "inner-model").unwrap();
+        assert!(sampler.ask(&request, &token).is_err());
+        assert_eq!(
+            sink.events()[0].attrs["tried"],
+            json!([{"model": "inner-model", "outcome": "bio"}])
+        );
+    }
+
+    /// Its own thread hears the answer late, when the turn has long been blocked itself.
+    #[test]
+    fn a_search_that_was_dropped_is_recorded_without_what_its_turn_was_told() {
+        struct RefusesLate(CancelToken);
+        impl ModelExecutor for RefusesLate {
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                search: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                search.cancel();
+                let asked = |model: &str| TriedModel {
+                    model: model.into(),
+                    outcome: "cyber".into(),
+                    said: None,
+                };
+                self.0
+                    .set_models_tried(vec![asked("other-model"), asked("its-stand-in")]);
+                Err(ModelError::Refused("bio".into()))
+            }
+        }
+        let turn = CancelToken::new();
+        let lanes = LaneExecutorRegistry::new(Arc::new(RefusesLate(turn.clone())));
+        let sink = Arc::new(ouro_core::telemetry::MemorySink::default());
+        let sampler = LaneSampler::new(Arc::new(Mutex::new(Some(lanes))), "inner-model")
+            .with_telemetry(sink.clone());
+        let request = sampling_request(&ask(0.2), "inner-model").unwrap();
+        assert!(sampler.ask(&request, &turn.child()).is_err());
+        assert_eq!(
+            sink.events()[0].attrs["tried"],
+            json!([{"model": "inner-model", "outcome": "bio"}])
+        );
+        assert_eq!(turn.models_tried().len(), 2, "the turn keeps its own");
+    }
+
+    #[test]
+    fn a_block_stands_when_no_stand_in_could_be_reached() {
+        struct AllOut;
+        impl ModelExecutor for AllOut {
+            fn complete(
+                &self,
+                request: &ModelRequest,
+                _: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                if request.fallback.is_some() {
+                    return Err(ModelError::Invalid("403".into()));
+                }
+                Err(ModelError::RefusedForNow {
+                    category: "cyber".into(),
+                    fallback: Box::new(ouro_core::ModelFallback {
+                        from: "inner-model".into(),
+                        to: "not-allowed".into(),
+                        tried: vec![TriedModel {
+                            model: "inner-model".into(),
+                            outcome: "cyber".into(),
+                            said: None,
+                        }],
+                        ..Default::default()
+                    }),
+                })
+            }
+        }
+        let lanes = LaneExecutorRegistry::new(Arc::new(AllOut));
+        let sink = Arc::new(ouro_core::telemetry::MemorySink::default());
+        let sampler = LaneSampler::new(Arc::new(Mutex::new(Some(lanes))), "inner-model")
+            .with_telemetry(sink.clone());
+        let request = sampling_request(&ask(0.2), "inner-model").unwrap();
+        let error = sampler.ask(&request, &CancelToken::new()).unwrap_err();
+        let refused = ModelError::Refused("cyber".into()).to_string();
+        assert!(
+            error.contains(&refused) && !error.contains("403"),
+            "{error}"
+        );
+        let tried = sink.events()[0].attrs["tried"].as_array().unwrap().len();
+        assert_eq!(tried, 2, "each once");
     }
 
     /// The account may not use the first stand-in, and the second's provider has the last word.

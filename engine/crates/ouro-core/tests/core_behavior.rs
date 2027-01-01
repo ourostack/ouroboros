@@ -12921,3 +12921,17 @@ fn a_block_type_this_version_does_not_know_still_loads_and_is_never_sent() {
         ]
     );
 }
+
+#[test]
+fn half_a_models_reason_never_reads_as_all_of_it() {
+    let said = |words: &str| {
+        let why = ouro_core::Refusal::from("cyber").saying(words);
+        why.said().unwrap().to_string()
+    };
+    let whole = "a".repeat(600);
+    assert_eq!(said(&whole), whole);
+    let cut = said(&format!("{} and so I object", "word ".repeat(120)));
+    assert!(!cut.contains("object"), "{cut}");
+    assert!(cut.ends_with(ouro_core::cut::MARK), "{cut}");
+    assert_eq!(said(&cut), cut, "it is marked once");
+}
