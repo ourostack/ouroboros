@@ -44,6 +44,9 @@ mod send_message_attachments;
 mod set_effort;
 #[cfg(target_os = "macos")]
 mod sign_ins;
+#[cfg(unix)]
+#[path = "../../../test-support/slow_git.rs"]
+mod slow_git;
 mod slow_looks;
 mod state_upkeep;
 mod stray_posts;

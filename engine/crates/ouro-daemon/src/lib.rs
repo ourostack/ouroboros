@@ -18,6 +18,9 @@ pub mod local_time;
 pub mod mcp_bridge;
 pub mod models;
 pub mod nerves;
+#[cfg(all(test, unix))]
+#[path = "../../../test-support/patience.rs"]
+mod patience;
 pub mod process_files;
 pub mod proprioception;
 pub mod providers;
@@ -28,6 +31,9 @@ pub mod sampling;
 pub mod sense_bridge;
 pub mod senses;
 mod signed_in;
+#[cfg(all(test, unix))]
+#[path = "../../../test-support/slow_git.rs"]
+mod slow_git;
 mod startup;
 pub mod synthetic;
 mod waiting;

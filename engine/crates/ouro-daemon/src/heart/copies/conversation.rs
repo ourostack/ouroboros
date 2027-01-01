@@ -2,6 +2,7 @@
 //! audience, the person's original text and the receipts for what actually went out. The
 //! receiving turn has to establish the same audience from its own inbound message.
 
+use super::remote::Words;
 use super::*;
 use crate::hands::{outbound_record, tools};
 use crate::{TurnRequest, resume};
@@ -11,6 +12,26 @@ use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 use std::sync::TryLockError;
+
+/// Whether `id` can be given to git as an object's: it comes from another machine's note.
+fn is_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// What `cat-file --batch` said of `n` objects, in the order they were asked for. `None` for those
+/// that aren't here, and for all after one that can't be made out.
+fn contents(said: &str, n: usize) -> Vec<Option<&str>> {
+    let mut left = said;
+    let mut next = || {
+        let (head, rest) = left.split_once('\n').unwrap_or((left, ""));
+        left = rest;
+        let size = head.split(' ').nth(2)?.parse().ok()?;
+        let text = rest.get(..size)?;
+        left = rest[size..].strip_prefix('\n').unwrap_or_default();
+        Some(text)
+    };
+    (0..n).map(|_| next()).collect()
+}
 
 /// Keeps even a busy chat's snapshot small beside the heartbeat. What it leaves out is listed.
 // 64 KiB: Copilot 2026-12-27, #3899, before encryption, not a transport limit; guess, not measured
@@ -514,9 +535,14 @@ impl Copies {
 
     /// Keeps what was said in the chats here as one encrypted blob under [`WORDS`], and returns
     /// what the note says of it. A failed projection must not stop the heartbeat.
-    pub(super) fn keep_words(&self, now: u64, key: &XChaCha20Poly1305) -> Option<remote::Kept> {
+    pub(super) fn keep_words(
+        &self,
+        now: u64,
+        key: &XChaCha20Poly1305,
+        looked: &Looked,
+    ) -> Option<remote::Kept> {
         let daemon = self.calls.daemon()?;
-        match self.conversation_blob(&daemon, key) {
+        match self.conversation_blob(&daemon, key, looked) {
             Ok(kept) => Some(kept),
             Err(reason) => {
                 self.log.emit(
@@ -537,53 +563,44 @@ impl Copies {
         &self,
         daemon: &Daemon,
         key: &XChaCha20Poly1305,
+        looked: &Looked,
     ) -> Result<remote::Kept, &'static str> {
         let mut words = self
             .snapshot(daemon)
             .map_err(|_| "can't read chat history")?;
-        let (cards, seen) = self.cards_to_tell(daemon);
+        let cards = self.cards_to_tell(daemon, &looked.cards);
         words.cards_unread = cards.is_none();
         words.cards = cards.unwrap_or_default();
         let bytes = serde_json::to_vec(&words).map_err(|_| "can't encode chat history")?;
         let previous = lock(&self.state).sealed_conversation.take();
         let sealed = previous
-            .filter(|s| unseal_bytes(s, key).as_ref() == Some(&bytes))
-            .or_else(|| seal_bytes(&bytes, key))
+            .filter(|(sealed, _)| unseal_bytes(sealed, key).as_ref() == Some(&bytes))
+            .or_else(|| Some((seal_bytes(&bytes, key)?, wall_s())))
             .ok_or("can't encrypt chat history")?;
         let kept = self
-            .commit_words(&sealed)
+            .commit_words(&sealed.0, sealed.1, &looked.email)
             .map_err(|_| "can't store encrypted chat history")?;
         let mut state = lock(&self.state);
         state.sealed_conversation = Some(sealed);
-        state.told_cards = seen;
+        state.told_cards.clone_from(&looked.cards.0);
         drop(state);
         Ok(kept)
     }
 
-    /// `sealed` as it is kept, once this machine's ref under [`WORDS`] holds it. A read may have put
-    /// back what an earlier push left on the remote.
-    fn commit_words(&self, sealed: &str) -> Result<remote::Kept, String> {
+    /// `sealed` as it is kept, in a commit made at `at_s`. Unchanged words are the same commit each
+    /// time, and only what of it is gone is written again. The remote's ref under [`WORDS`] gets it
+    /// with the note, and the one here with a later read or tidy-up.
+    fn commit_words(&self, sealed: &str, at_s: u64, email: &str) -> Result<remote::Kept, String> {
         if let Some(handed) = &self.handed {
             let id = format!("{:x}", Sha256::digest(sealed));
             lock(handed).insert(format!("{WORDS}{id}"), (0, sealed.to_owned()));
             return Ok(remote::Kept { id, commit: None });
         }
-        let id = self.git(&["hash-object", "-w", "--stdin"], Some(sealed))?;
-        let at = self.words_ref();
-        let kept = self.git(&["rev-parse", "-q", &at, &format!("{at}:words")], None);
-        let kept = kept.ok().and_then(|kept| {
-            let (commit, has) = kept.split_once('\n')?;
-            (has == id).then(|| commit.to_string())
-        });
-        let commit = if let Some(commit) = kept {
-            commit
-        } else {
-            let entry = format!("100644 blob {id}\twords\n");
-            let tree = self.git(&["mktree"], Some(&entry))?;
-            let commit = self.git(&["commit-tree", &tree, "-m", "words"], None)?;
-            self.git(&["update-ref", &at, &commit], None)?;
-            commit
-        };
+        let objects = objects::Objects::of(&self.place.repo())?;
+        let id = objects.blob(sealed)?;
+        let tree = objects.tree(Some(("words", &id)))?;
+        let commit = objects.commit(&tree, email, at_s, "words")?;
+        lock(&self.state).words_commit.clone_from(&commit);
         Ok(remote::Kept {
             id,
             commit: Some(commit),
@@ -597,7 +614,37 @@ impl Copies {
         }
     }
 
-    pub(super) fn read_conversations(&self, notes: &mut [Note]) {
+    /// What the chats of `notes` say, for those that changed since this copy last took them in. One
+    /// git brings them all.
+    pub(super) fn words_of(&self, notes: &[Note]) -> Words {
+        let Some(key) = key(&self.place.bundle) else {
+            return Words::new();
+        };
+        let others = notes.iter().filter(|n| n.machine != self.place.machine);
+        let new = others.filter(|n| self.words_known(n).is_none());
+        let ids: HashSet<_> = new.filter_map(|n| n.conversation.clone()).collect();
+        let ids: Vec<_> = ids.into_iter().filter(|id| is_id(id)).collect();
+        if ids.is_empty() {
+            return Words::new();
+        }
+        let asked: String = ids.iter().map(|id| format!("{id}\n")).collect();
+        let said = self.git(&["cat-file", "--batch"], Some(&asked));
+        let said = said.unwrap_or_default();
+        let words = contents(&said, ids.len()).into_iter();
+        let words = words.map(|sealed| unseal(sealed?, &key).map(Arc::new));
+        ids.into_iter().zip(words).collect()
+    }
+
+    /// The words of `note`, if they are the ones this copy has of it already.
+    fn words_known(&self, note: &Note) -> Option<Arc<Snapshot>> {
+        let state = lock(&self.state);
+        let peer = state.peers.get(&note.machine)?;
+        let same = peer.note.conversation == note.conversation;
+        peer.note.words.clone().filter(|_| same)
+    }
+
+    /// Gives each of `notes` what was said in its chats: from `found`, if it was looked for there.
+    pub(super) fn read_conversations(&self, notes: &mut [Note], found: &Words) {
         let Some(key) = key(&self.place.bundle) else {
             return;
         };
@@ -605,17 +652,10 @@ impl Copies {
             let Some(id) = &note.conversation else {
                 continue;
             };
-            let previous = lock(&self.state)
-                .peers
-                .get(&note.machine)
-                .filter(|p| p.note.conversation.as_ref() == Some(id))
-                .and_then(|p| p.note.words.clone());
-            note.words = previous.or_else(|| {
-                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return None;
-                }
-                let sealed = self.words_at(id)?;
-                unseal(&sealed, &key).map(Arc::new)
+            note.words = self.words_known(note).or_else(|| match found.get(id) {
+                Some(words) => words.clone(),
+                None if is_id(id) => unseal(&self.words_at(id)?, &key).map(Arc::new),
+                None => None,
             });
         }
     }
@@ -642,7 +682,17 @@ impl Copies {
         };
         let left = until.saturating_duration_since(Instant::now());
         let fetched = self.fetch_notes(&read, remote::Time::new(left, left), &|_| {});
-        Some(self.take_in(self.git_until(until)?, &read, fetched, Reader::Chat))
+        if fetched.is_err() && self.has_all_that_came() {
+            // Git here would only say again what it said before, to someone who waits.
+            return Some(fetched);
+        }
+        // Held while git lists what came, too: a chat that gets it can be sure of its answer.
+        let git = self.git_until(until)?;
+        if self.overtaken(&read) {
+            return Some(Ok(()));
+        }
+        let came = fetched.and_then(|()| self.look_over(&read));
+        Some(self.take_in(git, &read, came, Reader::Chat))
     }
 
     /// The lock on git, if it is free by `until`.

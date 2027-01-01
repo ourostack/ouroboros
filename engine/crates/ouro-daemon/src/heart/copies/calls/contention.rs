@@ -532,7 +532,7 @@ fn a_note_that_hangs_is_ended_and_the_next_one_goes_out() {
     let mut remote = Remote::new();
     remote.copy.open().unwrap();
     let remote_at = remote.dir.path().join("remote.git");
-    let publish = |copy: &Copies| copy.publish_within(copy.remote_limit, copy.remote_limit, false);
+    let publish = |copy: &Copies| copy.publish_round();
     remote.copy.remote_limit = HELD_LIMIT;
     publish(&remote.copy).unwrap();
     let there = || own_note(&remote_at);
@@ -582,8 +582,9 @@ fn own_note(root: &Path) -> String {
 
 /// A note written at `now`, ready to go out.
 fn ready(copy: &Copies, now: u64) -> remote::Outgoing<'_> {
-    copy.make_ready(copy.note(now, false).unwrap(), now, Vec::new())
-        .unwrap()
+    let looked = copy.look_first(NoteFor::Caller).unwrap();
+    let note = copy.note(now, false).unwrap();
+    copy.make_ready(note, now, Vec::new(), &looked).unwrap()
 }
 
 /// Puts `note` on the remote as a push does that got there though it was ended.
@@ -627,8 +628,10 @@ fn a_read_that_began_before_a_note_went_out_leaves_that_note_here() {
     let time = remote::Time::new(HELD_LIMIT, HELD_LIMIT);
     remote.copy.fetch_notes(&read, time, &|_| {}).unwrap();
     remote.clock.advance(MINUTE);
+    // Also one that went out after git listed what the read brought.
+    let came = remote.copy.look_over(&read).unwrap().unwrap();
     remote.copy.publish(false).unwrap();
-    remote.copy.keep_what_came(&read, true).unwrap();
+    assert!(remote.copy.keep_what_came(&read, &came).unwrap());
     let there = own_note(&remote.dir.path().join("remote.git"));
     assert_eq!(own_note(&remote.copy.place.repo()), there);
 }
@@ -788,4 +791,68 @@ fn a_line_goes_out_though_every_read_is_slow() {
     let handed = remote.clock.now_ms();
     remote.clock.advance(SETTLE);
     assert_eq!(remote.copy.line("synthetic", handed), Say::Act);
+}
+
+/// Runs `body` with a git of its own, for the test named `test` here.
+#[cfg(unix)]
+fn with_slow_git(test: &str, body: impl FnOnce(&crate::slow_git::SlowGit)) {
+    crate::slow_git::with_slow_git(&format!("{}::{test}", module_path!()), body);
+}
+
+/// Git can take as long as it likes to list what a read brought (#6436).
+#[cfg(unix)]
+#[test]
+fn a_note_goes_out_while_a_read_lists_what_it_brought() {
+    let test = "a_note_goes_out_while_a_read_lists_what_it_brought";
+    with_slow_git(test, |git| {
+        let remote = up();
+        let there = || own_note(&remote.dir.path().join("remote.git"));
+        let first = there();
+        std::thread::scope(|s| {
+            let held = git.hold(remote.dir.path(), "for-each-ref");
+            let read = s.spawn(|| remote.copy.read(&[], HELD_LIMIT));
+            held.until_entered();
+            remote.clock.advance(MINUTE);
+            s.spawn(|| remote.copy.publish_round());
+            crate::patience::until("the note is out", || there() != first);
+            assert!(!read.is_finished());
+            drop(held);
+            read.join().unwrap().unwrap();
+        });
+        assert_eq!(
+            own_note(&remote.copy.place.repo()),
+            there(),
+            "the read took it for an older one"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn rounds_that_waited_for_the_repository_send_one_note() {
+    let test = "rounds_that_waited_for_the_repository_send_one_note";
+    with_slow_git(test, |git| {
+        const ROUNDS: u64 = 3;
+        let remote = up();
+        let asked = || lock(&remote.copy.state).rounds_asked;
+        let before = asked();
+        std::thread::scope(|s| {
+            let held = git.hold(remote.dir.path(), "update-ref");
+            s.spawn(|| remote.copy.read(&[], HELD_LIMIT));
+            held.until_entered();
+            let rounds: Vec<_> = (0..ROUNDS)
+                .map(|_| s.spawn(|| remote.copy.publish_round()))
+                .collect();
+            crate::patience::until("each round asks", || asked() == before + ROUNDS);
+            drop(held);
+            let said = rounds.into_iter().map(|round| round.join().unwrap());
+            assert_eq!(said.filter(Result::is_ok).count(), 1);
+        });
+        let pushes = || git.started().iter().filter(|c| *c == "push").count();
+        assert_eq!(pushes(), 1);
+        // What comes up later takes another, and so does a caller who waits for its own.
+        remote.copy.publish_round().unwrap();
+        remote.copy.publish(false).unwrap();
+        assert_eq!(pushes(), 3);
+    });
 }
