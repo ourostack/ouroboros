@@ -76,11 +76,11 @@ CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 SECOND_SENSE = "ahp"
 SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
                 "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF",
-                "AG", "AH")
-# Scenarios that spend minutes waiting on the agent's own clocks run on a thread of their own,
-# beside the others, each in worlds of its own (`run`): N lets a look-up run for minutes, and V
-# waits for one copy to take over another.
-ALONGSIDE = frozenset({"N", "V"})
+                "AG", "AH", "AI")
+# Scenarios that mostly wait run on a thread of their own, beside the others, each in worlds of its
+# own (`run`): N lets a look-up run for minutes, V waits for one copy to take over another, and AI
+# waits for a restart, as AG does.
+ALONGSIDE = frozenset({"N", "V", "AI"})
 # The provider token in the world's credential file: the fake model ignores it, but no command,
 # report or reply may ever show it.
 PROVIDER_TOKEN = "lived-in-synthetic-token"
@@ -1914,7 +1914,8 @@ class World:
         if self.ctx.desk is not None:
             shutil.copytree(self.ctx.desk, self.home / DESK_CACHE)
         self.webhooks: Dict[str, Dict[str, Any]] = {}
-        # Where the programs run from, once `install_release_before` has put an older build there.
+        # Where the programs run from, once `install_release_before` or `install_this_build` has put
+        # a build there.
         self.installed: Optional[Path] = None
 
     # -- lifecycle ---------------------------------------------------------------------------
@@ -2029,6 +2030,16 @@ class World:
                 f"{RELEASE_FETCH_TRIES}: exit {code}: {text.strip()[:400]}")
             time.sleep(5 * attempt)
         raise HarnessError("could not install the newest published release from GitHub")
+
+    def install_this_build(self) -> str:
+        """Installs the build under test in this world, and runs the programs from there from now
+        on. Returns its version."""
+        folder = self.root / "bin"
+        self._run.mkdir(folder)
+        for name in BINARIES:
+            shutil.copy2(self.ctx.bin_dir / name, folder / name)
+        self.installed = folder
+        return describe_build(folder)["ouro-v2"].get("version", "")
 
     def stage_this_build(self) -> None:
         """Copies this build beside the installed one, for `install_staged`."""
@@ -5924,7 +5935,21 @@ def scenario_af(ctx: Context) -> ScenarioResult:
 
 
 def scenario_ag(ctx: Context) -> ScenarioResult:
-    r = ScenarioResult("AG", TITLES["AG"])
+    return update_mid_turn("AG", ctx, World.install_release_before)
+
+
+def scenario_ai(ctx: Context) -> ScenarioResult:
+    return update_mid_turn("AI", ctx, World.install_this_build)
+
+
+def update_mid_turn(sid: str, ctx: Context, install: Callable[[World], str]) -> ScenarioResult:
+    """This build replaces the one `install` put there, in the middle of two turns.
+
+    AG starts on the newest release, as people do, so what it tries changes with every release. AI
+    starts on this build, as AG will once this is released: what would break AG then fails AI now.
+    A change to what a restart does to running turns can need both answers. Then AI expects the new
+    one, and AG takes either, since the release it starts on becomes the new one within minutes."""
+    r = ScenarioResult(sid, TITLES[sid])
     ask, answer = "Is the ferry on Sunday running?", "Yes, the Sunday ferry leaves at 10:15."
     work, worked = "Tidy the download folder.", "The folder is tidy now."
     late, late_answer = "And is there parking at the pier?", "Yes, the pier car park opens at 9."
@@ -5932,7 +5957,7 @@ def scenario_ag(ctx: Context) -> ScenarioResult:
     tidied = "9 old downloads removed"
     keys = [imessage_turn_key("li-ag-1"), "lived-in-ag-work"]
     hold = threading.Event()
-    with World("AG", ctx) as w:
+    with World(sid, ctx) as w:
         (w.bundle / "notes").mkdir(exist_ok=True)
         (w.bundle / "notes" / "ferry.md").write_text(note + "\n")
         # The command ends once `finish` exists, which is only after the new daemon is up.
@@ -5967,7 +5992,7 @@ def scenario_ag(ctx: Context) -> ScenarioResult:
         w.model.add_rule("ferry", about(ask), Reply(
             tool_name="read_file", tool_args={"path": "notes/ferry.md"}))
         w.bb.history = []
-        before = w.install_release_before()
+        before = install(w)
         try:
             w.start()
             old = w.control("GET", "/v1/status")[1]["engine"]["commit"]
@@ -6008,7 +6033,7 @@ def scenario_ag(ctx: Context) -> ScenarioResult:
         code, doctor, _ = w.run_cli("doctor", "--json")
         work_line = next((line for line in (doctor or {}).get("data", {}).get("lines", [])
                           if line.get("area") == "work"), None)
-        r.metrics.update({"release_before": before, "commits": [old, new], "turns": turns,
+        r.metrics.update({"build_before": before, "commits": [old, new], "turns": turns,
                           "seconds_without_a_daemon": back, "late_message_status": refused,
                           "work_line": work_line})
         this = describe_build(ctx.bin_dir)["ouro-v2"].get("version", "")
@@ -6312,6 +6337,7 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "AF": scenario_af,
     "AG": scenario_ag,
     "AH": scenario_ah,
+    "AI": scenario_ai,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -6347,6 +6373,7 @@ TITLES = {
     "AF": "Repeated unchanged tools warn and stop, while changing results keep going",
     "AG": "A release installed in the middle of two turns loses neither, and no message",
     "AH": "A restart leaves a sense and its connections alone unless something of it changed",
+    "AI": "The next release, installed over this build in the middle of two turns, loses nothing",
 }
 
 
