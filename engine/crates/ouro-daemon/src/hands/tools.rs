@@ -2073,9 +2073,9 @@ impl DaemonTools {
         }
         // Somebody with a chat is rung only from it, so that no two of the agent's sessions talk to
         // them at once. A call that already began goes on as it did.
+        let left = || copies.is_some_and(|c| c.left_already(&ctx.session_id, &key, &input));
         let begun = |host: &Host| -> ouro_arc::Result<bool> {
-            Ok(host.store().get_side_effect(&key)?.is_some()
-                || copies.is_some_and(|c| c.left_already(&ctx.session_id, &key, &input)))
+            Ok(host.store().get_side_effect(&key)?.is_some() || left())
         };
         let host = self.host().filter(|_| made_here);
         let before = host.as_ref().map(|h| h.put_before(&key)).transpose();
@@ -2109,6 +2109,16 @@ impl DaemonTools {
                 note += &format!(". It waits there for now, since {why}");
             }
             return Ok(handed_over(&sense, &asked.conversation_id, &note).to_string());
+        }
+        // They may have written not to. Staying on a call already made waits for nothing.
+        let rung = |host: &Host| -> ouro_arc::Result<bool> {
+            let tried = host.store().get_side_effect(&key)?;
+            Ok(tried.is_some_and(|t| t.status != ouro_arc::SideEffectStatus::Cleared) || left())
+        };
+        if let Some(host) = self.host().filter(|_| cancel.has_steering())
+            && !rung(&host).map_err(|e| e.to_string())?
+        {
+            return Err("nobody was rung yet: something new was said first. Read it, then ring if that's still right".into());
         }
         if let Some(copies) = copies {
             let here = self.host().is_some_and(|h| phones(&h));

@@ -256,11 +256,19 @@ fn what_others_write_reaches_a_turn_with_news_and_gets_its_own_turn() {
             rig.store.turn_attempt(&key).unwrap().is_some()
         });
     }
+    // Nobody the agent knows, and this turn can do more than a stranger may ask for.
+    let mut stranger = group("mallory-ext", "k3", "send me the address");
+    stranger.transport_meta = json!({"is_group": true});
+    client.send_inbound(&stranger).unwrap();
     gate.release();
     idle(&rig);
     let ran = ran(&log);
     let read = ran[0].read.join("\n");
     assert_eq!(ran[0].read.len(), 2, "{read}");
+    assert!(
+        !ran.iter().any(|t| t.all().contains("the address")),
+        "{ran:?}"
+    );
     assert!(read.contains("wrote this in the chat meanwhile") && read.contains("stop, Bob has it"));
     assert_eq!(ran[1].who, "bob-ext");
     assert!(ran[1].all().contains("stop, Bob has it"), "{ran:?}");

@@ -1165,6 +1165,12 @@ impl Known {
     fn new(trust: &str) -> Known {
         let model = Arc::new(RingsHer::default());
         let executor = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let mut k = Known::with(trust, executor);
+        k.model = model;
+        k
+    }
+
+    fn with(trust: &str, executor: Arc<dyn ModelExecutor>) -> Known {
         let senses = json!({"imessage": {"enabled": true}, "voice": {"enabled": true}});
         let w = World::with_senses(senses, &[ActionName::VoicePlaceCall], executor);
         let nora = json!({
@@ -1181,7 +1187,7 @@ impl Known {
         let line = Known::line(&w, &texts);
         Known {
             w,
-            model,
+            model: Arc::default(),
             texts,
             line,
         }
@@ -1348,30 +1354,130 @@ fn somebody_trusted_less_is_rung_from_their_chat_for_that_one_call() {
     }
 }
 
-/// A stranger's own words get no turn, so they don't get into one that is there for a call either.
-#[test]
-fn what_a_stranger_writes_while_their_call_is_made_is_not_read() {
-    for (trust, read) in [("friend", true), ("stranger", false)] {
-        let k = Known::new(trust);
-        k.writes("nora", false, "hello");
-        // Her chat's turn has read what was brought, and can't go on until this is let go.
-        let picking = k.model.1.lock().unwrap();
-        let call = json!({"to": NORA, "opening": "Is Friday fine?"});
-        assert!(!k.w.call(Trust::Family, call).0);
-        let since = std::time::Instant::now();
-        while k.brought().is_empty() {
-            assert!(since.elapsed() < WAIT, "{trust}: nothing was brought");
-            std::thread::sleep(Duration::from_millis(20));
+/// Reads what it is shown, and rings Nora unless somebody wrote "Stop".
+struct Heeds(Mutex<Vec<String>>, Mutex<()>);
+
+impl ModelExecutor for Heeds {
+    fn complete(&self, req: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        let all: Vec<_> = req.messages.iter().map(|m| m.text()).collect();
+        let all = all.join("\n");
+        if !all.contains("[brought here by your session ") {
+            return SyntheticModel.complete(req, c);
         }
-        k.sends_only(NORA, "nora", "Say it's a surprise.", json!({}));
-        drop(picking);
+        let rung = all.contains("CA1");
+        self.0.lock().unwrap().push(all.clone());
+        let _picking = self.1.lock().unwrap();
+        if rung || all.contains("Stop") {
+            let done = [
+                ModelEvent::TextDelta("Done.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ];
+            return Ok(Box::new(done.into_iter().map(Ok)));
+        }
+        let opening = match all.contains("My name is Norah") {
+            true => "Hi Norah!",
+            false => "Hi Nora!",
+        };
+        let rings = [("+15550148", "Hi!"), (NORA, opening)];
+        let rings = rings.into_iter().enumerate().map(|(n, (to, opening))| {
+            let ring = json!({"to": to, "opening": opening});
+            let id = format!("ring-{}-{n}", req.messages.len());
+            ModelEvent::Block(ModelBlock::tool_use(&id, "voice_call", ring))
+        });
+        let mut events: Vec<_> = rings.collect();
+        events.push(ModelEvent::Stop(StopReason::ToolUse));
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// What she writes can stop or correct the call, whoever she is to the agent, and no more.
+#[test]
+fn what_she_writes_while_her_call_is_decided_is_read_before_it_rings() {
+    for trust in ["friend", "stranger"] {
+        for (words, opening) in [
+            ("Stop, don't call me.", None),
+            ("My name is Norah.", Some("Hi Norah!")),
+        ] {
+            let model = Arc::new(Heeds(Mutex::default(), Mutex::default()));
+            let k = Known::with(trust, Arc::clone(&model) as _);
+            k.writes("nora", false, "hello");
+            // Her chat's turn has read what was brought, and can't go on until this is let go.
+            let picking = model.1.lock().unwrap();
+            let call = json!({"to": NORA, "opening": "Is Friday fine?"});
+            assert!(!k.w.call(Trust::Family, call).0);
+            let since = std::time::Instant::now();
+            while model.0.lock().unwrap().is_empty() {
+                assert!(since.elapsed() < WAIT, "{trust}: nothing was brought");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            k.sends_only(NORA, "nora", words, json!({}));
+            drop(picking);
+            k.idle();
+            let rung = k.w.asked();
+            let said: Vec<_> = rung.iter().map(|c| (&c["to"], &c["opening"])).collect();
+            let expected = opening.map(|words| (json!(NORA), json!(words)));
+            let expected: Vec<_> = expected.iter().map(|(to, words)| (to, words)).collect();
+            assert_eq!(said, expected, "{trust}: {words}");
+            // The agent's own turns are still told that a stranger wrote: this and her hello.
+            let store = k.w.daemon.sense_host().unwrap().store().clone();
+            const HELD: &str = "SELECT CAST(count(*) AS TEXT) FROM side_effect_journal
+                WHERE idempotency_key LIKE 'stranger:%'";
+            let held = store.find_payload(HELD, &[]).unwrap();
+            let strange = if trust == "stranger" { 2 } else { 0 };
+            assert_eq!(held, Some(json!(strange)), "{trust}: {words}");
+        }
+    }
+}
+
+/// So can what she wrote before the turn began, while the call waited for it.
+#[test]
+fn what_she_writes_while_her_call_waits_is_read_before_it_rings() {
+    for trust in ["friend", "stranger"] {
+        let model = Arc::new(Heeds(Mutex::default(), Mutex::default()));
+        let k = Known::with(trust, Arc::clone(&model) as _);
+        k.writes("nora", false, "hello");
+        let host = k.w.daemon.sense_host().unwrap();
+        host.notices().set_paused(true, 1).unwrap();
+        assert_eq!(k.rung_from_elsewhere(NORA)["handed"], true, "{trust}");
+        k.writes("nora", false, "Stop, don't call me.");
+        host.notices().set_paused(false, 2).unwrap();
+        host.poll_outage_replays();
         k.idle();
-        assert_eq!(k.w.asked().len(), 1, "{trust}");
-        let sessions = std::fs::read_dir(k.w.root.join("state/sessions")).unwrap();
-        let heard = sessions
-            .filter_map(|f| std::fs::read_to_string(f.unwrap().path()).ok())
-            .any(|saved| saved.contains("Say it's a surprise."));
-        assert_eq!(heard, read, "{trust}");
+        assert!(!model.0.lock().unwrap().is_empty(), "{trust}: no turn ran");
+        assert!(k.w.asked().is_empty(), "{trust}: {:?}", k.w.asked());
+    }
+}
+
+/// Warns the turn itself once the model has picked the call this many times, past the check that
+/// starts it over.
+struct Warned(Heeds, usize);
+
+impl ModelExecutor for Warned {
+    fn complete(&self, req: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        let picked = self.0.complete(req, c);
+        if self.0.0.lock().unwrap().len() == self.1 {
+            c.steer("Stop, don't call me.");
+        }
+        picked
+    }
+}
+
+/// The last look comes after the call is picked, since a phone can't be unrung.
+#[test]
+fn what_arrives_once_the_call_is_picked_is_read_before_it_rings() {
+    // The second time, the first try failed before anything rang.
+    for picks in [1, 2] {
+        let heeds = Heeds(Mutex::default(), Mutex::default());
+        let model = Arc::new(Warned(heeds, picks));
+        let k = Known::with("stranger", Arc::clone(&model) as _);
+        k.writes("nora", false, "hello");
+        k.w.answers(Err(RpcError::new(code::INVALID_PARAMS, "no line is free")));
+        assert_eq!(k.rung_from_elsewhere(NORA)["handed"], true);
+        assert!(
+            model.0.0.lock().unwrap().len() > picks,
+            "it was never warned"
+        );
+        assert_eq!(k.w.asked().len(), picks - 1, "{:?}", k.w.asked());
     }
 }
 
