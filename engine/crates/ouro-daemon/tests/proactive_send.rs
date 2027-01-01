@@ -191,6 +191,8 @@ struct Hold {
 enum Brought {
     /// Asks for it, and ends with these words.
     Asks(&'static str),
+    /// Books a table of its own first, which needs a yes too, and then asks.
+    BooksFirst,
     /// Only says this.
     Says(&'static str),
     Fails,
@@ -310,6 +312,24 @@ fn answers_brought(
         Brought::Fails if !ids.is_empty() => Err(ModelError::Invalid("no answer today".into())),
         Brought::Refuses if !ids.is_empty() => Err(ModelError::Refused("cyber".into())),
         Brought::Says(words) if !ids.is_empty() => says(words),
+        Brought::BooksFirst if !ids.is_empty() => Ok(Some(vec![
+            ModelEvent::Block(Block::tool_use("first-1", "book", json!({"for": "six"}))),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])),
+        Brought::BooksFirst if last.content.iter().any(|b| {
+            matches!(b, Block::ToolResult { tool_use_id, .. } if tool_use_id == "first-1")
+        }) =>
+        {
+            let asks = "call `ask_for_yes` with `request` \"";
+            let said = request.messages.iter().map(ouro_core::Message::text);
+            let facts = said.into_iter().find(|text| text.contains(asks)).unwrap();
+            let id = facts.split(asks).nth(1).unwrap().split('"').next();
+            let input = json!({"request": id});
+            Ok(Some(vec![
+                ModelEvent::Block(Block::tool_use("yes-1", "ask_for_yes", input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]))
+        }
         Brought::Asks(_) if !ids.is_empty() => {
             let call = |id: &&str| {
                 let input = json!({"request": id});
@@ -4680,6 +4700,51 @@ fn a_job_whose_chats_turn_was_refused_hears_that_nobody_was_asked() {
     assert_eq!(world.waiting(), 0);
     let job = world.job_said("dinner");
     assert!(job.contains("without asking anybody"), "{job}");
+}
+
+#[test]
+fn a_request_the_chat_did_not_ask_never_goes_out_when_going_on_was_cut_short() {
+    let (world, clock, scheduler) = brought(Brought::Says("NO_REPLY"));
+    let store = || rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root)).unwrap();
+    // As if the daemon stopped right after it saw that nobody was asked.
+    let stops = "CREATE TRIGGER stops BEFORE INSERT ON counters WHEN new.name GLOB 'asks_owed:*' \
+                 BEGIN SELECT RAISE(FAIL, 'stopped'); END";
+    store().execute_batch(stops).unwrap();
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1);
+    store().execute_batch("DROP TRIGGER stops").unwrap();
+    for _ in 0..2 {
+        clock.advance(60 * 1000);
+        scheduler.tick();
+    }
+    assert!(world.texts().is_empty(), "{:?}", world.texts());
+    assert_eq!(world.waiting(), 0);
+    let job = world.job_said("dinner");
+    assert!(job.contains("without asking anybody"), "{job}");
+}
+
+#[test]
+fn a_chat_that_waits_for_a_yes_of_its_own_can_still_ask_for_its_job() {
+    let (world, _, scheduler) = brought(Brought::BooksFirst);
+    scheduler.tick();
+    world.idle();
+    assert_eq!(
+        world.waiting(),
+        2,
+        "its own and the job's: {:?}",
+        world.texts()
+    );
+    world.ari_says("approve");
+    world.idle();
+    let asked = world.texts();
+    let asked = asked
+        .iter()
+        .filter(|t| t.contains("\"Book dinner\" is waiting"));
+    assert_eq!(asked.count(), 1, "{:?}", world.texts());
+    world.ari_says("approve 101");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    assert!(world.job_said("dinner").contains("Done with the table."));
 }
 
 #[test]

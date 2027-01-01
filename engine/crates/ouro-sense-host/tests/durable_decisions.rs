@@ -1305,7 +1305,10 @@ fn job_asks(rig: &Rig, clock: &Arc<ManualClock>, id: &str) -> String {
     cp.id = format!("job-{id}");
     ApprovalStore::put(&rig.store, &cp).unwrap();
     let chat = dm("unused", "").conversation_id;
-    let ask = rig.host.put_question(&cp, id, "chat", &chat).unwrap();
+    let ask = rig
+        .host
+        .put_question(&cp, id, "chat", &chat, false)
+        .unwrap();
     let key = ask_send_key(&cp.id);
     (rig.host)
         .send_proactive("chat", &chat, &ask.text, &key)

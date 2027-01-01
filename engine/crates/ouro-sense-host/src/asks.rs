@@ -96,6 +96,9 @@ pub struct Ask {
     /// What the job would run, when it is too long for `text`: the messages that go out first.
     #[serde(default)]
     pub before: Vec<String>,
+    /// Kept only to name the request its job hears about: its chat didn't ask, so it never goes out.
+    #[serde(default)]
+    pub unasked: bool,
 }
 
 impl Ask {
@@ -125,10 +128,10 @@ impl Ask {
         Ok(true)
     }
 
-    /// Whether it can never be shown whole, so no answer to it can count: its arguments can't be
-    /// read, a part of it isn't known to have arrived, or its chat refused one.
+    /// Whether no answer to it can ever count: nobody is asked, its arguments can't be read, a part
+    /// of it isn't known to have arrived, or its chat refused one.
     pub fn is_lost(&self, store: &ArcStore) -> Result<bool, String> {
-        if self.text.is_empty() {
+        if self.unasked || self.text.is_empty() {
             return Ok(true);
         }
         let last = ask_send_key(&self.checkpoint_id);
@@ -295,6 +298,7 @@ impl Host {
         title: &str,
         sense: &str,
         conversation: &str,
+        unasked: bool,
     ) -> Result<Ask, String> {
         if let Some(ask) = self.asked(&checkpoint.id)? {
             return Ok(ask);
@@ -335,6 +339,7 @@ impl Host {
             expires_at_ms: prompt.expires_at_ms,
             text,
             before,
+            unasked,
         };
         let body = serde_json::to_value(&ask).map_err(|e| e.to_string())?;
         store
