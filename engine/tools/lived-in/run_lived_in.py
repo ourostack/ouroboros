@@ -3125,8 +3125,10 @@ def scenario_c(ctx: Context) -> ScenarioResult:
         w.start()
         w.deliver("li-c-1", m1)
         ok1 = w.wait_reply("li-c-1", a1)
+        w.wait_chat_settled(imessage_turn_key("li-c-1"))
         w.deliver("li-c-2", m2, thread_originator="li-c-1")
         ok2 = w.wait_reply("li-c-2", a2)
+        w.wait_chat_settled(imessage_turn_key("li-c-2"))
         w.deliver("li-c-3", m3)
         ok3 = w.wait_reply("li-c-3", a3)
         # The turn after an unconfirmed reply names the message it answered, so match the ending.
@@ -4272,7 +4274,7 @@ def scenario_p(ctx: Context) -> ScenarioResult:
         # Turn 1: the call starts the server, which answers pong-1, then dies.
         w.deliver(guids[0], asks[0])
         first = w.wait_reply(guids[0], answers[0], 30)
-        w.wait_turn_settled(imessage_turn_key(guids[0]))
+        w.wait_chat_settled(imessage_turn_key(guids[0]))
         down = wait_until(lambda: live().get("connected") is False
                           and "crashing" in str(live().get("stderr")), 15, 0.2)
         _, between, _ = w.run_cli("status", "--json")
@@ -4612,7 +4614,7 @@ def scenario_t(ctx: Context) -> ScenarioResult:
             # 1. A turn is answered and settles; the friend's next one is held at the model.
             w.deliver("li-t-1", ask1)
             replied1 = w.wait_reply("li-t-1", answer1)
-            settled1 = w.wait_turn_settled(key1)
+            settled1 = w.wait_chat_settled(key1)
             w.deliver("li-t-2", ask2)
             asked = wait_until(lambda: w.model.requests_where(when_user_ends_with(ask2)), 30)
             running = wait_until(lambda: w.turn_status(key2) == "running", 10)
@@ -5730,7 +5732,7 @@ def scenario_ac(ctx: Context) -> ScenarioResult:
                                          "react_to": first}))
         w.start()
         w.deliver(first, tickets)
-        opened = w.wait_turn_settled(imessage_turn_key(first))
+        opened = w.wait_chat_settled(imessage_turn_key(first))
         w.deliver(second, question, thread_originator=first)
         settled = w.wait_turn_settled(imessage_turn_key(second))
         requests = w.model.requests_where(when_user_ends_with(tickets))
@@ -5836,7 +5838,7 @@ def scenario_ae(ctx: Context) -> ScenarioResult:
         try:
             w.deliver("li-ae-1", ask)
             acknowledged = w.wait_reply("li-ae-1", on_it, 30)
-            working = wait_until(began.exists, 45) and w.wait_turn_settled(keys[0])
+            working = wait_until(began.exists, 45) and w.wait_chat_settled(keys[0])
             w.deliver("li-ae-2", second)
             wrote = time.monotonic()
             heard = wait_until(lambda: w.bb.agent_bubbles_with(note), ANSWER_WHILE_WORKING_SECONDS)
