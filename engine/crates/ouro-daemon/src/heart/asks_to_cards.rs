@@ -1424,7 +1424,7 @@ fn run_git(
     said.map_err(|why| format!("git {step}: {}", why.trim_start_matches("git: ")))
 }
 
-fn slashed(path: &Path) -> String {
+pub(super) fn slashed(path: &Path) -> String {
     let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
     parts.join("/")
 }
