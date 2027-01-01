@@ -407,7 +407,7 @@ fn a_recovered_voice_request_keeps_its_thread_without_quoting_the_approval() {
     )
     .unwrap();
     let mut req = noras_message("The approval was already used.");
-    req.answers = Some("voice".into());
+    req.answers = vec!["voice".into()];
     w.daemon.run_turn_arc(&req, w.model.clone()).unwrap();
     assert_eq!(w.trams_answer_to(), comparison()["answer_to"]);
     let tasks = arc.list_scheduled_tasks().unwrap();

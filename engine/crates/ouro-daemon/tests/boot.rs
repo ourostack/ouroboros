@@ -2417,7 +2417,8 @@ fn less_detail_is_remembered_for_that_chat() {
         // Without the chat's history, so only what the chat keeps can carry the ask.
         clean_context: true,
         inbound_key: Some(key.into()),
-        answers: None,
+        answers: Vec::new(),
+        askers: Vec::new(),
     };
     let arc = daemon.arc_store().unwrap();
     let context_of = |chat: &str, original: &str, delivered: &str| {
