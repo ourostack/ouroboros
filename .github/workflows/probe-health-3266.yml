@@ -1,0 +1,48 @@
+name: Synthetic released health comparison 3266
+on:
+  push:
+    branches: [probe/isolated-health-3266-44a6682b-attempt-1]
+    paths:
+      - .github/workflows/probe-health-3266.yml
+      - scripts/probes/isolated-health-3266.py
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    # Evaluator, 2027-01-01: twelve minutes bounds this synthetic release-only job,
+    # including downloads and two 60-second heartbeat observation windows.
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['705', '720']
+    steps:
+      - uses: actions/checkout@v6
+      - name: Obtain the exact official release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v2-2.0.${{ matrix.version }}"
+          name="ouro-v2-${tag}-x86_64-unknown-linux-gnu.tar.gz"
+          out="evidence/isolated-health-3266/${{ matrix.version }}"
+          mkdir -p "$out/release"
+          curl --fail --location --silent --show-error --max-time 120 \
+            "https://github.com/ourostack/ouroboros/releases/download/$tag/$name" -o "$out/$name"
+          curl --fail --location --silent --show-error --max-time 120 \
+            "https://github.com/ourostack/ouroboros/releases/download/$tag/SHA256SUMS.txt" -o "$out/SHA256SUMS.txt"
+          (cd "$out" && grep " $name\$" SHA256SUMS.txt | sha256sum --check)
+          tar -xzf "$out/$name" -C "$out/release"
+      - name: Walk both synthetic copies
+        run: |
+          python3 -B scripts/probes/isolated-health-3266.py \
+            --version '${{ matrix.version }}' \
+            --output 'evidence/isolated-health-3266/${{ matrix.version }}'
+      - name: Preserve actual observations, including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-health-3266-${{ matrix.version }}
+          path: evidence/isolated-health-3266/${{ matrix.version }}
+          retention-days: 7
+          include-hidden-files: true
