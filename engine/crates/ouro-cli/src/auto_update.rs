@@ -1329,12 +1329,12 @@ fn finish(
 /// The command that puts `from` back by hand, with each agent's restart.
 fn recovery(failed: &Failure) -> String {
     let mut steps = vec![format!("`{TOOL_NAME} update --version {}`", failed.from)];
-    steps.extend(
-        failed
-            .agents
-            .iter()
-            .map(|a| format!("`{TOOL_NAME} restart --agent {a}`")),
-    );
+    steps.extend(failed.agents.iter().map(|a| {
+        format!(
+            "`{TOOL_NAME} restart --agent {}`",
+            ouro_core::ouro_cli::shell_word(a)
+        )
+    }));
     steps.join(", then ")
 }
 

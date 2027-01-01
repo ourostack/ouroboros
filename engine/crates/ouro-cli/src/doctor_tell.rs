@@ -812,7 +812,10 @@ pub(crate) fn tell(
     let waiting = starting.len();
     let restart = restarted.filter(|_| waiting > 0).map(|at| (at, starting));
     let whole = match results.as_slice() {
-        [(m, _)] => format!("`ouro-v2 doctor --agent {}`", m.agent),
+        [(m, _)] => format!(
+            "`ouro-v2 doctor --agent {}`",
+            ouro_core::ouro_cli::shell_word(&m.agent)
+        ),
         _ => "`ouro-v2 doctor --all`".into(),
     };
     let held: Vec<&String> = told.keys().filter(|k| !cleared.contains(k)).collect();
