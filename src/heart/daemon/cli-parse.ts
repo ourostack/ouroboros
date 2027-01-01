@@ -1584,9 +1584,9 @@ function extractRotateMissingMailKeysFlag(args: string[]): { rest: string[]; rot
 }
 
 // Where a channel listens, its address on the web (for A2A the one its card advertises, D-038), where BlueBubbles or the mail service answers, which Teams bot, who gets its mail, and the phone line it answers.
-function extractAddressFlags(args: string[]): { rest: string[]; host?: string; port?: number; publicUrl?: string; serverUrl?: string; appId?: string; tenant?: string; mayWrite?: string; accountSid?: string; number?: string; voice?: string; speechModel?: string } {
+function extractAddressFlags(args: string[]): { rest: string[]; host?: string; port?: number; publicUrl?: string; serverUrl?: string; appId?: string; tenant?: string; mayWrite?: string; accountSid?: string; number?: string; voice?: string; speechModel?: string; realtimeModel?: string } {
   const rest: string[] = []
-  const flags: { host?: string; port?: number; publicUrl?: string; serverUrl?: string; appId?: string; tenant?: string; mayWrite?: string; accountSid?: string; number?: string; voice?: string; speechModel?: string } = {}
+  const flags: { host?: string; port?: number; publicUrl?: string; serverUrl?: string; appId?: string; tenant?: string; mayWrite?: string; accountSid?: string; number?: string; voice?: string; speechModel?: string; realtimeModel?: string } = {}
   for (let i = 0; i < args.length; i += 1) {
     const value = args[i + 1]
     if (args[i] === "--host" && value) { flags.host = value; i += 1; continue }
@@ -1596,6 +1596,7 @@ function extractAddressFlags(args: string[]): { rest: string[]; host?: string; p
     if (args[i] === "--number" && value) { flags.number = value; i += 1; continue }
     if (args[i] === "--voice" && value) { flags.voice = value; i += 1; continue }
     if (args[i] === "--speech-model" && value) { flags.speechModel = value; i += 1; continue }
+    if (args[i] === "--realtime-model" && value) { flags.realtimeModel = value; i += 1; continue }
     if (args[i] === "--tenant" && value) { flags.tenant = value; i += 1; continue }
     if (args[i] === "--server-url" && value) { flags.serverUrl = value; i += 1; continue }
     if (args[i] === "--public-url" && value) {
@@ -1626,7 +1627,7 @@ function extractApiKeyFileFlag(args: string[]): { rest: string[]; apiKeyFile?: s
 }
 
 function parseConnectCommand(args: string[]): OuroCliCommand {
-  const usageText = "Usage: ouro connect [providers|search|perplexity|embeddings|teams|imessage|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys] [search|telegram|imessage|teams|mail|voice: --api-key-file <path>] [imessage: --server-url <url> --port <port>] [a2a: --host <address> --port <port> --public-url <url>] [teams: --app-id <id> --tenant <id> --port <port> --public-url <url>] [mail: --may-write <address, domain or nobody> --server-url <url> --port <port>] [voice: --account-sid <AC…> --public-url <url> --number <number> --voice <name> --speech-model <model> --port <port>]"
+  const usageText = "Usage: ouro connect [providers|search|perplexity|embeddings|teams|imessage|mail|voice|a2a|telegram|workbench] [--agent <name>] [--rotate-missing-mail-keys] [search|telegram|imessage|teams|mail|voice: --api-key-file <path>] [imessage: --server-url <url> --port <port>] [a2a: --host <address> --port <port> --public-url <url>] [teams: --app-id <id> --tenant <id> --port <port> --public-url <url>] [mail: --may-write <address, domain or nobody> --server-url <url> --port <port>] [voice: --account-sid <AC…> --public-url <url> --number <number> --voice <name> --speech-model <model> --realtime-model <model> --port <port>]"
   const { agent, rest: afterAgent } = extractAgentFlag(args)
   const address = extractAddressFlags(afterAgent)
   const keyFlag = extractApiKeyFileFlag(address.rest)
@@ -1639,7 +1640,7 @@ function parseConnectCommand(args: string[]): OuroCliCommand {
   if (address.host !== undefined && target !== "a2a") throw new Error("--host requires `ouro connect a2a`.")
   if (address.publicUrl !== undefined && target !== "a2a" && target !== "teams" && target !== "voice") throw new Error("--public-url requires `ouro connect a2a`, `ouro connect teams` or `ouro connect voice`.")
   if (address.port !== undefined && target !== "a2a" && target !== "bluebubbles" && target !== "teams" && target !== "mail" && target !== "voice") throw new Error("--port requires `ouro connect a2a`, `ouro connect imessage`, `ouro connect teams`, `ouro connect mail` or `ouro connect voice`.")
-  if ((address.accountSid !== undefined || address.number !== undefined || address.voice !== undefined || address.speechModel !== undefined) && target !== "voice") throw new Error("--account-sid, --number, --voice and --speech-model require `ouro connect voice`.")
+  if ((address.accountSid !== undefined || address.number !== undefined || address.voice !== undefined || address.speechModel !== undefined || address.realtimeModel !== undefined) && target !== "voice") throw new Error("--account-sid, --number, --voice, --speech-model and --realtime-model require `ouro connect voice`.")
   if ((address.appId !== undefined || address.tenant !== undefined) && target !== "teams") throw new Error("--app-id and --tenant require `ouro connect teams`.")
   if (address.serverUrl !== undefined && target !== "bluebubbles" && target !== "mail") throw new Error("--server-url requires `ouro connect imessage` or `ouro connect mail`.")
   if (address.mayWrite !== undefined && target !== "mail") throw new Error("--may-write requires `ouro connect mail`.")
@@ -1660,6 +1661,7 @@ function parseConnectCommand(args: string[]): OuroCliCommand {
     ...(address.number !== undefined ? { number: address.number } : {}),
     ...(address.voice !== undefined ? { voice: address.voice } : {}),
     ...(address.speechModel !== undefined ? { speechModel: address.speechModel } : {}),
+    ...(address.realtimeModel !== undefined ? { realtimeModel: address.realtimeModel } : {}),
     ...(mailFlags.rotateMissingMailKeys ? { rotateMissingMailKeys: true } : {}),
   }
 }

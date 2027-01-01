@@ -567,6 +567,7 @@ impl Connect<'_> {
                     false => kept(name),
                 };
                 let (voice, speech) = (chosen("--voice"), chosen("--speech-model"));
+                let realtime = chosen("--realtime-model");
                 let line = Line {
                     account: account.as_deref(),
                     listen: &at,
@@ -575,6 +576,7 @@ impl Connect<'_> {
                     voice: voice.as_deref(),
                     // A line that had none comes as it was, not as a new one.
                     speech_model: speech.as_deref().or(Some("none")),
+                    realtime_model: realtime.as_deref().or(Some("none")),
                 };
                 let given = json!({"twilioToken": secret(voice::TWILIO_ACCOUNT)?,
                     "openaiKey": secret(voice::OPENAI_ACCOUNT)?});
