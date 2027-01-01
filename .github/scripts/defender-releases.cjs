@@ -4,8 +4,8 @@
 // have missed it. defender-releases.yml looks again every few hours. It only reports: nothing here adds an exclusion,
 // restores a file or changes a program to get past a scanner.
 //
-//   node defender-releases.cjs <owner/repo> <MpCmdRun.exe> <definitions version> <run link>              looks and tells
-//   node defender-releases.cjs <owner/repo> <MpCmdRun.exe> <definitions version> <run link> --rehearse   tells nobody
+//   node defender-releases.cjs <owner/repo> <MpCmdRun.exe> <definitions version> <run link> --tell       looks and tells
+//   node defender-releases.cjs <owner/repo> <MpCmdRun.exe> <definitions version> <run link> --rehearse   plants a test file, tells nobody
 
 const { spawnSync } = require("node:child_process")
 const fs = require("node:fs")
@@ -120,7 +120,8 @@ function must(command, ...args) {
   return stdout
 }
 
-function main([repo, scanner, definitions, link, mode]) {
+function main([repo, scanner, definitions, link, mode, ...rest]) {
+  if (!["--tell", "--rehearse"].includes(mode) || rest.length > 0) throw new Error(`Say --tell or --rehearse last, not: ${[mode, ...rest].join(" ")}`)
   const gh = (...args) => must("gh", ...args)
   const rehearse = mode === "--rehearse"
   const issue = rehearse ? undefined : openIssue(repo, gh)

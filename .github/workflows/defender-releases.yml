@@ -53,6 +53,6 @@ jobs:
           }
           $definitions = (Get-MpComputerStatus).AntivirusSignatureVersion
           $link = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
-          $mode = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { @('--rehearse') } else { @() }
-          node .github/scripts/defender-releases.cjs $env:GITHUB_REPOSITORY (Find-Scanner) $definitions $link @mode
+          $mode = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { '--rehearse' } else { '--tell' }
+          node .github/scripts/defender-releases.cjs $env:GITHUB_REPOSITORY (Find-Scanner) $definitions $link $mode
           exit $LASTEXITCODE
