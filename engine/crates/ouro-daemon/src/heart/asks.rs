@@ -605,7 +605,13 @@ fn go_on(
     }
     // It asked again since, so this answer was used: only the note of it outlived a crash.
     let open = arc.list_approvals(None).map_err(|e| e.to_string())?;
-    if (open.iter()).any(|other| other.session_id == ask.session && other.id != checkpoint_id) {
+    let now = daemon.clock().now_ms();
+    if (open.iter()).any(|other| {
+        other.session_id == ask.session
+            && other.id != checkpoint_id
+            // One that ran out long ago, never asked, stays listed but came before this one.
+            && now < other.expires_at_ms.saturating_add(STILL_WANTED_MS)
+    }) {
         return settled(arc, checkpoint_id);
     }
     let what = format!("request {} ({})", ask.number, ask.summary);

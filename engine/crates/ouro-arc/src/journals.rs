@@ -2339,7 +2339,7 @@ impl ArcStore {
         })
     }
 
-    /// Whether the sense said that only part of the message sent under `key` arrived.
+    /// Whether the message sent under `key`, now `unknown`, is known not to have arrived whole.
     pub fn arrived_in_part(&self, key: &str) -> Result<bool> {
         let sql = "SELECT body FROM runtime_blobs WHERE key = 'send-check:' || ?1";
         let note = self.find_payload(sql, &[key])?;
