@@ -77,13 +77,7 @@ impl Linux {
         };
         // The startup check, a waiting photo and other agents can all ask at once.
         let lock = std::fs::create_dir_all(to.parent().unwrap_or(to))
-            .and_then(|()| {
-                std::fs::File::options()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(to.with_extension("lock"))
-            })
+            .and_then(|()| lock_file(to))
             .and_then(|lock| {
                 lock.lock()?;
                 Ok(lock)
@@ -91,13 +85,34 @@ impl Linux {
             .map_err(|e| format!("cannot prepare {}: {e}", to.display()));
         let _lock = match lock {
             Ok(lock) => lock,
-            Err(why) => return Download::note(to, Err(why)),
+            Err(why) => return build.note(to, Err(why)),
         };
         if self.find().is_ok() {
             return Ok(());
         }
         build.unpack_checked(to, |dir| pair(&dir.join("bin")).map(drop))
     }
+
+    /// Removes an unfinished download. Another agent that is at one holds the lock, and keeps it.
+    pub(super) fn clear(&self) {
+        let Some((build, to)) = &self.install else {
+            return;
+        };
+        if build.left_over(to)
+            && let Ok(lock) = lock_file(to)
+            && lock.try_lock().is_ok()
+        {
+            build.clear(to);
+        }
+    }
+}
+
+fn lock_file(to: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(to.with_extension("lock"))
 }
 
 fn pair(dir: &Path) -> Result<Ffmpeg, String> {
@@ -276,19 +291,55 @@ mod tests {
     }
 
     #[test]
-    fn linux_photos_retry_local_setup_offline_and_remove_the_archive_after_install() {
+    fn linux_photos_keep_no_archive_after_a_failed_setup_and_use_one_an_older_build_kept() {
         let home = tempfile::tempdir().unwrap();
         let linux = fixture(home.path(), "9.1");
         let (build, to) = linux.install.as_ref().unwrap();
         let why = build
             .unpack_checked(to, |_| Err("cannot start ffprobe".into()))
             .unwrap_err();
-        assert_eq!(linux.missing().unwrap().1, Some(Waiting::Failed(why)));
-        std::fs::remove_file(home.path().join("pair-9.1.tar.xz")).unwrap();
+        assert_eq!(
+            linux.missing().unwrap().1,
+            Some(Waiting::Failed(why.clone()))
+        );
+        assert!(!to.with_extension("tar.xz").exists());
+        // Gone from where it comes from, so a download would fail in other words.
+        let source = home.path().join("pair-9.1.tar.xz");
+        std::fs::rename(&source, to.with_extension("tar.xz")).unwrap();
+        assert_eq!(linux.get().unwrap_err(), why);
+        assert!(!to.with_extension("tar.xz").exists());
+
+        let linux = fixture(home.path(), "9.2");
+        let (_, to) = linux.install.as_ref().unwrap();
+        let source = home.path().join("pair-9.2.tar.xz");
+        std::fs::rename(&source, to.with_extension("tar.xz")).unwrap();
         linux.get().unwrap();
         assert!(linux.find().is_ok());
         assert!(!to.with_extension("tar.xz").exists());
         assert!(!to.with_extension("why").exists());
+    }
+
+    #[test]
+    fn linux_photos_leftovers_go_unless_another_agent_is_setting_them_up() {
+        let home = tempfile::tempdir().unwrap();
+        let linux = fixture(home.path(), "9.1");
+        let (_, to) = linux.install.as_ref().unwrap();
+        linux.clear();
+        assert!(
+            !to.parent().unwrap().exists(),
+            "nothing to do writes nothing"
+        );
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        let (archive, why) = (to.with_extension("tar.xz"), to.with_extension("why"));
+        std::fs::write(&archive, "bytes").unwrap();
+        std::fs::write(&why, "could not unpack").unwrap();
+        let other = lock_file(to).unwrap();
+        other.lock().unwrap();
+        linux.clear();
+        assert!(archive.exists() && why.exists());
+        drop(other);
+        linux.clear();
+        assert!(!archive.exists() && !why.exists());
     }
 
     #[test]

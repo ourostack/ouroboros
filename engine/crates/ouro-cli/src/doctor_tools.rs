@@ -7,10 +7,17 @@ use ouro_daemon::Daemon;
 use ouro_daemon::hands::messages;
 use ouro_daemon::heart::copies::For;
 use ouro_daemon::installation::give_access;
-use ouro_daemon::sense_bridge::{Transcriber, Whisper, voice_note_transcriber};
+use ouro_daemon::sense_bridge::{Transcriber, Whisper, brings_files, voice_note_transcriber};
 use ouro_daemon::senses::peers::this_kvm;
+use ouro_mind::SenseConfig;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Whether someone can send an agent with these senses a photo or a video.
+pub(crate) fn gets_files(senses: &BTreeMap<String, SenseConfig>) -> bool {
+    (senses.iter()).any(|(name, sense)| sense.enabled && brings_files(name))
+}
 
 pub(crate) fn photo_report(
     status: Option<&Value>,
@@ -46,7 +53,7 @@ fn linux_photos(missing: Option<(String, Option<Waiting>)>) -> (Line, Value) {
         says.push_str(&format!("; {state}"));
         if matches!(waiting, Waiting::Failed(_)) {
             Some(
-                "check that ~/.ouro-cli/tools is writable, GitHub is reachable and curl, tar and xz can run; the daemon retries every minute",
+                "check that ~/.ouro-cli/tools is writable and has room, GitHub is reachable and curl, tar and xz can run; the daemon tries again by itself",
             )
         } else {
             fix
@@ -86,7 +93,7 @@ pub(crate) fn missing(daemon: &Daemon, home: Option<&Path>) -> Vec<Missing> {
     };
     let downloads = |name| ear.tools.waiting(name).map(State::Downloads);
     add("node", "Desk and other tool servers", downloads("node"));
-    if agent.senses.values().any(|sense| sense.enabled) {
+    if gets_files(&agent.senses) {
         add("ffmpeg", "seeing videos", downloads("ffmpeg"));
         add("ffprobe", "seeing videos", downloads("ffprobe"));
     }
@@ -450,6 +457,31 @@ mod tests {
     }
 
     #[test]
+    fn only_an_agent_that_can_be_sent_photos_needs_what_opens_them() {
+        let with = |id: &str, enabled| {
+            let on = [("cli", true), (id, enabled)].map(|(id, enabled)| {
+                let settings = serde_json::Map::new();
+                (id.to_string(), SenseConfig { enabled, settings })
+            });
+            gets_files(&BTreeMap::from(on))
+        };
+        for quiet in ["cli", "events", "mail", "voice"] {
+            assert!(!with(quiet, true), "{quiet}");
+        }
+        for brings in [
+            "imessage",
+            "telegram",
+            "teams",
+            "a2a",
+            "ahp",
+            "one-made-later",
+        ] {
+            assert!(with(brings, true), "{brings}");
+            assert!(!with(brings, false), "{brings} is off");
+        }
+    }
+
+    #[test]
     fn linux_photos_use_the_daemons_result_even_when_the_shell_has_different_tools() {
         let status = json!({"senses": {"photo_setup": {"missing": "iPhone photos need ffmpeg", "failure": "cannot prepare the tools folder"}}});
         let (blocked, _) = photo_report(Some(&status), || None, || Some(Waiting::NotStarted));
@@ -482,7 +514,7 @@ mod tests {
             );
         }
         assert!(!report.says.contains("Mac"));
-        assert!(report.fix.unwrap().contains("every minute"));
+        assert!(report.fix.unwrap().contains("tries again by itself"));
         assert_eq!(json.as_array().unwrap().len(), 1);
         assert_eq!(json[0]["name"], "ffmpeg and ffprobe");
         let (none, _) = linux_photos(Some(("ffmpeg is missing".into(), None)));

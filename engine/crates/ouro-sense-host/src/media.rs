@@ -49,6 +49,14 @@ pub struct MediaPolicy {
     pub basic_ffmpeg: Option<fn() -> Result<Ffmpeg, String>>,
     /// Gets a missing ffmpeg; none where there is none to get.
     pub get_ffmpeg: Option<fn() -> Result<(), String>>,
+    /// Removes what an unfinished download of ffmpeg left, where no sense brings photos.
+    pub clear_ffmpeg: Option<fn()>,
+}
+
+/// Whether what arrives on this sense can have files with it. One that isn't known here may, so a
+/// new sense that never does belongs in this list.
+pub fn brings_files(sense_id: &str) -> bool {
+    !matches!(sense_id, "cli" | "events" | "mail" | "voice")
 }
 
 impl MediaPolicy {
@@ -63,6 +71,7 @@ impl MediaPolicy {
             ffmpeg: || Err("ffmpeg is not set up".into()),
             basic_ffmpeg: None,
             get_ffmpeg: None,
+            clear_ffmpeg: None,
         }
     }
 

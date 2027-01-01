@@ -25,7 +25,7 @@ use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Said, Told};
 use ouro_sense_host::identity::GroupChat;
-use ouro_sense_host::media::MediaPolicy;
+pub use ouro_sense_host::media::{MediaPolicy, brings_files};
 pub use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
 use ouro_sense_host::runner::{
@@ -1098,6 +1098,7 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
         daemon.bundle().agent.outward.provider.as_deref() == Some(crate::SYNTHETIC_PROVIDER);
     if Ffmpeg::can_download() && !(cfg!(target_os = "linux") && synthetic) {
         media.get_ffmpeg = Some(Ffmpeg::get);
+        media.clear_ffmpeg = Some(Ffmpeg::clear_download);
     }
     let mut cfg = HostConfig::new(&daemon.bundle().agent.name, media);
     cfg.lane = "outward".into();

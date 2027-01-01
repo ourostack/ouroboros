@@ -102,6 +102,13 @@ impl Ffmpeg {
         }
     }
 
+    /// Removes what an unfinished download left, for an agent nobody sends photos to. Only Linux
+    /// keeps a lock that says whether another agent is at it.
+    pub fn clear_download() {
+        #[cfg(target_os = "linux")]
+        linux::Linux::here().clear();
+    }
+
     /// How long the file plays, in seconds.
     pub fn seconds(&self, file: &Path) -> Result<f64, String> {
         let work = scratch()?;

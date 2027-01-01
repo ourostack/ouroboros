@@ -1817,6 +1817,52 @@ fn a_start_gets_what_hears_only_to_finish_an_earlier_download() {
 }
 
 #[test]
+fn an_agent_no_sense_brings_photos_to_gets_no_ffmpeg_and_clears_what_an_earlier_try_left() {
+    static GETS: AtomicUsize = AtomicUsize::new(0);
+    static CLEARS: AtomicUsize = AtomicUsize::new(0);
+    let ear = Arc::new(NewEar {
+        begun: true,
+        ..NewEar::default()
+    });
+    let started = |senses: &[&str]| {
+        let rig = rig_with(echo_runner(), |c| {
+            let like = c.senses[0].clone();
+            c.senses = (senses.iter())
+                .map(|id| SenseBinding {
+                    sense_id: (*id).into(),
+                    ..like.clone()
+                })
+                .collect();
+            c.media.transcriber = Some(ear.clone());
+            c.media.ffmpeg = || Err("ffmpeg is not installed".into());
+            c.media.get_ffmpeg = Some(|| {
+                GETS.fetch_add(1, Ordering::SeqCst);
+                Err("no network".into())
+            });
+            c.media.clear_ffmpeg = Some(|| {
+                CLEARS.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+        rig.host.get_ready_for_files();
+        rig
+    };
+    started(&[]);
+    assert_eq!(CLEARS.load(Ordering::SeqCst), 1);
+    // What hears goes on with its own download, which comes after ffmpeg's where both are due.
+    let quiet = started(&["cli", "events", "mail", "voice"]);
+    wait_for("the try to hear", || {
+        !host_events(&quiet, "files_not_ready").is_empty()
+    });
+    assert_eq!(GETS.load(Ordering::SeqCst), 0);
+    assert_eq!(CLEARS.load(Ordering::SeqCst), 2);
+    assert!(quiet.host.photo_setup().is_none());
+
+    let _sent = started(&["cli", "telegram"]);
+    wait_for("ffmpeg's download", || GETS.load(Ordering::SeqCst) > 0);
+    assert_eq!(CLEARS.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn a_voice_note_sent_during_set_up_is_answered_at_once_and_its_transcript_follows() {
     let (ear, texts) = (
         Arc::new(NewEar {
