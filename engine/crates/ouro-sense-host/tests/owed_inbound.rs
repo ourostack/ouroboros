@@ -605,7 +605,7 @@ fn a_question_sent_in_a_pause_is_answered_apart_from_an_owed_turn_still_running(
     let (came, hears) = std::sync::mpsc::channel();
     let hears = std::sync::Mutex::new(hears);
     let (d, client, rec, seen) = held_by_a_pause_on(model(move |req| {
-        if !req.text.contains("[harness: owed]") {
+        if req.text.contains("Where do we meet?") {
             return TurnReply::Text("At the library.".into());
         }
         // Were the question to join this turn, it would be here soon after it came.

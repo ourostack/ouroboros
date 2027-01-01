@@ -587,7 +587,7 @@ fn closing_a_failed_stream_does_not_count_as_telling_the_person() {
     assert!(rig.host.wait_idle(T));
     let last = rec.outbound.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last.kind, OutboundKind::Message);
-    assert_eq!(last.idempotency_key, format!("notice:{KEY}:2:2"));
+    assert_eq!(last.idempotency_key, format!("owner-notice:{KEY}:2:2"));
     assert!(last.text.contains("couldn't reach my model"));
     client.shutdown();
 }

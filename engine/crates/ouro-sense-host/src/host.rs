@@ -4034,10 +4034,7 @@ impl Host {
         let Some(link) = lock(&self.inner.links).get(&job.sense_id).cloned() else {
             // The plugin is gone; the turn stays incomplete and replays when it returns.
             self.note_outage(&job.key, true);
-            let _ = self
-                .inner
-                .store
-                .fail_turn(&job.key, "sense disconnected", max + 1);
+            let _ = self.inner.store.fail_turn(&job.key, SENSE_GONE, max + 1);
             return false;
         };
         let Some(binding) = self.inner.config.binding(&job.sense_id) else {
@@ -9130,11 +9127,14 @@ impl Host {
         for job in replays {
             let key = job.key.clone();
             // One that failed is tried again unprompted, as in [`Self::poll_outage_replays`]. One
-            // that only the lost connection or a restart cut off is still being answered.
+            // that only the lost connection or a restart cut off is still being answered. A handed
+            // message holds itself as it comes up.
             let tried = store.turn_attempt(&key).ok().flatten();
             let unprompted = owed::is_owed_replay(&key)
-                || self.inner.replays.booking(&key).is_some()
-                || tried.is_some_and(|turn| turn.last_error.is_some());
+                || (!job.is_handed()
+                    && (self.inner.replays.booking(&key).is_some()
+                        || (tried.and_then(|turn| turn.last_error))
+                            .is_some_and(|why| why != SENSE_GONE)));
             if !unprompted || !self.held_by_pause(&key, &job.sense_id) {
                 self.replay(job);
             }
@@ -9851,6 +9851,9 @@ fn answered_by(key: &str) -> Option<(&str, &str)> {
         .rsplit_once(':')?;
     Some((turn, ouro_arc::answers(turn)))
 }
+
+/// Why a turn whose sense went away before it ran is to run again.
+const SENSE_GONE: &str = "sense disconnected";
 
 /// The idempotency key of a turn's `n`th answer message.
 fn answer_key(turn_key: &str, n: u32) -> String {
