@@ -3304,6 +3304,15 @@ fn a_watch_stays_note_only_while_its_owner_answers() {
 
 #[test]
 fn a_returning_running_watch_turn_is_not_overwritten_by_an_older_takeover_snapshot() {
+    returning_watch_turn_keeps_its_local_work("running");
+}
+
+#[test]
+fn a_returning_interrupted_watch_turn_is_not_overwritten_by_an_older_takeover_snapshot() {
+    returning_watch_turn_keeps_its_local_work("interrupted");
+}
+
+fn returning_watch_turn_keeps_its_local_work(status: &str) {
     let (w, first, second) = watch_before_loss(false);
     let rec = first
         .store
@@ -3311,7 +3320,7 @@ fn a_returning_running_watch_turn_is_not_overwritten_by_an_older_takeover_snapsh
         .unwrap()
         .unwrap();
     let mut task = rec.body;
-    task.status = "running".into();
+    task.status = status.into();
     task.next_run_ms = Some(w.clock.now_ms() + 60 * MINUTE);
     first
         .store
@@ -3331,7 +3340,7 @@ fn a_returning_running_watch_turn_is_not_overwritten_by_an_older_takeover_snapsh
         .unwrap()
         .body;
     assert_eq!(task.machine_id.as_deref(), Some("mini"));
-    assert_eq!(task.status, "running");
+    assert_eq!(task.status, status);
 }
 
 #[test]
@@ -3350,6 +3359,279 @@ fn a_cancelled_source_keeps_its_owner_after_takeover() {
         .body;
     assert_eq!(task.machine_id.as_deref(), Some("mini"));
     assert_eq!(task.status, "cancelled");
+}
+
+fn three_watch_copies() -> (World, Copy, Copy, Copy) {
+    let w = World::new();
+    w.bundle("observer");
+    let (mini, studio, observer) = (w.start("mini"), w.start("studio"), w.start("observer"));
+    observer.store.set_flag("paused", true, T0).unwrap();
+    w.pass(2 * MINUTE, &[&mini, &studio, &observer]);
+    orphaned_command_watch(&mini, w.clock.now_ms(), false);
+    let mut monitor = mini
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+        .unwrap()
+        .unwrap();
+    // The saved wake prevents any command being started; its turn is due well after this walk.
+    monitor.body["wake"] = json!({
+        "reason": "matched", "lines": ["READY saved event"], "last": true,
+        "at_ms": w.clock.now_ms(), "attempts": 0
+    });
+    monitor.body["copy_seen"] = json!(["READY answered event"]);
+    mini.store
+        .cas_update(
+            ouro_arc::KIND_JOB_MONITORS,
+            &monitor.id,
+            monitor.generation,
+            &monitor.body,
+        )
+        .unwrap();
+    watch_status(&mini, "active", Some(w.clock.now_ms() + 60 * MINUTE));
+    w.clock.advance(30 * SECOND);
+    mini.copies.beat();
+    studio.copies.beat();
+    observer.copies.beat();
+    w.pass(5 * MINUTE, &[&studio, &observer]);
+    assert_eq!(watch_owner(&studio), ("studio".into(), 1));
+    assert_eq!(watch_owner(&observer), ("studio".into(), 1));
+    (w, mini, studio, observer)
+}
+
+fn watch_status(copy: &Copy, status: &str, next: Option<u64>) {
+    let rec = copy
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap();
+    let mut task = rec.body;
+    task.status = status.into();
+    task.next_run_ms = next;
+    copy.store
+        .cas_update(
+            ouro_arc::KIND_SCHEDULED_TASKS,
+            &rec.id,
+            rec.generation,
+            &serde_json::to_value(task).unwrap(),
+        )
+        .unwrap();
+}
+
+fn watch_owner(copy: &Copy) -> (String, u64) {
+    let task = copy
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap();
+    let monitor = copy
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+        .unwrap()
+        .unwrap();
+    let monitor: ouro_arc::JobMonitor = serde_json::from_value(monitor.body).unwrap();
+    (task.body.machine_id.unwrap(), monitor.copy_epoch)
+}
+
+fn assert_watch_listed_on(copy: &Copy, machine: &str) {
+    let list = tool_on(copy, "list_scheduled_tasks", json!({"id": "orphan-watch"})).unwrap();
+    eprintln!("fictional observer asks who keeps the watch: {list}");
+    let rows = list["scheduled_tasks"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{list}");
+    assert_eq!(rows[0]["machine"], machine, "{list}");
+}
+
+fn assert_no_watch_execution(copies: &[&Copy]) {
+    for copy in copies {
+        assert!(copy.store.list_jobs(None).unwrap().is_empty());
+        let monitor = copy
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(monitor.body["copy_seen"], json!(["READY answered event"]));
+        assert_eq!(copy.asked("READY saved event"), 0);
+        assert_eq!(copy.asked("READY answered event"), 0);
+    }
+}
+
+#[test]
+fn a_third_observers_remote_running_watch_follows_a_second_takeover() {
+    let (w, mini, studio, observer) = three_watch_copies();
+    let due = Some(w.clock.now_ms() + 60 * MINUTE);
+    watch_status(&studio, "running", due);
+    w.clock.advance(30 * SECOND);
+    studio.copies.beat();
+    w.pass(MINUTE, &[&observer]);
+    assert_eq!(
+        observer
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "running"
+    );
+    assert_watch_listed_on(&observer, "studio");
+    watch_status(&studio, "active", due);
+    w.clock.advance(30 * SECOND);
+    studio.copies.beat();
+    w.pass(5 * MINUTE, &[&mini, &observer]);
+    assert_eq!(watch_owner(&mini), ("mini".into(), 2));
+    assert_eq!(watch_owner(&observer), ("mini".into(), 2));
+    assert_watch_listed_on(&observer, "mini");
+    let monitor = observer
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(monitor.body["wake"]["lines"], json!(["READY saved event"]));
+    assert_no_watch_execution(&[&mini, &studio, &observer]);
+}
+
+#[test]
+fn a_third_observers_loss_cancelled_watch_follows_the_returning_actual_owner() {
+    let (w, mini, studio, observer) = three_watch_copies();
+    w.clock.advance(4 * MINUTE);
+    let declared = tool_on(
+        &observer,
+        "declare_machine_lost",
+        json!({"machine": "studio"}),
+    )
+    .unwrap();
+    eprintln!("fictional observer declares the absent takeover owner lost: {declared}");
+    assert_eq!(watch_owner(&observer), ("studio".into(), 1));
+    assert_eq!(
+        observer
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "cancelled"
+    );
+    w.pass(MINUTE, &[&observer]);
+    assert_eq!(watch_owner(&observer), ("studio".into(), 1));
+    assert_eq!(
+        observer
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "cancelled"
+    );
+    w.pass(MINUTE, &[&mini, &observer]);
+    assert_eq!(watch_owner(&mini), ("mini".into(), 0));
+    assert_eq!(watch_owner(&observer), ("mini".into(), 0));
+    assert_watch_listed_on(&observer, "mini");
+    let monitor = observer
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(monitor.body["wake"]["lines"], json!(["READY saved event"]));
+    assert_no_watch_execution(&[&mini, &studio, &observer]);
+}
+
+#[test]
+fn explicitly_cancelling_a_loss_cancelled_watch_still_stops_the_returning_owner() {
+    let (w, mini, _studio, observer) = three_watch_copies();
+    w.clock.advance(4 * MINUTE);
+    tool_on(
+        &observer,
+        "declare_machine_lost",
+        json!({"machine": "studio"}),
+    )
+    .unwrap();
+    let cancelled = tool_on(
+        &observer,
+        "cancel_scheduled_task",
+        json!({"id": "orphan-watch"}),
+    )
+    .unwrap();
+    assert_eq!(cancelled["cancelled"], true, "{cancelled}");
+    let monitor = observer
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+        .unwrap()
+        .unwrap();
+    assert!(monitor.body.get("owner_lost_at_ms").is_none());
+    w.pass(MINUTE, &[&mini, &observer]);
+    assert_eq!(
+        observer
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "cancelled"
+    );
+    assert_no_watch_execution(&[&mini, &observer]);
+}
+
+#[test]
+fn an_explicit_cancel_before_owner_loss_is_not_reopened_by_the_original_owners_return() {
+    let (w, mini, _studio, observer) = three_watch_copies();
+    observer
+        .store
+        .cancel_scheduled_task("orphan-watch")
+        .unwrap();
+    w.clock.advance(4 * MINUTE);
+    tool_on(
+        &observer,
+        "declare_machine_lost",
+        json!({"machine": "studio"}),
+    )
+    .unwrap();
+    w.pass(MINUTE, &[&mini, &observer]);
+    assert_eq!(
+        observer
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "cancelled"
+    );
+    assert_eq!(watch_owner(&observer), ("studio".into(), 1));
+    assert_no_watch_execution(&[&mini, &observer]);
+}
+
+#[test]
+fn a_loss_cancelled_observer_learns_the_returning_owners_unpublished_pause() {
+    let (w, mini, _studio, observer) = three_watch_copies();
+    tool_on(
+        &mini,
+        "tune_watch",
+        json!({"id": "orphan-watch", "status": "paused"}),
+    )
+    .unwrap();
+    w.clock.advance(4 * MINUTE);
+    tool_on(
+        &observer,
+        "declare_machine_lost",
+        json!({"machine": "studio"}),
+    )
+    .unwrap();
+    w.pass(MINUTE, &[&mini, &observer]);
+    assert_eq!(watch_owner(&observer), ("mini".into(), 0));
+    assert_eq!(
+        observer
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "paused"
+    );
+    assert_watch_listed_on(&observer, "mini");
+    assert_no_watch_execution(&[&mini, &observer]);
 }
 
 #[test]

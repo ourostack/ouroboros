@@ -209,6 +209,7 @@ impl Request {
             cwd: cwd.to_string(),
             portable: self.portable,
             copy_epoch: 0,
+            owner_lost_at_ms: None,
             control_epoch: 0,
             copy_seen: Vec::new(),
             copy_reason: None,
