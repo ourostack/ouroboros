@@ -3725,6 +3725,10 @@ impl Host {
                 self.release(&steer.key);
                 if put_back && !steer.is_handed() {
                     self.inner.replays.remove(&steer.key);
+                    // Or the owed turn's later answer would count as its answer too.
+                    if let Err(e) = self.inner.store.leave_turn(&key, &steer.key) {
+                        self.alert("turn_not_left", &steer.key, &e.to_string());
+                    }
                     steer.saved = false;
                     self.replay(steer);
                 }
@@ -7505,10 +7509,9 @@ impl Host {
                 );
                 std::thread::sleep(Duration::from_millis(wait_ms));
                 let store = &self.inner.store;
-                // A sense isn't told when it alone is paused, so the host holds this itself.
-                let held =
-                    key.starts_with(OWNER_NOTICE) && self.check_unprompted(&link.sense_id).is_err();
-                if !held && let Ok(attempt) = store.retry_with_same_key(key, self.now()) {
+                if !self.holds_notice(&link.sense_id, key)
+                    && let Ok(attempt) = store.retry_with_same_key(key, self.now())
+                {
                     // The sense has no record of a send it refused for a pause, so it is new to it.
                     retry = (!only_paused).then_some(attempt);
                     continue;
@@ -8809,6 +8812,12 @@ impl Host {
         self.send_and_settle(link, &params, approval, Some(next))
     }
 
+    /// Whether a pause holds the notice `key`, which answers nobody. A sense isn't told when it
+    /// alone is paused, so the host asks before each new try.
+    fn holds_notice(&self, sense_id: &str, key: &str) -> bool {
+        key.starts_with(OWNER_NOTICE) && self.check_unprompted(sense_id).is_err()
+    }
+
     /// Settles answers left `attempted` while their sense stayed connected: a send that timed
     /// out, or whose retries were cut short. Each is resent under its own key or given up and
     /// told to the agent, so no row stays `attempted` for good. The host's own thread calls
@@ -8853,6 +8862,7 @@ impl Host {
             if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms
                 || self.inner.recovering.load(Ordering::SeqCst) > 0
                 || self.handing_off(&link.sense_id, &params)
+                || self.holds_notice(&link.sense_id, key)
             {
                 waiting = true;
                 continue;
@@ -9114,6 +9124,11 @@ impl Host {
         let store = &self.inner.store;
         let now = self.now();
         for retry in retries {
+            if self.holds_notice(&link.sense_id, &retry.key) {
+                self.inner.replays.request_sweep();
+                self.start_replay_thread();
+                continue;
+            }
             if link.sense_id == "imessage" {
                 if !self.recover_imessage(link, &retry.key, retry.attempt, &retry.expected_digest) {
                     self.inner.replays.request_sweep();
