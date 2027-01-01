@@ -229,6 +229,8 @@ owed AS MATERIALIZED (
   FROM failed CROSS JOIN chat c ON c.seq = failed.seq
   WHERE c.words AND c.conv IS NOT NULL AND NOT c.settled
   AND (c.lost OR NOT c.replied OR c.unshown_by_answerer)
+  -- A second look that came to nothing (`Host::look_again`) is nobody's message.
+  AND (c.lost OR c.k NOT LIKE '%#look')
   -- One journaled again to be read alone is owed there, whole, even if the host stopped before it
   -- recorded the refusal that led to it.
   AND NOT EXISTS (SELECT 1 FROM inbound_journal a WHERE a.idempotency_key = c.k || '#alone')
@@ -822,6 +824,27 @@ mod tests {
         store.leave_turn("turn", "m1").unwrap();
         store.join_turn("turn", "m1", 9).unwrap();
         assert_eq!(store.joined_at("turn", "m1").unwrap(), Some(9));
+    }
+
+    #[test]
+    fn a_second_look_given_up_after_crashes_is_owed_to_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let payload = json!({"params": {"conversation_id": "c",
+            "content_blocks": [{"kind": "text", "text": "hello"}]}});
+        for idempotency_key in ["chat:m1", "chat:m0#look"] {
+            let ev = InboundEvent {
+                transport: "chat",
+                idempotency_key,
+                payload: &payload,
+            };
+            store.record_inbound(&ev, 1_000).unwrap();
+            store.begin_turn(idempotency_key, 1, 1_000).unwrap();
+        }
+        assert_eq!(store.recover_incomplete(1).unwrap().abandoned.len(), 2);
+        let owed = store.owed_in_chat("chat", "c", 0).unwrap();
+        let keys: Vec<_> = owed.iter().map(|m| m.inbound_key.as_str()).collect();
+        assert_eq!(keys, ["chat:m1"]);
     }
 
     /// SQLite's steps for looking over 40 turns, each its own chat's message, when `joined` of the
