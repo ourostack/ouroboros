@@ -3172,9 +3172,11 @@ impl World {
         assert!(self.deliver_from(FAMILY_PHONE, "ari", text));
         self.outbox.wait_for(before + 1);
         assert!(self.daemon.sense_host().unwrap().wait_idle(WAIT));
+        // Ahead of what the chat's turn reads next, such as how long they have waited.
         let requests = self.model.requests.lock().unwrap();
         let mut shown = requests.iter().rev().map(|r| r.messages.last().unwrap());
-        shown.find(|m| m.role == Role::User).unwrap().text()
+        (shown.find(|m| m.role == Role::User && m.text().contains(text.as_str())))
+            .map_or(String::new(), |m| m.text())
     }
 
     fn job_said(&self, id: &str) -> String {
@@ -3282,7 +3284,7 @@ fn two_jobs_can_each_wait_for_a_yes() {
     let (world, _, scheduler) = waiting_jobs(&["lunch", "supper"]);
     let shown = world.ari_says("approve");
     assert!(shown.contains("approved and denied nothing"), "{shown}");
-    let waiting = shown.matches("a job's request (Run `book`)").count();
+    let waiting = shown.matches("a job's request (Run `book` with {").count();
     assert_eq!(waiting, 2, "{shown}");
     scheduler.tick();
     assert_eq!(world.waiting(), 2);
@@ -3319,7 +3321,11 @@ fn a_yes_after_more_talk_runs_only_if_the_chat_says_it_still_goes() {
         assert_eq!(world.waiting(), 0);
         let job = world.job_said("dinner");
         assert!(job.contains("Done with the table."), "{job}");
-        assert_eq!(!job.contains("didn't let it run"), ran, "{job}");
+        assert_eq!(
+            !job.contains("held it back, so it didn't run"),
+            ran,
+            "{job}"
+        );
         // The one yes is used up either way.
         world.ari_says("approve 101");
         for _ in 0..2 {
@@ -3453,7 +3459,10 @@ fn a_yes_from_before_its_request_was_out_approves_nothing() {
 
     world.request_is("unknown", "");
     let shown = world.ari_says("approve");
-    assert!(shown.contains("one that may not have arrived"), "{shown}");
+    assert!(
+        shown.contains("one that nothing confirms has arrived"),
+        "{shown}"
+    );
     assert!(
         !shown.contains(&world.numbered("101")),
         "only the request shows its number: {shown}"
@@ -3553,7 +3562,9 @@ fn in_a_group_only_the_person_who_asked_for_the_job_answers_for_it() {
         assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
         let requests = world.model.requests.lock().unwrap();
         let mut shown = requests.iter().rev().map(|r| r.messages.last().unwrap());
-        shown.find(|m| m.role == Role::User).unwrap().text()
+        (shown.find(|m| m.role == Role::User && m.text().contains(text)))
+            .unwrap()
+            .text()
     };
     say(FAMILY_PHONE, "hello");
     world.only_what_comes_now();

@@ -673,8 +673,8 @@ pub(crate) fn ask_for_yes(
         );
     };
     Ok(format!(
-        "The request is saved but couldn't go out yet: {why}. It goes out by itself as soon as it \
-         can, so don't ask again."
+        "The request is saved, but nothing confirms that it went out: {why}. If it didn't, it goes \
+         out by itself as soon as it can, so don't ask again."
     ))
 }
 
@@ -955,7 +955,7 @@ fn go_on(
         Some(answer) if found_dropped(arc, checkpoint_id)? => match answer.approved {
             true if answer.held_for(arc, checkpoint_id)?.is_some() => format!(
                 "[A person approved {what} as it was put to them, but more was said in their chat \
-                 since, and the chat you work for didn't let it run.]\nIf you were told what \
+                 since, and the chat you work for held it back, so it didn't run.]\nIf you were told what \
                  changed, go on from that, and ask again for what is wanted now. Otherwise finish \
                  the job without it. {} what is left undone.",
                 tell(arc, job),

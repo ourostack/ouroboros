@@ -310,6 +310,25 @@ impl Host {
         parts.collect::<Vec<_>>().join("\n\n")
     }
 
+    /// What a yes to `prompt` would run, short enough to tell it from another.
+    fn in_short(&self, prompt: &ApprovalPrompt) -> String {
+        match self.told_apart_by(prompt) {
+            Some(arguments) => format!("{} with {arguments}", prompt.summary),
+            None => prompt.summary.clone(),
+        }
+    }
+
+    fn would_run_in_short(&self, ask: &Ask) -> String {
+        let kept = self
+            .inner
+            .store
+            .get_approval_with_generation(&ask.checkpoint_id);
+        match kept {
+            Ok(Some(kept)) => self.in_short(&prompt_of(&kept.checkpoint)),
+            _ => ask.summary.clone(),
+        }
+    }
+
     /// [`Self::would_run`], or that it can't be read.
     fn would_run_for(&self, checkpoint_id: &str) -> String {
         let kept = self.inner.store.get_approval_with_generation(checkpoint_id);
@@ -694,14 +713,20 @@ impl Host {
         if elsewhere {
             return Ok(None);
         }
-        let asks = open.iter().map(|o| match o.sent {
-            Some(_) => format!("a job's request ({})", o.ask.summary),
-            None => format!("one that may not have arrived ({})", o.ask.summary),
+        let asks = open.iter().map(|o| {
+            let does = self.would_run_in_short(&o.ask);
+            match o.sent {
+                Some(_) => format!("a job's request ({does})"),
+                None => format!("one that nothing confirms has arrived ({does})"),
+            }
         });
         let waiting: Vec<_> = asks
-            .chain(live.iter().map(|card| match card.delivered {
-                true => format!("the card in this chat ({})", card.prompt.summary),
-                false => "a card that may not have reached this chat yet".into(),
+            .chain(live.iter().map(|card| {
+                let does = self.in_short(&card.prompt);
+                match card.delivered {
+                    true => format!("the card in this chat ({does})"),
+                    false => format!("a card that nothing confirms has arrived ({does})"),
+                }
             }))
             .collect();
         let mut note = "[This approved and denied nothing".to_string();
@@ -713,8 +738,8 @@ impl Host {
             true => {
                 ": the request it is for isn't open here. It was answered already, ran out of \
                  time, its job was cancelled, or what it was for was settled or put on hold \
-                 elsewhere, or not all of it had arrived yet: once they can see all of it, \
-                 they can send this again."
+                 elsewhere, or nothing had confirmed that all of it arrived: once they can see \
+                 all of it, they can send this again."
             }
             false => ".",
         };
@@ -744,7 +769,7 @@ impl Host {
             );
         }
         if !waiting.is_empty() {
-            note += " If they meant one of these, ask which.";
+            note += " If they meant one of these, ask which, and say what each would do.";
         }
         // A stranger may get no reply, so nobody hears it from theirs.
         if self.trust_of(sense, p) == Trust::Stranger {
