@@ -3172,6 +3172,140 @@ mod tests {
     }
 
     #[test]
+    fn handoff_brief_headings_do_not_hide_assignments_or_include_quoted_steps() {
+        for separator in [" ", "\n"] {
+            let w = World::new();
+            let brief = "Compare.\nDone means: compare fares\nPromise-Step: proof#1";
+            let prompt = format!(
+                "Work.\n\nThe job:{separator}{brief}\nDone means: ready.\nWhat they asked, in their words:\nPromise-Step: proof#2\nDone means: book."
+            );
+            let mut job = w.arc.wake_task(
+                "handoff-print".into(),
+                "Compare".into(),
+                prompt.clone(),
+                "family",
+                NOW,
+            );
+            job.status = "completed".into();
+            w.arc.create_scheduled_task(&job).unwrap();
+            w.arc
+                .put_record(
+                    ouro_arc::KIND_HAND_OFFS,
+                    &job.id,
+                    &json!({"job": brief, "done": true}),
+                )
+                .unwrap();
+            w.began_with(
+                "scheduled:handoff-print",
+                Trust::Family,
+                &format!("[Scheduled Task: Compare]\n\n{prompt}"),
+            );
+            let parts = begun(&w.arc).unwrap();
+            assert_eq!(parts.keys().collect::<Vec<_>>(), ["proof#1"]);
+            assert_eq!(scan(&w.daemon).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn handoff_timer_in_a_copied_database_cannot_keep_the_step_alive() {
+        let w = World::new();
+        let home = w.daemon.arc_store().unwrap();
+        home.set_machine("home").unwrap();
+        w.began("helper", Trust::Family);
+        let timer = w.task("fare-check", "active", Some(NOW + 1_000));
+        w.arc
+            .put_record(
+                ouro_arc::KIND_HAND_OFFS,
+                "handoff-compare",
+                &json!({"own":[timer.id]}),
+            )
+            .unwrap();
+        let mut req = crate::TurnRequest::new("cli:reader", "What is left?");
+        req.trust = Trust::Family;
+        let view = w.daemon.view(&req, &w.arc, &req.session);
+        let covered = || {
+            view.board(NOW, None).asked[0].left[0]
+                .by
+                .iter()
+                .any(|by| by.contains(&timer.id))
+        };
+        assert!(covered());
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        home.set_machine("survivor").unwrap();
+        assert_eq!(scan(&w.daemon).unwrap(), 1);
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        assert_eq!(w.wakes().len(), 1);
+        assert!(!covered());
+    }
+
+    #[test]
+    fn handoff_lost_news_stops_when_the_same_result_is_reported() {
+        let w = World::new();
+        let mut job = w.arc.wake_task(
+            "handoff-print".into(),
+            "Compare".into(),
+            "Promise-Step: proof#1".into(),
+            "family",
+            NOW,
+        );
+        job.status = "completed".into();
+        job.next_run_ms = None;
+        w.arc.create_scheduled_task(&job).unwrap();
+        let mut ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        ask.body["steps"][0]["done"] = json!("Compared");
+        ask.body["status"] = json!("kept");
+        ask.body["told"] = json!(false);
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &ask.body)
+            .unwrap();
+        w.arc
+            .put_record(
+                ouro_arc::KIND_HAND_OFFS,
+                &job.id,
+                &json!({
+                    "job":job.prompt, "began_ms":NOW, "ended":{"text":"Compared"},
+                    "asker":"imessage:synthetic-chat",
+                    "answer_to":{"sense":"imessage","conversation_id":"synthetic-chat"}
+                }),
+            )
+            .unwrap();
+        w.arc
+            .transaction(|tx| hand_off::remember_report(tx, "scheduled:handoff-print", "proof"))
+            .unwrap();
+        let fired = monitors::scan(&w.daemon, NOW);
+        assert!(fired.errors.is_empty(), "{fired:?}");
+        let wake = &fired.fired[0];
+        hand_off::wake_lost(&w.arc, wake, NOW).unwrap();
+        let mut lost = w.arc.get_record(KIND_SCHEDULED_TASKS, wake).unwrap().unwrap();
+        lost.body["status"] = json!("failed");
+        w.arc
+            .cas_update(KIND_SCHEDULED_TASKS, wake, lost.generation, &lost.body)
+            .unwrap();
+        let warning = || hand_off::plain_word(&w.arc, &w.daemon.redactor(), &job.id);
+        assert!(warning().is_some());
+        assert_eq!(hand_off::unheard(&w.arc).len(), 1);
+        assert_eq!(scan(&w.daemon).unwrap(), 1);
+        let report = &w.wakes()[0];
+        assert!(report.prompt.contains("Only tell them the result"));
+        let mut ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        ask.body["told"] = json!("synthetic-receipt");
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &ask.body)
+            .unwrap();
+        scan(&w.daemon).unwrap();
+        assert!(warning().is_none());
+        assert!(hand_off::unheard(&w.arc).is_empty());
+    }
+
+    #[test]
     fn handoff_covers_only_its_brief_and_only_the_result_its_reminder_was_for() {
         let w = World::new();
         let mut job = w.task("handoff-print", "completed", None);
