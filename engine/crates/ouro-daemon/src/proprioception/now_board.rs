@@ -1461,6 +1461,7 @@ mod tests {
                     approved: false,
                     subagent_depth,
                     action_key: None,
+                    room_bytes: None,
                 },
             );
             if outcome.is_error {

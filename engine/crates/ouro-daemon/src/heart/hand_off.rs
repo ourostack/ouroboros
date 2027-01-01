@@ -4513,6 +4513,7 @@ mod turn_tests {
                 approved: false,
                 subagent_depth: 0,
                 action_key: None,
+                room_bytes: None,
             };
             tools.execute(&call, &ctx);
         };
@@ -5020,6 +5021,7 @@ mod tests {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         say(
             &arc,

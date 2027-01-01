@@ -128,6 +128,7 @@ impl Harness {
                 approved: false,
                 subagent_depth: session.matches("/sub-").count().try_into().unwrap(),
                 action_key: None,
+                room_bytes: None,
             },
             stop,
         );
@@ -1002,6 +1003,7 @@ fn a_guests_search_never_reaches_the_model() {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         },
     );
     // It searched what was kept from its own chat, where nothing was, and not the diary.

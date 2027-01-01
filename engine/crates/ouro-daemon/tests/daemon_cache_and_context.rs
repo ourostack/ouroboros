@@ -619,6 +619,118 @@ fn a_turn_reports_the_prompt_cache_reads_and_writes_of_all_its_steps() {
     assert!(report.events.iter().any(|e| e == "turn_usage"));
 }
 
+/// A lane whose named model is out, so its `stand_in` answers, as a provider fallback does.
+struct StandIn {
+    answers: Arc<Scripted>,
+    stand_in: Option<&'static str>,
+}
+
+impl ModelExecutor for StandIn {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        cancel.asks_model(self.stand_in.unwrap_or(&request.model));
+        self.answers.complete(request, cancel)
+    }
+}
+
+/// What a chat on `model` is given when it asks for all of a 385 KB file, after the provider
+/// counted `used` tokens. `stand_in` is the model that answers instead, if one does.
+fn whole_file_read(model: &str, stand_in: Option<&'static str>, used: u64) -> String {
+    whole_file_reads(model, stand_in, used, 1).pop().unwrap()
+}
+
+fn whole_file_reads(
+    model: &str,
+    stand_in: Option<&'static str>,
+    used: u64,
+    copies: usize,
+) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let lane = json!({"provider": "synthetic", "model": model});
+    let root = bundle(
+        dir.path(),
+        json!({"humanFacing": lane.clone(), "agentFacing": lane}),
+    );
+    let (d, _) = daemon(&root);
+    let file = dir.path().join("report.txt");
+    let text: String = (1..=5_000)
+        .map(|i| format!("{i:04} {}\n", "x".repeat(72)))
+        .collect();
+    std::fs::write(&file, text).unwrap();
+    let scripted = Scripted::new(move |n, _| match n {
+        0 => {
+            let mut events: Vec<_> = (0..copies)
+                .map(|i| {
+                    Ok(ModelEvent::Block(ContentBlock::tool_use(
+                        format!("read-{i}"),
+                        "read_file",
+                        json!({"path": file, "end_line": -1}),
+                    )))
+                })
+                .collect();
+            events.push(Ok(ModelEvent::Usage(usage(
+                used / 5,
+                20,
+                used - used / 5,
+                0,
+            ))));
+            events.push(Ok(ModelEvent::Stop(StopReason::ToolUse)));
+            stream(events)
+        }
+        _ => reply("Read.", usage(900, 12, 0, 0)),
+    });
+    let asked = StandIn {
+        answers: Arc::clone(&scripted),
+        stand_in,
+    };
+    let report = d
+        .run_turn(&turn("reader", "Read the whole report.", "k1"), &asked)
+        .unwrap();
+    assert_completed(&report);
+    let last = scripted.requests(Call::Loop).pop().unwrap();
+    tool_results(&last.messages)
+        .into_iter()
+        .map(|(_, content)| content)
+        .collect()
+}
+
+#[test]
+fn a_whole_file_comes_back_when_the_chat_has_room_for_it() {
+    let roomy = whole_file_read("claude-opus-5", None, 500_000);
+    assert!(roomy.ends_with("[lines 1-5000 of 5000]"), "{}", roomy.len());
+    for (model, stand_in, used) in [
+        ("claude-opus-5", None, 850_000),
+        ("gpt-4o", None, 20_000),
+        ("claude-opus-5", Some("gpt-4o"), 20_000),
+        ("gpt-4o", Some("claude-opus-5"), 20_000),
+    ] {
+        let small = whole_file_read(model, stand_in, used);
+        assert!(small.len() < 66_000, "{model}: {}", small.len());
+        assert!(
+            small.contains("lines 1-5000 don't fit this chat"),
+            "{model}: {}",
+            small.lines().last().unwrap()
+        );
+    }
+}
+
+#[test]
+fn simultaneous_whole_file_reads_share_the_room_left_in_the_chat() {
+    let reads = whole_file_reads("claude-opus-5", None, 500_000, 2);
+    assert_eq!(reads.len(), 2);
+    for read in reads {
+        assert!(read.len() < 66_000, "{}", read.len());
+        assert!(
+            read.contains("lines 1-5000 don't fit this chat"),
+            "{}",
+            read.lines().last().unwrap()
+        );
+    }
+}
+
 #[test]
 fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -2144,6 +2256,7 @@ fn screenshots_that_outgrow_a_request_leave_it_oldest_first_and_can_be_seen_agai
         approved: false,
         subagent_depth: 0,
         action_key: None,
+        room_bytes: None,
     };
     for (i, note) in notes.iter().enumerate() {
         let path = note.split('`').nth(1).unwrap_or_else(|| panic!("{note}"));

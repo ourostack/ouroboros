@@ -2455,6 +2455,10 @@ pub(crate) struct SessionMediaExecutor<'a> {
     /// The messages of the last request with pictures the provider refused for what it holds, as
     /// they went out. An overflow leaves out more than a fresh cut to `image_bytes` would tell.
     refused: Mutex<Vec<Message>>,
+    context: ouro_mind::bundle::ContextSettings,
+    /// What the latest request may measure before its chat is cut, and what it measured: as
+    /// estimated, then as the provider counted it.
+    size: Arc<Mutex<Option<(usize, usize)>>>,
 }
 
 impl<'a> SessionMediaExecutor<'a> {
@@ -2463,6 +2467,7 @@ impl<'a> SessionMediaExecutor<'a> {
         bundle_root: &'a Path,
         sink: &'a dyn TelemetrySink,
         clock: &'a dyn Clock,
+        context: ouro_mind::bundle::ContextSettings,
     ) -> Self {
         Self {
             inner,
@@ -2472,7 +2477,47 @@ impl<'a> SessionMediaExecutor<'a> {
             loaded: Mutex::new(HashMap::new()),
             image_bytes: AtomicUsize::new(MAX_REQUEST_IMAGE_BYTES),
             refused: Mutex::default(),
+            context,
+            size: Arc::default(),
         }
+    }
+
+    /// Notes what `request`, which `stream` answers, leaves of the chat's room. Another model may
+    /// have answered, and either may get the next request, so the smaller one's room counts.
+    fn measured(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+        stream: ModelStream,
+    ) -> ModelStream {
+        let fixed = request_overhead_tokens(&request.system, &request.tools);
+        let (reply, context) = (request.max_tokens, self.context.clone());
+        let limit = move |model: &str| {
+            context_budget(model, reply, &context)
+                .with_fixed(fixed)
+                .trims_past()
+        };
+        let named = limit(&request.model).min(limit(request.asked_model()));
+        let cancel = cancel.clone();
+        let most = move || {
+            cancel
+                .model_asked()
+                .map_or(named, |model| named.min(limit(&model)))
+        };
+        let estimate = fixed + estimate_sent_tokens(&request.messages);
+        let size = Arc::clone(&self.size);
+        *size.lock().unwrap_or_else(PoisonError::into_inner) = Some((most(), estimate));
+        let mut counted = 0;
+        Box::new(stream.inspect(move |event| {
+            if let Ok(ModelEvent::Usage(u)) = event {
+                let prompt = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens;
+                if prompt > counted {
+                    counted = prompt;
+                    *size.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some((most(), usize::try_from(prompt).unwrap_or(usize::MAX)));
+                }
+            }
+        }))
     }
 
     fn load(&self, handle: &str, mime_type: &str) -> std::result::Result<String, &'static str> {
@@ -2594,17 +2639,24 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
         pictures
     }
 
+    fn room_tokens(&self) -> Option<usize> {
+        let size = self.size.lock().unwrap_or_else(PoisonError::into_inner);
+        size.map(|(most, measured)| most.saturating_sub(measured))
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
+        let asked = request;
         let (request, has_pictures) = self.materialized_request(request);
         if !has_pictures {
             return self
                 .inner
                 .complete(&request, cancel)
                 .map(|stream| request.explain_stream_overflow(&request.messages, stream))
+                .map(|stream| self.measured(asked, cancel, stream))
                 .map_err(|e| request.explain_overflow(&request.messages, e));
         }
         let mut request = request.into_owned();
@@ -2654,6 +2706,7 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
                     // Only here is it known which images the refused request still had.
                     return answer
                         .map(|stream| request.explain_stream_overflow(&request.messages, stream))
+                        .map(|stream| self.measured(asked, cancel, stream))
                         .map_err(|e| request.explain_overflow(&request.messages, e));
                 }
             }
@@ -3244,6 +3297,10 @@ impl ModelExecutor for TrimmingExecutor<'_> {
 
     fn held_back_pictures(&self, request: &ModelRequest) -> Vec<String> {
         self.inner.held_back_pictures(&self.visible(request))
+    }
+
+    fn room_tokens(&self) -> Option<usize> {
+        self.inner.room_tokens()
     }
 
     fn complete(
@@ -4348,6 +4405,7 @@ impl Daemon {
             approved: false,
             subagent_depth: 0,
             action_key,
+            room_bytes: None,
         };
         let handle = CancelToken::new().for_call(granted);
         Ok(tools.execute_cancellable(call, &ctx, &handle))
@@ -4401,6 +4459,7 @@ impl Daemon {
             approved: true,
             subagent_depth: 0,
             action_key: Some(call.id.clone()),
+            room_bytes: None,
         };
         let made = ouro_core::ToolCall {
             id: call.id.clone(),
@@ -6732,6 +6791,7 @@ impl Daemon {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         let spec = SubagentSpec {
             task: task.into(),
@@ -9725,6 +9785,7 @@ impl Daemon {
             self.bundle().root(),
             log.as_ref(),
             self.clock.as_ref(),
+            self.bundle().agent.context.clone(),
         );
         let rng = OsRng;
         let sense = turn_sense(req);
@@ -10711,6 +10772,7 @@ impl Daemon {
             telemetry: Arc::new(self.turn_sink()),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
+            context: self.bundle().agent.context.clone(),
             context_budget: self.budget(&cfg),
             base: cfg,
             turn_clock,
@@ -11065,6 +11127,7 @@ impl Daemon {
             self.bundle().root(),
             log.as_ref(),
             self.clock.as_ref(),
+            self.bundle().agent.context.clone(),
         );
         if let Some(asked) = original_key.as_deref() {
             cfg.goes_on = self.goes_on(&history, asked, Some(asked), history.len());
@@ -14038,7 +14101,8 @@ mod waiting_tests {
     fn a_word_isnt_held_up_by_the_request_it_goes_out_beside_and_its_cut_stays() {
         let (model, sink) = (SilentFirst::default(), MemorySink::default());
         let (clock, dir) = (ManualClock::new(0), tempfile::tempdir().unwrap());
-        let media = SessionMediaExecutor::new(&model, dir.path(), &sink, &clock);
+        let media =
+            SessionMediaExecutor::new(&model, dir.path(), &sink, &clock, Default::default());
         let long = "the timetable ".repeat(2_000);
         let history = vec![
             Message::user_text(long.clone()),
@@ -14139,6 +14203,7 @@ mod skill_usage_tests {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         let load = |name: &str| ouro_core::ToolCall {
             id: "c1".into(),

@@ -21,7 +21,8 @@ const MAX_RESULTS: usize = 500;
 const MAX_WALK_FILES: usize = 50_000;
 /// Lines `read_file` shows when the call names no end.
 const DEFAULT_READ_LINES: i64 = 2_000;
-/// Bytes of numbered lines one `read_file` call returns.
+/// Bytes of numbered lines one `read_file` call returns, unless it says where to stop and the chat
+/// has room for more.
 const MAX_READ_OUTPUT_BYTES: usize = 64 * 1024;
 /// The largest file `read_file` pages through, and `grep` searches when it is named as `path`.
 pub(crate) const MAX_SCAN_BYTES: u64 = 256 << 20;
@@ -1052,19 +1053,32 @@ impl FsTools {
         lines.skip(start - 1).map_err(|e| e.to_string())?;
         let mut shown: Vec<String> = Vec::new();
         let (mut bytes, mut cut, mut last, mut full) = (0usize, 0usize, start - 1, false);
+        // Only a range the call gives the end of may be longer: most reads want a look.
+        let asked = int_arg(a, "end_line")?.is_some_and(|n| n != 0)
+            || int_arg(a, "limit")?.is_some_and(|n| n != 0);
+        let room = ctx.room_bytes.filter(|_| asked);
+        let most = room.unwrap_or(0).max(MAX_READ_OUTPUT_BYTES);
+        // Where the usual page ends, if the range goes past it: entries, last line, cut lines, bad bytes.
+        let mut page = None;
+        let mut lossy = false;
         while last < end {
             let Some(line) = lines.next_line().map_err(|e| e.to_string())? else {
                 break;
             };
             let (body, was_cut) = text::clip(&line.text, line.cut);
             let entry = format!("{:>6}\t{body}", line.number);
-            if !shown.is_empty() && bytes + entry.len() + 1 > MAX_READ_OUTPUT_BYTES {
+            let grown = bytes + entry.len() + 1;
+            if !shown.is_empty() && grown > MAX_READ_OUTPUT_BYTES && page.is_none() {
+                page = Some((shown.len(), last, cut, lossy));
+            }
+            if !shown.is_empty() && grown > most {
                 full = true;
                 break;
             }
             bytes += entry.len() + 1;
             cut += usize::from(was_cut);
             last = line.number;
+            lossy = lines.lossy;
             shown.push(entry);
         }
         if shown.is_empty() {
@@ -1072,12 +1086,26 @@ impl FsTools {
                 "[no lines shown: line {start} is past the last line, {total}]"
             ));
         }
+        let fits_to = last;
+        if full && let Some((entries, end, cut_by_then, lossy_by_then)) = page {
+            shown.truncate(entries);
+            (last, cut, lossy) = (end, cut_by_then, lossy_by_then);
+        }
         let mut footer = format!("[lines {start}-{last} of {total}");
         if full {
             footer.push_str(&format!(
                 "; stopped at the {} KiB output limit",
                 MAX_READ_OUTPUT_BYTES / 1024
             ));
+            if let Some(room) = room {
+                footer.push_str(&format!(
+                    "; lines {start}-{end} don't fit this chat, which has room for about {} KiB",
+                    room / 1024
+                ));
+                if fits_to > last {
+                    footer.push_str(&format!(", up to end_line {fits_to}"));
+                }
+            }
         }
         if last < total {
             footer.push_str(&format!("; continue with start_line {}", last + 1));
@@ -1089,7 +1117,7 @@ impl FsTools {
                 text::MAX_LINE_CHARS
             ));
         }
-        if lines.lossy {
+        if lossy {
             footer.push_str("; bytes that are not UTF-8 show as \u{fffd}");
         }
         footer.push(']');
@@ -1295,7 +1323,7 @@ impl ToolExecutor for FsTools {
         vec![
             ToolDescriptor::new(
                 "read_file",
-                "Read a text file as numbered lines: the first 2000 lines or 64 KiB by default. With Friend trust or lower, the agent's own folder opens only `skills`, folders the owner opened to this chat and files sent here.",
+                "Read a text file as numbered lines: the first 2000 lines or 64 KiB by default. With end_line or limit, returns the requested range if the chat has room, or says how much fits; end_line -1 asks for the whole file. With Friend trust or lower, the agent's own folder opens only `skills`, folders the owner opened to this chat and files sent here.",
                 schema(
                     &["path"],
                     json!({
@@ -1460,6 +1488,7 @@ mod tests {
             approved: false,
             subagent_depth,
             action_key: None,
+            room_bytes: None,
         };
         let opens = |session: &str, subagent_depth: u32| -> Vec<String> {
             let ctx = ctx(session, subagent_depth);

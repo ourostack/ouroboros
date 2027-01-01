@@ -3796,6 +3796,7 @@ impl McpClientTools {
                 approved: false,
                 subagent_depth: 0,
                 action_key: None,
+                room_bytes: None,
             },
             &CancelToken::new().for_call(known),
             Some(self.start_limit()),
@@ -4793,6 +4794,7 @@ mod tests {
             approved: false,
             subagent_depth: 1,
             action_key: Some("k1".into()),
+            room_bytes: None,
         };
         let asks = |wants: Value| {
             let tool = json!({"name": "restart", "_meta": {"ouro.bot/wants-turn": wants}});
@@ -4864,6 +4866,7 @@ mod tests {
                 approved: false,
                 subagent_depth: 0,
                 action_key: None,
+                room_bytes: None,
             };
             call_meta(&ctx, &tool, Some(&here), Some(&store), None)[TURN]
                 .get("made_in")

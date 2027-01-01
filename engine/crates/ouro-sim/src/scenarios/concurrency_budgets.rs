@@ -402,6 +402,7 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         approved: false,
         subagent_depth: 0,
         action_key: None,
+        room_bytes: None,
     };
 
     let max_steps = rng.gen_range(2, 5) as u32;
