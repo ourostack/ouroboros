@@ -1,1 +1,3 @@
 Stopping a background job, shutting down foreground commands, recovering a killed daemon's commands, and closing a tool server or timed-out helper now follow workers that moved to a different process group. Cleanup shares the foreground command's bounded descendant search, pins process identities, and never signals a worker's new group.
+
+Timed-out helpers retain their launchers until cleanup, and repeated tool-server status or close calls do not reopen reaped process IDs. New macOS jobs and foreground notes record full kernel birth times; older records without that identity are retained or explicitly refused rather than risking a replacement process.

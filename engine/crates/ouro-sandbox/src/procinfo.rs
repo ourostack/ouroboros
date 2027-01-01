@@ -3,7 +3,7 @@
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcInfo {
-    /// Stable for the life of the process; differs for a later process that reuses the pid.
+    /// Legacy start token. macOS also needs the raw birth time to distinguish same-second reuse.
     pub start_token: u64,
     pub zombie: bool,
 }
@@ -30,6 +30,17 @@ pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
         Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn inspect_birth(pid: u32) -> std::io::Result<Option<(i64, i32)>> {
+    Ok(kernel_info(pid)?.map(|info| {
+        let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = info.start;
+        (
+            i64::from_ne_bytes([a, b, c, d, e, f, g, h]),
+            i32::from_ne_bytes([i, j, k, l]),
+        )
+    }))
 }
 
 /// The process with this pid, or `None` when there is none. An error means the look itself failed,

@@ -11,7 +11,7 @@ use ouro_sandbox::inspect_job_process as inspect_process;
 use ouro_sandbox::inspect_process;
 use ouro_sandbox::{
     CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox, SandboxError,
-    SandboxSpec, boot_session_id, booted_at, kill_tree, open_plain, try_kill_tree_if,
+    SandboxSpec, boot_session_id, booted_at, kill_tree, open_plain,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -150,6 +150,32 @@ fn read_boot_id(dir: &Path) -> Option<String> {
     // A UUID has 36 ASCII characters; one extra byte detects trailing data.
     let file = open_plain(&dir.join("boot")).ok()?;
     std::io::read_to_string(file.take(37)).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn write_birth(dir: &Path, pid: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let (seconds, micros) = ouro_sandbox::inspect_process_birth(pid)?
+        .ok_or_else(|| std::io::Error::other("job process birth could not be recorded"))?;
+    let mut file = ouro_core::private_files::options()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("birth"))?;
+    file.write_all(&seconds.to_le_bytes())?;
+    file.write_all(&micros.to_le_bytes())
+}
+
+#[cfg(target_os = "macos")]
+fn read_birth(dir: &Path) -> std::io::Result<(i64, i32)> {
+    let mut file = open_plain(&dir.join("birth"))?;
+    let mut seconds = [0; 8];
+    let mut micros = [0; 4];
+    file.read_exact(&mut seconds)?;
+    file.read_exact(&mut micros)?;
+    if file.read(&mut [0])? != 0 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok((i64::from_le_bytes(seconds), i32::from_le_bytes(micros)))
 }
 
 /// Whether what a look at the job's pid found is the job; `None` when that can't be told.
@@ -382,6 +408,13 @@ impl JobManager {
             .sandbox
             .spawn_detached(&spec, &cmd, &log)
             .inspect_err(|_| undo())?;
+        #[cfg(target_os = "macos")]
+        if let Err(error) = write_birth(&job_dir, detached.pid) {
+            kill_tree(detached.pid, detached.container.as_ref());
+            let _ = detached.child.wait();
+            undo();
+            return Err(JobError::Io(error.to_string()));
+        }
         let found = inspect_process(detached.pid).ok().flatten();
         let token = found.map_or(0, |i| token(i.start_token));
         let finish = wait_here(&id);
@@ -461,8 +494,17 @@ impl JobManager {
     /// The record and whether this caller changed a running job to killed.
     pub fn kill_if_running(&self, id: &str) -> Result<(JobRecord, bool), JobError> {
         self.kill_with(id, inspect_process, |job, container| {
-            try_kill_tree_if(job.pid, container, |info| {
-                token(info.start_token) == job.start_time_ns
+            ouro_sandbox::try_kill_tree_checked(job.pid, container, |info| {
+                if token(info.start_token) != job.start_time_ns {
+                    return Ok(false);
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let original = read_birth(&self.dir.join(&job.job_id))?;
+                    Ok(ouro_sandbox::inspect_process_birth(job.pid)? == Some(original))
+                }
+                #[cfg(not(target_os = "macos"))]
+                Ok(true)
             })
         })
     }
