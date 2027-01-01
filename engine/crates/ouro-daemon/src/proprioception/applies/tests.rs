@@ -268,6 +268,31 @@ fn nothing_that_applies_adds_nothing() {
 }
 
 #[test]
+fn what_there_was_no_room_for_is_said() {
+    let pip = Pip::new(r#"{"picks":[0,1,2,3,4,5,6,7]}"#, Vec::new());
+    for n in 0..300 {
+        let said = format!("remark {n}. {}", "x".repeat(500));
+        let at = json!({"at_ms": NOON - 1000 + n});
+        pip.said(&format!("{n:016}"), "kit", "Lunch", &said, at);
+    }
+    let opens = pip.turn("kit", "Order lunch.", |_| {}).remove(0);
+    assert_eq!(opens.matches("Their words").count(), 6, "{opens}");
+    assert!(opens.contains("2 more may matter too"), "{opens}");
+    assert_eq!(opens.matches(TOO_MANY).count(), 1, "{opens}");
+    let asked = pip.asked().remove(0);
+    assert!(asked.contains(TOO_MANY) && asked.contains("remark 299."));
+    assert!(!asked.contains("remark 0."));
+    // The agent can still see it, so it isn't said again.
+    let next = pip.turn("kit", "And a drink.", |_| {}).remove(0);
+    assert_eq!(next.matches(TOO_MANY).count(), 1, "{next}");
+
+    assert_eq!(window("one larkspur two", 4), "one larkspur two");
+    let long = format!("{}larkspur{}", "a".repeat(400), "b".repeat(400));
+    let around = window(&long, 400);
+    assert!(around.starts_with("…a") && around.ends_with("b…"));
+}
+
+#[test]
 fn a_phone_call_does_not_wait_for_a_pick() {
     let pip = Pip::new(r#"{"picks":[0]}"#, Vec::new());
     pip.said("dddddddddddddddd", "kit", "Lunch", "never fish", json!({}));
