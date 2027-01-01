@@ -732,7 +732,7 @@ describe("captureV2Command", () => {
     expect(answer).toMatchObject({ exitCode: null })
     const dir = answer!.outputDir!
     homes.push(dir)
-    await vi.waitFor(() => expect(fs.readFileSync(path.join(dir, "err"), "utf-8")).toBe("late\n"), { timeout: 15_000 })
+    await vi.waitFor(() => expect(fs.readFileSync(path.join(dir, "err"), "utf-8")).toBe("late\n"))
     // Its own process group, so ending the caller's launchd job doesn't end the turn.
     const [pid, group] = fs.readFileSync(path.join(dir, "out"), "utf-8").trim().split(/\s+/)
     expect(group).toBe(pid)

@@ -12,6 +12,9 @@ import { FileOutboxStore, outboxRoot } from "../../a2a/outbox-store"
 import { pushOutboxes, pushTarget } from "../../a2a/outbox-push"
 import type { A2AIdentity } from "../../a2a/identity"
 
+// The server also pushes on a timer, which would hide a reply it didn't push at once.
+vi.mock("../../a2a/outbox-store", async (importOriginal) => ({ ...await importOriginal<object>(), OUTBOX_PUSH_INTERVAL_MS: 600_000 }))
+
 let sodium: Sodium
 const bundles: TmpBundleHandle[] = []
 const closers: Array<() => Promise<void>> = []
@@ -56,10 +59,10 @@ describe("pushing a peer's outbox", () => {
     await deliverSealedA2AChat({ cardUrl: butler.cardUrl, expectedDid: butler.identity.did, text: "ping", conversationId: "thread-7", identity: peer.identity, sodium })
 
     // The peer's own server runs a turn on the Butler's reply, in the thread it started.
-    await vi.waitFor(() => expect(heard).toEqual([{ message: "pong: ping", sessionKey: "thread-7" }]), { timeout: 5000 })
+    await vi.waitFor(() => expect(heard).toEqual([{ message: "pong: ping", sessionKey: "thread-7" }]))
     // The peer starts that turn before it tells the Butler it took the reply, and the Butler acks only once told, so
     // hearing the reply is no sign the Butler's outbox is empty yet: wait for the ack itself.
-    await vi.waitFor(() => expect(fs.readdirSync(outboxRoot(butler.tmp.agentRoot)).flatMap((dir) => dir.startsWith(".") ? [] : fs.readdirSync(`${outboxRoot(butler.tmp.agentRoot)}/${dir}`))).toEqual([]), { timeout: 5000 })
+    await vi.waitFor(() => expect(fs.readdirSync(outboxRoot(butler.tmp.agentRoot)).flatMap((dir) => dir.startsWith(".") ? [] : fs.readdirSync(`${outboxRoot(butler.tmp.agentRoot)}/${dir}`))).toEqual([]))
     // The peer's empty answer is not pushed back, so two agents don't answer each other forever.
     await new Promise((resolve) => setTimeout(resolve, 200))
     expect(heard).toHaveLength(1)
@@ -78,7 +81,7 @@ describe("pushing a peer's outbox", () => {
       params: { message: { kind: "message", role: "ROLE_AGENT", parts: sealed.parts }, configuration: { returnImmediately: true, blocking: false } },
     }) })
     expect(((await response.json()) as { result: { status: { state: string } } }).result.status.state).toBe("working")
-    await vi.waitFor(() => expect(heard).toEqual([{ message: "on it", sessionKey: "default" }]), { timeout: 5000 })
+    await vi.waitFor(() => expect(heard).toEqual([{ message: "on it", sessionKey: "default" }]))
   })
 
   it("leaves a peer's outbox alone, and keeps going, when its friend record can't be read", async () => {

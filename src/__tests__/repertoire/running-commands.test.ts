@@ -12,7 +12,7 @@ vi.mock("../../heart/identity", async (importOriginal) => ({
   loadAgentConfig: () => ({}),
 }))
 
-const SLEEP = "setTimeout(() => {}, 60000)"
+const SLEEP = "setTimeout(() => {}, 300000)"
 const ends: Array<() => Promise<void> | void> = []
 let home: string
 let folder: string
@@ -58,7 +58,7 @@ async function run(shell: (args: Record<string, unknown>, signal?: AbortSignal) 
     const text = fs.readFileSync(path.join(home, name), "utf8")
     expect(text).toMatch(/\.$/)
     return text.slice(0, -1).split(" ").map(Number)
-  }, { timeout: 10_000 })
+  })
   ends.push(async () => { for (const pid of pids) if (alive(pid)) await stopProcessTree(pid) })
   return { result, pids }
 }
@@ -85,7 +85,7 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     await expect(shell({ command: "touch started" })).rejects.toThrow("did not start")
     await expect(shell({ command: "touch started", background: true })).rejects.toThrow("Ouro is stopping")
     expect(fs.existsSync(path.join(home, "started"))).toBe(false)
-  }, 40_000)
+  })
 
   it("a background command's child that ignores signals is killed after its shell has ended", async () => {
     const { shell, endCommands } = await fresh()
@@ -93,7 +93,7 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     const { pids } = await run(shell, "back", { background: true }, deaf)
     await endCommands()
     expect(pids.filter(alive)).toEqual([])
-  }, 30_000)
+  })
 
   it("a background command is followed after its shell has ended, until what it left running ends", async () => {
     const looks: boolean[] = []
@@ -109,15 +109,15 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     await vi.waitFor(() => expect(looks).toEqual([true, true]))
     expect(process.listenerCount("SIGTERM")).toBe(listeners + 1)
     fs.writeFileSync(path.join(home, "enough"), "")
-    await vi.waitFor(() => expect(process.listenerCount("SIGTERM")).toBe(listeners), { timeout: 10_000 })
+    await vi.waitFor(() => expect(process.listenerCount("SIGTERM")).toBe(listeners))
 
     const { pids } = await run(shell, "server", { background: true, command: `"${process.execPath}" server.cjs > log.txt 2>&1 &` })
     const { listShellSessions } = await import("../../repertoire/shell-sessions")
-    await vi.waitFor(() => expect(listShellSessions({ agentName: "butler", agentRoot: home }).map(({ status }) => status)).toEqual(["exited", "exited"]), { timeout: 10_000 })
+    await vi.waitFor(() => expect(listShellSessions({ agentName: "butler", agentRoot: home }).map(({ status }) => status)).toEqual(["exited", "exited"]))
     expect(pids.every(alive)).toBe(true)
     await endCommands()
     expect(pids.filter(alive)).toEqual([])
-  }, 40_000)
+  })
 
   it("a background command that can't be stopped doesn't keep the process from ending", async () => {
     const stopProcessTree = vi.fn().mockRejectedValue(new Error("not permitted"))
@@ -127,7 +127,7 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     await endCommands()
     expect(stopProcessTree).toHaveBeenCalledOnce()
     expect(pids.every(alive)).toBe(true)
-  }, 30_000)
+  })
 
   it("a background command stays in the group launchd clears when the daemon runs as its job", async () => {
     vi.stubEnv("XPC_SERVICE_NAME", "bot.ouro.daemon")
@@ -137,7 +137,7 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     expect(groupOf(pids[0])).toBe(groupOf(process.pid))
     await endCommands()
     expect(pids.filter(alive)).toEqual([])
-  }, 30_000)
+  })
 
   it("a habit's command that is left alone isn't stopped with the habits either", async () => {
     const { shell, endCommands, startOf } = await fresh()
@@ -150,7 +150,7 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     await endCommands()
     await stopHabitCommands("butler")
     expect(stop).not.toHaveBeenCalled()
-  }, 30_000)
+  })
 
   it("are not spared by an ouro that has gone, whose file is cleared", async () => {
     const { shell, endCommands } = await fresh()
@@ -164,7 +164,7 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     await endCommands()
     expect(pids.filter(alive)).toEqual([])
     expect(fs.readdirSync(folder)).toEqual(["12.new"])
-  }, 30_000)
+  })
 
   it("are all left when the one to spare can't be told", async () => {
     vi.doMock("../../repertoire/stop-process-tree", async (importOriginal) => ({

@@ -30,7 +30,7 @@ describe("built daemon provider status after startup", () => {
       events.length = 0
       await client!.request("turn.start", { ...who, turnId: `provider-proof-${++turns}`, channel: "cli", message: "Say hello." })
       const terminalEvent = () => events.find((event) => event.event === "turn.completed" || event.event === "turn.failed")
-      await vi.waitFor(() => expect(terminalEvent()).toBeDefined(), { timeout: 30_000 })
+      await vi.waitFor(() => expect(terminalEvent()).toBeDefined())
       expect(terminalEvent()?.event).toBe(terminal)
     }
     const status = async (label: string) => {

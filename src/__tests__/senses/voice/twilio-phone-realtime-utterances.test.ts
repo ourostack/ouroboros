@@ -266,7 +266,7 @@ async function realtimeCall(call: { initialAudio?: string } = {}) {
         openai.send({ type: "response.output_audio.delta", response_id: responseId, item_id: `item-${responseId}`, content_index: 0, delta: AUDIO })
         diagnostics.mark("audio delta sent")
         if (stuckAt) await vi.waitFor(() => expect(diagnostics.report("on its way to where it stops")).toContain(stuckAt))
-        await vi.waitFor(() => expect(twilio.marks()).toHaveLength(marks + 1), stuckAt ? { timeout: 200 } : {})
+        await vi.waitFor(() => expect(twilio.marks()).toHaveLength(marks + 1), stuckAt ? { timeout: 200 } : {}) // meant to run out when stuck
       } catch (error) {
         report = diagnostics.report("mark wait rejected")
         lastReplyReport = report

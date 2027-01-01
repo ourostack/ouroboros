@@ -209,7 +209,7 @@ describe("ouro CLI entrypoint", () => {
     vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger: vi.fn() }))
     const { runOuroEntry } = await import("../../../heart/daemon/ouro-cli-main")
     runOuroEntry([command])
-    await vi.waitFor(() => expect(runOuroCli).toHaveBeenCalledWith([command]), 30_000)
+    await vi.waitFor(() => expect(runOuroCli).toHaveBeenCalledWith([command]))
     expect(loaded).toBe(given)
     vi.doUnmock("../../../heart/connect-time")
   })

@@ -134,12 +134,8 @@ async function flushAsyncWork(): Promise<void> {
   for (let tick = 0; tick < 8; tick++) await Promise.resolve()
 }
 
-async function waitFor(predicate: () => boolean, attempts = 400): Promise<void> {
-  for (let index = 0; index < attempts; index++) {
-    if (predicate()) return
-    await new Promise((resolve) => setTimeout(resolve, 0))
-  }
-  throw new Error("timed out waiting for predicate")
+async function waitFor(predicate: () => boolean): Promise<void> {
+  await vi.waitUntil(predicate, { interval: 1 })
 }
 
 function createClosableServer(): { server: any; close: () => void } {
@@ -8954,7 +8950,7 @@ describe("BlueBubbles sense runtime", () => {
     const bluebubbles = await import("../../../senses/bluebubbles")
 
     const first = bluebubbles.handleBlueBubblesEvent(firstPayload, { createClient: () => client as any })
-    await waitFor(() => getMessageText.mock.calls.length === 1, 4_000)
+    await waitFor(() => getMessageText.mock.calls.length === 1)
     const second = bluebubbles.handleBlueBubblesEvent(secondPayload, { createClient: () => client as any })
     await waitFor(() => mocks.repairEvent.mock.calls.length === 2)
     await flushAsyncWork()
