@@ -10,7 +10,7 @@ vi.mock("crypto", async (original) => {
   return { ...real, createHash: vi.fn(real.createHash) }
 })
 
-const PUBLISHED = "60de939bc479afca7a8ed8f1218827f8451168a79ceb3e18ddb99f024dbc400b"
+const PUBLISHED = "62954e40b3efbf19faea279f4c4864410a46155c9e4095d56ea0ab60981c49b6"
 
 let home = ""
 beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), "install-ouro-v2-")) })
