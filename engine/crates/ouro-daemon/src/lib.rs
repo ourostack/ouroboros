@@ -6714,6 +6714,21 @@ impl Daemon {
             .map_or_else(|_| Vec::new(), |history| resume::delivered(&history, key))
     }
 
+    /// The chats, as sense and conversation, whose own running turn was given a message of turn
+    /// `key` on `session` to say, read from the saved history.
+    pub(crate) fn saved_turn_handed(&self, session: &str, key: &str) -> Vec<(String, String)> {
+        let history = self.load_history(session).unwrap_or_default();
+        let turn: Vec<Message> = resume::own(&history, key).cloned().collect();
+        let handed = send_results(&turn).filter(|(.., error)| !error);
+        handed
+            .filter_map(|(_, content, _)| {
+                let receipt: Value = serde_json::from_str(content).ok()?;
+                let to = |key: &str| receipt[key].as_str().map(str::to_string);
+                (receipt["handed"] == true).then(|| Some((to("sense")?, to("conversation_id")?)))?
+            })
+            .collect()
+    }
+
     /// The hooks a turn runs: `<bundle>/hooks.json`, then each plugin's hooks file. A broken
     /// `hooks.json` stops the turn; a plugin hooks file that does not load is skipped with a
     /// `plugin_hooks_skipped` warning.

@@ -1809,6 +1809,7 @@ fn about(job: &ScheduledTask, stopped: bool) -> Option<About> {
         asked_ms,
         stopped,
         reminder: false,
+        repeats: false,
     })
 }
 
@@ -2008,7 +2009,7 @@ pub(super) fn tell_refused(
     let trust = resolve_task_trust(task);
     let to = match answered {
         Some(ask) => Some((&*ask.sense, &*ask.conversation)),
-        None => super::scheduler::reminder_target(task).filter(|_| !is_of_one(&task.id)),
+        None => super::scheduler::chat_target(task).filter(|_| !is_of_one(&task.id)),
     };
     let Some((sense, chat)) = to else {
         return Ok(false);
@@ -2017,6 +2018,10 @@ pub(super) fn tell_refused(
     let from = format!("scheduled:{}", task.id);
     let Some((sense, asked)) = who_asked(host, &from, Some(&to), trust) else {
         return Ok(false);
+    };
+    let next = match answered {
+        None => super::scheduler::next_run(task),
+        Some(_) => None,
     };
     let history = saved_history(arc, &from);
     let turn = crate::resume::span(&history, key)
@@ -2035,18 +2040,36 @@ pub(super) fn tell_refused(
             ),
             "Whoever answered may think that it is done. Tell",
         ),
-        None => (
-            format!("A reminder of yours that was to write in this chat{set_up} was refused."),
-            "Nothing it wrote here is confirmed as delivered. If they wait for it or would \
-             miss it, tell",
-        ),
+        None => {
+            let what = match task.one_shot {
+                true => "A reminder",
+                false => "A repeating task",
+            };
+            let again = next.map_or_else(String::new, |at| {
+                format!(
+                    " It runs again at {}. If that is refused too, this chat isn't told again.",
+                    ouro_arc::format_iso8601_utc(at)
+                )
+            });
+            (
+                format!(
+                    "{what} of yours that was to write in this chat{set_up} was refused.{again}"
+                ),
+                "Nothing it wrote here is confirmed as delivered. If they wait for it or would \
+                 miss it, tell",
+            )
+        }
+    };
+    let also = match next {
+        Some(_) => ", when it runs next, that you won't tell them each time it is blocked,",
+        None => "",
     };
     let text = format!(
         "{what} This was so at {}.\n\
          {} Such a refusal can be a mistake.\n\
          What it was for isn't repeated here, since that may be what was refused. \
          `list_scheduled_tasks` shows it when you give it the id `{}`, if this chat may see it.\n\
-         {told} them here, in your own words, that it was blocked and what you do instead. \
+         {told} them here, in your own words, that it was blocked{also} and what you do instead. \
          {NOT_AGAIN}",
         ouro_arc::format_iso8601_utc(now_ms),
         refusal.left(turn, 0),
@@ -2057,6 +2080,7 @@ pub(super) fn tell_refused(
         asked_ms,
         stopped: answered.is_some(),
         reminder: answered.is_none(),
+        repeats: next.is_some(),
     });
     let text = redactor.redact(&text);
     host.put_in_chat(&sense, &asked, (&from, trust), about, &key, &text)?;
