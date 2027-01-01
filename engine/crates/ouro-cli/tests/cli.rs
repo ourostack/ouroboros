@@ -2253,6 +2253,8 @@ fn start_and_stop(root: &Path) {
         &["up", "--synthetic", "--bundle"][..],
         &["down", "--bundle"],
     ] {
+        #[cfg(windows)]
+        let stopping = ouro_daemon::read_descriptor(root);
         let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
             .args(args)
             .arg(root)
@@ -2265,6 +2267,14 @@ fn start_and_stop(root: &Path) {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        #[cfg(windows)]
+        if let Some(stopping) = stopping {
+            println!(
+                "6072 diagnostic: down returned; daemon {} exited={}",
+                stopping.pid,
+                stopping.windows_process_gone()
+            );
+        }
     }
 }
 
