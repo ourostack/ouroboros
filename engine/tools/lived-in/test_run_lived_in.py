@@ -1566,6 +1566,37 @@ class LoopScenarioTests(unittest.TestCase):
 
 
 class RestartScenarioTests(unittest.TestCase):
+    def test_an_update_is_tried_from_the_last_release_and_from_this_build(self) -> None:
+        for scenario, start in ((li.scenario_ag, "install_release_before"),
+                                (li.scenario_ai, "install_this_build")):
+            with self.subTest(start=start), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(li.World, "__init__", return_value=None), \
+                    mock.patch.object(li.World, "__enter__", lambda w: w), \
+                    mock.patch.object(li.World, "__exit__", return_value=None), \
+                    mock.patch.object(li.World, start, side_effect=li.HarnessError(start)), \
+                    mock.patch.multiple(li.World, create=True, root=Path(tmp),
+                                        bundle=Path(tmp), model=mock.Mock(), bb=mock.Mock()):
+                with self.assertRaisesRegex(li.HarnessError, start):
+                    scenario(li.Context(Path(tmp)))
+
+    def test_this_build_is_installed_as_a_copy_that_can_be_replaced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bins, world = Path(tmp) / "built", li.World.__new__(li.World)
+            bins.mkdir()
+            for name in li.BINARIES:
+                (bins / name).write_text("#!/bin/sh\necho ouro-v2 v2-test\n")
+                (bins / name).chmod(0o755)
+            world.root, world.ctx, world._run = Path(tmp), li.Context(bins), mock.Mock()
+            world._run.mkdir.side_effect = lambda path: path.mkdir()
+            self.assertEqual(world.install_this_build(), "ouro-v2 v2-test")
+            self.assertEqual(world._bin("ouro-v2"), str(Path(tmp) / "bin" / "ouro-v2"))
+            before = {n: Path(world._bin(n)).stat().st_ino for n in li.BINARIES}
+            world.stage_this_build()
+            world.install_staged()
+            for name in li.BINARIES:
+                self.assertNotEqual(Path(world._bin(name)).stat().st_ino, before[name])
+                self.assertTrue((bins / name).is_file())
+
     def test_a_reminder_is_not_a_second_run_but_a_repeated_question_is(self) -> None:
         ask = "Which pier did you say?"
         for repeated in (False, True):
