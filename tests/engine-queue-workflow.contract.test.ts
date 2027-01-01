@@ -2,12 +2,13 @@ import { execFileSync } from "child_process"
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { delimiter, dirname, join } from "path"
+import { runInNewContext } from "vm"
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
 const stepScript = (workflow: string, step: string): string => {
   const lines = readFileSync(join(process.cwd(), ".github", "workflows", workflow), "utf8").split("\n")
-  const named = lines.indexOf(`      - name: ${step}`)
+  const named = lines.findIndex((line) => line === `      - name: ${step}` || line === `        name: ${step}`)
   if (named < 0) throw new Error(`${workflow} has no step "${step}"`)
   const body = lines.slice(lines.indexOf("        run: |", named) + 1)
   const end = body.findIndex((line) => line !== "" && !line.startsWith("          "))
@@ -111,6 +112,44 @@ describe("what the merge queue tests of the engine", () => {
 
   it.each(["rust-v2.yml", "rust-v2-sim.yml"])("%s doesn't test an engine change again once it's on main", (workflow) => {
     expect(detect(workflow, ["engine/a.rs", "docs/b.md"], 1).engine).toBe("false")
+  })
+})
+
+describe("rust-v2-sim's two jobs, which each ask whether the engine changed", () => {
+  const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2-sim.yml"), "utf8")
+  const jobOf = (name: string) => workflow.split(`\n  ${name}:\n`)[1]!.split(/\n {2}[a-z]/)[0]!
+
+  it.each(["sim-and-eval", "lived-in"])("%s waits for no other job, and every later step asks whether it's needed", (name) => {
+    const [head, steps] = jobOf(name).split("\n    steps:\n")
+    expect(head).not.toMatch(/^ {4}(needs|if):/m)
+    expect(head).toContain("engine: ${{ steps.detect.outputs.engine }}")
+    const [, ...later] = steps!.split(/^ {6}- [&*]detect\n/m)[1]!.split(/^(?= {6}- )/m).filter((step, at) => at === 0 || step.trim())
+    expect(later.length).toBeGreaterThan(5)
+    for (const step of later) expect(step).toMatch(/^ {8}if: (failure\(\) && )?steps\.detect\.outputs\.engine == 'true'( && [^|]+)?$/m)
+  })
+
+  it("fails unless both jobs passed and both could tell", () => {
+    const condition = jobOf("gate").match(/\n {4}if: >-\n((?: {6}.*\n)+)/)![1]!.replace(/needs\.([a-z-]+)\./g, 'needs["$1"].')
+    const fails = (sim: [string, string], livedIn: [string, string]): boolean =>
+      runInNewContext(condition, {
+        always: () => true,
+        fromJSON: JSON.parse,
+        contains: (list: string[], item: string) => list.includes(item),
+        needs: Object.fromEntries(
+          Object.entries({ "sim-and-eval": sim, "lived-in": livedIn }).map(([job, [result, engine]]) => [job, { result, outputs: { engine } }]),
+        ),
+      })
+    for (const engine of ["true", "false"]) expect(fails(["success", engine], ["success", engine])).toBe(false)
+    for (const bad of [["failure", "true"], ["cancelled", "true"], ["skipped", ""], ["success", ""]] as [string, string][]) {
+      expect(fails(bad, ["success", "true"])).toBe(true)
+      expect(fails(["success", "true"], bad)).toBe(true)
+    }
+    mkdirSync(checkout)
+    expect(() => runStep("rust-v2-sim.yml", "Evaluate rust-v2-sim gate", {})).toThrow("Command failed")
+  })
+
+  it("closes under a plain name, because GitHub reports a skipped job's name unevaluated", () => {
+    expect(jobOf("gate")).toMatch(/^ {4}name: rust-v2-sim$/m)
   })
 })
 
@@ -244,12 +283,10 @@ describe("the slices of the engine's tests", () => {
   })
 })
 
-describe.each([
-  ["rust-v2.yml", "failed", "rust-v2 failed", ["rust", "mac-code", "install", "audit"], "Say what didn't pass"],
-  ["rust-v2-sim.yml", "gate", "rust-v2-sim", ["sim-and-eval", "lived-in"], "Evaluate rust-v2-sim gate"],
-] as const)("the closing job of %s", (workflow, id, check, tests, step) => {
-  const text = readFileSync(join(process.cwd(), ".github", "workflows", workflow), "utf8")
-  const gate = text.slice(text.indexOf(`\n  ${id}:\n`))
+describe("the closing job of rust-v2.yml", () => {
+  const tests = ["rust", "mac-code", "install", "audit"]
+  const text = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2.yml"), "utf8")
+  const gate = text.slice(text.indexOf("\n  failed:\n"))
 
   const holds = (expression: string, changes: string, engine: string, results: string[], event = "merge_group"): boolean => {
     const values: Record<string, string> = { "changes.result": changes, "changes.outputs.engine": engine, "github.event_name": event }
@@ -266,7 +303,7 @@ describe.each([
     const runs = holds(/\n    if: >-\n((?: {6}.*\n)+)/.exec(gate)![1]!, changes, engine, results, event)
     // What a pull request's `rust-v2` goes by has to say the same.
     const passed = /\n      passed:\n(?:.*\n){2} +\$\{\{([^}]+)\}\}/.exec(text)?.[1]
-    if (workflow === "rust-v2.yml" && event === "pull_request") return holds(passed!, changes, engine, results, event) ? "passes" : "fails"
+    if (event === "pull_request") return holds(passed!, changes, engine, results, event) ? "passes" : "fails"
     if (!runs) return "skipped"
     mkdirSync(checkout, { recursive: true })
     const values: Record<string, string> = { "needs.changes.result": changes, "needs.changes.outputs.engine": engine }
@@ -274,7 +311,7 @@ describe.each([
     const env = Object.fromEntries([...gate.matchAll(/^ {10}(\w+): \$\{\{ (needs\.\S+) \}\}$/gm)].map(([, key, name]) => [key!, values[name!]!]))
     env.GITHUB_EVENT_NAME = event
     try {
-      runStep(workflow, step, env)
+      runStep("rust-v2.yml", "Say what didn't pass", env)
       return "passes"
     } catch {
       return "fails"
@@ -291,20 +328,18 @@ describe.each([
     for (const bad of ["failure", "cancelled", "skipped"]) {
       tests.forEach((job, at) => {
         if (job !== "mac-code" || bad !== "skipped") expect(report("success", "true", all("success").with(at, bad))).toBe("fails")
-        if (workflow === "rust-v2.yml") expect(report("success", "true", all("success").with(at, bad), "pull_request")).toBe("fails")
+        expect(report("success", "true", all("success").with(at, bad), "pull_request")).toBe("fails")
       })
       expect(report(bad, "", all("skipped"))).toBe("fails")
       expect(report(bad, "false", all("skipped"))).toBe("fails")
-      if (workflow === "rust-v2.yml") {
-        expect(report(bad, "false", all("skipped"), "pull_request")).toBe("fails")
-      }
+      expect(report(bad, "false", all("skipped"), "pull_request")).toBe("fails")
     }
     expect(report("success", "", all("skipped"))).toBe("fails")
-    if (workflow === "rust-v2.yml") expect(report("success", "", all("skipped"), "pull_request")).toBe("fails")
+    expect(report("success", "", all("skipped"), "pull_request")).toBe("fails")
   })
 
-  const macCode = (tests as readonly string[]).indexOf("mac-code")
-  it.runIf(macCode >= 0)("requires the Mac compile check only on pull requests", () => {
+  const macCode = tests.indexOf("mac-code")
+  it("requires the Mac compile check only on pull requests", () => {
     expect(report("success", "true", all("success"), "pull_request")).toBe("passes")
     expect(report("success", "false", all("skipped"), "pull_request")).toBe("passes")
     for (const event of ["merge_group", "push", "workflow_dispatch"]) {
@@ -316,7 +351,7 @@ describe.each([
   })
 
   it("has a plain name, because GitHub reports a skipped job's name unevaluated", () => {
-    expect(/\n    name: (.+)\n/.exec(gate)![1]).toBe(check)
+    expect(/\n    name: (.+)\n/.exec(gate)![1]).toBe("rust-v2 failed")
   })
 })
 

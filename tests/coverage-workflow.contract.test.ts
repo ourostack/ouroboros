@@ -58,6 +58,8 @@ describe("coverage workflow contract", () => {
       "coverage.yml integration-windows-friends", // needs Windows
       "coverage.yml integration-eval-sandbox", // needs ubuntu-24.04
       "coverage.yml trust-canary", // runs only on the schedule
+      "rust-v2-sim.yml sim-and-eval", // this and the next ask for ubuntu-24.04, which comes sooner
+      "rust-v2-sim.yml lived-in",
     ])
   })
 
