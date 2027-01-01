@@ -8,7 +8,7 @@ Start at the [repository README](../README.md) or visit [ouroboros.bot](https://
 
 | Document | What it covers |
 |---|---|
-| [`architecture/rust-v2-architecture.md`](architecture/rust-v2-architecture.md) | Personal-agent & coding-harness capability matrix (Ouroboros Rust v2 vs OpenClaw, GHCP, Pi), unhobbling, `mcpServers` + `vault?:`, trust tiers, habits/autonomy, `ouro-v2 db compact`, native companions, and `ouro-eval`/`ouro-sim` verification |
+| [`architecture/rust-v2-architecture.md`](architecture/rust-v2-architecture.md) | Personal-agent & coding-harness capability matrix (Ouroboros Rust v2 vs OpenClaw, GHCP, Pi), unhobbling, `mcpServers` + `vault?:`, trust tiers, habits/autonomy, `ouro db compact`, native companions, and `ouro-eval`/`ouro-sim` verification |
 | [`architecture/unhobbling-audit.md`](architecture/unhobbling-audit.md) | H1–H4 harness unhobbling & prompt audit with verified before/after metrics |
 | [`engine/README.md`](../engine/README.md) | Rust v2 workspace layout, verified resource budgets, `ouro-v2` CLI commands, `ouro-sim`, `ouro-eval`, and release packaging |
 | [`rfc/0001-ouroboros-v2-rust-engine.md`](rfc/0001-ouroboros-v2-rust-engine.md) | Accepted architecture RFC: acyclic crate DAG, Sense Protocol v1, SQLite WAL `ouro-arc`, OS sandboxing, MCP `2025-11-25`, ACP, sub-agents, and cutover criteria |
@@ -40,7 +40,7 @@ Start at the [repository README](../README.md) or visit [ouroboros.bot](https://
 | [`agent-mail-recovery.md`](agent-mail-recovery.md) | Diagnosing and recovering Agent Mail local cache, keys, and delivery state |
 | [`OAUTH-SETUP.md`](OAUTH-SETUP.md) | Azure/Entra OAuth SSO configuration for Microsoft Graph, Azure DevOps, and GitHub |
 | [`known-issues-and-recovery.md`](known-issues-and-recovery.md) | Operational recovery runbook for common runtime issues and bounded doctor repairs |
-| [`state-retention.md`](state-retention.md) | Automatic daemon compaction for legacy session archives and hosted mailroom copies, live session recall retention, log pruning, and `ouro-v2 db compact` |
+| [`state-retention.md`](state-retention.md) | Automatic daemon compaction for legacy session archives and hosted mailroom copies, live session recall retention, log pruning, and `ouro db compact` |
 | [`mcp-repair.md`](mcp-repair.md) | Troubleshooting MCP bridges connected to developer tools (Claude Code, Codex) |
 | [`testing-guide.md`](testing-guide.md) | End-to-end operator smoke checklist (`npx ouro.bot@latest` → `ouro up` → `ouro hatch` → `ouro chat`) |
 

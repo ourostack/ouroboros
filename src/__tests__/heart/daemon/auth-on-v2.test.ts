@@ -160,8 +160,10 @@ describe("signing an ouro-v2 agent in", () => {
     await expect(run("auth", "--agent", "slugger")).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining("the credential is only in the agent's vault") })
   })
 
-  it.each(["--from-vault", "--credential-stdin"])("refuses %s, which only ouro-v2 takes", (flag) => {
-    expect(gateCommandArgs(["auth", "--agent", "slugger", flag], false).kind).not.toBe("pass")
+  it.each(["--from-vault", "--credential-stdin", "--second"])("refuses %s, which only ouro-v2 takes, for an agent on v1", async (flag) => {
+    const { deps, run } = cli(home({ butler: "v1", slugger: "v2" }))
+    await expect(run("auth", "--agent", "butler", "--provider", "github-copilot", flag)).rejects.toMatchObject({ code: "needs-v2", message: expect.stringContaining(`\`ouro auth ${flag}\` works for agents that run on ouro-v2, and butler runs on v1`) })
+    expect(deps.runV2Command).not.toHaveBeenCalled()
   })
 
   it("signs in to GitHub Copilot and hands the credential to ouro-v2 on its stdin", async () => {
@@ -266,9 +268,13 @@ describe("signing an ouro-v2 agent in", () => {
 
     expect(await run("provider", "refresh", "--agent", "slugger")).toBe([
       "Nothing to refresh: slugger has no vault configured in agent.json.",
-      "To replace it, run: ouro-v2 auth --agent slugger --provider anthropic --credential-stdin",
+      "To replace it, run: ouro auth --agent slugger --provider anthropic",
     ].join("\n"))
     expect(deps.runV2Command).not.toHaveBeenCalled()
+
+    // `ouro` signs in to none of these, so ouro-v2 takes the credential.
+    setLanes(bundlesRoot, "openai", "openai", {})
+    expect(await run("provider", "refresh", "--agent", "slugger")).toContain("run: ouro auth --agent slugger --provider openai --credential-stdin")
 
     setLanes(bundlesRoot, "anthropic", "github-copilot", VAULT)
     expect(await run("provider", "refresh", "--agent", "slugger")).toBe("")

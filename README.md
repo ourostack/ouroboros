@@ -37,7 +37,7 @@ loginctl enable-linger
 read -rsp "Keyring password: " pw && printf %s "$pw" | gnome-keyring-daemon --replace --unlock --components=secrets
 ```
 
-When the machine restarts, or Windows stops WSL2, the keyring locks again. Run the second command again with the same password, then `~/.local/bin/ouro-v2 restart --agent <agent>`. If your agent then says it needs a credential, the password was wrong: run the second command and the restart again.
+When the machine restarts, or Windows stops WSL2, the keyring locks again. Run the second command again with the same password, then `ouro restart --agent <agent>`. If your agent then says it needs a credential, the password was wrong: run the second command and the restart again.
 
 If no password works, you may have mistyped it the first time. Move that keyring aside with `mv ~/.local/share/keyrings/login.keyring ~/.local/share/keyrings/login.keyring.old` and run the second command with a new password. Then save your API key again, or sign in to GitHub Copilot again, with `npx ouro.bot@latest auth --agent <agent> --provider <provider>`. The provider is `anthropic`, `openai-codex`, `github-copilot` or `minimax`.
 
@@ -55,7 +55,7 @@ On Windows, do this inside WSL2, because the guide doesn't run on Windows itself
 
 To try it first with no account and no API key, [install `ouro-v2` by itself](engine/README.md#install-a-release) and run `~/.local/bin/ouro-v2 up --synthetic`. With no agent yet, it makes one called `tryout` and says how to talk to it and remove it. A stand-in answers instead of an AI and repeats back what you write, so you see how ouro-v2 runs, not what an agent is like. If your terminal can't find `ouro-v2` when you run what it prints, type `~/.local/bin/ouro-v2` instead.
 
-If an update breaks something, `~/.local/bin/ouro-v2 rollback` puts back the release you had before it.
+If an update breaks something, `ouro rollback` puts back the release you had before it.
 
 ## Try v2 from source
 
@@ -69,7 +69,7 @@ Try a branch from its build directory. For a shared binary, [install a published
 ./engine/target/release/ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --message "what do I owe people this week?"
 ```
 
-`up`, `run-turn`, `mcp-serve` and `acp-serve` take `--synthetic`, which answers with a stand-in instead of an AI and needs no API key. Its turns are still kept in the agent's record, so time the engine with `ouro-v2 time-turns`, which makes a throwaway agent. Add `--json` to any command for machine-readable output and `--help` for what it takes; `ouro-v2 help --json` lists every command. Measured budgets, the full CLI and release packaging are in [`engine/README.md`](engine/README.md).
+`up`, `run-turn`, `mcp-serve` and `acp-serve` take `--synthetic`, which answers with a stand-in instead of an AI and needs no API key. Its turns are still kept in the agent's record, so time the engine with `ouro time-turns`, which makes a throwaway agent. Add `--json` to any command for machine-readable output and `--help` for what it takes; `ouro-v2 help --json` lists every command. Measured budgets, the full CLI and release packaging are in [`engine/README.md`](engine/README.md).
 
 ## What v2 is good at
 
@@ -77,7 +77,7 @@ Try a branch from its build directory. For a shared binary, [install a published
 - **Taking a hint mid-thought.** Read-only tools run in parallel, a running turn picks up new guidance before its next step, and a sub-agent keeps working after the turn that started it ends.
 - **Remembering who it owes what.** A family member's turn opens with who they are, what the agent is looking after for them and the promises that need attention, and `recall_memory` searches its notes and past moments when it wants more. When a chat nears its limit, the oldest messages drop out and the agent is told so, with their dates when they're known.
 - **Minding the house.** For the owner and their family, the shell is the owner's own terminal. Everyone else's commands run in the OS sandbox (Seatbelt on macOS, Landlock with seccomp on Linux). On Windows, [set up an AppContainer](engine/README.md#windows-shell-below-family-trust) for foreground commands. Actions that need confirmation wait for a digest-bound approval.
-- **Checking its own work.** `ouro-v2 doctor` reports stuck turns, unconfirmed sends and failing habits. `ouro-eval` (behavior checks and resource benchmarks) and `ouro-sim` (seeded faults, such as a crash halfway through a write) run on every pull request that touches the engine, and every release must pass the [lived-in gate](engine/tools/lived-in/README.md): a synthetic week in an agent's life, lived by the real binaries.
+- **Checking its own work.** `ouro doctor` reports stuck turns, unconfirmed sends and failing habits. `ouro-eval` (behavior checks and resource benchmarks) and `ouro-sim` (seeded faults, such as a crash halfway through a write) run on every pull request that touches the engine, and every release must pass the [lived-in gate](engine/tools/lived-in/README.md): a synthetic week in an agent's life, lived by the real binaries.
 
 How each piece works, and how v2 compares with OpenClaw, GitHub Copilot and Pi: [`docs/architecture/rust-v2-architecture.md`](docs/architecture/rust-v2-architecture.md).
 

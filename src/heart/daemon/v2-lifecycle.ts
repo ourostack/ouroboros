@@ -8,7 +8,7 @@ import { v2Missing } from "./cli-exec"
 import type { OuroCliDeps } from "./cli-types"
 import type { DoctorCategory, DoctorCheck } from "./doctor-types"
 import { shellArg } from "./mcp-canary"
-import { sayOuro } from "./say-ouro"
+import { sayOuro, sayOuroIn } from "./say-ouro"
 import { agentsOnV2OnlyMachine, captureV2Command, findLiveV2Daemon, hasStartupOwnerFile, listChoosableAgents, listV2Agents, type V2Agent, type V2Answer, type V2Patience } from "./v2-daemon"
 
 type V2Verb = "up" | "down" | "status" | "doctor"
@@ -74,10 +74,11 @@ function printed(answer: V2Answer, agent: V2Agent): string {
 }
 
 /** What to say when ouro-v2 didn't do what was asked. */
-function failure(verb: V2Verb, agent: V2Agent, answer: V2Answer): string {
-  const again = `ouro-v2 ${verb} --bundle ${shellArg(agent.bundleRoot)}`
-  if (answer.exitCode === null) return `ouro-v2 didn't answer in time, so whether ${agent.name} runs is unknown. Run it yourself to watch it: ${again}`
-  return printed(answer, agent) || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing. Run it yourself to watch it: ${again}`
+function failure(agent: V2Agent, answer: V2Answer): string {
+  // `--probe` shows ouro-v2's own words as they come, which `ouro up`, `stop` and `status` keep until it ends.
+  const look = `ouro doctor --agent ${shellArg(agent.name)} --probe`
+  if (answer.exitCode === null) return `ouro-v2 didn't answer in time, so whether ${agent.name} runs is unknown. See how it is: ${look}`
+  return printed(answer, agent) || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing. See how it is: ${look}`
 }
 
 function indent(text: string): string {
@@ -153,7 +154,7 @@ async function startOne(agent: V2Agent, deps: OuroCliDeps, progress: StartProgre
       progress.completePhase(label)
       return printed(answer, agent) || `${agent.name}: started`
     }
-    why = failure("up", agent, answer)
+    why = failure(agent, answer)
   } catch (error) {
     why = (error as Error).message
   }
@@ -186,15 +187,15 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
   }
   try {
     const answer = await askV2("status", agent, deps, json)
-    if (answer.exitCode !== 0) return failed(failure("status", agent, answer), answer.exitCode !== null)
+    if (answer.exitCode !== 0) return failed(failure(agent, answer), answer.exitCode !== null)
     if (json) {
       const data = jsonData(answer.stdout)
-      if (!data) return failed(`ouro-v2's answer made no sense. See it: ouro-v2 status --json --bundle ${shellArg(agent.bundleRoot)}`, true)
+      if (!data) return failed(`ouro-v2's answer made no sense. Ask again: ouro status --agent ${shellArg(agent.name)}`, true)
       const starting = data.status === "starting"
       if (agent.verifyStartup && !starting && data.daemon_running !== true) return null
       const live = !starting && (skipped || agent.verifyStartup ? data.daemon_running === true : running)
       if (skipped && !starting && !live) return skipped
-      return { text: "", json: { ...data, agent: agent.name, running: live, enabled: agent.enabled, here: agent.here || starting || live }, expected: true }
+      return { text: "", json: { ...sayOuroIn(data, agent.name), agent: agent.name, running: live, enabled: agent.enabled, here: agent.here || starting || live }, expected: true }
     }
     // For a stopped agent, its first line and how to start it are said here in ouro's own words.
     const [headline, ...rest] = answer.stdout.trimEnd().split("\n")
@@ -320,7 +321,7 @@ async function doctorCategory(agent: V2Agent, deps: OuroCliDeps): Promise<Doctor
       const stopped: DoctorCheck[] = findLiveV2Daemon(agent.bundleRoot) ? [] : [{ label: "stopped", status: "warn", detail: `Start it: ${startIt(agent)}` }]
       return { name: agent.name, checks: [...stopped, ...lines] }
     }
-    why = failure("doctor", agent, answer)
+    why = failure(agent, answer)
   } catch (error) {
     why = (error as Error).message
   }
@@ -411,7 +412,7 @@ async function stopOne(agent: V2Agent, deps: OuroCliDeps): Promise<{ text: strin
   try {
     const answer = await askV2("down", agent, deps)
     if (answer.exitCode === 0) return { text: printed(answer, agent) || `${agent.name}: stopped`, ok: true }
-    why = failure("down", agent, answer)
+    why = failure(agent, answer)
   } catch (error) {
     why = (error as Error).message
   }

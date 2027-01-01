@@ -12,6 +12,7 @@ import { agentBundleRoot, askForKey, canAskPerson, connectRefusal, createHumanCo
 import { normalizeConnectTarget } from "./cli-parse"
 import type { ConnectTarget, OuroCliCommand, OuroCliDeps } from "./cli-types"
 import { shellArg } from "./mcp-canary"
+import { sayOuro, sayOuroIn } from "./say-ouro"
 import { renderTerminalWizard, type TerminalWizardItem, type TerminalWizardNextStep } from "./terminal-ui"
 import { readJsonObject } from "./v2-bundle"
 import { V2_PROVIDERS, v2AuthArgs } from "./v2-daemon"
@@ -162,9 +163,9 @@ function v2Asker(agent: string, deps: OuroCliDeps): AskV2 {
     if (!answer) throw v2Missing(`${agent} runs on ouro-v2`, "its connections can't be read and nothing was changed")
     try {
       const said = JSON.parse(answer.stdout) as { data?: V2Data | null; error?: { problem?: string; message?: string } | null }
-      return { data: said.data ?? {}, problem: said.error?.problem ?? said.error?.message ?? "" }
+      return { data: sayOuroIn(said.data ?? {}, agent), problem: sayOuro(said.error?.problem ?? said.error?.message ?? "", agent) }
     } catch {
-      return { data: {}, problem: (answer.stderr || answer.stdout).trim() || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing` }
+      return { data: {}, problem: sayOuro((answer.stderr || answer.stdout).trim(), agent) || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing` }
     }
   }
 }

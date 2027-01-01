@@ -138,7 +138,9 @@ export async function rollBack(command: RollbackCommand, deps: OuroCliDeps): Pro
     const exitCode = await (deps.runV2Command ?? runV2Command)(args[0], args)
     if (exitCode === null) missing = v2Missing(`${args.at(-1)} needs ouro-v2`, "ouro-v2 wasn't rolled back")
     else if (exitCode !== 0) {
-      if (target) say({ ok: false, text: "ouro-v2: not rolled back. To try it again, run ouro-v2 rollback. A plain ouro rollback would act on ouro too." })
+      // One made from source has no release to name.
+      const release = /^v2-\S+/.exec(v2?.earlier ?? "")?.[0]
+      if (target) say({ ok: false, text: `ouro-v2: not rolled back. To try it again, run ${release ? `ouro rollback ${release}` : "ouro-v2 rollback"}. A plain ouro rollback would act on ouro too.` })
       deps.setExitCode?.(exitCode)
     }
   } else if (v2) {
