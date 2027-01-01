@@ -393,6 +393,13 @@ impl ShellTools {
 
     fn show_job(&self, job: &JobRecord, guest: bool, tail_bytes: usize) -> ToolOutcome {
         let mut body = self.jobs.describe(job, tail_bytes);
+        let log = std::fs::symlink_metadata(&job.log_path);
+        if log.is_ok_and(|log| log.is_file() && log.len() > tail_bytes as u64) {
+            body["log_note"] = json!("`log_tail` is only the end of the job's output");
+            if !guest {
+                body["full_log"] = json!(job.log_path);
+            }
+        }
         if job.exit_code.is_some_and(|code| code != 0) && !job.sandbox_profile.starts_with("none:")
         {
             body["if_blocked"] = if_blocked(guest, self.place.is_editors());
@@ -482,7 +489,7 @@ impl ToolExecutor for ShellTools {
             .with_repeatable(),
             ToolDescriptor::new(
                 "job_status",
-                "Show a background shell job: status (`running`, `exited`, `dead` or `killed`), exit code, PID, command and the recent log tail.",
+                "Show a background shell job: status (`running`, `exited`, `dead` or `killed`), exit code, PID, command and the recent log tail. `full_log` names the file with all of a longer log, except for guests.",
                 id.clone(),
             ),
             ToolDescriptor::new(
