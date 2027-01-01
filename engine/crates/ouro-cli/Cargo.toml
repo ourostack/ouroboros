@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 jiff.workspace = true
-ouro-core.workspace = true
+ouro-core = { workspace = true, features = ["machine-id"] }
 ouro-arc.workspace = true
 ouro-mind.workspace = true
 ouro-providers.workspace = true

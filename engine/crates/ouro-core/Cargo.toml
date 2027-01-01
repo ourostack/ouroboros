@@ -8,6 +8,10 @@ publish.workspace = true
 autotests = false
 
 [features]
+default = ["machine-id"]
+# Makes and repairs this machine's id file, behind a SQLite lock. An app that only runs the turn loop
+# leaves it out: a program can link one SQLite, and it may already have its own.
+machine-id = ["dep:jiff", "dep:rusqlite"]
 # Only the Linux keychain fixtures opt into the stand-in runner.
 stand-in = []
 
@@ -19,8 +23,8 @@ sha2.workspace = true
 regex.workspace = true
 thiserror.workspace = true
 getrandom.workspace = true
-jiff.workspace = true
-rusqlite.workspace = true
+jiff = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
 tempfile.workspace = true
 zeroize.workspace = true
 
@@ -36,3 +40,7 @@ workspace = true
 [[test]]
 name = "ouro-core"
 path = "tests/main.rs"
+
+[dev-dependencies]
+jiff.workspace = true
+rusqlite.workspace = true

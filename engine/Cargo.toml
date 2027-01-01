@@ -52,7 +52,7 @@ jiff = { version = "1", features = ["tzdb-bundle-always"] }
 uds_windows = "1.2"
 windows-sys = "0.61"
 
-ouro-core = { path = "crates/ouro-core" }
+ouro-core = { path = "crates/ouro-core", default-features = false }
 ouro-arc = { path = "crates/ouro-arc" }
 ouro-mind = { path = "crates/ouro-mind" }
 ouro-vault = { path = "crates/ouro-vault" }
