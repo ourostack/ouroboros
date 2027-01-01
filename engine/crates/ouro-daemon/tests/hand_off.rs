@@ -4905,7 +4905,7 @@ fn a_coding_tool_does_the_job_asks_and_hands_back_its_result() {
     let (daemon, scheduler) = open(&kit.w.root, &kit.w.clock, &kit.w.model);
     let old = kit.w.teams.take().unwrap();
     old.close(&kit.w.daemon);
-    kit.w.teams = Some(TeamsSense::connect(&daemon, &kit.w.root));
+    kit.w.teams = Some(TeamsSense::connect_with(&daemon, &kit.w.root, repeats()));
     (kit.w.daemon, kit.w.scheduler) = (daemon, scheduler);
     kit.w.say(&id, "2024, \"please\"\n— Nora");
     assert_eq!(kit.read(&id, "said"), "session-7: 2024, \"please\"\n— Nora");
@@ -5520,7 +5520,12 @@ fn a_question_that_refused_a_turn_which_then_failed_still_wakes_the_chat() {
         _ => Err(ModelError::Invalid("the tram site is down".into())),
     });
     assert!(failed.is_none(), "{failed:?}");
-    assert_eq!(kit.w.sent(), ["One moment."]);
+    kit.w.teams().idle();
+    let sent = kit.w.sent();
+    assert!(
+        sent.len() == 1 && sent[0].contains("One moment."),
+        "{sent:?}"
+    );
     assert!(kit.sent(2).contains("Which year?"));
     kit.sent_only(2);
 }
@@ -5577,6 +5582,81 @@ fn a_wake_refused_by_the_next_question_tells_it_unless_that_turn_fails() {
         kit.w.clock.advance(10 * MINUTE);
         kit.sent_only(1);
         assert!(!kit.file(&id, "said").exists());
+    }
+}
+
+/// What a turn put in the chat is told there by the chat's own turn, which may still be to come when
+/// the other one fails.
+#[cfg(unix)]
+#[test]
+fn a_question_handed_to_the_chat_by_a_turn_that_fails_is_in_it_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    for (wrote, restarts) in [
+        ("Which\nline?", false),
+        ("Which\nline?", true),
+        ("One moment.", false),
+        ("One moment.", true),
+        ("NotWhich line?", false),
+    ] {
+        let job = Arc::new(OnceLock::<(String, PathBuf)>::new());
+        let steps = Arc::new(AtomicUsize::new(0));
+        let (seen, ran) = (Arc::clone(&job), Arc::clone(&steps));
+        let mut kit = Kit::with(ScriptedModel::new(move |_, request| {
+            let (id, status) = seen.get().unwrap();
+            match ran.fetch_add(1, SeqCst) {
+                0 => {
+                    let asks = json!({"state": "asking", "text": "Which line?"});
+                    std::fs::write(status, asks.to_string()).unwrap();
+                    Ok(call("year", "hand_off", json!({"id": id, "say": "2024"})))
+                }
+                1 => Ok(send(&newest_prompt(request), wrote)),
+                2 => Err(ModelError::Invalid("the tram site is down".into())),
+                _ => replies(&|_, _| Ok(say("Unused.")), request),
+            }
+        }));
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let gone = Mutex::new(gone);
+        let chat = ScriptedModel::new(move |_, request| {
+            let _ = gone.lock().unwrap().recv();
+            Ok(say(&newest_prompt(request)))
+        });
+        kit.w.teams.take().unwrap().close(&kit.w.daemon);
+        kit.w.teams = Some(TeamsSense::connect_with(&kit.w.daemon, &kit.w.root, chat));
+
+        let id = kit.w.hand_off(&kit.job()).remove(0);
+        job.set((id.clone(), kit.file(&id, "status"))).unwrap();
+        kit.shows(&id, &json!({"state": "asking", "text": "Which year?"}));
+        for _ in 0..600 {
+            if steps.load(SeqCst) >= 3 {
+                break;
+            }
+            kit.w.clock.advance(1_000);
+            kit.w.scheduler.tick();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(kit.w.sent().is_empty(), "the chat's turn is still to come");
+        if restarts {
+            drop(go);
+            kit.w.teams().idle();
+            assert_eq!(kit.w.sent().len(), 1);
+            kit.w.teams.take().unwrap().close(&kit.w.daemon);
+            (kit.w.daemon, kit.w.scheduler) = open(&kit.w.root, &kit.w.clock, &kit.w.model);
+            let (daemon, root) = (&kit.w.daemon, &kit.w.root);
+            kit.w.teams = Some(TeamsSense::connect_with(daemon, root, repeats()));
+        } else {
+            for _ in 0..6 {
+                kit.w.clock.advance(1_000);
+                kit.w.scheduler.tick();
+            }
+            drop(go);
+        }
+        let again = usize::from(wrote != "Which\nline?");
+        let more = again + usize::from(!restarts);
+        if again == 1 {
+            assert!(kit.sent(more).contains("Which line?"), "{restarts}");
+        }
+        kit.sent_only(more);
     }
 }
 

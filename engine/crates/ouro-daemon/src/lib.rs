@@ -734,8 +734,12 @@ impl Delivered {
 
     /// Whether these words were said in `sense`'s conversation `conversation_id`.
     pub fn is_to(&self, sense: &str, conversation_id: &str) -> bool {
-        !self.handed
-            && self.sense == sense.trim()
+        !self.handed && self.went_to(sense, conversation_id)
+    }
+
+    /// The same, or whether they were handed to that conversation's own turn.
+    fn went_to(&self, sense: &str, conversation_id: &str) -> bool {
+        self.sense == sense.trim()
             && ouro_core::chat_names::one_chat(&self.conversation_id, conversation_id.trim())
     }
 

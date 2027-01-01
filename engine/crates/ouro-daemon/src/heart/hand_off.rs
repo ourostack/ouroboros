@@ -3323,9 +3323,9 @@ fn asks_for(task: &ScheduledTask, id: &str) -> bool {
     n.is_some_and(|n| n.parse::<u64>().is_ok()) && task.title.starts_with(ASKS)
 }
 
-/// Whether the reminder whose turn ran in `session`, made for a question of job `id`, wrote to the
-/// asker's chat after the job's next question had refused it, which one that then failed may have
-/// done. Any other turn may have written about something else, so the question is told again: twice
+/// Whether the reminder whose turn ran in `session`, made for a question of job `id`, put the job's
+/// next question in the asker's chat after that had refused it, which one that then failed may have
+/// done. Where it wrote anything else, or put it in other words, the question is told again: twice
 /// rather than never.
 fn sent_since_refused(arc: &ArcStore, session: &str, id: &str, job: &HandOff) -> bool {
     let to = job.answer_to.as_ref();
@@ -3334,6 +3334,17 @@ fn sent_since_refused(arc: &ArcStore, session: &str, id: &str, job: &HandOff) ->
         to.filter(|_| woken_in(arc, session).is_some_and(|task| asks_for(&task, id)))
     else {
         return false;
+    };
+    // News that holds more than the question, such as a result nobody has heard, isn't told by it.
+    let alone =
+        |q: &&String| (job.news.as_ref()).is_some_and(|news| news.text == format!("It asks: {q}"));
+    let Some(question) = job.question.as_ref().filter(alone) else {
+        return false;
+    };
+    let question: Vec<_> = question.split_whitespace().collect();
+    let asks = |text: &str| {
+        let words: Vec<_> = text.split_whitespace().collect();
+        !question.is_empty() && words.windows(question.len()).any(|said| said == question)
     };
     let (history, refusal) = (saved_history(arc, session), job.refusal(id));
     let refused = history.iter().position(|m| {
@@ -3344,7 +3355,8 @@ fn sent_since_refused(arc: &ArcStore, session: &str, id: &str, job: &HandOff) ->
     });
     refused.is_some_and(|at| {
         let sent = crate::deliveries(&history[at + 1..]);
-        sent.iter().any(|sent| sent.is_to(sense, conversation))
+        sent.iter()
+            .any(|sent| sent.went_to(sense, conversation) && asks(&sent.text))
     })
 }
 
