@@ -6312,7 +6312,7 @@ impl SignIns {
 
 impl Daemon {
     /// The lanes a turn starts on now.
-    fn live_lanes(&self) -> Arc<providers::LiveLanes> {
+    pub(crate) fn live_lanes(&self) -> Arc<providers::LiveLanes> {
         Arc::clone(
             &self
                 .live_lanes
@@ -7362,6 +7362,7 @@ impl Daemon {
             self.mark_snapshots_dirty();
         }
         let mut result = report(key, "refused", REFUSAL_REPLY);
+        result.refusal_code = ModelError::refusal_category(reason).map(str::to_owned);
         result.delivered = resume::delivered(history, key);
         result.undelivered_guidance = missed;
         Ok(result)
@@ -8172,7 +8173,7 @@ impl Daemon {
             _ => None,
         };
         own_jobs.end(&history);
-        handed_off.end(&history, outcome.as_ref(), self.clock.now_ms());
+        handed_off.end(&history, outcome.as_ref(), &cfg.model, self.clock.now_ms());
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         if let Some(result) = refused {
             return result.map(|r| self.finish(&cfg, r));
@@ -8964,7 +8965,12 @@ impl Daemon {
             _ => None,
         };
         own_jobs.end(&history);
-        handed_off.end(&history, resume.result.as_ref(), self.clock.now_ms());
+        handed_off.end(
+            &history,
+            resume.result.as_ref(),
+            &cfg.model,
+            self.clock.now_ms(),
+        );
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;

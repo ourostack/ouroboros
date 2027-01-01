@@ -2075,6 +2075,7 @@ impl BackgroundScheduler {
         let mut wrote = None;
         let mut failed = None;
         let mut no_result = false;
+        let mut category = None;
         let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
             .daemon
             .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
@@ -2082,6 +2083,7 @@ impl BackgroundScheduler {
             Ok(Some(r)) => {
                 let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
                 let paid = report_is_paid_turn(&r);
+                category.clone_from(&r.refusal_code);
                 if job.is_some() && r.status != "duplicate" {
                     wrote = Some(self.daemon.redactor().redact(&r.text));
                 }
@@ -2191,9 +2193,11 @@ impl BackgroundScheduler {
             if outcome_str == "refused" {
                 return ReminderVerdict::Undelivered {
                     why: "the model refused the turn".into(),
-                    diagnostic:
-                        "The model refused this reminder. Check what is still owed. Don't retry it."
-                            .into(),
+                    diagnostic: format!(
+                        "The model refused this reminder, so nobody has seen to it. Check what is \
+                         still owed, and see to that another way. {}",
+                        hand_off::NOT_AGAIN
+                    ),
                 };
             }
             // As the store has it, for a daemon that stopped before it settled the task.
@@ -2451,11 +2455,22 @@ impl BackgroundScheduler {
                         (_, _, other) => Some(format!("its turn ended `{other}`")),
                     };
                     let waits = stopped.is_none() && waiting_on.is_some();
+                    let refusal = hand_off::Refusal {
+                        model: self
+                            .daemon
+                            .live_lanes()
+                            .agent
+                            .lane(req.lane)
+                            .model
+                            .clone()
+                            .unwrap_or_default(),
+                        category,
+                    };
                     let went = Went {
                         key: &key,
                         text: wrote.as_deref(),
                         stopped,
-                        refused: outcome_str == "refused",
+                        refused: (outcome_str == "refused").then_some(refusal),
                         waits,
                         again: again.is_some(),
                     };
@@ -3283,7 +3298,7 @@ impl HabitRunner for LiveHabitRunner {
             observer,
         );
         own_jobs.end(&history);
-        handed_off.end(&history, outcome.as_ref(), self.clock.now_ms());
+        handed_off.end(&history, outcome.as_ref(), &cfg.model, self.clock.now_ms());
         let outcome = outcome.map_err(|e| e.to_string())?;
         let new_gen = persist_session_history_cas(
             &self.store,
