@@ -429,10 +429,16 @@ impl DaemonTools {
         self
     }
 
-    fn ask_for_yes(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn ask_for_yes(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         let host = self.host().ok_or("no senses are running on this machine")?;
         let now = self.clock.now_ms();
-        asks::ask_for_yes(host.store(), &host, &self.recorder(), input, ctx, now)
+        let by = (ctx, cancel);
+        asks::ask_for_yes(host.store(), &host, &self.recorder(), input, by, now)
     }
 
     /// Records sends, and notes to other sessions, in the conversations they went to.
@@ -3269,7 +3275,7 @@ impl ToolExecutor for DaemonTools {
             "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
-            asks::TOOL => self.ask_for_yes(&call.input, ctx),
+            asks::TOOL => self.ask_for_yes(&call.input, ctx, cancel),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
             "open_folder" => self.open_folder(&call.input, ctx),
             "peek_session" => self.peek_session(&call.input, &call.id, ctx, cancel),

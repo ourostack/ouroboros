@@ -2780,12 +2780,20 @@ impl Host {
             return Ok(false);
         };
         for key in [row.clone() + ALONE, row] {
-            if let Some(turn) = self.inner.store.turn_attempt(&key)? {
-                let well = turn.status == TurnStatus::Completed && turn.last_error.is_none();
-                return Ok(well || self.inner.store.turn_refused(&key)?);
+            if let Some(over) = self.turn_is_over(&key)? {
+                return Ok(over);
             }
         }
         Ok(false)
+    }
+
+    /// Whether the turn `key` is over, refused or not. `None` when there is none.
+    pub fn turn_is_over(&self, key: &str) -> ouro_arc::Result<Option<bool>> {
+        let Some(turn) = self.inner.store.turn_attempt(key)? else {
+            return Ok(None);
+        };
+        let well = turn.status == TurnStatus::Completed && turn.last_error.is_none();
+        Ok(Some(well || self.inner.store.turn_refused(key)?))
     }
 
     /// What was put in a chat under `key`: its key in the journal, its sense and its chat.

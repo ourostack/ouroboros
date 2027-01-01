@@ -12,7 +12,7 @@ use ouro_core::policy::{
 };
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
-use ouro_core::{Effect, ToolContext, ToolDescriptor};
+use ouro_core::{CancelToken, Effect, ToolContext, ToolDescriptor};
 use ouro_sense_host::host::{Ask, Host, answer_in, arrived, ask_send_key, asked_by, asked_in};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -114,10 +114,18 @@ impl From<&str> for Again {
 #[derive(Default)]
 pub(super) struct Asks {
     busy: Mutex<HashSet<String>>,
-    /// When, and how often going on has failed.
-    later: Mutex<HashMap<String, (u64, u32)>>,
+    later: Mutex<HashMap<String, Later>>,
     /// Those whose chat has been told.
     told: Mutex<HashSet<String>>,
+}
+
+/// When one that failed may be tried again.
+struct Later {
+    at_ms: u64,
+    /// How often going on has failed.
+    failed: u32,
+    /// Whether its answer was there when it failed. One given since is used at once.
+    answered: bool,
 }
 
 fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -299,7 +307,8 @@ fn waits_at(arc: &ArcStore, cp: &ApprovalCheckpoint, now: u64) -> WaitsFor {
         ApprovalStage::Executing { approved: true, .. } => return WaitsFor::Call,
         ApprovalStage::Pending if cp.expires_at_ms > now => {
             let answer = answer_in(arc, &cp.id).unwrap_or_default();
-            answer.map(|answer| answer.approved)
+            // One its chat has yet to let run may not run at all.
+            answer.map(|a| a.approved && a.held_for(arc, &cp.id).is_ok_and(|held| held.is_none()))
         }
         _ => Some(false),
     };
@@ -395,7 +404,7 @@ impl Asks {
                             || ask.is_lost(arc).unwrap_or(false)
                             || cancelled(arc, &cp.session_id)
                             || !sent(arc, &cp.id)
-                            || host.ask_answer(&cp.id).is_ok_and(|a| a.is_some())
+                            || is_answered(arc, &cp.id)
                     }
                     Err(_) => false,
                 }
@@ -403,9 +412,9 @@ impl Asks {
             .map(|cp| Due::Waiting(Box::new(cp)));
         (waiting.chain(used_up))
             .filter(|due| {
-                lock(&self.later)
-                    .get(due.id())
-                    .is_none_or(|(at, _)| *at <= now)
+                lock(&self.later).get(due.id()).is_none_or(|later| {
+                    later.at_ms <= now || !later.answered && is_answered(arc, due.id())
+                })
             })
             .filter(|due| lock(&self.busy).insert(due.id().to_string()))
             .collect()
@@ -419,6 +428,7 @@ impl Asks {
         lanes: &LaneExecutorRegistry,
         due: &Due,
     ) {
+        let answered = is_answered(arc, due.id());
         let done = ouro_core::panics::catch(|| step(daemon, arc, lanes, due))
             .unwrap_or_else(|said| Err(Again::Slower(format!("panicked: {said}"))));
         match done {
@@ -428,7 +438,7 @@ impl Asks {
             }
             Err(again) => {
                 let mut later = lock(&self.later);
-                let failed = later.get(due.id()).map_or(0, |(_, failed)| *failed);
+                let failed = later.get(due.id()).map_or(0, |later| later.failed);
                 let (why, wait, failed) = match again {
                     Again::Soon(why) => (why, TRY_AGAIN_MS, failed),
                     Again::Slower(why) => {
@@ -436,8 +446,12 @@ impl Asks {
                         (why, wait.min(LONGEST_WAIT_MS), failed + 1)
                     }
                 };
-                let at = daemon.clock().now_ms().saturating_add(wait);
-                later.insert(due.id().to_string(), (at, failed));
+                let next = Later {
+                    at_ms: daemon.clock().now_ms().saturating_add(wait),
+                    failed,
+                    answered,
+                };
+                later.insert(due.id().to_string(), next);
                 drop(later);
                 emit(daemon, "ask_failed", due.id(), &why);
             }
@@ -449,6 +463,10 @@ impl Asks {
     pub(super) fn leave(&self, checkpoint_id: &str) {
         lock(&self.busy).remove(checkpoint_id);
     }
+}
+
+fn is_answered(arc: &ArcStore, checkpoint_id: &str) -> bool {
+    answer_in(arc, checkpoint_id).is_ok_and(|answer| answer.is_some())
 }
 
 /// Whether the question for `checkpoint_id` reached its chat.
@@ -576,13 +594,15 @@ pub(crate) fn descriptor() -> ToolDescriptor {
         "Ask, in this chat, for the yes that a job of yours waits for. They are sent exactly what \
          would run, with a number and how to answer, and only their answer to that counts, so \
          leave the yes or no to it. Say in your own words what it's for. You are told here when a \
-         job waits, with its `request`.",
+         job waits, with its `request`. When they have said yes and you are told that it hasn't run \
+         yet, `still_goes` lets it.",
         json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["request"],
             "properties": {
-                "request": {"type": "string", "description": "The request's id, as you were given it."}
+                "request": {"type": "string", "description": "The request's id, as you were given it."},
+                "still_goes": {"type": "boolean", "description": "true to let what they approved run, when nothing said here since changes whether it should."}
             }
         }),
     )
@@ -596,7 +616,7 @@ pub(crate) fn ask_for_yes(
     host: &Host,
     to: &OutboundRecorder,
     input: &Value,
-    ctx: &ToolContext,
+    (ctx, cancel): (&ToolContext, &CancelToken),
     now: u64,
 ) -> Result<String, String> {
     let id = input["request"].as_str().unwrap_or_default();
@@ -616,6 +636,19 @@ pub(crate) fn ask_for_yes(
     };
     if !cp.stage.is_pending() || cp.expires_at_ms <= now || cancelled(arc, &cp.session_id) {
         return Err("that job no longer waits for it, so there is nothing to ask".into());
+    }
+    if input["still_goes"] == true {
+        let answer = host.ask_answer(id)?;
+        return match answer.filter(|answer| answer.approved) {
+            None => Err("nobody has said yes to it here, so nothing can run yet".into()),
+            Some(_) if cancel.has_steering() => {
+                Err("more was just said here; read it, and then say whether it still goes".into())
+            }
+            Some(_) => {
+                host.still_goes(id)?;
+                Ok("It runs in the job's own session now, exactly as they approved it.".into())
+            }
+        };
     }
     let ask = host.put_question(&cp, &title, &sense, &chat, false)?;
     if ask.unasked {
@@ -661,7 +694,18 @@ fn chat_is_done(
     if !host.is_heard(&key).map_err(|e| e.to_string())? {
         return Ok(false);
     }
-    let (transport, chat) = host.goes_to(&sense, &chat);
+    chat_rests(daemon, arc, host, (&sense, &chat), cp)
+}
+
+/// Whether nothing runs in a chat or is owed there that could still say something about `cp`.
+fn chat_rests(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    host: &Host,
+    (sense, chat): (&str, &str),
+    cp: &ApprovalCheckpoint,
+) -> Result<bool, String> {
+    let (transport, chat) = host.goes_to(sense, chat);
     let session = format!("{transport}:{chat}");
     let now = daemon.clock().now_ms();
     let own = arc.list_session_approvals(&session);
@@ -740,6 +784,22 @@ fn step(
             return Err("its chat has just asked".into());
         }
     }
+    // More was said since they were asked, so the chat's turn says whether it still goes.
+    let held = match &answer {
+        Some(answer) if pending && cp.expires_at_ms > daemon.clock().now_ms() => {
+            answer.held_for(arc, &cp.id)?
+        }
+        _ => None,
+    };
+    if let Some(turn) = held {
+        let ask = host.asked(&cp.id)?.ok_or("its request is gone")?;
+        let over = host.turn_is_over(turn).map_err(|e| e.to_string())?;
+        if over != Some(true)
+            || !chat_rests(daemon, arc, &host, (&ask.sense, &ask.conversation), cp)?
+        {
+            return Ok(());
+        }
+    }
     if daemon.is_session_taken(&cp.session_id) {
         return Err("its session is busy".into());
     }
@@ -748,9 +808,13 @@ fn step(
         return give_up(daemon, arc, &host, &cp.id);
     }
     let lane = scheduler_lane(daemon);
-    // Nobody can answer it any more, so the job hears that now.
-    if unasked {
-        return match retire(arc, &cp.id, ApprovalDisposition::Expired)? {
+    // Nobody can answer it any more, or the chat held it back, so the job hears that now.
+    if unasked || held.is_some() {
+        let how = match held {
+            Some(_) => ApprovalDisposition::Cancelled,
+            None => ApprovalDisposition::Expired,
+        };
+        return match retire(arc, &cp.id, how)? {
             true => go_on(daemon, arc, lanes, &host, &cp.id),
             false => Err("its approval was just used".into()),
         };
@@ -889,6 +953,13 @@ fn go_on(
             )
         }
         Some(answer) if found_dropped(arc, checkpoint_id)? => match answer.approved {
+            true if answer.held_for(arc, checkpoint_id)?.is_some() => format!(
+                "[A person approved {what} as it was put to them, but more was said in their chat \
+                 since, and the chat you work for didn't let it run.]\nIf you were told what \
+                 changed, go on from that, and ask again for what is wanted now. Otherwise finish \
+                 the job without it. {} what is left undone.",
+                tell(arc, job),
+            ),
             true => format!(
                 "[A person approved {what}, but it didn't run: this session had moved on by \
                  then.]\nGo on with the job from there. If it still needs that, ask for it again."
@@ -910,13 +981,10 @@ fn go_on(
                 }
                 (None, false) => "Nobody was asked in time",
             };
-            let tell = match hand_off::of(arc, job) {
-                Some(_) => "End with",
-                None => "Tell the chat you work for",
-            };
             format!(
                 "[{why}, so {what} didn't run.]\nFinish the job without it. Don't ask for it again \
-                 now. {tell} what is left undone."
+                 now. {} what is left undone.",
+                tell(arc, job),
             )
         }
     };
@@ -937,6 +1005,14 @@ fn go_on(
         }
     }
     give_up(daemon, arc, host, checkpoint_id)
+}
+
+/// How `job` says what it leaves undone.
+fn tell(arc: &ArcStore, job: &str) -> &'static str {
+    match hand_off::of(arc, job) {
+        Some(_) => "End with",
+        None => "Tell the chat you work for",
+    }
 }
 
 /// Tells the chat that its job stopped, and leaves the job.

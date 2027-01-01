@@ -197,6 +197,8 @@ enum Brought {
     Says(&'static str),
     Fails,
     Refuses,
+    /// Asks for it, and holds it back once more was said.
+    HoldsBack,
 }
 
 /// The synthetic model, keeping every request it is sent.
@@ -308,6 +310,21 @@ fn answers_brought(
     let text = last.text();
     let ids = text.split("call `ask_for_yes` with `request` \"").skip(1);
     let ids: Vec<_> = ids.filter_map(|rest| rest.split('"').next()).collect();
+    let goes = "call `ask_for_yes` with `still_goes` true and `request` \"";
+    if let Some(rest) = text.split(goes).nth(1) {
+        if matches!(brought, Brought::HoldsBack) {
+            return says("Not at that price.");
+        }
+        let input = json!({"request": rest.split('"').next(), "still_goes": true});
+        return Ok(Some(vec![
+            ModelEvent::Block(Block::tool_use("goes-1", "ask_for_yes", input)),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]));
+    }
+    let brought = match brought {
+        Brought::HoldsBack => Brought::Asks("NO_REPLY"),
+        other => other,
+    };
     match brought {
         Brought::Fails if !ids.is_empty() => Err(ModelError::Invalid("no answer today".into())),
         Brought::Refuses
@@ -3280,6 +3297,81 @@ fn two_jobs_can_each_wait_for_a_yes() {
     assert!(world.ari_says("101").contains("[This approved the request"));
     scheduler.tick();
     assert_eq!(world.waiting(), 0);
+}
+
+/// Once more was said since the request, a yes to it runs only when the chat's turn says that it
+/// still goes, and the job hears when it didn't.
+#[test]
+fn a_yes_after_more_talk_runs_only_if_the_chat_says_it_still_goes() {
+    for (brought, ran) in [
+        (Brought::Asks("NO_REPLY"), true),
+        (Brought::HoldsBack, false),
+    ] {
+        let (world, _, scheduler) = waiting_jobs(&["dinner"]);
+        *world.model.brought.lock().unwrap() = Some(brought);
+        world.ari_says("Only if it's under 80 a head.");
+        let shown = world.ari_says("approve 101");
+        for part in ["more was said here since", "Run `book`", "`still_goes`"] {
+            assert!(shown.contains(part), "{part} in {shown}");
+        }
+        assert!(!shown.contains("has the answer"), "{shown}");
+        scheduler.tick();
+        assert_eq!(world.waiting(), 0);
+        let job = world.job_said("dinner");
+        assert!(job.contains("Done with the table."), "{job}");
+        assert_eq!(!job.contains("didn't let it run"), ran, "{job}");
+        // The one yes is used up either way.
+        world.ari_says("approve 101");
+        for _ in 0..2 {
+            scheduler.tick();
+        }
+        assert_eq!(world.job_said("dinner"), job);
+    }
+}
+
+/// Nothing runs while that turn has still to say, or when it never could, and the chat can't let
+/// through what nobody said yes to.
+#[test]
+fn a_yes_after_more_talk_waits_for_the_turn_that_reads_it() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    let goes = |session: &str| {
+        let store = world.daemon.arc_store().unwrap();
+        let id = store.list_approvals(None).unwrap()[0].id.clone();
+        let call = json!({"request": id, "still_goes": true});
+        let mut req = TurnRequest::new(session, &format!("/tool ask_for_yes {call}"));
+        req.inbound_key = Some(world.next_key("goes"));
+        req.trust = Trust::Family;
+        let ran = world.daemon.run_turn_arc(&req, Arc::new(SyntheticModel));
+        ran.unwrap().text
+    };
+    assert!(goes(CHAT).contains("nobody has said yes"), "before a yes");
+    world.ari_says("Hold on.");
+    *world.model.brought.lock().unwrap() = Some(Brought::HoldsBack);
+    world.ari_says("approve 101");
+    world.in_store(
+        "UPDATE turn_attempts SET status = 'pending' WHERE inbound_key = \
+         (SELECT idempotency_key FROM inbound_journal ORDER BY seq DESC LIMIT 1)",
+    );
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1, "its turn hasn't said");
+    assert!(goes("imessage:sam").contains("no job waits"), "elsewhere");
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    let job = world.job_said("dinner");
+    assert!(job.contains("came too late to use"), "{job}");
+}
+
+/// A try that failed before the answer came holds nothing back once it has.
+#[test]
+fn a_yes_is_used_at_once_after_a_try_that_failed_before_it() {
+    let (world, _, scheduler) = waiting_jobs(&["dinner"]);
+    world.request_is("unknown", "");
+    scheduler.tick();
+    world.ari_says("approve 101");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    assert!(world.job_said("dinner").contains("Done with the table."));
 }
 
 #[test]
