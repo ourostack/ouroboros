@@ -18,9 +18,6 @@ pub mod local_time;
 pub mod mcp_bridge;
 pub mod models;
 pub mod nerves;
-#[cfg(all(test, unix))]
-#[path = "../../../test-support/patience.rs"]
-mod patience;
 pub mod process_files;
 pub mod proprioception;
 pub mod providers;
@@ -41,6 +38,8 @@ mod waiting;
 #[cfg(test)]
 mod chat_attempt_tests;
 
+#[cfg(all(test, unix))]
+use control_api::patience;
 use hands::{chat_history, outbound_record};
 use heart::hand_off::InTurn;
 use heart::monitors::OwnJobs;
