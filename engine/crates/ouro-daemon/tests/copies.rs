@@ -501,7 +501,7 @@ impl World {
             }),
             Arc::new(NullSink),
         );
-        assert!(sense.wait_connected(Duration::from_secs(30)));
+        assert!(sense.wait_connected(crate::patience::PATIENCE));
         sense
     }
 
@@ -650,7 +650,7 @@ impl World {
     fn pass_for_chats(&self, ms: u64, up: &[&Copy]) {
         self.pass_for_chats_while_busy(ms, up);
         for copy in up {
-            assert!(copy.host.wait_idle(Duration::from_secs(30)));
+            assert!(copy.host.wait_idle(crate::patience::PATIENCE));
         }
     }
 
@@ -1476,7 +1476,7 @@ fn copies_started_together_run_each_habit_and_task_once() {
 }
 
 fn wait_for_model_calls(copy: &Copy, count: usize) {
-    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let until = std::time::Instant::now() + crate::patience::PATIENCE;
     while copy.model.asked.lock().unwrap().len() < count {
         assert!(
             std::time::Instant::now() < until,
@@ -2299,11 +2299,7 @@ fn first_in_line_is_full() -> (World, [Copy; 2], Chatting, Arc<AtomicBool>) {
     w.pass(3 * MINUTE, &[&a, &b]);
     let hangs = w.hang_next();
     assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while a.asked("question one") == 0 {
-        assert!(std::time::Instant::now() < until, "the turn never began");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    crate::patience::until("the turn began", || a.asked("question one") > 0);
     (w, [a, b], teams, hangs)
 }
 
@@ -2963,7 +2959,7 @@ impl FictionalCondition {
                         let (r, s, next) = (r.clone(), s.clone(), next.clone());
                         requests.push(std::thread::spawn(move || {
                         socket
-                            .set_read_timeout(Some(Duration::from_secs(30)))
+                            .set_read_timeout(Some(crate::patience::PATIENCE))
                             .unwrap();
                         let mut request = Vec::new();
                         let mut chunk = [0; 4096];
@@ -3060,7 +3056,7 @@ fn until_printed(copies: &[&Copy], id: &str, line: &str) {
             })
         })
     };
-    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let until = std::time::Instant::now() + crate::patience::PATIENCE;
     while !copies.iter().any(printed) {
         assert!(std::time::Instant::now() < until, "it never printed {line}");
         std::thread::sleep(Duration::from_millis(20));
@@ -3579,7 +3575,7 @@ fn a_copy_on_its_own_answers_at_once_and_knows_the_others_by_their_notes() {
     w.pass(3 * MINUTE, &[&a]);
     assert!(a.copies.alone());
     a.hear(w.message("one"));
-    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    assert!(a.host.wait_idle(crate::patience::PATIENCE));
     assert_eq!((a.asked("question one"), a.sent()), (1, 1));
 
     // Without its remote it still answers.
@@ -3735,7 +3731,7 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
     let (a, b) = (w.start("mini"), w.start("studio"));
     // Real beats this time, for the last note.
     let (beat_a, beat_b) = (a.copies.start(), b.copies.start());
-    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let until = std::time::Instant::now() + crate::patience::PATIENCE;
     while a.copies.alone() || w.report("mini").as_array().is_none_or(Vec::is_empty) {
         assert!(std::time::Instant::now() < until);
         a.copies.beat();
@@ -3807,11 +3803,7 @@ fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {
     let config = ["config", "remote.origin.uploadpack", &slow];
     git(&w.root("studio"), &config);
     let beating = b.copies.start();
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while !reading.exists() {
-        assert!(std::time::Instant::now() < until, "it never read");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    crate::patience::until("it read", || reading.exists());
     drop(beating);
     a.copies.beat();
     let said = w.report("mini");
@@ -4809,7 +4801,7 @@ mod machine_loss {
             let (w, first, teams, hangs) = copied_with_teams_up(sent);
             if sent {
                 hangs.store(false, SeqCst);
-                assert!(first.host.wait_idle(Duration::from_secs(30)));
+                assert!(first.host.wait_idle(crate::patience::PATIENCE));
                 assert_eq!(sent_by(&teams), 1);
                 // The backup predates the attempt. Its only evidence is the
                 // original machine's last note, as in normal message recovery.
@@ -4993,8 +4985,7 @@ enum AnswerAt {
     A2aPeer,
 }
 
-// 30 s: #4057 worker, 2026-12-27, reuse the copies' idle watchdog for a missing answer.
-const ANSWER_WAIT: Duration = Duration::from_secs(30);
+const ANSWER_WAIT: Duration = crate::patience::PATIENCE;
 type HeldAnswer = (AnswerAt, mpsc::Sender<()>);
 type Overlap = mpsc::Sender<HeldAnswer>;
 
@@ -5369,7 +5360,7 @@ impl World {
                 Arc::new(NullSink),
             );
             let a2a = started.unwrap();
-            assert!(a2a.client().wait_connected(Duration::from_secs(30)));
+            assert!(a2a.client().wait_connected(crate::patience::PATIENCE));
             let side = Side {
                 hub,
                 teams,
@@ -5409,7 +5400,7 @@ impl World {
             handler,
             Arc::new(NullSink),
         );
-        assert!(sense.wait_connected(Duration::from_secs(30)));
+        assert!(sense.wait_connected(crate::patience::PATIENCE));
         sense
     }
 }
@@ -5667,7 +5658,7 @@ fn what_an_agent_keeps_off_its_board_is_not_in_the_message_its_peer_opens() {
     let answer = |text: &str| {
         let board = json!({"cards": [], "serves": [serves]});
         reach.a2a_to(&a, &reach.peer_message_with(text, Some(board)));
-        assert!(a.host.wait_idle(Duration::from_secs(30)));
+        assert!(a.host.wait_idle(crate::patience::PATIENCE));
         let opened = reach.peer.opened.lock().unwrap();
         assert!(opened.last().unwrap().to_string().contains(text));
         opened.last().unwrap().clone()
@@ -5738,7 +5729,7 @@ fn teams_emoji_are_native_only_on_the_wire() {
     let mut message = reach.teams_message("emoji");
     message.text = Some("Lantern 🙂".into());
     reach.teams_to(&a, &message, w.clock.now_ms());
-    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    assert!(a.host.wait_idle(crate::patience::PATIENCE));
     let chat = reach.teams();
     assert_eq!(chat.len(), 1);
     assert!(chat[0].text.contains("alt=\"🙂\""), "{chat:?}");
@@ -5865,7 +5856,7 @@ fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both_whatever_
         );
         let teams = reach.teams_to(&a, &message, w.clock.now_ms());
         let a2a = reach.a2a_to(&a, &sealed);
-        assert!(a.host.wait_idle(Duration::from_secs(30)), "{notes:?}");
+        assert!(a.host.wait_idle(crate::patience::PATIENCE), "{notes:?}");
         assert_eq!(by(&reach.teams()), ["mini"], "{notes:?}");
         assert_eq!(by(&reach.peer().0), ["mini"], "{notes:?}");
         match notes {
@@ -5887,7 +5878,7 @@ fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both_whatever_
         }
         assert_eq!(reach.teams_to(&b, &message, w.clock.now_ms()), teams);
         assert_eq!(reach.a2a_to(&b, &sealed), a2a);
-        assert!(b.host.wait_idle(Duration::from_secs(30)), "{notes:?}");
+        assert!(b.host.wait_idle(crate::patience::PATIENCE), "{notes:?}");
         let (chat, (took, refused)) = (reach.teams(), reach.peer());
         assert_eq!(by(&chat), ["mini", "studio"], "{notes:?}");
         assert_eq!(by(&took), ["mini", "studio"], "{notes:?}");
@@ -5909,17 +5900,13 @@ fn a_teams_message_whose_copy_is_stuck_is_answered_by_that_copy_alone() {
     let now = w.clock.now_ms();
     reach.teams_to(&a, &reach.teams_message("one"), now);
     // Time stands still until the turn has started.
-    let give_up = std::time::Instant::now() + Duration::from_secs(30);
-    while a.asked("question one") == 0 {
-        assert!(std::time::Instant::now() < give_up, "it never asked");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    crate::patience::until("it asked", || a.asked("question one") > 0);
     // Twice as long as a copy waits on work it knows another copy is stuck on.
     w.pass_for_chats_while_busy(6 * MINUTE, &[&a, &b]);
     assert_eq!((a.asked("question one"), b.asked("question one")), (1, 0));
     assert_eq!(by(&reach.teams()), [""; 0]);
     hangs.store(false, SeqCst);
-    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    assert!(a.host.wait_idle(crate::patience::PATIENCE));
     let chat = reach.teams();
     assert_eq!(by(&chat), ["mini"]);
     assert!(chat[0].at_ms >= now + 6 * MINUTE, "{chat:?}");
@@ -5974,7 +5961,7 @@ fn until_teams_is_gone(copy: &Copy) {
 }
 
 fn until_gone(copy: &Copy, sense: &str) {
-    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let until = std::time::Instant::now() + crate::patience::PATIENCE;
     while copy.host.is_connected(sense) {
         assert!(std::time::Instant::now() < until, "{sense} never went away");
         std::thread::sleep(Duration::from_millis(20));
@@ -5988,11 +5975,7 @@ fn copied_with_teams_up(unconfirmed: bool) -> (World, Copy, Chatting, Arc<Atomic
     w.pass(MINUTE, &[&first]);
     let hangs = w.hang_next();
     assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while first.asked("question one") == 0 {
-        assert!(std::time::Instant::now() < until, "the turn never began");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    crate::patience::until("the turn began", || first.asked("question one") > 0);
     w.copy_database();
     (w, first, teams, hangs)
 }
@@ -6156,7 +6139,7 @@ mod reconnect {
     use ouro_sense_host::host::Say;
 
     fn wait_for(what: &str, ready: impl Fn() -> bool) {
-        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let until = std::time::Instant::now() + crate::patience::PATIENCE;
         while !ready() {
             assert!(std::time::Instant::now() < until, "{what}");
             std::thread::sleep(Duration::from_millis(20));
@@ -6181,7 +6164,7 @@ mod reconnect {
             wait_for("held text did not settle", || {
                 turn().status == ouro_arc::TurnStatus::Completed
             });
-            assert!(copy.host.wait_idle(Duration::from_secs(30)));
+            assert!(copy.host.wait_idle(crate::patience::PATIENCE));
             turn().attempts
         });
         assert_eq!(w.chat.lock().unwrap().len(), 1);
@@ -6228,12 +6211,12 @@ mod reconnect {
         w.clock.advance(SECOND);
         let _mini = mini.copies.start();
         until_answered(&[&mini]);
-        assert!(mini.host.wait_idle(Duration::from_secs(30)));
+        assert!(mini.host.wait_idle(crate::patience::PATIENCE));
         w.clock.advance(SECOND);
         mini.copies.beat();
         studio.sense = w.phone(studio.machine, &studio.host, &studio.sent);
         studio.hear(message);
-        assert!(studio.host.wait_idle(Duration::from_secs(30)));
+        assert!(studio.host.wait_idle(crate::patience::PATIENCE));
         drop(release);
         answered_once(&w, &mini, &studio);
     }
@@ -6255,13 +6238,13 @@ mod reconnect {
         let (_studio, release) = hold_git(&w, &studio, "remote.origin.receivepack", "false");
         studio.sense = w.phone(studio.machine, &studio.host, &studio.sent);
         studio.hear(w.message("one"));
-        assert!(studio.host.wait_idle(Duration::from_secs(30)));
+        assert!(studio.host.wait_idle(crate::patience::PATIENCE));
         assert_eq!(studio.sent(), 0, "the absence push is still in flight");
         drop(release);
         w.clock.advance(MINUTE + SECOND);
         studio.copies.beat();
         until_answered(&[&studio]);
-        assert!(studio.host.wait_idle(Duration::from_secs(30)));
+        assert!(studio.host.wait_idle(crate::patience::PATIENCE));
         assert_eq!((studio.sent(), studio.asked("question one")), (1, 1));
     }
 
@@ -6306,7 +6289,7 @@ mod reconnect {
         }
         let _studio = studio.copies.start();
         until_answered(&[&studio]);
-        assert!(studio.host.wait_idle(Duration::from_secs(30)));
+        assert!(studio.host.wait_idle(crate::patience::PATIENCE));
         w.clock.advance(SECOND);
         studio.copies.beat();
         w.clock.advance((60 - takeover) * SECOND);
@@ -6361,7 +6344,7 @@ mod reconnect {
             studio.asked("question one") == 1
         });
         until_answered(&[&studio]);
-        assert!(studio.host.wait_idle(Duration::from_secs(30)));
+        assert!(studio.host.wait_idle(crate::patience::PATIENCE));
         w.clock.advance(SECOND);
         assert!(!mini.copies.done(&key));
         assert_eq!(judge(&mini), Say::Wait);
@@ -6375,7 +6358,7 @@ mod reconnect {
         assert_eq!(judge(&mini), Say::Done);
         mini.hear(next);
         until_answered(&[&mini]);
-        assert!(mini.host.wait_idle(Duration::from_secs(30)));
+        assert!(mini.host.wait_idle(crate::patience::PATIENCE));
         w.clock.advance(SECOND);
         mini.copies.beat();
         studio.copies.beat();
@@ -6417,7 +6400,7 @@ mod reconnect {
         studio.copies.beat();
         mini.copies.beat();
         until_answered(&[&mini]);
-        assert!(mini.host.wait_idle(Duration::from_secs(30)));
+        assert!(mini.host.wait_idle(crate::patience::PATIENCE));
         assert_eq!(
             studio.store.turn_attempt(&key).unwrap().unwrap().attempts,
             0
@@ -6444,7 +6427,7 @@ mod reconnect {
             assert_eq!(studio.copies.say(&key, &chat, "imessage", None), Say::Wait);
             studio.copies.beat();
             until_answered(&[&studio]);
-            assert!(studio.host.wait_idle(Duration::from_secs(30)));
+            assert!(studio.host.wait_idle(crate::patience::PATIENCE));
             assert_eq!((studio.sent(), studio.asked("question one")), (1, 1));
         }
     }
@@ -6458,7 +6441,7 @@ fn sent_by(teams: &Chatting) -> usize {
 fn a_second_copy_leaves_a_cut_off_chat_turn_to_its_machine_while_its_sense_restarts() {
     let (w, first, hangs) = copied_while_answering();
     hangs.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert!(first.host.wait_idle(crate::patience::PATIENCE));
     let second = w.start("studio");
     let there = w.teams_on(&second);
     w.pass_for_chats_while_busy(MINUTE, &[&first, &second]);
@@ -6559,7 +6542,7 @@ fn line_whose_machine_sleeps(quiet: u64, away: u64) -> (usize, usize) {
     assert_eq!(lines(&there), 1, "the other machine took it over");
     // Its turn ends before it has heard of the other machine.
     hangs.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert!(first.host.wait_idle(crate::patience::PATIENCE));
     assert_eq!(lines(&teams), 0);
     w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
     (lines(&teams), lines(&there))
@@ -6582,7 +6565,7 @@ fn a_handed_line_waits_a_little_and_goes_out_once_when_its_machine_wakes_offline
     move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
     w.clock.advance(8 * MINUTE);
     hangs.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert!(first.host.wait_idle(crate::patience::PATIENCE));
     assert_eq!(lines(&teams), 0);
     w.pass_for_chats_while_busy(3 * MINUTE, &[&first]);
     assert_eq!(lines(&teams), 1);
@@ -6595,11 +6578,7 @@ fn a_reminder_the_other_machine_sent_by_imessage_counts_as_delivered() {
     w.pass(3 * MINUTE, &[&first]);
     let _hangs = w.hang_next();
     first.hear(w.message("one"));
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while first.asked("question one") == 0 {
-        assert!(std::time::Instant::now() < until, "the turn never began");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    crate::patience::until("the turn began", || first.asked("question one") > 0);
     hand_a_line_in(&first, "imessage", "iMessage;-;+15550199");
     w.copy_database();
     drop(first);
@@ -6647,14 +6626,10 @@ fn a_line_handed_over_just_after_a_restart_goes_out_at_once() {
     first.copies.beat();
     let hangs = w.hang_next();
     assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while first.asked("question one") == 0 {
-        assert!(std::time::Instant::now() < until, "the turn never began");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    crate::patience::until("the turn began", || first.asked("question one") > 0);
     hand_a_line(&first);
     hangs.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert!(first.host.wait_idle(crate::patience::PATIENCE));
     assert_eq!(lines(&teams), 1);
 }
 
@@ -6676,7 +6651,7 @@ fn an_old_handed_line_no_other_machine_sent_goes_out_once_its_own_is_back() {
 fn an_answer_the_old_machine_could_not_send_after_a_move_is_given_by_the_new_one() {
     let (w, first, hangs) = copied_while_answering();
     hangs.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert!(first.host.wait_idle(crate::patience::PATIENCE));
     let second = w.start("studio");
     let there = w.teams_on(&second);
     w.pass_for_chats_while_busy(8 * MINUTE, &[&first, &second]);
@@ -6692,7 +6667,7 @@ fn an_answer_the_old_machine_could_not_send_after_a_move_is_given_by_the_new_one
 fn an_answer_that_may_have_arrived_before_a_move_is_not_given_again() {
     let (w, first, teams, hangs) = copied_with_teams_up(true);
     hangs.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert!(first.host.wait_idle(crate::patience::PATIENCE));
     let arrived = Arc::clone(&teams.sent);
     teams.sense.shutdown();
     until_teams_is_gone(&first);
@@ -6812,11 +6787,7 @@ fn a_handed_reminder_on_another_copy_waits_past_takeover_and_settles_once() {
     w.pass(5 * MINUTE, &up);
     let hangs = w.hang_next();
     assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while first.asked("question one") == 0 {
-        assert!(std::time::Instant::now() < until, "chat did not start");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    crate::patience::until("the chat started", || first.asked("question one") > 0);
     let input = json!({"sense":"teams","conversation_id":"a:chat","text":"Time to stretch."});
     *w.tool.lock().unwrap() = Some(("send_message", input));
     second.remind_in(Some(("teams", "a:chat")), "stretch", w.clock.now_ms());
@@ -6855,7 +6826,7 @@ fn a_handed_reminder_on_another_copy_waits_past_takeover_and_settles_once() {
     hangs.store(false, SeqCst);
     assert_eq!(pending.outcome, "handed");
     assert_eq!(total(&up, "remember stretch"), 1);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert!(first.host.wait_idle(crate::patience::PATIENCE));
     w.pass(3 * MINUTE, &up);
     let receipts = second.store.list_habit_receipts(Some("stretch")).unwrap();
     assert_eq!(receipts.len(), 1);
@@ -7317,11 +7288,7 @@ fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
     let up = [&first, &second];
     let hangs = w.hang_next();
     assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while first.asked("question one") == 0 {
-        assert!(std::time::Instant::now() < until, "the turn never began");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    crate::patience::until("the turn began", || first.asked("question one") > 0);
     let hook = refusing(&w, "answers");
     let send = sending_to(&second, "a:chat", "ready", "call-1");
     let journal = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini"))).unwrap();
@@ -7368,11 +7335,7 @@ fn a_message_handed_to_a_running_turn_here_goes_through_no_other_copy() {
     let up = [&first, &second];
     let hangs = w.hang_next();
     assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while first.asked("question one") == 0 {
-        assert!(std::time::Instant::now() < until, "the turn never began");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    crate::patience::until("the turn began", || first.asked("question one") > 0);
     let input = json!({"sense": "teams", "conversation_id": "a:chat", "text": "ready"});
     let call = || {
         *w.tool.lock().unwrap() = Some(("send_message", input.clone()));
@@ -7469,7 +7432,7 @@ fn a_receipt_for_one_chat_never_confirms_another_on_either_copy() {
 
 /// Windows moves no folder while a file in it is open, and the copies' git may have one open.
 fn move_dir(from: &std::path::Path, to: &std::path::Path) {
-    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let until = std::time::Instant::now() + crate::patience::PATIENCE;
     while let Err(e) = std::fs::rename(from, to) {
         assert!(std::time::Instant::now() < until, "{e}");
         std::thread::sleep(Duration::from_millis(50));
@@ -7693,11 +7656,7 @@ fn a_message_no_copy_can_send_is_said_to_be_unsent_and_why() {
 /// Waits, with no time passing for the copies, until one of `copies` has answered: the first in
 /// line answers at once.
 fn until_answered(copies: &[&Copy]) {
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while copies.iter().all(|c| c.sent() == 0) {
-        assert!(std::time::Instant::now() < until, "nobody answered");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    crate::patience::until("somebody answered", || copies.iter().any(|c| c.sent() > 0));
 }
 
 /// Without the git remote the copies can't tell each other what they did. The first in line
@@ -7740,7 +7699,7 @@ fn an_answer_sent_just_before_its_copy_stops_is_given_again_by_the_other_copy() 
     // No time passes, so no note goes out.
     until_answered(&[&a, &b]);
     let (first, second) = if a.sent() == 1 { (a, b) } else { (b, a) };
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert!(first.host.wait_idle(crate::patience::PATIENCE));
     let (stopped, answered) = (w.clock.now_ms(), first.sent());
     drop(first);
     w.pass_for_chats(5 * MINUTE, &[&second]);
@@ -7927,11 +7886,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
             let job = tool_on(&first, "job_status", json!({"job_id": made["job_id"]})).unwrap();
             job["log_tail"].as_str().unwrap().contains("READY")
         };
-        let until = std::time::Instant::now() + Duration::from_secs(30);
-        while !printed() {
-            assert!(std::time::Instant::now() < until, "it never printed");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        crate::patience::until("it printed", printed);
         made["watch_id"].as_str().unwrap().to_string()
     };
     let unsent = lines("echo READY copied; sleep 605");
@@ -8661,11 +8616,7 @@ fn files_go_nowhere_when_messaging_is_paused_while_they_go_up() {
     );
     std::fs::write(refusing(&w, "files"), script).unwrap();
     let send = sending_files(&w, &second);
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while !began.exists() {
-        assert!(std::time::Instant::now() < until, "the files never went up");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    crate::patience::until("the files went up", || began.exists());
     let now = w.clock.now_ms();
     second.store.set_flag("paused", true, now).unwrap();
     std::fs::write(&go, "").unwrap();
@@ -9459,7 +9410,7 @@ mod reading {
         };
         assert!(teams.sense.send_inbound(&next).unwrap().accepted);
         w.pass(MINUTE, &up);
-        assert!(first.host.wait_idle(Duration::from_secs(30)));
+        assert!(first.host.wait_idle(crate::patience::PATIENCE));
         assert_eq!(kind(&up), "steer_delivered");
         // Its machine goes to sleep: the note isn't left here, where no turn would read it.
         w.pass(5 * MINUTE, &[&second]);
@@ -9684,9 +9635,9 @@ mod only_one_has {
         let comes = |id: &str| {
             let mut text = w.message(id);
             text.transport_meta = json!({"message_id": id, "is_group": false});
-            assert!(home.sense.wait_connected(Duration::from_secs(30)));
+            assert!(home.sense.wait_connected(crate::patience::PATIENCE));
             let ack = home.sense.send_inbound(&text).unwrap();
-            assert!(home.host.wait_idle(Duration::from_secs(30)));
+            assert!(home.host.wait_idle(crate::patience::PATIENCE));
             ack
         };
         let up = [&home, &other];
@@ -9732,9 +9683,9 @@ mod only_one_has {
                     .collect::<Vec<_>>()
             );
         }
-        assert!(home.host.wait_idle(Duration::from_secs(30)));
+        assert!(home.host.wait_idle(crate::patience::PATIENCE));
         // Nothing of it stays on the way, nor of asking the other machine who the sender is.
-        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let until = std::time::Instant::now() + crate::patience::PATIENCE;
         while !left_of_calls(&w).is_empty() {
             assert!(std::time::Instant::now() < until, "{}", left_of_calls(&w));
             home.copies.make_calls();

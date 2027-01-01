@@ -25,7 +25,10 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const WAIT: Duration = Duration::from_secs(20);
+const WAIT: Duration = crate::patience::PATIENCE;
+/// How soon a call that is stopped, spoken to or cut off must be over. Far less than the 55 s after
+/// which `voice_call` comes back by itself (`VOICE_CALL_WAIT`), or that would pass for it.
+const AT_ONCE: Duration = Duration::from_secs(30);
 
 fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
@@ -885,22 +888,25 @@ fn a_lost_connection_is_not_waited_on() {
             "said": ["You: Hi!"], "seconds": 9, "ended_by": "them"})]);
         let (done, held) = channel();
         *w.phone.held.lock().unwrap() = Some((during, held));
-        let began = std::time::Instant::now();
         std::thread::scope(|scope| {
             let call = scope.spawn(|| {
                 let place = json!({"to": "+15550142", "opening": "Hi!"});
                 w.call(Trust::Family, place)
             });
-            let until = began + WAIT;
-            while w.phone.held.lock().unwrap().is_some() && std::time::Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            crate::patience::until("the phone was asked", || {
+                w.phone.held.lock().unwrap().is_none()
+            });
             let hang = w.phone.hang.lock().unwrap().clone();
+            let began = std::time::Instant::now();
             hang.unwrap()();
             let (error, text) = call.join().unwrap();
             assert!(!error && text.contains("You: Hi!"), "{text}");
+            assert!(
+                began.elapsed() < AT_ONCE,
+                "{during:?}: {:?}",
+                began.elapsed()
+            );
         });
-        assert!(began.elapsed() < WAIT, "{during:?}: {:?}", began.elapsed());
         drop(done);
         assert_eq!(w.asked().len(), 1, "it rang once");
     }
@@ -941,7 +947,7 @@ fn a_stopped_turn_leaves_the_call_going() {
         );
         let began = std::time::Instant::now();
         let _ = turn.join().unwrap();
-        assert!(began.elapsed() < WAIT);
+        assert!(began.elapsed() < AT_ONCE);
     });
 }
 
@@ -965,7 +971,7 @@ fn a_message_during_a_call_is_read_and_the_call_goes_on() {
         }
         let began = std::time::Instant::now();
         cancel.steer("Are you there?");
-        while !turn.is_finished() && began.elapsed() < WAIT {
+        while !turn.is_finished() && began.elapsed() < AT_ONCE {
             std::thread::sleep(Duration::from_millis(20));
         }
         let read = turn.is_finished();
@@ -1009,7 +1015,7 @@ fn a_message_waiting_as_a_call_is_picked_up_again_does_not_lose_it() {
     w.daemon
         .run_turn_unjournaled_arc(&req, model, cancel.clone())
         .unwrap();
-    assert!(began.elapsed() < WAIT, "{:?}", began.elapsed());
+    assert!(began.elapsed() < AT_ONCE, "{:?}", began.elapsed());
     let (error, text) = w.last_result();
     assert!(!error, "{text}");
     let on: Value = serde_json::from_str(&text).unwrap();
