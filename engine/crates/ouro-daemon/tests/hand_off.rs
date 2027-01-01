@@ -271,6 +271,7 @@ fn imported_results_reach_only_their_own_chats_without_another_work_turn() {
         ("one", "pat", "blue", "The tram costs two euros."),
         ("two", "lee", "red", "The boat costs five euros."),
         ("three", "pat", "blue", "The train costs ten euros."),
+        ("four", "pat", "blue", "The tram costs two euros."),
         ("missing", "lee", "red", "No source for this one."),
         ("mismatch", "lee", "red", "Wrong person."),
         ("away", "pat", "blue", "Another machine owns this."),
@@ -352,21 +353,28 @@ fn imported_results_reach_only_their_own_chats_without_another_work_turn() {
         .unwrap();
     w.run_on();
     let sent = w.teams.as_ref().unwrap().sent();
-    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(sent.len(), 5, "{sent:?}");
     assert_eq!(sent[0].idempotency_key, "prior-send");
-    for (chat, result) in [("blue", "tram"), ("red", "boat"), ("blue", "train")] {
-        let mut reports = sent.iter().filter(|p| p.text.contains(result));
-        let report = reports.next().unwrap();
-        assert_eq!(report.conversation_id, chat);
-        assert!(!report.text.contains("private notes"));
-        assert!(reports.next().is_none());
-        let receipt = arc
-            .get_side_effect(&report.idempotency_key)
-            .unwrap()
-            .unwrap();
-        assert_eq!(receipt.status, ouro_arc::SideEffectStatus::Receipt);
-        assert!(!receipt.supports_idempotency, "a crash must not retry it");
-        assert_eq!(receipt.receipt.unwrap()["delivered_at"] == 0, chat == "red");
+    let keys: std::collections::HashSet<_> = sent.iter().map(|p| &p.idempotency_key).collect();
+    assert_eq!(keys.len(), sent.len());
+    for (chat, result, count) in [
+        ("blue", "tram", 2),
+        ("red", "boat", 1),
+        ("blue", "train", 1),
+    ] {
+        let reports: Vec<_> = sent.iter().filter(|p| p.text.contains(result)).collect();
+        assert_eq!(reports.len(), count);
+        for report in reports {
+            assert_eq!(report.conversation_id, chat);
+            assert!(!report.text.contains("private notes"));
+            let receipt = arc
+                .get_side_effect(&report.idempotency_key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.status, ouro_arc::SideEffectStatus::Receipt);
+            assert!(!receipt.supports_idempotency, "a crash must not retry it");
+            assert_eq!(receipt.receipt.unwrap()["delivered_at"] == 0, chat == "red");
+        }
     }
     assert!(w.model.requests().is_empty());
     assert!(arc.list_scheduled_tasks().unwrap().is_empty());
@@ -382,6 +390,52 @@ fn imported_results_reach_only_their_own_chats_without_another_work_turn() {
     w.run_on();
     assert!(w.teams.as_ref().unwrap().sent().is_empty());
     assert!(w.model.requests().is_empty());
+}
+
+#[test]
+fn imported_results_do_not_take_a_copied_databases_word_for_the_current_machine() {
+    let w = world(model(|_, _| panic!("completed work was restarted")));
+    let arc = w.arc();
+    let card = w.root.join("desk/trips/fares");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+    std::fs::create_dir_all(w.root.join("friends")).unwrap();
+    std::fs::write(
+        w.root.join("friends/pat.json"),
+        json!({
+            "id":"pat","name":"Pat","trustLevel":"family","admissionState":"active",
+            "externalIds":[{"provider":"aad","externalId":"aad-pat"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    w.heard(
+        "teams",
+        "teams",
+        json!({
+            "conversation_id":"blue","sender_external_id":"aad-pat",
+            "transport_meta":{"is_group":false},
+            "content_blocks":[{"kind":"text","text":"Check fares."}]
+        }),
+    );
+    // A database brought from another machine can still remember its old home.
+    arc.set_machine("previous-machine").unwrap();
+    let source = ouro_arc::Source {
+        place: ouro_arc::Place::Chat("teams:blue".into()),
+        said_by: Some("pat".into()),
+        at_ms: Some(w.clock.now_ms()),
+        machine: arc.machine(),
+        ..Default::default()
+    };
+    let body = json!({
+        "status":"kept","told":false,"words":"Check fares.","keptBy":"trips/fares",
+        "origin":{"friendId":"pat"},"resolution":"Two euros.",
+        "createdAt":"2026-12-27T17:00:10Z","closedAt":"2026-12-27T17:00:15Z"
+    });
+    arc.transaction(|tx| tx.put_record_from(KIND_OBLIGATIONS, "old-home", &body, &source))
+        .unwrap();
+    w.run_on();
+    assert!(w.teams.as_ref().unwrap().sent().is_empty());
 }
 
 #[test]
