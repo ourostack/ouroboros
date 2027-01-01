@@ -127,6 +127,7 @@ struct Running {
     id: String,
     /// The bundle's database and the chat's session.
     chat: (PathBuf, String),
+    to: Value,
     /// What it may show, so only a turn with the same trust joins it.
     trust: Trust,
     began_ms: u64,
@@ -142,10 +143,11 @@ impl Running {
     /// Whether this is what `call` asks for. One whose turn was stopped may take a while to end, and
     /// finds nothing.
     /// The same change asked for once more, after this one is over, is a second change.
-    fn is_for(&self, chat: &(PathBuf, String), trust: Trust, call: &ToolCall) -> bool {
+    fn is_for(&self, chat: &(PathBuf, String), to: &Value, trust: Trust, call: &ToolCall) -> bool {
         !self.cancel.is_cancelled()
             && !(self.changes && locked(&self.slot).out.is_some())
             && self.chat == *chat
+            && self.to == *to
             && self.trust == trust
             && self.call.0 == call.name
             && self.call.1 == call.input
@@ -262,7 +264,7 @@ impl Looks {
         let chat = turn_key(&self.after.store, &self.after.chat.session);
         locked(&RUNNING)
             .iter()
-            .any(|r| r.is_for(&chat, ctx.trust, call))
+            .any(|r| r.is_for(&chat, &self.after.chat.to, ctx.trust, call))
     }
 
     /// The look under way that `call` asks for, or else starts it in a thread of its own, cleared as
@@ -279,6 +281,7 @@ impl Looks {
         let running = Arc::new(Running {
             id: format!("look-{began_ms}-{}", random_hex(&OsRng, 4)),
             chat: turn_key(&after.store, &after.chat.session),
+            to: after.chat.to.clone(),
             trust: ctx.trust,
             began_ms,
             began: Instant::now(),
@@ -295,7 +298,10 @@ impl Looks {
             // Found and added under one lock, so the same call made twice at once is one look.
             let mut under_way = locked(&RUNNING);
             let (chat, trust) = (&running.chat, running.trust);
-            if let Some(joined) = under_way.iter().find(|r| r.is_for(chat, trust, call)) {
+            if let Some(joined) = under_way
+                .iter()
+                .find(|r| r.is_for(chat, &running.to, trust, call))
+            {
                 return Some(Arc::clone(joined));
             }
             under_way.push(Arc::clone(&running));
@@ -637,9 +643,16 @@ fn all(arc: &ArcStore) -> ouro_arc::Result<Vec<Record<Look>>> {
 }
 
 /// What the chat's looks have found that `history` doesn't show yet, for its running turn.
-pub(super) fn news(arc: &ArcStore, chat: &str, trust: Trust, history: &[Message]) -> Vec<String> {
+pub(super) fn news(
+    arc: &ArcStore,
+    chat: &str,
+    to: Option<&Value>,
+    trust: Trust,
+    history: &[Message],
+) -> Vec<String> {
     let looks = all(arc).unwrap_or_default().into_iter();
-    let looks = looks.filter(|l| l.body.chat == chat && l.body.trust <= trust);
+    let looks =
+        looks.filter(|l| l.body.chat == chat && Some(&l.body.to) == to && l.body.trust <= trust);
     let told = looks.filter_map(|l| {
         let head = Look::head(&l.id);
         let news = format!("{head}\n{}", l.body.body()?);
@@ -649,9 +662,15 @@ pub(super) fn news(arc: &ArcStore, chat: &str, trust: Trust, history: &[Message]
 }
 
 /// A turn finished in `chat`: forgets what its model answered after, and lets the rest be told.
-pub(super) fn settle(arc: &ArcStore, chat: &str, trust: Trust, history: &[Message]) {
+pub(super) fn settle(
+    arc: &ArcStore,
+    chat: &str,
+    to: Option<&Value>,
+    trust: Trust,
+    history: &[Message],
+) {
     for look in all(arc).unwrap_or_default() {
-        if look.body.chat != chat || look.body.trust > trust {
+        if look.body.chat != chat || Some(&look.body.to) != to || look.body.trust > trust {
             continue;
         }
         if answered(history, &Look::head(&look.id)) == Some(true) {
@@ -662,7 +681,7 @@ pub(super) fn settle(arc: &ArcStore, chat: &str, trust: Trust, history: &[Messag
     }
 }
 
-/// Makes the reminders that tell chats what their looks found, all of a chat's in one, unless a
+/// Makes the reminders that tell chats what their looks found, one per reply address, unless a
 /// turn runs there: that turn is told as it goes on.
 ///
 /// `is_taken` says whether a turn has a session, also while it only gets ready.
@@ -701,17 +720,17 @@ pub(super) fn scan(
         find(arc, &look.id, lost, now_ms)?;
     }
     let looks = all(arc)?;
-    let mut chats: Vec<(&str, Trust)> = Vec::new();
+    let mut chats = Vec::new();
     for look in &looks {
-        let chat = (look.body.chat.as_str(), look.body.trust);
+        let chat = (look.body.chat.as_str(), &look.body.to, look.body.trust);
         if !chats.contains(&chat) {
             chats.push(chat);
         }
     }
-    for (chat, trust) in chats {
+    for (chat, to, trust) in chats {
         let of_chat = looks
             .iter()
-            .filter(|l| l.body.chat == chat && l.body.trust == trust);
+            .filter(|l| l.body.chat == chat && l.body.to == *to && l.body.trust == trust);
         let (back, out): (Vec<_>, Vec<_>) = of_chat.partition(|l| l.body.found.is_some());
         let found_ms = back
             .iter()

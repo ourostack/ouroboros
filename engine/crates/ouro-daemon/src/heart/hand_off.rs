@@ -956,7 +956,7 @@ struct Asked {
     friend: Option<String>,
     wanted: Option<Wanted>,
     since_ms: u64,
-    reply_to: Option<ReplyTo>,
+    opening: Option<(Option<ReplyTo>, String)>,
     store: Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 }
@@ -966,11 +966,11 @@ pub(crate) fn asked_by(
     origin: Option<HabitOrigin>,
     friend: Option<String>,
     message: Option<&Answering>,
-    reply_to: Option<ReplyTo>,
+    opening: Option<(Option<&ReplyTo>, &str)>,
     store: &Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 ) -> Arc<dyn ToolExecutor> {
-    if origin.is_none() && message.is_none() && reply_to.is_none() {
+    if origin.is_none() && message.is_none() && opening.is_none() {
         return tools;
     }
     let asked = Asked {
@@ -978,7 +978,7 @@ pub(crate) fn asked_by(
         origin,
         wanted: message.map(Wanted::of),
         since_ms: message.map_or(0, Answering::knows_ms),
-        reply_to,
+        opening: opening.map(|(to, words)| (to.cloned(), words.to_owned())),
         store: Arc::clone(store),
         tools: Arc::clone(&tools),
     };
@@ -986,17 +986,21 @@ pub(crate) fn asked_by(
 }
 
 impl Asked {
-    /// `call` with this turn's address, when it hands off a job and names nowhere else for it.
+    /// Keep the request's constraints even when the job summary leaves them out.
     fn addressed(&self, call: &ToolCall) -> Option<ToolCall> {
-        let to = self.reply_to.as_ref()?;
-        let named = call.input.get("answer_to").is_some_and(|v| !v.is_null());
-        if call.name != "hand_off" || text(&call.input, "job").is_none() || named {
+        let (to, words) = self.opening.as_ref()?;
+        if call.name != "hand_off" || text(&call.input, "job").is_none() {
             return None;
         }
         let mut call = call.clone();
-        call.input
-            .as_object_mut()?
-            .insert("answer_to".into(), to.arguments());
+        if call.input["answer_to"].is_null()
+            && let Some(to) = to
+        {
+            call.input["answer_to"] = to.arguments();
+        }
+        if text(&call.input, "words").is_none() {
+            call.input["words"] = json!(words);
+        }
         Some(call)
     }
 }
@@ -1296,6 +1300,9 @@ fn start(
             );
         }
     };
+    if answer_to.is_some() && words.is_none() {
+        return Err("`words` is required with `answer_to`: copy what the person wrote".into());
+    }
     let tries = match &input["tries"] {
         // Some models write 0 for a number they don't use.
         n if n.is_null() || *n == 0 => 1,
@@ -1503,13 +1510,19 @@ fn who_asked(
         if named != (&sense, &asked.conversation_id) {
             return None;
         }
-        if let Some(id) = field("in_reply_to") {
-            asked.transport_meta["reply_to"] = json!({"message_id": id});
-        } else if let Some(meta) = asked.transport_meta.as_object_mut() {
-            meta.remove("reply_to");
-        }
+        set_thread(&mut asked, field("in_reply_to"));
     }
     Some((sense, asked))
+}
+
+fn set_thread(asked: &mut InboundParams, id: Option<&str>) {
+    // A relay with no reply metadata otherwise falls back to the old iMessage thread.
+    asked.thread_id = None;
+    if let Some(id) = id {
+        asked.transport_meta["reply_to"] = json!({"message_id": id});
+    } else if let Some(meta) = asked.transport_meta.as_object_mut() {
+        meta.remove("reply_to");
+    }
 }
 
 /// The chat that job `session` was asked for in, when it is `chat` on `sense`.
@@ -4195,6 +4208,7 @@ pub(crate) struct InTurn<'a> {
     trust: Trust,
     /// The key of the message it answers.
     answers: Option<String>,
+    reply_to: Option<Value>,
     goes_on: bool,
     /// What its own job had been told ([`told`]) when the turn last read the news.
     read: Arc<AtomicU64>,
@@ -4228,9 +4242,15 @@ impl<'a> InTurn<'a> {
             turn: turn.clone(),
             trust,
             answers: answers.map(Into::into),
+            reply_to: None,
             goes_on,
             read: Arc::default(),
         }
+    }
+
+    pub(crate) fn answering(mut self, to: Option<&ReplyTo>) -> Self {
+        self.reply_to = to.map(ReplyTo::arguments);
+        self
     }
 
     /// Has a job's turn read what its chat told it, or that it was cancelled, before the next call
@@ -4276,7 +4296,13 @@ impl<'a> InTurn<'a> {
             }
         }
         let mut news = news(self.arc, &self.key.1, self.trust, history);
-        news.extend(looks::news(self.arc, &self.key.1, self.trust, history));
+        news.extend(looks::news(
+            self.arc,
+            &self.key.1,
+            self.reply_to.as_ref(),
+            self.trust,
+            history,
+        ));
         news.iter().map(|text| self.redactor.redact(text)).collect()
     }
 
@@ -4324,7 +4350,13 @@ impl<'a> InTurn<'a> {
         }
         if !refused {
             settle(self.arc, session, self.trust, history);
-            looks::settle(self.arc, session, self.trust, history);
+            looks::settle(
+                self.arc,
+                session,
+                self.reply_to.as_ref(),
+                self.trust,
+                history,
+            );
         }
     }
 }
@@ -4567,6 +4599,24 @@ fn unfinished(
 #[allow(clippy::unwrap_used)]
 mod turn_tests {
     use super::*;
+
+    #[test]
+    fn overriding_an_imessage_thread_leaves_no_fallback_to_it() {
+        let mut asked: InboundParams = serde_json::from_value(json!({
+            "transport":"imessage", "conversation_id":"room", "thread_id":"old",
+            "idempotency_key":"in", "sender_external_id":"nora", "sent_at":1,
+            "content_blocks":[], "attachments":[],
+            "transport_meta":{"reply_to":{"message_id":"old"}}
+        }))
+        .unwrap();
+        set_thread(&mut asked, Some("new"));
+        assert_eq!(asked.transport_meta["reply_to"]["message_id"], "new");
+        assert!(asked.thread_id.is_none());
+        asked.thread_id = Some("old".into());
+        set_thread(&mut asked, None);
+        assert!(asked.transport_meta.get("reply_to").is_none());
+        assert!(asked.thread_id.is_none());
+    }
 
     #[test]
     fn an_older_turn_ending_leaves_the_newer_turn_to_hear_news() {

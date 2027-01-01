@@ -226,7 +226,7 @@ fn main() -> ExitCode {
                         return Err("no reply".into());
                     }
                     Ok(Round {
-                        cells: vec![version.into(), moments::cell(&[reply]).replace('<', "&lt;")],
+                        cells: vec![version.into(), cell(&reply)],
                         stuck: None,
                     })
                 });
@@ -234,4 +234,18 @@ fn main() -> ExitCode {
         }
         Ok(table)
     })
+}
+
+// Keep line breaks and dividers in sketches without adding rows or columns to the report.
+fn cell(reply: &str) -> String {
+    reply
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('|', "&#124;")
+        .replace('\n', "<br>")
+}
+
+#[test]
+fn a_sketch_keeps_its_rows_and_dividers() {
+    assert_eq!(cell("A|B\nC|D"), "A&#124;B<br>C&#124;D");
 }

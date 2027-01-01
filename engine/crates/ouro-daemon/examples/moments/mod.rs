@@ -114,6 +114,7 @@ pub fn stream(block: Option<ContentBlock>, words: &str) -> ModelStream {
 }
 
 /// A list as one table cell.
+#[allow(dead_code)] // Some examples need to keep line breaks in a reply.
 pub fn cell(list: &[String]) -> String {
     match list {
         [] => "none".to_string(),

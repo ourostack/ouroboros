@@ -488,7 +488,10 @@ On Unix, foreground commands, background jobs and `wake_on` watches start with `
 
 A job can't hand off another. It uses sub-agents for its own parts, and lists separate work in its result for the chat to hand off. A one-time task or a watch it sets with no target chat wakes only that job, as a message, or a turn of its own if the job has ended by then. Cancelling the job cancels them too. Each `schedule_task` reply says in `wakes` who is woken: that job, or a turn of its own, whose reply reaches nobody unless it sends it.
 
-When `answer_to.in_reply_to` names a known main-chat message, the job answers in the main chat unless someone has already started a thread under that message.
+In a chat, `hand_off` takes `words` and `answer_to` from the opening message unless you supply them. A yes from another place leaves that address alone. When `answer_to.in_reply_to` names a known main-chat message, the job answers in the main chat unless someone has already started a thread under that message.
+
+Say “less detail” or “more” to change how much the agent explains in that chat. The choice lasts until you change it, even if the chat history is cleared.
+
 **A coding tool can do the job instead.** Name one under `codingTools` in `agent.json`, as four shell commands, and `hand_off` takes its name as `to` and a folder as `cwd`:
 
 ```json

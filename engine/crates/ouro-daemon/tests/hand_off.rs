@@ -306,7 +306,10 @@ fn a_finished_strand_wakes_the_chat_that_asked() {
 
 /// A model that, opening a turn, hands off the tram job with `extra` added, then says it started.
 fn hands_off_with(extra: Value) -> Arc<ScriptedModel> {
-    model(move |_, request| {
+    model(move |prompt, request| {
+        if prompt.contains("This job was handed to you") {
+            return Ok(say("Tram A is cheaper."));
+        }
         if has_result(request) {
             return Ok(say("I've started comparing the fares."));
         }
@@ -368,7 +371,9 @@ fn later_news_goes_back_to_the_thread_it_was_asked_in() {
             .contains("Compare the two trams. Don't buy a ticket.")
     }));
     w.settle();
-    assert_eq!(w.sent().len(), 1);
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("Tram A is cheaper."));
 }
 
 #[test]
@@ -407,6 +412,7 @@ impl ToolExecutor for ChatStep {
 #[test]
 fn news_of_a_job_handed_off_after_a_yes_goes_to_the_thread_that_asked() {
     after_approval(None);
+    after_approval(Some(json!({"sense":"teams","conversation_id":"conv-nora"})));
     after_approval(Some(
         json!({"sense":"teams","conversation_id":"conv-fares","in_reply_to":"blue"}),
     ));
@@ -417,8 +423,10 @@ fn after_approval(destination: Option<Value>) {
 
     let effects = Arc::new(AtomicUsize::new(0));
     let w = world_with_tool(
-        model(|_, request| {
-            Ok(if has_result(request) {
+        model(|prompt, request| {
+            Ok(if prompt.contains("This job was handed to you") {
+                say("Tram B is faster.")
+            } else if has_result(request) {
                 say("I'll ask first.")
             } else {
                 call("step", "synthetic_step", json!({}))
@@ -474,6 +482,15 @@ fn after_approval(destination: Option<Value>) {
         job.prompt
             .contains("File the step, then compare the two trams.")
     }));
+    w.settle();
+    let sent = w.teams().sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].text.contains("Tram B is faster."));
+    assert_eq!(sent[0].conversation_id, expected["conversation_id"]);
+    assert_eq!(
+        sent[0].in_reply_to.as_deref(),
+        expected["in_reply_to"].as_str()
+    );
 }
 
 fn progress_with_a_side_effect() -> Vec<ouro_core::ModelEvent> {

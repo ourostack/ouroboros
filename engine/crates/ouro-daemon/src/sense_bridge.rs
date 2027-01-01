@@ -477,6 +477,19 @@ impl DaemonTurnRunner {
                 (opened.collect(), None)
             }
         };
+        if crate::chat_detail::chat(turn).is_some() {
+            let detail = if reads.is_some() {
+                opened
+                    .iter()
+                    .rev()
+                    .find_map(|o| crate::chat_detail::asked(&o.said.text))
+            } else {
+                self.daemon.journal_detail(turn)
+            };
+            if let Some(detail) = detail {
+                self.daemon.remember_detail(turn, detail);
+            }
+        }
         let mut last_read = opened.last().and_then(|o| o.said.message_id.clone());
         let heard = !opened.is_empty();
         let began = std::time::Instant::now();
@@ -493,6 +506,9 @@ impl DaemonTurnRunner {
                 for told in reads.into_iter().flatten() {
                     match told {
                         Told::Read(said) => {
+                            if let Some(detail) = crate::chat_detail::asked(&said.text) {
+                                self.daemon.remember_detail(turn, detail);
+                            }
                             self.daemon.observe_said(turn, std::slice::from_ref(&said));
                             last_read = said.message_id;
                             so_far.read_since = true;

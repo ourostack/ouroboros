@@ -1,7 +1,7 @@
 //! How much detail a person asked for in one chat. Said once, "less detail" or "more detail" holds
 //! for that chat's later turns, after its history is trimmed or cleared, and for no other chat.
 
-use crate::sanitize;
+use crate::{HANDS_OFF_IN, TurnRequest, friends_living, sanitize, turn_sense};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -13,7 +13,7 @@ pub(crate) enum Detail {
 }
 
 /// The detail `text` asks for from now on, if it asks for any.
-fn asked(text: &str) -> Option<Detail> {
+pub(crate) fn asked(text: &str) -> Option<Detail> {
     let text = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
     let text = text.strip_prefix("please ").unwrap_or(&text);
     let text = text
@@ -30,6 +30,18 @@ fn asked(text: &str) -> Option<Detail> {
         }
         _ => None,
     }
+}
+
+pub(crate) fn chat(req: &TurnRequest) -> Option<String> {
+    let sense = turn_sense(req);
+    if !HANDS_OFF_IN.contains(&sense) {
+        return None;
+    }
+    // A Teams channel thread or Telegram topic has its own session and no send_message address.
+    friends_living::room_of(req).or_else(|| {
+        let (chat, _) = req.session.split_once('#')?;
+        (chat.split_once(':')?.0 == sense).then(|| chat.to_owned())
+    })
 }
 
 pub(crate) fn from_inbound(payload: &serde_json::Value) -> Option<Detail> {
@@ -52,9 +64,12 @@ fn path(bundle_root: &Path, session: &str) -> PathBuf {
 }
 
 /// What `session`'s chat last asked for.
-pub(crate) fn saved(bundle_root: &Path, session: &str) -> Option<Detail> {
-    let text = std::fs::read_to_string(path(bundle_root, session)).ok()?;
-    serde_json::from_str(&text).ok()
+pub(crate) fn saved(bundle_root: &Path, session: &str) -> std::io::Result<Option<Detail>> {
+    match std::fs::read_to_string(path(bundle_root, session)) {
+        Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Keeps `detail` for `session`'s chat.
@@ -63,7 +78,8 @@ pub(crate) fn save(bundle_root: &Path, session: &str, detail: Detail) -> std::io
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, serde_json::to_string(&detail)?)
+    crate::models::write_atomically(&path, &serde_json::to_string(&detail)?)
+        .map_err(std::io::Error::other)
 }
 
 /// The turn context's line for `detail`.
@@ -102,11 +118,11 @@ mod tests {
     #[test]
     fn a_chat_keeps_what_it_last_asked_for_and_no_other_chat_has_it() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(saved(dir.path(), "teams:a"), None);
+        assert_eq!(saved(dir.path(), "teams:a").unwrap(), None);
         save(dir.path(), "teams:a", Detail::Less).unwrap();
-        assert_eq!(saved(dir.path(), "teams:a"), Some(Detail::Less));
-        assert_eq!(saved(dir.path(), "teams:b"), None);
+        assert_eq!(saved(dir.path(), "teams:a").unwrap(), Some(Detail::Less));
+        assert_eq!(saved(dir.path(), "teams:b").unwrap(), None);
         save(dir.path(), "teams:a", Detail::More).unwrap();
-        assert_eq!(saved(dir.path(), "teams:a"), Some(Detail::More));
+        assert_eq!(saved(dir.path(), "teams:a").unwrap(), Some(Detail::More));
     }
 }

@@ -222,6 +222,7 @@ jobs:
       - name: Check the paired prompts without a provider
         run: |
           echo "Engine: \`$(git rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
+          cargo test --locked -p ouro-daemon --example chat_replies
           cargo run --locked -p ouro-daemon --example chat_replies -- --label wiring --rounds 1
       - name: Compare the first live model's replies to fictional messages
         if: github.event_name == 'workflow_dispatch'

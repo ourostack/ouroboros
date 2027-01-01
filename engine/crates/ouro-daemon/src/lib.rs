@@ -7870,11 +7870,8 @@ impl Daemon {
         (measured, by, self.budget(cfg).with_fixed(scaled(fixed)))
     }
 
-    /// Only the inbound message can set a preference, not the notes attached to its turn.
-    fn chat_detail(&self, req: &TurnRequest, to: &ReplyTo) -> Option<chat_detail::Detail> {
-        let bundle = self.bundle();
-        let root = bundle.root();
-        let chat = format!("{}:{}", to.sense, to.conversation_id);
+    /// A runner without a live host has the original message only in the journal.
+    fn journal_detail(&self, req: &TurnRequest) -> Option<chat_detail::Detail> {
         let read = || -> ouro_arc::Result<Option<chat_detail::Detail>> {
             let Some((arc, key)) = self.state.get().zip(req.inbound_key.as_deref()) else {
                 return Ok(None);
@@ -7885,7 +7882,7 @@ impl Daemon {
             };
             Ok(chat_detail::from_inbound(&payload))
         };
-        let detail = match read() {
+        match read() {
             Ok(detail) => detail,
             Err(error) => {
                 self.sink.emit(
@@ -7900,12 +7897,13 @@ impl Daemon {
                 );
                 None
             }
-        };
-        let Some(detail) = detail else {
-            return chat_detail::saved(root, &chat);
-        };
-        if let Err(e) = chat_detail::save(root, &chat, detail) {
-            // This turn still has it; only later ones would not.
+        }
+    }
+
+    fn remember_detail(&self, req: &TurnRequest, detail: chat_detail::Detail) {
+        if let Some(chat) = chat_detail::chat(req)
+            && let Err(e) = chat_detail::save(self.bundle().root(), &chat, detail)
+        {
             self.sink.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -7917,7 +7915,6 @@ impl Daemon {
                 .attr("error", e.to_string()),
             );
         }
-        Some(detail)
     }
 
     fn volatile_context(&self, req: &TurnRequest, now_ms: u64) -> String {
@@ -7948,15 +7945,26 @@ impl Daemon {
                 "reply_to: {}",
                 neutralize_turn_context_tags(&to.arguments().to_string())
             ));
-            if HANDS_OFF_IN.contains(&sense) {
-                lines.push(CHAT_REPLY_WORDS.trim().into());
-                if let Some(detail) = self.chat_detail(req, to) {
-                    lines.push(chat_detail::line(detail).into());
-                }
-            }
             if let Some(id) = &to.message_id {
                 // What `in_reply_to` takes to answer this message inline.
                 lines.push(format!("message_id: {}", neutralize_turn_context_tags(id)));
+            }
+        }
+        if let Some(chat) = chat_detail::chat(req) {
+            lines.push(CHAT_REPLY_WORDS.trim().into());
+            match chat_detail::saved(self.bundle().root(), &chat) {
+                Ok(Some(detail)) => lines.push(chat_detail::line(detail).into()),
+                Ok(None) => {}
+                Err(error) => self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "chat_detail_unread",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("session_id", req.session.as_str())
+                    .attr("error", error.to_string()),
+                ),
             }
         }
         if seen_as_written(req) {
@@ -9875,7 +9883,9 @@ impl Daemon {
                                 ),
                                 friend: req.friend_id.clone(),
                             },
-                            req.reply_to.clone(),
+                            HANDS_OFF_IN
+                                .contains(&turn_sense(req))
+                                .then_some((req.reply_to.as_ref(), req.message.as_str())),
                             shared,
                             &hooks,
                             (
@@ -10344,7 +10354,8 @@ impl Daemon {
             req.trust,
             req.inbound_key.as_deref(),
             heart::asks::goes_on(req.inbound_key.as_deref()),
-        );
+        )
+        .answering(req.reply_to.as_ref());
         handed_off.heeds_its_chat(&cancel);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
@@ -10824,7 +10835,7 @@ impl Daemon {
     fn tools_with_subagents(
         &self,
         asked: AskedBy,
-        reply_to: Option<ReplyTo>,
+        opening: Option<(Option<&ReplyTo>, &str)>,
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
         (cfg_preview, turn_clock, look): (TurnConfig, ouro_core::TurnClock, Option<TurnConfig>),
@@ -10834,14 +10845,16 @@ impl Daemon {
         if self.custom_tools.is_some() {
             return Arc::clone(&shared.base_tools);
         }
-        let AskedBy {
-            habit: origin,
-            friend,
-        } = asked.clone();
         let base = self.live_tools(shared);
-        let message = cfg_preview.message.as_deref();
-        let base = hand_off::asked_by(origin.clone(), friend, message, reply_to, &shared.arc, base);
-        let base = heart::scheduler::writing_for(origin, &shared.files, base);
+        let base = hand_off::asked_by(
+            asked.habit.clone(),
+            asked.friend.clone(),
+            cfg_preview.message.as_deref(),
+            opening,
+            &shared.arc,
+            base,
+        );
+        let base = heart::scheduler::writing_for(asked.habit.clone(), &shared.files, base);
         let bundle = self.bundle();
         let lane = [LaneName::Outward, LaneName::Inner]
             .into_iter()
@@ -11168,7 +11181,9 @@ impl Daemon {
         // The approver's chat and the session's latest board can have different
         // readers. Only the saved opening can establish a group's original audience.
         let opening = history.get(opened);
-        let opening_reply_to = opening.and_then(reply_to_from_context);
+        // A later approval may have reopened this turn behind a note.
+        let request = earlier.first().or(opening);
+        let opening_reply_to = request.and_then(reply_to_from_context);
         let audience = opening.and_then(|m| m.group_all_family);
         let group = audience.is_some()
             || req.group.is_some()
@@ -11233,12 +11248,13 @@ impl Daemon {
         cfg.hedge_silent_model |= ASKED_TWICE_IN.contains(&sense);
         cfg.steps_are_messages |= steps_are_messages(sense);
         let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
+        let brief = request.map(spoken_text).unwrap_or_default();
         let mut tools = self.tools_with_subagents(
             AskedBy {
                 habit: habit_origin,
                 friend,
             },
-            opening_reply_to,
+            in_chat.then_some((opening_reply_to.as_ref(), brief.as_str())),
             shared,
             &hooks,
             (
@@ -11256,16 +11272,14 @@ impl Daemon {
             let approved = checkpoint.as_ref().map(|cp| cp.tool_call.name.as_str());
             tools = held_in_chat(tools, approved);
         }
-        let to = req.reply_to.clone().map(|to| ReplyTo {
-            in_reply_to: None,
-            ..to
-        });
-        // The turn may go on behind a note, so what it was asked is in its first message.
-        let brief = (all_of(&history).first())
-            .map(spoken_text)
-            .unwrap_or_default();
-        let tools =
-            self.letting_slow_looks_go(req, &cfg, shared, &hooks, (to.as_ref(), &brief), tools);
+        let tools = self.letting_slow_looks_go(
+            req,
+            &cfg,
+            shared,
+            &hooks,
+            (opening_reply_to.as_ref(), &brief),
+            tools,
+        );
         let active_tools = self.turn_tools(
             shared,
             &req.session,
@@ -11499,7 +11513,8 @@ impl Daemon {
             req.trust,
             original_key.as_deref(),
             true,
-        );
+        )
+        .answering(opening_reply_to.as_ref());
         handed_off.heeds_its_chat_again(&history, &cancel);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
