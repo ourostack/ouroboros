@@ -91,6 +91,9 @@ pub type ForwardedReminder = (String, String, Option<u64>);
 pub struct ReminderHandoffs {
     pub outcome: Option<ReminderRelay>,
     pub forwarded: Vec<ForwardedReminder>,
+    /// A line wasn't confirmed, and its chat here never settled it, so nobody was woken about it
+    /// here. Whether another machine woke the agent about a forwarded one isn't known.
+    pub untold: bool,
 }
 
 impl ReminderHandoffs {
@@ -720,7 +723,9 @@ impl ArcStore {
             while let Some(row) = rows.next()? {
                 if let Some(machine) = row.get::<_, Option<String>>(2)? {
                     if let Some(answer) = row.get::<_, Option<String>>(4)? {
-                        result.include(serde_json::from_str(&answer)?);
+                        let answer = serde_json::from_str(&answer)?;
+                        result.untold |= answer == ReminderRelay::Unconfirmed;
+                        result.include(answer);
                     } else {
                         result.forwarded.push((machine, row.get(3)?, row.get(5)?));
                         result.include(ReminderRelay::Waiting);
@@ -729,6 +734,8 @@ impl ArcStore {
                 }
                 let status: Option<String> = row.get(0)?;
                 let sent: bool = row.get(1)?;
+                let over = matches!(status.as_deref(), Some("running" | "pending" | "completed"));
+                result.untold |= !sent && !over;
                 result.include(match (sent, status.as_deref()) {
                     (true, _) => ReminderRelay::Delivered,
                     (_, Some("running" | "pending")) => ReminderRelay::Waiting,
@@ -1278,7 +1285,33 @@ impl ArcStore {
     /// One that was shown only the start of its own message ([`Self::note_cut`]) is recorded as
     /// failed: starting it again cleared why it had, and its answer would pass for one to all of it.
     pub fn complete_turn(&self, inbound_key: &str) -> Result<()> {
+        self.complete_turn_as(inbound_key, None)
+    }
+
+    /// [`Self::complete_turn`] for one that was stopped before it was done. `ended` says how, for a
+    /// daemon that stopped before it used that ([`Self::ended_early`]).
+    pub fn complete_turn_early(&self, inbound_key: &str, ended: &Value) -> Result<()> {
+        self.complete_turn_as(inbound_key, Some(ended))
+    }
+
+    /// How a completed turn was stopped before it was done, if it was.
+    pub fn ended_early(&self, inbound_key: &str) -> Result<Option<Value>> {
+        self.find_payload(
+            "SELECT json_extract(payload, '$.ended') FROM inbound_journal \
+             WHERE idempotency_key = ?1 AND json_type(payload, '$.ended') = 'object'",
+            &[inbound_key],
+        )
+    }
+
+    fn complete_turn_as(&self, inbound_key: &str, ended: Option<&Value>) -> Result<()> {
         self.transaction(|tx| {
+            if let Some(ended) = ended {
+                tx.conn().execute(
+                    "UPDATE inbound_journal SET payload = json_set(payload, '$.ended', json(?2)) \
+                     WHERE idempotency_key = ?1",
+                    params![inbound_key, serde_json::to_string(ended)?],
+                )?;
+            }
             let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
                 kind: "turn_attempts".into(),
                 id: inbound_key.into(),

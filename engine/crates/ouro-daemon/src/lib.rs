@@ -7373,6 +7373,11 @@ impl Daemon {
                 if arc.turn_refused(&key)? {
                     return self.refused_report(&req.session, &key);
                 }
+                // A task is settled by how its run ended, also when the daemon stopped in between.
+                if let Some(early) = arc.ended_early(&key)? {
+                    let said = |name: &str| early[name].as_str().unwrap_or_default();
+                    return ended(said("status"), said("text"));
+                }
                 return ended(
                     "duplicate",
                     "already handled; the model was not called again",
@@ -7430,7 +7435,14 @@ impl Daemon {
             }
             Ok(r) if r.status == "refused" => Ok(r),
             Ok(r) => {
-                arc.complete_turn(&key)?;
+                let early = heart::scheduler::is_occurrence(&key)
+                    && heart::scheduler::stopped_early(&r.status);
+                if early {
+                    let text = self.redactor.redact(&r.text);
+                    arc.complete_turn_early(&key, &json!({"status": r.status, "text": text}))?;
+                } else {
+                    arc.complete_turn(&key)?;
+                }
                 // The journal also closes cancelled and timed-out attempts. Only an
                 // actual answer (including rest) settles a fleet warning for other copies.
                 if req.session == "mcp:local:doctor"

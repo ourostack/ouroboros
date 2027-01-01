@@ -19,7 +19,7 @@
 //! right now, it is tried again every [`START_AGAIN_MS`], up to [`MAX_FAILED_STARTS`] times. A job the agent or a
 //! person killed through its job tools ends its monitor quietly. A wake whose turn failed, or was
 //! cut off by a restart, runs again, up to [`MAX_WAKE_ATTEMPTS`] times. After that a task of its
-//! own tells the agent of one that restarts cut off. While the daemon is paused, only the jobs of
+//! own tells the agent what it was. While the daemon is paused, only the jobs of
 //! cancelled or explicitly paused monitors are seen to.
 //!
 //! A command started again, there or when a paused watch resumes, may print what it printed
@@ -219,13 +219,11 @@ fn step(
             task.enabled = true;
             task.next_run_ms = Some(now_ms.saturating_add(60_000 * u64::from(wake.attempts)));
         } else if woke && let Some(wake) = monitor.wake.take() {
-            use crate::heart::scheduler::{tell_cut_off, was_cut_off, was_refused};
-            if cut_off
-                && (task.status == "interrupted" || was_cut_off(arc, &task, wake.at_ms))
-                && !was_refused(arc, &task, wake.at_ms)
-            {
+            use crate::heart::scheduler::{how_lost, tell_lost};
+            if cut_off && let Some(how) = how_lost(arc, &task, wake.at_ms) {
                 let found = found_lines(&monitor, &wake, id);
-                tell_cut_off(daemon, &task, wake.at_ms, &found).map_err(|e| e.to_string())?;
+                tell_lost(daemon, arc, &task, wake.at_ms, &found, how)
+                    .map_err(|e| e.to_string())?;
             }
             if wake.last {
                 // Its job may not have been stopped when it woke.
