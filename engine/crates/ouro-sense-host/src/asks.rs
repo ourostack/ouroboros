@@ -241,7 +241,23 @@ impl Ask {
     }
 }
 
+fn prompt_of(checkpoint: &ApprovalCheckpoint) -> ApprovalPrompt {
+    ApprovalPrompt {
+        checkpoint_id: checkpoint.id.clone(),
+        digest: checkpoint.digest.clone(),
+        summary: format!("Run `{}`", checkpoint.tool_call.name),
+        min_trust: checkpoint.min_approver_trust,
+        expires_at_ms: checkpoint.expires_at_ms,
+    }
+}
+
 impl Host {
+    /// What a yes to `checkpoint` would run, and with what.
+    pub fn would_run(&self, checkpoint: &ApprovalCheckpoint) -> String {
+        let prompt = prompt_of(checkpoint);
+        format!("{}\n\n{}", prompt.summary, self.asked_arguments(&prompt))
+    }
+
     /// The question `checkpoint` puts to `conversation`: `title` names the job. Asking again
     /// gives the same one.
     pub fn put_question(
@@ -254,13 +270,7 @@ impl Host {
         if let Some(ask) = self.asked(&checkpoint.id)? {
             return Ok(ask);
         }
-        let prompt = ApprovalPrompt {
-            checkpoint_id: checkpoint.id.clone(),
-            digest: checkpoint.digest.clone(),
-            summary: format!("Run `{}`", checkpoint.tool_call.name),
-            min_trust: checkpoint.min_approver_trust,
-            expires_at_ms: checkpoint.expires_at_ms,
-        };
+        let prompt = prompt_of(checkpoint);
         let minutes = checkpoint
             .expires_at_ms
             .saturating_sub(self.now())

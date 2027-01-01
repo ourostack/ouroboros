@@ -30,6 +30,7 @@ use crate::hands::outbound_record::{
     OutboundRecorder, Sent, SessionRecord, is_unconfirmed, note_read, say_unconfirmed, sent_text,
 };
 use crate::hands::self_facts::{self, LanesNow};
+use crate::heart::asks;
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
 use crate::heart::hand_off::sub_agent_heeds;
 use crate::heart::monitors::OwnJobs;
@@ -426,6 +427,12 @@ impl DaemonTools {
     pub fn with_steering(mut self, steering: Option<Arc<Steering>>) -> Self {
         self.steering = steering;
         self
+    }
+
+    fn ask_for_yes(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        let host = self.host().ok_or("no senses are running on this machine")?;
+        let now = self.clock.now_ms();
+        asks::ask_for_yes(host.store(), &host, &self.recorder(), input, ctx, now)
     }
 
     /// Records sends, and notes to other sessions, in the conversations they went to.
@@ -3088,6 +3095,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat()
             .checking_trust(),
             family_request::descriptor(),
+            asks::descriptor(),
             ToolDescriptor::new(
                 "steer_session",
                 "Tap another of your sessions on the shoulder with guidance (\"I told Pat you'd send the deck\"). A running turn makes the calls it has decided on, then reads it before its next step, unless you set `said_by` or `urgent`; an idle session, at the start of its next turn. Check the returned `id` in `peek_session`: `steer_undelivered` means the model refused the turn before it read the note, so the note won't run later. Nobody in its chat sees it. Family trust.",
@@ -3251,6 +3259,7 @@ impl ToolExecutor for DaemonTools {
             "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
+            asks::TOOL => self.ask_for_yes(&call.input, ctx),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
             "open_folder" => self.open_folder(&call.input, ctx),
             "peek_session" => self.peek_session(&call.input, &call.id, ctx, cancel),

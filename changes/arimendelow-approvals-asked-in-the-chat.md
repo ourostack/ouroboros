@@ -1,0 +1,2 @@
+- When a job needs a yes, the chat it came from is told, and the agent asks there in its own words. The person gets exactly what would run along with that, and only their answer to it counts. If the agent doesn't ask, nothing is sent, and the job ends without that step.
+- When a job that asked for a yes stops before it's done, the agent tells the chat itself.
