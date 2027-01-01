@@ -126,6 +126,29 @@ fn merge_habit_last_run(rel: &str, path: &Path, content: &mut Content) {
     }
 }
 
+/// Another machine's copy may have seen a habit first, and sync keeps the earlier time. This copy
+/// must not write its own later one back over it.
+fn keep_earlier_first_due(rel: &str, path: &Path, content: &mut Content) {
+    if !rel.starts_with("habit_first_due/") {
+        return;
+    }
+    let Content::Json(store) = content else {
+        return;
+    };
+    let Some(existing) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    else {
+        return;
+    };
+    if existing["cadence"] == store["cadence"]
+        && let (Some(theirs), Some(ours)) = (existing["at_ms"].as_u64(), store["at_ms"].as_u64())
+        && theirs < ours
+    {
+        store["at_ms"] = theirs.into();
+    }
+}
+
 fn run_time_ms(value: &Value) -> Option<u64> {
     value
         .as_u64()
@@ -327,6 +350,7 @@ pub fn export_snapshots_with_options(
         let path: PathBuf = arc.join(rel.split('/').collect::<PathBuf>());
         let mut content = content.clone();
         merge_habit_last_run(rel, &path, &mut content);
+        keep_earlier_first_due(rel, &path, &mut content);
         let rendered = render(&content)?;
         if same_on_disk(&path, &content, &rendered) {
             receipt.unchanged.push(rel.clone());
