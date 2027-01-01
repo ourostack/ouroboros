@@ -1,0 +1,1 @@
+- When your agent sends a short first word because its answer is slow, it is asked to write it in the voice it always uses with you. It could come out formal in a chat where the agent never is.
