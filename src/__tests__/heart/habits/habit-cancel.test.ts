@@ -2050,7 +2050,6 @@ describe("atomic habit cancellation", () => {
         .toEqual(preparedJournal.cancellationPreparation)
       expect(fs.readFileSync(definition.path, "utf8")).toBe(cancelledDefinitionBytes)
     },
-    45_000,
   )
 
   it.each([
@@ -2135,7 +2134,6 @@ describe("atomic habit cancellation", () => {
       expect(fs.readFileSync(journalPath, "utf8")).toBe(preparedJournalBytes)
       expect(fs.readFileSync(definition.path, "utf8")).toBe(definitionBytesBeforeRecovery)
     },
-    45_000,
   )
 
   it("recovers a cancelled definition after receipt publication fails without rolling it active", async () => {

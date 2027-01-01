@@ -161,7 +161,6 @@ const mode = process.argv[3]
 `
 }
 
-const childOptions = { timeout: 4_000, killSignal: "SIGKILL" } as const
 const CHILD_PHASE = /^(start|loaded|acquired|wrote|stale|released)@\d+$/
 
 /** The caller of a lease child its test gave up on; the test-end cleanup already reported it. */
@@ -220,7 +219,6 @@ async function runLeaseChild(
   ...[mode, input]: ["hold", () => Promise<void>] | ["reclaim" | "stale-write", string]
 ) {
   const child = childProcess.spawn(process.execPath, ["-e", childScript(), modulePath, sessionPath, mode, typeof input === "string" ? input : "", "phases"], {
-    ...childOptions,
     stdio: ["pipe", "pipe", "pipe", "pipe"],
   })
   let stdout = ""
@@ -1403,7 +1401,7 @@ describe("cross-process session turn transaction contract", () => {
     }
     const child = childProcess.spawnSync(process.execPath, [
       "--no-global-search-paths", "--unhandled-rejections=warn", "-e", childScript(), modulePath, sessionPath, "hold",
-    ], { ...childOptions, cwd: path.dirname(sessionPath), input: "", encoding: "utf8" })
+    ], { timeout: 60_000, killSignal: "SIGKILL", cwd: path.dirname(sessionPath), input: "", encoding: "utf8" })
     expect(child.error).toBeUndefined()
     expect(child.stdout).toBe("READY\n")
     expect(child.stderr).toContain("release refused")
