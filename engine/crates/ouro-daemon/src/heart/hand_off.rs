@@ -3535,9 +3535,9 @@ fn asks_for(task: &ScheduledTask, id: &str) -> bool {
     n.is_some_and(|n| n.parse::<u64>().is_ok()) && task.title.starts_with(ASKS)
 }
 
-/// Whether the reminder whose turn ran in `session`, made for a question of job `id`, wrote to the
-/// asker's chat after the job's next question had refused it, which one that then failed may have
-/// done. Any other turn may have written about something else, so the question is told again: twice
+/// Whether the reminder whose turn ran in `session`, made for a question of job `id`, put the job's
+/// next question in the asker's chat after that had refused it, which one that then failed may have
+/// done. Where it wrote anything else, or put it in other words, the question is told again: twice
 /// rather than never.
 fn sent_since_refused(arc: &ArcStore, session: &str, id: &str, job: &HandOff) -> bool {
     let to = job.answer_to.as_ref();
@@ -3547,6 +3547,17 @@ fn sent_since_refused(arc: &ArcStore, session: &str, id: &str, job: &HandOff) ->
     else {
         return false;
     };
+    // News that holds more than the question, such as a result nobody has heard, isn't told by it.
+    let alone =
+        |q: &&String| (job.news.as_ref()).is_some_and(|news| news.text == format!("It asks: {q}"));
+    let Some(question) = job.question.as_ref().filter(alone) else {
+        return false;
+    };
+    let question: Vec<_> = question.split_whitespace().collect();
+    let asks = |text: &str| {
+        let words: Vec<_> = text.split_whitespace().collect();
+        !question.is_empty() && words.windows(question.len()).any(|said| said == question)
+    };
     let (history, refusal) = (saved_history(arc, session), job.refusal(id));
     let refused = history.iter().position(|m| {
         m.content.iter().any(|b| {
@@ -3554,29 +3565,10 @@ fn sent_since_refused(arc: &ArcStore, session: &str, id: &str, job: &HandOff) ->
                 if content.starts_with(&refusal))
         })
     });
-    // What was only put in the chat counts when it holds this very question, and nothing else waits
-    // to be told with it.
-    let question = job
-        .question
-        .as_ref()
-        .filter(|q| (job.news.as_ref()).is_some_and(|news| news.text == format!("It asks: {q}")));
-    let question: Vec<_> = question.map_or(Vec::new(), |q| q.split_whitespace().collect());
-    let asks = |text: &str| {
-        let words: Vec<_> = text.split_whitespace().collect();
-        !question.is_empty() && words.windows(question.len()).any(|said| said == question)
-    };
-    let put_there = |input: &Value, result: &str| {
-        let receipt: Value = serde_json::from_str(result).unwrap_or_default();
-        receipt["handed"] == true
-            && receipt["sense"] == sense
-            && receipt["conversation_id"] == conversation
-            && input["text"].as_str().is_some_and(asks)
-    };
     refused.is_some_and(|at| {
-        let since = &history[at + 1..];
-        (crate::deliveries(since).iter()).any(|sent| sent.is_to(sense, conversation))
-            || crate::send_results(since)
-                .any(|(input, result, error)| !error && put_there(input, result))
+        let sent = crate::deliveries(&history[at + 1..]);
+        sent.iter()
+            .any(|sent| sent.went_to(sense, conversation) && asks(&sent.text))
     })
 }
 
