@@ -7214,16 +7214,17 @@ fn asked_after_an_unsure_send(
         assert!(phone.send_inbound(&message(id)).unwrap().accepted);
         // Both copies can hear an iMessage, so one lets the other go first for a while.
         let question = format!("question {id}");
+        caught_up(&[&a, &b]);
         for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(500));
             if copy.asked(&question) > 0 {
                 break;
             }
             w.clock.advance(15 * SECOND);
             publish();
+            caught_up(&[&a, &b]);
         }
         assert!(copy.asked(&question) > 0, "{question} was never answered");
-        assert!(copy.host.wait_idle(Duration::from_secs(60)));
+        assert!(copy.host.wait_idle(crate::patience::PATIENCE));
         copy.last_asked()
     };
     let chat = message("one").conversation_id;
