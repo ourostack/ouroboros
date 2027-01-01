@@ -2960,8 +2960,9 @@ mod tests {
         static NEXT: AtomicU16 = AtomicU16::new(0);
         const FIRST: u16 = 20_000;
         const COUNT: u16 = 10_000;
-        // Test runs side by side start apart.
-        let start = (std::process::id() % u32::from(COUNT)) as u16;
+        // In CI each test is a process of its own, often numbered right after the last one. Starting at
+        // the number itself made one test's second port the next test's first, so this spreads them.
+        let start = (u64::from(std::process::id()) * 6_181 % u64::from(COUNT)) as u16;
         let at = (0..COUNT)
             .map(|_| FIRST + (start + NEXT.fetch_add(1, Ordering::Relaxed) % COUNT) % COUNT)
             .map(|port| format!("127.0.0.1:{port}"))
