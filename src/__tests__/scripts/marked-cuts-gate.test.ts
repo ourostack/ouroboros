@@ -29,7 +29,7 @@ describe("marked cuts gate", () => {
     ].join("\n"))).toEqual(["shown:2", "latest:5", "latest:6"])
   })
 
-  it("leaves alone what cuts nothing", () => {
+  it("leaves alone what cuts nothing, and tests, but reads on after them", () => {
     expect(unsaid([
       "let held = self.slot.take();",
       "let all = lines.drain(..).collect();",
@@ -40,7 +40,8 @@ describe("marked cuts gate", () => {
       "mod tests {",
       "    fn few() { all.take(3) }",
       "}",
-    ].join("\n"))).toEqual([])
+      "fn after() { all.take(3) }",
+    ].join("\n"))).toEqual(["after:10"])
   })
 
   it("accepts a cut that says how its reader learns of it, beside it or above its statement", () => {
@@ -56,9 +57,13 @@ describe("marked cuts gate", () => {
     expect(unsaid("// told: the count above them\n\nlines.truncate(9);")).toEqual(["(no function):3"])
   })
 
-  it("fails only a cut the list doesn't have, and never lets the list grow", () => {
+  it("fails a cut the list doesn't have and a settled one it still has, and never lets the list grow", () => {
     const cuts = findCuts("a.rs", "fn a() {\n    x.take(2);\n}\nfn b() {\n    x.take(2);\n}")
-    expect(checkCuts(cuts, { "a.rs": { a: 1, b: 2 }, "gone.rs": { c: 1 } })).toEqual({ errors: [], left: 2 })
+    expect(checkCuts(cuts, { "a.rs": { a: 1, b: 1 } })).toEqual({ errors: [], left: 2 })
+    expect(checkCuts(cuts, { "a.rs": { a: 1, b: 2 }, "gone.rs": { c: 1 } }).errors).toEqual([
+      "a.rs: b is settled; take it off docs/unmarked-cuts.json (--write does it)",
+      "gone.rs: c is settled; take it off docs/unmarked-cuts.json (--write does it)",
+    ])
     expect(checkCuts(cuts, { "a.rs": { a: 1 } }).errors)
       .toEqual(["a.rs:5: b: how does whoever reads this learn that something is missing?"])
     expect(checkCuts(cuts, {}).errors).toHaveLength(2)
@@ -80,7 +85,7 @@ describe("marked cuts gate", () => {
     vi.spyOn(console, "log").mockImplementation((line) => { said.push(line) })
     vi.spyOn(console, "error").mockImplementation((line) => { said.push(line) })
 
-    expect(runCli([], root)).toBe(0)
+    expect(runCli([], root)).toBe(1)
     expect(runCli(["--write"], root)).toBe(0)
     expect(JSON.parse(fs.readFileSync(list, "utf8"))).toEqual({ "engine/crates/ouro-core/src/a.rs": { a: 1 } })
     fs.appendFileSync(code, "fn b() {\n    x.truncate(2);\n}\n")
