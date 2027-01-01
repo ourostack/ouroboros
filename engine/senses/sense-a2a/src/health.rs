@@ -462,6 +462,7 @@ mod tests {
             Some(RelayError {
                 status: None,
                 why: "timed out".into(),
+                may_have_arrived: true,
             })
         };
         let status = || health.report(true).protocol_health();
