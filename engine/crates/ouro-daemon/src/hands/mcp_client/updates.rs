@@ -121,7 +121,7 @@ pub(super) struct Package {
     /// take it first has had its hour.
     overdue: bool,
     check_error: Option<String>,
-    /// Why an update that is on waits, for more than a quiet moment.
+    /// Why an update that is on waits.
     held: Option<String>,
     rollback: Option<(Version, String)>,
     /// What npm said of `launch`, once it has.
@@ -136,6 +136,15 @@ impl Package {
         self.known
             .as_ref()
             .filter(|known| known.version == self.launch && known.unmet().is_none())
+    }
+
+    /// Friends queues writes to its records inside one process, so two that both answer calls could
+    /// lose one. A release waits for the call the old one is answering (#6366).
+    fn wait_for_call(&mut self, server: &str, next: &Version) {
+        self.pending = true;
+        self.held = Some(format!(
+            "{next} goes in once the call `{server}` is answering now has ended"
+        ));
     }
 
     pub(super) fn status(
@@ -448,6 +457,10 @@ impl ServerSlot {
                     package.held = Some("cannot verify the launch version; updates held".into());
                     return None;
                 }
+                if Arc::strong_count(client) != 1 {
+                    package.wait_for_call(&self.entry.name, &next);
+                    return None;
+                }
                 Some(Arc::downgrade(client))
             }
             // The new release may be the one that starts.
@@ -491,8 +504,9 @@ impl McpClientTools {
     }
 
     /// `turn` is where this machine stands among the agent's others in taking a new release.
-    pub(crate) fn check_updates(&self, hourly: bool, turn: Turn, idle: impl Fn() -> bool) {
-        self.check_registry(hourly.then_some(REGISTRY), turn, idle);
+    pub(crate) fn check_updates(&self, hourly: bool, turn: Turn) {
+        let registry = self.registry.get().map_or(REGISTRY, String::as_str);
+        self.check_registry(hourly.then_some(registry), turn);
     }
 
     /// Has the next start ask a synthetic registry about releases.
@@ -513,15 +527,10 @@ impl McpClientTools {
 
     /// Exercise the production check against a synthetic registry in CLI tests.
     #[cfg(feature = "stand-in")]
-    pub fn check_updates_on_loopback(
-        &self,
-        port: Option<u16>,
-        turn: Turn,
-        idle: impl Fn() -> bool,
-    ) {
+    pub fn check_updates_on_loopback(&self, port: Option<u16>, turn: Turn) {
         if self.update_due(port.is_some()) {
             let url = port.map(|port| format!("http://127.0.0.1:{port}"));
-            self.check_registry(url.as_deref(), turn, idle);
+            self.check_registry(url.as_deref(), turn);
         }
     }
 
@@ -747,12 +756,12 @@ impl McpClientTools {
         Ok(conn)
     }
 
-    fn check_registry(&self, url: Option<&str>, turn: Turn, idle: impl Fn() -> bool) {
+    fn check_registry(&self, url: Option<&str>, turn: Turn) {
         let Ok(_checking) = self.update_lock.try_lock() else {
             return;
         };
         let latest = url.map(|url| published(url, None, super::DEFAULT_CONNECT_TIMEOUT));
-        self.take_updates(latest.as_ref(), turn, idle);
+        self.take_updates(latest.as_ref(), turn);
         if let Some(url) = url {
             let latest = latest.as_ref().and_then(|latest| latest.as_ref().ok());
             self.check_launches(url, latest);
@@ -763,12 +772,7 @@ impl McpClientTools {
         }
     }
 
-    fn take_updates(
-        &self,
-        latest: Option<&Result<Release, String>>,
-        turn: Turn,
-        idle: impl Fn() -> bool,
-    ) {
+    fn take_updates(&self, latest: Option<&Result<Release, String>>, turn: Turn) {
         let indices: Vec<_> = self
             .lock_inner()
             .slots
@@ -797,12 +801,8 @@ impl McpClientTools {
             // A call to a server that is down waits for the new release's answer. One to a server
             // that is up never waits for the trial.
             let _restarting = candidate.previous.is_none().then_some(restarting);
-            if !idle() {
-                continue;
-            }
             let next = candidate.version;
             let trial = self.try_release(&candidate.entry, &next);
-            let still_idle = idle();
             let mut inner = self.lock_inner();
             if inner.closed {
                 return;
@@ -847,8 +847,8 @@ impl McpClientTools {
                 drop(inner);
                 continue;
             }
-            if !still_idle || in_use {
-                package.pending = true;
+            if in_use {
+                package.wait_for_call(&candidate.entry.name, &next);
                 drop(inner);
                 continue;
             }

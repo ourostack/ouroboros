@@ -2414,7 +2414,7 @@ fn package_line(server: &Value) -> Option<Line> {
             line.says.push_str(if server["status"] == "configured" {
                 "; automatic update waits for its first use"
             } else {
-                "; automatic update pending until idle"
+                "; automatic update under way"
             });
         }
         Some("auto") => {}
@@ -3895,17 +3895,22 @@ mod tests {
         fs::write(
             &npx,
             r#"#!/usr/bin/python3 -ISB
-import json, sys
+import json, os, sys, time
+def hold(name):
+    if os.path.exists('hold-' + name): open('held-' + name, 'w').close()
+    while os.path.exists('hold-' + name): time.sleep(0.01)
 assert sys.argv[1] == '-y' and sys.argv[3:] == ['--dir', 'friends']
 version = sys.argv[2].split('@')[-1]
 with open('starts', 'a') as log: print(version, file=log)
 if version.endswith('.59'):
     print('private diagnostic', file=sys.stderr)
     sys.exit(3)
+hold(version)
 for line in sys.stdin:
     req = json.loads(line)
     if 'id' not in req: continue
     if req.get('params', {}).get('arguments', {}).get('stop'): sys.exit(4)
+    if req['method'] == 'tools/call': hold('call')
     result = {
         'initialize': {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
             'serverInfo': {'name': 'friends-mcp-server', 'version': '0.1.0'}},
@@ -3976,6 +3981,177 @@ for line in sys.stdin:
         }
     }
 
+    /// Something the stand-in Friends stops at until it is let go: `call`, or a release's start.
+    #[cfg(unix)]
+    struct Held(std::path::PathBuf, std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Held {
+        fn new(root: &std::path::Path, what: &str) -> Self {
+            let held = Self(
+                root.join(format!("hold-{what}")),
+                root.join(format!("held-{what}")),
+            );
+            std::fs::write(&held.0, "").unwrap();
+            held
+        }
+
+        fn reached(&self) {
+            until(|| self.1.exists());
+        }
+
+        fn let_go(&self) {
+            std::fs::remove_file(&self.0).unwrap();
+        }
+    }
+
+    /// So that a check that fails doesn't leave what it held waiting for ever.
+    #[cfg(unix)]
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn until(happened: impl Fn() -> bool) {
+        let asked = std::time::Instant::now();
+        while !happened() {
+            assert!(asked.elapsed() < std::time::Duration::from_secs(120));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// An agent whose stand-in Friends runs alpha.57, asking the made-up npm on `port`.
+    #[cfg(unix)]
+    fn runs_friends(root: &std::path::Path, port: u16) -> Daemon {
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+        fake_friends(root);
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        let friends = json!({"command":"npx", "args":["-y","@ouro.bot/friends@0.1.0-alpha.57","--dir","friends"], "env":{"PATH":root}});
+        let config = json!({"name":"ada","outward":lane,"inner":lane,"desk":false,"mcpServers":{"friends":friends}});
+        std::fs::write(root.join("agent.json"), config.to_string()).unwrap();
+        let daemon = open_with_npm(root, port);
+        daemon.mcp_tools().ensure_connected();
+        daemon
+    }
+
+    #[cfg(unix)]
+    fn friends_now(daemon: &Daemon) -> Value {
+        daemon.mcp_tools().status_snapshot()["servers"][0].clone()
+    }
+
+    /// A model that answers once it is let go.
+    #[cfg(unix)]
+    struct Thinking(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+    #[cfg(unix)]
+    impl ouro_core::ModelExecutor for Thinking {
+        fn complete(
+            &self,
+            _: &ouro_core::ModelRequest,
+            _: &ouro_core::CancelToken,
+        ) -> Result<ouro_core::ModelStream, ouro_core::ModelError> {
+            let _ = self.0.lock().unwrap().recv();
+            let said = ouro_core::ModelEvent::TextDelta("Done.".into());
+            Ok(Box::new(std::iter::once(Ok(said))))
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_release_goes_in_while_a_turn_that_is_not_calling_it_runs() {
+        use ouro_daemon::{BackgroundScheduler, SchedulerConfig, SyntheticModel, TurnRequest};
+        use std::sync::{Arc, Mutex, mpsc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let npm = FakeNpm::new("0.1.0-alpha.58");
+        let daemon = Arc::new(runs_friends(&dir.path().join("ada.ouro"), npm.port()));
+        let scheduler = BackgroundScheduler::new(
+            Arc::clone(&daemon),
+            Arc::new(SyntheticModel),
+            SchedulerConfig::default(),
+        );
+        let (answer, thinking) = mpsc::channel();
+        let model = Thinking(Mutex::new(thinking));
+        std::thread::scope(|threads| {
+            // Gone when a check fails, which ends the turn.
+            let answer = answer;
+            let turn =
+                threads.spawn(|| daemon.run_turn(&TurnRequest::new("chat", "Morning!"), &model));
+            until(|| !daemon.active_turns(None).is_empty());
+            until(|| {
+                scheduler.tick();
+                friends_now(&daemon)["package"]["running"] == "0.1.0-alpha.58"
+            });
+            assert!(!turn.is_finished() && !daemon.active_turns(None).is_empty());
+            answer.send(()).unwrap();
+            turn.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_call_in_flight_keeps_its_connection_and_the_release_goes_in_after_it() {
+        use ouro_daemon::heart::copies::Turn;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ada.ouro");
+        let npm = FakeNpm::new("0.1.0-alpha.58");
+        let daemon = runs_friends(&root, npm.port());
+        let check = |port| (daemon.mcp_tools()).check_updates_on_loopback(port, Turn::Alone);
+        let ask = || (daemon.mcp_tools()).call("friends", "release", json!({}));
+        let starts = || {
+            let log = std::fs::read_to_string(root.join("starts")).unwrap();
+            log.lines().count()
+        };
+        let waits = "0.1.0-alpha.58 goes in once the call `friends` is answering now has ended";
+        // What `sense_status` and doctor each say of it.
+        let says_why = || {
+            let now = friends_now(&daemon);
+            assert_eq!(now["package"]["behind"], true);
+            assert_eq!(now["package"]["check_error"], waits);
+            let lines = mcp_lines(&daemon.status().unwrap()["mcp_servers"]);
+            let says = render("ada", &lines).join("\n");
+            assert!(says.contains(waits), "{says}");
+        };
+        let pid = friends_now(&daemon)["pid"].clone();
+
+        std::thread::scope(|threads| {
+            let held = Held::new(&root, "call");
+            let call = threads.spawn(ask);
+            held.reached();
+            // Nothing is tried for as long as the call goes on, however often it is looked at.
+            check(Some(npm.port()));
+            check(None);
+            assert_eq!((&friends_now(&daemon)["pid"], starts()), (&pid, 1));
+            says_why();
+            held.let_go();
+            assert_eq!(call.join().unwrap().unwrap().unwrap(), "0.1.0-alpha.57");
+
+            // One that begins while the release is tried keeps its connection too.
+            let trial = Held::new(&root, "0.1.0-alpha.58");
+            let checking = threads.spawn(|| check(None));
+            trial.reached();
+            std::fs::remove_file(root.join("held-call")).unwrap();
+            let held = Held::new(&root, "call");
+            let call = threads.spawn(ask);
+            held.reached();
+            trial.let_go();
+            checking.join().unwrap();
+            assert_eq!(friends_now(&daemon)["pid"], pid);
+            says_why();
+            held.let_go();
+            assert_eq!(call.join().unwrap().unwrap().unwrap(), "0.1.0-alpha.57");
+        });
+
+        check(None);
+        assert_eq!(ask().unwrap().unwrap(), "0.1.0-alpha.58");
+        let package = &friends_now(&daemon)["package"];
+        assert!(package["behind"] == false && package["check_error"].is_null());
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_restart_on_an_older_ouro_runs_the_last_friends_release_that_worked_there() {
@@ -4010,7 +4186,7 @@ for line in sys.stdin:
             render("ada", &mcp_lines(&daemon.status().unwrap()["mcp_servers"])).join("\n")
         };
         let check = |daemon: &Daemon, port: u16| {
-            (daemon.mcp_tools()).check_updates_on_loopback(Some(port), Turn::Alone, || true);
+            (daemon.mcp_tools()).check_updates_on_loopback(Some(port), Turn::Alone);
         };
         let npm = FakeNpm::new("0.1.0-alpha.62");
         let port = npm.port();
@@ -4103,7 +4279,7 @@ for line in sys.stdin:
         let (daemon, _) = restart(port);
         daemon
             .mcp_tools()
-            .check_updates_on_loopback(Some(port), Turn::Alone, || false);
+            .check_updates_on_loopback(Some(port), Turn::Alone);
         save("0.1.0-alpha.62");
         let (daemon, runs) = restart(port);
         assert_eq!(runs, "0.1.0-alpha.62");
@@ -4150,26 +4326,23 @@ for line in sys.stdin:
             printed
         };
         let report = || report_of(&daemon);
-        let check_on = |daemon: &Daemon, version: &str, turn: Turn, idle: &dyn Fn() -> bool| {
+        let check_on = |daemon: &Daemon, version: &str, turn: Turn| {
             let npm = FakeNpm::new(version);
-            daemon
-                .mcp_tools()
-                .check_updates_on_loopback(Some(npm.port()), turn, idle);
+            (daemon.mcp_tools()).check_updates_on_loopback(Some(npm.port()), turn);
         };
-        let check =
-            |version: &str, idle: &dyn Fn() -> bool| check_on(&daemon, version, Turn::Alone, idle);
+        let check = |version: &str| check_on(&daemon, version, Turn::Alone);
         let release = |name| tools.call(name, "release", json!({})).unwrap().unwrap();
         let current = || tools.status_snapshot()["servers"][1].clone();
         let old = "0.1.0-alpha.57";
         let new = "0.1.0-alpha.58";
-        check(new, &|| true);
+        check(new);
         assert!(current()["package"]["running"].is_null());
         assert!(!root.join("starts").exists(), "a check is not a first turn");
         assert_eq!(release("friends"), old);
         let before = report();
         assert!(before.contains("2 of 2 servers connected"));
         assert!(before.contains(
-            "`friends`: running 0.1.0-alpha.57, published 0.1.0-alpha.58; automatic update pending until idle"
+            "`friends`: running 0.1.0-alpha.57, published 0.1.0-alpha.58; automatic update under way"
         ));
         assert!(
             before
@@ -4178,11 +4351,8 @@ for line in sys.stdin:
 
         // Nobody chose anything for this server: it follows the agent's own setting.
         assert_eq!(current()["package"]["mode"], "auto");
-        check(new, &|| false);
-        assert_eq!(release("friends"), old);
-        assert!(report().contains("automatic update pending"));
         let first = current()["pid"].clone();
-        tools.check_updates_on_loopback(None, Turn::Alone, || true);
+        tools.check_updates_on_loopback(None, Turn::Alone);
         assert_eq!(release("friends"), new);
         assert_eq!(release("desk-fixed"), old);
         let good = current()["pid"].clone();
@@ -4193,8 +4363,7 @@ for line in sys.stdin:
         expected["mcpServers"]["friends"]["args"][1] = json!("@ouro.bot/friends@0.1.0-alpha.58");
         assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), expected);
 
-        let idle = std::cell::Cell::new(true);
-        check("0.1.0-alpha.59", &|| idle.replace(false));
+        check("0.1.0-alpha.59");
         let after = report();
         assert!(after.contains("nothing red, 1 unproven"));
         assert!(after.contains("running 0.1.0-alpha.58, published 0.1.0-alpha.59"));
@@ -4203,8 +4372,8 @@ for line in sys.stdin:
         assert_eq!(release("friends"), new);
         assert_eq!(current()["pid"], good);
         assert_eq!(fs::read_to_string(&file).unwrap(), saved);
-        check("0.1.0-alpha.9", &|| true);
-        check("invalid", &|| true);
+        check("0.1.0-alpha.9");
+        check("invalid");
         assert!(report().contains("published unknown"));
         assert_eq!(
             fs::read_to_string(root.join("starts"))
@@ -4223,19 +4392,20 @@ for line in sys.stdin:
         );
         expected["autoUpdate"] = json!(false);
         fs::write(&file, expected.to_string()).unwrap();
-        check("0.1.0-alpha.60", &|| true);
+        check("0.1.0-alpha.60");
         assert_eq!(current()["package"]["mode"], "paused");
         assert_eq!(release("friends"), new);
         expected["autoUpdate"] = json!(true);
         fs::write(&file, expected.to_string()).unwrap();
-        let idle = std::cell::Cell::new(true);
-        check("0.1.0-alpha.60", &|| {
-            if !idle.replace(false) {
-                // The trial is still under way, and a call to the working server doesn't wait.
-                assert_eq!(release("friends"), new);
-                ouro_daemon::hands::mcp_client::set_updates(&root, "friends", false).unwrap();
-            }
-            true
+        let trial = Held::new(&root, "0.1.0-alpha.60");
+        std::thread::scope(|threads| {
+            let checking = threads.spawn(|| check("0.1.0-alpha.60"));
+            trial.reached();
+            // The trial is still under way, and a call to the working server doesn't wait.
+            assert_eq!(release("friends"), new);
+            ouro_daemon::hands::mcp_client::set_updates(&root, "friends", false).unwrap();
+            trial.let_go();
+            checking.join().unwrap();
         });
         assert_eq!(current()["package"]["mode"], "pinned");
         assert_eq!(current()["pid"], good);
@@ -4255,13 +4425,13 @@ for line in sys.stdin:
         // replaces it in the file, and this machine follows once the registry has it.
         expected["mcpServers"]["friends"]["autoUpdate"] = json!(true);
         fs::write(&file, expected.to_string()).unwrap();
-        check("0.1.0-alpha.59", &|| true);
+        check("0.1.0-alpha.59");
         assert!(
             report().contains("agent.json names 0.1.0-alpha.60, which this machine takes once")
         );
-        check("0.1.0-alpha.60", &|| true);
+        check("0.1.0-alpha.60");
         assert_eq!(release("friends"), "0.1.0-alpha.60");
-        check("0.1.0-alpha.62", &|| true);
+        check("0.1.0-alpha.62");
         assert!(report().contains("0.1.0-alpha.62 needs ouro-v2 >=99.0.0"));
         assert_eq!(release("friends"), "0.1.0-alpha.60");
         assert_eq!(
@@ -4270,20 +4440,20 @@ for line in sys.stdin:
         );
 
         // While another machine is to take a release first, this one changes nothing. It follows
-        // on an idle tick once sync brings the file, and by itself if that never comes.
+        // on a later tick once sync brings the file, and by itself if that never comes.
         let saved = || fs::read_to_string(&file).unwrap();
         let before = saved();
-        check_on(&daemon, "0.1.0-alpha.61", Turn::Later, &|| true);
+        check_on(&daemon, "0.1.0-alpha.61", Turn::Later);
         assert!(report().contains("another of the agent's machines takes 0.1.0-alpha.61 first"));
         assert_eq!(release("friends"), "0.1.0-alpha.60");
         assert_eq!(saved(), before);
         fs::write(&file, before.replace("alpha.60", "alpha.61")).unwrap();
-        tools.check_updates_on_loopback(None, Turn::Later, || true);
+        tools.check_updates_on_loopback(None, Turn::Later);
         assert_eq!(release("friends"), "0.1.0-alpha.61");
         assert!(!report().contains("another of the agent's machines"));
-        check_on(&daemon, "0.1.0-alpha.63", Turn::Later, &|| true);
+        check_on(&daemon, "0.1.0-alpha.63", Turn::Later);
         assert_eq!(release("friends"), "0.1.0-alpha.61");
-        check_on(&daemon, "0.1.0-alpha.63", Turn::Later, &|| true);
+        check_on(&daemon, "0.1.0-alpha.63", Turn::Later);
         assert_eq!(release("friends"), "0.1.0-alpha.63");
 
         // Alpha.60 changed the form of the records, so machines that share them don't cross it one
@@ -4293,14 +4463,14 @@ for line in sys.stdin:
         let shared = open();
         shared.mcp_tools().ensure_connected();
         for turn in [Turn::First, Turn::Later, Turn::Later] {
-            check_on(&shared, "0.1.0-alpha.63", turn, &|| true);
+            check_on(&shared, "0.1.0-alpha.63", turn);
             assert!(report_of(&shared).contains("a form that older Friends can't read"));
             assert!(saved().contains("alpha.58"));
         }
         fs::write(&file, &new_form).unwrap();
         shared
             .mcp_tools()
-            .check_updates_on_loopback(None, Turn::First, || true);
+            .check_updates_on_loopback(None, Turn::First);
         let answer = shared.mcp_tools().call("friends", "release", json!({}));
         assert_eq!(answer.unwrap().unwrap(), "0.1.0-alpha.63");
 
@@ -4309,9 +4479,9 @@ for line in sys.stdin:
         let stuck = open();
         stuck.mcp_tools().ensure_connected();
         fs::write(&file, new_form.replace("alpha.63", "alpha.59")).unwrap();
-        check_on(&stuck, "0.1.0-alpha.59", Turn::First, &|| true);
+        check_on(&stuck, "0.1.0-alpha.59", Turn::First);
         assert!(report_of(&stuck).contains("after 0.1.0-alpha.59 failed"));
-        check_on(&stuck, "0.1.0-alpha.59.1", Turn::First, &|| true);
+        check_on(&stuck, "0.1.0-alpha.59.1", Turn::First);
         let answer = stuck.mcp_tools().call("friends", "release", json!({}));
         assert_eq!(answer.unwrap().unwrap(), "0.1.0-alpha.59.1");
         fs::write(&file, &new_form).unwrap();
@@ -4321,7 +4491,7 @@ for line in sys.stdin:
         fs::write(&file, good.replace("alpha.63", "alpha.62")).unwrap();
         let behind = open();
         behind.mcp_tools().ensure_connected();
-        check_on(&behind, "0.1.0-alpha.62", Turn::Alone, &|| true);
+        check_on(&behind, "0.1.0-alpha.62", Turn::Alone);
         assert!(report_of(&behind).contains("0.1.0-alpha.62 needs ouro-v2 >=99.0.0"));
 
         // A server whose release can't start gets the next one, which is what fixes it.
@@ -4329,7 +4499,7 @@ for line in sys.stdin:
         let broken = open();
         broken.mcp_tools().ensure_connected();
         assert!(report_of(&broken).contains("`friends` isn't running"));
-        check_on(&broken, "0.1.0-alpha.63", Turn::Alone, &|| true);
+        check_on(&broken, "0.1.0-alpha.63", Turn::Alone);
         assert!(!report_of(&broken).contains("isn't running"));
         let answer = broken.mcp_tools().call("friends", "release", json!({}));
         assert_eq!(answer.unwrap().unwrap(), "0.1.0-alpha.63");
