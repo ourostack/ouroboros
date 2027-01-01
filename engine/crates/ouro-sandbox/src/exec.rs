@@ -15,9 +15,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod descendants;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerHandle {
     pub runtime: ContainerRuntime,
@@ -185,20 +182,38 @@ fn clip(text: &str, max_chars: usize) -> (String, bool) {
 
 /// Terminates the whole process tree (and the named container, when there is one).
 pub fn kill_tree(pid: u32, container: Option<&ContainerHandle>) {
-    procinfo::kill_group(pid);
-    if let Some(c) = container {
-        remove_container(c);
+    let _ = try_kill_tree(pid, container);
+}
+
+fn stop_tree(pid: u32, _same: impl FnOnce(&crate::ProcInfo) -> bool) -> std::io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        ouro_core::process_tree::Workers::stop_if(pid, || {
+            procinfo::inspect(pid).map(|info| info.as_ref().is_some_and(_same))
+        })
+        .finish_tree()
     }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    procinfo::try_kill_group(pid)
 }
 
 /// Unlike best-effort cleanup, a job stop needs to know whether anything was signalled.
 pub fn try_kill_tree(pid: u32, container: Option<&ContainerHandle>) -> std::io::Result<bool> {
-    let stopped = procinfo::try_kill_group(pid)?;
+    try_kill_tree_if(pid, container, |_| true)
+}
+
+/// A saved job or foreground note must still name the root after its handle has been opened.
+pub fn try_kill_tree_if(
+    pid: u32,
+    container: Option<&ContainerHandle>,
+    same: impl FnOnce(&crate::ProcInfo) -> bool,
+) -> std::io::Result<bool> {
+    let stopped = stop_tree(pid, same);
     if let Some(c) = container {
-        try_remove_container(c)?;
-        return Ok(true);
+        let removed = try_remove_container(c);
+        return stopped.and(removed).map(|_| true);
     }
-    Ok(stopped)
+    stopped
 }
 
 pub(crate) fn remove_container(c: &ContainerHandle) {
@@ -272,6 +287,9 @@ pub fn run(
         #[cfg(unix)]
         let ended = procinfo::exited(&mut child);
         #[cfg(not(unix))]
+        #[cfg(not(windows))]
+        let ended = ouro_core::hooks::peek_child(&mut child).map(|status| status.is_some());
+        #[cfg(windows)]
         let ended = child.try_wait().map(|status| status.is_some());
         if !matches!(ended, Ok(false)) {
             break;
@@ -291,7 +309,7 @@ pub fn run(
     let output_open = || [&out, &err].into_iter().flatten().any(|r| !r.is_finished());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let workers = (interrupted && !matches!(launch.backend, BackendKind::Container { .. }))
-        .then(|| descendants::Workers::stop(child.id()));
+        .then(|| ouro_core::process_tree::Workers::stop(child.id()));
     let stopped = foreground.end(interrupted, output_open, || {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(workers) = workers {

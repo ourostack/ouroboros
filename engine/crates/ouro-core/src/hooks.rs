@@ -1095,6 +1095,11 @@ fn run_command(
     let mut child = cmd
         .spawn()
         .map_err(|e| Failure::failed(format!("cannot start `{command}`: {e}")))?;
+    let identity = child_identity(&child).map_err(|error| {
+        let _ = child.kill();
+        let _ = child.wait();
+        Failure::failed(format!("cannot identify `{command}`: {error}"))
+    })?;
     if let Some(mut stdin) = child.stdin.take() {
         let mut payload = envelope.to_string();
         if cfg!(windows) {
@@ -1116,22 +1121,22 @@ fn run_command(
             && let Ok(read) = stdout.try_recv()
         {
             if let Err(why) = read {
-                stop_process_group(&mut child);
+                stop_process_group(&mut child, &identity);
                 return Err(Failure::failed(why));
             }
             early = Some(read);
         }
-        match child.try_wait() {
+        match peek_child(&mut child) {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
-                stop_process_group(&mut child);
+                stop_process_group(&mut child, &identity);
                 return Err(Failure::failed(format!("cannot wait for `{command}`: {e}")));
             }
         }
         let now = Instant::now();
         if now >= deadline {
-            stop_process_group(&mut child);
+            stop_process_group(&mut child, &identity);
             return Err(Failure::timed_out(format!(
                 "timed out after {timeout_ms} ms"
             )));
@@ -1144,14 +1149,15 @@ fn run_command(
         None => match stdout.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(read) => read,
             Err(_) => {
-                kill_group(child.id());
+                stop_process_group(&mut child, &identity);
                 return Err(Failure::timed_out(format!(
                     "timed out after {timeout_ms} ms: the hook exited, but a process it started kept its output open"
                 )));
             }
         },
-    }
-    .map_err(Failure::failed)?;
+    };
+    let _ = child.wait();
+    let out = out.map_err(Failure::failed)?;
     let stdout =
         crate::console::read(&out).ok_or_else(|| Failure::failed("hook output is not UTF-8"))?;
     let stderr = stderr
@@ -1209,11 +1215,52 @@ fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>, cap: usize, strict: bool
     rx
 }
 
+pub struct ChildIdentity {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    inner: crate::process_tree::ChildIdentity,
+}
+
+pub fn child_identity(child: &Child) -> std::io::Result<ChildIdentity> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        crate::process_tree::child_identity(child).map(|inner| ChildIdentity { inner })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = child;
+        Ok(ChildIdentity {})
+    }
+}
+
 /// Stops a child launched with [`own_process_group`] and everything it started, then reaps it.
-pub fn stop_process_group(child: &mut Child) {
-    kill_group(child.id());
-    let _ = child.kill();
-    let _ = child.wait();
+pub fn stop_process_group(child: &mut Child, _identity: &ChildIdentity) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if !matches!(
+            crate::process_tree::stop_child(child, &_identity.inner),
+            Ok(false)
+        ) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        kill_group(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+pub fn peek_child(child: &mut Child) -> std::io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        crate::process_tree::try_wait(child)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        child.try_wait()
+    }
 }
 
 #[cfg(unix)]
@@ -1228,16 +1275,23 @@ pub fn own_process_group(_cmd: &mut Command) {}
 /// Stops the group even when the launcher exited but its children kept the pipes open.
 #[cfg(unix)]
 pub fn kill_group(pid: u32) {
-    let group = format!("-{pid}");
-    for kill in ["/bin/kill", "/usr/bin/kill"] {
-        let sent = Command::new(kill)
-            .args(["-s", "KILL", "--", &group])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if sent.is_ok_and(|status| status.success()) {
-            return;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let _ = crate::process_tree::Workers::stop(pid).finish_tree();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let group = format!("-{pid}");
+        for kill in ["/bin/kill", "/usr/bin/kill"] {
+            let sent = Command::new(kill)
+                .args(["-s", "KILL", "--", &group])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if sent.is_ok_and(|status| status.success()) {
+                return;
+            }
         }
     }
 }

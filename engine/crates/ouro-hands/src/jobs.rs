@@ -11,7 +11,7 @@ use ouro_sandbox::inspect_job_process as inspect_process;
 use ouro_sandbox::inspect_process;
 use ouro_sandbox::{
     CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox, SandboxError,
-    SandboxSpec, boot_session_id, booted_at, kill_tree, open_plain, try_kill_tree,
+    SandboxSpec, boot_session_id, booted_at, kill_tree, open_plain, try_kill_tree_if,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -343,10 +343,15 @@ impl JobManager {
                 let Ok((mut detached, finish)) = starts.recv() else {
                     return;
                 };
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let observed = ouro_core::process_tree::wait(&detached.child);
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let status = detached.child.wait().ok();
+                let _finishing = finish.lock().unwrap_or_else(PoisonError::into_inner);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let status = observed.and_then(|_| detached.child.wait()).ok();
                 let code =
                     read_exit(&dir, &job_id).or_else(|| status.and_then(ouro_sandbox::exit_code));
-                let _finishing = finish.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Ok(Some(job)) = store.get_job(&job_id)
                     && job.status == JobStatus::Running
                 {
@@ -440,14 +445,18 @@ impl JobManager {
 
     /// The record and whether this caller changed a running job to killed.
     pub fn kill_if_running(&self, id: &str) -> Result<(JobRecord, bool), JobError> {
-        self.kill_with(id, inspect_process, try_kill_tree)
+        self.kill_with(id, inspect_process, |job, container| {
+            try_kill_tree_if(job.pid, container, |info| {
+                token(info.start_token) == job.start_time_ns
+            })
+        })
     }
 
     fn kill_with(
         &self,
         id: &str,
         inspect: impl Fn(u32) -> Look,
-        stop: impl FnOnce(u32, Option<&ContainerHandle>) -> std::io::Result<bool>,
+        stop: impl FnOnce(&JobRecord, Option<&ContainerHandle>) -> std::io::Result<bool>,
     ) -> Result<(JobRecord, bool), JobError> {
         let job = self.recorded(id)?;
         if job.status != JobStatus::Running {
@@ -482,7 +491,7 @@ impl JobManager {
         if job.status != JobStatus::Running {
             return Ok((job, false));
         }
-        if !stop(job.pid, container_of(&job).as_ref())
+        if !stop(&job, container_of(&job).as_ref())
             .map_err(|error| JobError::StopFailed(id.into(), error))?
         {
             return Ok((self.status(id)?, false));
@@ -755,7 +764,7 @@ mod tests {
             jobs.status_with("job-kept", failed).unwrap().status,
             JobStatus::Running
         );
-        let no_signal = |_: u32, _: Option<&ContainerHandle>| -> std::io::Result<bool> {
+        let no_signal = |_: &JobRecord, _: Option<&ContainerHandle>| -> std::io::Result<bool> {
             panic!("an unverified or finished job must never be signalled")
         };
         let stopped = jobs.kill_with("job-kept", failed, no_signal);

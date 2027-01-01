@@ -18,6 +18,8 @@ pub mod ouro_cli;
 pub mod panics;
 pub mod policy;
 pub mod private_files;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod process_tree;
 pub mod redact;
 pub mod subagent;
 pub mod telemetry;

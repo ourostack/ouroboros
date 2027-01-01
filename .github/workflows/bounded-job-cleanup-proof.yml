@@ -1,0 +1,96 @@
+name: Bounded job cleanup proof
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [lane/bounded-job-cleanup-5578]
+  pull_request:
+    paths:
+      - "engine/crates/ouro-sandbox/**"
+      - "engine/crates/ouro-core/src/hooks.rs"
+      - "engine/crates/ouro-core/src/ouro_cli.rs"
+      - "engine/crates/ouro-core/src/macos_keychain.rs"
+      - "engine/crates/ouro-core/src/process_tree.rs"
+      - "engine/crates/ouro-core/Cargo.toml"
+      - "engine/crates/ouro-hands/**"
+      - "engine/crates/ouro-mcp/**"
+      - "engine/crates/ouro-cli/tests/stop_ends_commands.rs"
+      - "engine/crates/ouro-daemon/**"
+      - "engine/test-support/escaped_command.rs"
+      - "engine/Cargo.lock"
+      - ".github/workflows/bounded-job-cleanup-proof.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build a disposable GNU timeout on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bounded-job-cleanup-proof"
+          cd "$RUNNER_TEMP/bounded-job-cleanup-proof"
+          curl --fail --location --max-time 120 https://ftp.gnu.org/gnu/coreutils/coreutils-9.7.tar.xz -o coreutils-9.7.tar.xz
+          tar -xf coreutils-9.7.tar.xz
+          cd coreutils-9.7
+          ./configure --disable-nls --disable-acl --disable-xattr --disable-libcap
+          make -j2
+          mkdir -p "$GITHUB_WORKSPACE/engine/target"
+          cp src/timeout "$GITHUB_WORKSPACE/engine/target/fixture-timeout"
+          "$GITHUB_WORKSPACE/engine/target/fixture-timeout" --version
+      - name: Prove the pre-fix failures in a disposable worktree
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir -p "$RUNNER_TEMP/bounded-job-cleanup-proof"
+          git fetch --no-tags --depth=1 origin 4b3bdfde170f6683e485be227b74caf2a3f6a7c4
+          git worktree add --detach "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline" 4b3bdfde170f6683e485be227b74caf2a3f6a7c4
+          mkdir -p "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline/engine/target"
+          mkdir -p "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline/engine/test-support"
+          # Keep baseline production unchanged; the current harness retires failures by finite expiry only.
+          cp engine/crates/ouro-sandbox/tests/escaped_workers.rs "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline/engine/crates/ouro-sandbox/tests/escaped_workers.rs"
+          cp engine/test-support/escaped_command.rs "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline/engine/test-support/escaped_command.rs"
+          if [ "$RUNNER_OS" = macOS ]; then
+            cp engine/target/fixture-timeout "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline/engine/target/fixture-timeout"
+          fi
+          cd "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline/engine"
+          set +e
+          cargo test --locked -p ouro-sandbox escaped_workers -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline.log"
+          result=${PIPESTATUS[0]}
+          set -e
+          test "$result" = 101
+          test "$(grep -c 'escaped workers remained:' "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline.log")" = 3
+          test "$(grep -c 'fixture retired: no test-owned workers remain' "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline.log")" = 3
+          ! grep -q 'cleanup_pending' "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline.log"
+      - name: Reproduce background, shutdown and left-behind workers
+        working-directory: engine
+        run: |
+          set -eo pipefail
+          cargo test --locked -p ouro-sandbox -p ouro-hands -p ouro-core -p ouro-mcp -p ouro-cli escaped_workers -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/bounded-job-cleanup-proof/fixed.log"
+          ! grep -q 'separate-group stand-in' "$RUNNER_TEMP/bounded-job-cleanup-proof/fixed.log"
+          cargo test --locked -p ouro-sandbox foreground -- --nocapture --test-threads=1
+          cargo test --locked -p ouro-core partial_discovery_still_stops_the_known_worker -- --nocapture
+          cargo test --locked -p ouro-core a_refused_saved_identity_leaves_its_process_untouched -- --nocapture
+      - name: Check the shared stopper
+        working-directory: engine
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked -p ouro-core -p ouro-sandbox -p ouro-hands -p ouro-mcp --all-targets -- -D warnings
+      - name: Preserve proof
+        if: always()
+        run: echo "Commit ${{ github.sha }}; runner ${{ matrix.os }}. See the exact worker identities and survivor assertions in the test log." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bounded-job-cleanup-${{ matrix.os }}-${{ github.sha }}
+          path: ${{ runner.temp }}/bounded-job-cleanup-proof/*.log
