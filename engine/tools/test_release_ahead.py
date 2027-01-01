@@ -175,6 +175,15 @@ class Find(Git):
                 self.assertEqual(self.find(), (None, False))
                 self.mac_run[what] = was
 
+    def test_a_mac_without_the_current_startup_verifier_is_not_reused(self):
+        self.commits.append(self.commit("engine/tools/package-release.py"))
+        subprocess.run(["git", "pull", "-q"], check=True)
+        self.built(4)
+        self.passed_at = "2026-12-30T00:00:00Z"
+        self.assertEqual(self.find(), (None, False))
+        self.mac_run["head_sha"] = self.commits[4]
+        self.assertEqual(self.find(), (4, True))
+
 
 class Stamp(Git):
     def setUp(self):

@@ -24,12 +24,12 @@ if [ "$TARGET" = aarch64-apple-darwin ]; then
     if [ "$b" = ouro-v2 ]; then ENTITLEMENTS=(--entitlements engine/crates/ouro-cli/ouro-v2.entitlements); fi
     codesign --force --options runtime ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} --identifier "bot.ouro.$b" --sign - "$OUT/$b"
   done
-  test "$("$OUT/ouro-v2" --version)" = "ouro-v2 $OURO_V2_VERSION ($(git rev-parse HEAD))"
   "$OUT/ouro-v2" help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
   python3 engine/tools/lived-in/run_lived_in.py --mode strict --bin-dir "$OUT"
 else
-  # A Mac with an Apple chip can't run these, so only their kind is checked.
-  for b in "${BINS[@]}"; do grep x86_64 <<< "$(file "$OUT/$b")"; done
+  for b in "${BINS[@]}"; do grep x86_64 <<< "$(file -b "$OUT/$b")"; done
 fi
+python3 engine/tools/package-release.py verify-binaries \
+  --bin-dir "$OUT" --version "$OURO_V2_VERSION" --commit "$(git rev-parse HEAD)"
 mkdir -p "$TO"
 cp "${BINS[@]/#/$OUT/}" "$TO/"

@@ -36,7 +36,7 @@ OTHER_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_6
 # What starts a release when it changes: `on.push.paths` in rust-v2-release.yml. A test compares the two.
 MADE_OF = (
     "engine/Cargo.toml", "engine/Cargo.lock", "engine/rust-toolchain.toml", "engine/build-commit.rs", "engine/crates", "engine/senses",
-    "engine/.cargo", ".cargo", "engine/Dockerfile.v2", "engine/.dockerignore", "engine/tools/package-release.py", "engine/tools/release_mac.py",
+    "engine/.cargo", ".cargo", "engine/Dockerfile.v2", "engine/.dockerignore", "engine/tools/package-release.py", "engine/tools/test_release_binaries.py", "engine/tools/release_mac.py",
     "engine/tools/release_ahead.py", "engine/tools/release_ahead_macos.sh", "engine/tools/Register-OuroStartup.ps1", "engine/tools/lived-in",
     ".github/workflows/rust-v2-release.yml", ".github/workflows/rust-v2-release-macos.yml",
 )
@@ -44,7 +44,7 @@ MADE_OF = (
 RECENT = numbers.RECENT
 # How a Mac builds and checks a release. A Mac keeps the copies it began with, so what it makes counts only for a commit that has
 # the same ones: a check that a commit adds is a check its own release has to pass.
-HOW = ("engine/tools/release_ahead.py", "engine/tools/release_ahead_macos.sh", f".github/workflows/{MACS}")
+HOW = ("engine/tools/release_ahead.py", "engine/tools/release_ahead_macos.sh", "engine/tools/package-release.py", f".github/workflows/{MACS}")
 LOOK = 30  # seconds between looks at a build that's still going
 # Minutes a landed commit waits for its build ahead to end. One took 13 to 20 on 31 December 2026 (Slugger). A build that takes
 # longer is stuck, and the release is built after the merge, which only then asks for its Mac.
