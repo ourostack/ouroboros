@@ -4364,6 +4364,267 @@ fn cancelling_a_note_only_orphan_prevents_its_command_and_its_wake() {
     }
 }
 
+/// What `machine` last said to the other copies.
+fn note_of(w: &World, machine: &str) -> Value {
+    let handed = w.handed.as_ref().unwrap().lock().unwrap();
+    let sealed = BASE64.decode(&handed[machine].1).unwrap();
+    let (nonce, text) = sealed.split_at(24);
+    let key = XChaCha20Poly1305::new(&[0; 32].into());
+    let text = key.decrypt(XNonce::from_slice(nonce), text).unwrap();
+    serde_json::from_slice(&text).unwrap()
+}
+
+/// Has `machine` say `note`, as another build of it would.
+fn say_as(w: &World, machine: &str, note: &Value) {
+    let (key, nonce) = (XChaCha20Poly1305::new(&[0; 32].into()), [9; 24]);
+    let text = key.encrypt(XNonce::from_slice(&nonce), note.to_string().as_bytes());
+    let line = BASE64.encode([&nonce[..], &text.unwrap()].concat());
+    let said = (w.clock.now_ms() / 1_000, line);
+    let handed = w.handed.as_ref().unwrap();
+    handed.lock().unwrap().insert(machine.into(), said);
+}
+
+/// The command watches in `machine`'s last note.
+fn told_watches(w: &World, machine: &str) -> Vec<String> {
+    let note = note_of(w, machine);
+    let watches = note["command_watches"].as_array().into_iter().flatten();
+    watches
+        .map(|watch| watch["task"]["id"].as_str().unwrap().into())
+        .collect()
+}
+
+/// A command watch of `copy`'s own, or one it had before, with `monitor` in its record.
+fn keep_watch(copy: &Copy, id: &str, now: u64, status: &str, monitor: Value) {
+    let task = json!({
+        "id": id, "title": id, "prompt": "remember fictional delivery",
+        "schedule": "when a line matches READY", "one_shot": true, "status": status,
+        "enabled": status == ouro_arc::TASK_WATCHING, "created_at_ms": now,
+        "created_by_session": "cli", "trust": "Family", "machine_id": copy.machine
+    });
+    let mut body = json!({
+        "job_id": format!("job-{id}"), "command": "fictional-command-that-must-not-run",
+        "cwd": "/", "wake_on": "line", "pattern": "^READY",
+        "expires_at_ms": now + 600 * MINUTE, "max_wakes": 1
+    });
+    let fields = monitor.as_object().unwrap().clone();
+    body.as_object_mut().unwrap().extend(fields);
+    for (kind, body) in [
+        (ouro_arc::KIND_SCHEDULED_TASKS, task),
+        (ouro_arc::KIND_JOB_MONITORS, body),
+    ] {
+        match copy.store.get_record(kind, id).unwrap() {
+            Some(rec) => copy.store.cas_update(kind, id, rec.generation, &body),
+            None => copy.store.put_record(kind, id, &body),
+        }
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_note_does_not_grow_with_watches_that_are_over() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let now = w.clock.now_ms();
+    let beat = || {
+        w.clock.advance(30 * SECOND);
+        first.copies.beat();
+        second.copies.beat();
+    };
+    keep_watch(&first, "going", now, ouro_arc::TASK_WATCHING, json!({}));
+    // Its command has ended, but its wake is still to be given.
+    let wake = json!({"reason": "exited", "at_ms": now, "last": true});
+    let waiting = json!({"wake": wake, "ended": {"reason": "exited", "exit_code": 0}});
+    keep_watch(&first, "to-wake", now, ouro_arc::TASK_WATCHING, waiting);
+    beat();
+    beat();
+    let before = note_of(&w, "mini")["command_watches"].clone();
+    assert_eq!(told_watches(&w, "mini"), ["going", "to-wake"]);
+    for n in 0..50 {
+        let over = |kind: &str, status: &str, monitor: Value| {
+            keep_watch(&first, &format!("{kind}-{n}"), now, status, monitor);
+        };
+        over("finished", "completed", json!({"done": true}));
+        over(
+            "cancelled",
+            "cancelled",
+            json!({"done": true, "wake": wake}),
+        );
+        over(
+            "resumed",
+            "completed",
+            json!({"done": true, "control_epoch": 2}),
+        );
+        over("moved", "completed", json!({"done": true, "copy_epoch": 1}));
+    }
+    beat();
+    assert_eq!(note_of(&w, "mini")["command_watches"], before);
+    assert!(
+        second
+            .store
+            .list(ouro_arc::KIND_JOB_MONITORS)
+            .unwrap()
+            .is_empty()
+    );
+    // The agent's own record of them stays.
+    assert_eq!(
+        first.store.list(ouro_arc::KIND_JOB_MONITORS).unwrap().len(),
+        202
+    );
+}
+
+#[test]
+fn the_end_of_a_watch_taken_over_is_told_until_the_machine_it_came_from_knows() {
+    let (w, first, second) = watch_before_loss(true);
+    w.pass(5 * MINUTE, &[&second]);
+    until_printed(&[&second], "orphan-watch", "READY fictional delivery");
+    w.pass(MINUTE, &[&second]);
+    assert_eq!(total(&[&second], "remember fictional delivery"), 1);
+    assert_eq!(told_watches(&w, "studio"), ["orphan-watch"]);
+
+    // A third machine hears both only after they went quiet. The first one's last note still has
+    // the watch going.
+    w.bundle("third");
+    let third = w.start("third");
+    w.pass(8 * MINUTE, &[&third]);
+    assert_eq!(total(&[&third], "remember fictional delivery"), 0);
+    assert!(third.store.list_jobs(None).unwrap().is_empty());
+
+    let all = [&first, &second, &third];
+    w.pass(4 * MINUTE, &all);
+    assert_eq!(total(&all, "remember fictional delivery"), 1);
+    for copy in all {
+        assert!(
+            told_watches(&w, copy.machine).is_empty(),
+            "{}",
+            copy.machine
+        );
+        let watch = copy
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch");
+        assert_eq!(
+            watch.unwrap().unwrap().body["done"],
+            true,
+            "{}",
+            copy.machine
+        );
+    }
+}
+
+#[test]
+fn every_machine_that_knew_a_moved_or_paused_watch_learns_that_it_ended() {
+    for before in [
+        json!({"copy_epoch": 1}),
+        json!({"copy_epoch": 1, "control_epoch": 2}),
+    ] {
+        let w = World::new();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        w.pass(2 * MINUTE, &[&first, &second]);
+        let now = w.clock.now_ms();
+        let beat = || {
+            w.clock.advance(15 * SECOND);
+            first.copies.beat();
+            second.copies.beat();
+            assert!(second.scheduler.tick().errors.is_empty());
+        };
+        let end = |id| {
+            let rec = first
+                .store
+                .get_record(ouro_arc::KIND_JOB_MONITORS, id)
+                .unwrap();
+            let mut monitor = rec.unwrap().body;
+            monitor["done"] = true.into();
+            keep_watch(&first, id, now, "completed", monitor);
+        };
+        let known = || {
+            let rec = second
+                .store
+                .get_record(ouro_arc::KIND_JOB_MONITORS, "moved");
+            rec.unwrap().unwrap().body["done"].clone()
+        };
+        keep_watch(
+            &first,
+            "moved",
+            now,
+            ouro_arc::TASK_WATCHING,
+            before.clone(),
+        );
+        (0..3).for_each(|_| beat());
+        assert_eq!(known(), false, "{before}");
+        end("moved");
+        (0..4).for_each(|_| beat());
+        assert_eq!(known(), true, "{before}");
+        for machine in ["mini", "studio"] {
+            assert!(told_watches(&w, machine).is_empty(), "{machine} {before}");
+        }
+    }
+}
+
+#[test]
+fn a_moved_watch_that_is_over_is_told_while_a_machine_cannot_be_read() {
+    let w = World::new();
+    let first = w.start("mini");
+    let now = w.clock.now_ms();
+    let over = |id, mut monitor: Value| {
+        monitor["done"] = true.into();
+        keep_watch(&first, id, now, "completed", monitor);
+    };
+    over("finished", json!({}));
+    over("moved", json!({"copy_epoch": 1}));
+    over("resumed", json!({"control_epoch": 2}));
+    let handed = w.handed.as_ref().unwrap();
+    let unreadable = (now / 1_000, "not a note".to_string());
+    handed.lock().unwrap().insert("studio".into(), unreadable);
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    assert_eq!(told_watches(&w, "mini"), ["moved", "resumed"]);
+
+    // It can be read again, and has none of them going.
+    let second = w.start("studio");
+    for copy in [&second, &first] {
+        w.clock.advance(30 * SECOND);
+        copy.copies.beat();
+    }
+    assert!(told_watches(&w, "mini").is_empty());
+}
+
+#[test]
+fn a_note_of_the_build_before_with_watches_that_are_over_keeps_none_in_this_ones() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    let now = w.clock.now_ms();
+    // That build also tells its own that are over, and the other machine's that it once paused.
+    keep_watch(&first, "finished", now, ouro_arc::TASK_WATCHING, json!({}));
+    let moved = json!({"copy_epoch": 1, "control_epoch": 2});
+    keep_watch(&second, "moved", now, ouro_arc::TASK_WATCHING, moved);
+    w.clock.advance(15 * SECOND);
+    first.copies.beat();
+    second.copies.beat();
+    let mut note = note_of(&w, "mini");
+    let rows = [note.clone(), note_of(&w, "studio")]
+        .map(|note| note["command_watches"][0].clone())
+        .map(|mut row| {
+            row["task"]["status"] = "completed".into();
+            row["task"]["enabled"] = false.into();
+            row["monitor"]["done"] = true.into();
+            row
+        });
+    note["command_watches"] = rows.into_iter().collect();
+    note["watches"] = json!([]);
+    note["at_ms"] = (w.clock.now_ms() + 1).into();
+    say_as(&w, "mini", &note);
+    let ended = json!({"copy_epoch": 1, "control_epoch": 2, "done": true});
+    keep_watch(&second, "moved", now, "completed", ended);
+    // It stays quiet from here on, so its watch would be taken if it still went.
+    w.pass(6 * MINUTE, &[&second]);
+    assert!(told_watches(&w, "studio").is_empty());
+    assert_eq!(total(&[&second], "remember fictional delivery"), 0);
+    let taken = second
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, "finished");
+    assert!(taken.unwrap().is_none());
+}
+
 #[test]
 fn a_watch_stays_note_only_while_its_owner_answers() {
     let (w, first, second) = watch_before_loss(false);
