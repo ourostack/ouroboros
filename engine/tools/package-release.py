@@ -10,6 +10,7 @@ Usage:
   package-release.py package --binary <path> [--binary <path>...] --target <triple> --version <ver> --format <tar.gz|zip> --out-dir <dir> [--license <path>]
   package-release.py checksums --dir <dir> --output <path>
   package-release.py verify --dir <dir> --checksums <path> [--expect-binary <name>...]
+  package-release.py verify-binaries --bin-dir <dir> --version <ver> --commit <sha>
   package-release.py self-test --binary <path> [--binary <path>...] [--license <path>]
 """
 
@@ -20,6 +21,7 @@ import io
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -33,6 +35,48 @@ CHECKSUM_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\s/\\]+)$")
 # Reproducible archive timestamps (Unix epoch for tar/gzip, DOS epoch for zip).
 FIXED_TAR_MTIME = 0
 FIXED_ZIP_DATE_TIME = (1980, 1, 1, 0, 0, 0)
+
+# Release smoke check, #6031, 31 December 2026: --version should exit immediately;
+# 30 seconds leaves startup headroom on busy runners while bounding a hung binary.
+VERSION_TIMEOUT_SECONDS = 30
+
+
+def verify_binaries(directory: pathlib.Path, version: str, commit: str) -> None:
+    """Start every shipped program, without starting its service or using credentials."""
+    inventory = pathlib.Path(__file__).resolve().parents[1] / "crates/ouro-core/release-binaries.txt"
+    names = inventory.read_text(encoding="utf-8").split()
+    if not names:
+        raise RuntimeError(f"{inventory}: empty release binary inventory")
+    for name in names:
+        binary = directory.resolve() / normalize_binary_name(name, os.name == "nt")
+        expected = f"{name} {version} ({commit})"
+        command = [str(binary), "--version"]
+        try:
+            result = subprocess.run(
+                command, check=True, capture_output=True, text=True,
+                timeout=VERSION_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"{binary}: --version timed out after {VERSION_TIMEOUT_SECONDS} seconds; "
+                f"run {command!r} to diagnose startup"
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"{binary}: --version exited {exc.returncode}; stdout={exc.stdout!r}, "
+                f"stderr={exc.stderr!r}; run {command!r} to diagnose startup"
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(
+                f"{binary}: cannot start --version: {exc}; rebuild this program and run {command!r}"
+            ) from exc
+        actual = result.stdout.removesuffix("\n")
+        if actual != expected:
+            raise RuntimeError(
+                f"{binary}: expected {expected!r}, got {actual!r}; stderr={result.stderr!r}; "
+                f"rebuild with version {version!r} at commit {commit!r} and run {command!r}"
+            )
+        print(actual)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -375,6 +419,11 @@ def main(argv: list[str]) -> int:
     p_self.add_argument("--binary", action="append", type=pathlib.Path, required=True)
     p_self.add_argument("--license", type=pathlib.Path, default=None)
 
+    p_bins = sub.add_parser("verify-binaries", help="Start every shipped program and check its exact build identity")
+    p_bins.add_argument("--bin-dir", type=pathlib.Path, required=True)
+    p_bins.add_argument("--version", required=True)
+    p_bins.add_argument("--commit", required=True)
+
     args = parser.parse_args(argv)
     if args.cmd == "package":
         archive, digest = package_archive(
@@ -390,6 +439,8 @@ def main(argv: list[str]) -> int:
         print(f"verified {count} archive(s) against {args.checksums.name}")
     elif args.cmd == "self-test":
         run_self_test(args.binary, args.license)
+    elif args.cmd == "verify-binaries":
+        verify_binaries(args.bin_dir, args.version, args.commit)
     return 0
 
 
