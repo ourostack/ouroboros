@@ -625,6 +625,41 @@ mod tests {
     }
 
     #[test]
+    fn news_on_an_own_beat_is_told_at_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open(&dir.path().join("body.db")).unwrap();
+        let beat = |turn: &str, free_bytes: u64| {
+            let disk = Some(Disk {
+                free_bytes,
+                total_bytes: 100,
+            });
+            let past = &Vec::new;
+            let session = "habit:heartbeat";
+            sense_in(
+                Some(turn),
+                &arc,
+                dir.path(),
+                &[],
+                session,
+                disk,
+                None,
+                past,
+                1,
+            )
+            .text
+        };
+        for turn in ["a", "b", "c"] {
+            beat(turn, 90);
+        }
+        let own = beat("d", 1);
+        assert!(
+            own.contains("this beat is your own") && !own.contains("disk"),
+            "{own}"
+        );
+        assert!(beat("e", 1).contains("coming due: disk 1% free"));
+    }
+
+    #[test]
     fn a_beat_run_again_after_a_restart_is_what_it_was() {
         let mut last = Baseline::default();
         let mut own = |turn: &str| last.own_beat(turn, Some(2), false);
