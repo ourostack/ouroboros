@@ -2253,10 +2253,10 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     now["maintenance"] = json!(maintaining);
     record(root, &now);
     if maintaining {
-        if let Some(going) = &going {
-            if let Err(e) = going.at("tidying the repository; later changes are pushed after it") {
-                crate::printing::say_err!("bundle sync: could not record its step: {e}");
-            }
+        if let Some(going) = &going
+            && let Err(e) = going.at("tidying the repository; later changes are pushed after it")
+        {
+            crate::printing::say_err!("bundle sync: could not record its step: {e}");
         }
         if let Err(why) = tidy(root, stopped) {
             crate::printing::say_err!(
