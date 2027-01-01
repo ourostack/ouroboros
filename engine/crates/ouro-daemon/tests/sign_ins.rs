@@ -1,13 +1,13 @@
 //! A daemon that starts after macOS set the login keychain aside. The rules for what comes back
 //! are tested in ouro-vault's `tests/keychain.rs`.
 
+use super::patience::until;
 use ouro_daemon::Daemon;
 use ouro_vault::stand_in::StandIn;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 const EMAIL: &str = "ada@keychain-test.invalid";
 
@@ -21,14 +21,6 @@ fn start(root: &Path) -> Arc<Daemon> {
     let daemon = Arc::new(Daemon::open(root).unwrap());
     ouro_daemon::heart::sign_ins::keep(&daemon);
     daemon
-}
-
-fn soon(what: &str, done: impl Fn() -> bool) {
-    let end = Instant::now() + Duration::from_secs(50);
-    while !done() {
-        assert!(Instant::now() < end, "{what}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }
 
 /// It replaces the account's login keychain, so it runs only where the machine is thrown away.
@@ -83,7 +75,14 @@ fn a_daemon_signs_its_tools_in_again_when_it_starts_with_a_new_keychain() {
     .unwrap();
 
     let daemon = start(&root);
-    soon("the daemon keeps the sign-in", marked);
+    // The mark is written before the vault copy, so it is not readiness on its own.
+    until("the daemon keeps the sign-in", || {
+        marked()
+            && !server.account().sync["ciphers"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+    });
     drop(daemon);
 
     let login = security(&["login-keychain"]).unwrap();
@@ -97,12 +96,12 @@ fn a_daemon_signs_its_tools_in_again_when_it_starts_with_a_new_keychain() {
     assert_eq!(read(), None);
 
     let daemon = start(&root);
-    soon("the sign-in comes back", || read().is_some());
+    until("the sign-in comes back", || read().is_some());
     assert_eq!(read().as_deref(), Some("made-up token"));
     let said = |d: &Daemon| {
         d.telemetry()
             .into_iter()
             .any(|e| e.name == "sign_ins_put_back")
     };
-    soon("the daemon says so", || said(&daemon));
+    until("the daemon says so", || said(&daemon));
 }
