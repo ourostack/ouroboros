@@ -1,0 +1,1 @@
+When a turn quotes your open card, the newest thing a person said on it is always there, so a "stop" isn't cut for room while the older words it overrules stay. In a chat that names a great many changed cards, each turn still shows what changed on one of them.

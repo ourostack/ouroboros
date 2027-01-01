@@ -313,8 +313,10 @@ impl Line {
 }
 
 /// Which of an open card's lines get room first.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
 enum Rank {
+    /// The last a person said on it, which may have changed what they said before.
+    Newest,
     /// A person said it, and it fits the topic.
     Said,
     Next,
@@ -1050,9 +1052,10 @@ impl Desk {
     }
 
     /// What the cards say that a turn should have in front of it, within [`CARD_TOKENS`]: first the
-    /// open card's lines a person said that fit `topic`, then its next step, then the cards named
-    /// in this chat whose plan changed, the one talked about last first, then the open card's other
-    /// lines. What there is no room for is named with where to read it, and counts as not shown.
+    /// newest a person said on the open card and what they said there that fits `topic`, then its
+    /// next step, then the cards named in this chat whose plan changed, the one talked about last
+    /// first, then the open card's other lines. What there is no room for is named with where to
+    /// read it, and counts as not shown.
     pub(crate) fn cards(
         &self,
         topic: &Topic,
@@ -1067,7 +1070,7 @@ impl Desk {
         changed.retain(|c| !named.contains(&c.key()));
         if let Some(excerpt) = &mut excerpt {
             let lines = &mut excerpt.lines;
-            lines.retain(|l| l.rank == Rank::Said || !named.contains(&l.text()));
+            lines.retain(|l| l.rank <= Rank::Said || !named.contains(&l.text()));
         }
         let render = |excerpt: &Option<Excerpt>, changed: &[Change]| Cards {
             related: excerpt.as_ref().and_then(Excerpt::render),
@@ -1080,11 +1083,18 @@ impl Desk {
             lines.map(|(at, _)| at).collect::<Vec<_>>()
         };
         // The cards are numbered after the lines.
-        let mut order = turn(&excerpt, Rank::Said);
-        let first = order.first().copied();
+        let mut order = turn(&excerpt, Rank::Newest);
+        let said = turn(&excerpt, Rank::Said);
+        // A person's newest words, and the first that fit, are shown however long they are.
+        let always: Vec<usize> = order.iter().chain(said.first()).copied().collect();
+        order.extend(said);
         order.extend(turn(&excerpt, Rank::Next));
         order.extend((0..changed.len()).map(|at| lines + at));
         order.extend(turn(&excerpt, Rank::Rest));
+        // The ids alone can take it all, and then a card a turn still shows.
+        let crowded = self
+            .list(&changed)
+            .is_some_and(|ids| prose_tokens(ids.len()) > CARD_TOKENS);
         let mut show = |at: usize, shown: bool| {
             match &mut excerpt {
                 Some(excerpt) if at < lines => excerpt.lines[at].shown = shown,
@@ -1093,8 +1103,7 @@ impl Desk {
             render(&excerpt, &changed).tokens()
         };
         for at in order {
-            // The first words of a person that fit are shown however long they are.
-            if show(at, true) > CARD_TOKENS && Some(at) != first {
+            if show(at, true) > CARD_TOKENS && !always.contains(&at) {
                 show(at, false);
             }
         }
@@ -1103,6 +1112,9 @@ impl Desk {
             && let Some(peers) = changed.iter_mut().find(|c| !c.own)
         {
             peers.shown = true;
+        }
+        if crowded && let Some(own) = changed.iter_mut().find(|c| c.own) {
+            own.shown = true;
         }
         let lines = excerpt.iter().flat_map(|e| &e.lines);
         named.extend(lines.filter(|l| !l.shown).map(Line::text));
@@ -1122,6 +1134,14 @@ impl Desk {
     ) -> Option<Excerpt> {
         let card = self.best(topic)?;
         let clean = |text: &str| neutralize_turn_context_tags(&redactor.redact(text)).into_owned();
+        // The log's newest words stay among them, whichever copy is kept: they may have changed the
+        // others.
+        let newest = card.passages.iter().filter(|p| p.file != "task.md");
+        let newest = newest.filter_map(|p| p.said.as_deref()).next();
+        let newest = |p: &Passage| {
+            let said = p.said.as_deref();
+            newest.is_some_and(|newest| said.is_some_and(|said| said.contains(newest)))
+        };
         let mut heard: Vec<&str> = Vec::new();
         let mut shown: Vec<(usize, &Passage)> = Vec::new();
         for (at, p) in card.passages.iter().enumerate() {
@@ -1132,10 +1152,7 @@ impl Desk {
                 shown.push((at, p));
             }
         }
-        // The newest words stay among them: they may have changed the others.
-        let newest = shown.iter().find(|(_, p)| p.file != "task.md");
-        let newest = newest.map(|(at, _)| *at);
-        shown.sort_by_key(|(at, p)| Some(*at) != newest && self.fits(p, topic) <= 0.0);
+        shown.sort_by_key(|(_, p)| (!newest(p), self.fits(p, topic) <= 0.0));
         let past = shown.split_off(shown.len().min(RULINGS));
         shown.sort_by_key(|(at, _)| *at);
         let mut shown: Vec<&Passage> = shown.into_iter().map(|(_, p)| p).collect();
@@ -1198,6 +1215,7 @@ impl Desk {
             let (start, under) = show(p);
             Line {
                 rank: match p {
+                    p if newest(p) => Rank::Newest,
                     p if p.said.is_some() && self.fits(p, topic) > 0.0 => Rank::Said,
                     p if p.next => Rank::Next,
                     _ => Rank::Rest,

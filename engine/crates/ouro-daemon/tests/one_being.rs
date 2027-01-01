@@ -4299,6 +4299,73 @@ fn a_persons_newest_words_stay_among_those_quoted() {
     );
 }
 
+/// Words that overrule older ones show whatever else wants the room, and wherever they are kept.
+#[test]
+fn a_persons_newest_words_outlast_a_full_budget_and_a_copy_in_the_card() {
+    let stop = "Pat: \"stop, leave it until Monday\".";
+    let launches = |n: usize| -> String {
+        let quote = |n| format!("Pat: \"launch the boat at berth {n}\".\n\n");
+        (0..n).map(quote).collect()
+    };
+    let days = |n: usize| -> String {
+        let day = |n| format!("## Day {n}\n\nPat: \"launch the boat past buoy {n}\".\n\n");
+        (0..n).map(day).collect()
+    };
+    let crowd: Vec<String> = (0..30).map(|n| format!("errands/job-{n:02}")).collect();
+    // What the card quotes, and how many other cards changed.
+    for (quotes, others) in [
+        (String::new(), &crowd[..]),
+        (format!("{stop}\n\n"), &[][..]),
+        (launches(5), &[][..]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        desk(&root);
+        for id in others {
+            let step = format!("Carry the crate of {id} down to the harbour shed by hand");
+            let task = format!("---\nstatus: processing\n---\n\n**Next step:** {step}.\n");
+            write(&root, &format!("desk/{id}/task.md"), &task);
+        }
+        let task = format!(
+            "---\ntitle: The slipway\nstatus: processing\n---\n\n{quotes}**Next step:** Launch the boat.\n"
+        );
+        write(&root, "desk/home/slipway/task.md", &task);
+        let log = format!("{}## Today\n\n{stop}\n", days(5));
+        write(&root, "desk/home/slipway/log.md", &log);
+        let d = Daemon::open(&root).unwrap();
+        let ask = format!(
+            "{}. Launch the boat from the slipway now?",
+            others.join(", ")
+        );
+        let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, &ask)[0]);
+        assert!(seen.contains("leave it until Monday"), "{quotes}: {seen}");
+    }
+}
+
+/// Every id is listed however many there are, and the news behind them still comes.
+#[test]
+fn more_ids_than_the_budget_holds_still_show_a_card_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    let id = |n: usize| format!("errands/carry-the-crates-of-the-ferry-{n:02}");
+    for n in 0..70 {
+        let task = format!("---\nstatus: processing\n---\n\n**Next step:** Lift crate {n:02}.\n");
+        write(&root, &format!("desk/{}/task.md", id(n)), &task);
+    }
+    let d = Daemon::open(&root).unwrap();
+    let ids: Vec<String> = (0..70).map(id).collect();
+    let context = |text: &str| turn_context(&asked(&d, OWNER_CHAT, Trust::Family, text)[0]);
+    let first = context(&ids.join(", "));
+    assert!(first.contains("Lift crate 69."), "{first}");
+    for id in &ids {
+        assert!(first.contains(id.as_str()), "{id}: {first}");
+    }
+    let second = context("ok");
+    assert_eq!(second.matches("next: Lift crate").count(), 1, "{second}");
+    assert!(!second.contains("Lift crate 69."), "{second}");
+}
+
 /// Nobody here can open a peer's card, so one that is over the budget alone still shows.
 #[test]
 fn a_peers_long_cards_show_one_a_turn() {
