@@ -1260,6 +1260,17 @@ fn move_onto(host: &dyn Host, mut state: State, mut next: Move, watch: &mut Watc
     }
 }
 
+/// The areas `doctor` proved well. When it couldn't read the copies' notes, the lines that need them
+/// proved nothing, so a red there later is no news.
+fn proven(doctor: &Doctor) -> BTreeSet<String> {
+    let mut areas = green(&doctor.lines);
+    if doctor.data["copies"]["unread"].is_string() {
+        areas.remove("copies");
+        areas.remove("teams bot");
+    }
+    areas
+}
+
 /// Installs `tag`, and notes what each running agent's doctor says before it.
 fn begin(
     host: &dyn Host,
@@ -1274,7 +1285,7 @@ fn begin(
     let running: Vec<(Agent, BTreeSet<String>)> = running
         .into_iter()
         .map(|a| {
-            let mut before = host.lines(&a).map(|d| green(&d.lines)).unwrap_or_default();
+            let mut before = host.lines(&a).map(|d| proven(&d)).unwrap_or_default();
             // `ouro` is another program: how it does says nothing about this build.
             before.remove(crate::ouro_update::AREA);
             // This job's own line says how long a release has waited, not how this one runs.
@@ -3005,6 +3016,20 @@ mod tests {
         fn save(&self, state: &State) {
             *self.state.borrow_mut() = state.clone();
         }
+    }
+
+    #[test]
+    fn notes_that_could_not_be_read_before_an_update_hold_nothing_against_it() {
+        let areas = |copies: Value| {
+            let lines = ["copies", "teams bot", "work"].map(|a| (a.to_string(), true));
+            let doctor = Doctor {
+                lines: lines.to_vec(),
+                data: json!({"copies": copies}),
+            };
+            proven(&doctor).into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(areas(json!([])), ["copies", "teams bot", "work"]);
+        assert_eq!(areas(json!({"unread": "git: gone"})), ["work"]);
     }
 
     #[test]

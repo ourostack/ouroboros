@@ -206,8 +206,10 @@ fn whereabouts(status: Option<&Value>, copies: &Value) -> Option<OneMac> {
     {
         return Some(works(tool, "this Mac can look in Find My"));
     }
+    // Another Mac may do it when none of their notes could be read.
+    let blind = copies["unread"].is_string();
     let up = elsewhere.filter(|there| there.line.ok && !there.line.unread);
-    Some(up.unwrap_or_else(|| {
+    let mut found = up.unwrap_or_else(|| {
         let kvm = this_kvm();
         let fix = give_access(
             "System & App Protection Override (Accessibility before macOS 27)",
@@ -215,7 +217,14 @@ fn whereabouts(status: Option<&Value>, copies: &Value) -> Option<OneMac> {
             kvm.as_deref(),
         );
         broken(tool, "macOS doesn't permit the iMessage sense to look in Find My", fix, kvm.is_none())
-    }))
+    });
+    if blind {
+        found.line.ok = true;
+        found.line.unread = true;
+        found.line.says +=
+            "; whether another machine can isn't known, since their notes can't be read from here";
+    }
+    Some(found)
 }
 
 /// `read_chat`, by every reader on this Mac: this login's own, and those of logins that let it in.
@@ -331,6 +340,10 @@ fn joined(mut all: Vec<OneMac>) -> Option<OneMac> {
 /// What the agent's other machines say of `tool`: one does it, one that did has gone quiet, or one
 /// is too old to say. `None` when none of them has it.
 fn elsewhere(copies: &Value, tool: For) -> Option<OneMac> {
+    if copies["unread"].is_string() {
+        let says = "not known: the notes of the agent's other machines can't be read from here";
+        return Some(unknown(tool, says));
+    }
     let others = || {
         let all = copies.as_array().into_iter().flatten();
         all.filter(|c| c["here"] != true && c["unreadable"] != true)
@@ -614,6 +627,10 @@ mod tests {
         let red = look(&withheld, false).unwrap();
         assert!(!red.line.ok && red.line.says.contains("permit"));
         assert!(red.line.fix.as_ref().unwrap().contains("sense-imessage"));
+        let blind = json!({"unread": "git: gone"});
+        let unseen = whereabouts(Some(&withheld), &blind).unwrap();
+        assert!(unseen.line.ok && unseen.line.unread);
+        assert!(unseen.line.says.contains("permit") && unseen.line.fix.is_some());
         let listed = to_json(&[], &[red, can]);
         assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
         assert_eq!(listed[0]["name"], "whereabouts");

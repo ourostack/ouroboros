@@ -1684,6 +1684,8 @@ pub(crate) fn senses_with_pauses(
         "intake": host.map(Host::intake_snapshot),
         // Null when no other copy could hear of this one.
         "hears_copies": daemon.copies().map(|c| c.observing()),
+        // Null too while a daemon that has just started hasn't read them yet.
+        "reads_copies": daemon.copies().and_then(|c| c.reads_notes()),
     });
     if cfg!(target_os = "linux")
         && let Some(checked) = host.and_then(Host::photo_setup)

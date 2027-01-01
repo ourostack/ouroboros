@@ -8,7 +8,9 @@
 
 use crate::auto_update::Doctor;
 use crate::doctor_report::{HABITS, Line};
-use ouro_daemon::heart::copies::{COPIES_TOO_FEW, COPY_NOT_HEARD, NOTES_OUT_OF_REACH};
+use ouro_daemon::heart::copies::{
+    COPIES_TOO_FEW, COPY_NOT_HEARD, NOTES_OUT_OF_REACH, NOTES_UNREAD,
+};
 use ouro_daemon::nerves::sense_checks::codes::{DAEMON_NOT_ANSWERING, SENSE_DISCONNECTED};
 use serde_json::Value;
 
@@ -59,7 +61,10 @@ pub(crate) fn settles(line: &Line, data: &Value) -> bool {
         "copies" => {
             agents
                 && data["copies"]["off"].is_null()
-                && matches!(problem, Some(COPY_NOT_HEARD | COPIES_TOO_FEW))
+                && matches!(
+                    problem,
+                    Some(COPY_NOT_HEARD | COPIES_TOO_FEW | NOTES_UNREAD)
+                )
         }
         "waiting" => problem == Some(NOTES_OUT_OF_REACH),
         "teams bot" => agents && bot_settles(&data["copies"]),

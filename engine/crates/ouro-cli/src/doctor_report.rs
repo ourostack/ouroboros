@@ -313,6 +313,11 @@ pub(super) fn report_with(
     for c in here.filter(|c| c["here"] == true && gone) {
         c["alive"] = json!(false);
     }
+    if copies["unread"].is_string()
+        && let Some(status) = &status
+    {
+        copies["daemon_reads"] = status["senses"]["reads_copies"].clone();
+    }
     if !real && agent_cfg.name == crate::tryout::NAME {
         // Nobody needs a second copy of a throwaway.
         copies = Value::Null;
@@ -1490,6 +1495,41 @@ fn waiting_line(waiting: &Value) -> Option<Line> {
     })
 }
 
+/// The `copies` line of a report that couldn't read the notes. It proves nothing of the copies, so
+/// it is red only when the running daemon hasn't read them lately either. That is the daemon's own
+/// word, so it holds without git here, where the `PATH` may be another than the daemon's.
+fn copies_unread(why: &str, no_git: bool, daemon_reads: &Value) -> Line {
+    let ok = *daemon_reads != false;
+    let fix = match (no_git, ok) {
+        (true, true) => {
+            "run doctor again in a shell whose PATH has the folder git is in; if this machine has no git, install it"
+        }
+        (true, false) => {
+            "run doctor again in a shell whose PATH has the folder git is in: it then says what keeps the daemon from the notes. If this machine has no git, install it, then run `ouro-v2 restart`"
+        }
+        (false, _) => {
+            "run `git for-each-ref` in the bundle's `state/copies.git`. If git itself fails, mend it (on a Mac, `xcode-select --install`). If a ref there is named above as no note, delete it on the bundle's git remote with `git push <remote> --delete <ref>`. If the folder is damaged, move it away and run `ouro-v2 restart`: the daemon fetches the notes again"
+        }
+    };
+    let says = format!(
+        "the notes the agent's copies leave each other can't be read from here ({why}), so whether the copies are alive isn't known{}",
+        match daemon_reads.as_bool() {
+            Some(true) => ". The daemon can read them: it did so lately",
+            Some(false) => ". The daemon hasn't read them lately either",
+            None => "",
+        }
+    );
+    Line {
+        ok,
+        fix: Some(fix.into()),
+        actor: Some("agent-runnable".into()),
+        problem: (!ok).then(|| ouro_daemon::heart::copies::NOTES_UNREAD.into()),
+        // What only the notes can say stays open, whatever colour this line has.
+        unread: true,
+        ..Line::green("copies", says)
+    }
+}
+
 /// The `copies` line: when each copy of the agent was last heard from and last started a turn,
 /// and whether the agent outlives the loss of a machine ([`ouro_daemon::heart::copies::health`]).
 /// A silent copy is no fault while two others are alive on two machines, since they do its work.
@@ -1497,6 +1537,9 @@ fn waiting_line(waiting: &Value) -> Option<Line> {
 /// the live ones run on two machines, or when this one can't tell the others what it does.
 fn copies_line(copies: &Value) -> Line {
     use ouro_daemon::heart::copies as of;
+    if let Some(why) = copies["unread"].as_str() {
+        return copies_unread(why, copies["no_git"] == true, &copies["daemon_reads"]);
+    }
     let empty = Vec::new();
     let ago = |s: &Value| {
         let s = s.as_u64().unwrap_or(0);
@@ -3173,6 +3216,16 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     if data["copies"].is_array() || data["copies"].is_object() {
         out.push(copies_line(&data["copies"]));
+        let mut senses = data["senses"].as_array().into_iter().flatten();
+        if data["copies"]["unread"].is_string() && senses.any(|s| s["sense"] == "teams") {
+            // Without it, an open `teams bot` red would count as fixed.
+            let says =
+                "which copy Teams reaches isn't known: the copies' notes can't be read from here";
+            out.push(Line {
+                unread: true,
+                ..Line::green("teams bot", says)
+            });
+        }
         out.extend(teams_bot_line(&data["copies"]));
     }
     out.extend(waiting_line(&data["waiting"]));
@@ -5809,6 +5862,36 @@ for line in sys.stdin:
             assert!(line.fix.as_ref().unwrap().contains(fix));
             assert_eq!(line.problem.as_deref(), Some(why));
         }
+    }
+
+    #[test]
+    fn a_copies_line_that_could_not_read_the_notes_is_red_only_when_the_daemon_has_not_either() {
+        let line = |no_git: bool, hears: Value| {
+            copies_line(&json!({"unread": "git: gone", "no_git": no_git, "daemon_reads": hears}))
+        };
+        for (no_git, hears, red) in [
+            (true, json!(true), false),
+            (true, json!(false), true),
+            (true, Value::Null, false),
+            (false, json!(true), false),
+            (false, Value::Null, false),
+            (false, json!(false), true),
+        ] {
+            let found = line(no_git, hears.clone());
+            assert_eq!((found.ok, found.unread), (!red, true), "{no_git} {hears}");
+            assert_eq!(found.problem.is_some(), red);
+            assert!(found.says.contains("(git: gone)"), "{}", found.says);
+            assert_eq!(found.says.contains("it did so lately"), hears == true);
+            let fix = found.fix.unwrap();
+            assert_eq!(fix.contains("PATH"), no_git, "{fix}");
+        }
+
+        // What the notes alone could say stays open instead of counting as fixed.
+        let unread = json!({"unread": "git: gone", "no_git": true});
+        let data = json!({"copies": unread, "senses": [{"sense": "teams", "ok": true}]});
+        let listed = lines(&data);
+        let bot = listed.iter().find(|l| l.area == "teams bot").unwrap();
+        assert!(bot.ok && bot.unread);
     }
 
     #[test]

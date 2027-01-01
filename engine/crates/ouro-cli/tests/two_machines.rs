@@ -896,6 +896,90 @@ fn doctor_says_when_the_daemon_started_and_last_wrote_a_note() {
     assert!(own["sent"].is_boolean(), "{own}");
 }
 
+/// Only the daemon's `PATH` may have git's folder: a shell somebody opens there can lack it.
+#[test]
+fn doctor_without_git_says_it_cannot_read_the_copies_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path();
+    git(world, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    let mut mac = Machine::new(world, "mac", "mac");
+    let mut studio = Machine::new(world, "studio", "mac");
+    mac.start();
+    studio.start();
+    let doctor = |args: &[&str], path: Option<&Path>| {
+        let mut ask = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+        ask.args(["doctor", "--json", "--bundle"]).arg(mac.root());
+        ask.args(args).env("HOME", &mac.home);
+        if let Some(path) = path {
+            ask.env("PATH", path);
+        }
+        let out = ask.output().unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["data"].clone()
+    };
+    let copies = |data: &Value| {
+        let mut lines = data["lines"].as_array().unwrap().iter();
+        lines.find(|l| l["area"] == "copies").unwrap().clone()
+    };
+    wait_for("both copies are alive", Duration::from_secs(60), || {
+        let data = doctor(&[], None);
+        let says = copies(&data)["says"].to_string();
+        (says.matches(": alive").count() == 2).then_some(())
+    });
+
+    let no_git = world.join("no-git");
+    std::fs::create_dir(&no_git).unwrap();
+    let line = copies(&doctor(&[], Some(&no_git)));
+    let (says, fix) = (line["says"].to_string(), line["fix"].to_string());
+    assert!(!says.contains("written no note"), "{line}");
+    assert!(
+        says.contains("can't be read") && says.contains("git"),
+        "{line}"
+    );
+    assert!(fix.contains("PATH"), "{line}");
+    assert_eq!(
+        (&line["ok"], &line["unproven"]),
+        (&json!(true), &json!(true))
+    );
+    let moved = doctor(&["--moved"], Some(&no_git));
+    let unread = &moved["compared_with"]["unread"];
+    assert!(
+        unread.as_str().is_some_and(|why| why.contains("git")),
+        "{moved}"
+    );
+    assert_eq!(moved["ok"], false);
+
+    // What isn't a note stops git's listing on every machine that fetches it.
+    let (remote, file) = (world.join("remote.git"), world.join("not-a-note"));
+    std::fs::write(&file, "not a note").unwrap();
+    let hash = Command::new("git")
+        .args(["hash-object", "-w"])
+        .arg(&file)
+        .current_dir(&remote)
+        .output()
+        .unwrap();
+    let blob = String::from_utf8(hash.stdout).unwrap();
+    git(
+        &remote,
+        &["update-ref", "refs/ouro/copies/odd", blob.trim()],
+    );
+    let line = wait_for("the notes can't be listed", Duration::from_secs(60), || {
+        let line = copies(&doctor(&[], None));
+        line["says"]
+            .to_string()
+            .contains("can't be read")
+            .then_some(line)
+    });
+    let named = line["says"].to_string().contains("`refs/ouro/copies/odd`");
+    assert!(named, "{line}");
+    assert!(line["fix"].to_string().contains("--delete"), "{line}");
+    let said = mac.tool(
+        "tune_habit",
+        &json!({"id": "heartbeat", "machine": "studio"}),
+    );
+    assert!(said.contains("can't tell whether"), "{said}");
+}
+
 #[test]
 #[ignore = "takes about 13 minutes of real time"]
 fn a_task_and_a_habit_stay_on_their_machine_until_it_stops() {

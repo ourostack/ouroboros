@@ -259,6 +259,8 @@ enum Notes {
     Sealed,
     /// They hadn't come in time.
     Late,
+    /// They may be here, and couldn't be listed, for this reason.
+    Unread(String),
     /// No other computer left any.
     None,
 }
@@ -1060,6 +1062,12 @@ impl Coming {
                     "compare again once the other computers' records are here",
                 )];
             }
+            Notes::Unread(ref why) => {
+                text += &format!(
+                    "\nWhat its other computers could do can't be read here ({why}), so this list isn't compared with it: do what the `copies` line of `{TOOL_NAME} doctor` says, then run `{moved}`.\n"
+                );
+                next = vec![next_step(moved, "compare once the notes can be read")];
+            }
             Notes::Sealed if AgentVault::of(&self.bundle).is_some() => {
                 let unlock = format!("ouro vault unlock --agent {}", shell_word(&self.name));
                 text += &format!(
@@ -1124,7 +1132,7 @@ impl Coming {
             } else if keyed && said.unreadable > 0 {
                 Notes::Sealed
             } else if others {
-                Notes::Late
+                said.unread.map_or(Notes::Late, Notes::Unread)
             } else {
                 Notes::None
             };
@@ -1132,7 +1140,9 @@ impl Coming {
                 tools.waiting("node"),
                 Some(Waiting::Coming(_) | Waiting::NotStarted)
             );
-            if (notes != Notes::Late && !node) || Instant::now() >= until {
+            // One failed look may be followed by one that works.
+            let settled = !matches!(notes, Notes::Late | Notes::Unread(_));
+            if (settled && !node) || Instant::now() >= until {
                 return notes;
             }
             if !told {

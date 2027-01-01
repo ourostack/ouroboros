@@ -533,6 +533,11 @@ fn compared(elsewhere: &Elsewhere) -> String {
             "Compared with agent.json only: {why}, so no other machine's record of what worked there reaches this one."
         );
     }
+    if let Some(why) = &elsewhere.unread {
+        return format!(
+            "Compared with agent.json only: the other machines' notes can't be read from here ({why}), so what worked there isn't known. `ouro-v2 doctor` says on its `copies` line what to do."
+        );
+    }
     let mut says = if elsewhere.machines.is_empty() {
         "Compared with agent.json only: no other machine's record of what worked there is here. The daemon fetches one within a minute or so of its start when it can reach the bundle's git remote; if this stays, `ouro-v2 doctor` says how `sync` stands.".to_string()
     } else {
@@ -593,7 +598,7 @@ fn to_json(all: &[Ability], elsewhere: &Elsewhere) -> Value {
         "for_a_person": all.iter().filter(|a| a.needs_person()).map(|a| json!({
             "name": a.name, "ask": a.fix,
         })).collect::<Vec<_>>(),
-        "compared_with": {"machines": elsewhere.machines, "unreadable": elsewhere.unreadable, "older": elsewhere.older, "lost": elsewhere.lost, "lost_here": elsewhere.lost_here, "off": elsewhere.off},
+        "compared_with": {"machines": elsewhere.machines, "unreadable": elsewhere.unreadable, "older": elsewhere.older, "lost": elsewhere.lost, "lost_here": elsewhere.lost_here, "off": elsewhere.off, "unread": elsewhere.unread},
     })
 }
 
@@ -975,6 +980,13 @@ mod tests {
         assert_eq!(to_json(&works, &before(false))["ok"], true);
         for (unknown, says) in [
             (Elsewhere::default(), "agent.json only"),
+            (
+                Elsewhere {
+                    unread: Some("git: gone".into()),
+                    ..Elsewhere::default()
+                },
+                "can't be read from here (git: gone)",
+            ),
             (
                 Elsewhere {
                     unreadable: 1,
