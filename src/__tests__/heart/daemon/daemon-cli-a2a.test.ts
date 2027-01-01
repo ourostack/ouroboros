@@ -251,7 +251,7 @@ describe("ouro A2A client commands (identity + sealed message)", () => {
     const change = vi.spyOn(identity, "changeSelfA2AKey").mockResolvedValue({ oldDid: "did:key:zOld", newDid: "did:key:zNew" })
     try {
       const text = await runOuroCli(["a2a", "identity", "--agent", "slugger", "--change-key"], createMockDeps())
-      expect(text).toContain("old did: did:key:zOld\nnew did: did:key:zNew\nRestart the daemon to use the new key (`ouro stop`, then `ouro up`)")
+      expect(text).toContain("old did: did:key:zOld\nnew did: did:key:zNew\nRestart the daemon to use the new key (`ouro stop && ouro up`)")
       expect(JSON.parse(await runOuroCli(["a2a", "identity", "--agent", "slugger", "--change-key", "--json"], createMockDeps()))).toMatchObject({ agent: "slugger", oldDid: "did:key:zOld", newDid: "did:key:zNew" })
       expect(change).toHaveBeenCalledWith({ agentName: "slugger" })
     } finally { change.mockRestore() }

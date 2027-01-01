@@ -142,6 +142,110 @@ describe("commands ouro-v2 does", () => {
     expect(deps.runV2Command.mock.calls.map(([, args]) => args)).toEqual([["sessions", "--bundle", "/x/a.ouro"], ["sessions", "--bundle=/x/a.ouro"]])
   })
 
+  it("moves a named agent from v1 once v1 is stopped, installing ouro-v2 when there is none", async () => {
+    const bundlesRoot = home({ butler: "v1", slugger: "v2" })
+    const line = ["migrate-arc", "--bundle", path.join(bundlesRoot, "butler.ouro")]
+    const running = cli(bundlesRoot)
+    await expect(running.run("migrate-arc", "--agent", "butler")).rejects.toMatchObject({ code: "v1-running", message: expect.stringContaining("ouro stop --v1") })
+    expect(running.deps.runV2Command).not.toHaveBeenCalled()
+
+    const checkSocketAlive = vi.fn(async () => false)
+    const stopped = cli(bundlesRoot, { checkSocketAlive })
+    await stopped.run("migrate-arc", "--agent", "butler")
+    expect(stopped.deps.runV2Command.mock.calls).toEqual([["migrate-arc", line]])
+
+    let here = false
+    const installOuroV2 = vi.fn(async () => { here = true })
+    const fresh = cli(bundlesRoot, { checkSocketAlive, installOuroV2, runV2Command: vi.fn(async () => here ? 0 : null) })
+    await fresh.run("migrate-arc", "--agent", "butler")
+    expect(installOuroV2).toHaveBeenCalledOnce()
+    const none = cli(bundlesRoot, { checkSocketAlive, runV2Command: vi.fn(async () => null) })
+    await expect(none.run("migrate-arc", "--agent", "butler")).rejects.toMatchObject({ code: "v2-missing" })
+  })
+
+  it("doesn't move one while launchd would start v1 again, v1 is slow to answer, or --bundle names it", async () => {
+    const bundlesRoot = home({ butler: "v1" })
+    const bundle = path.join(bundlesRoot, "butler.ouro")
+    const down = vi.fn(async () => false)
+    const slow = vi.fn(async () => true).mockResolvedValueOnce(false)
+    for (const over of [{ checkSocketAlive: down, v1JobLoaded: () => true }, { checkSocketAlive: slow }]) {
+      const { deps, run } = cli(bundlesRoot, over)
+      await expect(run("migrate-arc", "--agent", "butler")).rejects.toMatchObject({ code: "v1-running" })
+      expect(deps.runV2Command).not.toHaveBeenCalled()
+    }
+    await expect(cli(bundlesRoot).run("migrate-arc", "--bundle", bundle)).rejects.toMatchObject({ code: "v1-running", message: expect.stringMatching(/^butler runs on v1/) })
+    await expect(cli(bundlesRoot).run("migrate-arc", `--bundle=${bundle}`)).rejects.toMatchObject({ code: "v1-running" })
+    const { deps, run } = cli(bundlesRoot)
+    await run("migrate-arc", "--bundle")
+    expect(deps.runV2Command).toHaveBeenCalledOnce()
+  })
+
+  it("leaves an agent on v1 when its move fails, and keeps what was moved when only a later part did", async () => {
+    const bundlesRoot = home({ butler: "v1" })
+    const bundle = path.join(bundlesRoot, "butler.ouro")
+    const database = path.join(bundle, "state", "ouro.db")
+    const move = (marks: boolean) => cli(bundlesRoot, {
+      checkSocketAlive: vi.fn(async () => false),
+      runV2Command: vi.fn(async () => {
+        fs.mkdirSync(path.dirname(database), { recursive: true })
+        fs.writeFileSync(database, "")
+        if (marks) fs.writeFileSync(path.join(bundle, "bundle-meta.json"), JSON.stringify({ engine: "rust-v2" }))
+        return 1
+      }),
+    })
+    const failed = move(false)
+    await failed.run("migrate-arc", "--agent", "butler")
+    expect(failed.deps.setExitCode).toHaveBeenCalledWith(1)
+    expect(fs.existsSync(database)).toBe(false)
+    await expect(cli(bundlesRoot).run("migrate-arc", "--agent", "butler")).rejects.toMatchObject({ code: "v1-running" })
+    await move(true).run("migrate-arc", "--agent", "butler")
+    expect(fs.existsSync(database)).toBe(true)
+  })
+
+  it.each([
+    ["its home", { home: { machineId: "machine_there", machineName: "studio" } }, "ouro move butler here"],
+    ["one it is present on", { presence: { schema: 1, machines: [{ machineId: "machine_there", name: "studio", role: "peer" }] } }, "take that machine out of `presence`"],
+  ])("doesn't move an agent that v1 may run on another machine, %s", async (_which, more, fix) => {
+    const bundlesRoot = home({ butler: "v1" })
+    fs.writeFileSync(path.join(bundlesRoot, "butler.ouro", "agent.json"), JSON.stringify({ ...LANES, ...VAULT, ...more }))
+    const { deps, run } = cli(bundlesRoot, { checkSocketAlive: vi.fn(async () => false) })
+    const refusal = await run("migrate-arc", "--agent", "butler").catch((error: unknown) => error)
+    expect(refusal).toMatchObject({ code: "v1-elsewhere", message: expect.stringContaining("on studio") })
+    expect((refusal as Error).message).toContain(fix)
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it("keeps --json clean while it installs ouro-v2, and says when v1 started during the move", async () => {
+    const bundlesRoot = home({ butler: "v1" })
+    let here = false
+    const writeStderr = vi.fn()
+    const { deps, run } = cli(bundlesRoot, {
+      writeStderr,
+      checkSocketAlive: vi.fn(async () => here),
+      installOuroV2: async () => { here = true },
+      runV2Command: vi.fn(async () => here ? 0 : null),
+    })
+    await run("migrate-arc", "--agent", "butler", "--json")
+    expect(deps.writeStdout).not.toHaveBeenCalled()
+    expect(writeStderr.mock.calls.flat()).toEqual([expect.stringContaining("Installing"), expect.stringContaining("ouro stop --v1")])
+    const installOuroV2 = vi.fn()
+    await expect(cli(bundlesRoot, { installOuroV2, runV2Command: vi.fn(async () => null) }).run("bundle", "inspect", "--agent", "butler")).rejects.toMatchObject({ code: "v2-missing" })
+    expect(installOuroV2).not.toHaveBeenCalled()
+  })
+
+  it("looks at a named agent on v1 while v1 runs", async () => {
+    const bundlesRoot = home({ butler: "v1" })
+    const { deps, run } = cli(bundlesRoot)
+    await run("bundle", "inspect", "--agent", "butler", "--json")
+    expect(deps.runV2Command.mock.calls).toEqual([["bundle inspect", ["bundle", "inspect", "--json", "--bundle", path.join(bundlesRoot, "butler.ouro")]]])
+  })
+
+  it("never picks an agent to move from v1 by itself", async () => {
+    const { deps, run } = cli(home({ butler: "v1" }), { checkSocketAlive: vi.fn(async () => false) })
+    await expect(run("migrate-arc")).rejects.toMatchObject({ code: "no-agent", message: expect.stringContaining("For an agent on v1, run: ouro migrate-arc --agent <name>") })
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
   it("times the engine without asking for an agent", async () => {
     const { deps, run } = cli(home({ a: "v2", b: "v2" }))
     await run("time-turns", "--count", "5")

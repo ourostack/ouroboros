@@ -4,7 +4,7 @@ The Ouroboros daemon automatically compacts inactive legacy session archives and
 
 ## Daemon Schedule & Telemetry
 
-The v1 daemon schedules `runAgentStateRetention` (`src/heart/daemon/state-retention.ts`) for home-bundle agents returned by `listHomeBundleAgents`: enabled, manageable agents homed on this machine, plus unclaimed agents when the machine holds no home.
+The v1 daemon schedules `runAgentStateRetention` (`src/heart/daemon/state-retention.ts`) for home-bundle agents returned by `listHomeBundleAgents`: enabled, manageable agents homed on this machine and not run by ouro-v2, plus unclaimed agents when the machine holds no home.
 
 - **Schedule:** The first pass runs 10 minutes after daemon start (`STATE_RETENTION_FIRST_DELAY_MS`) so restarts stay fast, and subsequent passes run every 24 hours (`STATE_RETENTION_INTERVAL_MS`) after the prior pass finishes. The timer is unref'd and cleared when the daemon stops.
 - **Fault isolation:** Retention runs one agent at a time. A failure on one agent logs an error event and lets the remaining agents run.

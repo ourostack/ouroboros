@@ -740,6 +740,16 @@ describe("choosing the agent when none is named", () => {
     expect(listHomeBundleAgents({ bundlesRoot })).toEqual([])
   })
 
+  it("keeps an agent moved to ouro-v2 off v1's list, though its agent.json is still one v1 could run", () => {
+    const bundlesRoot = tempRoot()
+    const agentJson = { ...V2_AGENT_JSON, providerFallback: undefined, vault: { email: "b@ouro.bot", serverUrl: "https://vault.ouroboros.bot" } }
+    writeBundle(bundlesRoot, "ada", { agentJson })
+    writeBundle(bundlesRoot, "butler", { agentJson })
+    expect(listHomeBundleAgents({ bundlesRoot, machineId: null })).toEqual(["ada", "butler"])
+    writeBundle(bundlesRoot, "butler", { agentJson, meta: V2_META })
+    expect(listHomeBundleAgents({ bundlesRoot, machineId: null })).toEqual(["ada"])
+  })
+
   it("offers v1's agents and enabled ouro-v2 agents only", () => {
     const bundlesRoot = tempRoot()
     const plain = { ...V2_AGENT_JSON, providerFallback: undefined }

@@ -41,7 +41,7 @@ import { pruneDaemonLogs as defaultPruneDaemonLogs } from "./logs-prune"
 import { readHealth, getDefaultHealthPath } from "./daemon-health"
 import { discoverLogFiles, formatLogLine, readLastLines, tailLogs as defaultTailLogs } from "./log-tailer"
 import { unsupportedHomeFilesystem } from "./home-filesystem"
-import { DAEMON_PLIST_LABEL, bootoutLaunchAgentByLabel, hostDaemonJobView, writeLaunchAgentPlist } from "./launchd"
+import { DAEMON_PLIST_LABEL, bootoutLaunchAgentByLabel, hostDaemonJobView, keepsV1Running, writeLaunchAgentPlist } from "./launchd"
 import { readLocalPresenceSettings } from "./presence"
 import { handOffDaemonRuntimeReplacement, parseLaunchctlJobPid, parseProcessParents, runtimeReplacementMarkerPath, type RuntimeReplacementHandoff } from "./runtime-replacement-handoff"
 import { generateSysvInitScript, generateSystemdUnit, installLinuxService, startLinuxService, uninstallLinuxService, defaultServicePath, type LinuxServiceDeps, type ServiceSupervision } from "./linux-service"
@@ -1106,6 +1106,14 @@ export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH
       return runSelfUpdate(createDefaultSelfUpdateDeps({ socketPath }), installedVersion)
     },
     ...(canInstallOuroV2() ? { installOuroV2: installOuroV2Here } : {}),
+    /* v8 ignore start -- host adapter around launchctl @preserve */
+    ...(process.platform === "darwin" ? {
+      v1JobLoaded: () => keepsV1Running(hostDaemonJobView(os.homedir(), currentUserUid()), socketPath),
+      unloadV1Job: () => {
+        if (keepsV1Running(hostDaemonJobView(os.homedir(), currentUserUid()), socketPath)) bootoutDaemonLaunchAgentLabel(currentUserUid())
+      },
+    } : {}),
+    /* v8 ignore stop */
     ensureUpdaterAgent: () => ensureDefaultUpdaterAgent(),
     readMacUpdates: () => defaultMacUpdates(),
     readUpdateStatusLine: () => formatUpdateStatusLine(readUpdateState(), {

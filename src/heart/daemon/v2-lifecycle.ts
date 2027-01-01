@@ -363,7 +363,7 @@ export async function stopV2Agents(
   const live = here.filter((agent) => findLiveV2Daemon(agent.bundleRoot) !== null)
   const v1Alive = await deps.checkSocketAlive(deps.socketPath)
   let chosen: { agents: V2Agent[]; v1: boolean }
-  if (command.all) chosen = { agents: here, v1: v1Alive }
+  if (command.all) chosen = { agents: here, v1: v1Alive || deps.v1JobLoaded?.() === true }
   // Its daemon may be gone only for a moment: launchd starts one that keeps crashing again and again.
   else if (here.length === 1 && !v1Alive) chosen = { agents: here, v1: false }
   else if (live.length + Number(v1Alive) === 0) {
