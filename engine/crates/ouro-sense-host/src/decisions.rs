@@ -132,6 +132,8 @@ enum Card {
         conversation: String,
         session_id: String,
         out_key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        before: Vec<String>,
         #[serde(default)]
         origin: Option<ApprovalOrigin>,
         checkpoint_id: String,
@@ -275,6 +277,7 @@ impl Decisions<'_> {
             conversation: conversation.into(),
             session_id: pending.session_id.clone(),
             out_key: pending.out_key.clone(),
+            before: pending.before.clone(),
             origin: pending.origin.clone(),
             checkpoint_id: p.checkpoint_id.clone(),
             digest: p.digest.clone(),
@@ -463,6 +466,7 @@ impl Decisions<'_> {
                     conversation,
                     session_id,
                     out_key,
+                    before,
                     origin,
                     checkpoint_id,
                     digest,
@@ -477,6 +481,7 @@ impl Decisions<'_> {
                         session_id,
                         origin,
                         out_key,
+                        before,
                         prompt: ApprovalPrompt {
                             checkpoint_id,
                             digest,
