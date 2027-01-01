@@ -5,6 +5,7 @@
 pub(crate) mod approved_call;
 pub(crate) mod carry_on;
 pub(crate) mod chat_history;
+pub(crate) mod chat_secrets;
 pub(crate) mod contacts;
 pub mod desk;
 pub(crate) mod friction_issue;

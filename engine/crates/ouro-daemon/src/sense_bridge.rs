@@ -1079,6 +1079,7 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
     let mut cfg = HostConfig::new(&daemon.bundle().agent.name, media);
     cfg.lane = "outward".into();
     cfg.redactor = daemon.redactor();
+    cfg.chat_vault = crate::hands::chat_secrets::vault(daemon.bundle().root());
     if let Some(m) = &daemon.bundle().agent.outward.model {
         cfg.model = m.clone();
     }
