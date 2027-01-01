@@ -537,8 +537,10 @@ class BlueBubblesMock:
     set to an event, a text send is recorded at once but delivered and answered only once the
     event is set (at most `SEND_HOLD_LIMIT_SECONDS` later), keeping it in flight. An attachment
     upload is summarized in its call and its file's exact bytes kept in `uploads`, by call `seq`.
-    While `history` is a list, the Messages database can be read: it holds each message the friend
-    sent, in row order, for the sense to find one whose webhook it refused.
+    While `history` is a list, the Messages database holds each message the friend sent, in row
+    order, for the sense to find one whose webhook it refused. Otherwise it reads as empty. The sense
+    asks within a second of starting and its next heartbeat carries a refusal, so one turned `doctor`
+    red in a scenario that was still running by then.
     """
 
     def __init__(self, password: str, edit_fault: Optional[str] = None,
@@ -678,7 +680,7 @@ class BlueBubblesMock:
         if method == "POST" and rest == ["message", "query"] and isinstance(summary, dict) \
                 and "chatGuid" in summary:
             return self._reply_targets(h, call, summary)
-        if method == "POST" and rest == ["message", "query"] and self.history is not None:
+        if method == "POST" and rest == ["message", "query"] and isinstance(summary, dict):
             return self._rows(h, call, summary)
         if method == "POST" and len(rest) == 3 and rest[0] == "message" and rest[2] == "edit":
             return self._edit(h, call, rest[1], summary if isinstance(summary, dict) else {})
@@ -703,7 +705,7 @@ class BlueBubblesMock:
         """The messages between two rows of the Messages database, as catch-up asks for them."""
         args = ask["where"][0]["args"]
         with self.lock:
-            rows = [{**message, "originalROWID": n} for n, message in enumerate(self.history, 1)
+            rows = [{**message, "originalROWID": n} for n, message in enumerate(self.history or [], 1)
                     if args["row"] <= n <= args.get("end", n)]
         found = rows[:ask["limit"]]
         return self._answer(h, call, 200, {"status": 200, "data": found, "metadata": {
