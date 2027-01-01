@@ -310,7 +310,15 @@ fn answers_brought(
     let ids: Vec<_> = ids.filter_map(|rest| rest.split('"').next()).collect();
     match brought {
         Brought::Fails if !ids.is_empty() => Err(ModelError::Invalid("no answer today".into())),
-        Brought::Refuses if !ids.is_empty() => Err(ModelError::Refused("cyber".into())),
+        Brought::Refuses
+            if !ids.is_empty()
+                || ["[brought here by", "[blocked here;"]
+                    .iter()
+                    .any(|news| text.contains(news))
+                    && text.contains("stopped before it was done") =>
+        {
+            Err(ModelError::Refused("cyber".into()))
+        }
         Brought::Says(words) if !ids.is_empty() => says(words),
         Brought::BooksFirst if !ids.is_empty() => Ok(Some(vec![
             ModelEvent::Block(Block::tool_use("first-1", "book", json!({"for": "six"}))),
@@ -3644,6 +3652,27 @@ fn a_job_that_never_goes_on_says_so_in_its_chat_once() {
     assert!(store.counters_with_prefix("asks_owed:").unwrap().is_empty());
     let stopped = |(_, text): &(String, String)| text.contains("stopped before it was done");
     assert_eq!(world.outbox.sent().iter().filter(|s| stopped(s)).count(), 1);
+}
+
+#[test]
+fn news_that_a_job_stopped_still_arrives_when_the_model_refuses_its_turn() {
+    let (world, clock) = World::at_send_time();
+    let fails = Arc::new(AtomicUsize::new(usize::MAX));
+    let scheduler = jobs_made_in(CHAT, &["dinner"], &world, &clock, fails);
+    *world.model.brought.lock().unwrap() = Some(Brought::Refuses);
+    world.ari_says("approve 101");
+    world.only_what_comes_now();
+    for _ in 0..14 {
+        scheduler.tick();
+        world.idle();
+        clock.advance(60 * 60 * 1000);
+    }
+    let sent = world.texts();
+    let told = |t: &&String| {
+        t.contains("news of the job I started") && t.contains("That job stopped before it was done")
+    };
+    assert_eq!(sent.iter().filter(told).count(), 1, "{sent:?}");
+    assert!(!sent.iter().any(|t| t.contains("your message")), "{sent:?}");
 }
 
 #[test]

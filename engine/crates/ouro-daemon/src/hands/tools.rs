@@ -1821,7 +1821,7 @@ impl DaemonTools {
                 sense,
                 &asked,
                 (&ctx.session_id, ctx.trust),
-                crate::heart::hand_off::about_job_in(host.store(), &ctx.session_id),
+                crate::heart::hand_off::about_job_in(host.store(), &ctx.session_id, false),
                 &idempotency_key,
                 text,
             );

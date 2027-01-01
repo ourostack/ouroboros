@@ -514,16 +514,16 @@ fn found_dropped(arc: &ArcStore, checkpoint_id: &str) -> Result<bool, Again> {
 
 /// Puts `text` in a chat for the turn there, which decides what to say. `false` with nobody there
 /// that the agent knows: nothing is said. It goes to the chat itself, never to a thread of it,
-/// because that is where a request is sent and answered.
+/// because that is where a request is sent and answered. `stopped` says that the job is over.
 fn tell_chat(
     daemon: &Daemon,
-    arc: &ArcStore,
     host: &Host,
     (sense, chat): (&str, &str),
     (from, trust): (&str, Trust),
-    key: &str,
+    (key, stopped): (&str, bool),
     text: &str,
 ) -> Result<bool, String> {
+    let arc = host.store();
     let source = arc.source_for_session(from, None);
     let asker = source.map_err(|e| e.to_string())?.said_by;
     let Some(mut asked) = host.person_to_ask(sense, chat, asker.as_deref()) else {
@@ -534,7 +534,8 @@ fn tell_chat(
         meta.remove("reply_to");
     }
     let text = daemon.redactor().redact(text);
-    host.put_in_chat(sense, &asked, from, trust, key, &text)?;
+    let about = hand_off::about_job_in(arc, from, stopped);
+    host.put_in_chat(sense, &asked, (from, trust), about, key, &text)?;
     Ok(true)
 }
 
@@ -727,8 +728,8 @@ fn step(
                 cp.id,
             );
             let from = (cp.session_id.as_str(), cp.asker_trust);
-            let key = facts_key(&cp.id);
-            return match tell_chat(daemon, arc, &host, (&sense, &chat), from, &key, &facts)? {
+            let key = (&*facts_key(&cp.id), false);
+            return match tell_chat(daemon, &host, (&sense, &chat), from, key, &facts)? {
                 true => Ok(()),
                 false => Err("nobody the agent knows has written in its chat".into()),
             };
@@ -969,8 +970,8 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
         );
         let place = (&*ask.sense, &*ask.conversation);
         let from = (&*ask.session, ask.asker_trust);
-        let key = format!("ask_stopped:{checkpoint_id}");
-        if !tell_chat(daemon, arc, host, place, from, &key, &text).map_err(Again::Slower)? {
+        let key = (&*format!("ask_stopped:{checkpoint_id}"), true);
+        if !tell_chat(daemon, host, place, from, key, &text).map_err(Again::Slower)? {
             emit(daemon, "ask_untold", checkpoint_id, "nobody is known there");
         }
     }
