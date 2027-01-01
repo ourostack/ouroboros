@@ -545,7 +545,7 @@ fn the_board_counts_what_was_sent_in_calls_that_are_over() {
     send("out:voice:4", "CA4");
     let seen = board(0);
     assert!(
-        seen.contains("(voice_pstn:CA4): \"See you Friday.\""),
+        seen.contains("to voice_pstn:CA4: \"See you Friday.\""),
         "{seen}"
     );
     assert!(
