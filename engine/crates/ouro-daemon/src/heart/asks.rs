@@ -387,7 +387,7 @@ impl Asks {
                     Ok(None) => {
                         let over = expired || cancelled(arc, &cp.session_id);
                         let told = lock(&self.told).contains(&cp.id);
-                        (over || !told || host.is_heard(&facts_key(&cp.id)).unwrap_or(false))
+                        (over || !told || chat_is_done(daemon, arc, &host, cp).unwrap_or(false))
                             && can_ask(arc, Some(&host), cp, now)
                     }
                     Ok(Some(ask)) => {
@@ -616,7 +616,10 @@ pub(crate) fn ask_for_yes(
     if !cp.stage.is_pending() || cp.expires_at_ms <= now || cancelled(arc, &cp.session_id) {
         return Err("that job no longer waits for it, so there is nothing to ask".into());
     }
-    let ask = host.put_question(&cp, &title, &sense, &chat)?;
+    let ask = host.put_question(&cp, &title, &sense, &chat, false)?;
+    if ask.unasked {
+        return Err("that job goes on without it by now, so there is nothing to ask".into());
+    }
     let sent = send(arc, host, to, &ask, Some(ctx.starting_session()));
     if arrived(arc, &ask_send_key(&ask.checkpoint_id))? {
         return Ok("They have the request, and the job goes on with their answer to it.".into());
@@ -639,6 +642,29 @@ pub(crate) fn ask_for_yes(
         "The request is saved but couldn't go out yet: {why}. It goes out by itself as soon as it \
          can, so don't ask again."
     ))
+}
+
+/// Whether the turn that `cp` was brought to is over. One that waits for a yes of its own, or goes
+/// on after it, isn't: it can still ask.
+fn chat_is_done(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    host: &Host,
+    cp: &ApprovalCheckpoint,
+) -> Result<bool, String> {
+    let key = facts_key(&cp.id);
+    let brought = host.put_before(&key).map_err(|e| e.to_string())?;
+    let Some((sense, chat)) = brought else {
+        return Ok(false);
+    };
+    let (transport, chat) = host.goes_to(&sense, &chat);
+    let session = format!("{transport}:{chat}");
+    let now = daemon.clock().now_ms();
+    let own = arc.list_session_approvals(&session);
+    let waits = (own.map_err(|e| e.to_string())?.iter())
+        .any(|own| own.expires_at_ms > now && own.created_at_ms >= cp.created_at_ms);
+    let heard = host.is_heard(&key).map_err(|e| e.to_string())?;
+    Ok(heard && !waits && !daemon.is_session_taken(&session))
 }
 
 fn step(
@@ -678,7 +704,7 @@ fn step(
         unasked = cp.expires_at_ms > now
             && match &asked {
                 Some(ask) => ask.is_lost(arc)?,
-                None => (host.is_heard(&facts_key(&cp.id))).map_err(|e| e.to_string())?,
+                None => chat_is_done(daemon, arc, &host, cp)?,
             };
         if cp.expires_at_ms > now && !unasked {
             if let Some(ask) = asked {
@@ -703,7 +729,10 @@ fn step(
             };
         }
         // Names the request the job is told about, asked or not.
-        host.put_question(cp, &title, &sense, &chat)?;
+        let ask = host.put_question(cp, &title, &sense, &chat, true)?;
+        if unasked && !ask.is_lost(arc)? {
+            return Err("its chat has just asked".into());
+        }
     }
     if daemon.is_session_taken(&cp.session_id) {
         return Err("its session is busy".into());
@@ -829,7 +858,7 @@ fn go_on(
             let why = match (answer, ask.is_out(arc)?) {
                 (Some(_), _) => "The answer came too late to use",
                 (None, true) => "Nobody answered in time",
-                (None, false) if ask.is_lost(arc)? => {
+                (None, false) if ask.text.is_empty() || !ask.unasked && ask.is_lost(arc)? => {
                     "The request couldn't be shown whole in the chat"
                 }
                 (None, false) if host.is_heard(&facts_key(checkpoint_id)).unwrap_or(false) => {
