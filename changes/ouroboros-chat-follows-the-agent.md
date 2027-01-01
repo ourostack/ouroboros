@@ -1,0 +1,1 @@
+An agent with copies on several machines keeps its place in a chat when another copy picks it up, also one that starts only after the first machine has gone: that copy sees what the person said and what the agent answered. When some of it may be missing, the agent is told so instead of guessing, and it gets no quotes when it can't tell that the same people are in the chat.

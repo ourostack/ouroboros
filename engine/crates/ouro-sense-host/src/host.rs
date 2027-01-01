@@ -4206,6 +4206,9 @@ impl Host {
             if stopped && self.stop_waiting(&key) {
                 self.settle_absorbed(&key, false, &absorbed);
             }
+            if settled && let Some(copies) = self.inner.copies.get() {
+                copies.chat_changed();
+            }
             // A pause put the turn back: what joined it before the pause is answered now, apart
             // from the owed messages.
             let put_back = owed::is_owed_replay(&key)
@@ -6620,6 +6623,9 @@ impl Host {
             }
             // Only now, so that a turn settling meanwhile sees that it waits or that it ended.
             self.inner.replays.remove(key);
+        }
+        if let Some(copies) = self.inner.copies.get() {
+            copies.chat_changed();
         }
         !started
     }
