@@ -551,7 +551,7 @@ fn memory_search_finds_words_anywhere_in_a_message_and_says_how_to_read_it_whole
     let words: Vec<&str> = whole
         .split(' ')
         .skip(1)
-        .map(|word| word.trim_matches('\''))
+        .map(|word| word.trim_matches(['\'', '"']))
         .collect();
     assert_eq!(call(&words).stdout, long);
     let text = call(&["memory", "search", "hens", "--bundle", b]).stdout;
@@ -931,7 +931,7 @@ fn obligations_large_limits_return_requested_filtered_promises_and_report_more()
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let store = ArcStore::open_bundle(&root).unwrap();
-    for i in 0..205 {
+    for i in 0..200 {
         store
             .put_record(
                 "obligations",
@@ -965,11 +965,39 @@ fn obligations_large_limits_return_requested_filtered_promises_and_report_more()
         assert_eq!(out.exit, EXIT_DONE, "{v}");
         assert_eq!(v["data"]["limit"], n);
         assert_eq!(v["data"]["count"], n);
-        assert_eq!(v["data"]["more"], true);
+        assert_eq!(v["data"]["more"], n < 200);
         assert_eq!(v["data"]["obligations"].as_array().unwrap().len(), n);
-        assert!(call(&args).stdout.contains("and more"));
+        assert_eq!(call(&args).stdout.contains("and more"), n < 200);
         assert!(!v["next"].as_array().unwrap().is_empty());
     }
+    let store = ArcStore::open_bundle(&root).unwrap();
+    store
+        .put_record(
+            "obligations",
+            "promise-200",
+            &json!({
+                "id": "promise-200",
+                "origin": {"friendId": "sam"},
+                "content": "One more promise",
+                "status": "pending",
+                "createdAt": "2026-12-01T10:00:00Z",
+            }),
+        )
+        .unwrap();
+    drop(store);
+    let (_, v) = call_json(&[
+        "obligations",
+        "--friend",
+        "Sam",
+        "--status",
+        "all",
+        "--limit",
+        "200",
+        "--bundle",
+        b,
+    ]);
+    assert_eq!(v["data"]["count"], 200);
+    assert_eq!(v["data"]["more"], true);
     for value in ["0", "-1", "many", "201"] {
         assert_eq!(
             call(&["obligations", "--limit", value, "--bundle", b]).exit,

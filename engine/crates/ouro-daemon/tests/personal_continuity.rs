@@ -320,7 +320,7 @@ fn a_recall_stops_at_thirty_unless_its_caller_lists_records_for_a_person() {
             .unwrap();
     }
     let hits = |h: &Harness| {
-        let reply = h.ok("recall_memory", json!({"query": "kayak", "limit": 200}));
+        let reply = h.ok("look_up", json!({"query": "kayak", "limit": 200}));
         reply["hits"].as_array().unwrap().len()
     };
     assert_eq!(hits(&h), 30);
