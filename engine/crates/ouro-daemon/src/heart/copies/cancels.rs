@@ -83,7 +83,13 @@ impl Copies {
                 continue;
             };
             let runs_here = monitors::kept_by(&self.store, &task.body, &monitor).is_none();
-            if task.body.status == "cancelled" || (monitor.done && runs_here) {
+            if task.body.status == "cancelled" {
+                if monitor.owner_lost_at_ms.is_some() {
+                    self.store.cancel_scheduled_task(id)?;
+                }
+                continue;
+            }
+            if monitor.done && runs_here {
                 continue;
             }
             let (mut was, _) = self.store.cancel_scheduled_task_from(id)?;

@@ -36,6 +36,7 @@ pub(super) fn notes(store: &ArcStore) -> ouro_arc::Result<Vec<CommandWatch>> {
         if store.elsewhere()(task.body.machine_id.as_deref())
             && monitor.control_epoch == 0
             && monitor.paused_from.is_none()
+            && monitor.copy_seen.is_empty()
         {
             continue;
         }
@@ -103,16 +104,22 @@ pub(super) fn taken<'a>(
 fn control_rank(watch: &CommandWatch) -> (u64, bool) {
     (
         watch.monitor.control_epoch,
-        watch.task.status == TASK_PAUSED && watch.monitor.paused_from.is_some(),
+        holds_pause(watch) && watch.monitor.paused_from.is_some(),
     )
 }
 
+fn holds_pause(watch: &CommandWatch) -> bool {
+    watch.task.status == TASK_PAUSED
+        || (watch.monitor.owner_lost_at_ms.is_some() && watch.monitor.paused_from.is_some())
+}
+
 fn apply_control(watch: &mut CommandWatch, control: &CommandWatch) {
+    merge_history(&mut watch.monitor, &control.monitor);
     if control_rank(control) <= control_rank(watch) {
         return;
     }
     watch.monitor.control_epoch = control.monitor.control_epoch;
-    if control.task.status == TASK_PAUSED {
+    if holds_pause(control) {
         watch.monitor.paused_from = control.monitor.paused_from.clone();
         watch.monitor.resume_job = true;
         watch.task.status = TASK_PAUSED.into();
@@ -123,6 +130,45 @@ fn apply_control(watch: &mut CommandWatch, control: &CommandWatch) {
         watch.task.next_run_ms = position.next_run_ms;
         watch.task.enabled = matches!(watch.task.status.as_str(), TASK_WATCHING | "active");
     }
+}
+
+fn merge_history(watch: &mut JobMonitor, known: &JobMonitor) {
+    for hash in &known.copy_seen {
+        if !watch.copy_seen.contains(hash) {
+            watch.copy_seen.push(hash.clone());
+        }
+        if known.copy_epoch > 0 && !watch.copy_inherited.contains(hash) {
+            watch.copy_inherited.push(hash.clone());
+        }
+    }
+    for hash in &known.copy_inherited {
+        if !watch.copy_inherited.contains(hash) {
+            watch.copy_inherited.push(hash.clone());
+        }
+    }
+    watch.wakes = watch.wakes.max(known.wakes);
+    watch.uncounted_wakes = watch.uncounted_wakes.max(known.uncounted_wakes);
+    if watch.wakes >= watch.max_wakes
+        && let Some(wake) = &mut watch.wake
+    {
+        wake.last = true;
+    }
+}
+
+fn discard_settled_matches(watch: &mut JobMonitor, known: &JobMonitor) {
+    let settled = |line: &String| {
+        let hash = monitors::line_hash(line);
+        ((known.copy_epoch > 0 && known.copy_seen.contains(&hash))
+            || known.copy_inherited.contains(&hash))
+            && !known.matched.contains(line)
+            && !known.repeats.contains(line)
+            && !known
+                .wake
+                .as_ref()
+                .is_some_and(|wake| wake.lines.contains(line) || wake.repeats.contains(line))
+    };
+    watch.matched.retain(|line| !settled(line));
+    watch.repeats.retain(|line| !settled(line));
 }
 
 impl Copies {
@@ -142,7 +188,10 @@ impl Copies {
                         .entry(watch.task.id.clone())
                         .or_insert_with(|| watch.clone());
                     if control_rank(watch) > control_rank(control) {
-                        *control = watch.clone();
+                        let previous = std::mem::replace(control, watch.clone());
+                        merge_history(&mut control.monitor, &previous.monitor);
+                    } else {
+                        merge_history(&mut control.monitor, &watch.monitor);
                     }
                     if watch.task.machine_id.as_deref() != Some(peer.note.machine.as_str()) {
                         continue;
@@ -201,19 +250,31 @@ impl Copies {
             if cancelled.contains(&id) {
                 continue;
             }
-            if task.as_ref().is_some_and(|t| {
-                matches!(
-                    t.body.status.as_str(),
-                    "running" | "interrupted" | "cancelled"
-                )
-            }) {
-                continue;
-            }
             let local = known
                 .as_ref()
                 .map(|r| serde_json::from_value::<JobMonitor>(r.body.clone()))
                 .transpose()
                 .map_err(ouro_arc::ArcError::from)?;
+            let mine = task.as_ref().and_then(|t| t.body.machine_id.as_deref())
+                == Some(self.place.machine.as_str());
+            let returned_owner = !mine
+                && task.as_ref().is_some_and(|t| t.body.status == "cancelled")
+                && local
+                    .as_ref()
+                    .and_then(|m| m.owner_lost_at_ms)
+                    .is_some_and(|lost| {
+                        lock(&self.state).peers.values().any(|peer| {
+                            watch.task.machine_id.as_ref() == Some(&peer.note.machine)
+                                && peer.alive(now)
+                                && peer.moved_ms >= lost
+                        })
+                    });
+            if task.as_ref().is_some_and(|t| {
+                (mine && matches!(t.body.status.as_str(), "running" | "interrupted"))
+                    || (t.body.status == "cancelled" && !returned_owner)
+            }) {
+                continue;
+            }
             let local_watch =
                 local
                     .as_ref()
@@ -223,14 +284,13 @@ impl Copies {
                         task: task.body.clone(),
                         source: None,
                     });
-            let mine = task.as_ref().and_then(|t| t.body.machine_id.as_deref())
-                == Some(self.place.machine.as_str());
             let new_owner = local_watch
                 .as_ref()
                 .is_some_and(|local| owner_rank(&watch) > owner_rank(local));
             if let Some(local) = &local_watch {
-                if owner_rank(local) > owner_rank(&watch)
-                    || (mine && owner_rank(local) == owner_rank(&watch))
+                if !returned_owner
+                    && (owner_rank(local) > owner_rank(&watch)
+                        || (mine && owner_rank(local) == owner_rank(&watch)))
                 {
                     watch = local.clone();
                     take = false;
@@ -238,8 +298,19 @@ impl Copies {
                     apply_control(&mut watch, local);
                 }
             }
+            if returned_owner && let Some(local) = &local {
+                discard_settled_matches(&mut watch.monitor, local);
+            }
             if let Some(control) = controls.get(&id) {
                 apply_control(&mut watch, control);
+            }
+            for known in lock(&self.state).peers.values().flat_map(|peer| {
+                peer.note
+                    .command_watches
+                    .iter()
+                    .filter(|known| known.task.id == id)
+            }) {
+                discard_settled_matches(&mut watch.monitor, &known.monitor);
             }
             let can_take = take
                 && !daemon.is_paused()
@@ -249,7 +320,11 @@ impl Copies {
                 && local
                     .as_ref()
                     .is_none_or(|m| m.copy_epoch <= watch.monitor.copy_epoch);
-            if !can_take && watch.monitor.copy_epoch == 0 {
+            if !can_take
+                && watch.monitor.copy_epoch == 0
+                && local_watch.is_none()
+                && !returned_owner
+            {
                 continue;
             }
             if !can_take
