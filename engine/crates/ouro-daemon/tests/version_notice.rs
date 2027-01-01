@@ -71,6 +71,9 @@ fn only_the_first_eligible_turn_gets_the_change_even_across_restarts() {
     let mut private = turn("scheduled:refusal-1");
     private.transport = Some("scheduler".into());
     daemon.run_turn(&private, &model).unwrap();
+    let mut look = turn("scheduled:first-look-job-1");
+    look.transport = Some("scheduler".into());
+    daemon.run_turn(&look, &model).unwrap();
     fs::write(
         root.join("hooks.json"),
         json!({"hooks": [{"event": "turnStart",
@@ -97,11 +100,11 @@ fn only_the_first_eligible_turn_gets_the_change_even_across_restarts() {
     let expected = format!("Ouroboros changed from v2-alpha.9 to {}.", identity());
     assert_eq!(
         requests.iter().map(notice).collect::<Vec<_>>(),
-        [None, None, None, Some(expected.as_str()), None, None]
+        [None, None, None, None, Some(expected.as_str()), None, None]
     );
-    assert_eq!(requests[3].system, requests[4].system);
+    assert_eq!(requests[4].system, requests[5].system);
     assert_eq!(
-        requests[4]
+        requests[5]
             .messages
             .iter()
             .filter_map(turn_context_of)

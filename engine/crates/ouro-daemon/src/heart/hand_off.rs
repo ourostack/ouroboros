@@ -1903,6 +1903,9 @@ fn say_whole(
         // yet, which may be that of every try, is told here instead.
         job.question = None;
         let overtaken = job.news.take_if(|n| n.kind != Kind::Waits);
+        // One that somebody still looks at is no news yet.
+        let finished = job.ended.as_ref().filter(|e| e.stopped.is_none());
+        let untold = finished.filter(|_| !job.done).map(how_it_ended);
         job.words_since.extend(theirs.map(Into::into));
         job.wake = None;
         // What comes of it now is told afresh. One that was over goes on to something else than the
@@ -1920,6 +1923,7 @@ fn say_whole(
             )),
             Kind::Quiet | Kind::Waits => None,
         });
+        result = result.or(untold);
         job.done = false;
         // Nothing has told of what it does from here on.
         job.finished = false;
@@ -1942,6 +1946,7 @@ fn say_whole(
             let looked_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(0);
             tool.busy_until_ms = busy_until(now_ms + looked_ms);
             (job.moved_ms, job.quiet, job.ended) = (now_ms, false, None);
+            job.look = None;
             (task.status, task.enabled) = (TASK_WATCHING.into(), true);
         } else {
             job.said_n += 1;
@@ -1969,6 +1974,7 @@ fn say_whole(
         keep_pace_now(store, id, &mut heard);
     }
     if let Some((run, tools)) = tool.as_ref().zip(tools) {
+        let mut before = was.0.clone();
         let told = tools.run(id, run, Do::Say(&words), cancel);
         let clear = matches!(&told, Err(e) if !e.cut_off);
         // What it had done until now goes back with the answer to this, or stays as it was.
@@ -1982,6 +1988,9 @@ fn say_whole(
             }
             Ok((task.status == "cancelled", kept))
         })?;
+        if !kept {
+            stop_look(store, &mut before).map_err(|e| e.to_string())?;
+        }
         let until_now = match result.as_ref().filter(|_| !kept) {
             Some(result) => format!("\nUntil now: {result}"),
             None => String::new(),
@@ -2529,15 +2538,16 @@ fn cancel_left(arc: &ArcStore) -> ouro_arc::Result<()> {
     Ok(())
 }
 
-/// Starts the jobs that can go on, and wakes the chats that jobs have news for.
+/// Starts the jobs that can go on, and wakes the chats that jobs have news for. `times` are now,
+/// when this daemon first scanned, and how long a job may be silent.
 pub(crate) fn scan(
     arc: &ArcStore,
     host: Option<&Host>,
     redactor: &SecretRedactor,
-    now_ms: u64,
-    quiet_after_ms: u64,
+    times: (u64, u64, u64),
     scan: &mut Scan,
 ) -> ouro_arc::Result<()> {
+    let (now_ms, ..) = times;
     cancel_left(arc)?;
     let elsewhere = arc.elsewhere();
     let mut rows = Vec::new();
@@ -2577,7 +2587,7 @@ pub(crate) fn scan(
         if row.job.done {
             continue;
         }
-        if let Err(e) = step(arc, redactor, row, now_ms, quiet_after_ms, scan) {
+        if let Err(e) = step(arc, redactor, row, times, scan) {
             scan.errors.push(format!("job `{}`: {e}", row.id));
         }
     }
@@ -2680,7 +2690,7 @@ pub(crate) fn scan(
         // Together, so no try is told of twice or lost.
         let rows: Vec<&Row> = rows.iter().filter(|r| r.job != r.kept).collect();
         save(arc, &rows, None)?;
-        return self::scan(arc, host, redactor, now_ms, quiet_after_ms, scan);
+        return self::scan(arc, host, redactor, times, scan);
     }
     for row in &mut rows {
         if let Err(e) = wake(arc, host, redactor, row, now_ms, scan) {
@@ -2746,10 +2756,10 @@ fn step(
     arc: &ArcStore,
     redactor: &SecretRedactor,
     row: &mut Row,
-    now_ms: u64,
-    quiet_after_ms: u64,
+    times: (u64, u64, u64),
     scan: &mut Scan,
 ) -> ouro_arc::Result<()> {
+    let (now_ms, _, quiet_after_ms) = times;
     let session = format!("scheduled:{}", row.id);
     let job = &mut row.job;
     let Some(rec) = row.task.as_mut().filter(|t| t.body.status != "cancelled") else {
@@ -2772,7 +2782,7 @@ fn step(
     if let Some(run) = &job.tool {
         if task.status != TASK_WATCHING {
             return match row.is_over() {
-                true => look(arc, redactor, row, now_ms, quiet_after_ms, scan),
+                true => look(arc, redactor, row, times, scan),
                 false => Ok(()),
             };
         }
@@ -2936,7 +2946,7 @@ fn step(
     if starts {
         scan.fired.push(row.id.clone());
     } else if row.is_over() {
-        look(arc, redactor, row, now_ms, quiet_after_ms, scan)?;
+        look(arc, redactor, row, times, scan)?;
     }
     Ok(())
 }
@@ -2963,8 +2973,7 @@ fn look(
     arc: &ArcStore,
     redactor: &SecretRedactor,
     row: &mut Row,
-    now_ms: u64,
-    limit_ms: u64,
+    (now_ms, up_since_ms, limit_ms): (u64, u64, u64),
     scan: &mut Scan,
 ) -> ouro_arc::Result<()> {
     let told = row.job.news.as_ref().map(|n| n.kind) == Some(Kind::Ended);
@@ -2986,7 +2995,7 @@ fn look(
             job.look = Some(look);
             return save_step(arc, row, None);
         };
-        let id = fresh_look::id_for(&row.id, job.began_ms);
+        let id = fresh_look::id_for(&row.id, now_ms);
         let task = arc.wake_task(
             id.clone(),
             format!("First look: {}", gist(words)),
@@ -3008,8 +3017,10 @@ fn look(
     let task = arc.get_scheduled_task(id)?;
     let claimed_ms = task.as_ref().and_then(|t| t.body.claimed_at_ms);
     let said = if task.is_some_and(is_due) {
-        // A restart claims it afresh, so the time the machine was off doesn't count.
-        let since = look.started_ms.max(claimed_ms.unwrap_or_default());
+        // The time the machine was off doesn't count.
+        let since = (look.started_ms)
+            .max(claimed_ms.unwrap_or_default())
+            .max(up_since_ms);
         if now_ms.saturating_sub(since) < limit_ms {
             return Ok(());
         }
