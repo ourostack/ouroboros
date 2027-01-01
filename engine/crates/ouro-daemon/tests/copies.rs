@@ -10346,7 +10346,7 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         "max_wakes": 100, "prompt": "A lane needs a move."});
     let ids = [watch(named), watch(lanes)];
     let seen = board();
-    let unsure = "me: 1 (a lane elsewhere shows only once a watch names its card, and 1 watch names no card and may cover some)";
+    let unsure = "me: 1 (a lane elsewhere shows only once a watch names its card, and 1 watch names no card and may cover some: `list_scheduled_tasks {}`)";
     assert!(seen.contains(unsure), "{seen}");
 
     // Once they are over, nothing is.
