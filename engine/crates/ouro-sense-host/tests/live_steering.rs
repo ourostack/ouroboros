@@ -1527,7 +1527,7 @@ fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
 }
 
 /// An approval is carried out by a turn that knows what else was written: what an outage kept from
-/// being answered, and what somebody else in the group writes while it is decided.
+/// being answered, given up or not, and what somebody else in the group writes while it is decided.
 #[test]
 fn a_turn_that_carries_out_a_yes_is_told_what_still_waits_to_be_answered() {
     let down = Arc::new(AtomicBool::new(true));
@@ -1568,6 +1568,10 @@ fn a_turn_that_carries_out_a_yes_is_told_what_still_waits_to_be_answered() {
     assert!(rig.host.wait_idle(T));
     group("alice-ext", "terms", "only to the test site");
     assert!(rig.host.wait_idle(T));
+    group("alice-ext", "given-up", "and only after six");
+    assert!(rig.host.wait_idle(T));
+    let given_up = rig.store.fail_turn("chat:chat-dm:given-up", "away", 0);
+    assert_eq!(given_up.unwrap(), TurnStatus::Abandoned);
     group("alice-ext", "yes", "1");
     gate.wait_reached(1);
     group("bob-ext", "no", "it broke there last time");
@@ -1583,8 +1587,9 @@ fn a_turn_that_carries_out_a_yes_is_told_what_still_waits_to_be_answered() {
     let [before, during] = &told[..] else {
         panic!("{told:?}");
     };
-    assert_eq!((before.len(), during.len()), (1, 1), "{told:?}");
+    assert_eq!((before.len(), during.len()), (2, 1), "{told:?}");
     assert!(before[0].contains("only to the test site"), "{told:?}");
+    assert!(before[1].contains("only after six"), "{told:?}");
     assert!(during[0].contains("it broke there last time"), "{told:?}");
     // Each still gets a turn of its own.
     let texts = rec.texts().join("\n");

@@ -754,8 +754,9 @@ struct Turn {
     opening: Job,
     /// Where what it answers was asked, when that was another message: it goes on after an approval.
     asked_in: Option<Place>,
-    /// Whether it answers a request for a yes, so what was said since may change what it does.
-    decides: bool,
+    /// The message a request for a yes came from, when it answers that request: what was said since
+    /// may change what it does.
+    decides: Option<String>,
     /// Who hears each message it reads (see [`Host::said`]).
     tell: Option<Sender<Told>>,
     /// A normal omission is grouped only after this job has finished judging it.
@@ -878,7 +879,7 @@ impl Turn {
             mixed: false,
             opening: job.clone(),
             asked_in: None,
-            decides: false,
+            decides: None,
             tell: None,
             left_out: None,
         }
@@ -1127,12 +1128,13 @@ impl Conv {
         };
         let steers = mailbox.steers.iter().flatten();
         let mut read = std::iter::once(&*opening).chain(&*absorbed).chain(steers);
-        if !*decides && !read.any(Job::is_news) {
+        if decides.is_none() && !read.any(Job::is_news) {
             return;
         }
         for job in &self.queue {
             if let Some(words) = &job.overheard
                 && session_of(ck, &job.params) == *session_id
+                && !repeats(&job.params, &opening.params)
                 && overheard.insert(job.key.clone())
             {
                 mailbox.token.steer_overheard(words);
@@ -5687,7 +5689,8 @@ impl Host {
         }
         self.on_conv(ck, |conv| {
             if conv.turn.key == ctx.job.key {
-                conv.turn.decides = true;
+                let asked = origin.map_or(String::new(), |origin| origin.key.clone());
+                conv.turn.decides = Some(asked);
                 conv.turn.asked_in = origin.and_then(|origin| origin.place.clone());
             }
         });
@@ -7926,27 +7929,41 @@ impl Host {
         turn.held |= owed::is_owed_replay(&turn.key) && self.holds_replays(&turn.sense_id);
     }
 
-    /// What people wrote in a chat that no turn has answered yet, by key, oldest first.
-    fn unread_in(&self, ck: &str, session_id: &str, turn: &Job) -> Vec<(String, String)> {
+    /// What people wrote in a chat that no turn has answered yet, or that was given up since the
+    /// message `asked`, by key, oldest first.
+    fn unread_in(
+        &self,
+        ck: &str,
+        session_id: &str,
+        turn: &Job,
+        asked: &str,
+    ) -> Vec<(String, String)> {
         const UNREAD: &str = "SELECT json_group_array(json_array(key, json(params))) FROM (
              SELECT i.idempotency_key AS key, json_extract(i.payload, '$.params') AS params
              FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
-             WHERE t.status = 'pending' AND i.transport = ?1
+             WHERE (t.status = 'pending' OR t.status = 'abandoned' AND i.seq >
+                 (SELECT seq FROM inbound_journal WHERE idempotency_key = ?3))
+               AND i.transport = ?1
                AND json_extract(i.payload, '$.params.conversation_id') = ?2
                AND json_extract(i.payload, '$.unknown') IS NOT TRUE
              ORDER BY i.seq)";
         let p = &turn.params;
         let store = &self.inner.store;
-        let wrote = store.find_payload(UNREAD, &[&p.transport, &p.conversation_id]);
+        let wrote = store.find_payload(UNREAD, &[&p.transport, &p.conversation_id, asked]);
         let wrote = wrote.map_err(|e| e.to_string()).and_then(|all| {
             serde_json::from_value(all.unwrap_or_else(|| json!([]))).map_err(|e| e.to_string())
         });
-        let wrote: Vec<(String, InboundParams)> = wrote.unwrap_or_else(|why| {
-            self.alert("unread_not_read", &turn.key, &why);
-            Vec::new()
-        });
+        let wrote: Vec<(String, InboundParams)> = match wrote {
+            Ok(wrote) => wrote,
+            Err(why) => {
+                self.alert("unread_not_read", &turn.key, &why);
+                let line = "[What people wrote here meanwhile couldn't be read.]";
+                return vec![("unread".into(), line.into())];
+            }
+        };
         let theirs = |(key, p): &(String, InboundParams)| {
             session_of(ck, p) == session_id
+                && !repeats(p, &turn.params)
                 && !relay::is_relay(&p.transport_meta)
                 && Handed::of(p).is_none()
                 && !owed::is_owed_replay(key)
@@ -7959,9 +7976,10 @@ impl Host {
     /// `token`, taking in steering messages that arrived while it was starting.
     fn open_mailbox(&self, ck: &str, session_id: &str, token: &CancelToken) {
         let decides = (lock(&self.inner.convs).running.get(ck))
-            .filter(|conv| conv.turn.decides)
-            .map(|conv| conv.turn.opening.clone());
-        let unread = decides.map_or_else(Vec::new, |turn| self.unread_in(ck, session_id, &turn));
+            .and_then(|conv| Some((conv.turn.opening.clone(), conv.turn.decides.clone()?)));
+        let unread = decides.map_or_else(Vec::new, |(turn, asked)| {
+            self.unread_in(ck, session_id, &turn, &asked)
+        });
         let (taken, transport) = {
             let mut convs = lock(&self.inner.convs);
             match convs.running.get_mut(ck) {
@@ -8486,6 +8504,7 @@ impl Host {
     /// same tool apart. None when there are none to show.
     pub(super) fn told_apart_by(&self, p: &ApprovalPrompt) -> Option<String> {
         let json = self.stored_arguments(p).filter(|json| json != "{}")?;
+        // told: the mark after it
         let start: String = json.chars().take(MAX_CARD_ARGUMENTS).collect();
         Some(match start.len() < json.len() {
             true => format!("{start}… (cut here; the request itself shows all of it)"),
@@ -11676,6 +11695,11 @@ fn sense_pause_flag(sense_id: &str) -> String {
 const STALE_TURN_REASON: &str = "it stopped running too long ago to go on with";
 
 /// The answers every approval card takes, to read a typed one against.
+/// Whether `p` only says again what `said` said, as a yes typed twice does.
+fn repeats(p: &InboundParams, said: &InboundParams) -> bool {
+    p.attachments.is_empty() && p.content_blocks == said.content_blocks
+}
+
 fn typed_answers() -> ComposedUi {
     ComposedUi {
         title: String::new(),

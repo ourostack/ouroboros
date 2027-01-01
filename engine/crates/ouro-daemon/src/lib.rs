@@ -10432,8 +10432,15 @@ mod approval_durability_tests {
         );
         drop(daemon);
         let daemon = open();
-        let refusing =
-            ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+        // The note makes it ask whether the call still goes, and the turn after it is refused.
+        let asked = AtomicBool::new(false);
+        let refusing = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
+            if asked.swap(true, Ordering::SeqCst) {
+                return Err(ModelError::Refused("safety".into()));
+            }
+            let run = ModelEvent::TextDelta("RUN".into());
+            Ok(vec![run, ModelEvent::Stop(StopReason::EndTurn)])
+        }));
         let ended = daemon
             .decide_approval(&answer, None, LaneName::Outward, &refusing)
             .unwrap();
@@ -10449,7 +10456,7 @@ mod approval_durability_tests {
                 .is_none()
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(refusing.call_count(), 1);
+        assert_eq!(refusing.call_count(), 2);
         let store = daemon.arc_store().unwrap();
         assert_eq!(store.refused_steer_read(&idle).unwrap(), Some(true));
         assert_eq!(store.refused_steer_read(&earlier).unwrap(), None);
