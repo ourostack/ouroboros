@@ -337,9 +337,10 @@ describe("tool loop guard", () => {
 
   it("reads a long answer without spaces at once, whatever time was asked for", async () => {
     const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
-    expectLinearTime((length) => {
+    // The short one shows work that grows faster still, which the long one would never end.
+    for (const most of [200, 20_000]) expectLinearTime((length) => {
       recordToolOutcome(createToolLoopState(), "shell", { command: "date +%A%B%a%b%d%M; cat bundle.min.js" }, "Abcdefgh".repeat(length), true, false)
-    }, 20_000)
+    }, most)
   })
 
   it.each([

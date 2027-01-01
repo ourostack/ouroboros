@@ -296,24 +296,12 @@ describe("daemon socket client", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-trickle-status-"))
     const socketPath = path.join(root, "daemon.sock")
     const clients = new Set<net.Socket>()
-    const response = JSON.stringify({ ok: true, message: "eventually" })
-    let sent = 0
-    const server = net.createServer((socket) => {
+    const server = net.createServer()
+    const asked = new Promise<net.Socket>((resolve) => server.on("connection", (socket) => {
       clients.add(socket)
-      socket.once("data", () => {
-        const interval = setInterval(() => {
-          if (sent >= response.length) {
-            clearInterval(interval)
-            socket.end()
-            return
-          }
-          socket.write(response[sent])
-          sent += 1
-        }, 15)
-        socket.once("close", () => clearInterval(interval))
-      })
+      socket.once("data", () => resolve(socket))
       socket.on("close", () => clients.delete(socket))
-    })
+    }))
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject)
       server.listen(socketPath, resolve)
@@ -321,16 +309,31 @@ describe("daemon socket client", () => {
 
     try {
       const { sendDaemonCommand } = await import("../../../heart/daemon/socket-client")
-      const error = await sendDaemonCommand(
+      const connect = vi.spyOn(net.Socket.prototype, "connect")
+      // Only the deadline's clock is made up: the socket stays real.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+      let settled: unknown
+      void sendDaemonCommand(
         socketPath,
         { kind: "daemon.status" },
         { timeoutMs: 60 },
-      ).catch((caught: unknown) => caught)
+      ).then((response) => { settled = response }, (error: unknown) => { settled = error })
+      const client = connect.mock.contexts[0] as net.Socket
+      connect.mockRestore()
+      const daemon = await asked
 
-      expect((error as NodeJS.ErrnoException).code).toBe("ETIMEDOUT")
-      // The bytes are the clock. They come from this process too, so a stall holds them up as long as the deadline.
-      expect(sent).toBeLessThan(12)
+      for (const byte of '{"ok"') {
+        expect(settled).toBeUndefined()
+        const arrived = new Promise((resolve) => client.once("data", resolve))
+        daemon.write(byte)
+        await arrived
+        vi.advanceTimersByTime(12)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      }
+      // 5 bytes, 12 ms apart: each came well within the limit, and together they used it up.
+      expect(settled).toMatchObject({ code: "ETIMEDOUT" })
     } finally {
+      vi.useRealTimers()
       for (const client of clients) client.destroy()
       await new Promise<void>((resolve) => server.close(() => resolve()))
       fs.rmSync(root, { recursive: true, force: true })
