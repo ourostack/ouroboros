@@ -12,7 +12,7 @@ pub const GIST_CHARS: usize = 120;
 pub const CUT: &str = "… [cut; the rest may include a restriction]";
 
 /// A session, or a harness part that acted, by its id and as people know it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Named {
     pub id: String,
     /// `imessage chat with Pat`; `None` where the id is all there is (`habit:heartbeat`).
@@ -44,6 +44,31 @@ pub struct Working {
     /// The message it answers, when known.
     pub what: Option<String>,
     pub running_ms: u64,
+}
+
+impl Working {
+    fn line(&self) -> String {
+        let mut line = clean(&self.chat.to_string());
+        if self.who.is_some() || self.what.is_some() {
+            line.push_str(", received");
+        }
+        if let Some(who) = &self.who {
+            line.push_str(&format!(" from {}", clean(who)));
+        }
+        if let Some(what) = &self.what {
+            line.push_str(&format!(": \"{}\"", gist(what)));
+        }
+        line
+    }
+}
+
+/// The newest [`SHOWN`] of `working`, and how many more there are.
+fn newest(working: &[Working]) -> (impl Iterator<Item = &Working>, usize) {
+    let mut working: Vec<&Working> = working.iter().collect();
+    working.sort_by_key(|w| w.running_ms);
+    let more = working.len().saturating_sub(SHOWN);
+    // told: both boards print `more` in a line of its own
+    (working.into_iter().take(SHOWN), more)
 }
 
 /// A message delivered to a chat.
@@ -105,6 +130,102 @@ pub struct Rested {
     pub since: String,
 }
 
+/// Another machine the agent runs on, as this one last heard it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Elsewhere {
+    pub on: String,
+    pub heard_ago_ms: u64,
+    /// Not heard for a while, or stopped: what it was doing then says nothing about now.
+    pub silence: Option<Silence>,
+    /// Its turns in flight when it was last heard.
+    pub working: Vec<Working>,
+    pub sent: Vec<Sent>,
+    pub rested: Option<RestedThere>,
+    /// As [`NowBoard::turned_away`].
+    pub turned_away: Option<RestedThere>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Silence {
+    Quiet,
+    /// It said that it was stopping.
+    Stopped,
+}
+
+/// [`Rested`] on another machine, where only a session that is named can be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestedThere {
+    pub sessions: usize,
+    pub last: Named,
+    pub ago_ms: u64,
+}
+
+impl Elsewhere {
+    /// Whether it is up and has nothing to tell.
+    pub fn is_empty(&self) -> bool {
+        self.silence.is_none()
+            && self.working.is_empty()
+            && self.sent.is_empty()
+            && self.rested.is_none()
+            && self.turned_away.is_none()
+    }
+
+    fn doing(&self) -> Vec<String> {
+        let on = clean(&self.on);
+        let heard = ago(self.heard_ago_ms);
+        let silence = match self.silence {
+            // It said that it ended, so nothing it was doing goes on.
+            Some(Silence::Stopped) => {
+                return vec![format!(
+                    "- {on}, another machine you run on, stopped {heard} ago"
+                )];
+            }
+            Some(Silence::Quiet) => Some(format!(
+                "- {on}, another machine you run on, is quiet: last heard {heard} ago, so what it \
+                 is doing now isn't known"
+            )),
+            None => None,
+        };
+        let quiet = silence.is_some();
+        let (shown, more) = newest(&self.working);
+        let shown = shown.map(|w| match quiet {
+            false => format!(
+                "- on {on}, in flight {}, heard {heard} ago: {}",
+                ago(w.running_ms),
+                w.line()
+            ),
+            true => format!("- on {on} {heard} ago, maybe not now: {}", w.line()),
+        });
+        let more = (more > 0).then(|| match quiet {
+            false => format!("- on {on}, in flight for longer: {more} more"),
+            true => format!("- on {on} {heard} ago, maybe not now: {more} more"),
+        });
+        silence.into_iter().chain(shown).chain(more).collect()
+    }
+
+    fn rests(&self) -> impl Iterator<Item = String> {
+        [
+            (&self.turned_away, TURNED_AWAY, "says who wrote last"),
+            (&self.rested, RESTED, "reads why the last did"),
+        ]
+        .into_iter()
+        .filter_map(|(news, what, reads)| {
+            let news = news.as_ref()?;
+            Some(format!(
+                "- on {}, {what} since you last looked: {}, the last {} ago. `peek_session {}` \
+                 {reads}.",
+                clean(&self.on),
+                news.sessions,
+                ago(news.ago_ms),
+                serde_json::json!({"on": self.on, "session": news.last.id})
+            ))
+        })
+    }
+}
+
+const TURNED_AWAY: &str = "chats where someone wrote and got no turn";
+const RESTED: &str = "sessions that rested";
+
 /// Notes from the agent's other sessions that a chat has not read: it reads them when it next runs,
 /// which may be only once the person writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +271,8 @@ pub struct NowBoard {
     pub rested: Option<Rested>,
     /// The ones where somebody wrote and got no turn, as a stranger doesn't.
     pub turned_away: Option<Rested>,
+    /// The agent's other machines, where only Family reads.
+    pub elsewhere: Vec<Elsewhere>,
     /// Handed-off jobs whose end or question no turn has dealt with, where only Family reads.
     pub unheard: Vec<Unheard>,
     /// Where only Family reads: how many open cards have nothing live on them.
@@ -179,7 +302,7 @@ impl NowBoard {
     pub fn render(&self) -> Option<String> {
         let mut out = vec![format!(
             "now (your other sessions, last {}h; you are one being, so keep what they promised and \
-             don't repeat or contradict them{}):",
+             don't repeat or contradict them{}{}):",
             self.hours,
             // Someone below Family reads this chat.
             if self.all_family {
@@ -187,10 +310,12 @@ impl NowBoard {
                  something, see who has it"
             } else {
                 ""
-            }
+            },
+            self.how_to_read_elsewhere()
         )];
         if self.all_family {
             self.show_working(&mut out);
+            out.extend(self.elsewhere.iter().flat_map(Elsewhere::doing));
             out.extend(self.said());
             out.extend(self.rests());
             self.show_unheard(&mut out);
@@ -205,30 +330,41 @@ impl NowBoard {
     }
 
     fn show_working(&self, out: &mut Vec<String>) {
-        let mut working: Vec<&Working> = self.working.iter().collect();
-        working.sort_by_key(|w| w.running_ms);
-        for w in working.iter().take(SHOWN) {
-            let mut line = format!(
-                "- in flight {}: {}",
-                ago(w.running_ms),
-                clean(&w.chat.to_string())
-            );
-            if w.who.is_some() || w.what.is_some() {
-                line.push_str(", received");
-            }
-            if let Some(who) = &w.who {
-                line.push_str(&format!(" from {}", clean(who)));
-            }
-            if let Some(what) = &w.what {
-                line.push_str(&format!(": \"{}\"", gist(what)));
-            }
-            out.push(line);
-        }
-        if working.len() > SHOWN {
+        let (shown, more) = newest(&self.working);
+        out.extend(shown.map(|w| format!("- in flight {}: {}", ago(w.running_ms), w.line())));
+        if more > 0 {
             out.push(format!(
-                "- in flight for longer: {} more. `peek_session {{}}` names each under `running`.",
-                working.len() - SHOWN
+                "- in flight for longer: {more} more. `peek_session {{}}` names each under `running`."
             ));
+        }
+    }
+
+    /// Leaves out what the other machines sent to this chat when its turn is quoted it in `quotes`,
+    /// where each message is a JSON string after `you: `. `own` says whether an id is this chat's,
+    /// which another machine may write in its own way.
+    pub fn without_quoted(&mut self, quotes: &str, own: impl Fn(&str) -> bool) {
+        let quotes = clean(&quotes.replace("\\n", " ").replace("\\\"", "\""));
+        // The board's words are trimmed, and the quoted ones aren't.
+        let quoted = |s: &Sent| {
+            let (start, cut) = match s.text.strip_suffix(CUT) {
+                Some(start) => (start, true),
+                None => (s.text.as_str(), false),
+            };
+            quotes.split("you: \"").skip(1).any(|said| {
+                let rest = said.trim_start().strip_prefix(start);
+                rest.is_some_and(|rest| cut || rest.trim_start().starts_with('"'))
+            })
+        };
+        for there in &mut self.elsewhere {
+            (there.sent).retain(|s| !own(&s.chat.id) || !quoted(s));
+        }
+        self.elsewhere.retain(|e| !e.is_empty());
+    }
+
+    fn how_to_read_elsewhere(&self) -> &'static str {
+        match self.all_family && self.elsewhere.iter().any(|e| !e.is_empty()) {
+            true => "; for a session on another machine, add `\"on\":\"<machine>\"`",
+            false => "",
         }
     }
 
@@ -442,24 +578,22 @@ impl NowBoard {
         Some(format!(
             "{NEWS_PREFIX} background, not a message to answer: go on with this turn's own job. \
              Your other sessions did this since your last step; keep what they promised and \
-             don't repeat or contradict them{}:\n{}",
+             don't repeat or contradict them{}{}:\n{}",
             if self.all_family {
                 " (`peek_session {\"session\":\"<id>\"}` reads any of it whole)"
             } else {
                 ""
             },
+            self.how_to_read_elsewhere(),
             said.join("\n")
         ))
     }
 
     fn rests(&self) -> impl Iterator<Item = String> {
+        let there = self.elsewhere.iter().filter(|_| self.all_family);
         [
-            (
-                &self.turned_away,
-                "chats where someone wrote and got no turn",
-                "says who",
-            ),
-            (&self.rested, "sessions that rested", "reads why"),
+            (&self.turned_away, TURNED_AWAY, "says who"),
+            (&self.rested, RESTED, "reads why"),
         ]
         .into_iter()
         .filter_map(|(news, what, reads)| {
@@ -470,6 +604,7 @@ impl NowBoard {
                 serde_json::json!({"since": news.since})
             ))
         })
+        .chain(there.flat_map(Elsewhere::rests))
     }
 
     fn said(&self) -> Vec<String> {
@@ -485,37 +620,11 @@ impl NowBoard {
                 .map(|s| format!("- sent {} ago here: \"{}\"", ago(s.ago_ms), clean(&s.text)))
                 .collect();
         }
-        let (over, living): (Vec<_>, Vec<_>) = self.sent.iter().partition(|s| s.over);
-        let sent = living.into_iter().map(|s| {
-            // A chat's own session sent it unless the line says who did.
-            let by = if s.by == s.chat {
-                String::new()
-            } else {
-                format!(" by {}", clean(&s.by.to_string()))
-            };
-            let since = s.since.iter().map(|s| format!("; {}", Self::since(s)));
-            let earlier = (s.earlier > 0).then(|| format!("; {} earlier", s.earlier));
-            format!(
-                "- sent {} ago to {}{by}: \"{}\"{}{}",
-                ago(s.ago_ms),
-                clean(&s.chat.to_string()),
-                gist(&s.text),
-                since.collect::<String>(),
-                earlier.unwrap_or_default()
-            )
-        });
-        // Nobody can send a second text to a call that has ended.
-        let ended = over.iter().map(|s| s.ago_ms).min().map(|last| {
-            let calls: Vec<_> = over.iter().map(|s| clean(&s.chat.to_string())).collect();
-            format!(
-                "- phone calls that are over: {}; messages sent in them: {}, the last {} ago. {}",
-                over.len(),
-                over.iter().map(|s| s.earlier + 1).sum::<usize>(),
-                ago(last),
-                calls.join(", ")
-            )
-        });
-        sent.chain(ended).collect()
+        let there = self.elsewhere.iter();
+        said_lines(None, &self.sent)
+            .into_iter()
+            .chain(there.flat_map(|e| said_lines(Some(&e.on), &e.sent)))
+            .collect()
     }
 
     fn since(since: &Since) -> String {
@@ -553,6 +662,42 @@ impl NowBoard {
             }
         }
     }
+}
+
+/// What one machine's sessions said; `on` names it when it is another one.
+fn said_lines(on: Option<&str>, sent: &[Sent]) -> Vec<String> {
+    let on = on.map_or_else(String::new, |on| format!("on {}, ", clean(on)));
+    let (over, living): (Vec<_>, Vec<_>) = sent.iter().partition(|s| s.over);
+    let sent = living.into_iter().map(|s| {
+        // A chat's own session sent it unless the line says who did.
+        let by = if s.by == s.chat {
+            String::new()
+        } else {
+            format!(" by {}", clean(&s.by.to_string()))
+        };
+        let since = s.since.iter().map(|s| format!("; {}", NowBoard::since(s)));
+        let earlier = (s.earlier > 0).then(|| format!("; {} earlier", s.earlier));
+        format!(
+            "- {on}sent {} ago to {}{by}: \"{}\"{}{}",
+            ago(s.ago_ms),
+            clean(&s.chat.to_string()),
+            gist(&s.text),
+            since.collect::<String>(),
+            earlier.unwrap_or_default()
+        )
+    });
+    // Nobody can send a second text to a call that has ended.
+    let ended = over.iter().map(|s| s.ago_ms).min().map(|last| {
+        let calls: Vec<_> = over.iter().map(|s| clean(&s.chat.to_string())).collect();
+        format!(
+            "- {on}phone calls that are over: {}; messages sent in them: {}, the last {} ago. {}",
+            over.len(),
+            over.iter().map(|s| s.earlier + 1).sum::<usize>(),
+            ago(last),
+            calls.join(", ")
+        )
+    });
+    sent.chain(ended).collect()
 }
 
 /// `s` on one line, cut to [`GIST_CHARS`].
@@ -739,6 +884,94 @@ mod tests {
         assert_eq!(text.lines().count(), 9, "{text}");
         let length = text.chars().count();
         assert!(length < OPENING_CHARS, "{length} characters");
+    }
+
+    #[test]
+    fn another_machines_hundreds_are_a_few_lines_and_a_quiet_ones_are_never_said_as_now() {
+        let mini = Elsewhere {
+            on: "mini".into(),
+            heard_ago_ms: 30_000,
+            working: (0..50)
+                .map(|n| Working {
+                    chat: named(&format!("lane-{n}"), None),
+                    who: None,
+                    what: None,
+                    running_ms: (50 - n) * 60_000,
+                })
+                .collect(),
+            rested: Some(RestedThere {
+                sessions: 100,
+                last: named("lane-7", None),
+                ago_ms: 120_000,
+            }),
+            ..Elsewhere::default()
+        };
+        let mut board = NowBoard {
+            all_family: true,
+            elsewhere: vec![mini],
+            ..NowBoard::default()
+        };
+        let text = board.render().unwrap();
+        assert_eq!(text.lines().count(), 7, "{text}");
+        for part in [
+            "- on mini, in flight 1m, heard <1m ago: lane-49",
+            "- on mini, in flight for longer: 46 more",
+            r#"looked: 100, the last 2m ago. `peek_session {"on":"mini","session":"lane-7"}`"#,
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert_eq!(board.render_news(), None);
+        board.elsewhere[0].heard_ago_ms = 600_000;
+        for (silence, lines) in [(Silence::Quiet, 8), (Silence::Stopped, 3)] {
+            board.elsewhere[0].silence = Some(silence);
+            let text = board.render().unwrap();
+            assert!(!text.contains("in flight"), "{text}");
+            assert_eq!(text.lines().count(), lines, "{text}");
+        }
+        board.all_family = false;
+        assert_eq!(board.render(), None);
+    }
+
+    #[test]
+    fn only_words_quoted_whole_are_left_out_however_the_machine_writes_the_chats_id() {
+        let board = |text: &str| {
+            let chat = named("imessage:any;-;+1", None);
+            NowBoard {
+                all_family: true,
+                elsewhere: vec![Elsewhere {
+                    on: "mini".into(),
+                    sent: vec![Sent {
+                        by: chat.clone(),
+                        chat,
+                        text: text.into(),
+                        ago_ms: 0,
+                        since: None,
+                        earlier: 0,
+                        over: false,
+                    }],
+                    ..Elsewhere::default()
+                }],
+                ..NowBoard::default()
+            }
+        };
+        let long = "word ".repeat(60);
+        let quotes = format!(
+            "- 08:00, you: \"Done. Booked for 7\"\n- 08:01, you: \"{long}\"\n- 08:02, you: \"\\nAt 5.\\n\""
+        );
+        let own = |id: &str| id.ends_with(";+1");
+        for (text, kept) in [
+            ("Done. Booked for 7", false),
+            (&gist(&long), false),
+            (&gist("\nAt 5.\n"), false),
+            ("Done", true),
+        ] {
+            let mut board = board(text);
+            board.without_quoted(&quotes, own);
+            assert_eq!(!board.elsewhere.is_empty(), kept, "{text}");
+        }
+        let mut other = board("Done. Booked for 7");
+        other.without_quoted(&quotes, |_| false);
+        assert!(!other.elsewhere.is_empty());
     }
 
     #[test]

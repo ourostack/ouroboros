@@ -7,9 +7,12 @@
 //! step, so two sessions running at once see each other's words without either one waiting. What
 //! a session already read is in its history, so it is not shown again, except the last thing each
 //! chat was sent. The current session's own chat and sends are left off: its history holds them.
+//!
+//! The agent's other machines tell theirs in their notes ([`Lately`]), so they are on the board
+//! too, each with its machine and how old the news is. Nothing here waits for one of them.
 
-use crate::hands::outbound_record::note_read;
-use crate::heart::copies::{Copies, same_chat};
+use crate::hands::outbound_record::{is_unconfirmed, note_read};
+use crate::heart::copies::{Copies, There, from_abroad, same_chat, same_session};
 use crate::heart::monitors;
 use crate::local_time;
 use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
@@ -22,7 +25,10 @@ use ouro_arc::{
     ScheduledTask, Span, TASK_PAUSED, TASK_WATCHING,
 };
 use ouro_core::{Message, Role, Trust};
-use ouro_mind::now::{FamilyAsk, Named, NowBoard, Problems, Rested, Sent, Since, Working};
+use ouro_mind::now::{
+    Elsewhere, FamilyAsk, Named, NowBoard, Problems, Rested, RestedThere, Sent, Silence, Since,
+    Working, gist,
+};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::identity::GroupChat;
@@ -62,6 +68,196 @@ pub(crate) struct View<'a> {
 pub(crate) fn no_calls(host: &Mutex<Option<Host>>) -> Option<u64> {
     let host = host.lock().unwrap_or_else(PoisonError::into_inner).clone();
     host?.none_live_at("voice")
+}
+
+/// What this machine's sessions are doing and said lately, as its note tells the other machines.
+/// Only each chat's newest message has words, cut to a gist, so a note stays small.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Lately {
+    running: Vec<Running>,
+    chats: Vec<Spoke>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Running {
+    chat: Named,
+    who: Option<String>,
+    what: Option<String>,
+    started_ms: u64,
+}
+
+/// What was said to one chat, and when its session ended a turn without a word.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Spoke {
+    chat: Named,
+    newest: Option<Said>,
+    /// The sends before it, by journal key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<(String, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rested: Vec<u64>,
+    /// As [`NowBoard::turned_away`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    turned_away: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Said {
+    key: String,
+    by: Named,
+    text: String,
+    at_ms: u64,
+    /// It was said in a phone call that has ended.
+    #[serde(default)]
+    over: bool,
+    /// Its service hasn't said that it arrived.
+    #[serde(default)]
+    unsure: bool,
+}
+
+impl Lately {
+    pub(crate) fn of(daemon: &crate::Daemon) -> Self {
+        let Ok(arc) = daemon.arc_store() else {
+            return Self::default();
+        };
+        let bundle = daemon.bundle();
+        let labels = Labels::new(&arc, bundle.root());
+        let now_ms = daemon.clock.now_ms();
+        let running = arc.running_inbound(now_ms.saturating_sub(RUNNING_WINDOW_MS));
+        let running = running.unwrap_or_default();
+        let gist = |text: &str| gist(&ouro_core::redact::hide_link_keys(text));
+        let active = daemon.steering.active(None);
+        let running = active.iter().map(|t| {
+            let (ext, what) = answering(t, &running);
+            Running {
+                chat: labels.session(&t.session_id),
+                who: ext.and_then(|ext| labels.person(&t.transport, &ext)),
+                what: what.map(|what| gist(&what)),
+                started_ms: t.started_ms,
+            }
+        });
+        let mut lately = Self {
+            running: running.collect(),
+            chats: Vec::new(),
+        };
+        let since = window(now_ms, bundle.agent.context.now_board_hours);
+        let no_calls = no_calls(&daemon.sense_host);
+        let mut places = HashMap::new();
+        for m in said_since(&arc, since) {
+            if silent(&m) {
+                continue;
+            }
+            let place = *places.entry(m.session.clone()).or_insert_with(|| {
+                lately.chats.push(Spoke {
+                    chat: labels.session(&m.session),
+                    newest: None,
+                    earlier: Vec::new(),
+                    rested: Vec::new(),
+                    turned_away: Vec::new(),
+                });
+                lately.chats.len() - 1
+            });
+            let chat = &mut lately.chats[place];
+            if m.kind != MomentKind::Sent {
+                match from_stranger(&m.key) {
+                    true => chat.turned_away.push(m.at_ms),
+                    false => chat.rested.push(m.at_ms),
+                }
+            } else if chat.newest.is_some() {
+                chat.earlier.push((m.key, m.at_ms));
+            } else {
+                chat.newest = Some(Said {
+                    by: labels.sender(&m.key, &m.session),
+                    text: gist(&m.text),
+                    at_ms: m.at_ms,
+                    over: ended(&m, no_calls),
+                    unsure: matches!(arc.get_side_effect(&m.key), Ok(Some(row))
+                        if row.receipt.as_ref().is_some_and(is_unconfirmed)),
+                    key: m.key,
+                });
+            }
+        }
+        lately
+    }
+}
+
+/// What the agent said and decided in any session since `since`, newest first.
+fn said_since(arc: &ArcStore, since: u64) -> Vec<Moment> {
+    let span = Span {
+        since: Some(Mark::at(since)),
+        own: true,
+        ..Span::default()
+    };
+    arc.timeline(&span).unwrap_or_default()
+}
+
+/// Where a board that reads `hours` back begins.
+fn window(now_ms: u64, hours: u64) -> u64 {
+    now_ms.saturating_sub(hours.saturating_mul(60 * 60 * 1000))
+}
+
+/// A stranger's message is kept as a rest that says who wrote (`hold_stranger`).
+fn from_stranger(key: &str) -> bool {
+    key.starts_with("stranger:")
+}
+
+/// A rest without a reason.
+fn silent(m: &Moment) -> bool {
+    m.kind == MomentKind::Rested && ouro_core::is_silent_reply(&m.text)
+}
+
+/// Whether `m` was said in a phone call that is over ([`View::no_calls`]).
+fn ended(m: &Moment, no_calls: Option<u64>) -> bool {
+    m.session.starts_with("voice_pstn:") && no_calls > Some(m.at_ms)
+}
+
+/// Who wrote the message turn `t` answers, by their id on its transport, and what it says.
+fn answering(t: &ActiveTurn, running: &[RunningInbound]) -> (Option<String>, Option<String>) {
+    let asked = running.iter().find(|r| {
+        session_of(&r.transport, &r.payload).as_deref() == Some(&t.session_id)
+            && !ouro_sense_host::relay::is_relay(&r.payload["params"]["transport_meta"])
+    });
+    let ext = asked.and_then(|r| r.payload["params"]["sender_external_id"].as_str());
+    (
+        ext.map(str::to_string),
+        asked.and_then(|r| asked_text(&r.payload)),
+    )
+}
+
+/// Another machine and its turns when it was last heard, before what it said.
+fn elsewhere(there: &There, now_ms: u64) -> Elsewhere {
+    let running = there.lately.running.iter();
+    Elsewhere {
+        on: there.name.clone(),
+        heard_ago_ms: now_ms.saturating_sub(there.heard_ms),
+        silence: match (there.stopped, there.alive) {
+            (true, _) => Some(Silence::Stopped),
+            (_, false) => Some(Silence::Quiet),
+            _ => None,
+        },
+        working: running
+            .map(|r| Working {
+                chat: r.chat.clone(),
+                who: r.who.clone(),
+                what: r.what.clone(),
+                running_ms: now_ms.saturating_sub(r.started_ms),
+            })
+            .collect(),
+        ..Elsewhere::default()
+    }
+}
+
+/// A moment on the machine `on`, as a session here keeps in mind that it has read it.
+fn moment_on(on: &There, kind: MomentKind, key: &str, chat: &Named, at_ms: u64) -> Moment {
+    Moment {
+        kind,
+        key: format!("{key} on {}", on.machine),
+        message_id: None,
+        session: chat.id.clone(),
+        sender: None,
+        text: String::new(),
+        at_ms,
+    }
 }
 
 /// A watch's words, after the name of the other machine it runs on.
@@ -136,18 +332,12 @@ impl View<'_> {
             .iter()
             .filter(|t| t.session_id != self.session)
             .map(|t| {
-                let asked = running.iter().flatten().find(|r| {
-                    session_of(&r.transport, &r.payload).as_deref() == Some(&t.session_id)
-                        && !ouro_sense_host::relay::is_relay(&r.payload["params"]["transport_meta"])
-                });
-                let ext = asked
-                    .and_then(|r| r.payload["params"]["sender_external_id"].as_str())
-                    .map(str::to_string);
+                let (ext, what) = answering(t, running.as_deref().unwrap_or_default());
                 senders.push((t.transport.clone(), ext.clone()));
                 Working {
                     chat: labels.session(&t.session_id),
                     who: ext.and_then(|ext| labels.person(&t.transport, &ext)),
-                    what: asked.and_then(|r| asked_text(&r.payload)),
+                    what,
                     running_ms: now_ms.saturating_sub(t.started_ms),
                 }
             })
@@ -456,36 +646,90 @@ impl View<'_> {
         self.steering.saved((self.session, self.whole), now_ms);
     }
 
+    /// Whether the other machine's send under `key` is known here: this session had it sent there,
+    /// so its history holds it, or it came with a copied database.
+    fn has(&self, key: &str) -> bool {
+        sender_of(key).and_then(from_abroad) == Some(self.session)
+            || matches!(self.arc.get_side_effect(key), Ok(Some(_)))
+    }
+
     /// The newest send this session has not seen to each chat, with a count of the earlier ones, and
-    /// how many sessions rested. At a turn's `start`, each chat's last send is there even when it
-    /// has been seen.
+    /// how many sessions rested, here and on each other machine. At a turn's `start`, each chat's
+    /// last send is there even when it has been seen.
     fn said(&self, now_ms: u64, start: bool) -> NowBoard {
-        let since = now_ms.saturating_sub(self.hours.saturating_mul(60 * 60 * 1000));
+        let since = window(now_ms, self.hours);
         // Same-chat sends already live in history. Other moments have no audience proof here.
         let mut moments = if self.whole {
-            self.arc
-                .timeline(&Span {
-                    since: Some(Mark::at(since)),
-                    own: true,
-                    ..Span::default()
-                })
-                .unwrap_or_default()
+            said_since(self.arc, since)
         } else {
             Vec::new()
         };
         moments.retain(|m| shows(m, self.session));
-        let (sends, rests): (Vec<_>, Vec<_>) = moments
+        let (mut sends, mut rests): (Vec<_>, Vec<_>) = moments
             .into_iter()
             .partition(|m| m.kind == MomentKind::Sent);
+        let (sends_here, rests_here) = (sends.len(), rests.len());
+        // What another machine sent in this very chat is news: this history doesn't hold it.
+        let there = match self.copies {
+            Some(copies) if self.whole => copies.elsewhere(),
+            _ => Vec::new(),
+        };
+        let mut said_there = Vec::new();
+        for (on, there) in there.iter().enumerate() {
+            for spoke in &there.lately.chats {
+                let sent = |key: &str, at_ms| {
+                    let news = at_ms >= since && !self.has(key);
+                    news.then(|| moment_on(there, MomentKind::Sent, key, &spoke.chat, at_ms))
+                };
+                // A chat isn't told that it was sent what may not have arrived.
+                let newest = spoke.newest.as_ref();
+                let newest =
+                    newest.filter(|s| !s.unsure || !same_session(&spoke.chat.id, self.session));
+                if let Some((said, m)) = newest.and_then(|s| Some((s, sent(&s.key, s.at_ms)?))) {
+                    let earlier = spoke.earlier.iter();
+                    let earlier: Vec<Moment> =
+                        earlier.filter_map(|(key, at)| sent(key, *at)).collect();
+                    said_there.push((on, spoke, said, m.key.clone(), earlier.clone()));
+                    sends.push(m);
+                    sends.extend(earlier);
+                }
+                for (kind, at) in [("rest", &spoke.rested), ("stranger", &spoke.turned_away)] {
+                    let at = at.iter().filter(|at| **at >= since);
+                    rests.extend(at.map(|at| {
+                        let key = format!("{kind}:{}:{at}", spoke.chat.id);
+                        moment_on(there, MomentKind::Rested, &key, &spoke.chat, *at)
+                    }));
+                }
+            }
+        }
         let reader = (self.session, self.whole);
         let unseen = self.steering.look(reader, &sends, (since, now_ms), start);
+        // told: the other machines' sends are shown from `said_there`, each with its count of earlier ones
+        sends.truncate(sends_here);
         let labels = Labels::new(self.arc, self.bundle_root);
         let mut board = NowBoard {
             hours: self.hours,
             all_family: self.whole,
             session: Some(self.session.into()),
+            elsewhere: there.iter().map(|t| elsewhere(t, now_ms)).collect(),
             ..NowBoard::default()
         };
+        for (on, spoke, said, key, earlier) in said_there {
+            if start || unseen.contains(&key) {
+                let earlier = earlier.iter();
+                board.elsewhere[on].sent.push(Sent {
+                    chat: spoke.chat.clone(),
+                    by: said.by.clone(),
+                    text: said.text.clone(),
+                    ago_ms: now_ms.saturating_sub(said.at_ms),
+                    since: None,
+                    earlier: earlier
+                        .filter(|m| said.over || unseen.contains(&m.key))
+                        .count(),
+                    over: said.over,
+                });
+            }
+        }
         for m in sends {
             let new = unseen.contains(&m.key);
             if let Some(newer) = board.sent.iter_mut().find(|s| s.chat.id == m.session) {
@@ -498,18 +742,19 @@ impl View<'_> {
                     text: ouro_core::redact::hide_link_keys(&m.text),
                     ago_ms: now_ms.saturating_sub(m.at_ms),
                     earlier: 0,
-                    over: m.session.starts_with("voice_pstn:") && self.no_calls > Some(m.at_ms),
+                    over: ended(&m, self.no_calls),
                 });
             }
         }
         // News of rests alone isn't shown, so they stay unread for the next look to count.
-        if start || !board.sent.is_empty() {
+        let sent_there = board.elsewhere.iter().any(|e| !e.sent.is_empty());
+        if start || sent_there || !board.sent.is_empty() {
             let unseen = self.steering.look(reader, &rests, (since, now_ms), false);
-            // A stranger's message is kept as a rest that says who wrote (`hold_stranger`).
+            let rested_there = rests.split_off(rests_here);
             let count = |stranger| {
-                let mut rests = rests.iter().filter(|m| {
-                    unseen.contains(&m.key) && m.key.starts_with("stranger:") == stranger
-                });
+                let mut rests = rests
+                    .iter()
+                    .filter(|m| unseen.contains(&m.key) && from_stranger(&m.key) == stranger);
                 let sessions: HashSet<&str> = rests.clone().map(|m| m.session.as_str()).collect();
                 Some(Rested {
                     since: rests.next_back()?.key.clone(),
@@ -518,7 +763,28 @@ impl View<'_> {
             };
             board.rested = count(false);
             board.turned_away = count(true);
+            for (at, on) in there.iter().zip(&mut board.elsewhere) {
+                let on_it = format!(" on {}", at.machine);
+                let count = |stranger| {
+                    let rests = rested_there.iter().filter(|m| {
+                        unseen.contains(&m.key)
+                            && m.key.ends_with(&on_it)
+                            && from_stranger(&m.key) == stranger
+                    });
+                    let last = rests.clone().max_by_key(|m| m.at_ms)?;
+                    let sessions: HashSet<&str> = rests.map(|m| m.session.as_str()).collect();
+                    let mut chats = at.lately.chats.iter();
+                    Some(RestedThere {
+                        sessions: sessions.len(),
+                        last: chats.find(|c| c.chat.id == last.session)?.chat.clone(),
+                        ago_ms: now_ms.saturating_sub(last.at_ms),
+                    })
+                };
+                on.rested = count(false);
+                on.turned_away = count(true);
+            }
         }
+        board.elsewhere.retain(|e| !e.is_empty());
         board
     }
 }
@@ -543,9 +809,7 @@ fn names(text: &str, id: &str) -> bool {
 
 /// Whether `session`'s board has a place for `m`: not its own words, nor a rest without a reason.
 fn shows(m: &Moment, session: &str) -> bool {
-    m.session != session
-        && sender_of(&m.key) != Some(session)
-        && !(m.kind == MomentKind::Rested && ouro_core::is_silent_reply(&m.text))
+    m.session != session && sender_of(&m.key) != Some(session) && !silent(m)
 }
 
 /// The session a tool's send or a steer came from: `tool:<tool>:<session>:<call id>:<digest>` or
