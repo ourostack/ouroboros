@@ -282,7 +282,13 @@ async function main() {
       }
     } finally {
       const removed = run("/bin/launchctl", ["bootout", `${domain}/${label}`]);
-      const absent = run("/bin/launchctl", ["print", `${domain}/${label}`]);
+      let absent = run("/bin/launchctl", ["print", `${domain}/${label}`]);
+      // Evaluator, 2027-01-01: bootout is asynchronous. Reuse one command's 60-second safety budget, not a product-speed assertion.
+      const cleanupBy = Date.now() + 60000;
+      while (removed.exit === 0 && absent.exit === 0 && Date.now() < cleanupBy) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        absent = run("/bin/launchctl", ["print", `${domain}/${label}`]);
+      }
       evidence.cleanup.push({ scenario, bootout_exit: removed.exit, job_absent: absent.exit !== 0 });
       if (removed.exit !== 0 || absent.exit === 0) throw new Error("Owned synthetic job cleanup failed");
     }

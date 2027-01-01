@@ -15,8 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
-        tag: [v2-2.0.694]
+        os: [macos-latest]
+        tag: [v2-2.0.694, v2-2.0.720]
     steps:
       - uses: actions/checkout@v6
         with:
