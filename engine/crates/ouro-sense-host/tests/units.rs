@@ -1,7 +1,7 @@
 use ouro_arc::{ArcStore, BackoffPolicy};
 use ouro_core::exec::Trust;
 use ouro_sense_host::auth::Authenticator;
-use ouro_sense_host::compose::{Rendered, match_reply, render, text_fallback};
+use ouro_sense_host::compose::{Rendered, disagrees, match_reply, render, text_fallback};
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::control::{ControlIntent, classify};
 use ouro_sense_host::friends::{
@@ -136,12 +136,46 @@ fn composed_ui_renders_natively_or_as_mobile_safe_text() {
     let Rendered::Text(t) = render(&card(), &Capabilities::default()) else {
         panic!("expected text");
     };
-    assert_eq!(t, text_fallback(&card()));
+    assert_eq!(t, text_fallback(&card(), 1));
     assert!(t.contains("- Needs: Friend") && t.contains("Reply 2 to Deny"));
     assert!(!t.contains('|') && !t.contains('\t'), "no tables on phones");
-    assert_eq!(match_reply(&card(), "2.").unwrap().id, "deny");
-    assert_eq!(match_reply(&card(), "Approve").unwrap().id, "approve");
-    assert!(match_reply(&card(), "3").is_none() && match_reply(&card(), "0").is_none());
+    assert_eq!(match_reply(&card(), 1, "2.").unwrap().id, "deny");
+    assert_eq!(match_reply(&card(), 1, "Approve").unwrap().id, "approve");
+    assert!(match_reply(&card(), 1, "3").is_none() && match_reply(&card(), 1, "0").is_none());
+    assert!(text_fallback(&card(), 3).contains("Reply 4 to Deny"));
+    assert_eq!(match_reply(&card(), 3, "4").unwrap().id, "deny");
+    assert!(
+        match_reply(&card(), 3, "2").is_none(),
+        "another card's number"
+    );
+    for (text, id) in [
+        ("approve 3", "approve"),
+        ("Deny #4.", "deny"),
+        ("\"approve 3\".", "approve"),
+    ] {
+        assert_eq!(match_reply(&card(), 3, text).unwrap().id, id, "{text}");
+        assert!(!disagrees(&card(), 3, text), "{text}");
+    }
+    for text in ["deny 3", "approve, 4"] {
+        assert!(match_reply(&card(), 3, text).is_none(), "{text}");
+        assert!(disagrees(&card(), 3, text), "{text}");
+    }
+    for text in [
+        "approve 1",
+        "approve it 3",
+        "section 3",
+        "approve 3 4",
+        "approve 3.5",
+        "approve $3",
+        "approve $ 3",
+        "approve 3%",
+        "approve -3",
+        "approve 3?",
+        "$3",
+    ] {
+        assert!(match_reply(&card(), 3, text).is_none(), "{text}");
+        assert!(!disagrees(&card(), 3, text), "{text}");
+    }
 }
 
 fn binding() -> SenseBinding {
