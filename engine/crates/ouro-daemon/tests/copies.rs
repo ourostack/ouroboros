@@ -75,6 +75,8 @@ struct Model {
     trace_turns: std::sync::OnceLock<ArcStore>,
     /// The next call on any copy hangs while this is set, and takes it.
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    /// The turns whose call here took it, each with what it took.
+    hung: Mutex<Vec<(String, Arc<AtomicBool>)>>,
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
     /// Asked this, it calls [`LookUp`] before it answers.
     looks_up: Option<&'static str>,
@@ -134,14 +136,10 @@ impl ModelExecutor for Model {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         // The daemon marks the opening message. Read its attempt now, not after a possible retry.
+        let mut messages = request.messages.iter().rev();
+        let key = messages.find_map(|m| m.id.as_deref()?.strip_prefix("turn:"));
         let turn = self.trace_turns.get().map(|store| {
-            let key = request
-                .messages
-                .iter()
-                .rev()
-                .find_map(|m| m.id.as_deref()?.strip_prefix("turn:"))
-                .unwrap();
-            let attempt = store.turn_attempt(key).unwrap().unwrap();
+            let attempt = store.turn_attempt(key.unwrap()).unwrap().unwrap();
             (attempt.inbound_key, attempt.attempts)
         });
         self.asked.lock().unwrap().push(ModelCall {
@@ -156,6 +154,10 @@ impl ModelExecutor for Model {
             });
         }
         let hang = self.hang.lock().unwrap().take();
+        if let (Some(key), Some(hang)) = (key, &hang) {
+            let hung = (key.to_string(), Arc::clone(hang));
+            self.hung.lock().unwrap().push(hung);
+        }
         while hang.as_ref().is_some_and(|h| h.load(SeqCst)) {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -468,6 +470,7 @@ impl World {
             asked: Mutex::default(),
             trace_turns: Default::default(),
             hang: Arc::clone(&self.hang),
+            hung: Mutex::default(),
             tool: Arc::clone(&self.tool),
             looks_up: self.looks_up,
             says: Arc::clone(&self.says),
@@ -684,11 +687,11 @@ impl World {
         }
     }
 
-    /// Like [`Self::pass`], slowly enough for the hosts' own threads to keep up.
+    /// Like [`Self::pass`], with the hosts' own threads [`caught_up`] before the clock moves on.
     fn pass_for_chats_while_busy(&self, ms: u64, up: &[&Copy]) {
         for _ in 0..ms.div_ceil(30 * SECOND) {
             self.pass(30 * SECOND, up);
-            std::thread::sleep(Duration::from_millis(2_200));
+            caught_up(up);
             // A daemon says at once what it began. Twice, so that each hears the other.
             self.clock.advance(1);
             for _ in 0..2 {
@@ -720,6 +723,34 @@ impl World {
             transport_meta: json!({}),
         }
     }
+}
+
+/// Waits until the hosts of `up` have done all they will do before the clock moves or the copies
+/// hear each other again. Each of their turns has ended, hangs in the model, or waits here and has
+/// looked since, and so has whoever judges the held messages and the booked replays. On a busy
+/// machine that takes longer, and time that went on meanwhile would count as time they did nothing.
+#[track_caller]
+fn caught_up(up: &[&Copy]) {
+    let since: Vec<u64> = up.iter().map(|copy| copy.host.looks()).collect();
+    let behind = || {
+        let each = up.iter().zip(&since).map(|(copy, since)| {
+            let mut behind = copy.host.behind(*since);
+            let hung = copy.model.hung.lock().unwrap();
+            behind.retain(|who| {
+                !hung
+                    .iter()
+                    .any(|(key, hangs)| key == who && hangs.load(SeqCst))
+            });
+            (copy.machine, behind)
+        });
+        each.filter(|(_, behind)| !behind.is_empty())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        crate::patience::eventually(|| behind().is_empty()),
+        "still at work, with the clock standing still: {:?}",
+        behind()
+    );
 }
 
 impl Copy {
@@ -2316,7 +2347,7 @@ fn a_slow_answer_whose_trail_grows_is_worked_on_and_sent_once() {
     // A minute and a half, twice what the next copy waits.
     for _ in 0..6 {
         w.pass(15 * SECOND, &[&a, &b]);
-        std::thread::sleep(Duration::from_millis(2_200));
+        caught_up(&[&a, &b]);
     }
     assert_eq!(total(&[&a, &b], "question one"), 1);
     assert_eq!(a.sent() + b.sent(), 0);
@@ -2337,7 +2368,7 @@ fn an_answer_that_hangs_is_given_by_the_other_copy_and_sent_once() {
     }
     for _ in 0..12 {
         w.pass(30 * SECOND, &[&a, &b]);
-        std::thread::sleep(Duration::from_millis(2_200));
+        caught_up(&[&a, &b]);
     }
     assert_eq!((a.asked("question one"), b.asked("question one")), (1, 1));
     assert_eq!(a.sent() + b.sent(), 1);
@@ -7091,7 +7122,7 @@ fn restarted_while_answering_a_text(both: bool, also: bool) -> (u64, usize) {
     while answers() == 0 && w.clock.now_ms() < cut_off + 10 * MINUTE {
         back.copies.beat();
         other.copies.beat();
-        std::thread::sleep(Duration::from_millis(2_500));
+        caught_up(&[&back, &other]);
         if answers() == 0 {
             w.clock.advance(5 * SECOND);
         }
@@ -7155,8 +7186,8 @@ fn two_copies_that_start_together_after_a_night_off_answer_a_text_once() {
         copy.hear(w.message("one"));
     }
     // Both are asked before either has told the other.
-    std::thread::sleep(Duration::from_secs(5));
     let [a, b] = &both;
+    caught_up(&[a, b]);
     w.pass_for_chats(5 * MINUTE, &[a, b]);
     assert_eq!(a.sent() + b.sent(), 1);
     assert_eq!(total(&[a, b], "question one"), 1);

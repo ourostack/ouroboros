@@ -23,6 +23,7 @@ use crate::control::{self, CONTROL_MIN_TRUST, ControlIntent};
 use crate::friends::{self, FriendDirectory, FriendRecord};
 use crate::identity::{self, BoundSender};
 use crate::link::{LinkError, SenseLink, lock};
+use crate::looks::{Looker, Looking, Looks};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
@@ -1273,6 +1274,8 @@ struct Inner {
     receipt_save_failed: AtomicBool,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
+    /// What the threads that wait on the clock or the other copies have looked at.
+    looks: Arc<Looks>,
 }
 
 #[derive(Clone)]
@@ -1723,6 +1726,7 @@ impl Host {
                 alerts: Mutex::new(Vec::new()),
                 receipt_save_failed: AtomicBool::new(false),
                 replays: Replays::new(),
+                looks: Arc::default(),
             }),
         };
         host.retry_saved_receipts();
@@ -2079,6 +2083,40 @@ impl Host {
                 .0;
         }
         true
+    }
+
+    /// How many times this host's waiting threads have begun to look at what they wait for, for
+    /// [`Self::behind`].
+    pub fn looks(&self) -> u64 {
+        self.inner.looks.begun()
+    }
+
+    /// What still has to act on how things stood when [`Self::looks`] gave `since`: the keys of
+    /// turns at work, and who waits here without a look that began since. For tests that move
+    /// the clock by hand: what waits looks again in real time, so a fixed pause could end before
+    /// it has.
+    pub fn behind(&self, since: u64) -> Vec<String> {
+        let mut behind = Vec::new();
+        // Before the chats: both end by putting what they bring back there.
+        if self.inner.recovering.load(Ordering::SeqCst) > 0 {
+            behind.push("a recovery".into());
+        }
+        let replays_rest = self.inner.replays.rest();
+        // With the chats locked, so a message on its way between them and the held ones shows.
+        let convs = lock(&self.inner.convs);
+        let looks = self.inner.looks.since(since);
+        for (ck, conv) in &convs.running {
+            if !looks.contains(&(Looker::Chat(ck.clone()), true)) {
+                behind.push(conv.turn.key.clone());
+            }
+        }
+        if looks.contains(&(Looker::Held, false)) {
+            behind.push("the held messages".into());
+        }
+        if !replays_rest && looks.contains(&(Looker::Replays, false)) {
+            behind.push("the booked replays".into());
+        }
+        behind
     }
 
     fn sending(&self, key: &str) -> Sending {
@@ -6656,12 +6694,15 @@ impl Host {
             return;
         };
         let host = Arc::downgrade(&self.inner);
+        let looking = self.inner.looks.join(Looker::Replays);
         let started = self.inner.replays.start_once(tick, move || {
             host.upgrade()
                 .map(|inner| {
                     let host = Host { inner };
+                    let look = looking.begin();
                     host.sweep_stuck_outbound();
-                    host.poll_outage_replays()
+                    host.poll_outage_replays();
+                    looking.end(look);
                 })
                 .is_some()
         });

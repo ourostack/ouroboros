@@ -131,14 +131,22 @@ impl Host {
         }
         waiting.push(job);
         if waiting.len() == 1 {
-            let (host, copies) = (self.clone(), Arc::clone(copies));
-            std::thread::spawn(move || host.judge_held(copies.as_ref()));
+            self.start_judging(copies);
         }
+        self.inner.looks.held_one();
+    }
+
+    /// Called with the held messages locked, so nobody finds one that no thread looks at.
+    fn start_judging(&self, copies: &Arc<dyn Copies>) {
+        let (host, copies) = (self.clone(), Arc::clone(copies));
+        let looking = self.inner.looks.join(Looker::Held);
+        std::thread::spawn(move || host.judge_held(copies.as_ref(), &looking));
     }
 
     /// Judges the held messages in the order they came, until none is left.
-    fn judge_held(&self, copies: &dyn Copies) {
+    fn judge_held(&self, copies: &dyn Copies, looking: &Looking) {
         loop {
+            let look = looking.begin();
             let round: Vec<Job> = lock(&self.inner.held).clone();
             let mut chats_waiting = HashSet::new();
             for job in round {
@@ -173,6 +181,7 @@ impl Host {
             if lock(&self.inner.held).is_empty() || self.inner.closed.load(Ordering::SeqCst) {
                 return;
             }
+            looking.end(look);
             std::thread::sleep(JUDGE_EVERY);
         }
     }
@@ -294,7 +303,9 @@ impl Host {
         if job.came_from.is_none() && copies.alone_for(&job.sense_id) {
             return Say::Act;
         }
+        let looking = self.inner.looks.join(Looker::Chat(chat.into()));
         loop {
+            let look = looking.begin();
             let home = job.came_from.as_deref();
             if let Some(say) = copies.take(&job.key, chat, &job.sense_id, home) {
                 return say;
@@ -302,6 +313,7 @@ impl Host {
             if self.inner.closed.load(Ordering::SeqCst) {
                 return Say::Wait;
             }
+            looking.end(look);
             std::thread::sleep(TAKE_EVERY);
         }
     }
@@ -347,10 +359,10 @@ impl Host {
                 job.at = Instant::now();
             }
             if held.is_empty() {
-                let (host, copies) = (self.clone(), Arc::clone(copies));
-                std::thread::spawn(move || host.judge_held(copies.as_ref()));
+                self.start_judging(copies);
             }
             held.splice(0..0, out);
+            self.inner.looks.held_one();
             // Free to come in again before anyone can see it held.
             let mut active = lock(&self.inner.active_keys);
             active.retain(|key| !keys.contains(key));
@@ -435,7 +447,10 @@ impl Host {
         let own = self.inner.store.last_sent(&p.conversation_id, p.sent_at);
         let after = p.sent_at.max(own.ok().flatten().unwrap_or(0));
         let began = self.now();
+        let chat = conv_key(&p.transport, &p.conversation_id);
+        let looking = self.inner.looks.join(Looker::Chat(chat));
         loop {
+            let look = looking.begin();
             if copies.done(&job.key) {
                 self.heard_elsewhere(&job.key);
                 self.emit(
@@ -452,6 +467,7 @@ impl Host {
             {
                 return false;
             }
+            looking.end(look);
             std::thread::sleep(JUDGE_EVERY);
         }
     }

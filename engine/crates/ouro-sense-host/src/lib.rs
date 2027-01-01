@@ -27,6 +27,7 @@ mod heif;
 pub mod host;
 pub mod identity;
 pub mod link;
+mod looks;
 pub mod media;
 pub mod notice;
 pub mod outage_replay;
