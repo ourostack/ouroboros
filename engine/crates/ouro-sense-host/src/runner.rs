@@ -143,10 +143,13 @@ const NEWS_REFUSAL_REPLY: &str =
 
 /// What a chat is told when no model would tell it the news another session had for it. `about` is
 /// the job the news is of. Nobody here wrote it, so it speaks of no message of theirs.
-pub(crate) fn news_refusal_reply(about: Option<About>, asked: Option<&str>) -> String {
+pub(crate) fn news_refusal_reply(about: Option<About>, now_ms: u64, asked: Option<&str>) -> String {
     let (what, state) = match about {
         Some(About { asked_ms, stopped }) => (
-            format!("news of the job I started on {}", day_and_time(asked_ms)),
+            format!(
+                "news of the job I started {}",
+                how_long_ago(now_ms, asked_ms)
+            ),
             match stopped {
                 true => " That job stopped before it was done.",
                 false => "",
@@ -164,26 +167,15 @@ pub(crate) fn news_refusal_reply(about: Option<About>, asked: Option<&str>) -> S
     }
 }
 
-/// Such as `1 January 2027 at 01:15 UTC`.
-fn day_and_time(ms: u64) -> String {
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    let at = ouro_arc::format_iso8601_utc(ms);
-    let number = |part: &str| part.parse::<usize>().unwrap_or(1);
-    let (month, day) = (MONTHS[number(&at[5..7]) - 1], number(&at[8..10]));
-    format!("{day} {month} {} at {} UTC", &at[..4], &at[11..16])
+/// Such as `8 hours ago`. It is right for somebody whose time zone isn't known, as a date isn't.
+fn how_long_ago(now_ms: u64, at_ms: u64) -> String {
+    let (n, unit) = match now_ms.saturating_sub(at_ms) / 60_000 {
+        0 => return "just now".to_string(),
+        m if m < 60 => (m, "minute"),
+        m if m < 48 * 60 => (m / 60, "hour"),
+        m => (m / (24 * 60), "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
 /// What older builds say, which another agent may still run.

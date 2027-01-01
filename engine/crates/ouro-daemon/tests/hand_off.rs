@@ -3115,7 +3115,7 @@ fn a_chat_hears_once_that_its_job_stopped_when_no_model_will_tell_it() {
     let ended = |told: &str| told.contains("That job stopped before it was done.");
     assert!(!ended(quiet) && ended(stopped), "{texts:?}");
     for told in [quiet, stopped] {
-        assert!(told.contains("news of the job I started on "), "{told}");
+        assert!(told.contains("news of the job I started "), "{told}");
         for not in ["your message", "tram"] {
             assert!(!told.contains(not), "{not}: {told}");
         }

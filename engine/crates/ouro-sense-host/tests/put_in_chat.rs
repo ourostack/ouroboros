@@ -3,7 +3,7 @@
 
 use crate::common::*;
 use ouro_arc::TurnStatus;
-use ouro_core::exec::Trust;
+use ouro_core::exec::{ManualClock, Trust};
 use ouro_sense_host::relay::About;
 use ouro_sense_host::runner::{TurnReply, TurnRequest};
 use ouro_sense_sdk::{InboundParams, SenseClient};
@@ -357,6 +357,7 @@ fn what_was_refused_together_with_news_is_read_again_alone_and_once() {
 
 /// No model will read how a job ended, or tell the chat that. They hear once which job it was, in
 /// words that don't hold what was refused or speak of a message of theirs, and a restart adds none.
+/// In Seattle the first was started on the last day of 2026, so no date in UTC would be theirs.
 #[test]
 fn news_of_a_stopped_job_that_no_model_tells_is_still_told_once() {
     let refused = |_: &Ran| TurnReply::Refused {
@@ -364,12 +365,14 @@ fn news_of_a_stopped_job_that_no_model_tells_is_still_told_once() {
         already_sent: false,
     };
     let (run, log) = runner(&Arc::default(), refused);
-    let rig = rig_with(run, |_| {});
+    let started = 1_798_765_500_000;
+    let clock = Arc::new(ManualClock::new(started + 8 * 3_600_000));
+    let rig = rig_on(clock.clone(), run, |_| {});
     let (client, rec) = open(&rig);
     // Both wait for the chat's free place, and neither hides the other.
     let news = |rig: &Rig, n: u64, stopped: bool| {
         let about = Some(About {
-            asked_ms: 1_798_765_500_000 + n * 60_000,
+            asked_ms: started + n * 445 * 60_000,
             stopped,
         });
         let (from, key) = (format!("scheduled:job-{n}"), format!("job:{n}:1"));
@@ -406,17 +409,17 @@ fn news_of_a_stopped_job_that_no_model_tells_is_still_told_once() {
     assert!(!facts.contains("PRIVATE_BRIEF"), "{facts}");
     let after = " I won’t try to tell you again by myself. Anything already done still stands, so \
                  check what was before asking for it again.";
-    let line = |at: &str| {
+    let line = |age: &str| {
         format!(
             "The AI model I run on refused to continue, so I couldn’t pass on news of the job I \
-             started on 1 January 2027 at {at} UTC."
+             started {age} ago."
         )
     };
-    let stopped = line("01:05") + " That job stopped before it was done." + after;
-    assert_eq!(rec.texts(), [stopped, line("01:06") + after]);
+    let stopped = line("8 hours") + " That job stopped before it was done." + after;
+    assert_eq!(rec.texts(), [stopped, line("35 minutes") + after]);
     client.shutdown();
     let (run, log) = runner(&Arc::default(), refused);
-    let rig = reopen(rig, run);
+    let rig = reopen_on(clock, rig, run);
     let (client, rec) = open(&rig);
     news(&rig, 0, true);
     rig.host.replay_owed("chat");
