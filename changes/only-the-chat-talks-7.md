@@ -1,0 +1,1 @@
+In a group chat where people keep writing, a "stop" could be missed and a job's news sent anyway, once the agent had held the news back for about eight seconds. That limit is gone: whatever somebody writes before the news goes out is read first. Where people never pause, the news waits until they do.
