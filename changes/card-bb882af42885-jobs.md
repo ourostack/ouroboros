@@ -1,0 +1,1 @@
+When a chat hands the same order or booking to a second job, that job is now shown what the first one already ordered, until the chat has been told how the first one ended. The same goes for a job told to go on later, for the order of a job that failed, and for one that is still on its way.
