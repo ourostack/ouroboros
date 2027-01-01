@@ -449,6 +449,11 @@ jobs:
           python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
           test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"
 
+      - name: Leave out of the cache what no run can use
+        if: github.ref == 'refs/heads/main' && matrix.slice == 1 && steps.cargo.outputs.cache-hit != 'true'
+        shell: bash # a Mac has only python3
+        run: $(command -v python3 || command -v python) tools/trim_cargo_cache.py
+
       # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
       # main's within minutes, and only main's can be read by all of them (#3074).
       - name: Save main's cargo cache
@@ -477,6 +482,9 @@ jobs:
 
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Check what the saved cargo caches leave out
+        run: python3 tools/test_trim_cargo_cache.py
 
       - name: Check a local install and a running daemon across builds
         run: python3 -u tools/test_v2_install.py -v

@@ -111,15 +111,16 @@ jobs:
         working-directory: engine
         run: rustup show active-toolchain || rustup toolchain install
 
-      - name: Cache cargo
-        uses: actions/cache@v4
+      # Not saved: a pull request's caches would push main's out (#3074). Main's only fits a build that names the same target.
+      - name: Restore main's cargo cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             engine/target
-          key: rust-v2-release-dryrun-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
-          restore-keys: rust-v2-release-dryrun-
+          key: rust-v2-release-x86_64-unknown-linux-gnu-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-release-x86_64-unknown-linux-gnu-
 
       - name: Check packager syntax
         run: python3 -m py_compile engine/tools/package-release.py
@@ -153,10 +154,10 @@ jobs:
           for b in "${BINS[@]}"; do
             BUILD_ARGS+=(--bin "$b")
           done
-          cargo build --release --locked "${BUILD_ARGS[@]}"
+          cargo build --release --locked --target x86_64-unknown-linux-gnu "${BUILD_ARGS[@]}"
           python3 tools/package-release.py verify-binaries \
-            --bin-dir target/release --version v2-dryrun --commit "$(git rev-parse HEAD)"
-          ./target/release/ouro-v2 help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
+            --bin-dir target/x86_64-unknown-linux-gnu/release --version v2-dryrun --commit "$(git rev-parse HEAD)"
+          ./target/x86_64-unknown-linux-gnu/release/ouro-v2 help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
 
       # A synthetic week in an agent's life against the release binaries just built;
       # exits 1 when any scenario fails. The scorecard lands on the job's summary page.
@@ -164,7 +165,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/lived-in"
           python3 engine/tools/lived-in/run_lived_in.py --mode strict \
-            --bin-dir engine/target/release \
+            --bin-dir engine/target/x86_64-unknown-linux-gnu/release \
             --output "$RUNNER_TEMP/lived-in/scorecard.json" \
             --summary "$GITHUB_STEP_SUMMARY" \
             --artifacts-dir "$RUNNER_TEMP/lived-in/worlds"
@@ -184,7 +185,7 @@ jobs:
           BIN_ARGS=()
           EXPECT_ARGS=()
           for b in "${BINS[@]}"; do
-            BIN_ARGS+=(--binary "engine/target/release/$b")
+            BIN_ARGS+=(--binary "engine/target/x86_64-unknown-linux-gnu/release/$b")
             EXPECT_ARGS+=(--expect-binary "$b")
           done
 
@@ -389,6 +390,7 @@ jobs:
         run: python -B engine/tools/test_release_binaries.py
 
       - name: Cache cargo
+        id: cargo
         if: github.event_name != 'merge_group'
         uses: actions/cache@v4
         with:
@@ -519,6 +521,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # `Cache cargo` saves after the last step. rust-v2.yml says why room is short. A release never fails over it.
+      - name: Leave out of the cache what no run can use
+        if: github.event_name != 'merge_group' && steps.cargo.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: python engine/tools/trim_cargo_cache.py
+
   # Both Mac builds, on one Mac. It asks for the Mac at once and picks the commit when it has it: see release_mac.py.
   build-macos:
     name: build (macOS)
@@ -596,6 +604,7 @@ jobs:
         run: python3 -B engine/tools/test_release_binaries.py
 
       - name: Cache cargo
+        id: cargo
         if: steps.take.outputs.commit
         uses: actions/cache@v4
         with:
@@ -777,6 +786,11 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 7
+
+      - name: Leave out of the cache what no run can use
+        if: steps.take.outputs.commit && steps.cargo.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: python engine/tools/trim_cargo_cache.py
 
   build-container:
     name: container (${{ matrix.arch }})
@@ -1125,6 +1139,7 @@ jobs:
           read -ra BINS < crates/ouro-core/release-binaries.txt
           rustup target add "${TARGETS[@]}"
           cargo build --release --locked "${TARGETS[@]/#/--target=}" "${BINS[@]/#/--bin=}"
+          "$(command -v python3 || command -v python)" tools/trim_cargo_cache.py || true # untrimmed is better than none
 
   # Releases are built ahead on Macs that go from one queued commit to the next: rust-v2-release-macos.yml.
   ask:
