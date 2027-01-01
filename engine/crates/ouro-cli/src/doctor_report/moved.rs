@@ -11,6 +11,7 @@ use crate::{OutcomeBuilder, TOOL_NAME, failure};
 use ouro_daemon::Daemon;
 use ouro_daemon::heart::copies::{self, Elsewhere, For, Had, Kind};
 use ouro_daemon::nerves::imessage_health::age_text;
+use ouro_daemon::nerves::sense_checks::codes;
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,7 +288,11 @@ fn of_sense(sense: &Value, lines: &[Line], facts: &Facts) -> Ability {
         };
         return Ability::new(name, State::Through, says).fix(fix);
     }
-    if stays && sense["code"] == "sense_disconnected" {
+    let cut_off = matches!(
+        sense["code"].as_str(),
+        Some(codes::SENSE_DISCONNECTED | codes::DAEMON_HAS_NO_SENSE_SOCKET)
+    );
+    if stays && cut_off {
         let had = facts.elsewhere.find(Kind::Sense, &name);
         let here = Ability::new(name, State::Not, "needs Messages, which only a Mac has")
             .fix("it can't be brought here. Run a copy of the agent with this sense on a Mac");
@@ -298,7 +303,7 @@ fn of_sense(sense: &Value, lines: &[Line], facts: &Facts) -> Ability {
     let had = facts.elsewhere.find(Kind::Sense, &name);
     if let Some(red) = red {
         let mut here = Ability::of(&name, State::Not, red);
-        if sense["code"] == "sense_disconnected" && absent.is_some() {
+        if cut_off && absent.is_some() {
             here = here.fix(bring_sense(&name, brings, facts.mac));
         }
         return with_had(here, had);
@@ -787,6 +792,8 @@ mod tests {
             mail.contains(BRING) && mail.contains("two copies"),
             "{mail}"
         );
+        let code = json!({"code": codes::DAEMON_HAS_NO_SENSE_SOCKET});
+        assert_eq!(sense("mail", true, true, code), mail);
         // One that is set up here and broken has its own fix.
         assert_eq!(sense("mail", false, true, json!({})), "restart its job");
         let ahp = sense("ahp", true, true, json!({}));

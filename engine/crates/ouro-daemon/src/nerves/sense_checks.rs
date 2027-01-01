@@ -42,6 +42,8 @@ pub mod codes {
     pub const SENSE_PAUSED: &str = "sense_paused";
     /// The sense is enabled but not connected to the daemon.
     pub const SENSE_DISCONNECTED: &str = "sense_disconnected";
+    /// The daemon runs with no socket for senses, so none of them can connect until it restarts.
+    pub const DAEMON_HAS_NO_SENSE_SOCKET: &str = "daemon_has_no_sense_socket";
     /// The sense told the daemon it is broken, or needs setting up.
     pub const SENSE_REPORTS_ERROR: &str = "sense_reports_error";
     pub const INTAKE_BUSY: &str = "intake_busy";
@@ -316,6 +318,10 @@ pub fn check(
         provider.unwrap_or("<provider>"),
     );
     let restart = crate::heart::launchd::restart_command(bundle.root());
+    // Its record, since a file at the socket's path can be left from a daemon before.
+    // Unix only: a Windows that has no such sockets gives no daemon one, however often it restarts.
+    let socketless = cfg!(unix)
+        && crate::read_descriptor(bundle.root()).is_some_and(|d| d.sense_socket.is_none());
     let enabled = bundle
         .agent
         .senses
@@ -325,7 +331,18 @@ pub fn check(
         .map(|(id, _)| {
             let activity = read_activity(db, id, now_ms);
             let progress = turn_progress(turns, &activity);
-            let found = verdict(id, live, (&restart, &renew), activity, progress, now_ms, redactor);
+            let mut found = verdict(id, live, (&restart, &renew), activity, progress, now_ms, redactor);
+            if let Some(problem) = &mut found.problem
+                && problem.code == codes::SENSE_DISCONNECTED
+                && socketless
+            {
+                found.says = "the daemon runs with no socket for its senses, so none of them can connect and nothing arrives or leaves here".into();
+                *problem = Problem {
+                    code: codes::DAEMON_HAS_NO_SENSE_SOCKET,
+                    fix: "run `ouro-v2 doctor --fix`, which restarts the daemon, since only a new one makes that socket; if it stays red, read in the daemon's log what it said when it started".into(),
+                    actor: RepairActor::AgentRunnable,
+                };
+            }
             // One connected here gets the messages that come here, even paused.
             let off_here = live.is_some_and(|live| {
                 let entry = live_entry(live, id).unwrap_or(&Value::Null);
@@ -2383,6 +2400,32 @@ mod tests {
             by("voice").problem.as_ref().unwrap().code,
             codes::SENSE_PAUSED
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_with_no_sense_socket_is_told_from_a_sense_that_dropped_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"teams": {"enabled": true}}));
+        let db = bundle_db_path(b.root());
+        std::fs::create_dir_all(b.root().join("state")).unwrap();
+        // Left by a daemon before, so it proves nothing.
+        std::fs::write(b.root().join("state/sense.sock"), "").unwrap();
+        let code = |socket: Value, connected: bool| {
+            let record = json!({"pid": 1, "addr": "127.0.0.1:1", "token": "t", "agent": "a",
+                "started_at_ms": 1, "sense_socket": socket});
+            std::fs::write(b.root().join("state/daemon.json"), record.to_string()).unwrap();
+            let l = live(json!([{"id": "teams", "connected": connected}]), false);
+            run(&b, &db, Some(&l))[0].problem.as_ref().map(|p| p.code)
+        };
+        let here = json!(b.root().join("state/sense.sock"));
+        assert_eq!(
+            code(Value::Null, false),
+            Some(codes::DAEMON_HAS_NO_SENSE_SOCKET)
+        );
+        assert_eq!(code(here, false), Some(codes::SENSE_DISCONNECTED));
+        // One that runs senses in its own process needs no socket for them.
+        assert_eq!(code(Value::Null, true), None);
     }
 
     #[test]

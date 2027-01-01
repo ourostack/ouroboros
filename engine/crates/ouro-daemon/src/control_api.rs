@@ -357,9 +357,36 @@ impl Startup {
         (runs && Self::held(root)).then_some((pid, phase))
     }
 
+    /// The process that is starting the daemon, while one is.
+    pub fn starter(root: &Path) -> Option<Starter> {
+        let owner = std::fs::read(root.join(Self::OWNER)).ok()?;
+        let StartupOwner(pid, started, _) = serde_json::from_slice(&owner).ok()?;
+        matches!(Self::active(root), Some((p, DaemonPhase::Starting)) if p == pid)
+            .then_some(Starter { pid, started })
+    }
+
     /// Whether any program holds the lock.
     pub fn held(root: &Path) -> bool {
         std::fs::File::open(root.join(Self::LOCK)).is_ok_and(StartupLock::held)
+    }
+}
+
+/// A process that was starting a daemon.
+pub struct Starter {
+    pub pid: u32,
+    started: u64,
+}
+
+impl Starter {
+    /// Whether it has ended. A process lets go of the lock a moment before that, so a free lock
+    /// alone doesn't show it.
+    pub fn is_gone(&self, root: &Path) -> bool {
+        if Startup::active(root).is_some_and(|(pid, _)| pid == self.pid) {
+            return false;
+        }
+        ouro_sandbox::inspect_process(self.pid).map_or(true, |found| {
+            found.is_none_or(|p| p.zombie || p.start_token != self.started)
+        })
     }
 }
 
@@ -576,7 +603,7 @@ impl ControlServer {
             daemon.attach_sense_host(host.clone());
         }
         daemon.set_lane_executors(lanes.clone());
-        let interrupted = daemon.interrupted_turns()?;
+        let interrupted = crate::sense_bridge::once_free(&daemon, || daemon.turns_cut_off())?;
         let started_at_ms = daemon.clock().now_ms();
         let stop = Arc::new(AtomicBool::new(false));
         let events = Arc::new(EventBus::new());
@@ -3544,6 +3571,42 @@ mod tests {
         // Nothing is looked at for a server that is gone.
         drop(server);
         recheck_turns(&Weak::new(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_start_waits_for_a_busy_database_and_then_goes_on_with_the_turn_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keeper.ouro");
+        write_bundle(&root);
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let store = daemon.arc_store().unwrap();
+        let mut payload = json!(TurnRequest::new("desk", "hello"));
+        payload["inbound_key"] = json!("k");
+        // A process that is long gone.
+        payload["owner"] = json!({"boot": "gone", "owner_pid": u32::MAX >> 1});
+        let event = ouro_arc::InboundEvent {
+            transport: "test",
+            idempotency_key: "k",
+            payload: &payload,
+        };
+        store.record_inbound(&event, T0).unwrap();
+        store.begin_turn("k", 3, T0).unwrap();
+
+        let holder = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // Longer than one try waits for the lock.
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            holder.execute_batch("ROLLBACK").unwrap();
+        });
+        let (model, config) = (Arc::new(SyntheticModel), ControlConfig::default());
+        let _server = ControlServer::start(Arc::clone(&daemon), model, None, config).unwrap();
+        held.join().unwrap();
+        let turn = || store.turn_attempt("k").unwrap().unwrap();
+        while turn().status != ouro_arc::TurnStatus::Completed {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(turn().attempts, 2);
     }
 
     #[cfg(windows)]

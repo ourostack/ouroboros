@@ -187,8 +187,8 @@ describe("ouro connect for an agent on ouro-v2", () => {
     expect(here.deps.sendCommand).not.toHaveBeenCalled()
   })
 
-  it("keeps what doctor says of an iMessage that isn't connected", async () => {
-    const { connect: run } = connect({ senses: [broken("imessage", "sense_disconnected", "isn't connected")], doctor: { self_healing: { imessage_probe: { reachable: false } } } })
+  it.each(["sense_disconnected", "daemon_has_no_sense_socket"])("keeps what doctor says of an iMessage that isn't connected: %s", async (code) => {
+    const { connect: run } = connect({ senses: [broken("imessage", code, "isn't connected")], doctor: { self_healing: { imessage_probe: { reachable: false } } } })
     expect(row(await run(), "iMessage")).toMatch(/needs attention isn't connected\. run: ouro repair --agent slugger/)
   })
 

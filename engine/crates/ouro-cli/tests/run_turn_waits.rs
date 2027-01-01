@@ -137,25 +137,6 @@ fn status_recognizes_ownership_when_shutdown_removes_the_record_during_health() 
 }
 
 #[test]
-fn down_says_a_daemon_that_is_still_starting_was_not_asked_to_stop() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let _starting = ouro_daemon::control_api::Startup::begin(&root).unwrap();
-    let out = cli(&root, "down").output().unwrap();
-    let result = reply(&out);
-    assert!(!out.status.success(), "{result}");
-    let error = &result["error"];
-    assert_eq!(error["code"], "still_running", "{result}");
-    assert!(
-        error["problem"]
-            .as_str()
-            .unwrap()
-            .contains("still starting")
-    );
-    assert!(error["fix"].as_str().unwrap().contains("data.ready"));
-}
-
-#[test]
 fn up_checks_again_under_the_startup_lock_if_another_daemon_got_there_first() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

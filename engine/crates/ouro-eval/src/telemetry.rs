@@ -203,6 +203,11 @@ const RUNTIME_SIGNATURES: &[(&str, FailureDomain, Option<&str>)] = &[
     ),
     (sense_codes::SENSE_PAUSED, FailureDomain::Sense, None),
     (sense_codes::SENSE_DISCONNECTED, FailureDomain::Sense, None),
+    (
+        sense_codes::DAEMON_HAS_NO_SENSE_SOCKET,
+        FailureDomain::Sense,
+        None,
+    ),
     (sense_codes::SENSE_REPORTS_ERROR, FailureDomain::Sense, None),
     (
         sense_codes::SENSE_MODEL_REJECTED,
@@ -533,6 +538,7 @@ mod tests {
                 "heal:sense:daemon_not_answering",
                 "heal:sense:sense_paused",
                 "heal:sense:sense_disconnected",
+                "heal:sense:daemon_has_no_sense_socket",
                 "heal:sense:sense_reports_error",
                 "heal:sense:sense_model_rejected",
                 "heal:sense:sense_sends_unconfirmed",

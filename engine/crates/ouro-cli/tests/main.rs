@@ -36,6 +36,8 @@ mod stop_ends_commands;
 mod time_turns;
 mod two_machines;
 mod up_after_down;
+#[cfg(unix)]
+mod up_with_a_locked_database;
 #[cfg(windows)]
 mod windows_daemon_record;
 #[cfg(windows)]

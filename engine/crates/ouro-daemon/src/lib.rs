@@ -152,9 +152,9 @@ pub use providers::{
 };
 pub use rest::RestDecision;
 pub use sense_bridge::{
-    DaemonTurnRunner, SenseSocketServer, build_sense_host, clear_dead_sense_socket,
-    default_sense_socket_path, ensure_sense_token, host_config_from_daemon, sense_token_path,
-    senses_snapshot,
+    DaemonTurnRunner, SenseSocketServer, build_sense_host, build_sense_host_once_free,
+    clear_dead_sense_socket, default_sense_socket_path, ensure_sense_token,
+    host_config_from_daemon, sense_token_path, senses_snapshot,
 };
 pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 
@@ -4907,6 +4907,16 @@ impl Daemon {
     /// Commands a killed daemon left running are ended first.
     pub fn interrupted_turns(&self) -> Result<Vec<TurnRequest>> {
         self.recover_turns(hands::tools::child_registry::owner_stopped)
+    }
+
+    /// [`Self::interrupted_turns`] for a daemon that is starting, which may call it again after it
+    /// failed: it then finds the turns it had found before.
+    pub(crate) fn turns_cut_off(&self) -> Result<Vec<TurnRequest>> {
+        let found = self.interrupted_turns();
+        if found.is_err() {
+            *self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        found
     }
 
     /// Whether turn `key` saved its reply before it was cut off. Running it again only hands that over.
