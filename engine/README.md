@@ -367,7 +367,9 @@ Get-ScheduledTaskInfo -TaskName 'Ouro-v2-keeper.ouro'
 
 `ouro-v2` takes a credential given at `up` with `--credential-stdin` or `--credential-file`, or reads the lane's stored credential. It checks the OS keychain first (on Windows, a file only that Windows account can open) and restores a missing copy from the agent's vault when possible ([how](../docs/auth-and-providers.md#provider-credentials-on-v2-when-the-keychain-loses-them)). It runs no `ouro` for this.
 
-`ouro-v2 auth` replaces a credential and tells the running daemon, so the next turn uses it without a restart; `--from-vault` takes the provider's current vault copy without writing it again ([how](../docs/auth-and-providers.md#replacing-a-v2-agents-credential-while-it-runs)). `ouro-v2 doctor --probe` reports missing or unreadable backups under `custody` without showing any value. It opens the agent's vault only for the bundle at `~/AgentBundles/<agent>.ouro`. A readable copy proves storage, not acceptance by the provider.
+`ouro-v2 auth` replaces a credential and tells the running daemon, so the next turn uses it without a restart; `--from-vault` takes the provider's current vault copy without writing it again ([how](../docs/auth-and-providers.md#replacing-a-v2-agents-credential-while-it-runs)). `auth --check` reports only a lookup.
+
+`ouro-v2 doctor --probe` reports missing or unreadable backups under `custody` without showing any value, and tests each Copilot backup separately against `/models`. A refusal turns `custody` red even when the lane answers. An inconclusive check is unproven, not a reason to replace the backup. For the other providers, a readable copy proves storage, not acceptance by the provider. Doctor opens the agent's vault only for the bundle at `~/AgentBundles/<agent>.ouro`.
 
 `sense-a2a` keeps the agent's A2A key the same way: each start saves a copy in the vault, and a start that finds the key gone gets it back from there ([a v2 agent's A2A key](../docs/auth-and-providers.md#a-v2-agents-a2a-key-when-its-machine-loses-it)).
 

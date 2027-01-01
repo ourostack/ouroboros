@@ -2,7 +2,8 @@
 //! credential has a copy in the agent's vault, and whether v2 can read that copy.
 //!
 //! A finding claims only what was checked:
-//! - **readable**: v2 read a copy from the agent's vault.
+//! - **readable**: v2 read a copy. For Copilot, only a live model listing with that
+//!   copy verifies it. A refusal is red; an inconclusive check is unproven.
 //! - **backup only** (`custody_provider_backup_only`): the agent's vault holds the provider's
 //!   item, but v2 doesn't read that provider from it. That proves the backup, not a copy on this
 //!   machine.
@@ -18,11 +19,14 @@
 //! back.
 
 use ouro_daemon::Daemon;
-use ouro_daemon::credentials::{CredentialError, CredentialManager, SECOND_COPILOT};
+use ouro_daemon::credentials::{
+    BackupStatus, CredentialError, CredentialManager, SECOND_COPILOT, VaultCopy,
+};
 use ouro_mind::{Bundle, Diagnostic, LaneName, RepairActor, Severity};
+use ouro_providers::BuildContext;
 use ouro_vault::{AgentVault, SignIn, Standing};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -30,26 +34,25 @@ const BACKUP_ONLY: &str = "custody_provider_backup_only";
 const ABSENT: &str = "custody_provider_not_backed_up";
 const NOT_CONFIGURED: &str = "custody_provider_vault_not_configured";
 const UNKNOWN: &str = "custody_provider_backup_unknown";
+const REFUSED: &str = "custody_provider_backup_refused";
 
 /// For every vault ask in one probe together.
 // 30 s: drain worker 12-22, a vault sign-in and sync answers in seconds, and a remote `--probe` has 90 s for this and its live model calls; guess, not measured
 const VAULT_ASK_LIMIT: Duration = Duration::from_secs(30);
 
-/// What the probe found: findings, the providers whose copy v2 read, and [`sign_ins`].
-pub(crate) fn probe(daemon: &Daemon) -> (Vec<Diagnostic>, Vec<String>, Value) {
+pub(crate) fn probe(daemon: &Daemon, ctx: &BuildContext, data: &mut Value) -> Vec<Diagnostic> {
     let bundle = daemon.bundle();
     let home = ouro_mind::user_home_dir();
     let deadline = Instant::now() + VAULT_ASK_LIMIT;
     let known = known_as(bundle.root(), home.as_deref());
     let vault = AgentVault::of(bundle.root());
-    let (mut found, readable) =
-        check_with_readable(bundle, daemon.credentials(), known, |provider| {
-            let vault = vault.as_ref().ok_or("doctor couldn't find the vault")?;
-            in_vault(vault, provider, deadline)
-        });
     let listed = SignIn::listed(bundle.root());
-    let mut standing = Value::Null;
-    if let Some(vault) = vault.filter(|_| cfg!(target_os = "macos") && !listed.is_empty()) {
+    let mut sign_in_finding = None;
+    data["tool_sign_ins"] = Value::Null;
+    if let Some(vault) = vault
+        .as_ref()
+        .filter(|_| cfg!(target_os = "macos") && !listed.is_empty())
+    {
         let left = deadline.saturating_duration_since(Instant::now());
         let ours = listed.clone();
         let told = ouro_core::turn::local_machine_id()
@@ -61,10 +64,60 @@ pub(crate) fn probe(daemon: &Daemon) -> (Vec<Diagnostic>, Vec<String>, Value) {
             })
             .unwrap_or_else(|why| vec![Standing::Unknown(why); listed.len()]);
         let (value, finding) = sign_ins(&listed, &told);
-        standing = value;
-        found.extend(finding);
+        data["tool_sign_ins"] = value;
+        sign_in_finding = finding;
     }
-    (found, readable, standing)
+    let mut found = check_copies(data, bundle, daemon.credentials(), ctx, known, |provider| {
+        let vault = vault.as_ref().ok_or("doctor couldn't find the vault")?;
+        in_vault(vault, provider, deadline)
+    });
+    found.extend(sign_in_finding);
+    found
+}
+
+/// Which problem a backup has. Each is its own, so an agent that knows a backup couldn't be read
+/// is still told when it turns out refused.
+pub(crate) fn backup_problem(d: &Value) -> Option<String> {
+    let which = match d["code"].as_str()? {
+        UNKNOWN => "",
+        REFUSED => " refused",
+        ABSENT => " missing",
+        BACKUP_ONLY => " untested",
+        NOT_CONFIGURED => " without a vault",
+        _ => return None,
+    };
+    let provider = d["message"].as_str()?.split('`').nth(1)?;
+    Some(format!("`{provider}` vault backup{which}"))
+}
+
+/// The [`backup_problem`] an older version told of only in words, before 2026-12-28, so an agent
+/// isn't told the same thing twice, nor that it cleared, when doctor is updated.
+pub(crate) fn backup_problem_said(says: &str) -> Option<String> {
+    let provider = says.split('`').nth(1)?;
+    let (before, after) = says.split_once(&format!("`{provider}`"))?;
+    let which = match before {
+        "whether the agent's vault holds the "
+        | "v2 couldn't read the agent's vault, so whether it holds the " => "",
+        "the agent's vault holds a copy of the " => " untested",
+        "the " if after.starts_with(" credential has no copy in ") => " missing",
+        "the " if after.starts_with(" credential can't be backed up ") => " without a vault",
+        _ => return None,
+    };
+    Some(format!("`{provider}` vault backup{which}"))
+}
+
+/// Whether a backup with the problem `now` may still have the one it was `told` of. An unread
+/// vault settles only that there is one. An untested backup may still be refused, but it isn't missing.
+pub(crate) fn may_still_be(now: &str, told: &str) -> bool {
+    match now.strip_suffix(" untested") {
+        Some(backup) => told.strip_suffix(" refused") == Some(backup),
+        None => {
+            now.ends_with(" vault backup")
+                && told
+                    .strip_prefix(now)
+                    .is_some_and(|rest| rest.starts_with(' ') && rest != " without a vault")
+        }
+    }
 }
 
 /// Where the sign-ins `vault.keychain` lists stand on this machine, by name, and a finding when
@@ -154,27 +207,20 @@ fn known_as(bundle: &Path, home: Option<&Path>) -> Result<String, String> {
     }
 }
 
-#[cfg(test)]
-fn check(
-    bundle: &Bundle,
-    creds: &CredentialManager,
-    known: Result<String, String>,
-    ask: impl FnMut(&str) -> Result<bool, String>,
-) -> Vec<Diagnostic> {
-    check_with_readable(bundle, creds, known, ask).0
-}
-
-/// Findings and confirmed reads for the bundle's lane providers. Only `known` bundles may
+/// Findings and backup health for the bundle's lane providers. Only `known` bundles may
 /// use `ask` to check a backup v2 cannot read.
-fn check_with_readable(
+fn check_copies(
+    data: &mut Value,
     bundle: &Bundle,
     creds: &CredentialManager,
+    ctx: &BuildContext,
     known: Result<String, String>,
     mut ask: impl FnMut(&str) -> Result<bool, String>,
-) -> (Vec<Diagnostic>, Vec<String>) {
+) -> Vec<Diagnostic> {
+    let mut copies = BTreeMap::new();
     let mut readable = Vec::new();
     let agent = &bundle.agent;
-    let providers: BTreeSet<String> = [LaneName::Outward, LaneName::Inner]
+    let mut providers: BTreeSet<String> = [LaneName::Outward, LaneName::Inner]
         .into_iter()
         .flat_map(|lane| {
             agent.lane(lane).provider.clone().into_iter().chain(
@@ -185,13 +231,21 @@ fn check_with_readable(
         })
         .filter(|provider| provider != ouro_daemon::SYNTHETIC_PROVIDER)
         .collect();
-    let second = (providers.contains("github-copilot")
-        && creds.status(SECOND_COPILOT, false).configured)
-        .then(|| SECOND_COPILOT.to_string());
-    let configured = agent.vault.email.is_some();
-    let findings = providers
+    if providers.contains("github-copilot")
+        && (creds.vault_reads_provider(SECOND_COPILOT)
+            || creds.status(SECOND_COPILOT, false).configured)
+    {
+        providers.insert(SECOND_COPILOT.to_string());
+    }
+    // Finish deadline-bound item lookups before spending time on provider requests.
+    let (items, backups): (Vec<_>, Vec<_>) = providers
         .into_iter()
-        .chain(second)
+        .partition(|p| !creds.vault_reads_provider(p));
+    let mut first_error = None;
+    let configured = agent.vault.email.is_some();
+    let findings = items
+        .into_iter()
+        .chain(backups)
         .filter_map(|p| {
             let (code, message, actor, repair) = if !plain(&p) {
                 (
@@ -203,12 +257,42 @@ fn check_with_readable(
                     "check the lanes' provider names in agent.json".to_string(),
                 )
             } else if creds.vault_reads_provider(&p) {
-                match creds.provider_has_vault_copy(&p) {
-                    Ok(true) => {
-                        readable.push(p);
+                let copy = creds.probe_vault_copy(&p, ctx);
+                if p == "github-copilot" {
+                    first_error = copy.as_ref().err().cloned();
+                }
+                match copy {
+                    Ok(Some(copy)) => {
+                        readable.push(p.clone());
+                        copies.insert(p.clone(), copy);
+                        if copy.status != BackupStatus::Refused {
+                            return None;
+                        }
+                        let drift = if copy.token_differs == Some(true) { "; its token differs from the one here" } else { "" };
+                        let save = match &known {
+                            Ok(name) if !creds.vault_connected() => ouro_daemon::providers::sign_in(name, &p),
+                            _ => format!(
+                                "`ouro-v2 auth --bundle {} --provider {} --credential-stdin`",
+                                ouro_core::ouro_cli::shell_word(&bundle.root().to_string_lossy()),
+                                crate::named(&p)
+                            ),
+                        };
+                        (
+                            REFUSED,
+                            format!("`{p}` vault backup: Copilot refused it at /models{drift}"),
+                            RepairActor::HumanRequired,
+                            format!("check for a newer backup before saving a working sign-in with {save}, then run `ouro-v2 doctor --probe` again"),
+                        )
+                    }
+                    Ok(None) if p == SECOND_COPILOT && !creds.status(&p, false).configured => return None,
+                    Err(e) if p == SECOND_COPILOT && first_error.as_ref() == Some(&e)
+                        && !creds.status(&p, false).configured => {
+                        // A vault-wide failure doesn't establish a spare, but isn't
+                        // evidence that a previously refused spare recovered either.
+                        data["second_backup_unread"] = json!(true);
                         return None;
                     }
-                    Ok(false) => (
+                    Ok(None) => (
                         ABSENT,
                         format!("the `{p}` credential has no copy in the vault v2 reads"),
                         RepairActor::HumanRequired,
@@ -268,16 +352,19 @@ fn check_with_readable(
                 )
             } else {
                 match known.as_ref().map(|name| (name, ask(&p))) {
-                    Ok((name, Ok(true))) => (
-                        BACKUP_ONLY,
-                        format!(
-                            "the agent's vault holds a copy of the `{p}` credential (`providers/{p}`), but v2 doesn't read that provider's from there: if this machine has no copy v2 can read, or loses it, the lane stops until someone puts one back"
-                        ),
-                        RepairActor::AgentRunnable,
-                        format!(
-                            "check that this machine's copy works with `ouro auth verify --agent {name} --provider {p}`; if it doesn't, `ouro auth --agent {name} --provider {p}` puts one back. This clears once ouro-v2 reads `{p}` from the vault (ourostack/ouroboros#3017)"
-                        ),
-                    ),
+                    Ok((name, Ok(true))) => {
+                        copies.insert(p.clone(), VaultCopy { status: BackupStatus::Present, token_differs: None });
+                        (
+                            BACKUP_ONLY,
+                            format!(
+                                "the `{p}` item (`providers/{p}`) is present in the agent's vault but not tested. v2 doesn't read it from there: if this machine has no copy v2 can read, or loses it, the lane stops until someone puts one back"
+                            ),
+                            RepairActor::AgentRunnable,
+                            format!(
+                                "check that this machine's copy works with `ouro auth verify --agent {name} --provider {p}`; if it doesn't, `ouro auth --agent {name} --provider {p}` puts one back. This clears once ouro-v2 reads `{p}` from the vault (ourostack/ouroboros#3017)"
+                            ),
+                        )
+                    }
                     Ok((name, Ok(false))) => (
                         ABSENT,
                         format!(
@@ -309,16 +396,46 @@ fn check_with_readable(
             Some(Diagnostic::new(Severity::Error, code, message, actor, repair))
         })
         .collect();
-    (findings, readable)
+    if !readable.is_empty() {
+        data["vault_provider_copies"] = json!(readable);
+    }
+    data["vault_provider_health"] = json!(copies);
+    findings
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::doctor_report::{headline, lines, render};
     use ouro_core::redact::SecretRedactor;
     use ouro_daemon::credentials::{MemoryKeychain, MemoryVaultBackend, VaultSecretBackend};
+    use ouro_providers::{FakeResponse, FakeTransport, TransportError};
     use std::sync::Arc;
+
+    fn context(transport: Arc<FakeTransport>) -> BuildContext {
+        BuildContext {
+            transport,
+            clock: Arc::new(ouro_core::ManualClock::new(1_000)),
+            sink: Arc::new(ouro_core::telemetry::NullSink),
+        }
+    }
+
+    fn check(
+        bundle: &Bundle,
+        creds: &CredentialManager,
+        known: Result<String, String>,
+        ask: impl FnMut(&str) -> Result<bool, String>,
+    ) -> Vec<Diagnostic> {
+        check_copies(
+            &mut json!({}),
+            bundle,
+            creds,
+            &context(Arc::default()),
+            known,
+            ask,
+        )
+    }
 
     fn bundle(dir: &Path, name: &str, vault: Option<Value>) -> Bundle {
         let root = dir.join(format!("{name}.ouro"));
@@ -409,6 +526,257 @@ mod tests {
     }
 
     #[test]
+    fn only_the_backups_listing_can_verify_or_refuse_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = vaulted(dir.path());
+        let reader = creds().with_provider_vault(Arc::new(|name| {
+            Ok((name == "github-copilot").then(|| {
+                r#"{"githubToken":"backup-only","baseUrl":"https://fixture.invalid"}"#
+                    .to_string()
+                    .into()
+            }))
+        }));
+        reader.store("github-copilot", "local-only").unwrap();
+        let transport = Arc::new(FakeTransport::new());
+        let ctx = context(transport.clone());
+        let probe = |status: &str, result| {
+            match result {
+                Ok(response) => transport.push(response),
+                Err(error) => transport.push_error(error),
+            };
+            let before = transport.request_count();
+            let mut data = json!({});
+            let found = check_copies(&mut data, &bundle, &reader, &ctx, keeper(), not_asked);
+            crate::doctor_fix::add_findings(&mut data, &found);
+            assert_eq!(transport.request_count(), before + 1);
+            let req = transport.last_request().unwrap();
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.url, "https://fixture.invalid/models");
+            assert!(req.header("authorization") == Some("Bearer backup-only"));
+            assert_eq!(
+                data["vault_provider_health"]["github-copilot"]["status"],
+                status
+            );
+            assert_eq!(
+                data["vault_provider_health"]["github-copilot"]["token_differs"],
+                true
+            );
+            let rows: Vec<_> = lines(&data)
+                .into_iter()
+                .filter(|l| l.area == "custody")
+                .collect();
+            let [line] = rows.as_slice() else {
+                panic!("one custody verdict")
+            };
+            let printed = render("keeper", &rows).join("\n");
+            for private in [
+                "local-only",
+                "backup-only",
+                "private response",
+                "fixture.invalid",
+            ] {
+                assert!(!data.to_string().contains(private) && !printed.contains(private));
+            }
+            assert!(printed.contains("differs"));
+            eprintln!("{printed}");
+            match status {
+                "verified" => {
+                    assert_eq!(headline(&rows), "all green");
+                    assert!(printed.contains("listed models") && line.fix.is_none());
+                }
+                "refused" => {
+                    assert_eq!(headline(&rows), "1 red");
+                    assert_eq!(one(found).code, REFUSED);
+                    assert!(printed.contains("ouro auth --agent keeper --provider github-copilot"));
+                }
+                _ => {
+                    assert_eq!(headline(&rows), "nothing red, 1 unproven");
+                    assert!(printed.contains("inconclusive") && printed.contains("retry"));
+                    assert!(!printed.contains("auth") && !printed.contains("refused"));
+                }
+            }
+            line.problem.clone()
+        };
+        probe(
+            "verified",
+            Ok(FakeResponse::new(200, r#"{"data":[{"id":"m1"}]}"#)),
+        );
+        let refused = probe("refused", Ok(FakeResponse::new(401, "private response")));
+        for (status, body) in [
+            (200, "not JSON"),
+            (200, r#"{"data":[]}"#),
+            (200, r#"{"data":[{"id":" "}]}"#),
+            (403, "policy denied"),
+            (403, "rate limit exceeded"),
+            (429, "rate limited"),
+            (503, "private response"),
+        ] {
+            // An inconclusive follow-up must not tell the owner that a refusal cleared.
+            assert_eq!(
+                probe("inconclusive", Ok(FakeResponse::new(status, body))),
+                refused
+            );
+        }
+        probe(
+            "inconclusive",
+            Err(TransportError::Timeout("private response".into())),
+        );
+        probe(
+            "inconclusive",
+            Err(TransportError::Connect("offline".into())),
+        );
+        assert!(reader.sign_ins(ctx.clock.now_ms()).is_empty());
+        let local = reader
+            .resolve("github-copilot", &Default::default())
+            .unwrap();
+        assert!(local.secret.as_str() == "local-only");
+    }
+
+    #[test]
+    fn the_second_backup_gets_its_own_check_and_repair_advice() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = vaulted(dir.path());
+        let reader = creds().with_provider_vault(Arc::new(|p| {
+            Ok(Some(
+                if p == SECOND_COPILOT {
+                    "second-backup"
+                } else {
+                    "gho_first_fixture"
+                }
+                .to_string()
+                .into(),
+            ))
+        }));
+        reader.store("github-copilot", "gho_first_fixture").unwrap();
+        reader.store(SECOND_COPILOT, "second-local").unwrap();
+        let transport = Arc::new(FakeTransport::new());
+        transport
+            .push(FakeResponse::new(401, "no exchange"))
+            .push(FakeResponse::new(200, r#"{"data":[{"id":"m1"}]}"#))
+            .push(FakeResponse::new(401, "refused"));
+        let mut data = json!({});
+        let ctx = context(transport.clone());
+        let findings = check_copies(&mut data, &bundle, &reader, &ctx, keeper(), not_asked);
+        let [found] = findings.as_slice() else {
+            panic!("only the spare was refused")
+        };
+        assert_eq!(found.code, REFUSED);
+        assert!(
+            found
+                .repair
+                .contains("--provider github-copilot --second --credential-stdin")
+        );
+        let health = &data["vault_provider_health"];
+        assert_eq!(health["github-copilot"]["status"], "verified");
+        assert_eq!(health["github-copilot"]["token_differs"], false);
+        assert_eq!(health[SECOND_COPILOT]["status"], "refused");
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].header("authorization") == Some("Bearer gho_first_fixture"));
+        assert!(requests[2].header("authorization") == Some("Bearer second-backup"));
+    }
+
+    #[test]
+    fn a_lost_local_spare_does_not_hide_a_refused_or_unreadable_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = vaulted(dir.path());
+        let check = |locked: Option<&str>, status| {
+            let whole_vault = locked == Some("vault");
+            let spare = locked == Some("spare");
+            let gone = locked == Some("gone");
+            let reader = creds().with_provider_vault(Arc::new(move |name| {
+                if whole_vault {
+                    return Err("the vault is locked".into());
+                }
+                if name == SECOND_COPILOT && spare {
+                    return Err("unreadable spare".into());
+                }
+                if name == SECOND_COPILOT && gone {
+                    return Ok(None);
+                }
+                Ok(Some(format!("fixture-{name}").into()))
+            }));
+            if gone {
+                reader.store(SECOND_COPILOT, "second-local").unwrap();
+            }
+            let transport = Arc::new(FakeTransport::new());
+            let listing = r#"{"data":[{"id":"m1"}]}"#;
+            transport
+                .push(FakeResponse::new(200, listing))
+                .push(FakeResponse::new(status, listing));
+            let mut data = json!({"lanes":{}});
+            let found = check_copies(
+                &mut data,
+                &bundle,
+                &reader,
+                &context(transport),
+                keeper(),
+                not_asked,
+            );
+            crate::doctor_fix::add_findings(&mut data, &found);
+            let member = crate::doctor_fleet::Member::for_self("keeper", None, None, &[]);
+            let lines = lines(&data)
+                .into_iter()
+                .filter(|l| matches!(l.area.as_str(), "lanes" | "custody"))
+                .collect();
+            [(member, lines)]
+        };
+        let red = check(None, 401);
+        let (fresh, _) = crate::doctor_tell::news(&red, &BTreeMap::new());
+        assert_eq!(fresh.len(), 1);
+        let key = fresh[0].0.clone();
+        let told = BTreeMap::from([(key.clone(), fresh[0].2.says.clone())]);
+        let unreadable = check(Some("spare"), 200);
+        assert!(
+            unreadable[0]
+                .1
+                .iter()
+                .any(|l| !l.ok && l.says.contains("unreadable spare"))
+        );
+        let missing = check(Some("gone"), 200);
+        for other in [&unreadable, &missing] {
+            let (new, _) = crate::doctor_tell::news(other, &BTreeMap::new());
+            let before = BTreeMap::from([(new[0].0.clone(), new[0].2.says.clone())]);
+            let (refused, cleared) = crate::doctor_tell::news(&red, &before);
+            assert_eq!(refused.len(), 1, "a refusal is news after {before:?}");
+            assert_eq!(refused[0].0, key);
+            assert_eq!(cleared, [new[0].0.clone()]);
+        }
+        let (new, cleared) = crate::doctor_tell::news(&missing, &told);
+        assert_eq!(new.len(), 1, "a missing backup is news after a refused one");
+        assert_eq!(cleared, [key.as_str()], "a removed backup isn't refused");
+        let gone = BTreeMap::from([(new[0].0.clone(), new[0].2.says.clone())]);
+        let locked = check(Some("vault"), 200);
+        assert!(crate::doctor_tell::news(&locked, &gone).1.is_empty());
+        assert_eq!(
+            crate::doctor_tell::news(&check(None, 503), &gone).1.len(),
+            1
+        );
+        for unconfirmed in [unreadable, check(Some("vault"), 200), check(None, 503)] {
+            assert!(crate::doctor_tell::news(&unconfirmed, &told).1.is_empty());
+        }
+        assert_eq!(crate::doctor_tell::news(&check(None, 200), &told).1, [key]);
+    }
+
+    #[test]
+    fn a_backup_result_settles_only_what_it_proves() {
+        let holds = |now: &str, told: &str| {
+            may_still_be(
+                &format!("`p` vault backup{now}"),
+                &format!("`p` vault backup{told}"),
+            )
+        };
+        assert!(holds("", " refused") && holds("", " missing") && holds("", " untested"));
+        assert!(!holds("", " without a vault"));
+        assert!(holds(" untested", " refused") && !holds(" untested", " missing"));
+        assert!(!holds(" missing", " refused") && !holds(" without a vault", " refused"));
+        assert!(!may_still_be(
+            "`p` vault backup",
+            "`q` vault backup refused"
+        ));
+    }
+
+    #[test]
     fn without_a_vault_reader_the_agents_vault_says_backup_only_absent_or_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let bundle = vaulted(dir.path());
@@ -421,7 +789,20 @@ mod tests {
             }
         };
 
-        let backup = one(check(&bundle, &creds(), keeper(), answer(Ok(true))));
+        let mut data = json!({});
+        let backup = one(check_copies(
+            &mut data,
+            &bundle,
+            &creds(),
+            &context(Arc::default()),
+            keeper(),
+            answer(Ok(true)),
+        ));
+        assert_eq!(
+            data["vault_provider_health"]["github-copilot"]["status"],
+            "present"
+        );
+        assert!(data["vault_provider_copies"].is_null());
         assert_eq!(backup.code, BACKUP_ONLY);
         assert_eq!(backup.actor, RepairActor::AgentRunnable);
         assert!(
@@ -527,7 +908,7 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_provider_vault_clears_custody_without_a_local_token() {
+    fn a_readable_copy_without_a_provider_answer_is_not_verified() {
         let dir = tempfile::tempdir().unwrap();
         let bundle = vaulted(dir.path());
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -541,9 +922,21 @@ mod tests {
         }));
         let status = reader.status("github-copilot", false);
         assert_eq!(status.source, Some(ouro_daemon::CredentialSource::Vault));
-        let (findings, readable) = check_with_readable(&bundle, &reader, keeper(), not_asked);
+        let mut data = json!({});
+        let findings = check_copies(
+            &mut data,
+            &bundle,
+            &reader,
+            &context(Arc::default()),
+            keeper(),
+            not_asked,
+        );
         assert!(findings.is_empty());
-        assert_eq!(readable, ["github-copilot"]);
+        assert_eq!(data["vault_provider_copies"], json!(["github-copilot"]));
+        assert_eq!(
+            data["vault_provider_health"]["github-copilot"]["status"],
+            "inconclusive"
+        );
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(
             reader
@@ -558,11 +951,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bundle = vaulted(dir.path());
         let reader = creds().with_provider_vault(Arc::new(|_: &str| Err("fixture refusal".into())));
-        let (findings, readable) = check_with_readable(&bundle, &reader, keeper(), not_asked);
+        let mut data = json!({});
+        let findings = check_copies(
+            &mut data,
+            &bundle,
+            &reader,
+            &context(Arc::default()),
+            keeper(),
+            not_asked,
+        );
         let found = one(findings);
         assert_eq!(found.code, UNKNOWN);
         assert!(found.message.ends_with("is unknown: fixture refusal"));
-        assert!(readable.is_empty());
+        assert!(data["vault_provider_copies"].is_null());
+        assert_eq!(data["vault_provider_health"], json!({}));
     }
 
     #[test]
