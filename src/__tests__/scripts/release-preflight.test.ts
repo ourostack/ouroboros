@@ -117,6 +117,7 @@ function makeGitImpl(response: ExecResponse = {}) {
 
 function makeExecStubs(response: ExecResponse = {}) {
   return {
+    runQuickGatesImpl: () => ({ ok: true, messages: ["quick gates ran"], errors: [] }),
     execFileSyncImpl: makeGitImpl(response),
     execSyncImpl: (command: string): string => {
       if (!command.includes("npm audit --audit-level=moderate")) throw new Error(`unexpected command: ${command}`)
@@ -399,6 +400,19 @@ describe("release-preflight", () => {
     expect(result.messages).toContain("root npm audit: pass (found 0 vulnerabilities)")
     expect(result.messages).toContain("package assets verified")
     expect(result.messages.join("\n")).toContain("npm trusted-publisher local contract:")
+  })
+
+  it("fails on a quick gate's finding before a push, and leaves the gates to static-checks in CI", () => {
+    const deps = {
+      ...makeExecStubs({ changedFiles: ["docs/auth-and-providers.md"] }),
+      readFileSyncImpl: makeReadFileSyncImpl(),
+      runQuickGatesImpl: () => ({ ok: false, messages: [], errors: ["a.rs:2: shown: unmarked cut"] }),
+    }
+
+    const local = runReleasePreflight(parseArgs([]), deps)
+    expect(local.ok).toBe(false)
+    expect(local.errors).toEqual(["a.rs:2: shown: unmarked cut"])
+    expect(runReleasePreflight(parseArgs(["--static-checked"]), deps).ok).toBe(true)
   })
 
   it("can run with repo default read paths and package root", () => {
