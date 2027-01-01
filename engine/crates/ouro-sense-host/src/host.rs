@@ -130,6 +130,8 @@ const PHONE: &str = "voice_pstn";
 /// ourostack/ouroboros#5622 chose a week on 31 December 2026, so a shop or an office that was shut
 /// over a holiday can still return a call. It is a guess: nobody has measured when people ring back.
 const RINGS_BACK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Once a result may have left, a missing receipt calls for a chat check, not a replay.
+pub const CARD_REPORT_PREFIX: &str = "card-report:";
 /// What comes between a message to another agent and the tools its turn ran before it wrote. The
 /// agent's harness adds it, so the same words are a repeat whatever ran.
 pub const RAN_MARK: &str = "\n\n[harness: before this, its turn ran ";
@@ -8068,11 +8070,12 @@ impl Host {
         let sense_id = link.sense_id.as_str();
         let idempotency_key = params.idempotency_key.as_str();
         let conversation_id = params.conversation_id.as_str();
-        let supports_idempotency = self
-            .inner
-            .config
-            .binding(sense_id)
-            .is_some_and(|b| b.idempotent_outbound);
+        let supports_idempotency = !idempotency_key.starts_with(CARD_REPORT_PREFIX)
+            && self
+                .inner
+                .config
+                .binding(sense_id)
+                .is_some_and(|b| b.idempotent_outbound);
         let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
         let store = &self.inner.store;
