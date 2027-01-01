@@ -4421,6 +4421,23 @@ fn what_a_stopped_coding_tool_wrote_can_be_looked_up_when_the_reply_says_so() {
 
 #[cfg(unix)]
 #[test]
+fn a_coding_tools_cut_off_start_output_is_not_a_successful_hand_off() {
+    let kit = Kit::new();
+    let cap = ouro_sandbox::Limits::default().max_capture_bytes;
+    std::fs::write(kit.folder.path().join("large"), vec![b'x'; cap + 1]).unwrap();
+    kit.set("start", "cat large");
+    let (text, is_error) = kit.w.hand_off_as(Trust::Family, &kit.job());
+    assert!(is_error, "{text}");
+    assert!(
+        text.contains("output was cut off at the capture limit"),
+        "{text}"
+    );
+    assert!(text.contains("may have completed all the same"), "{text}");
+    assert!(text.contains("Nothing was handed off"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_coding_tools_long_complaint_is_never_cut_inside_a_secret_or_a_link() {
     let secret = format!("ghp_{}", "a1B2".repeat(9));
     let ends = "y".repeat(1_480);
@@ -4968,7 +4985,36 @@ fn a_question_is_not_missed_when_an_older_look_is_saved_first() {
 #[cfg(unix)]
 #[test]
 fn a_coding_tools_question_and_result_reach_the_chats_own_turn() {
-    let kit = Kit::new();
+    let input = Arc::new(OnceLock::<Value>::new());
+    let given = Arc::clone(&input);
+    let mut kit = Kit::with(model(move |prompt, request| {
+        Ok(if prompt.contains(NEWS) {
+            say(if prompt.contains("Which year?") {
+                "Which year?"
+            } else {
+                "Every fare is in the table."
+            })
+        } else if has_result(request) {
+            say("On it.")
+        } else {
+            call("off", "hand_off", given.get().unwrap().clone())
+        })
+    }));
+    input.set(kit.job()).unwrap();
+    let friend = json!({
+        "id": "nora", "name": "Nora", "kind": "human", "trustLevel": "family",
+        "externalIds": [{"provider": "teams", "externalId": "nora-ext"}],
+    });
+    std::fs::create_dir_all(kit.w.root.join("friends")).unwrap();
+    std::fs::write(kit.w.root.join("friends/nora.json"), friend.to_string()).unwrap();
+    kit.w.teams.take().unwrap().close(&kit.w.daemon);
+    kit.w.teams = Some(TeamsSense::connect_with(
+        &kit.w.daemon,
+        &kit.w.root,
+        Arc::clone(&kit.w.model),
+    ));
+    kit.w.teams().nora_writes("msg-7", "compare the trams");
+    assert_eq!(kit.w.texts(), ["On it."]);
     let delivered = |n| {
         for _ in 0..600 {
             kit.w.run_on();
@@ -4981,15 +5027,6 @@ fn a_coding_tools_question_and_result_reach_the_chats_own_turn() {
         }
         panic!("{n} messages never came: {:?}", kit.w.texts());
     };
-    let job = kit.job();
-    let chat = ScriptedModel::new(move |step, _| {
-        Ok(match step {
-            0 => call("off", "hand_off", job.clone()),
-            _ => say("On it."),
-        })
-    });
-    let req = text_from_nora("teams", Trust::Family, WORDS);
-    kit.w.daemon.run_turn_arc(&req, chat).unwrap();
     let tasks = kit.w.arc().list_scheduled_tasks().unwrap();
     let id = tasks
         .iter()
@@ -4998,9 +5035,8 @@ fn a_coding_tools_question_and_result_reach_the_chats_own_turn() {
         .id
         .clone();
     kit.shows(&id, &json!({"state": "asking", "text": "Which year?"}));
-    let sent = delivered(1);
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(sent[0].contains("Which year?"), "{sent:?}");
+    let sent = delivered(2);
+    assert_eq!(sent, ["On it.", "Which year?"]);
     no_reminders(&kit.w);
 
     let (text, is_error) = kit.w.tool_in(
@@ -5015,9 +5051,11 @@ fn a_coding_tools_question_and_result_reach_the_chats_own_turn() {
         &id,
         &json!({"state": "stopped", "text": "Every fare is in the table."}),
     );
-    let sent = delivered(2);
-    assert_eq!(sent.len(), 2, "{sent:?}");
-    assert!(sent[1].contains("Every fare is in the table."), "{sent:?}");
+    let sent = delivered(3);
+    assert_eq!(
+        sent,
+        ["On it.", "Which year?", "Every fare is in the table."]
+    );
     no_reminders(&kit.w);
 }
 

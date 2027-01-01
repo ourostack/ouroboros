@@ -132,3 +132,33 @@ fn what_an_owners_command_prints_is_private_under_an_ordinary_umask() {
     assert_eq!(ran.unwrap().stdout.trim(), "2");
     assert_eq!(mode_of(&kept), 0o700);
 }
+
+#[test]
+fn an_owners_command_marks_output_that_exceeds_the_capture_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArcStore::open(&dir.path().join("ouro.db")).unwrap());
+    let sandbox = Arc::new(Sandbox::with_capabilities(ouro_sandbox::Capabilities {
+        os: ouro_sandbox::HostOs::current(),
+        native: None,
+        containers: vec![],
+    }));
+    let jobs = JobManager::new(store, sandbox, dir.path().join("jobs"));
+    let cap = ouro_sandbox::Limits::default().max_capture_bytes;
+    std::fs::write(dir.path().join("large"), vec![b'x'; cap + 1]).unwrap();
+    for (command, stderr) in [("cat large", false), ("cat large >&2", true)] {
+        let ran = jobs
+            .run_as_owner(
+                command,
+                dir.path(),
+                "s",
+                vec![],
+                &ouro_core::CancelToken::new(),
+            )
+            .unwrap();
+        assert_eq!(ran.exit_code, Some(0));
+        assert_eq!(ran.stdout_truncated, !stderr);
+        assert_eq!(ran.stderr_truncated, stderr);
+        let text = if stderr { ran.stderr } else { ran.stdout };
+        assert!(text.ends_with(&format!("[Output cut off after {cap} bytes.]")));
+    }
+}

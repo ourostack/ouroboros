@@ -126,9 +126,22 @@ impl Tools {
             .jobs
             .run_as_owner(command, &run.cwd, &session, env, cancel)
             .map_err(|e| Failed {
-                cut_off: matches!(e, JobError::Sandbox(SandboxError::Cleanup(_))),
+                cut_off: matches!(
+                    e,
+                    JobError::Io(_) | JobError::Sandbox(SandboxError::Cleanup(_))
+                ),
                 why: failed(e.to_string()),
             })?;
+        if out.stdout_truncated || out.stderr_truncated {
+            return Err(Failed {
+                why: failed(
+                    "its output was cut off at the capture limit; keep command output short \
+                             and put the full result in a file. It may have completed all the same"
+                        .into(),
+                ),
+                cut_off: true,
+            });
+        }
         if out.exit_code == Some(0) && !out.timed_out && !out.cancelled {
             return Ok(out.stdout);
         }

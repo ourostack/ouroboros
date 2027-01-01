@@ -677,18 +677,35 @@ impl JobManager {
                 Ok(self.sandbox.run(&spec, &cmd, cancel, None)?)
             });
         let most = spec.limits.max_capture_bytes as u64;
-        let read = |file: &Path| {
+        let read = |path: &Path| -> Result<(String, bool), JobError> {
             let mut bytes = Vec::new();
-            if let Ok(file) = std::fs::File::open(file) {
-                let _ = file.take(most).read_to_end(&mut bytes);
+            let file = std::fs::File::open(path).map_err(|e| JobError::Io(e.to_string()))?;
+            // told: the output names the byte limit, and its truncated flag rejects a partial reply
+            file.take(most + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| JobError::Io(e.to_string()))?;
+            let cut = bytes.len() as u64 > most;
+            if cut {
+                // told: the output names the byte limit, and its truncated flag rejects a partial reply
+                bytes.truncate(most as usize);
             }
-            String::from_utf8_lossy(&bytes).into_owned()
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            if cut {
+                text.push_str(&format!("\n[Output cut off after {most} bytes.]"));
+            }
+            Ok((text, cut))
         };
-        let ran = ran.map(|ran| ouro_sandbox::RunOutput {
-            stdout: read(&out),
-            // The shell's own words come after, when it couldn't open the files.
-            stderr: read(&err) + &ran.stderr,
-            ..ran
+        let ran = ran.and_then(|ran| {
+            let (stdout, stdout_truncated) = read(&out)?;
+            let (stderr, stderr_truncated) = read(&err)?;
+            Ok(ouro_sandbox::RunOutput {
+                stdout,
+                // The shell's own words come after, when it couldn't open the files.
+                stderr: stderr + &ran.stderr,
+                stdout_truncated: stdout_truncated || ran.stdout_truncated,
+                stderr_truncated: stderr_truncated || ran.stderr_truncated,
+                ..ran
+            })
         });
         let _ = std::fs::remove_dir_all(&kept);
         ran
