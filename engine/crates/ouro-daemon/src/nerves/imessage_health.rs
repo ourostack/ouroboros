@@ -1147,7 +1147,7 @@ pub fn runtime_diagnostics(
                 age_text(thresholds.recent_failure_window_ms)
             ),
             RepairActor::AgentRunnable,
-            "Check what is still owed to the sender. Don't retry or switch models.",
+            "Check what is still owed to the sender, and see to that a properly different way if there is one. Don't send the same request again, or reword it until a model says yes.",
         ));
     }
     if let Some(latest) = counters.failed_turns.latest.first() {
@@ -3010,7 +3010,7 @@ mod tests {
             .unwrap();
         assert_eq!(found["severity"], "info");
         assert!(found["message"].as_str().unwrap().contains("1 turn in"));
-        assert!(found["repair"].as_str().unwrap().contains("switch models"));
+        assert!(found["repair"].as_str().unwrap().contains("different way"));
         assert!(!found.to_string().contains("safety"));
         assert!(
             !diagnostics

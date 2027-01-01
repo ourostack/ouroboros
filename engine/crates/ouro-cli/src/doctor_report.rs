@@ -5681,7 +5681,7 @@ for line in sys.stdin:
         let shown = lines(&d);
         let line = shown.iter().find(|l| l.says.contains("refused")).unwrap();
         let printed = row(line, line.area.len());
-        assert!(line.ok && printed.contains("Don't retry or switch models"));
+        assert!(line.ok && printed.contains("Don't send the same request again"));
         eprintln!("{printed}");
         assert!(shown.iter().any(|l| !l.ok && l.says == "an outage"));
     }
