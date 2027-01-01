@@ -7698,7 +7698,7 @@ async function refreshOnV2(agent: string, deps: OuroCliDeps): Promise<string> {
   }
   const message = [
     `Nothing to refresh: ${agent} has no vault configured in agent.json.`,
-    ...Array.from(providers, (provider) => `To replace it, run: ouro-v2 auth --agent ${shellArg(agent)} --provider ${provider} --credential-stdin`),
+    ...Array.from(providers, (provider) => `To replace it, run: ${ouroCommand(deps)} auth --agent ${shellArg(agent)} --provider ${provider}${(V2_PROVIDERS as readonly string[]).includes(provider) ? "" : " --credential-stdin"}`),
   ].join("\n")
   deps.writeStdout(message)
   return message

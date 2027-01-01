@@ -21,6 +21,7 @@ import type {
 import { emitNervesEvent } from "../../nerves/runtime"
 import { probeBlueBubblesHealth } from "./bluebubbles-health-diagnostics"
 import { inspectBlueBubblesWebhookRegistration } from "../../senses/bluebubbles/webhook-registration"
+import { shellArg } from "./mcp-canary"
 import { blueBubblesUrlTrust, type BlueBubblesUrlTrust } from "../../senses/bluebubbles/url-trust"
 import {
   evaluateFreshness,
@@ -621,7 +622,7 @@ export async function checkSenses(deps: DoctorDeps): Promise<DoctorCategory> {
         checks.push({
           label: `${agentDir} bluebubbles config`,
           status: "pass",
-          detail: `not checked here, because ouro-v2 runs it; run: ouro-v2 doctor --bundle '${bundleRoot}'`,
+          detail: `not checked here, because ouro-v2 runs it; run: ouro doctor --agent ${shellArg(agentName)}`,
         })
         continue
       }

@@ -345,6 +345,7 @@ export function usage(): string {
     "  ouro mail backfill-indexes [--agent <name>] [--foreground]",
     "  ouro mail sweep-orphans [--agent <name>] [--live]",
     "  ouro mail sync-cache [--agent <name>]",
+    "  ouro auth --provider <provider> [--agent <name>] [--credential-stdin] [--second] [--check] [--delete] [--from-vault] [--replace] [--json]",
     "  ouro auth verify [--agent <name>] [--provider <provider>]",
     "  ouro vault create [--agent <name>] --email <email> [--server <url>] [--store <store>]",
     "  ouro vault replace [--agent <name>] [--email <email>] [--server <url>] [--store <store>]",
@@ -489,7 +490,8 @@ export function usage(): string {
     "  ouro version",
     "  ouro clone <remote> [--agent <name>]",
     "  ouro sync [--agent <name>]",
-    "  ouro doctor",
+    "  ouro doctor [--agent <name>] [--category <name>] [--strict] [--json]",
+    "  ouro doctor [--agent <name>] [--probe] [--sense <name>] [--json]",
     "  ouro logs prune [--agent <name>]",
     "  ouro hatch [--agent <name>] [--human <name>] [--provider <provider>] [--answers <json-file>] [--secret-file <path>] [--no-chat]",
     "  ouro self-update [--unattended]",
@@ -716,6 +718,18 @@ function parseMailboxCommand(args: string[]): OuroCliCommand {
 
 /** A command ouro-v2 does: the agent is read here, and every other word goes to ouro-v2 as typed. */
 type V2Command = Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" | "v2.keep" }>
+
+/** Flags with which a command of `ouro`'s own asks for something ouro-v2 alone does, so the whole line goes there. */
+const V2_ONLY_FLAGS: Readonly<Record<"auth" | "doctor", RegExp>> = {
+  auth: /^--(?:second|check|delete|from-vault|replace|credential-stdin)$/,
+  doctor: /^--(?:probe|sense(?:=.*)?)$/,
+}
+
+/** What to call the command in an error, such as `doctor --probe`; null when `ouro` does the line itself. */
+function v2Only(name: "auth" | "doctor", args: string[]): string | null {
+  const flag = args.find((word) => V2_ONLY_FLAGS[name].test(word))
+  return flag ? `${name} ${flag.split("=")[0]}` : null
+}
 
 /** A command ouro-v2 does that changes nothing. */
 function parseV2Read(name: string, args: string[]): V2Command {
@@ -1051,6 +1065,8 @@ function parseHatchCommand(args: string[]): OuroCliCommand {
 }
 
 function parseAuthCommand(args: string[]): OuroCliCommand {
+  const forV2 = v2Only("auth", args)
+  if (forV2) return parseV2Command(forV2, ["auth", ...args])
   const first = args[0]
   // Support both positional (`auth verify`) and flag (`auth --verify`) forms
   if (first === "verify" || first === "--verify") {
@@ -3441,6 +3457,12 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     if (tail.includes("--fix")) {
       const { agent } = extractAgentFlag(tail)
       throw new Error(`ouro doctor only checks, so nothing was changed. To fix what it finds, run: ouro repair${agent ? ` --agent ${shellArg(agent)}` : ""}`)
+    }
+    const deeper = v2Only("doctor", tail)
+    if (deeper) {
+      const beside = ["--category", "--strict"].find((flag) => tail.some((word) => word === flag || word.startsWith(`${flag}=`)))
+      if (beside) throw Object.assign(new Error(`${beside} is for Ouro's own checks, and --probe and --sense are for one agent's. Run: ouro doctor --agent <name> --probe`), { code: "usage" })
+      return parseV2Read(deeper, args)
     }
     const json = tail.includes("--json")
     const hasCategoryFlag = tail.includes("--category")

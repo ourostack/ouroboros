@@ -51,7 +51,7 @@ describe("state retention documentation contract", () => {
       "EVENT_CONTENT_MAX_CHARS",
       "dropSupersededSystemPrompts",
       "ouro logs prune --agent <name>",
-      "ouro-v2 db compact",
+      "ouro db compact",
     ]) {
       expect(doc).toContain(phrase)
     }

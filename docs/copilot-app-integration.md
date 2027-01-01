@@ -1,6 +1,6 @@
 # Ouroboros in the GitHub Copilot app and in ACP clients
 
-The GitHub Copilot app talks to Ouroboros directly: `sense-ahp` is a local Agent Host Protocol (AHP) 1.0 server that the app connects to, and every prompt goes straight to the Ouroboros daemon. Editors and agent panes that speak the Agent Client Protocol (ACP) run `ouro-v2 acp-serve` over stdio instead. Neither path needs a relay session.
+The GitHub Copilot app talks to Ouroboros directly: `sense-ahp` is a local Agent Host Protocol (AHP) 1.0 server that the app connects to, and every prompt goes straight to the Ouroboros daemon. Editors and agent panes that speak the Agent Client Protocol (ACP) run `ouro acp-serve` over stdio instead. Neither path needs a relay session.
 
 How this fits the rest of the engine is in the [v2 architecture](architecture/rust-v2-architecture.md); moving a v1 agent onto v2 is in the [cutover runbook](migrations/v1-to-v2-cutover.md).
 
@@ -13,7 +13,7 @@ flowchart LR
 
 ## Set up the Copilot app connection
 
-1. Turn the sense on in the bundle's `agent.json`, and name the address it will listen on so `ouro-v2 doctor` can check it:
+1. Turn the sense on in the bundle's `agent.json`, and name the address it will listen on so `ouro doctor` can check it:
 
    ```json
    "senses": { "ahp": { "enabled": true, "listen": "127.0.0.1:<port>" } }
@@ -22,7 +22,7 @@ flowchart LR
 2. Start the daemon. It opens the sense socket at `<bundle>/state/sense.sock` and writes the sense's token to `<bundle>/state/sense-tokens/ahp.token`.
 
    ```bash
-   ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro
+   ouro up --agent <agent>
    ```
 
 3. Start the sense:
@@ -74,9 +74,9 @@ The status is 200 when `ok` is true and 503 when it is false. A non-loopback `Ho
 | `failed_frames` | Messages from apps the sense could not parse or refused. A count that keeps rising means a client is sending something the sense does not understand. |
 | `paused` | Ouroboros is paused, and new prompts are refused until it resumes. |
 
-`ouro-v2 senses` shows whether the sense is connected to the daemon and whether it reported an error; `/health` adds the detail above.
+`ouro senses` shows whether the sense is connected to the daemon and whether it reported an error; `/health` adds the detail above.
 
-`ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro` prints an `ahp` line: red, with the fix, when the daemon is not running, the sense is not connected to it, or the sense reports a problem (such as refused frames) with its heartbeat. It needs no address in `agent.json`.
+`ouro doctor --agent <agent>` prints an `ahp` line: red, with the fix, when the daemon is not running, the sense is not connected to it, or the sense reports a problem (such as refused frames) with its heartbeat. It needs no address in `agent.json`.
 
 ## What you see in the app
 

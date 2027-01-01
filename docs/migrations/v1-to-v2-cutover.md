@@ -183,13 +183,13 @@ ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro
 - The daemon listens for senses on `<bundle>/state/sense.sock` (`--sense-socket` overrides it) and writes a token for each sense enabled under `senses` in `agent.json` to `<bundle>/state/sense-tokens/<sense>.token` (mode `0600`). v1's `~/.ouro-cli/sockets/` and `~/.ouro-cli/tokens/` paths are not used.
 - It creates `<bundle>/state/media` at startup and accepts files staged under `<bundle>/state/senses/`, so give each sense a staging folder there (`state/senses/imessage-staging`, `state/senses/teams-staging`).
 - A sense started with these socket and token paths finds the bundle's `state/` folder from them and keeps its own files under `state/senses/<sense>/`; `--state-dir` sets it explicitly.
-- The daemon reloads `agent.json`, the psyche files, skills and habits when they change, before the next turn or scheduler tick, without a restart. A lane edit applies from the next turn, and a turn already running finishes on the model it started with. `mcpServers` is read only at startup: run `ouro-v2 restart` after changing it (or, where no LaunchAgent runs the agent, `ouro-v2 down` and `ouro-v2 up`).
-- Each network sense answers a loopback `GET /health`. Set the address each one listens on in its `senses.<sense>` entry, as below, so `ouro-v2 doctor` can check it.
+- The daemon reloads `agent.json`, the psyche files, skills and habits when they change, before the next turn or scheduler tick, without a restart. A lane edit applies from the next turn, and a turn already running finishes on the model it started with. `mcpServers` is read only at startup: run `ouro restart` after changing it (or, where no LaunchAgent runs the agent, `ouro stop` and `ouro up`).
+- Each network sense answers a loopback `GET /health`. Set the address each one listens on in its `senses.<sense>` entry, as below, so `ouro doctor` can check it.
 - Once the daemon is up, back up the migrated database (`agent-runnable`). The running daemon copies it without stopping, checks the copy with `PRAGMA integrity_check`, hashes it and puts it in `state/backups/`, keeping the newest 7 (`--keep` changes that). Then check the copy by the file name the backup printed:
 
   ```bash
-  ouro-v2 backup --bundle ~/AgentBundles/<agent>.ouro
-  ouro-v2 backup verify --bundle ~/AgentBundles/<agent>.ouro ouro-<UTC time>.db
+  ouro backup --agent <agent>
+  ouro backup verify --agent <agent> ouro-<UTC time>.db
   ```
 
   `backup` reports the file, its size and SHA-256, and any older backups it removed (`--json` adds `integrity_ok` and `via: "daemon"`). `backup verify` reads the copy without changing it, reports the same SHA-256 and counts the episodes, obligations, cares, intentions and habits it holds; it exits `3` for a copy that is not usable.
@@ -206,7 +206,7 @@ sense-ahp \
   --state-file ~/AgentBundles/<agent>.ouro/state/senses/ahp/state.json
 ```
 
-Set `senses.ahp.listen` in `agent.json` to the same address, so `ouro-v2 doctor` checks the sense's `/health`. With the state file in `state/senses/ahp/`, files attached to prompts are staged in `state/senses/ahp-staging` (`--staging-dir` overrides it), and a steering message from the app reaches the running turn before its next step. Setup, health fields and limits are in [`docs/copilot-app-integration.md`](../copilot-app-integration.md).
+Set `senses.ahp.listen` in `agent.json` to the same address, so `ouro doctor` checks the sense's `/health`. With the state file in `state/senses/ahp/`, files attached to prompts are staged in `state/senses/ahp-staging` (`--staging-dir` overrides it), and a steering message from the app reaches the running turn before its next step. Setup, health fields and limits are in [`docs/copilot-app-integration.md`](../copilot-app-integration.md).
 
 Key protocol invariants:
 - Non-loopback binds without TLS are refused (`NonLoopbackWithoutTls`).
@@ -239,7 +239,7 @@ Add `--allow-loopback-http` when the BlueBubbles server runs on the same machine
 - A 1:1 chat is one session. An inline reply stays in it, and its turn opens with a quote of the message it answers.
 - `send_message` can attach files (up to 25 MiB each) from Family-trust turns.
 - Replies read like texts: Markdown markers come off, a link reads as `label (url)`, and a long reply splits at a paragraph, line or sentence break. A tapback is recorded on the message it reacts to without asking the model or replying.
-- `ouro-v2 doctor` probes the sense's `/health` (`http://127.0.0.1:18790/health` unless `senses.imessage.listen` or `port` names another address) and warns while BlueBubbles' webhooks are being rejected or sends are failing. Requests from other programs that reach the sense's port are only logged, as `stray_request` with their `user_agent` and `peer`.
+- `ouro doctor` probes the sense's `/health` (`http://127.0.0.1:18790/health` unless `senses.imessage.listen` or `port` names another address) and warns while BlueBubbles' webhooks are being rejected or sends are failing. Requests from other programs that reach the sense's port are only logged, as `stray_request` with their `user_agent` and `peer`.
 
 ### 3.3 Thin Teams Sense (`sense-teams`)
 
@@ -262,7 +262,7 @@ sense-teams \
 
 Name every tenant whose people may talk to the agent with `--allowed-tenant` (repeat it for more). They start as acquaintances without a friend record. With no tenant named, Teams is open: only people with a friend record above stranger get an answer.
 
-Conversation references persist to `state/senses/teams/conversations.json` (`--conversations-file` overrides it), so replies and proactive messages reach the right chat after a restart. A chat stays one conversation, even for quoted replies. Approval cards arrive as Adaptive Cards 1.5 with one button per action. Set `senses.teams.listen` to the `--listen` address so `ouro-v2 doctor` checks the sense's `/health` (a `0.0.0.0:<port>` address is checked at `127.0.0.1:<port>`). Verify Bot Framework JWT validation, allowed-tenant filtering, streaming-edit throttling with guaranteed finalization recovery, and mobile-safe attachment delivery (`attachment:<source>:<id>`).
+Conversation references persist to `state/senses/teams/conversations.json` (`--conversations-file` overrides it), so replies and proactive messages reach the right chat after a restart. A chat stays one conversation, even for quoted replies. Approval cards arrive as Adaptive Cards 1.5 with one button per action. Set `senses.teams.listen` to the `--listen` address so `ouro doctor` checks the sense's `/health` (a `0.0.0.0:<port>` address is checked at `127.0.0.1:<port>`). Verify Bot Framework JWT validation, allowed-tenant filtering, streaming-edit throttling with guaranteed finalization recovery, and mobile-safe attachment delivery (`attachment:<source>:<id>`).
 
 On v2, v1's presence owners no longer say which machine has Teams: the agent's copies tell which copy the bot's messaging endpoint points at, whether it works and which copy is ready to take over by hand ([Teams on several copies](../../engine/README.md#teams-on-several-copies)). They don't move the bot yet, so v1's tunnel controller (`bot.ouro.teams-tunnel`) is still how it moves on a machine that runs it, and a copy on such a machine can't be named to take Teams. To move a machine off it, leave it running until the machine has a stable public address and its setup file, and doctor says the address reaches sense-teams; then cut over in one sitting: point the bot at the stable address, check a message arrives, then retire the job. The copy reports ready only after that. Messages sent during the switch can be missed, and stopping the job first takes Teams down (the engine README gives the order).
 
@@ -270,7 +270,7 @@ On v2, v1's presence owners no longer say which machine has Teams: the agent's c
 
 Ouroboros v2 **completely removes** v1's embedded `0.0.0.0` cleartext SMTP listener (`AUTH` and `STARTTLS` disabled).
 
-1. **Check for embedded SMTP config (`agent-runnable`):** `ouro-v2 doctor` rejects any bundle still enabling the embedded SMTP listener with explicit remediation guidance.
+1. **Check for embedded SMTP config (`agent-runnable`):** `ouro doctor` rejects any bundle still enabling the embedded SMTP listener with explicit remediation guidance.
 2. **Set it up on a Mac (`agent-runnable` with `--api-key-file`):** `ouro connect mail --agent <agent>`, or `ouro account ensure --agent <agent>`, does steps 3 and 5. It takes the mail service's token, the keys that open the mailbox and the list of people the agent may write to from the v1 vault, or asks for the token and who the agent may write to; checks the token; keeps token and keys in the login keychain; makes the address, or finds the one there is; turns the sense on; writes and loads the LaunchAgent `bot.ouro.v2.<agent>.mail`; restarts the agent if it has to; and waits until it is connected. `--may-write <address or domain>`, once for each, replaces the list, and `--may-write nobody` empties it: until someone is on it, the agent can read and not write, replies included. When the mail service has a key that isn't on this Mac or in the v1 vault, `--rotate-missing-mail-keys` makes a new one; mail locked with the lost key stays unreadable. The private keys stay on the Mac that has them. A LaunchAgent written by hand is left alone and named.
 3. **Provision a hosted mailbox by hand (`agent-runnable`):** Ensure `workSubstrate.mode: "hosted"`, `workSubstrate.mailControl.url`, and its bearer token are present in vault `runtime/config`, then provision `<agent>@ouro.bot` while the agent is still on v1, with `ouro account ensure --agent <agent>` (or `ouro connect mail --agent <agent>`).
 4. **Verify `RSA_PKCS1_OAEP_PADDING` compatibility (`agent-runnable`):** Confirm hosted `ouro-work-substrate` (`apps/mail-ingress` / `mail-control`) and `sense-mail` both enforce explicit `RSA_PKCS1_OAEP_PADDING` (SHA-256) and fail-closed auth-failure quarantine ordering before any content parsing.
@@ -289,7 +289,7 @@ Ouroboros v2 **completely removes** v1's embedded `0.0.0.0` cleartext SMTP liste
      --health-listen 127.0.0.1:<port>
    ```
 
-   Set `senses.mail.health_listen` in `agent.json` to the same address, so `ouro-v2 doctor` checks the sense's `/health` for failing mailbox reads and sends. Who is let in is kept with the hosted mailbox and read with the mail, so a decision needs no restart: `mail_sender` lets an address in or turns it away. Everyone else waits in Screener, and the owner gets a body-safe notice in the private `owner-private:mail-screener` conversation, where a reply is never emailed to the unscreened sender. Replies carry the subject, `In-Reply-To` and `References` of the message they answer, and threads are kept in `state/senses/mail/threads.json`. Without `--autonomy-policy-file`, outbound mail is not gated and the sense warns at startup.
+   Set `senses.mail.health_listen` in `agent.json` to the same address, so `ouro doctor` checks the sense's `/health` for failing mailbox reads and sends. Who is let in is kept with the hosted mailbox and read with the mail, so a decision needs no restart: `mail_sender` lets an address in or turns it away. Everyone else waits in Screener, and the owner gets a body-safe notice in the private `owner-private:mail-screener` conversation, where a reply is never emailed to the unscreened sender. Replies carry the subject, `In-Reply-To` and `References` of the message they answer, and threads are kept in `state/senses/mail/threads.json`. Without `--autonomy-policy-file`, outbound mail is not gated and the sense warns at startup.
 6. **Human-confirmed production gates (`human-required`):** DNS/MX changes, SPF/DKIM/DMARC records, and enabling autonomous native-agent outbound sending (`mailroom.autonomousSendPolicy`) remain explicitly human-confirmed.
 
 ### 3.5 Agent-to-Agent Sense (`sense-a2a`) & Moving the v1 Key
@@ -305,7 +305,7 @@ ouro a2a identity --agent <agent> --copy-for-v2 --json
 sense-a2a identity --agent-name <agent> --json
 ```
 
-Both commands must print the same `did`. If the first one reports a different key already in the keychain, v2 has already made one: decide which DID peers should keep before you delete either. The vault keeps its copy, so v1 can still sign after a rollback. `~/.ouro-cli/a2a/client-identity.json` is a different identity, the `ouro` CLI's own. v1 moves that key into the keychain the first time it is used, where `sense-a2a` finds it as `--identity-id default`. On Linux without a Secret Service, and on Windows, v1 uses a store v2 can't read, so neither key carries over: install a Secret Service first, or have peers accept the new DID. `--plaintext-key-dir` (files only this OS user can read) is allowed only on a machine with no OS keychain. List the agents it may message in `state/senses/a2a/peers.json` (or pass `--peers-file`), then start `sense-a2a` with the daemon's socket and `a2a` token, plus `--agent-name`, `--listen`, `--public-url` and `--seen-dir`. Set `senses.a2a.listen` in `agent.json` to the `--listen` address, so `ouro-v2 doctor` checks the sense's `/health`.
+Both commands must print the same `did`. If the first one reports a different key already in the keychain, v2 has already made one: decide which DID peers should keep before you delete either. The vault keeps its copy, so v1 can still sign after a rollback. `~/.ouro-cli/a2a/client-identity.json` is a different identity, the `ouro` CLI's own. v1 moves that key into the keychain the first time it is used, where `sense-a2a` finds it as `--identity-id default`. On Linux without a Secret Service, and on Windows, v1 uses a store v2 can't read, so neither key carries over: install a Secret Service first, or have peers accept the new DID. `--plaintext-key-dir` (files only this OS user can read) is allowed only on a machine with no OS keychain. List the agents it may message in `state/senses/a2a/peers.json` (or pass `--peers-file`), then start `sense-a2a` with the daemon's socket and `a2a` token, plus `--agent-name`, `--listen`, `--public-url` and `--seen-dir`. Set `senses.a2a.listen` in `agent.json` to the `--listen` address, so `ouro doctor` checks the sense's `/health`.
 
 To keep the key working if the login keychain is lost, run `sense-a2a identity --agent-name <agent> --keep-off-keychain <did>`. It goes into `~/.ouro-cli/a2a/identities/<agent>.identity/<agent>.sealed`, encrypted to this machine and OS user, and the keychain is not used for it again. That file does not open on another machine. To move the agent or put the key in a vault, run `sense-a2a identity --agent-name <agent> --copy-key-to <path>` on the old machine. On the new one, put the copy in that folder (mode 700) as `<agent>.json` (mode 600): it is encrypted and removed the first time the key is used.
 
@@ -324,7 +324,7 @@ Family-trust turns run `shell` as the owner's own terminal would, as v1 did. Fri
 Off until the person turns them on:
 
 - **Reflection** is gone from v2: nothing writes episodes, promises or psyche proposals from conversations for the agent. `ouro-v2` ignores, with a warning, the old `reflection` block and `scheduler.autoReflectIdleMinutes`.
-- **Hooks** in `<bundle>/hooks.json` run at turn start, around tools, before compaction and at turn end, from the next turn after an edit, and an existing Claude Code or Copilot CLI hooks file loads too. A `hooks.json` that does not load stops every turn, so run `ouro-v2 doctor` after writing one and check `hooks_load`. The events and contract are in [the architecture doc](../architecture/rust-v2-architecture.md#hot-reload--lifecycle-hooks).
+- **Hooks** in `<bundle>/hooks.json` run at turn start, around tools, before compaction and at turn end, from the next turn after an edit, and an existing Claude Code or Copilot CLI hooks file loads too. A `hooks.json` that does not load stops every turn, so run `ouro doctor` after writing one and check `hooks_load`. The events and contract are in [the architecture doc](../architecture/rust-v2-architecture.md#hot-reload--lifecycle-hooks).
 
 ### 3.9 Telegram (`sense-telegram`)
 
@@ -363,7 +363,7 @@ Core `engine/` contains zero RSVP, Trips, Commerce/Stripe, or Hackamore code. Ev
 
 | Vertical | Plugin package | Preserved bundle paths | Detailed migration guide |
 |---|---|---|---|
-| Ouroboros Agent Persona Bridge | `plugins/ouroboros-agent/` | `<bundle>/` (exposed to Copilot CLI, Claude Code, Codex, ACP via `ouro-v2 mcp-serve` / `acp-serve`) | [`plugins/ouroboros-agent/README.md`](../../plugins/ouroboros-agent/README.md) |
+| Ouroboros Agent Persona Bridge | `plugins/ouroboros-agent/` | `<bundle>/` (exposed to Copilot CLI, Claude Code, Codex, ACP via `ouro mcp-serve` / `acp-serve`) | [`plugins/ouroboros-agent/README.md`](../../plugins/ouroboros-agent/README.md) |
 | Event RSVP | `plugins/rsvp/` | `rsvp/config.json`, `state/rsvp/`, `state/senses/bluebubbles/outbound/` | [`plugins/rsvp/MIGRATION.md`](../../plugins/rsvp/MIGRATION.md) |
 | Encrypted Trip Ledger | `plugins/trips/` | `trips/ledger.json`, `trips/records/<tripId>.json` (import existing v1 private key into vault; never overwrite before verifying decryption!) | [`plugins/trips/MIGRATION.md`](../../plugins/trips/MIGRATION.md) |
 | Commerce / Stripe / Flights | `plugins/commerce/` | `state/commerce/checkouts/`, `state/commerce/access-log.jsonl` (enforces Ouro Actions `consequential` & `person-only` consent classes) | [`plugins/commerce/MIGRATION.md`](../../plugins/commerce/MIGRATION.md) |
@@ -390,7 +390,7 @@ In v1, `ourostack/shepherd`'s `src/peer.mjs` maintained a synthetic app session 
 ### Post-Gate Retirement Steps
 
 1. Disable `senses.app-sessions` and `senses.shepherd` polling/relay entries in `agent.json` (`agent-runnable`).
-2. Confirm `sense-ahp` is connected in `ouro-v2 senses --json` and that `ouro-v2 doctor` prints its `ahp` line green (`agent-runnable`).
+2. Confirm `sense-ahp` is connected in `ouro senses --json` and that `ouro doctor` prints its `ahp` line green (`agent-runnable`).
 3. Archive the old `"Ouroboros"` Haiku relay session (`peer.mjs` `IDENTITY_NAME = 'Ouroboros'`, `IDENTITY_MODEL = 'claude-haiku-4.5'`) so no further Haiku relay turns or 10-second REST polling calls occur (`agent-runnable`).
 4. Keep `ourostack/shepherd` installed solely as an external ops helper for `ourostack/housesitter` where needed — Ouroboros no longer calls `shepherd` for peer messaging.
 
@@ -403,17 +403,17 @@ Run every item in order and record the command output before marking a bundle cu
 | # | Check | Command / Verification | Expected Signal | Actor |
 |---|---|---|---|---|
 | 1 | Plugin catalog & contracts valid | `node scripts/validate-v2-plugins.mjs && node scripts/validate-v2-plugins.mjs --self-test` | Exit `0`, all 6 plugins + SHA-256 tree digests pass | `agent-runnable` |
-| 2 | Bundle inspection & doctor clean | `ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --fix --dry-run --json`, then `--fix --json`, then `ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json` | The dry run lists the safe repairs (missing `state/media` or `state/senses`, loose folder or token permissions, habit files without frontmatter) and writes nothing; `--fix` makes them and lists every finding left. Then exit `0` (zero unresolved findings, zero quarantined files, `state/` git-ignored, `self_healing.healthy` is `true`) | `agent-runnable` |
-| 3 | Idempotent SQLite WAL migration | Run `ouro-v2 migrate-arc --bundle ~/AgentBundles/<agent>.ouro --json` twice | Run 2 reports `0` inserted across every table; `state/ouro.db` in WAL mode | `agent-runnable` |
+| 2 | Bundle inspection & doctor clean | `ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --fix --dry-run --json`, then `--fix --json`, then `ouro doctor --agent <agent> --probe --json` | The dry run lists the safe repairs (missing `state/media` or `state/senses`, loose folder or token permissions, habit files without frontmatter) and writes nothing; `--fix` makes them and lists every finding left. Then exit `0` (zero unresolved findings, zero quarantined files, `state/` git-ignored, `self_healing.healthy` is `true`) | `agent-runnable` |
+| 3 | Idempotent SQLite WAL migration | Run `ouro migrate-arc --agent <agent> --json` twice | Run 2 reports `0` inserted across every table; `state/ouro.db` in WAL mode | `agent-runnable` |
 | 4 | Offline deterministic turn & approval | `ouro-v2 run-turn --bundle <path> --synthetic --message "status check" --json` | Exit `0`, valid JSON envelope, zero env vars read | `agent-runnable` |
 | 5 | MCP & ACP serving smoke check | Start `ouro-v2 mcp-serve --bundle <path> --synthetic` and `ouro-v2 acp-serve --bundle <path> --synthetic` | MCP `initialize` + `tools/list` returns `send_message`, `check_response`, `status`, the read tools and the 6 `ouro_*` tools, and `resources/list` includes `ui://ouro/status`; ACP handshake succeeds | `agent-runnable` |
-| 6 | Native senses healthy | `ouro-v2 senses --bundle <path> --json`, then `ouro-v2 doctor --bundle <path> --json` | Every enabled sense connected; the `<sense>_sense_health` check of each enabled sense among `imessage`, `ahp`, `teams`, `mail` and `a2a` passes, and so do `hooks_load` and `runtime_self_healing`; hosted `sense-mail` with zero cleartext SMTP; shared continuity verified across senses | `agent-runnable` |
-| 7 | v1 memory readable | `ouro-v2 obligations --bundle <path> --status all --json`, then `ouro-v2 memory search <a word from a known promise> --bundle <path> --json` | The imported v1 promises are listed with their status, and the search finds the promise and related episodes, cited by id | `agent-runnable` |
-| 8 | Backup taken and checked | `ouro-v2 backup --bundle <path> --json`, then `ouro-v2 backup verify --bundle <path> <file> --json`, as in [Phase 3.0](#30-start-the-daemon-agent-runnable) | `integrity_ok: true` and `via: "daemon"`; `backup verify` exits `0` with the same `sha256`, and its counts include the imported v1 promises and episodes | `agent-runnable` |
+| 6 | Native senses healthy | `ouro senses --agent <agent> --json`, then `ouro doctor --agent <agent> --probe --json` | Every enabled sense connected; the `<sense>_sense_health` check of each enabled sense among `imessage`, `ahp`, `teams`, `mail` and `a2a` passes, and so do `hooks_load` and `runtime_self_healing`; hosted `sense-mail` with zero cleartext SMTP; shared continuity verified across senses | `agent-runnable` |
+| 7 | v1 memory readable | `ouro obligations --agent <agent> --status all --json`, then `ouro memory search <a word from a known promise> --agent <agent> --json` | The imported v1 promises are listed with their status, and the search finds the promise and related episodes, cited by id | `agent-runnable` |
+| 8 | Backup taken and checked | `ouro backup --agent <agent> --json`, then `ouro backup verify --agent <agent> <file> --json`, as in [Phase 3.0](#30-start-the-daemon-agent-runnable) | `integrity_ok: true` and `via: "daemon"`; `backup verify` exits `0` with the same `sha256`, and its counts include the imported v1 promises and episodes | `agent-runnable` |
 | 9 | Extracted vertical proofs | Run each enabled plugin's migration verification (`rsvp`, `trips`, `commerce`, optional `hackamore`) | Existing v1 bundle data readable; `person-only` refusals return `code: "person-only"`; `consequential` calls pause for approval | `agent-runnable` + `human-required` (for live approvals) |
 | 10 | Live AHP gate before Shepherd retirement | Confirm all 5 live AHP end-to-end checks in Phase 5 against real desktop app | All 5 pass; Haiku relay (`peer.mjs`) archived; zero polling storm | `human-required` (observe real app) + `agent-runnable` |
 | 11 | Rollback dry-run | Switch `bundle-meta.json` marker back to v1 and move `state/ouro.db` aside on a staging copy | v1 reads untouched `arc/` files losslessly | `agent-runnable` |
-| 12 | Post-soak snapshot tidy-up (optional) | `ouro-v2 migrate-arc --bundle <path> --export --prune-stale --json` | Removes only v2-exported snapshot files whose records were deleted. No command deletes v1 `arc/` originals; archiving them after a clean soak is the person's call | `agent-runnable` + `human-choice` |
+| 12 | Post-soak snapshot tidy-up (optional) | `ouro migrate-arc --agent <agent> --export --prune-stale --json` | Removes only v2-exported snapshot files whose records were deleted. No command deletes v1 `arc/` originals; archiving them after a clean soak is the person's call | `agent-runnable` + `human-choice` |
 
 ### Fast Rollback Procedure
 

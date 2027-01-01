@@ -71,6 +71,11 @@ export function agentOrV2Errors(name: string): CliErrorCard[] {
   return [...agentErrors(name), v2Missing(name)]
 }
 
+/** What only ouro-v2 does was asked of an agent on v1. */
+export function needsV2(name: string): CliErrorCard {
+  return { code: "needs-v2", means: `ouro ${name} works on ouro-v2 agents, and the agent you named runs on v1.`, fix: "Name an agent that runs on ouro-v2, or run the v1 command when the text gives one." }
+}
+
 /** A flag ouro-v2 has no match for, given for an agent that runs there. */
 export function v1OnlyFlag(name: string): CliErrorCard {
   return { code: "v1-only-flag", means: `The agent runs on ouro-v2, whose ${name} can't do what the flag named in the text asks.`, fix: `Run ouro ${name} --agent <name> without that flag.` }

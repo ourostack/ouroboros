@@ -648,7 +648,7 @@ describe("checkSenses", () => {
       readFileSync: readFileFor({ [configPath]: JSON.stringify({ senses: { bluebubbles: { enabled: true } } }) }),
     }))
 
-    expect(cat.checks.map(({ detail }) => detail)).toEqual(["enabled", `not checked here, because ouro-v2 runs it; run: ouro-v2 doctor --bundle '${bundlesRoot}/test.ouro'`])
+    expect(cat.checks.map(({ detail }) => detail)).toEqual(["enabled", `not checked here, because ouro-v2 runs it; run: ouro doctor --agent test`])
     fs.rmSync(bundlesRoot, { recursive: true })
   })
 

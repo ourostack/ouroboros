@@ -35,6 +35,12 @@ describe("ouro doctor CLI parsing", () => {
     })
   })
 
+  it("hands --probe and --sense to the agent's own engine, and refuses them beside a check that isn't its", () => {
+    expect(parseOuroCommand(["doctor", "--agent", "ada", "--probe"])).toEqual({ kind: "v2.read", name: "doctor --probe", args: ["doctor", "--probe"], agent: "ada" })
+    expect(parseOuroCommand(["doctor", "--sense=mail", "--json"])).toEqual({ kind: "v2.read", name: "doctor --sense", args: ["doctor", "--sense=mail", "--json"] })
+    for (const beside of ["--strict", "--category"]) expect(() => parseOuroCommand(["doctor", "--probe", beside, "CLI"])).toThrow(`${beside} is for Ouro's own checks`)
+  })
+
   it("usage() output includes 'doctor'", () => {
     const text = usage()
     expect(text).toContain("doctor")

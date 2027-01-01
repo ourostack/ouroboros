@@ -81,11 +81,11 @@ export function renderMacUpdates(updates: MacUpdates): string {
       return `unattended updates on this Mac: on (the ${UPDATER_PLIST_LABEL} launchd job checks hourly)`
     case "ouro-v2":
       if (updates.lastRun !== undefined) {
-        return `unattended updates on this Mac: not working (ouro-v2's hourly update job updates \`ouro\` here; its last run said: ${updates.lastRun}; \`ouro-v2 doctor\` says what to do)`
+        return `unattended updates on this Mac: not working (ouro-v2's hourly update job updates \`ouro\` here; its last run said: ${updates.lastRun}; \`ouro doctor\` says what to do)`
       }
       return updates.works
-        ? "unattended updates on this Mac: on (no agent here uses v1's daemon, and ouro-v2's hourly update job updates `ouro` too; `ouro-v2 doctor` shows its last run)"
-        : "unattended updates on this Mac: not seen working (no agent here uses v1's daemon, and ouro-v2's hourly update job should update `ouro` too, but has no recent run; `ouro update` updates both now, and `ouro-v2 doctor` says what else is wrong)"
+        ? "unattended updates on this Mac: on (no agent here uses v1's daemon, and ouro-v2's hourly update job updates `ouro` too; `ouro doctor` shows its last run)"
+        : "unattended updates on this Mac: not seen working (no agent here uses v1's daemon, and ouro-v2's hourly update job should update `ouro` too, but has no recent run; `ouro update` updates both now, and `ouro doctor` says what else is wrong)"
     case "held":
       return `unattended updates on this Mac: off (\`autoUpdate\` is off in ${updates.heldBy}'s agent.json, which holds \`ouro\` and ouro-v2)`
     case "nothing":

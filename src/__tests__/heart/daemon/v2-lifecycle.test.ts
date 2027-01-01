@@ -95,10 +95,10 @@ describe("ouro up", () => {
     }
   })
 
-  it("points to ouro-v2 itself when it said nothing, because ouro up hides what it prints", async () => {
+  it("points to a check that shows ouro-v2's own words when it said nothing", async () => {
     v2Agent("ada", "stopped")
     const { deps } = cli({ "up ada": TIMED_OUT })
-    expect(await runOuroCli(["up"], { ...deps, isTTY: false })).toContain("Run it yourself to watch it: ouro-v2 up --bundle ")
+    expect(await runOuroCli(["up"], { ...deps, isTTY: false })).toContain("whether ada runs is unknown. See how it is: ouro doctor --agent ada --probe")
   })
 
   it("names ouro in startup warnings even when the daemon started", async () => {
@@ -384,7 +384,7 @@ describe("ouro status", () => {
     expect(answer.ok).toBe(false)
     expect(answer.v2Agents.map(({ running }) => running)).toEqual([null, true, true, true])
     expect(answer.v2Agents[0]!.error).toContain("whether ada runs is unknown")
-    expect(answer.v2Agents[1]!.error).toContain("See it: ouro-v2 status --json --bundle")
+    expect(answer.v2Agents[1]!.error).toContain("Ask again: ouro status --agent bea")
     expect(answer.v2Agents[3]!.error).toContain("made no sense")
     expect(answer.v2Agents[2]!.error).toContain("exit code 2 and said nothing")
     expect(deps.setExitCode).toHaveBeenCalledWith(1)

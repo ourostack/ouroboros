@@ -12,12 +12,12 @@ Portable Agent Plugins 1.0 package exposing any Ouroboros v2 agent persona to Co
 
 ## Client Setup
 
-1. Install the `ouro-v2` binary on `PATH` and verify the target bundle with `ouro-v2 doctor --bundle ~/AgentBundles/<name>.ouro --json`.
+1. Install the `ouro-v2` binary on `PATH` and verify the target bundle with `ouro doctor --agent <name> --probe --json`.
 2. Configure the plugin's MCP command for your target persona:
-   - Named-agent invocation (target UX): `ouro-v2 mcp-serve --agent <name>`
+   - Named-agent invocation (target UX): `ouro mcp-serve --agent <name>`
    - Explicit bundle invocation (current `ouro-cli` flags): `ouro-v2 mcp-serve --bundle ~/AgentBundles/<name>.ouro --credential-file <path>` (or `--synthetic` for offline verification).
    - Turns go to the bundle's running daemon (`state/daemon.json`). Without `--synthetic`, `--credential-file` or `--allow-env`, the server never runs a turn itself: while the daemon is down, turns answer `daemon-not-running` and `status` says so.
-3. For ACP hosts (editors and agent panes), invoke `ouro-v2 acp-serve --bundle ~/AgentBundles/<name>.ouro` instead of `mcp-serve`.
+3. For ACP hosts (editors and agent panes), invoke `ouro acp-serve --agent <name>` instead of `mcp-serve`.
 
 ## Current Runtime Notes
 
