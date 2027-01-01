@@ -3534,6 +3534,7 @@ impl Daemon {
             steering: Arc::clone(&self.steering),
             copies: Arc::clone(&self.copies),
             files: self.custom_tools.is_none().then(|| files.clone()),
+            sense_host: Arc::clone(&self.sense_host),
         });
         self.habit_runner_slot.set(runner);
         let shared = Arc::new(SharedState {
@@ -6855,6 +6856,7 @@ impl Daemon {
             whole: req.trust == Trust::Family
                 && req.group.as_ref().is_none_or(|g| self.all_family(g)),
             hours: self.bundle().agent.context.now_board_hours,
+            no_calls: proprioception::now_board::no_calls(&self.sense_host),
         }
     }
 

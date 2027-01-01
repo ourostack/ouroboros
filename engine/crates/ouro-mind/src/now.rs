@@ -55,8 +55,10 @@ pub struct Sent {
     pub text: String,
     pub ago_ms: u64,
     pub since: Option<Since>,
-    /// How many earlier sends to this chat the reader hasn't seen.
+    /// How many earlier sends to this chat the reader hasn't seen; in a call that is over, all.
     pub earlier: usize,
+    /// It was a phone call, and it has ended.
+    pub over: bool,
 }
 
 /// What is known about a sent message since. Only an answer to it shows that they saw it.
@@ -219,8 +221,8 @@ impl NowBoard {
             self.hours,
             // Someone below Family reads this chat.
             if self.all_family {
-                "; peek_session reads any other window; before you take or start something, see who \
-                 has it"
+                "; `peek_session {\"session\":\"<id>\"}` reads any other window; before you take or start \
+                 something, see who has it"
             } else {
                 ""
             }
@@ -472,7 +474,7 @@ impl NowBoard {
              Your other sessions did this since your last step; keep what they promised and \
              don't repeat or contradict them{}:\n{}",
             if self.all_family {
-                " (`peek_session` reads any of it whole)"
+                " (`peek_session {\"session\":\"<id>\"}` reads any of it whole)"
             } else {
                 ""
             },
@@ -513,7 +515,8 @@ impl NowBoard {
                 .map(|s| format!("- sent {} ago here: \"{}\"", ago(s.ago_ms), clean(&s.text)))
                 .collect();
         }
-        let sent = self.sent.iter().map(|s| {
+        let (over, living): (Vec<_>, Vec<_>) = self.sent.iter().partition(|s| s.over);
+        let sent = living.into_iter().map(|s| {
             // A chat's own session sent it unless the line says who did.
             let by = if s.by == s.chat {
                 String::new()
@@ -521,10 +524,7 @@ impl NowBoard {
                 format!(" by {}", clean(&s.by.to_string()))
             };
             let since = s.since.iter().map(|s| format!("; {}", Self::since(s)));
-            let earlier = (s.earlier > 0).then(|| {
-                let call = serde_json::json!({"session": s.chat.id});
-                format!("; {} earlier: `peek_session {call}`", s.earlier)
-            });
+            let earlier = (s.earlier > 0).then(|| format!("; {} earlier", s.earlier));
             format!(
                 "- sent {} ago to {}{by}: \"{}\"{}{}",
                 ago(s.ago_ms),
@@ -534,7 +534,18 @@ impl NowBoard {
                 earlier.unwrap_or_default()
             )
         });
-        sent.collect()
+        // Nobody can send a second text to a call that has ended.
+        let ended = over.iter().map(|s| s.ago_ms).min().map(|last| {
+            let calls: Vec<_> = over.iter().map(|s| clean(&s.chat.to_string())).collect();
+            format!(
+                "- phone calls that are over: {}; messages sent in them: {}, the last {} ago. {}",
+                over.len(),
+                over.iter().map(|s| s.earlier + 1).sum::<usize>(),
+                ago(last),
+                calls.join(", ")
+            )
+        });
+        sent.chain(ended).collect()
     }
 
     fn since(since: &Since) -> String {
@@ -799,6 +810,7 @@ mod tests {
             ago_ms: 0,
             since: None,
             earlier: 0,
+            over: false,
         });
         let news = board.render_news().unwrap();
         assert!(
@@ -921,6 +933,7 @@ mod tests {
             ago_ms: 60_000,
             since: None,
             earlier: 0,
+            over: false,
         });
         let visible = board.render().unwrap();
         assert_eq!(
@@ -948,6 +961,7 @@ mod tests {
                     ago_ms: 47 * 60_000,
                     since: None,
                     earlier: 0,
+                    over: false,
                 },
                 Sent {
                     chat: club(),
@@ -961,6 +975,7 @@ mod tests {
                         ago_ms: 0,
                     }),
                     earlier: 0,
+                    over: false,
                 },
             ],
             rested: Some(Rested {
@@ -1031,6 +1046,7 @@ mod tests {
                 ago_ms: 60_000,
                 since: None,
                 earlier: 0,
+                over: false,
             }],
             ..Default::default()
         };
@@ -1048,6 +1064,7 @@ mod tests {
                 ago_ms: 0,
                 since: None,
                 earlier: 0,
+                over: false,
             });
             assert_eq!(render(&board), public);
             board.all_family = true;
@@ -1094,6 +1111,7 @@ mod tests {
             ago_ms: 0,
             since: None,
             earlier,
+            over: false,
         };
         let worker = named("mcp:w", None);
         let board = NowBoard {
@@ -1114,8 +1132,89 @@ mod tests {
             [
                 "- in flight <1m: mcp:w, received: \"go\"",
                 "- sent <1m ago to imessage group \"Book club\" (imessage:g1): \"hi\"",
-                "- sent <1m ago to imessage group \"Book club\" (imessage:g1) by mcp:w: \"hi\"; 2 earlier: `peek_session {\"session\":\"imessage:g1\"}`",
+                "- sent <1m ago to imessage group \"Book club\" (imessage:g1) by mcp:w: \"hi\"; 2 earlier",
             ]
+        );
+    }
+
+    /// Made-up ids as long as real ones: a board gives each of them once.
+    #[test]
+    fn a_board_of_six_chats_gives_each_id_once_and_counts_calls_that_are_over() {
+        let chat = |id: &str, name: &str, earlier, over: bool| {
+            let chat = named(id, Some(name));
+            Sent {
+                by: chat.clone(),
+                chat,
+                text: "The hall is booked for Friday at six, and Sam brings the keys.".into(),
+                ago_ms: 40 * 60_000,
+                since: (!over).then(|| Since::Nothing { who: "Pat".into() }),
+                earlier,
+                over,
+            }
+        };
+        let key = "z6MkqB7xVt3RfWmYp9LhZs2NcUa5KdJgE8ThQoXr4PwSvCbn";
+        let call = "voice_pstn:CA3f9d1c7e5b2a486097d1e3c5b7a9f204";
+        let ended = "voice_pstn:CAb81e6d2f4c7a4093a5e7c9d1f3b5a768";
+        let sent = vec![
+            chat(
+                "imessage:any;-;+15550142",
+                "imessage chat with Pat",
+                3,
+                false,
+            ),
+            chat(
+                &format!("a2a:did:key:{key}"),
+                "a2a chat with Robin's agent",
+                1,
+                false,
+            ),
+            chat(
+                "imessage:any;-;+15550177",
+                "imessage chat with Sam",
+                5,
+                false,
+            ),
+            chat(call, "voice_pstn chat with Pat", 6, true),
+            chat(
+                "imessage:any;+;421f09c7be5d4a0c8a3e6b1d7f905c22",
+                "imessage group \"Book club\"",
+                0,
+                false,
+            ),
+            chat(ended, "voice_pstn chat with Sam", 4, true),
+        ];
+        let board = NowBoard {
+            all_family: true,
+            hours: 3,
+            sent,
+            ..Default::default()
+        };
+        let text = board.render().unwrap();
+        println!("{} bytes\n{text}", text.len());
+        for s in &board.sent {
+            assert_eq!(text.matches(&s.chat.id).count(), 1, "{text}");
+        }
+        assert_eq!(text.matches("peek_session").count(), 1, "{text}");
+        assert_eq!(
+            text.matches("no message from Pat since").count(),
+            4,
+            "{text}"
+        );
+        for part in ["; 3 earlier\n", "; 1 earlier\n", "; 5 earlier\n"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let over = format!(
+            "- phone calls that are over: 2; messages sent in them: 12, the last 40m ago. \
+             voice_pstn chat with Pat ({call}), voice_pstn chat with Sam ({ended})"
+        );
+        assert!(text.contains(&over), "{text}");
+        assert_eq!(text.lines().count(), 6, "{text}");
+        let news = board.render_news().unwrap();
+        assert!(news.contains(&over), "{news}");
+        assert_eq!(
+            news.matches("`peek_session {\"session\":\"<id>\"}`")
+                .count(),
+            1
         );
     }
 
@@ -1129,6 +1228,7 @@ mod tests {
             ago_ms: i,
             since: None,
             earlier: 0,
+            over: false,
         };
         let board = NowBoard {
             all_family: true,

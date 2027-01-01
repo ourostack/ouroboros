@@ -3152,6 +3152,7 @@ fn a_peers_watch_covers_the_card_it_names_until_expiry_and_notes_from_older_copi
         whole: true,
         copies: Some(&here),
         hours: 3,
+        no_calls: None,
     };
     let board = |at| view.board(at, None).render().unwrap_or_default();
     let idle = |at| board(at).contains("nothing I can see running");

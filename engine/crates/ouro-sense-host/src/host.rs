@@ -1248,7 +1248,8 @@ struct Inner {
     /// Senses refused since they last got in. A refused one tries again every second, so each is
     /// said once: saying it every time would push all else out of the daemon's diagnostics.
     refused: Mutex<HashSet<String>>,
-    health: Mutex<HashMap<String, HealthReport>>,
+    /// Each sense's last report, and when it came.
+    health: Mutex<HashMap<String, (HealthReport, u64)>>,
     convs: Mutex<Conversations>,
     /// What people wrote that may have had no word yet, by chat. Locked after `convs`.
     asked: Mutex<HashMap<String, Vec<unanswered::Asked>>>,
@@ -1959,7 +1960,15 @@ impl Host {
     }
 
     pub fn health(&self, sense_id: &str) -> Option<HealthReport> {
-        lock(&self.inner.health).get(sense_id).cloned()
+        Some(lock(&self.inner.health).get(sense_id)?.0.clone())
+    }
+
+    /// When `sense_id` last said it had no live conversation, if it has said nothing since: any it
+    /// had before then is over.
+    pub fn none_live_at(&self, sense_id: &str) -> Option<u64> {
+        let health = lock(&self.inner.health);
+        let (report, at) = health.get(sense_id)?;
+        (report.live == 0).then_some(*at)
     }
 
     /// Live capacity and the work holding it, without any message text. A join is not a
@@ -3922,7 +3931,8 @@ impl Host {
                         .is_some_and(|active| Arc::ptr_eq(active, link))
                         && let Ok(report) = serde_json::from_value::<HealthReport>(params)
                     {
-                        lock(&self.inner.health).insert(link.sense_id.clone(), report);
+                        let at = self.inner.clock.now_ms();
+                        lock(&self.inner.health).insert(link.sense_id.clone(), (report, at));
                     }
                     drop(links);
                     // Tells the plugin this daemon still runs: a frozen one keeps its socket open.

@@ -23,11 +23,13 @@ use ouro_arc::{
 use ouro_core::{Message, Role, Trust};
 use ouro_mind::now::{FamilyAsk, Named, NowBoard, Problems, Rested, Sent, Since, Working};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
+use ouro_sense_host::host::Host;
 use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 /// How far back a running turn's message is looked for.
 const RUNNING_WINDOW_MS: u64 = 6 * 60 * 60 * 1000;
@@ -51,6 +53,14 @@ pub(crate) struct View<'a> {
     pub copies: Option<&'a Copies>,
     /// How far back to read (`context.nowBoardHours`).
     pub hours: u64,
+    /// When the voice sense said it was on no call: one that sent its last message before then is
+    /// over. `None` when it is on one or hasn't said, as which are over isn't known.
+    pub no_calls: Option<u64>,
+}
+
+pub(crate) fn no_calls(host: &Mutex<Option<Host>>) -> Option<u64> {
+    let host = host.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    host?.none_live_at("voice")
 }
 
 /// A watch's words, after the name of the other machine it runs on.
@@ -492,7 +502,7 @@ impl View<'_> {
         for m in sends {
             let new = unseen.contains(&m.key);
             if let Some(newer) = board.sent.iter_mut().find(|s| s.chat.id == m.session) {
-                newer.earlier += usize::from(new);
+                newer.earlier += usize::from(new || newer.over);
             } else if new || start {
                 board.sent.push(Sent {
                     chat: labels.session(&m.session),
@@ -501,6 +511,7 @@ impl View<'_> {
                     text: ouro_core::redact::hide_link_keys(&m.text),
                     ago_ms: now_ms.saturating_sub(m.at_ms),
                     earlier: 0,
+                    over: m.session.starts_with("voice_pstn:") && self.no_calls > Some(m.at_ms),
                 });
             }
         }
@@ -1039,6 +1050,7 @@ mod tests {
                 whole,
                 copies: None,
                 hours: 3,
+                no_calls: None,
             }
             .board(1_000, None)
             .render()
@@ -1212,6 +1224,7 @@ mod tests {
             whole: true,
             copies: None,
             hours: 3,
+            no_calls: None,
         };
         let counted = |now| {
             let board = view.board(now, None).render().unwrap_or_default();
@@ -1242,6 +1255,7 @@ mod tests {
             whole: true,
             copies: None,
             hours: 3,
+            no_calls: None,
         };
         let now = ouro_arc::parse_iso8601_utc_ms("2026-12-20T14:30:00Z").unwrap();
         for n in 0..128 {
