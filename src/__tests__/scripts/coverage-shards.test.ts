@@ -1,7 +1,9 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from "fs"
+import { tmpdir } from "os"
 import { describe, expect, it } from "vitest"
 import * as path from "path"
 
-const { assignShards, checkShardLists, weightsFromLog } = require(path.resolve(__dirname, "../../../.github/scripts/coverage-shards.cjs"))
+const { assignShards, checkShardLists, longestFirst, weightsFromShards } = require(path.resolve(__dirname, "../../../.github/scripts/coverage-shards.cjs"))
 
 describe("coverage-shards", () => {
   it("puts every file on exactly one shard and balances by weight", () => {
@@ -48,16 +50,16 @@ describe("coverage-shards", () => {
     ])
   })
 
-  it("reads per-file wall time from a CI log, skipping a run in another package", () => {
-    const log = [
-      "2026-11-07T21:10:22.0000000Z \x1b[46m RUN \x1b[49m v4.1.11 /work/packages/ouro.bot",
-      "2026-11-07T21:10:23.0000000Z  ✓ src/ignored.test.ts (1 test) 5ms",
-      "2026-11-07T21:10:25.0000000Z  RUN  v4.1.12 /work",
-      "2026-11-07T21:10:31.5000000Z  \x1b[32m✓\x1b[39m src/__tests__/b.test.ts (4 tests) 4481ms",
-      "2026-11-07T21:10:31.6000000Z      ✓ a slow case  567ms",
-      "2026-11-07T21:10:39.0000000Z  ↓ src/__tests__/a.test.ts (2 tests | 2 skipped)",
-      "2026-11-07T21:10:40.0000000Z  ✓ src/__tests__/b.test.ts (4 tests) 1ms",
-    ].join("\n")
-    expect(weightsFromLog(log)).toEqual({ "src/__tests__/a.test.ts": 7.5, "src/__tests__/b.test.ts": 6.5 })
+  it("starts the longest files first, and equally long ones in the same order everywhere", () => {
+    const weights = { "a.test.ts": 1, "b.test.ts": 9, "c.test.ts": 1 }
+    expect(longestFirst(["c.test.ts", "a.test.ts", "new.test.ts", "b.test.ts"], weights)).toEqual(["b.test.ts", "a.test.ts", "c.test.ts", "new.test.ts"])
+  })
+
+  it("joins what every shard measured, and passes over a folder without measurements", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "coverage-shards-"))
+    for (const name of ["coverage-shard-1", "coverage-shard-2", ".blobs"]) mkdirSync(path.join(dir, name))
+    writeFileSync(path.join(dir, "coverage-shard-1", "seconds.json"), JSON.stringify({ "b.test.ts": 2 }))
+    writeFileSync(path.join(dir, "coverage-shard-2", "seconds.json"), JSON.stringify({ "a.test.ts": 1.5 }))
+    expect(JSON.stringify(weightsFromShards(dir))).toBe('{"a.test.ts":1.5,"b.test.ts":2}')
   })
 })

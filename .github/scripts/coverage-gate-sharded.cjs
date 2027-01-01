@@ -11,14 +11,14 @@
 //   merge --shards DIR --count N [--static-checked]
 //     The rest of the gate, in the same order and with the same summary file:
 //     lint and changelog gate (unless --static-checked says the `static`
-//     command already passed them), then
+//     command passes them), then
 //     `vitest --merge-reports` with the real coverage thresholds, the nerves
 //     capture check and the nerves audit over every shard's capture.
 //
 // Local runs keep using `npm run test:coverage`; this file only changes how CI
 // spreads the same work. Keep the merge steps in step with run-coverage-gate.cjs.
-const { spawnSync } = require("child_process")
-const { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } = require("fs")
+const { spawn, spawnSync } = require("child_process")
+const { appendFileSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, unlinkSync, writeFileSync } = require("fs")
 const os = require("os")
 const path = require("path")
 
@@ -76,10 +76,10 @@ function shard(argv) {
       "run", "test:coverage:vitest", "--",
       "--config", ".github/vitest.shard.config.ts",
       `--shard=${index}/${count}`,
-      "--reporter=default", "--reporter=blob",
+      "--reporter=default", "--reporter=blob", "--reporter=./.github/scripts/coverage-file-seconds.mjs",
       `--outputFile.blob=${path.join(out, "blob", `blob-${index}-${count}.json`)}`,
     ],
-    { COVERAGE_SHARD_LIST: path.join(out, "files.json") },
+    { COVERAGE_SHARD_LIST: path.join(out, "files.json"), COVERAGE_SHARD_SECONDS: path.join(out, "seconds.json") },
   )
   endRun()
   for (const name of CAPTURE_FILES) {
@@ -133,7 +133,8 @@ function staticCommand() {
   console.log("static checks: pass")
 }
 
-function merge(argv) {
+async function merge(argv) {
+  process.exitCode = 1 // Passes only by saying so at the end.
   const shardsDir = path.resolve(option(argv, "--shards"))
   const count = Number(option(argv, "--count"))
   mkdirSync(ROOT, { recursive: true })
@@ -179,9 +180,6 @@ function merge(argv) {
       required_actions: [{ type: "coverage", target: "coverage-shards", reason: missingBlobs.join("; ") }],
     })
   }
-  const vitestExit = runNpm(["run", "test:coverage:vitest", "--", "--merge-reports", blobsDir])
-  printCoverageTotals()
-
   // Each shard appended its own events; together they are the whole run's.
   for (const name of CAPTURE_FILES) {
     for (const list of lists) {
@@ -190,6 +188,19 @@ function merge(argv) {
     }
   }
   const captureArtifacts = inspectCaptureArtifacts(runDir)
+
+  // The audit builds dist/ and reads the captures, and the merge reads src/ and the blobs, so they run side by side.
+  const auditLog = path.join(runDir, "nerves-audit.log")
+  const log = openSync(auditLog, "w")
+  const audit = spawn(npmCmd(), ["run", "audit:nerves", "--", "--run-dir", runDir, "--output", nervesCoveragePath], { stdio: ["ignore", log, log] })
+  const audited = new Promise((resolve) => {
+    audit.on("error", () => resolve(1))
+    audit.on("close", (code) => resolve(code ?? 1))
+  })
+  const vitestExit = runNpm(["run", "test:coverage:vitest", "--", "--merge-reports", blobsDir])
+  printCoverageTotals()
+  const auditExit = await audited
+  process.stdout.write(readFileSync(auditLog, "utf8"))
 
   if (vitestExit === 0 && !captureArtifacts.ok) {
     fail(summaryPath, {
@@ -214,7 +225,6 @@ function merge(argv) {
     })
   }
 
-  const auditExit = runNpm(["run", "audit:nerves", "--", "--run-dir", runDir, "--output", nervesCoveragePath])
   const nervesReport = existsSync(nervesCoveragePath) ? JSON.parse(readFileSync(nervesCoveragePath, "utf8")) : null
 
   const requiredActions = []
