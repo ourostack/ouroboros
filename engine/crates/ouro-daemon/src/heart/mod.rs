@@ -9,6 +9,7 @@ mod cares;
 pub mod copies;
 pub(crate) mod family_reviews;
 pub mod git;
+mod keep_checking;
 pub mod launchd;
 pub mod monitors;
 pub(crate) mod notes;

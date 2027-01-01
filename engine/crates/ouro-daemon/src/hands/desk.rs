@@ -40,6 +40,10 @@ const CARDS: &str = "Track work that outlives a turn as cards on your desk throu
     A card is `processing` once they've asked for it or said yes, so the work starts; while it's still being talked about it's `drafting`, and nothing starts. \
     schedule_task and hand_off get the work done but don't keep the ask, so make the card first and name it in their prompt. \
     Give it a step for each thing they asked: something you can finish and tell them about by itself, so two things that could finish on different days are two steps. \
+    Once they say yes to something they'll go on using, give it to them as something they can open on their phone. \
+    If it can go wrong later, also write a `## Keep checking` section on its card, with three lines: `Every:` how often, such as `1d`; `Look at:` the live thing they use; `Compare with:` the place outside it that knows the truth. \
+    Once the work is done, a turn makes that check each time until the section or the card goes; tell them you'll look after it until they say stop. \
+    If a simpler thing than software does it, such as a plan on paper, build none and leave that section out: step 1 on its card, before the one that makes it, settles who will see it go wrong and who picks it up then. \
     When it's asked again, go back to that card. `task_create`'s answer shows the closest cards: you judge whether one is the same ask, and if so its `task_update` folds yours into it. \
     A question about how something is going is answered by looking; it makes no card and changes none. \
     When you look into why something failed, put what you found on its card, at the part it's about, before you start work on it; a diary note isn't enough. A job you start for it names that card. \

@@ -1728,6 +1728,9 @@ impl BackgroundScheduler {
             if let Err(e) = self.daemon.tell_of_finished_cards(arc, now_ms) {
                 report.errors.push(e.to_string());
             }
+            if let Err(e) = self.daemon.keep_checking_cards(arc, now_ms) {
+                report.errors.push(e.to_string());
+            }
         }
 
         let tasks = match arc.list_scheduled_tasks() {
