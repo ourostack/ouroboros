@@ -6694,8 +6694,11 @@ fn a_handed_reminder_withdrawn_before_dispatch_reports_loss_even_after_a_crash()
                 .status,
             "failed"
         );
-        assert_eq!(total(&[&first, &second], &format!("remember {id}")), 0);
+        // It isn't run again. What tells the agent of it says what it was.
+        assert_eq!(total(&[&first, &second], &format!("remember {id}")), 1);
     }
+    let told = "nothing shows that it was said";
+    assert_eq!(total(&[&first, &second], told), 2);
 }
 
 #[test]

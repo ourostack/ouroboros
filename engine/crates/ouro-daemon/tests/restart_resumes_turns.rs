@@ -2491,7 +2491,7 @@ fn stopped_three_times(
     (scheduler, model, ticked.errors)
 }
 
-/// The tasks that tell of one restarts kept cutting off.
+/// The tasks that tell of one that was lost.
 fn told_of_cut_off(store: &ArcStore, id: &str) -> Vec<ScheduledTask> {
     let mut tasks = store.list_scheduled_tasks().unwrap();
     tasks.retain(|t| t.id.starts_with(&format!("cut-off-{id}")));
@@ -2649,7 +2649,7 @@ fn a_notice_with_a_chat_that_failed_twice_is_still_tried_again_when_restarts_cut
         assert_eq!(observed_task(&store, &notice.id).status, "active");
     }
     fails(&root, &clock, &notice.id, None);
-    assert_eq!(observed_task(&store, &notice.id).status, "failed");
+    assert_eq!(observed_task(&store, &notice.id).status, "active");
 }
 
 /// A model whose turn ends with these events, or is refused.
@@ -2665,15 +2665,15 @@ impl ModelExecutor for Ends {
     }
 }
 
-/// One that was refused isn't told of by a turn that would be refused too, and one that waits for
-/// a yes may still send.
+/// One that was refused is told of without its words, which would be refused too. One that waits
+/// for a yes may still send.
 #[test]
 fn a_reminder_cut_off_that_then_ends_without_sending_is_told_of() {
     let says = ModelEvent::TextDelta(REPLY.into());
     let signs = ModelEvent::Block(ContentBlock::tool_use("call_0", "sign", json!({})));
     for (events, told) in [
         (Some(vec![says, ModelEvent::Stop(StopReason::EndTurn)]), 1),
-        (None, 0),
+        (None, 1),
         (Some(vec![signs, ModelEvent::Stop(StopReason::ToolUse)]), 0),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -2706,9 +2706,12 @@ fn a_reminder_cut_off_that_then_ends_without_sending_is_told_of() {
         let prompt = asked[0].last().unwrap().text();
         assert!(prompt.contains("may already have sent"), "{prompt}");
         assert!(!prompt.contains("did not deliver it"), "{prompt}");
-        let notices = told_of_cut_off(&store, "rem-1");
+        let notices = told_of_cut_off(&store, "");
         assert_eq!(notices.len(), told, "{ticked:?}");
-        if let Some(one) = notices.first() {
+        if let (Some(one), None) = (notices.first(), &model.0) {
+            assert!(!one.prompt.contains("note it"), "{}", one.prompt);
+            assert!(one.prompt.contains("`sam`"), "{}", one.prompt);
+        } else if let Some(one) = notices.first() {
             let says = "may have sent it. This one didn't";
             assert!(one.prompt.contains(says), "{}", one.prompt);
             assert!(!one.prompt.contains("Not delivered"), "{}", one.prompt);
@@ -2716,11 +2719,12 @@ fn a_reminder_cut_off_that_then_ends_without_sending_is_told_of() {
             assert!(ticked.errors.iter().any(unsure), "{ticked:?}");
         }
         let signed = store.list_approvals(None).unwrap().len();
-        let waits = ticked
-            .errors
-            .iter()
-            .any(|e| e.contains("waiting for approval"));
+        let waits = ticked.errors.iter().any(|e| {
+            e.contains("waiting for approval") && e.contains("may or may not have reached")
+        });
         assert_eq!(signed > 0, waits, "{ticked:?}");
+        let sure = |e: &String| e.contains("was not delivered");
+        assert!(!ticked.errors.iter().any(sure), "{ticked:?}");
     }
 }
 
@@ -2747,6 +2751,138 @@ fn a_task_cut_off_and_then_stopped_for_going_in_circles_is_told_of() {
     let last = store.latest_habit_receipt("rem-1").unwrap().unwrap();
     assert_eq!(last.outcome, "loop_broken", "{ticked:?}");
     assert_eq!(told_of_cut_off(&store, "rem-1").len(), 1, "{ticked:?}");
+}
+
+/// What failed the task may still fail what tells of it, so that is tried until it is heard.
+#[test]
+fn a_one_time_task_that_fails_every_try_is_told_once_when_the_agent_can_run_again() {
+    for to in [None, Some("sam")] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let store = ArcStore::open_bundle(&root).unwrap();
+        let clock = Arc::new(ManualClock::new(5_000));
+        let mut task = reminder();
+        task.target_sense = to.map(|_| "imessage".into());
+        task.target_conversation_id = to.map(str::to_string);
+        store.create_scheduled_task(&task).unwrap();
+        for _ in 0..3 {
+            assert!(told_of_cut_off(&store, "rem-1").is_empty());
+            fails(&root, &clock, "rem-1", None);
+        }
+        assert_eq!(observed_task(&store, "rem-1").status, "failed");
+        let told = told_of_cut_off(&store, "");
+        let [one] = &told[..] else {
+            panic!("{told:?}");
+        };
+        for says in ["note it", "not supported", "won't be tried again"] {
+            assert!(one.prompt.contains(says), "{says}: {}", one.prompt);
+        }
+        assert_eq!(one.prompt.contains("`sam`"), to.is_some());
+        assert!(!one.prompt.contains("was cut off"), "{}", one.prompt);
+
+        for _ in 0..8 {
+            fails(&root, &clock, &one.id, None);
+            let waits = observed_task(&store, &one.id);
+            assert_eq!(waits.status, "active");
+            let wait = waits.next_run_ms.unwrap() - clock.now_ms();
+            assert!((60_000..=3_600_000).contains(&wait), "{wait}");
+        }
+        assert_eq!(told_of_cut_off(&store, "").len(), 1, "nothing tells of it");
+        let (daemon, model, _) = quiet(&root);
+        let scheduler = BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
+        assert_eq!(scheduler.tick().tasks_ran, [one.id.as_str()]);
+        assert_eq!(observed_task(&store, &one.id).status, "completed");
+        let asked = model.1.lock().unwrap();
+        assert!(asked[0].last().unwrap().text().contains("note it"));
+        assert!(scheduler.tick().tasks_ran.is_empty());
+        assert_eq!(told_of_cut_off(&store, "").len(), 1, "told once");
+    }
+}
+
+/// A model that refuses what a lost task was for would leave the agent knowing nothing.
+#[test]
+fn what_tells_of_a_lost_task_is_told_without_its_words_once_a_model_refuses_them() {
+    for guest in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let store = ArcStore::open_bundle(&root).unwrap();
+        let clock = Arc::new(ManualClock::new(5_000));
+        let mut task = reminder();
+        task.target_sense = Some("imessage".into());
+        task.target_conversation_id = Some("sam".into());
+        task.trust = guest.then(|| "friend".into());
+        store.create_scheduled_task(&task).unwrap();
+        for _ in 0..3 {
+            fails(&root, &clock, "rem-1", None);
+        }
+        let told = told_of_cut_off(&store, "rem-1").remove(0);
+        // Why it failed can name what a guest isn't shown.
+        assert_eq!(told.prompt.contains("not supported"), !guest, "{told:?}");
+        let tick = || {
+            clock.advance(600_000);
+            let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+            let model = Arc::new(Ends(None, Mutex::default()));
+            let config = SchedulerConfig {
+                max_runs_per_tick: 1,
+                ..SchedulerConfig::default()
+            };
+            BackgroundScheduler::new(Arc::new(daemon), model, config)
+                .tick()
+                .tasks_ran
+        };
+        assert_eq!(tick(), [told.id.as_str()]);
+        let wordless = told_of_cut_off(&store, "refused-rem-1");
+        let [one] = &wordless[..] else {
+            panic!("{wordless:?}");
+        };
+        assert!(one.prompt.contains("`rem-1`") && one.prompt.contains("`sam`"));
+        for words in [&one.title, &one.prompt] {
+            assert!(!words.to_lowercase().contains("note it"), "{words}");
+        }
+        assert_eq!(one.trust, told.trust);
+        assert_eq!(tick(), [one.id.as_str()]);
+        assert!(tick().is_empty());
+        assert_eq!(told_of_cut_off(&store, "").len(), 2, "nothing tells of it");
+    }
+}
+
+/// Going in circles ends a task at its first run. A daemon that stops before it settles the task
+/// leaves that to the next one.
+#[test]
+fn a_task_that_ended_early_is_told_of_also_when_the_daemon_stopped_before_it_was_settled() {
+    for stopped in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let store = ArcStore::open_bundle(&root).unwrap();
+        store.create_scheduled_task(&reminder()).unwrap();
+        let again = ModelEvent::Block(ContentBlock::tool_use("call_0", "note", json!({})));
+        let events = vec![again, ModelEvent::Stop(StopReason::ToolUse)];
+        let model = Arc::new(Ends(Some(events), Mutex::default()));
+        if stopped {
+            let (daemon, ..) = quiet(&root);
+            let mut run = TurnRequest::new("scheduled:rem-1", "note it");
+            run.inbound_key = Some(REMINDER.into());
+            let ran = daemon.try_run_scheduled_turn_arc(&run, model.clone());
+            assert_eq!(ran.unwrap().unwrap().status, "loop_broken");
+        }
+        let asked = model.1.lock().unwrap().len();
+        let (daemon, ..) = quiet(&root);
+        let config = SchedulerConfig {
+            max_runs_per_tick: 1,
+            ..SchedulerConfig::default()
+        };
+        let ticked = BackgroundScheduler::new(daemon, model.clone(), config).tick();
+        assert_eq!(ticked.tasks_ran, ["rem-1"], "{ticked:?}");
+        let more = model.1.lock().unwrap().len() > asked;
+        assert_eq!(more, !stopped, "a run that ended isn't run again");
+        let last = store.latest_habit_receipt("rem-1").unwrap().unwrap();
+        assert_eq!(last.outcome, "loop_broken", "{ticked:?}");
+        assert!(!last.summary.is_empty());
+        assert_eq!(observed_task(&store, "rem-1").status, "failed");
+        let told = told_of_cut_off(&store, "");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].prompt.contains(&last.summary), "{}", told[0].prompt);
+    }
 }
 
 /// The turn that says a message was refused may do nothing else, and what told of it could.

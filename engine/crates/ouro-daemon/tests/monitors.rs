@@ -47,6 +47,7 @@ struct Prompts {
     prompts: Mutex<Vec<String>>,
     context: Mutex<String>,
     refuses: AtomicBool,
+    fails: AtomicBool,
 }
 
 impl Prompts {
@@ -75,6 +76,9 @@ impl ModelExecutor for Prompts {
             .push(text.strip_prefix(context).unwrap_or(&text).to_string());
         if self.refuses.load(Ordering::Relaxed) {
             return Err(ModelError::Refused("not this".into()));
+        }
+        if self.fails.load(Ordering::Relaxed) {
+            return Err(ModelError::Invalid("not supported".into()));
         }
         SyntheticModel.complete(req, cancel)
     }
@@ -2810,6 +2814,57 @@ fn a_wake_restarts_always_cut_off_is_told_with_what_the_watch_found() {
     }
 }
 
+/// Runs each try of the wake of `id`, and the scan after it, until it is given up.
+fn run_wake_out(w: &World, id: &str) {
+    for _ in 0..10 {
+        let task = w.arc().get_scheduled_task(id).unwrap().unwrap().body;
+        let Some(due) = task.next_run_ms.filter(|_| w.record(id).wake.is_some()) else {
+            return;
+        };
+        let now = w.daemon.clock().now_ms();
+        w.clock.advance(due.saturating_sub(now));
+        w.scheduler.tick();
+        scan(&w.daemon, w.daemon.clock().now_ms());
+    }
+    panic!("it is given up in the end");
+}
+
+#[test]
+fn a_wake_that_fails_every_try_is_told_with_what_the_watch_found() {
+    for to_a_chat in [false, true] {
+        let w = world();
+        let mut watch = json!({"wake_on": "line", "match": "^READY", "max_wakes": 2,
+                               "prompt": "Tell Sam it is ready."});
+        if to_a_chat {
+            watch["target_sense"] = json!("teams");
+            watch["target_conversation_id"] = json!("conv-ari");
+        }
+        let Some(id) = w.monitor("echo READY one; sleep 600", watch) else {
+            return;
+        };
+        w.wait_output(&id, "READY one");
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        w.model.fails.store(true, Ordering::Relaxed);
+        run_wake_out(&w, &id);
+        let mut told = w.arc().list_scheduled_tasks().unwrap();
+        told.retain(|t| t.id.starts_with("cut-off-"));
+        let [one] = &told[..] else {
+            panic!("{told:?}");
+        };
+        for says in ["READY one", "Tell Sam it is ready.", "not supported"] {
+            assert!(one.prompt.contains(says), "{says}: {}", one.prompt);
+        }
+        assert!(!one.prompt.contains("was cut off"), "{}", one.prompt);
+        assert_eq!(w.status(&id), ouro_arc::TASK_WATCHING, "it watches on");
+        w.model.fails.store(false, Ordering::Relaxed);
+        w.clock.advance(3_600_000);
+        w.scheduler.tick();
+        assert_eq!(w.status(&one.id), "completed");
+        w.call("cancel_scheduled_task", json!({"id": id}));
+        scan(&w.daemon, w.daemon.clock().now_ms());
+    }
+}
+
 #[test]
 fn a_wake_cut_off_and_refused_is_not_put_to_a_model_by_another_task() {
     // Which of its three runs is cut off.
@@ -2835,8 +2890,12 @@ fn a_wake_cut_off_and_refused_is_not_put_to_a_model_by_another_task() {
             }
         }
         assert!(w.record(&id).done);
-        let tasks = w.arc().list_scheduled_tasks().unwrap();
-        assert!(tasks.iter().all(|t| !t.id.starts_with("cut-off-")));
+        let mut told = w.arc().list_scheduled_tasks().unwrap();
+        told.retain(|t| t.id.starts_with("cut-off-"));
+        assert_eq!(told.len(), 1, "{told:?}");
+        for words in [&told[0].title, &told[0].prompt] {
+            assert!(words.contains(&id) && !words.contains("READY"), "{words}");
+        }
     }
 }
 

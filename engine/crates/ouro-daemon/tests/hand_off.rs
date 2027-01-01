@@ -3520,6 +3520,35 @@ fn cut_off_wake(w: &mut World, wake: &str) {
     assert_eq!(ticked.tasks_ran[0], wake, "{ticked:?}");
 }
 
+/// The turn of `task` gives its line to the chat, whose own turn is given up before it says it.
+fn lose_in_a_busy_chat(w: &mut World, task: &ouro_arc::ScheduledTask) {
+    let arc = w.arc();
+    let task = arc.get_scheduled_task(&task.id).unwrap().unwrap().body;
+    let due = task.next_run_ms.unwrap();
+    w.clock.advance(due.saturating_sub(w.clock.now_ms()));
+    let now = w.clock.now_ms();
+    let claimed = arc.claim_due_scheduled_task(now, "old", false, &[]);
+    assert_eq!(claimed.unwrap().unwrap().task.id, task.id);
+    let run = format!("scheduled:{}:{due}", task.id);
+    let payload = json!({"session": format!("scheduled:{}", task.id)});
+    let event = |key| ouro_arc::InboundEvent {
+        transport: "test",
+        idempotency_key: key,
+        payload: &payload,
+    };
+    arc.record_inbound(&event(&run), due).unwrap();
+    arc.begin_turn(&run, 3, due).unwrap();
+    let relay = event("relay");
+    arc.record_inbound_for_reminder(&relay, due, Some((&run, "send")))
+        .unwrap();
+    arc.fail_turn("relay", "the sense gave up", 0).unwrap();
+    arc.complete_turn(&run).unwrap();
+    drop(arc);
+    w.teams.take().unwrap().close(&w.daemon);
+    (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
+    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+}
+
 /// A reminder that restarts cut off wakes the agent first. The board has the job only when that turn
 /// is refused, or never tells the chat.
 #[test]
@@ -3531,6 +3560,7 @@ fn a_wake_that_restarts_cut_off_goes_to_the_agent_and_to_the_board_only_if_that_
         ("is refused", 1, false),
         ("sends nothing", 3, false),
         ("is cut off and fails", 3, false),
+        ("fails, then a busy chat loses it", 1, false),
     ] {
         let mut w = world(model(move |prompt, request| {
             let refused = || Err(ModelError::Refused("safety".into()));
@@ -3539,7 +3569,9 @@ fn a_wake_that_restarts_cut_off_goes_to_the_agent_and_to_the_board_only_if_that_
             }
             match (ends, has_result(request)) {
                 ("is refused", _) | ("sends, then is refused", true) => refused(),
-                ("is cut off and fails", _) => Err(ModelError::Invalid("not now".into())),
+                ("is cut off and fails" | "fails, then a busy chat loses it", _) => {
+                    Err(ModelError::Invalid("not now".into()))
+                }
                 ("sends nothing", _) | (_, true) => Ok(say("Done.")),
                 _ => {
                     let to = json!({"sense": "teams", "conversation_id": "conv-nora",
@@ -3567,6 +3599,9 @@ fn a_wake_that_restarts_cut_off_goes_to_the_agent_and_to_the_board_only_if_that_
                 cut_off_wake(&mut w, &tasks[0].id);
                 assert_eq!(w.status(&tasks[0].id), "active", "it is told until heard");
             }
+        }
+        if ends == "fails, then a busy chat loses it" {
+            lose_in_a_busy_chat(&mut w, &tasks[0]);
         }
         w.run_on();
         w.run_on();

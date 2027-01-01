@@ -375,7 +375,7 @@ fn is_own(id: &str, job: &HandOff, task: &ScheduledTask) -> bool {
             || task.created_by_session.as_deref().and_then(job_in) == Some(id))
 }
 
-/// The session that what tells of cut-off `task` comes from. A reminder a job set for a chat isn't
+/// The session that what tells of lost `task` comes from. A reminder a job set for a chat isn't
 /// the job's to go on by, so it comes from where the first job did, and outlives a cancelled one.
 pub(crate) fn notice_from(arc: &ArcStore, task: &ScheduledTask) -> Option<String> {
     let mut from = task.created_by_session.clone()?;
@@ -548,11 +548,12 @@ fn waits(arc: &ArcStore, id: &str, job: &HandOff) -> ouro_arc::Result<bool> {
 }
 
 /// Whether task `id` is a handed-off job, the wake that tells of one, or what tells of a wake that
-/// was cut off.
+/// was lost.
 ///
 /// The id says so, because another machine has the wake without the record of its job.
 pub(crate) fn is_of_one(id: &str) -> bool {
-    let id = id.strip_prefix(super::scheduler::CUT_OFF).unwrap_or(id);
+    let id = id.strip_prefix(super::scheduler::LOST).unwrap_or(id);
+    let id = id.strip_prefix(super::scheduler::REFUSED).unwrap_or(id);
     id.strip_prefix("wake-").unwrap_or(id).starts_with(PREFIX)
 }
 
@@ -1902,19 +1903,33 @@ fn wake(
     Ok(())
 }
 
-/// Reminder `wake_id`, or what tells that it was cut off, won't run again and told nobody, which the
+/// Whether `id` is the reminder of a handed-off job, or what tells of a lost one, whose job is known
+/// here. If nobody hears it, [`wake_lost`] leaves it to the board. Another machine that took it over
+/// has no board for it.
+pub(crate) fn goes_on_board(arc: &ArcStore, id: &str) -> bool {
+    job_of_wake(id).is_some_and(|(_, job)| {
+        let task = arc.get_scheduled_task(job).ok().flatten();
+        let here = |t: ScheduledTask| !arc.elsewhere()(t.machine_id.as_deref());
+        of(arc, job).is_some() && task.is_some_and(|t| here(t.body))
+    })
+}
+
+/// The reminder `id` is or tells of, and the job it is about.
+fn job_of_wake(id: &str) -> Option<(&str, &str)> {
+    // What tells of a lost reminder has its id, and when that was.
+    let wake = id
+        .strip_prefix(super::scheduler::LOST)
+        .and_then(|rest| rest.rsplit_once('-'))
+        .map_or(id, |(wake, _)| wake);
+    let (job, _) = wake.strip_prefix("wake-")?.rsplit_once('-')?;
+    Some((wake, job))
+}
+
+/// Reminder `wake_id`, or what tells that it was lost, won't run again and told nobody, which the
 /// board then shows. Kept before it is settled, so a restart between the two loses nothing. A
 /// reminder of anything but a handed-off job is left as it is.
 pub(crate) fn wake_lost(arc: &ArcStore, wake_id: &str, now_ms: u64) -> Result<(), String> {
-    // What tells of a reminder that was cut off has its id, and when that was.
-    let wake_id = wake_id
-        .strip_prefix(super::scheduler::CUT_OFF)
-        .and_then(|rest| rest.rsplit_once('-'))
-        .map_or(wake_id, |(wake, _)| wake);
-    let Some((id, _)) = wake_id
-        .strip_prefix("wake-")
-        .and_then(|rest| rest.rsplit_once('-'))
-    else {
+    let Some((wake_id, id)) = job_of_wake(wake_id) else {
         return Ok(());
     };
     let job = arc.get_record(KIND_HAND_OFFS, id);
@@ -2499,6 +2514,7 @@ mod tests {
             "handoff-1",
             "wake-handoff-1-1",
             "cut-off-wake-handoff-1-1-5",
+            "cut-off-refused-wake-handoff-1-1-5",
         ] {
             assert!(is_of_one(id), "{id}");
         }
