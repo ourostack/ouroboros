@@ -1725,7 +1725,8 @@ fn real_host_shell_leaves_an_editors_repositories_alone_below_family() {
             run(trust, command);
             assert_eq!(all_files(&work), before, "{trust:?}: {command}");
             assert!(!work.join("src/.git").exists(), "{command}");
-            assert!(!dir.path().join("bundle/state/tmp/same").exists());
+            let spare = all_files(&dir.path().join("bundle/state/tmp"));
+            assert!(!spare.keys().any(|p| p.ends_with("same")), "{command}");
         }
         let said = run(trust, "echo x > src/main.rs");
         assert!(
