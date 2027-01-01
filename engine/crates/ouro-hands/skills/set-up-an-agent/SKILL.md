@@ -153,3 +153,8 @@ If you make it in a job, the job is done when `hatch` says the agent is made
 and the answers file is gone. Say that in `done_when`, not that the agent has
 answered them. In the job, end there, whatever it was told to wait for: they
 hear nothing until it ends. The chat then tells them and stays with them.
+
+A job can't send them anything, so when `hatch` needs them, such as to type a
+code, end the job there too. Start no `data.watch` in it. Say what is needed,
+which command to run again and where the answers file is: it stays until the
+agent is made. The chat runs that command and makes the `shell` call itself.
