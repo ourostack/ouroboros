@@ -496,6 +496,8 @@ struct Conv {
     turn: Turn,
     queue: VecDeque<Job>,
     left_out: Vec<LeftOut>,
+    /// The first message whose turn got no second look yet, so that the next look starts there.
+    unlooked: Option<String>,
 }
 
 /// Hand-offs judged separately, still running until their shared wake has been recorded.
@@ -969,6 +971,7 @@ impl Conv {
             turn: Turn::new(job, ck, now_ms),
             queue: VecDeque::new(),
             left_out: Vec::new(),
+            unlooked: None,
         }
     }
 
@@ -1752,7 +1755,7 @@ pub fn is_look(key: &str) -> bool {
     key.ends_with(LOOKS)
 }
 
-/// Where a second look's relay mark keeps the key of the message it follows.
+/// Where a second look's relay mark keeps the key of the message it starts at.
 const LOOK: &str = "look";
 
 fn inbound_key(sense_id: &str, p: &InboundParams) -> String {
@@ -5152,16 +5155,27 @@ impl Host {
         if identity::is_group(&job.params.transport, &job.params.transport_meta) {
             return;
         }
-        let due = self.on_conv(ck, |conv| {
+        let waits = lock(&self.inner.approvals).contains_key(ck);
+        let since = self.on_conv(ck, |conv| {
             let mut read = std::iter::once(&conv.turn.opening).chain(&conv.turn.absorbed);
+            if !read.any(Job::is_their_words) {
+                return None;
+            }
+            let since = conv.unlooked.take().unwrap_or(ctx.origin.key.clone());
             // A newer message gets its own look, which covers these words too.
-            read.any(Job::is_their_words)
-                && !(conv.queue.iter()).any(|j| j.is_look() || j.is_their_words())
+            if waits || (conv.queue.iter()).any(|j| j.is_look() || j.is_their_words()) {
+                conv.unlooked = Some(since);
+                return None;
+            }
+            Some(since)
         });
-        if due != Some(true) || lock(&self.inner.approvals).contains_key(ck) {
+        let Some(since) = since.flatten() else {
             return;
-        }
-        let Some(text) = self.second_look(ctx, &ctx.origin.key) else {
+        };
+        // The chat may no longer hold the first of them.
+        let mut starts = [since, ctx.origin.key.clone()].into_iter();
+        let look = starts.find_map(|after| Some((self.second_look(ctx, &after)?, after)));
+        let Some((text, after)) = look else {
             return;
         };
         let mut params = relay::asked(&job.params);
@@ -5170,7 +5184,7 @@ impl Host {
         params.transport_meta[relay::RELAY_META] = json!({
             "from": ctx.session_id,
             "trust": ctx.sender.effective.as_str(),
-            LOOK: ctx.origin.key,
+            LOOK: after,
         });
         params.content_blocks = vec![ContentBlock::Text { text }];
         match self.journal_own(&job.sense_id, params) {

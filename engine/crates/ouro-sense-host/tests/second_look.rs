@@ -248,3 +248,37 @@ fn what_is_owed_stays_owed_after_a_look_that_writes_nothing() {
         client.shutdown();
     }
 }
+
+/// A message that comes too late for a turn is answered after it, and one look then covers both.
+#[test]
+fn a_look_put_off_for_a_newer_message_covers_both() {
+    let gate = Arc::<Gate>::default();
+    let log = Log::default();
+    let (kept, at) = (log.clone(), gate.clone());
+    let run = FnRunner::new(move |req: &TurnRequest, _| {
+        kept.lock().unwrap().push(req.text.clone());
+        if req.text == "bread? milk?" {
+            at.pass();
+        }
+        match req.text.starts_with(LOOK) {
+            true => TurnReply::Rested,
+            false => TurnReply::Text("yes".into()),
+        }
+    });
+    *run.look.lock().unwrap() = Some(|after| Some(format!("{LOOK}{after}")));
+    let rig = rig_with(run, |_| {});
+    let (client, _) = open(&rig);
+    client.send_inbound(&dm("k1", "bread? milk?")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&dm("k2", "thanks")).unwrap();
+    came(&rig, "k2");
+    gate.release();
+    idle(&rig);
+    client.send_inbound(&dm("k3", "bye")).unwrap();
+    idle(&rig);
+    let log = log.lock().unwrap();
+    let looks: Vec<_> = log.iter().filter(|l| l.starts_with(LOOK)).collect();
+    let after = |key: &str| format!("{LOOK}chat:chat-dm:{key}");
+    assert_eq!(looks, [&after("k1"), &after("k3")], "{log:?}");
+    client.shutdown();
+}

@@ -34,9 +34,9 @@ mod peers;
 mod personal_continuity;
 mod proactive_send;
 mod process_leases;
-mod reading_the_room;
 #[path = "common/quiet_looks.rs"]
 mod quiet_looks;
+mod reading_the_room;
 mod restart_resumes_turns;
 mod scheduled_turns_side_by_side;
 mod scheduler;
