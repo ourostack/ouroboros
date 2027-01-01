@@ -32,6 +32,19 @@ pub(super) fn command(bundle: &Path) -> String {
     format!("ouro-v2 senses --bring --agent {}", agent_word(bundle))
 }
 
+/// The channels that aren't set up on this computer, each with the command that brings it here,
+/// where one can.
+pub(crate) fn not_set_up(bundle: &Path, senses: &[String]) -> Vec<(String, Option<String>)> {
+    let jobs = launchd::defined_senses(&launchd::system, &launchd::agents_dir(), bundle);
+    let absent = senses
+        .iter()
+        .filter(|id| jobs.iter().all(|(s, _)| s != *id));
+    let moves = |id: &str| cfg!(target_os = "macos") && CHANNELS.iter().any(|c| c.id == id);
+    absent
+        .map(|id| (id.clone(), moves(id).then(|| command(bundle))))
+        .collect()
+}
+
 /// Keeps the vault's copy of each channel this computer has, for as long as `daemon` lives.
 pub(crate) fn keep(daemon: &Arc<Daemon>) {
     if !cfg!(target_os = "macos") {
@@ -444,12 +457,27 @@ impl Connect<'_> {
         let channel = self.channel;
         match self.elsewhere() {
             Err(stop) => return Brought::stopped(channel, stop),
-            Ok(Some(machine)) => {
-                let text = format!(
-                    "it stays on {machine}, which has it now. Once `{}` no longer runs there, run `{}` again.",
-                    self.agent,
-                    command(self.bundle)
-                );
+            Ok(Some(holder)) => {
+                let silent = holder.silent();
+                let Holder { machine, seen_s } = holder;
+                let ago = minutes(seen_s);
+                let (agent, again) = (self.agent, command(self.bundle));
+                let text = if silent {
+                    format!(
+                        "{machine} had it and may still: it was last heard from {ago} ago and never said it stopped. If `{agent}` no longer runs there, run `{again}` again in {}.",
+                        minutes_left(seen_s)
+                    )
+                } else {
+                    // Within a minute is what a machine that runs always is.
+                    let heard = if seen_s > 60 {
+                        format!(" (last heard from {ago} ago)")
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "it stays on {machine}, which has it now{heard}. Once `{agent}` no longer runs there, run `{again}` again."
+                    )
+                };
                 return Brought::new(channel, "elsewhere", text);
             }
             Ok(None) => {}

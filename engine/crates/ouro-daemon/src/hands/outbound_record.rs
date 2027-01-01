@@ -520,9 +520,14 @@ impl TakenSends {
 
 /// Where the name of the session a harness line came from is in `text`, when it is one of those.
 fn session_named(text: &str) -> Option<std::ops::Range<usize>> {
-    if let Some(rest) = text.strip_prefix(relay::HEAD) {
-        let start = relay::HEAD.len();
-        return Some(start..start + rest.find(", for this chat")?);
+    // What was brought to a chat can have a heading of its own above it.
+    let brought = || {
+        text.find(relay::BROUGHT)
+            .filter(|_| relay::is_brought(text))
+    };
+    let head = text.starts_with(relay::HEAD).then_some(relay::HEAD.len());
+    if let Some(start) = head.or_else(|| Some(brought()? + relay::BROUGHT.len())) {
+        return Some(start..start + text[start..].find(", for this chat")?);
     }
     let header = &text[..text.find(']')?];
     let start = if header.starts_with(SENT_PREFIX) {
@@ -636,7 +641,7 @@ impl PendingRecord {
     }
 }
 
-fn pending_dir(bundle_root: &Path, session: &str) -> PathBuf {
+pub(crate) fn pending_dir(bundle_root: &Path, session: &str) -> PathBuf {
     bundle_root
         .join("state")
         .join("outbound-records")
@@ -729,6 +734,16 @@ pub(crate) fn has_pending_records(bundle_root: &Path, session: &str) -> Result<b
         }
     }
     Ok(false)
+}
+
+/// The trust of each note that waits to join `session`, as [`note_trust`] gives it.
+pub(crate) fn waiting_trusts(
+    bundle_root: &Path,
+    session: &str,
+) -> Result<Vec<Option<Trust>>, String> {
+    let pending = load_pending(bundle_root, session)?;
+    let ids = pending.iter().map(|(_, record)| &record.delivery_id);
+    Ok(ids.filter_map(|id| note_trust(id)).collect())
 }
 
 /// The records waiting for `session`, oldest first. A file that can't be read is set aside as

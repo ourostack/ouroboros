@@ -38,6 +38,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(20);
+/// How long a parked turn waits to be let go: longer than the test's own waits, each up to
+/// `WAIT`, add up to. It only ends a test that failed before letting its turn go.
+const PARKED: Duration = Duration::from_secs(300);
 /// 2026-12-10T09:00:00Z.
 const NOW: u64 = 1_796_893_200_000;
 const SAM_PHONE: &str = "+15550100001";
@@ -113,7 +116,7 @@ impl Gate {
         self.cv.notify_all();
         let (_state, wait) = self
             .cv
-            .wait_timeout_while(state, WAIT, |s| s.1 < me)
+            .wait_timeout_while(state, PARKED, |s| s.1 < me)
             .unwrap();
         assert!(!wait.timed_out(), "arrival {me} was never let go");
     }
@@ -550,7 +553,10 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
     assert!(seconds.parse::<u64>().is_ok(), "{text:?}");
     assert_eq!(
         rest,
-        "you have not written to them yet this turn.]\njust compare prices, don't book"
+        format!(
+            "you have not written to them yet this turn.{}]\njust compare prices, don't book",
+            ouro_core::waiting::SIZE
+        )
     );
     assert_eq!(w.model.call_count(), 2);
     assert_eq!(w.tools.ran(), vec!["lookup".to_string()]);
@@ -740,6 +746,7 @@ fn a_barge_in_stops_a_sense_turn_and_the_next_message_starts_fresh() {
         .send_barge_in(&BargeIn {
             transport: "imessage".into(),
             call_id: SAM_CHAT.into(),
+            message: None,
         })
         .unwrap();
     wait_for("the barge-in", || {

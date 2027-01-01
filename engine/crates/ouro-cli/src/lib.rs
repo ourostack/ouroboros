@@ -49,6 +49,7 @@ mod start_fix;
 mod startup;
 mod sync;
 mod time_turns;
+mod tryout;
 mod undo;
 pub mod updater;
 #[cfg(unix)]
@@ -67,7 +68,8 @@ use ouro_daemon::credentials::{
 };
 use ouro_daemon::heart::launchd;
 use ouro_daemon::nerves::surface_usage::{
-    Surface, dropped_usage, ledger_since, usage_from_counters, usage_report,
+    Surface, dropped_usage, ledger_since, step_times, step_times_since, usage_from_counters,
+    usage_report,
 };
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
@@ -564,6 +566,12 @@ const COMMANDS: &[Command] = &[
         flags: &[
             BUNDLE,
             AGENT,
+            #[cfg(windows)]
+            Flag::enum_opt(
+                "windows-shell",
+                &["install", "uninstall"],
+                "With --bundle only: add or remove this copy's AppContainer profile and folder access entry for foreground commands",
+            ),
             Flag::bool_opt(
                 "probe",
                 "Also call each model in each lane's chain (its own and each providerFallback) once, live, with a one-line request",
@@ -571,6 +579,10 @@ const COMMANDS: &[Command] = &[
             Flag::str_opt(
                 "sense",
                 "Also have this one sense, such as imessage, try the service it stands for, and call no model",
+            ),
+            Flag::bool_opt(
+                "moved",
+                "After a move to this machine: try each thing the agent could do before (senses, models, tool servers, Mac-only readers, sign-ins), and list what works here, what doesn't and how to bring it, and what couldn't be tried. Calls the models and starts the tool servers",
             ),
             Flag::bool_opt(
                 "all",
@@ -715,7 +727,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "ax usage",
         aliases: &[],
-        summary: "Show how this agent used each of its surfaces (tools, MCP tools, CLI commands, skills, prompt sections): calls, errors, retries, abandonments and time to success, least-used first",
+        summary: "Show how this agent used each of its surfaces (tools, MCP tools, CLI commands, skills, prompt sections): calls, errors, retries, abandonments and time to success, least-used first; and how long its steps take",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -992,7 +1004,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "memory search",
         aliases: &[],
-        summary: "Search what the agent remembers as its recall_memory tool does: every word newest first, then warnings and close matches, cited, secrets redacted",
+        summary: "Search what the agent remembers by its words, as its recall_memory tool does before a model reads the closest: every word newest first, then warnings and close matches, cited, secrets redacted",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -1325,7 +1337,7 @@ const COMMANDS: &[Command] = &[
             BUNDLE,
             Flag::bool_opt(
                 "at-lull",
-                "Set by the launchd job a daemon starts while autoUpdate is on: look for a newer release every minute, install it at a lull in every agent this install starts (at once when it is urgent, and after 24 hours anyway), restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
+                "Set by the launchd job a daemon starts while autoUpdate is on: look for a newer release every minute, install it at a lull in every agent this install starts (at once when it is urgent, and after 3 minutes anyway, though never during a phone call), restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
             ),
         ],
         refusals: &["unsupported_target", "rate_limited", "checksum_mismatch", "update_failed"],
@@ -1346,11 +1358,17 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "help",
         aliases: &[],
-        summary: "Print machine-readable command catalog (--json) or human help",
+        summary: "List every command, or show what one command does and takes (--json for the machine-readable catalog)",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
-        args: &[],
+        args: &[Arg {
+            name: "command",
+            description: "The command to show; leave it out to list them all",
+            required: false,
+            rest: true,
+            listed_by: None,
+        }],
         flags: &[],
         refusals: &[],
         example: "ouro-v2 help --json",
@@ -1415,6 +1433,89 @@ fn args_usage(c: &Command) -> String {
         .join(" ")
 }
 
+fn flag_usage(f: &Flag) -> String {
+    if !f.takes_value {
+        format!("--{}", f.name)
+    } else if !f.values.is_empty() {
+        format!("--{} {}", f.name, f.values.join("|"))
+    } else if f.range.is_some() {
+        format!("--{} <N>", f.name)
+    } else {
+        format!("--{} <{}>", f.name, f.placeholder.unwrap_or(f.name))
+    }
+}
+
+/// `backup list` for `backup`: the commands that begin with `name` and another word.
+fn commands_under(name: &str) -> Vec<&'static Command> {
+    let start = format!("{name} ");
+    COMMANDS
+        .iter()
+        .filter(|c| c.name.starts_with(&start))
+        .collect()
+}
+
+fn command_list<'a>(commands: impl IntoIterator<Item = &'a Command>) -> String {
+    commands
+        .into_iter()
+        .map(|c| format!("{:<18}{}", c.name, c.summary))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What one command does and takes, as `up --help` shows it.
+fn command_help(c: &Command) -> String {
+    let mut takes: Vec<(String, &str)> = c
+        .args
+        .iter()
+        .map(|a| (format!("<{}>", a.name), a.description))
+        .collect();
+    takes.extend(c.flags.iter().map(|f| (flag_usage(f), f.description)));
+    if !c.protocol {
+        takes.push(("--json".into(), "Print one line of JSON instead of text"));
+    }
+    let mut text = format!("{}\n\nUsage: {}\n", c.summary, command_usage(c));
+    for (what, does) in takes {
+        text.push_str(&format!("\n  {what}\n      {does}"));
+    }
+    text.push_str(&format!("\n\nExample: {}", c.example));
+    let under = commands_under(c.name);
+    if !under.is_empty() {
+        text.push_str(&format!("\n\nSee also:\n{}", command_list(under)));
+    }
+    text
+}
+
+fn help(topic: Option<&str>) -> std::result::Result<ExecResult, Usage> {
+    let Some(topic) = topic else {
+        return Ok(ExecResult::Help {
+            text: format!(
+                "{}\n\nFor what one takes: {TOOL_NAME} <command> --help",
+                command_list(COMMANDS)
+            ),
+            json: help_json(),
+        });
+    };
+    let words: Vec<&str> = topic.split_whitespace().collect();
+    // `no_roster` answers v1's commands, so they aren't unknown, but the catalog has no page for them.
+    if matches!(words.first(), Some(&("move" | "presence"))) && lookup(&words).is_none() {
+        return help(None);
+    }
+    if let Some((command, _)) = lookup(&words) {
+        return Ok(ExecResult::Help {
+            text: command_help(command),
+            json: command_manifest(command),
+        });
+    }
+    let under = commands_under(words.first().unwrap_or(&""));
+    if under.is_empty() {
+        return Err(unknown_command(&words));
+    }
+    Ok(ExecResult::Help {
+        json: json!({"commands": under.iter().map(|c| command_manifest(c)).collect::<Vec<_>>()}),
+        text: command_list(under),
+    })
+}
+
 fn command_usage(c: &Command) -> String {
     let mut parts = vec![TOOL_NAME.to_string()];
     parts.extend(c.name.split_whitespace().map(str::to_string));
@@ -1422,15 +1523,7 @@ fn command_usage(c: &Command) -> String {
         parts.push(args_usage(c));
     }
     for f in c.flags {
-        let token = if !f.takes_value {
-            format!("--{}", f.name)
-        } else if !f.values.is_empty() {
-            format!("--{} {}", f.name, f.values.join("|"))
-        } else if f.range.is_some() {
-            format!("--{} <N>", f.name)
-        } else {
-            format!("--{} <{}>", f.name, f.placeholder.unwrap_or(f.name))
-        };
+        let token = flag_usage(f);
         if f.required {
             parts.push(token);
         } else {
@@ -1563,6 +1656,28 @@ fn lookup(words: &[&str]) -> Option<(&'static Command, usize)> {
         .map(|c| (c, 1))
 }
 
+fn unknown_command(words: &[&str]) -> Usage {
+    let bad = words.join(" ");
+    // `memory coffee` reads as `memory search coffee`: the first word names the command.
+    let close = did_you_mean(&bad, &all_command_names()).or_else(|| {
+        words
+            .first()
+            .and_then(|first| did_you_mean(first, &all_command_names()))
+    });
+    let fix = match close {
+        Some(s) => {
+            format!("run `{TOOL_NAME} {s}` (or `{TOOL_NAME} help --json` to list all commands)")
+        }
+        None => format!("run `{TOOL_NAME} help --json` to list valid commands"),
+    };
+    Usage {
+        thing: bad.clone(),
+        problem: format!("unknown command `{bad}`"),
+        fix,
+        valid: COMMANDS.iter().map(|c| c.name.to_string()).collect(),
+    }
+}
+
 fn any_flag_takes_value(name: &str) -> bool {
     COMMANDS
         .iter()
@@ -1608,12 +1723,16 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> 
     }
 
     if help_flag {
-        return Ok(Parsed {
+        let topic = words.strip_prefix(&["help"]).unwrap_or(&words).join(" ");
+        return with_known_topic(Parsed {
             bundle: std::cell::OnceCell::new(),
             json,
             command: "help".into(),
             invoked_as: "help".into(),
-            args: BTreeMap::new(),
+            args: (!topic.is_empty())
+                .then(|| ("command".to_string(), topic))
+                .into_iter()
+                .collect(),
             flags: BTreeMap::new(),
         });
     }
@@ -1640,27 +1759,21 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> 
         });
     }
 
-    let valid_cmds: Vec<String> = COMMANDS.iter().map(|c| c.name.to_string()).collect();
     let Some((command, consumed)) = lookup(&words) else {
-        let bad = words.join(" ");
-        // `memory coffee` reads as `memory search coffee`: the first word names the command.
-        let close = did_you_mean(&bad, &all_command_names())
-            .or_else(|| did_you_mean(words[0], &all_command_names()));
-        let fix = match close {
-            Some(s) => {
-                format!("run `{TOOL_NAME} {s}` (or `{TOOL_NAME} help --json` to list all commands)")
-            }
-            None => format!("run `{TOOL_NAME} help --json` to list valid commands"),
-        };
-        let refused = Usage {
-            thing: bad.clone(),
-            problem: format!("unknown command `{bad}`"),
-            fix,
-            valid: valid_cmds,
-        };
-        return Err((refused, UNKNOWN_COMMAND));
+        return Err((unknown_command(&words), UNKNOWN_COMMAND));
     };
-    parse_command(command, consumed, &words, raw_flags, json).map_err(|u| (u, command.name))
+    parse_command(command, consumed, &words, raw_flags, json)
+        .map_err(|u| (u, command.name))
+        .and_then(with_known_topic)
+}
+
+/// Refuses `help` about a command there isn't, here where a refusal still finds the agent whose
+/// usage ledger counts it.
+fn with_known_topic(p: Parsed) -> std::result::Result<Parsed, (Usage, &'static str)> {
+    if p.command == "help" {
+        help(p.args.get("command").map(String::as_str)).map_err(|u| (u, "help"))?;
+    }
+    Ok(p)
 }
 
 /// The rest of [`parse`], once `command` is known to be the first `consumed` of `words`.
@@ -2140,7 +2253,7 @@ type Reach = (ouro_daemon::DaemonDescriptor, ControlClient);
 
 /// The daemon a bundle's `state/daemon.json` names.
 pub(crate) enum Reached {
-    Live(ouro_daemon::DaemonDescriptor, ControlClient),
+    Live(Box<ouro_daemon::DaemonDescriptor>, ControlClient),
     /// It runs and didn't answer in time, and why.
     Silent(ouro_daemon::DaemonDescriptor, String),
     /// None runs.
@@ -2159,7 +2272,7 @@ impl Reached {
         }
         let client = ControlClient::from_descriptor(&desc);
         match client.clone().with_read_timeout(wait).health() {
-            Ok(_) => Self::Live(desc, client),
+            Ok(_) => Self::Live(Box::new(desc), client),
             Err(_) if !still_runs(&desc) => Self::Gone,
             Err(why) => {
                 let pid = desc.pid;
@@ -2173,7 +2286,7 @@ impl Reached {
 
     fn live(self) -> Option<Reach> {
         match self {
-            Self::Live(desc, client) => Some((desc, client)),
+            Self::Live(desc, client) => Some((*desc, client)),
             _ => None,
         }
     }
@@ -2202,6 +2315,11 @@ pub(crate) fn live_client_for(root: &Path) -> Option<Reach> {
 /// (ourostack/ouroboros#3540), a guess: Slugger asked for an answer straight away, and a health
 /// check takes milliseconds.
 pub(crate) const SOON: Duration = Duration::from_secs(2);
+
+/// How long `status` gives a daemon that has just missed [`SOON`] to take the use, and then to say
+/// it counted it. A request it took stays with it, to be counted once it gets there. Copilot chose
+/// 100 ms on 2026-12-28 (ourostack/ouroboros#4710), a guess: the person has waited long enough.
+const LEFT_WITH_A_SILENT_DAEMON: Duration = Duration::from_millis(100);
 
 /// How long a daemon that runs and doesn't answer is waited for. Lane work-stays-on-its-mac chose a
 /// minute on 2026-12-24 (ourostack/ouroboros#3529), a guess: a Mac with load averages above 100 took
@@ -2335,17 +2453,52 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
     }))
 }
 
-/// The running daemon's `GET /v1/status`, or `None` when no daemon runs for this bundle. One that
-/// can't read its own database still says how it and its senses are.
-pub(crate) fn live_status_for(bundle_root: &Path) -> Option<Value> {
-    let (_, client) = live_client_for(bundle_root)?;
-    live_status(&client)
-        .or_else(|_| {
-            let mut health = client.health()?;
+/// What [`live_status_for`] learned of a bundle's daemon. Neither field is set when none runs.
+#[derive(Default)]
+pub(crate) struct LiveStatus {
+    /// Its `GET /v1/status`, or only how it and its senses are when it couldn't give that.
+    pub status: Option<Value>,
+    /// Why a daemon that runs didn't give its status, so what is missing from `status` proves
+    /// nothing.
+    pub silent: Option<String>,
+}
+
+/// The status of the daemon running for this bundle. One that can't read its own database, or is
+/// too slow to give all of it, still says how it and its senses are.
+pub(crate) fn live_status_for(bundle_root: &Path) -> LiveStatus {
+    let (desc, client) = match Reached::look(bundle_root, ControlClient::DEFAULT_READ_TIMEOUT) {
+        Reached::Live(desc, client) => (desc, client),
+        Reached::Silent(_, why) => {
+            return LiveStatus {
+                status: None,
+                silent: Some(why),
+            };
+        }
+        Reached::Gone => return LiveStatus::default(),
+    };
+    let why = match live_status(&client) {
+        Ok(status) => {
+            return LiveStatus {
+                status: Some(status),
+                silent: None,
+            };
+        }
+        Err(why) => why,
+    };
+    let status = client
+        .health()
+        .and_then(|mut health| {
             health["senses"] = client.senses()?;
-            Ok::<_, String>(health)
+            Ok(health)
         })
-        .ok()
+        .ok();
+    // A 503 is a daemon with too many callers. Any other error is its answer.
+    let answered = why.starts_with("HTTP ") && !why.starts_with("HTTP 503");
+    let silent = (!(answered && status.is_some()) && still_runs(&desc)).then(|| {
+        let pid = desc.pid;
+        format!("the daemon is running (pid {pid}) but didn't give its status: {why}")
+    });
+    LiveStatus { status, silent }
 }
 
 /// How often a turn whose stream broke is looked at again. Lane harness-small-fixes chose two
@@ -3399,6 +3552,55 @@ fn spawn_detached_daemon(
     }
 }
 
+/// How long `down` waits for the stopped daemon's process to be gone before it tells the agent's
+/// other machines. 20 s: worker 3590 2026-12-29, a daemon a signal ends is gone in about one, and
+/// `ouro stop` gives `down` 2 minutes in all; a guess.
+const ENDS_WITHIN: Duration = Duration::from_secs(20);
+
+/// Tells the agent's other machines that it stopped here. The daemon does so itself only when it
+/// is asked to stop: the signal launchd and systemd send ends it at once. Gives what to add to
+/// `down`'s answer, and the same as data: `told`, `not_yet`, `not_told`, or null when
+/// there is nothing to tell.
+fn tell_other_machines(
+    daemon: &Daemon,
+    ending: Option<&ouro_daemon::DaemonDescriptor>,
+) -> (String, Value) {
+    let root = daemon.bundle().root();
+    let end = Instant::now() + ENDS_WITHIN;
+    while let Some(desc) = ending.filter(|desc| !process_exited(desc)) {
+        if Instant::now() >= end {
+            return (
+                format!(
+                    " It is still finishing (pid {}), and leaves word for any other machine of its as it ends.",
+                    desc.pid
+                ),
+                json!("not_yet"),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Someone may start it again meanwhile, and then it hasn't stopped.
+    let gone = || {
+        !Startup::in_progress(root)
+            && read_descriptor(root).is_none_or(|desc| process_exited(&desc))
+    };
+    match ouro_daemon::heart::copies::say_stopped(daemon, &gone) {
+        Ok(true) => (
+            " Any other machine of its can see that it stopped.".into(),
+            json!("told"),
+        ),
+        Ok(false) => (String::new(), Value::Null),
+        Err(why) => (
+            format!(
+                " It couldn't leave word for another machine of its ({}), which would wait for it as if it had gone quiet. Run `{TOOL_NAME} down {}` again to leave it.",
+                daemon.redactor().redact(&why),
+                shortest_name(root)
+            ),
+            json!("not_told"),
+        ),
+    }
+}
+
 /// `sentence` after a line that ends without a full stop.
 fn after(sentence: &str) -> String {
     let stop = if sentence.is_empty() { "" } else { "." };
@@ -3459,12 +3661,14 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         String::new()
     };
     let Some(desc) = read_descriptor(root) else {
+        let (heard, other_machines) = tell_other_machines(daemon, None);
+        let stays = stays + &heard;
         let mut out = OutcomeBuilder::done(
             "down",
             format!("Daemon for `{agent}` is not running.{stays}"),
         );
         out.data = Some(
-            json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "systemd_unit": systemd_unit}),
+            json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "systemd_unit": systemd_unit, "other_machines": other_machines}),
         );
         out.next = vec![next_step(
             format!("{TOOL_NAME} up --bundle {} --json", root.display()),
@@ -3544,6 +3748,10 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     }
     #[cfg(not(windows))]
     ouro_daemon::remove_descriptor(root, desc.pid);
+    // One that was gone before may have left its process id to another program.
+    let ending = (shut_ok || by_service).then_some(&desc);
+    let (heard, other_machines) = tell_other_machines(daemon, ending);
+    let stays = stays + &heard;
     let mut out = OutcomeBuilder::done(
         "down",
         if was_running {
@@ -3574,6 +3782,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         "was_running": was_running,
         "launch_agent": launch_agent,
         "systemd_unit": systemd_unit,
+        "other_machines": other_machines,
     }));
     out.next = vec![next_step(
         format!("{TOOL_NAME} up --bundle {} --json", root.display()),
@@ -3879,21 +4088,26 @@ fn run_auth(
                 );
             }
         }
-        let deleted = creds.delete(provider);
-        // The keychain's own refusal isn't in that answer.
-        let kept = || creds.status(provider, false).configured;
-        let why = deleted.map_or_else(
-            |e| Some(e.to_string()),
-            |()| kept().then(|| "the keychain didn't remove it".into()),
-        );
-        if provider == SECOND_COPILOT
-            && let Some(e) = why
-        {
+        let refused = creds.delete(provider).err();
+        if provider == SECOND_COPILOT {
+            let kept = creds.status(provider, false).configured;
+            let why = refused
+                .map(|e| e.to_string())
+                .or_else(|| kept.then(|| "the keychain didn't remove it".into()));
+            if let Some(e) = why {
+                return auth_refused(
+                    format!("the second Copilot sign-in is still stored: {e}"),
+                    format!(
+                        "fix what that says (a locked vault opens with `ouro vault unlock --agent {agent}`), then run this again"
+                    ),
+                    "agent-runnable",
+                );
+            }
+        } else if let Some(e) = refused {
             return auth_refused(
-                format!("the second Copilot sign-in is still stored: {e}"),
-                format!(
-                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {agent}`), then run this again"
-                ),
+                format!("the credential for `{provider}` wasn't removed: {e}"),
+                "fix what that says (a locked keychain has to be unlocked), then run this again"
+                    .into(),
                 "agent-runnable",
             );
         }
@@ -4192,7 +4406,13 @@ fn restart_in(
     out: &mut OutcomeBuilder,
     text: &mut String,
 ) {
-    let engine = dir.join(format!("{TOOL_NAME}{}", std::env::consts::EXE_SUFFIX));
+    let engine = match updater::current_main_binary() {
+        Ok(main) => dir.join(main),
+        Err(why) => {
+            text.push_str(&format!(". Agents were not restarted: {why}"));
+            return;
+        }
+    };
     let build = ouro_daemon::installation::Record::read(&engine).map(|r| r.commit);
     let Some(commit) = build.filter(|c| !c.is_empty()) else {
         return;
@@ -4486,7 +4706,8 @@ fn agent_folders(agent_home: Option<&Path>, user_home: Option<&Path>) -> Vec<Pat
 }
 
 /// The agent a command with neither `--bundle` nor `--agent` is about: the one whose folder it
-/// runs in, at any depth, or else the only one on ouro-v2 that is turned on. An agent on v1 is never picked, so
+/// runs in, at any depth, or else the only one on ouro-v2 that is turned on, leaving out those
+/// with no real model when there is one that has. An agent on v1 is never picked, so
 /// `up` typed anywhere can't start one on ouro-v2.
 fn only_agent(
     here: &Path,
@@ -4515,7 +4736,17 @@ fn only_agent(
             agents.entry(name).or_insert(found);
         }
     }
-    let on: Vec<_> = agents.iter().filter(|(_, (_, on))| *on).collect();
+    let mut on: Vec<_> = agents.iter().filter(|(_, (_, on))| *on).collect();
+    // One made to try ouro-v2 gives way to a real one.
+    if on.len() > 1 {
+        let real = |bundle: &Path| {
+            !ouro_update::object(&bundle.join("agent.json"))
+                .is_some_and(|a| tryout::has_no_model(&a))
+        };
+        if on.iter().any(|(_, (bundle, _))| real(bundle)) {
+            on.retain(|(_, (bundle, _))| real(bundle));
+        }
+    }
     if let [(_, (bundle, _))] = on.as_slice() {
         return Ok(bundle.clone());
     }
@@ -4544,7 +4775,9 @@ fn only_agent(
         .map(|name| format!("`--agent {}`", memory_cli::shell_word(name)))
         .collect();
     let fix = if choices.is_empty() {
-        "make an agent with `ouro hatch`, copy one here with `ouro clone`, or add `--bundle <path/to/agent.ouro>`; for an agent on v1, use `ouro`".into()
+        format!(
+            "make an agent with `npx ouro.bot@latest hatch`, copy one here with `npx ouro.bot@latest clone <remote>`, or add `--bundle <path/to/agent.ouro>`; to try {TOOL_NAME} with no account or key, run `{TOOL_NAME} up --synthetic`; for an agent on v1, use `ouro`"
+        )
     } else {
         format!("run it again with {}", choices.join(" or "))
     };
@@ -4798,15 +5031,7 @@ fn execute(
     stdout: Stdout,
 ) -> std::result::Result<ExecResult, Usage> {
     if p.command == "help" {
-        let text = COMMANDS
-            .iter()
-            .map(|c| format!("{:<18}{}", c.name, c.summary))
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Ok(ExecResult::Help {
-            text,
-            json: help_json(),
-        });
+        return help(p.args.get("command").map(String::as_str));
     }
 
     if p.command == "version" {
@@ -5031,7 +5256,17 @@ fn execute(
                     how: "verified archive SHA-256 against SHA256SUMS.txt and atomically swapped binaries".into(),
                 };
                 out.data = Some(ins.to_json());
-                let binary = ins.install_dir.join(target.main_binary_name());
+                let binary = match updater::current_main_binary() {
+                    Ok(name) => ins.install_dir.join(name),
+                    Err(problem) => {
+                        return Ok(refused(Box::new(failure(
+                            "update",
+                            "update_failed",
+                            problem,
+                            "check the running native executable".into(),
+                        ))));
+                    }
+                };
                 let invoke = if cfg!(windows) { "& " } else { "" };
                 out.next = vec![next_step(
                     format!(
@@ -5047,7 +5282,7 @@ fn execute(
                 }
             }
             Ok(updater::UpdateResult::InstalledUnpacked(ins)) => {
-                let binary = ins.install_dir.join(target.main_binary_name());
+                let binary = ins.install_dir.join(&ins.main);
                 let again = runnable_command(&update_command(p, None), &binary);
                 let mut text = format!(
                     "installed ouro-v2 {} in {} ({} programs), the release unpacked in {}. A newer one couldn't be looked for or downloaded: {}. To check later, run `{again}`",
@@ -5146,6 +5381,21 @@ fn execute(
             valid: vec!["--sense".into(), "--agent".into(), "--bundle".into()],
         });
     }
+    #[cfg(windows)]
+    if p.command == "doctor"
+        && has(p, "windows-shell")
+        && (!has(p, "bundle")
+            || p.flags
+                .keys()
+                .any(|k| !matches!(k.as_str(), "bundle" | "windows-shell")))
+    {
+        return Err(Usage {
+            thing: "--windows-shell".into(),
+            problem: "install or uninstall only for one explicit bundle".into(),
+            fix: "run `ouro-v2 doctor --bundle <path> --windows-shell install` or replace install with uninstall".into(),
+            valid: vec!["--bundle".into(), "--windows-shell".into()],
+        });
+    }
     if p.command == "doctor"
         && flag(p, "sense").is_some()
         && let Some(other) = ["all", "fix", "tell"].into_iter().find(|o| has(p, o))
@@ -5155,6 +5405,19 @@ fn execute(
             problem: format!("`--sense` can't be combined with `--{other}`"),
             fix: format!("leave out `--{other}`"),
             valid: vec!["--sense".into(), "--agent".into(), "--bundle".into()],
+        });
+    }
+    if p.command == "doctor"
+        && has(p, "moved")
+        && let Some(other) = ["all", "fix", "tell", "sense"]
+            .into_iter()
+            .find(|o| has(p, o) || flag(p, o).is_some())
+    {
+        return Err(Usage {
+            thing: "--moved".into(),
+            problem: format!("`--moved` can't be combined with `--{other}`"),
+            fix: format!("leave out `--{other}`"),
+            valid: vec!["--moved".into(), "--agent".into(), "--bundle".into()],
         });
     }
     if p.command == "doctor" && has(p, "dry-run") && !has(p, "fix") {
@@ -5170,6 +5433,8 @@ fn execute(
 
     if p.command == "doctor"
         && !has(p, "dry-run")
+        // Always about this machine.
+        && !has(p, "moved")
         && (flag(p, "bundle").is_none() || flag(p, "tell").is_some())
         && let Some(result) = doctor_for_fleet(p)
     {
@@ -5198,12 +5463,18 @@ fn execute(
     let bundle_dir = match resolve_bundle_dir(p) {
         Ok(dir) => dir,
         Err(Ok(o)) => {
-            let text = o
+            let nobody = o
                 .error
                 .as_ref()
-                .map(|s| error_line(TOOL_NAME, s))
-                .unwrap_or_default();
-            return Ok(ExecResult::Outcome { outcome: o, text });
+                .is_some_and(|e| e.code == "agent_not_found");
+            let named = flag(p, "agent").is_some() || flag(p, "bundle").is_some();
+            let folder = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
+                .pop()
+                .filter(|_| p.command == "up" && has(p, "synthetic") && nobody && !named);
+            return match folder {
+                Some(folder) => up_with_a_tryout(p, stdin, stdout, &folder),
+                None => Ok(refused(o)),
+            };
         }
         Err(Err(usage)) => return Err(usage),
     };
@@ -5251,6 +5522,76 @@ fn execute(
     execute_for_bundle(p, stdin, stdout, daemon, &doctor_report::report)
 }
 
+/// `up --synthetic` where there is no agent: makes one to try and starts it.
+fn up_with_a_tryout(
+    p: &Parsed,
+    stdin: &mut dyn Read,
+    stdout: Stdout,
+    folder: &Path,
+) -> std::result::Result<ExecResult, Usage> {
+    if has(p, "check") {
+        let text = format!(
+            "No agent here runs on {TOOL_NAME} yet. `{TOOL_NAME} up --synthetic` would make one to try, `{}`, in {} and start it.",
+            tryout::NAME,
+            folder.display()
+        );
+        return Ok(ExecResult::Outcome {
+            outcome: Box::new(OutcomeBuilder::done("up", &text)),
+            text,
+        });
+    }
+    let opened = tryout::make(folder)
+        .map_err(|e| e.to_string())
+        .and_then(|root| {
+            let root = p.bundle.get_or_init(|| absolute(&root)).clone();
+            Daemon::open(&root)
+                .map(|daemon| (root, daemon))
+                .map_err(|e| e.to_string())
+        });
+    let (root, daemon) = match opened {
+        Ok(opened) => opened,
+        Err(why) => {
+            let place = folder.join(format!("{}.ouro", tryout::NAME));
+            return Ok(refused(Box::new(failure(
+                "up",
+                "bundle_unreadable",
+                format!(
+                    "couldn't make an agent to try in {}: {why}",
+                    place.display()
+                ),
+                format!(
+                    "make sure you can write to {} and that nothing else is at that path, then run `{TOOL_NAME} up --synthetic` again",
+                    folder.display()
+                ),
+            ))));
+        }
+    };
+    if has(p, "foreground") {
+        // Its answer comes only once it has stopped.
+        eprintln!("{}", tryout::about(&root));
+        return execute_for_bundle(p, stdin, stdout, daemon, &doctor_report::report);
+    }
+    let mut result = execute_for_bundle(p, stdin, stdout, daemon, &doctor_report::report)?;
+    if let ExecResult::Outcome { outcome, text } = &mut result {
+        tryout::explain(&root, outcome, text);
+    }
+    Ok(result)
+}
+
+/// The status of an agent whose daemon has stopped. The daemon says it has stopped just before it
+/// closes its database, which locks it, so a `status` straight after `down` waits for that.
+fn status_when_stopped(daemon: &Daemon) -> ouro_daemon::Result<Value> {
+    let give_up = Instant::now() + SOON;
+    loop {
+        match daemon.status() {
+            Err(DaemonError::Arc(e)) if e.is_busy() && Instant::now() < give_up => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+}
+
 fn execute_for_bundle(
     p: &Parsed,
     stdin: &mut dyn Read,
@@ -5295,25 +5636,30 @@ fn execute_for_bundle(
                         answer = Some(Err(DaemonError::ControlApi(why)))
                     }
                     Err(why) if still_runs(desc) => {
-                        reached = Reached::Silent(desc.clone(), why);
+                        reached = Reached::Silent(desc.as_ref().clone(), why);
                     }
                     Err(_) => reached = Reached::Gone,
                 }
             }
-            match answer.unwrap_or_else(|| daemon.status()) {
+            match answer.unwrap_or_else(|| match reached {
+                Reached::Gone => status_when_stopped(&daemon),
+                _ => daemon.status(),
+            }) {
                 Ok(mut data) => {
                     let lanes = [
                         chat::LaneView::of(&daemon, LaneName::Outward),
                         chat::LaneView::of(&daemon, LaneName::Inner),
                     ];
                     let live = matches!(reached, Reached::Live(..));
+                    // Starting it here too would run it twice.
+                    let on_v1 = matches!(reached, Reached::Gone) && ouro_update::runs_on_v1(root);
                     let healing =
                         imessage_health::self_healing_scorecard(&daemon, live.then_some(&data));
                     if let Some(obj) = data.as_object_mut() {
                         let running = match &reached {
                             Reached::Live(desc, _) => {
                                 obj.insert("daemon_addr".into(), json!(desc.addr));
-                                Some(desc)
+                                Some(desc.as_ref())
                             }
                             Reached::Silent(desc, why) => {
                                 obj.insert("ready".into(), json!(false));
@@ -5324,7 +5670,22 @@ fn execute_for_bundle(
                                 );
                                 Some(desc)
                             }
-                            Reached::Gone => None,
+                            Reached::Gone => {
+                                let status = if on_v1 { "on_v1" } else { "stopped" };
+                                obj.insert("status".into(), json!(status));
+                                if on_v1 {
+                                    obj.insert(
+                                        "message".into(),
+                                        json!(format!("Agent `{agent}` is not running on ouro-v2")),
+                                    );
+                                } else if obj["ready"] == json!(true) {
+                                    obj.insert(
+                                        "message".into(),
+                                        json!(format!("Agent `{agent}` is stopped")),
+                                    );
+                                }
+                                None
+                            }
                         };
                         obj.insert("daemon_running".into(), json!(running.is_some()));
                         if let Some(sock) = running.and_then(|desc| desc.sense_socket.as_ref()) {
@@ -5337,10 +5698,17 @@ fn execute_for_bundle(
                         );
                     }
                     let ready = data["ready"] == json!(true);
+                    let stopped = matches!(reached, Reached::Gone);
                     let headline = format!(
                         "agent {}: {}{}",
                         data["agent"].as_str().unwrap_or(&agent),
-                        if ready { "ready" } else { "not ready" },
+                        match (stopped, ready) {
+                            _ if on_v1 => "not running on ouro-v2",
+                            (true, true) => "stopped",
+                            (true, false) => "stopped, and can't start yet",
+                            (false, true) => "ready",
+                            (false, false) => "not ready",
+                        },
                         match &reached {
                             Reached::Live(desc, _) => format!(" (daemon up at {})", desc.addr),
                             Reached::Silent(desc, _) =>
@@ -5351,6 +5719,17 @@ fn execute_for_bundle(
                     let mut lines = vec![headline.clone()];
                     if let Some(line) = interruption_line(&data) {
                         lines.push(line);
+                    }
+                    if stopped {
+                        lines.push(if on_v1 {
+                            format!(
+                                "  it is an agent on v1; see it with: ouro status --agent {agent}"
+                            )
+                        } else if ready {
+                            format!("  start it: `{TOOL_NAME} up`")
+                        } else {
+                            format!("  see what is wrong: `{TOOL_NAME} doctor`")
+                        });
                     }
                     if live {
                         if let Some(files) = data["process_files"].as_object() {
@@ -5375,7 +5754,8 @@ fn execute_for_bundle(
                             }
                         }
                         let restarting = auto_update::restarting_now(user_home_dir().as_deref());
-                        let build = doctor_build::report(Some(&data), None, restarting.as_ref());
+                        let build =
+                            doctor_build::report(Some(&data), None, None, restarting.as_ref());
                         lines.push(format!(
                             "  build: {}",
                             build["says"].as_str().unwrap_or_default()
@@ -5450,7 +5830,11 @@ fn execute_for_bundle(
                             "see how to repair the stuck work the self-healing counters found",
                         ));
                     }
-                    if ready {
+                    if stopped && ready && !on_v1 {
+                        out.next
+                            .push(next_step(format!("{TOOL_NAME} up --json"), "start it"));
+                    }
+                    if ready && !on_v1 {
                         out.next.push(next_step(
                             format!("{TOOL_NAME} run-turn --message <text> --json"),
                             "run a turn",
@@ -5489,8 +5873,71 @@ fn execute_for_bundle(
         "cancel" => cancel_cli::run(p, &daemon),
         "flight" => flight_cli::run(p, &daemon, stdout),
         "peer-board" => peer_board_cli::run(&daemon, agent),
+        #[cfg(windows)]
+        "doctor" if has(p, "windows-shell") => {
+            let root = daemon.bundle().root();
+            let install = flag(p, "windows-shell") == Some("install");
+            let result = if install {
+                ouro_daemon::install_windows_shell(root)
+            } else {
+                ouro_daemon::uninstall_windows_shell(root)
+            };
+            match result {
+                Ok(status) => {
+                    let action = if install { "installed" } else { "removed" };
+                    let text = format!(
+                        "{agent}: {action} the Windows shell profile and bundle access entry"
+                    );
+                    let mut out = OutcomeBuilder::done("doctor", &text);
+                    out.data = Some(json!({"sandbox": {"windows": status}}));
+                    ExecResult::Outcome {
+                        outcome: Box::new(out),
+                        text,
+                    }
+                }
+                Err(e) => refused(Box::new(failure(
+                    "doctor",
+                    "fix_failed",
+                    format!("Windows shell: {e}"),
+                    "check `ouro-v2 doctor --bundle <path>` in the account that runs this copy"
+                        .into(),
+                ))),
+            }
+        }
         "doctor" if has(p, "fix") => {
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
+        }
+        "doctor" if has(p, "moved") => {
+            let scope = match flag(p, "bundle") {
+                Some(bundle) => format!(" --bundle {}", memory_cli::shell_word(bundle)),
+                None => format!(" --agent {}", memory_cli::shell_word(&agent)),
+            };
+            let (data, text) = match doctor_report::moved::run(&daemon, &agent, &scope) {
+                Ok(told) => told,
+                Err(why) => return Ok(refused(why)),
+            };
+            let mut out = OutcomeBuilder::done("doctor", doctor_report::moved::headline(&data));
+            out.target = Some(AxRef {
+                kind: "bundle".into(),
+                id: agent,
+                name: None,
+            });
+            out.findings = data["ok"] != true;
+            out.postcondition = Postcondition {
+                checked: true,
+                holds: Some(true),
+                how: "asked the running daemon for each sense, model and tool server; `abilities` marks what gave no answer `untried`, and `compared_with` says which machines' records were read"
+                    .into(),
+            };
+            out.data = Some(data);
+            out.next = vec![next_step(
+                format!("{TOOL_NAME} doctor --moved{scope} --json"),
+                "after a fix, try everything again",
+            )];
+            ExecResult::Outcome {
+                outcome: Box::new(out),
+                text,
+            }
         }
         "doctor" => {
             let mut data = report(&daemon, &agent, has(p, "probe"));
@@ -5501,10 +5948,20 @@ fn execute_for_bundle(
             let lines = doctor_report::lines(&data);
             let red = lines.iter().filter(|l| !l.ok).count();
             data["ok"] = json!(red == 0);
-            data["lines"] = Value::Array(lines.iter().map(doctor_report::Line::to_json).collect());
+            data["lines"] = doctor_report::listed(&data, &lines);
             let ok = red == 0;
             let summary = doctor_report::headline(&lines);
             let text = doctor_report::render(&agent, &lines).join("\n");
+            #[cfg(windows)]
+            let text = if data["sandbox"]["windows"]["profile"] == false
+                && data["sandbox"]["windows"]["entry"] == false
+            {
+                format!(
+                    "{text}\n  shell: AppContainer profile missing, bundle access entry missing. To install both, run `ouro-v2 doctor --bundle <path> --windows-shell install`."
+                )
+            } else {
+                text
+            };
             let text = if repairs > 0 {
                 format!(
                     "{text}\n  {} ready: `{TOOL_NAME} doctor --fix --dry-run` lists them, `{TOOL_NAME} doctor --fix` makes them",
@@ -5723,6 +6180,7 @@ fn execute_for_bundle(
                         usage_report(&store, now_ms, days, &declared)?,
                         ledger_since(&store)?,
                         dropped_usage(&store, now_ms, days)?,
+                        (step_times(&store, now_ms, days)?, step_times_since(&store)?),
                     ))
                 })
             } else {
@@ -5730,10 +6188,11 @@ fn execute_for_bundle(
                     usage_from_counters(Vec::new(), now_ms, days, &declared),
                     None,
                     Vec::new(),
+                    (Vec::new(), None),
                 ))
             };
             match report {
-                Ok((surfaces, since, dropped)) => {
+                Ok((surfaces, since, dropped, (steps, steps_since))) => {
                     let unused = surfaces.iter().filter(|u| u.calls == 0).count();
                     let failing = surfaces.iter().filter(|u| u.errors > 0).count();
                     let mut text = format!(
@@ -5768,9 +6227,28 @@ fn execute_for_bundle(
                             ));
                         }
                     }
+                    for times in steps.iter().filter(|t| t.part == "step") {
+                        text.push_str(&format!(
+                            "\n{} steps: {}, {} s on average, {} s the longest; {} of 10 minutes or more, {} of an hour or more",
+                            times.who,
+                            times.count,
+                            times.mean_ms / 1000,
+                            times.longest_ms / 1000,
+                            times.over_10_min,
+                            times.over_1_h
+                        ));
+                    }
+                    if let Some(since) = &steps_since {
+                        text.push_str(&format!(
+                            "\nSteps are timed since {since}. {STEP_TIMES_NOTE}"
+                        ));
+                    }
                     out.data = Some(json!({
                         "days": days,
                         "since": since,
+                        "step_times": steps,
+                        "step_times_since": steps_since,
+                        "step_times_note": STEP_TIMES_NOTE,
                         "surfaces": surfaces,
                         "dropped_model_requests": dropped,
                     }));
@@ -7202,6 +7680,9 @@ fn render_outcome(outcome: &OutcomeBuilder, text: String, json_mode: bool) -> Ou
     }
 }
 
+/// What a reader of step times has to know.
+const STEP_TIMES_NOTE: &str = "Steps include waiting for sub-agents, whose own steps are counted too, so don't add the two together. What runs after an approval or a refusal is a step of its own. A step still running, or cut off by a restart, isn't counted.";
+
 fn usage_output(u: Usage, json_mode: bool) -> Output {
     // A usage error repeats what was typed, so a secret typed in the wrong place is redacted.
     let redactor = ouro_core::redact::SecretRedactor::new();
@@ -7299,11 +7780,11 @@ pub fn run_printing(
             if about_default_agent(command, args) {
                 let _ = resolve_bundle_dir(&refused);
             }
-            record_cli_use(&refused, out.exit);
+            record_cli_use(&refused, out.exit, SOON);
             return out;
         }
     };
-    let mut counted = true;
+    let mut count_within = Some(SOON);
     let out = match execute(&parsed, stdin, stdout) {
         Ok(ExecResult::ProtocolDone) => Output {
             stdout: String::new(),
@@ -7325,13 +7806,16 @@ pub fn run_printing(
         },
         Ok(ExecResult::Outcome { mut outcome, text } | ExecResult::Exact { mut outcome, text }) => {
             let text = name_agent_in_follow_ups(&parsed, &mut outcome, text);
-            // Only the daemon that answered can count this use. A stale address
-            // must not delay a startup report or receive a write.
-            counted = parsed.command != "status"
-                || outcome
-                    .data
-                    .as_ref()
-                    .is_some_and(|d| d["daemon_addr"].is_string());
+            if parsed.command == "status" {
+                let data = outcome.data.as_ref();
+                // Only a running daemon can count this use. One that is starting or gone
+                // is not asked. A failed status doesn't say which, so it isn't counted (#5258).
+                if !data.is_some_and(|d| d["daemon_running"] == true) {
+                    count_within = None;
+                } else if data.is_some_and(|d| d["daemon_silent"].is_object()) {
+                    count_within = Some(LEFT_WITH_A_SILENT_DAEMON);
+                }
+            }
             render_outcome(&outcome, text, parsed.json)
         }
         Err(mut u) => {
@@ -7342,8 +7826,8 @@ pub fn run_printing(
         }
     };
     print(&out);
-    if counted {
-        record_cli_use(&parsed, out.exit);
+    if let Some(wait) = count_within {
+        record_cli_use(&parsed, out.exit, wait);
     }
     out
 }
@@ -7515,8 +7999,8 @@ pub(crate) fn name_agent_in_commands(text: &str, who: &str) -> String {
 /// Counts a command about an agent in that agent's usage ledger (`ouro-v2 ax usage`): a refusal or
 /// failure is an error; a command that ran and reported findings worked. The running daemon
 /// is the ledger's one writer, so with no daemon up the use goes uncounted and the CLI never
-/// writes the database itself.
-fn record_cli_use(p: &Parsed, exit: i32) {
+/// writes the database itself. The daemon is given `wait` to say it did.
+fn record_cli_use(p: &Parsed, exit: i32, wait: Duration) {
     if (p.command == "help" && exit == EXIT_DONE)
         || (p.command == "up" && has(p, "foreground") && exit == EXIT_ERROR)
     {
@@ -7536,7 +8020,7 @@ fn record_cli_use(p: &Parsed, exit: i32) {
         return;
     }
     // A slow daemon counts it later; the person has their answer and shouldn't wait for that.
-    let client = ControlClient::from_descriptor(&desc).with_read_timeout(SOON);
+    let client = ControlClient::from_descriptor(&desc).within(wait);
     let _ = client.record_use(
         "cli",
         &p.command,

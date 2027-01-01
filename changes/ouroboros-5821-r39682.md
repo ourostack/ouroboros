@@ -1,0 +1,1 @@
+A private link sent in one chat could show its key in another when it was quoted as JSON inside other text, as in `https:\/\/plans.example\/s\/…`. The key is now hidden there too. The chat the link was sent to still gets it whole.

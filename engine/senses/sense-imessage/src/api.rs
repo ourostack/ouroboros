@@ -93,6 +93,10 @@ impl ReplyTarget {
     }
 }
 
+/// Copilot, 2026-12-30: an estimate, so that an error BlueBubbles gives at once isn't asked again
+/// in the same instant. With both lookups (2 s and 4 s) it leaves 3.75 s of a send's 10 s to post.
+const LOOKUP_PAUSE: Duration = Duration::from_millis(250);
+
 /// Every post in a reply, including a formatting fallback, shares one deadline.
 #[derive(Clone, Copy)]
 pub(crate) struct SendTo<'a> {
@@ -161,6 +165,18 @@ fn target_refusal(why: &str) -> RpcError {
         code: code::TERMINAL,
         message: format!("Nothing was sent. {why}"),
         data: Some(json!({"not_sent": true, "nothing_sent": true})),
+    }
+}
+
+/// Nothing was posted, and the ID may be fine: BlueBubbles couldn't be asked about it. Without
+/// `not_sent`, which a host reads as an older sense speaking for the first part alone.
+pub(crate) fn target_not_looked_up(why: &str) -> RpcError {
+    RpcError {
+        code: code::RETRYABLE,
+        message: format!(
+            "Nothing was sent. BlueBubbles could not look up the message this is for: {why}. The message ID may be right; try again in a moment."
+        ),
+        data: Some(json!({"nothing_sent": true, "target_not_looked_up": true})),
     }
 }
 
@@ -251,9 +267,6 @@ impl BlueBubblesApi {
         let payload = body.to_string();
         let limit = match to {
             Some(to) => Some(to.remaining(self.timeout)?),
-            None if path == "api/v1/message/query" && body["chatGuid"].is_string() => {
-                Some(self.lookup_budget())
-            }
             None => None,
         };
         let resp = self
@@ -265,6 +278,28 @@ impl BlueBubblesApi {
             Some(to) => self.message_response(path, resp, to, body["tempGuid"].as_str()),
             None => Ok(handle_json_response(path, resp, &self.password)?),
         }
+    }
+
+    /// Asks for the messages a send could be for. BlueBubbles can stall for seconds on a busy
+    /// Mac (#5363), so a lookup that gets no answer is asked once more, with twice the time.
+    fn query_target(&self, ask: &Value) -> Result<Value, RpcError> {
+        let path = "api/v1/message/query";
+        let url = self.endpoint(path)?;
+        let look = |limit| {
+            let resp = self
+                .agent_for(Some(limit))
+                .post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&ask.to_string());
+            handle_json_response(path, resp, &self.password)
+        };
+        look(self.lookup_budget()).or_else(|error| {
+            if error.code != code::RETRYABLE {
+                return Err(error);
+            }
+            std::thread::sleep(LOOKUP_PAUSE);
+            look(self.lookup_budget() * 2)
+        })
     }
 
     // Copilot, 2026-12-27: two seconds is an estimate for local lookups and
@@ -310,18 +345,21 @@ impl BlueBubblesApi {
                 "Use the full message ID from the destination chat, without wildcards.",
             ));
         }
-        let rows = self
-            .query_messages(
-                json!({
-                    "chatGuid": chat, "with": ["chat"], "limit": ROWS_PER_READ,
-                    "where": [{
-                        "statement": "message.guid LIKE :prefix",
-                        "args": {"prefix": format!("{id}%")},
-                    }],
-                }),
-                true,
-            )
-            .map_err(|_| unverified())?;
+        let ask = json!({
+            "chatGuid": chat, "with": ["chat"], "limit": ROWS_PER_READ,
+            "where": [{
+                "statement": "message.guid LIKE :prefix",
+                "args": {"prefix": format!("{id}%")},
+            }],
+        });
+        let page = self.query_target(&ask).map_err(|e| {
+            if e.code == code::RETRYABLE {
+                target_not_looked_up(&e.message)
+            } else {
+                unverified()
+            }
+        })?;
+        let rows = Self::message_rows(page, &ask, true).map_err(|_| unverified())?;
         let mut matches = Vec::new();
         for (_, row) in &rows {
             let chats = row["chats"]
@@ -944,7 +982,15 @@ impl BlueBubblesApi {
     }
 
     fn query_messages(&self, ask: Value, complete: bool) -> Result<Vec<(u64, Value)>, RpcError> {
-        let mut body = self.post_json("api/v1/message/query", &ask, None)?;
+        let body = self.post_json("api/v1/message/query", &ask, None)?;
+        Self::message_rows(body, &ask, complete)
+    }
+
+    fn message_rows(
+        mut body: Value,
+        ask: &Value,
+        complete: bool,
+    ) -> Result<Vec<(u64, Value)>, RpcError> {
         let Some(Value::Array(messages)) = body.get_mut("data").map(Value::take) else {
             return Err(Self::unreadable_messages());
         };
@@ -1234,7 +1280,15 @@ fn json_response(
                 _ => return Ok(parsed),
             }
         }
-        Err(ureq::Error::Status(status, r)) => (status, error_body(r).unwrap_or(Value::Null)),
+        Err(ureq::Error::Status(status, r)) => {
+            let body = error_body(r).unwrap_or(Value::Null);
+            if send.is_some() && status == 500 && helper_refused_post(path, &body) {
+                let mut error = response_error(path, status, &body, password, send);
+                error.data = Some(json!({"not_sent": true}));
+                return Err(error);
+            }
+            (status, body)
+        }
         Err(ureq::Error::Transport(t)) => {
             if is_timeout_transport(&t) {
                 timeout();
@@ -1246,6 +1300,21 @@ fn json_response(
         timeout();
     }
     Err(response_error(path, status, &body, password, send))
+}
+
+// BlueBubbles' MessageInterface checks the helper before dispatching either private API
+// post. Only its exact send error proves this; a later health check says nothing about it.
+fn helper_refused_post(path: &str, body: &Value) -> bool {
+    let message = match path {
+        "api/v1/message/text" => "Message Send Error",
+        "api/v1/message/attachment" => "Attachment Send Error",
+        _ => return false,
+    };
+    *body
+        == json!({
+            "status": 500, "message": message,
+            "error": {"type": "iMessage Error", "message": "iMessage Private API Helper is not connected!"}
+        })
 }
 
 fn response_error(
@@ -1498,6 +1567,29 @@ mod tests {
         let crash = crash.error;
         assert!(crash.message.contains("Messages crashed"));
         assert_eq!(crash.data, None);
+    }
+
+    #[test]
+    fn an_attachment_refusal_before_handoff_must_be_for_the_upload() {
+        let upload = "api/v1/message/attachment";
+        let body = json!({
+            "status":500, "message":"Attachment Send Error",
+            "error":{"type":"iMessage Error","message":"iMessage Private API Helper is not connected!"}
+        });
+        let post = |path| {
+            let response = ureq::Response::new(500, "Error", &body.to_string()).unwrap();
+            json_response(
+                path,
+                Err(ureq::Error::Status(500, response)),
+                "",
+                Some(("chat", "temp")),
+                || {},
+            )
+            .unwrap_err()
+        };
+        assert_eq!(post(upload).data, Some(json!({"not_sent": true})));
+        assert!(post("api/v1/message/text").data.is_none());
+        assert!(post("api/v1/message/edit").data.is_none());
     }
 
     #[test]

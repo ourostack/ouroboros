@@ -402,6 +402,9 @@ pub struct ApprovalCheckpoint {
     pub call_index: usize,
     /// Tool results already produced for earlier calls in the same assistant message.
     pub completed: Vec<ContentBlock>,
+    /// Whether the step had words beside its calls that its chat was never shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub words_unsent: bool,
     /// Durable note IDs consumed before suspension. The words stay in the history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_notes: Vec<String>,
@@ -472,6 +475,7 @@ impl ApprovalCheckpoint {
             asker_trust: Trust::Friend,
             call_index,
             completed,
+            words_unsent: false,
             read_notes: Vec::new(),
             stage: ApprovalStage::Pending,
             assistant_message: None,

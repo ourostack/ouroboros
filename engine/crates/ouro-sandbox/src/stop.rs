@@ -3,6 +3,8 @@
 use crate::exec::{ContainerHandle, Launch, remove_container};
 use crate::procinfo;
 use crate::spec::SandboxError;
+#[cfg(windows)]
+use crate::windows::{Child, Prepared};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
@@ -12,7 +14,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 #[cfg(windows)]
-use windows_spawn::{Child, Job};
+use windows_spawn::Job;
+
+/// What a stopped command gets to clean up after itself, and what finding its workers may take.
+/// 250 ms: Copilot, 2026-12-22, the grace the MCP client gives a server it stops, enough for a
+/// short handler without making a cancelled turn wait (an estimate).
+#[cfg(unix)]
+const GRACE: Duration = Duration::from_millis(250);
 
 /// The foreground commands running now. Held while one is let run, so none is missed.
 static RUNNING: Mutex<Vec<Arc<Running>>> = Mutex::new(Vec::new());
@@ -219,15 +227,21 @@ impl Foreground {
         launch: &mut Launch,
         _cancel: &ouro_core::CancelToken,
         deadline: std::time::Instant,
-        prepared: impl FnOnce(&windows_spawn::SuspendedChild),
+        prepared: impl FnOnce(&Prepared),
     ) -> Result<(Child, Self), SandboxError> {
         let (suspended, job, observer) =
             crate::windows::prepare_foreground(launch, _cancel, deadline)
                 .map_err(|e| SandboxError::Spawn(e.to_string()))?;
         prepared(&suspended);
+        // The observer can take time to start. Recheck access while still suspended,
+        // before the final cancellation and deadline check at the launch lock.
+        let verified = match &suspended {
+            Prepared::Confined(child) => child.verify(),
+            Prepared::Ordinary(_) => Ok(()),
+        };
         // A slow observer must not hold the process-wide shutdown lock.
         let mut running = running();
-        if _cancel.is_cancelled() || std::time::Instant::now() >= deadline {
+        if verified.is_err() || _cancel.is_cancelled() || std::time::Instant::now() >= deadline {
             drop(running);
             // No thread has been resumed. Drop both the suspended process and
             // its kill-on-close job before retiring the never-started command.
@@ -237,6 +251,9 @@ impl Foreground {
                 observer
                     .abandon_before_resume()
                     .map_err(|e| SandboxError::Spawn(e.to_string()))?;
+            }
+            if let Err(e) = verified {
+                return Err(crate::windows::unavailable(&e.to_string()));
             }
             let reason = if _cancel.is_cancelled() {
                 "cancelled before foreground launch"
@@ -267,11 +284,13 @@ impl Foreground {
 
     /// Ends what is left of the command once its call is over. When it was `interrupted`, or its
     /// workers still hold its output open, they first get a moment to clean up after themselves.
-    /// Call it before the command is reaped, so the group is still its own.
+    /// Call it before the command is reaped, so the group is still its own. `before_kill` runs
+    /// once that moment is over, while the group can still be followed to what left it.
     pub(crate) fn end(
         &self,
         interrupted: bool,
         output_open: impl Fn() -> bool,
+        before_kill: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         #[cfg(unix)]
         if self.0.container.is_none() {
@@ -279,20 +298,19 @@ impl Foreground {
                 // A refusal counts only if the kill below is refused too: Linux also refuses to
                 // signal a root command that has just ended and whose output is still being read.
                 let _ = procinfo::signal_group(self.0.pid, libc::SIGTERM);
-                // 250 ms: Copilot, 2026-12-22, the grace the MCP client gives a server it stops,
-                // enough for a short handler without making a cancelled turn wait (an estimate).
                 // Tests give a busy runner longer.
-                let grace = if cfg!(test) { 2_000 } else { 250 };
-                let deadline = Instant::now() + Duration::from_millis(grace);
+                let grace = if cfg!(test) { GRACE * 8 } else { GRACE };
+                let deadline = Instant::now() + grace;
                 while (interrupted || output_open()) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
-            return procinfo::signal_group(self.0.pid, libc::SIGKILL);
+            let left = before_kill();
+            return left.and(procinfo::signal_group(self.0.pid, libc::SIGKILL));
         }
         let _ = (interrupted, output_open);
         self.stop();
-        Ok(())
+        before_kill()
     }
 
     #[cfg(windows)]

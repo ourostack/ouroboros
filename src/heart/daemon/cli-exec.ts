@@ -21,7 +21,6 @@ import valid from "semver/functions/valid"
 const semver = { gt, valid }
 import { defaultStableVaultEmail, getAgentBundlesRoot, hasStaleWorkbenchBundleEntry, getAgentRoot, getRepoRoot, resolveVaultConfig, getAgentDaemonLogsDir, setAgentName, type AgentConfig, type AgentProvider } from "../identity"
 import { emitNervesEvent } from "../../nerves/runtime"
-import { FileFriendStore, FriendResolver, isLocalMachineOwnerIdentity, machineOwnerUsername, setFriendTrust, linkExternalId, unlinkExternalId } from "@ouro.bot/friends"
 import type { ExternalId, FriendRecord, FriendStore, TrustLevel } from "@ouro.bot/friends"
 import { dedupeFriends, mergeFriends } from "../../mind/friend-merge"
 import { issueLinkCode } from "../../mind/friend-link-codes"
@@ -4238,6 +4237,7 @@ async function vaultItemRefusal(agent: string, deps: OuroCliDeps): Promise<strin
   if (!folders.every(folder => folder?.isDirectory())) {
     return "this machine has no folder of friend records for that agent. Check the name, or run this where the agent lives."
   }
+  const { FileFriendStore, isLocalMachineOwnerIdentity, machineOwnerUsername } = await import("@ouro.bot/friends")
   const login = machineOwnerUsername()
   const records = await new FileFriendStore(friends).listAll()
   const family = records.filter(record => record.kind !== "agent" && record.trustLevel === "family" && record.admissionState !== "revoked")
@@ -5007,6 +5007,7 @@ export async function resolveFrontendFriendId(input: {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(input.agent)) throw new Error("frontend requires a safe agent name")
   const agentRoot = path.join(input.bundlesRoot ?? getAgentBundlesRoot(), `${input.agent}.ouro`)
   if (!input.store) readAgentConfigForAgent(input.agent, input.bundlesRoot)
+  const { FileFriendStore, FriendResolver, machineOwnerUsername } = await import("@ouro.bot/friends")
   const store = input.store ?? new FileFriendStore(path.join(agentRoot, "friends"))
   if (input.explicitFriendId) {
     const existing = await store.get(input.explicitFriendId)
@@ -6578,6 +6579,7 @@ async function queueMailOperationTargetNotification(
     })
     return
   }
+  const { FileFriendStore } = await import("@ouro.bot/friends")
   const candidates = await listTargetSessionCandidates({
     sessionsDir,
     friendsDir,
@@ -8310,7 +8312,7 @@ async function executeFriendCommand(command: FriendCliCommand, store: FriendStor
 
   if (command.kind === "friend.update") {
     if (!await store.get(command.friendId)) return `friend not found: ${command.friendId}`
-    if (command.trustLevel) await setFriendTrust(store, command.friendId, command.trustLevel)
+    if (command.trustLevel) await (await import("@ouro.bot/friends")).setFriendTrust(store, command.friendId, command.trustLevel)
     const relationship = {
       ...(command.admissionState ? { admissionState: command.admissionState } : {}),
       ...(command.initiativePolicy ? { initiativePolicy: command.initiativePolicy } : {}),
@@ -8330,6 +8332,7 @@ async function executeFriendCommand(command: FriendCliCommand, store: FriendStor
   }
 
   if (command.kind === "friend.link") {
+    const { linkExternalId } = await import("@ouro.bot/friends")
     const result = await linkExternalId(store, command.friendId, {
       provider: command.provider,
       externalId: command.externalId,
@@ -8345,6 +8348,7 @@ async function executeFriendCommand(command: FriendCliCommand, store: FriendStor
   }
 
   // command.kind === "friend.unlink"
+  const { unlinkExternalId } = await import("@ouro.bot/friends")
   const result = await unlinkExternalId(store, command.friendId, {
     provider: command.provider,
     externalId: command.externalId,
@@ -8370,6 +8374,7 @@ async function executeFriendLinkCode(command: Extract<FriendCliCommand, { kind: 
     if (!friend || friend.id !== command.friendId) return `friend not found: ${command.friendId}`
   } else {
     // The person at this terminal owns the agent: their family record carries a local identity for this OS user.
+    const { isLocalMachineOwnerIdentity, machineOwnerUsername } = await import("@ouro.bot/friends")
     const owner = machineOwnerUsername()
     const all = store.listAll ? await store.listAll() : []
     const candidates = all.filter((record) => record.trustLevel === "family"
@@ -10212,6 +10217,11 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   // ── mcp subcommands and desk for an agent on ouro-v2 ──
   if (command.kind === "mcp.list" || command.kind === "mcp.call" || command.kind === "desk") {
+    // Orca takes no environment for an agent it launches, so a coding session there finds its turn by its pane.
+    if (process.env.OURO_TURN === undefined && command.kind !== "mcp.list") {
+      const turn = (await import("../../repertoire/coding/orca-turn")).orcaPaneTurn(deps.bundlesRoot ?? getAgentBundlesRoot())
+      if (turn !== undefined) process.env.OURO_TURN = turn
+    }
     const agent = await v2AgentForMcp(command, deps)
     if (agent) return mcpFromV2(agent, command, deps)
   }
@@ -10454,7 +10464,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     const agentRoot = agentName ? path.join(bundlesRoot, `${agentName}.ouro`) : bundlesRoot
     const friendsDir = path.join(agentRoot, "friends")
     /* v8 ignore next -- production default: requires full identity setup @preserve */
-    const store = deps.friendStore ?? new FileFriendStore(friendsDir)
+    const store = deps.friendStore ?? new (await import("@ouro.bot/friends")).FileFriendStore(friendsDir)
     const message = await executeFriendCommand(command, store, { agentRoot, friendsDir })
     deps.writeStdout(message)
     return message

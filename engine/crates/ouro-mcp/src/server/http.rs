@@ -7,7 +7,7 @@ use crate::SUPPORTED_VERSIONS;
 use crate::error::{McpError, Result};
 use crate::jsonrpc::{INVALID_REQUEST, PARSE_ERROR, RpcError, response_err};
 use crate::util::{Url, lock};
-use ouro_core::accept::{AcceptLoop, bind_loopback};
+use ouro_core::accept::{AcceptLoop, bind_loopback, finish_refusal};
 use ouro_core::{OsRng, random_hex};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -289,7 +289,11 @@ fn serve_connection(state: &State, stream: &TcpStream) {
     let mut reader = BufReader::new(stream);
     let resp = match read_request(&mut reader, state.max_body) {
         Ok(req) => route(state, &req),
-        Err(ReadError::Reply(r)) => r,
+        Err(ReadError::Reply(refusal)) => {
+            let _ = write_response(stream, &refusal);
+            finish_refusal(stream);
+            return;
+        }
         Err(ReadError::Gone) => return,
     };
     resp.delivery

@@ -9,6 +9,7 @@
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
+use crate::hands::memory_reader::{Chosen, MemoryReader, Picked};
 use crate::hands::tools::CopiesSlot;
 use crate::heart::obligations::{
     ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, rows, steps_left, title,
@@ -23,7 +24,8 @@ use ouro_arc::{
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    Trust,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::{Map, Value, json};
@@ -32,6 +34,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Upper bound on a summary, reason, promise or note written by these tools.
 const MAX_MEMORY_TEXT_CHARS: usize = 2_000;
@@ -53,6 +56,7 @@ pub struct MemoryTools {
     /// What else is running, here and on the agent's other machines, to say who has a step.
     steering: Option<Arc<Steering>>,
     copies: CopiesSlot,
+    reader: Option<Arc<MemoryReader>>,
 }
 
 fn optional_str<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
@@ -98,6 +102,20 @@ fn parse_when(key: &str, raw: &str, end_of_day: bool) -> Result<u64, String> {
     } else {
         ms
     })
+}
+
+/// `due` in `tz` as UTC milliseconds. A date alone is due at the end of that day there; a time that
+/// carries its own offset keeps it.
+fn due_in_zone(tz: &jiff::tz::TimeZone, raw: &str, now_ms: u64) -> Result<u64, String> {
+    if let Ok(ms) = parse_iso8601_utc_ms(raw) {
+        return Ok(ms);
+    }
+    match jiff::fmt::temporal::Pieces::parse(raw) {
+        Ok(p) if p.time().is_none() && p.time_zone_annotation().is_none() => {
+            crate::local_time::end_of_day_ms(tz, p.date())
+        }
+        _ => crate::local_time::local_time_ms(tz, "due", raw, now_ms),
+    }
 }
 
 fn normalize_status(raw: &str) -> String {
@@ -148,6 +166,11 @@ fn parse_kinds(input: &Value) -> Result<Vec<String>, String> {
         Some(_) => Err("`kinds` must be an array of strings".into()),
     }
 }
+
+/// How long a search waits for the model that reads the closest memories. Chosen 28 December 2026
+/// by the agent building #4118: five reads of up to 1,000 lines took Claude Opus 5.6 between 5 and
+/// 11 seconds, so this leaves room for a slower model. Few were timed, and none through a daemon.
+const READING: Duration = Duration::from_secs(60);
 
 /// Said when a search had only the caller's own words to go by.
 const LESSER_SEARCH: &str = "only the words of `query`, which misses what was written in others; for a \
@@ -234,6 +257,7 @@ impl MemoryTools {
             sequence: AtomicU64::new(0),
             steering: None,
             copies: CopiesSlot::default(),
+            reader: None,
         }
     }
 
@@ -244,6 +268,14 @@ impl MemoryTools {
     ) -> Self {
         self.steering = steering;
         self.copies = copies;
+        self
+    }
+
+    /// Has `reader` pick what matters from the closest few hundred memories, wherever a search
+    /// finds more than it may return. Without it, or when it can't answer, word matching decides.
+    #[must_use]
+    pub fn with_reader(mut self, reader: Option<Arc<MemoryReader>>) -> Self {
+        self.reader = reader;
         self
     }
 
@@ -316,7 +348,12 @@ impl MemoryTools {
         Value::Object(obj)
     }
 
-    fn recall_memory(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn recall_memory(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         ctx.needs_own("recall_memory")?;
         let query = optional_str(input, "query")?;
         let also = parse_also(input)?;
@@ -352,19 +389,38 @@ impl MemoryTools {
                 && since.is_none_or(|from| hit.updated_at_ms >= from)
                 && until.is_none_or(|to| hit.updated_at_ms > 0 && hit.updated_at_ms <= to)
         };
-        let hits = self
-            .store
-            .recall_memory_worded(
-                query,
-                &also,
-                &MemorySearchOptions {
-                    kinds: kinds.clone(),
-                    limit,
-                    now_ms,
-                },
-                &keep,
-            )
-            .map_err(|e| e.to_string())?;
+        let options = MemorySearchOptions {
+            kinds: kinds.clone(),
+            limit,
+            now_ms,
+        };
+        // Before gathering a thousand memories nobody will read.
+        let resting = self.reader.as_ref().and_then(|reader| reader.resting());
+        let (read, mut unread) = match (query, &self.reader) {
+            (Some(query), Some(reader)) if resting.is_none() => {
+                match self.read_and_pick(reader, query, &also, &options, &keep, cancel)? {
+                    Ok(picked) => (Some(picked), None),
+                    Err(why) => (None, Some(why)),
+                }
+            }
+            _ => (None, None),
+        };
+        let warnings_left_out = read.as_ref().is_some_and(|picked| picked.warnings_left_out);
+        let (hits, chosen, more) = match (read, query) {
+            (Some(picked), _) => (picked.hits, Some(picked.chosen), false),
+            (None, Some(query)) => {
+                let found = self.store.recall_closest(query, &also, &options, &keep);
+                let found = found.map_err(|e| e.to_string())?;
+                (found.hits, None, found.more)
+            }
+            (None, None) => {
+                let listed = self.store.recall_memory(None, &options, &keep);
+                (listed.map_err(|e| e.to_string())?, None, false)
+            }
+        };
+        if more && let (Some(reader), Some(why)) = (&self.reader, &resting) {
+            unread = Some(reader.skipped(why, now_ms));
+        }
 
         let mut filters = Map::new();
         if !kinds.is_empty() {
@@ -390,7 +446,11 @@ impl MemoryTools {
         if !filters.is_empty() {
             payload.insert("filters".into(), Value::Object(filters));
         }
-        let order = if hits.iter().all(|hit| hit.found_as.is_none()) {
+        let order = if chosen == Some(Chosen::ByReading) {
+            "what matters most first, picked by reading the closest memories"
+        } else if chosen == Some(Chosen::NoneMatters) {
+            "the newest entry where every word matches, if one does, then warnings, then the rest"
+        } else if hits.iter().all(|hit| hit.found_as.is_none()) {
             "newest first"
         } else {
             "newest first where every word matches, then warnings and close ones"
@@ -401,8 +461,41 @@ impl MemoryTools {
             "hits".into(),
             Value::Array(hits.iter().map(|h| self.hit_json(h)).collect()),
         );
+        let mut lesser = Vec::new();
+        match chosen {
+            Some(Chosen::NoneMatters) => lesser.push(
+                "the model that read the closest memories found none that matters, so these are \
+                 only the nearest by their words"
+                    .to_string(),
+            ),
+            Some(Chosen::OnePlace) => lesser.push(
+                "by matching words alone, since the one place goes to the newest entry with every \
+                 word; with a higher `limit` I read the closest and pick"
+                    .to_string(),
+            ),
+            _ => {}
+        }
+        if warnings_left_out {
+            lesser.push(
+                "every place is taken, and lines that may be warnings were left out; a \
+                 higher `limit` leaves room for them"
+                    .to_string(),
+            );
+        }
+        // A model would have had nothing to choose if all that matched is here.
+        if let Some(why) = unread.filter(|_| more) {
+            lesser.push(format!(
+                "by matching words alone, since the model that reads the closest memories and \
+                 picks what matters didn't answer ({}); what was written in other words may be \
+                 missing",
+                self.redactor.redact(&why)
+            ));
+        }
         if query.is_some() && also.is_empty() {
-            payload.insert("searched".into(), json!(LESSER_SEARCH));
+            lesser.push(LESSER_SEARCH.to_string());
+        }
+        if !lesser.is_empty() {
+            payload.insert("searched".into(), json!(lesser.join("; ")));
         }
         if hits.is_empty() {
             payload.insert(
@@ -413,6 +506,37 @@ impl MemoryTools {
             );
         }
         Ok(self.redacted_json(&Value::Object(payload)))
+    }
+
+    /// The memories a model picked from the closest few hundred, or why it couldn't. When they all
+    /// fit there is nothing to pick, so no model is asked.
+    fn read_and_pick(
+        &self,
+        reader: &MemoryReader,
+        query: &str,
+        also: &[String],
+        options: &MemorySearchOptions,
+        keep: &dyn Fn(&MemoryHit) -> bool,
+        cancel: &CancelToken,
+    ) -> Result<Result<Picked, String>, String> {
+        let mut found = self
+            .store
+            .recall_candidates(query, also, options, keep)
+            .map_err(|e| e.to_string())?;
+        for hit in &mut found.hits {
+            hit.title = self.redactor.redact(&hit.title);
+            hit.snippet = self.redactor.redact(&hit.snippet);
+            for said in [&mut hit.status, &mut hit.due].into_iter().flatten() {
+                *said = self.redactor.redact(said);
+            }
+        }
+        Ok(reader.pick(
+            &self.redactor.redact(query),
+            found,
+            options,
+            READING,
+            cancel,
+        ))
     }
 
     fn track_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -487,11 +611,25 @@ impl MemoryTools {
         }
         let now_ms = self.clock.now_ms();
         let now = format_iso8601_utc(now_ms);
+        let zone = optional_str(input, "time_zone")?
+            .map(|name| {
+                crate::local_time::zone_named(Some(&self.bundle_root), name).map_err(|e| {
+                    match roster.resolve_reference(name) {
+                        Ok(_) => e,
+                        Err(why) => format!("{e}: {why}"),
+                    }
+                })
+            })
+            .transpose()?;
         let due = match optional_str(input, "due")? {
-            Some(raw) => {
-                parse_when("due", raw, false)?;
-                Some(raw.trim().to_string())
-            }
+            Some(raw) => Some(match &zone {
+                Some((tz, _)) => format_iso8601_utc(due_in_zone(tz, raw, now_ms)?),
+                None => {
+                    parse_when("due", raw, false)
+                        .map_err(|e| format!("{e}; for a local time, add `time_zone`"))?;
+                    raw.to_string()
+                }
+            }),
             None if words.is_some() => None,
             None => Some(format_iso8601_utc(
                 now_ms + crate::heart::obligations::DEFAULT_DUE_MS,
@@ -530,6 +668,8 @@ impl MemoryTools {
             "createdAt": now,
             "updatedAt": now,
             "dueAt": due,
+            // The board shows the day it is due there, which can be another day in UTC.
+            "dueZone": zone.as_ref().filter(|_| due.is_some()).and_then(|(tz, _)| tz.iana_name()),
             "keptBy": kept_by,
         });
         let named = self.name_parts(&id, &mut body, true)?;
@@ -555,6 +695,10 @@ impl MemoryTools {
                 "nothing yet, so it is on every turn's now board until I `link` the card or task doing it or `close` it"
             ),
         });
+        if let (Some((tz, whose)), Some(due)) = (&zone, &due) {
+            let due_ms = parse_when("due", due, false)?;
+            payload["due_local"] = json!(crate::local_time::local_label(tz, due_ms, whose));
+        }
         self.card_updates(&mut payload, &body, &named);
         Ok(self.redacted_json(&payload))
     }
@@ -1312,7 +1456,7 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "recall_memory",
-                "Search what I remember: continuity records, diary, friend notes and profiles. This is history: for how something stands now, check its live source, such as App Store Connect, `gh` or CI. Hits with every word of `query` come newest first, cited like `[obligation:<id> status=pending]`; `newer_entry: <date>` marks one that may be out of date. The closest others follow. `found_as` marks a `warning`, which could keep somebody from harm, so read it whatever you were asked, and a `close` hit, which may be about something else. Read-only, redacts secrets, and needs Own or Family trust.",
+                "Search what I remember: continuity records, diary, friend notes and profiles. This is history: for how something stands now, check its live source, such as App Store Connect, `gh` or CI. With many hits, I read the closest and put what matters first, in up to a minute. Hits are cited like `[obligation:<id> status=pending]`; `newer_entry: <date>` marks one that may be out of date. `found_as` marks a `warning`, which could keep somebody from harm, so read it whatever you were asked, and a `close` hit, which may be about something else. Read-only, redacts secrets, and needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1370,7 +1514,8 @@ impl ToolExecutor for MemoryTools {
                         "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in order. A few words each, or the exact id of a row that is already on the card in `kept_by`, e.g. [\"book-boat\", \"tell Sam\"]. Each one in words gets its own row there; the reply has the `card_updates` that add them. To show who has a step, put `Promise-Step: id#number` on its own line in the session brief or task/watch prompt."},
                         "step_number": {"type": "integer", "minimum": 1, "description": "For `step` or `link`: its original number, starting at 1, not its place among the steps left. For `step`, give the promise `id` and a `note` saying what was done."},
                         "step": {"type": "string", "description": "For `step` or `link`, instead of `step_number`: the exact words of a step with a unique name."},
-                        "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`)."},
+                        "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`). With `time_zone`, their local time: `2026-12-21T12:00`, or `12:00` or `9am` (next occurrence). A date alone is then the end of that day."},
+                        "time_zone": {"type": "string", "description": "For `open`: read `due` as local time here: an IANA zone (`Europe/London`) or a friend's id or name for their time. The reply gives the deadline back in it as `due_local`."},
                         "kept_by": {"type": "string", "description": "For `open` or `link`: a desk card's `track/slug` or a one-time scheduled task's id. To `link` one step, give `step_number` and track/slug#row. A task that sends to their chat closes the promise on delivery. One that only wakes you doesn't: tell them, then `close` it. While a row waits, end its Evidence with a sentence that says for what, and the now board says when it has happened: `waits for owner/repo#12` (closed, merged or not), `waits for owner/repo#12 to merge`, `waits for owner/repo#12 to be released in v2-*` (the pull request, and how its releases' tags start) or `waits for 2027-01-04`."},
                         "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "told": {"type": "string", "description": "For `close` as `kept`, and the last `step`: the id of the message that told them, or `not needed`. Without it the promise still closes, and the now board shows it as done, not told."},
@@ -1385,8 +1530,17 @@ impl ToolExecutor for MemoryTools {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         let result = match call.name.as_str() {
-            "recall_memory" => self.recall_memory(&call.input, ctx),
+            "recall_memory" => self.recall_memory(&call.input, ctx, cancel),
             "track_promise" => self.track_promise(&call.input, ctx),
             other => Err(format!("unknown tool `{other}`")),
         };

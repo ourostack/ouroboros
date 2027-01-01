@@ -16,7 +16,7 @@ import {
 
 afterEach(removeRememberedRoots)
 
-describe("synthetic crash and restart matrix: after the terminal result", { timeout: 20_000 }, () => {
+describe("synthetic crash and restart matrix: after the terminal result", () => {
   it.each([
     ["after_terminal_persist", 1],
     ["after_terminal_pair_persist_before_materialized", 1],

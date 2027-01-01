@@ -4,7 +4,7 @@
 use ouro_arc::{
     JobMonitor, KIND_JOB_MONITORS, TASK_WATCHING, events_log_path, parse_iso8601_utc_ms,
 };
-use ouro_core::{ManualClock, Trust};
+use ouro_core::{Clock, ManualClock, Trust};
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::senses::events::{Relay, append, line, pull, spawn_relay};
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
@@ -1040,7 +1040,10 @@ fn doctor_says_when_this_machine_hears_no_events_and_what_it_missed() {
     assert_eq!(line().0, "unproven");
 
     pull(&w.daemon, &relay, 0).unwrap();
+    let first_gap = doctor(&w.daemon).unwrap()["problem"].clone();
+    w.clock.advance(60_000);
     pull(&w.daemon, &relay, 0).unwrap();
+    assert_eq!(doctor(&w.daemon).unwrap()["problem"], first_gap);
     let (state, says, _) = line();
     assert!(
         state == "red" && says.contains("dropped 14 events"),
@@ -1049,6 +1052,446 @@ fn doctor_says_when_this_machine_hears_no_events_and_what_it_missed() {
     // A day later the gap is no longer news.
     w.clock.advance(25 * 60 * 60_000);
     assert_eq!(line().0, "unproven");
+}
+
+#[test]
+fn a_missed_events_gap_is_told_once_across_a_day_and_the_next_gap_is_news() {
+    use ouro_daemon::senses::events::doctor;
+    use ouro_daemon::senses::peers::{CHECK_EVERY, Peer, check};
+    use std::cell::RefCell;
+
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "synthetic").unwrap();
+    let (url, _) = relay_server(vec![
+        (200, json!({"events": [github_event(7, "d7")], "cursor": 7})),
+        (
+            200,
+            json!({"events": [github_event(20, "d20")], "cursor": 20}),
+        ),
+        (
+            200,
+            json!({"events": [github_event(24, "d24")], "cursor": 24}),
+        ),
+        (200, json!({"events": [], "cursor": 24})),
+        (
+            200,
+            json!({"events": [github_event(40, "d40")], "cursor": 40}),
+        ),
+        (200, json!({"events": [], "cursor": 40})),
+        (
+            200,
+            json!({"events": [github_event(60, "d60")], "cursor": 60}),
+        ),
+    ]);
+    let w = world(Some(
+        json!({"enabled": true, "relay": url, "tokenFile": token}),
+    ));
+    let relay = Relay::of(&w.daemon).unwrap();
+    pull(&w.daemon, &relay, 0).unwrap();
+    w.clock.advance(60 * 60_000);
+    pull(&w.daemon, &relay, 0).unwrap();
+    let first = doctor(&w.daemon).unwrap();
+    w.clock.advance(60_000);
+    pull(&w.daemon, &relay, 0).unwrap();
+    assert_eq!(doctor(&w.daemon).unwrap()["problem"], first["problem"]);
+    assert!(
+        doctor(&w.daemon).unwrap()["says"]
+            .as_str()
+            .unwrap()
+            .contains("15 events")
+    );
+
+    let observer_dir = tempfile::tempdir().unwrap();
+    let observer_root = make_bundle(observer_dir.path(), None);
+    let peers_dir = observer_root.join("state/senses/a2a");
+    std::fs::create_dir_all(&peers_dir).unwrap();
+    std::fs::write(
+        peers_dir.join("peers.json"),
+        json!([
+            {"name": "Watcher", "did": "did:key:synthetic", "url": "https://synthetic.invalid"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let answers = RefCell::new(Vec::new());
+    let probe = |_: &Peer| {
+        Ok(json!({
+            "name": "watcher", "metadata": {"ouro": {"machine": "synthetic"}}
+        }))
+    };
+    let read = |_: &str, _: &str| Ok(answers.borrow().clone());
+    let look = |daemon: &Daemon| {
+        let mut line = doctor(&w.daemon).unwrap();
+        line["area"] = json!("events");
+        *answers.borrow_mut() = ouro_daemon::senses::events::doctor_lines(&line)
+            .into_iter()
+            .map(|mut line| {
+                line["area"] = json!("events");
+                line
+            })
+            .collect();
+        check(
+            daemon,
+            &probe,
+            &|_, _| None,
+            &|_| Some(String::new()),
+            &|_| false,
+            &read,
+        )
+        .unwrap();
+        line
+    };
+    let count = |daemon: &Daemon| {
+        daemon
+            .arc_store()
+            .unwrap()
+            .list_scheduled_tasks()
+            .unwrap()
+            .len()
+    };
+    {
+        let observer = Daemon::open(&observer_root)
+            .unwrap()
+            .with_clock(w.clock.clone());
+        assert_eq!(look(&observer)["ok"], false);
+        assert_eq!(count(&observer), 1);
+        // Every ordinary peer read for the whole first day, not only reminder boundaries.
+        for minute in 0..24 * 60 {
+            w.clock.advance(CHECK_EVERY.as_millis() as u64);
+            if (1..=3).contains(&minute) {
+                // Finish catch-up, lose more events, and finish again within ten minutes.
+                pull(&w.daemon, &relay, 0).unwrap();
+            }
+            look(&observer);
+            assert_eq!(count(&observer), if minute < 29 { 1 } else { 2 });
+        }
+    }
+    let observer = Daemon::open(&observer_root)
+        .unwrap()
+        .with_clock(w.clock.clone());
+    look(&observer);
+    assert_eq!(count(&observer), 2, "restart does not announce a known gap");
+    // A later loss has a new durable identity and a new notice.
+    pull(&w.daemon, &relay, 0).unwrap();
+    w.clock.advance(30 * 60_000);
+    let second = look(&observer);
+    assert_ne!(second["problem"], first["problem"]);
+    assert_eq!(second["ok"], false);
+    assert_eq!(count(&observer), 3);
+}
+
+#[test]
+fn unfinished_catch_up_survives_time_restart_and_two_losses_between_notice_reads() {
+    use ouro_daemon::senses::events::{doctor, doctor_lines};
+    use ouro_daemon::senses::peers::{Doctor, tell_red};
+    use std::cell::RefCell;
+
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "synthetic").unwrap();
+    let (url, _) = relay_server(vec![
+        (200, json!({"events":[github_event(7,"d7")],"cursor":7})),
+        (200, json!({"events":[github_event(20,"d20")],"cursor":20})),
+        (200, json!({"events":[github_event(21,"d21")],"cursor":21})),
+        (200, json!({"events":[github_event(24,"d24")],"cursor":24})),
+        (200, json!({"events":[],"cursor":24})),
+        (200, json!({"events":[github_event(40,"d40")],"cursor":40})),
+    ]);
+    let World {
+        _dir,
+        root,
+        clock,
+        daemon,
+    } = world(Some(json!({"enabled":true,"relay":url,"tokenFile":token})));
+    let relay = Relay::of(&daemon).unwrap();
+    pull(&daemon, &relay, 0).unwrap();
+    pull(&daemon, &relay, 0).unwrap();
+    let first = doctor(&daemon).unwrap()["problem"].clone();
+    let observer = tempfile::tempdir().unwrap();
+    let sent = RefCell::new(Vec::new());
+    let send = |fresh: &[String], _: Option<&str>| {
+        sent.borrow_mut().extend_from_slice(fresh);
+        Ok(())
+    };
+    let announce = |daemon: &Daemon| {
+        let lines: Vec<Value> = doctor_lines(&doctor(daemon).unwrap())
+            .into_iter()
+            .map(|mut line| {
+                line["area"] = json!("events");
+                line
+            })
+            .collect();
+        tell_red(
+            observer.path(),
+            "watcher",
+            &mut Doctor::default(),
+            &lines,
+            daemon.clock().now_ms(),
+            &send,
+        )
+        .unwrap();
+    };
+    announce(&daemon);
+    assert_eq!(sent.borrow().len(), 1);
+    drop(daemon);
+    clock.advance(25 * 60 * 60_000);
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    pull(&daemon, &relay, 0).unwrap();
+    pull(&daemon, &relay, 0).unwrap();
+    assert_eq!(
+        doctor(&daemon).unwrap()["problem"],
+        first,
+        "unfinished catch-up has no time limit"
+    );
+    assert_eq!(
+        daemon
+            .arc_store()
+            .unwrap()
+            .get_record("event_relay", "cursor")
+            .unwrap()
+            .unwrap()
+            .body["gaps"][0]["missed"],
+        14,
+        "a contiguous old page does not end the same absence"
+    );
+    announce(&daemon);
+    assert_eq!(
+        sent.borrow().len(),
+        1,
+        "resumed catch-up is not another notice"
+    );
+    pull(&daemon, &relay, 0).unwrap();
+    pull(&daemon, &relay, 0).unwrap();
+    let report = doctor(&daemon).unwrap();
+    let lines: Vec<Value> = doctor_lines(&report)
+        .into_iter()
+        .map(|mut line| {
+            line["area"] = json!("events");
+            line
+        })
+        .collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "both losses survive until somebody reads them"
+    );
+    assert_ne!(lines[0]["problem"], lines[1]["problem"]);
+    tell_red(
+        observer.path(),
+        "watcher",
+        &mut Doctor::default(),
+        &lines,
+        clock.now_ms(),
+        &send,
+    )
+    .unwrap();
+    assert_eq!(sent.borrow().len(), 2);
+    tell_red(
+        observer.path(),
+        "watcher",
+        &mut Doctor::default(),
+        &lines,
+        clock.now_ms(),
+        &send,
+    )
+    .unwrap();
+    assert_eq!(
+        sent.borrow().len(),
+        2,
+        "a fresh reader adopts every gap receipt"
+    );
+}
+
+#[test]
+fn reaching_current_events_separates_the_next_loss_without_a_clean_pull() {
+    use ouro_daemon::senses::events::{doctor, doctor_lines};
+    use ouro_daemon::senses::peers::{Doctor, tell_red};
+    use std::cell::RefCell;
+
+    for hours in [6, 25] {
+        for older_tail in [false, true] {
+            let token_dir = tempfile::tempdir().unwrap();
+            let token = token_dir.path().join("events-token");
+            std::fs::write(&token, "synthetic").unwrap();
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.server_addr());
+            let World {
+                _dir,
+                root,
+                clock,
+                daemon,
+            } = world(Some(json!({"enabled":true,"relay":url,"tokenFile":token})));
+            let received = clock.clone();
+            let serving = std::thread::spawn(move || {
+                for seq in [7, 20, 40] {
+                    let request = server.recv().unwrap();
+                    let mut event = github_event(seq, &format!("d{seq}"));
+                    event["received_at_ms"] = json!(if seq == 20 && older_tail {
+                        1
+                    } else {
+                        received.now_ms()
+                    });
+                    request
+                        .respond(tiny_http::Response::from_string(
+                            json!({"events":[event],"cursor":seq}).to_string(),
+                        ))
+                        .unwrap();
+                }
+            });
+            let observer = tempfile::tempdir().unwrap();
+            let notices = RefCell::new(Vec::new());
+            let announce = |daemon: &Daemon| {
+                let report = doctor(daemon).unwrap();
+                let lines: Vec<Value> = doctor_lines(&report)
+                    .into_iter()
+                    .map(|mut line| {
+                        line["area"] = json!("events");
+                        line
+                    })
+                    .collect();
+                tell_red(
+                    observer.path(),
+                    "traveler",
+                    &mut Doctor::default(),
+                    &lines,
+                    daemon.clock().now_ms(),
+                    &|fresh, _| {
+                        notices.borrow_mut().extend_from_slice(fresh);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            };
+            let relay = Relay::of(&daemon).unwrap();
+            pull(&daemon, &relay, 0).unwrap();
+            pull(&daemon, &relay, 0).unwrap();
+            let first = doctor(&daemon).unwrap()["problem"].clone();
+            announce(&daemon);
+            if older_tail {
+                let store = daemon.arc_store().unwrap();
+                let record = store.get_record("event_relay", "cursor").unwrap().unwrap();
+                let mut body = record.body;
+                body.as_object_mut().unwrap().remove("at_ms");
+                store
+                    .cas_update("event_relay", "cursor", record.generation, &body)
+                    .unwrap();
+            }
+            drop(daemon);
+            clock.advance(hours * 60 * 60_000);
+            let daemon = Daemon::open(&root).unwrap().with_clock(clock);
+            pull(&daemon, &relay, 0).unwrap();
+            assert_ne!(doctor(&daemon).unwrap()["problem"], first);
+            announce(&daemon);
+            assert_eq!(
+                notices.borrow().len(),
+                2,
+                "{hours} hours, older tail {older_tail}"
+            );
+            serving.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_legacy_gap_keeps_its_identity_when_catch_up_continues() {
+    use ouro_daemon::senses::events::{doctor, doctor_lines};
+    use ouro_daemon::senses::peers::{Doctor, tell_red};
+    use std::cell::{Cell, RefCell};
+
+    for pause in [0, 25 * 60 * 60_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("events-token");
+        std::fs::write(&token, "synthetic").unwrap();
+        let (url, _) = relay_server(vec![
+            (200, json!({"events":[github_event(7,"d7")],"cursor":7})),
+            (200, json!({"events":[github_event(20,"d20")],"cursor":20})),
+            (200, json!({"events":[github_event(24,"d24")],"cursor":24})),
+            (200, json!({"events":[],"cursor":24})),
+            (200, json!({"events":[github_event(40,"d40")],"cursor":40})),
+        ]);
+        let w = world(Some(json!({"enabled":true,"relay":url,"tokenFile":token})));
+        let relay = Relay::of(&w.daemon).unwrap();
+        pull(&w.daemon, &relay, 0).unwrap();
+        pull(&w.daemon, &relay, 0).unwrap();
+        let store = w.daemon.arc_store().unwrap();
+        let record = store.get_record("event_relay", "cursor").unwrap().unwrap();
+        let mut legacy = record.body;
+        let mut gap = legacy["gaps"][0].clone();
+        gap.as_object_mut().unwrap().remove("id");
+        let body = legacy.as_object_mut().unwrap();
+        body.remove("gaps");
+        body.remove("catching_up");
+        body.insert("gap".into(), gap);
+        store
+            .cas_update("event_relay", "cursor", record.generation, &legacy)
+            .unwrap();
+        let first = doctor(&w.daemon).unwrap()["problem"].clone();
+        let observer = tempfile::tempdir().unwrap();
+        let observer_store = ouro_arc::ArcStore::open_bundle(observer.path()).unwrap();
+        let seen = RefCell::new(Doctor::default());
+        let legacy_view = Cell::new(true);
+        let count = || observer_store.list_scheduled_tasks().unwrap().len();
+        let tell = || {
+            let lines: Vec<Value> = doctor_lines(&doctor(&w.daemon).unwrap())
+                .into_iter()
+                .map(|mut line| {
+                    line["area"] = json!("events");
+                    if legacy_view.get() {
+                        line["problem"] = json!("missed relayed events");
+                    }
+                    line
+                })
+                .collect();
+            let mut state: Doctor =
+                serde_json::from_value(serde_json::to_value(&*seen.borrow()).unwrap()).unwrap();
+            tell_red(
+                observer.path(),
+                "watcher",
+                &mut state,
+                &lines,
+                w.clock.now_ms(),
+                &|fresh, id| {
+                    let task = observer_store.wake_task(
+                        id.unwrap().into(),
+                        "gap".into(),
+                        fresh.join("\n"),
+                        "family",
+                        w.clock.now_ms(),
+                    );
+                    match observer_store.put_record(
+                        ouro_arc::KIND_SCHEDULED_TASKS,
+                        &task.id,
+                        &serde_json::to_value(&task).unwrap(),
+                    ) {
+                        Ok(_) | Err(ouro_arc::ArcError::AlreadyExists { .. }) => Ok(()),
+                        Err(error) => Err(error.to_string()),
+                    }
+                },
+            )
+            .unwrap();
+            *seen.borrow_mut() = state;
+        };
+        tell();
+        legacy_view.set(false);
+        assert_eq!(count(), 1);
+        w.clock.advance(pause);
+        pull(&w.daemon, &relay, 0).unwrap();
+        assert_eq!(doctor(&w.daemon).unwrap()["problem"], first);
+        tell();
+        assert_eq!(count(), 1);
+        pull(&w.daemon, &relay, 0).unwrap();
+        pull(&w.daemon, &relay, 0).unwrap();
+        assert_ne!(
+            doctor(&w.daemon).unwrap()["problem"],
+            first,
+            "another gap in the same clock tick is distinct"
+        );
+        tell();
+        assert_eq!(count(), 2);
+        tell();
+        assert_eq!(count(), 2);
+    }
 }
 
 #[test]

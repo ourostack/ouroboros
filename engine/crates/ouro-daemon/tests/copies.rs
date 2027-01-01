@@ -5,6 +5,10 @@
 //! "One answer per message").
 
 use crate::copy_repos::{git, init_bundle, init_remote};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 #[cfg(unix)]
 use ouro_arc::extract_habit_status;
 use ouro_arc::{ArcStore, ScheduledTask};
@@ -18,7 +22,7 @@ use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
     AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
-    report_at, turn_of,
+    report_at, say_stopped_from, turn_of,
 };
 use ouro_daemon::sense_bridge::{DaemonTurnRunner, host_config_from_daemon};
 use ouro_daemon::senses::peers;
@@ -638,21 +642,26 @@ fn total(copies: &[&Copy], what: &str) -> usize {
 }
 
 fn check_peer(copy: &Copy, areas: &[&str]) {
+    let lines = areas
+        .iter()
+        .map(|area| json!({"area":area, "ok":false, "says":"down for 3 h", "problem":"offline"}))
+        .collect();
+    check_peer_lines(copy, lines);
+}
+
+fn check_peer_lines(copy: &Copy, lines: Vec<Value>) {
     let dir = copy.daemon.bundle().root().join("state/senses/a2a");
     std::fs::create_dir_all(&dir).unwrap();
     let peer = json!({"name":"A Friendly Alias", "did":"did:example:other", "url":"http://box"});
     std::fs::write(dir.join("peers.json"), json!([peer]).to_string()).unwrap();
     let card = json!({"name":"other", "metadata":{"ouro":{"machine":"box"}}});
-    let lines = areas
-        .iter()
-        .map(|area| json!({"area":area, "ok":false, "says":"down for 3 h", "problem":"offline"}));
     peers::check(
         &copy.daemon,
         &|_| Ok(card.clone()),
         &|_, _| None,
         &|_| Some(String::new()),
         &|_| false,
-        &|_, _| Ok(lines.clone().collect()),
+        &|_, _| Ok(lines.clone()),
     )
     .unwrap();
 }
@@ -720,6 +729,65 @@ fn peer_warning_from_fleet_counts_only_the_finished_turn_in_a_readable_note() {
         let tasks = b.store.list_scheduled_tasks().unwrap();
         assert_eq!(tasks.len(), wakes, "outcome={outcome}, readable={readable}");
     }
+}
+
+#[test]
+fn a_fleet_gap_completion_is_shared_without_losing_new_gaps_or_other_reminders() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let problem = format!("missed relayed events at {T0}-1");
+    let key = "doctor-gap:0123456789abcdef";
+    let said = json!({(format!("other events: {problem}")): {
+        "says":"other events: first gap", "at_ms":T0, "probe":true, "peer_turn":key,
+        "pending":true, "inbound_key":key, "message":"first gap"
+    }});
+    std::fs::write(
+        peers::doctor_said(a.daemon.bundle().root()),
+        said.to_string(),
+    )
+    .unwrap();
+    let mut request = TurnRequest::new("mcp:local:doctor", "first gap");
+    request.transport = Some("mcp".into());
+    request.inbound_key = Some(key.into());
+    assert_eq!(
+        a.daemon.run_turn(&request, &SyntheticModel).unwrap().status,
+        "completed"
+    );
+    a.copies.beat();
+    w.clock.advance(MINUTE);
+    b.copies.beat();
+    assert!(
+        peers::heard_warnings(b.daemon.bundle().root(), w.clock.now_ms())
+            .contains_key(&peers::warning_id("other", &format!("events: {problem}")))
+    );
+    let gap = |problem: &str, says: &str| json!({"area":"events","ok":false,"problem":problem,"says":says});
+    let mail = json!({"area":"mail","ok":false,"problem":"offline","says":"mail is down"});
+    let first = vec![gap(&problem, "first gap"), mail.clone()];
+    check_peer_lines(&b, first.clone());
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("first gap"), 0);
+    assert_eq!(b.asked("mail is down"), 1);
+    w.clock.advance(peers::SAY_AGAIN.as_millis() as u64);
+    check_peer_lines(&b, first);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("first gap"), 0);
+    assert_eq!(b.asked("mail is down"), 2);
+    w.clock.advance(peers::READ_EVERY.as_millis() as u64);
+    let next = format!("missed relayed events at {}-2", w.clock.now_ms());
+    check_peer_lines(&b, vec![gap(&next, "second gap"), mail]);
+    let task = b
+        .store
+        .list_scheduled_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|task| task.enabled && task.prompt.contains("second gap"))
+        .unwrap();
+    assert!(task.id.starts_with("doctor-gap-"));
+    assert!(task.peer_warnings.is_some());
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("first gap"), 0);
+    assert_eq!(b.asked("second gap"), 1);
+    assert_eq!(b.asked("mail is down"), 2);
 }
 
 #[test]
@@ -985,6 +1053,57 @@ fn a_job_handed_off_keeps_its_place() {
         let before = place(copy, "from-before");
         assert_eq!(before, ouro_arc::Source::default(), "{}", copy.machine);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copied_database_leaves_what_a_job_waits_for_to_its_machine() {
+    let w = World::new();
+    let first = w.start("mini");
+    w.pass(MINUTE, &[&first]);
+    let job = json!({
+        "title": "Ship it", "job": "Merge it once CI is green.", "done_when": "It is merged.",
+    });
+    let made = tool_on(&first, "hand_off", job).unwrap();
+    let id = made["handed_off"][0].as_str().unwrap();
+    let due = w.clock.now_ms() + 10 * MINUTE;
+    let (name, words) = ("look".to_string(), "See whether CI is green.".to_string());
+    let mut task = (first.store).wake_task(name.clone(), name, words, "family", due);
+    task.created_by_session = Some(format!("scheduled:{id}"));
+    first.store.create_scheduled_task(&task).unwrap();
+    let to = w.root("studio").join("state/ouro.db");
+    let live = ouro_arc::bundle_db_path(&w.root("mini"));
+    let db = rusqlite::Connection::open(live).unwrap();
+    db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+    let copy = w.start("studio");
+    w.pass(20 * MINUTE, &[&copy, &first]);
+    assert_eq!(copy.asked("See whether CI is green."), 0);
+    assert!(first.asked("See whether CI is green.") > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_handed_off_job_waits_for_stays_on_its_machine() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let job = json!({
+        "title": "Ship it", "job": "Merge it once CI is green.", "done_when": "It is merged.",
+    });
+    let made = tool_on(&a, "hand_off", job).unwrap();
+    let id = made["handed_off"][0].as_str().unwrap();
+    let due = T0 + 90 * MINUTE;
+    let mut task = (a.store).wake_task("look".into(), "look".into(), "Look.".into(), "family", due);
+    task.created_by_session = Some(format!("scheduled:{id}"));
+    a.store.create_scheduled_task(&task).unwrap();
+    a.remind("oven", due);
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let copied = |id: &str| b.store.get_scheduled_task(id).unwrap().is_some();
+    assert!(copied("oven"), "an ordinary task is shared");
+    assert!(
+        !copied("look"),
+        "only the job's machine knows whom it wakes"
+    );
 }
 
 #[cfg(unix)]
@@ -2630,6 +2749,50 @@ fn a_copy_on_its_own_answers_at_once_and_knows_the_others_by_their_notes() {
     assert_eq!(a.asked("question two"), 1);
 }
 
+/// The first of `private` that can be read in `log`, and where, without the text around it. A
+/// commit there is a line of addresses, then its message. A sealed line's own letters can spell a
+/// short name by chance, so a line that opens with one of `keys` isn't searched.
+fn shown(log: &str, keys: &[XChaCha20Poly1305], private: &[&str]) -> Option<String> {
+    let sealed = |line: &str| {
+        let bytes = BASE64.decode(line).unwrap_or_default();
+        bytes.split_at_checked(24).is_some_and(|(nonce, sealed)| {
+            let nonce = XNonce::from_slice(nonce);
+            keys.iter().any(|key| key.decrypt(nonce, sealed).is_ok())
+        })
+    };
+    log.lines().filter(|line| !sealed(line)).find_map(|line| {
+        let name = private.iter().find(|name| line.contains(**name))?;
+        let field = match line.contains('@') {
+            true => "addresses",
+            false => "message",
+        };
+        Some(format!("{name} in a commit's {field}"))
+    })
+}
+
+#[test]
+fn a_name_shown_in_a_note_is_told_from_the_same_letters_in_its_sealed_text() {
+    let key = XChaCha20Poly1305::new(&[7; 32].into());
+    // The nonce comes first, so this one makes the sealed text start with "mini".
+    let mut bytes = BASE64.decode("mini").unwrap();
+    bytes.resize(24, 0);
+    let note = key.encrypt(XNonce::from_slice(&bytes), &b"a note"[..]);
+    bytes.extend(note.unwrap());
+    let sealed = BASE64.encode(bytes);
+    assert!(sealed.starts_with("mini"));
+    let keys = [key];
+    let look = |log: String| shown(&log, &keys, &["bins", "mini"]);
+    assert_eq!(look(format!("twin@work twin@work\n{sealed}\n")), None);
+    let message = Some("mini in a commit's message".to_string());
+    let plain = BASE64.encode([0; 48]);
+    for exposed in ["mini", &format!("{sealed}mini"), &format!("mini{plain}")] {
+        let log = format!("twin@work twin@work\n{sealed}\n{exposed}\n");
+        assert_eq!(look(log), message);
+    }
+    let addresses = Some("mini in a commit's addresses".to_string());
+    assert_eq!(look(format!("twin@mini twin@work\n{sealed}\n")), addresses);
+}
+
 #[test]
 fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor() {
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
@@ -2653,9 +2816,12 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     let said = String::from_utf8(out.stdout).unwrap();
     assert!(said.len() > 100);
     assert!(said.contains("twin@work twin@work") && !said.contains("localhost"));
-    for private in ["15550199", "bins", "imessage", "mini"] {
-        assert!(!said.contains(private), "{private}");
-    }
+    let keys = ["mini", "studio"].map(|machine| {
+        let key = std::fs::read_to_string(w.root(machine).join("state/copies.key")).unwrap();
+        XChaCha20Poly1305::new_from_slice(&BASE64.decode(key.trim()).unwrap()).unwrap()
+    });
+    let private = ["15550199", "bins", "imessage", "mini"];
+    assert_eq!(shown(&said, &keys, &private), None);
     let seen = report(&w.root("mini"), w.clock.now_ms());
     let seen = seen.as_array().unwrap();
     assert!(
@@ -2754,6 +2920,49 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
     assert_eq!(studio["senses"], json!(["imessage"]));
 }
 
+/// A daemon that a signal ended sent no last note, so `down` leaves it from what is on disk.
+#[test]
+fn a_copy_whose_daemon_is_gone_is_said_to_have_stopped() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    b.copies.beat();
+    a.copies.beat();
+    b.copies.beat();
+    let studio = |w: &World| {
+        let said = report(&w.root("mini"), w.clock.now_ms());
+        let mut all = said.as_array().unwrap().iter();
+        all.find(|c| c["name"] == "studio").unwrap().clone()
+    };
+    a.copies.beat();
+    let before = studio(&w);
+    assert_eq!(before["stopped"], false, "{before}");
+
+    let say = |gone: bool| {
+        let place = w.place("studio", "studio", "host-studio");
+        say_stopped_from(place, b.store.clone(), w.clock.clone(), &|| gone)
+    };
+    assert_eq!(say(false), Ok(false), "it was started again");
+    a.copies.beat();
+    assert_eq!(studio(&w)["stopped"], false);
+
+    let (key, away) = (
+        w.root("studio").join("state/copies.key"),
+        w.dir.path().join("key"),
+    );
+    std::fs::rename(&key, &away).unwrap();
+    assert!(say(true).unwrap_err().contains("copies.key"));
+    std::fs::rename(&away, &key).unwrap();
+
+    assert_eq!(say(true), Ok(true));
+    a.copies.beat();
+    let after = studio(&w);
+    assert_eq!(after["stopped"], true, "{after}");
+    for kept in ["senses", "answers", "teams"] {
+        assert_eq!(after[kept], before[kept]);
+    }
+    assert_eq!(say(true), Ok(true), "they know already");
+}
+
 /// The read it cuts off itself doesn't mean that its last note can't get through.
 #[test]
 fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {
@@ -2776,6 +2985,309 @@ fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {
     let mut studio = said.as_array().unwrap().iter();
     let studio = studio.find(|c| c["name"] == "studio").unwrap();
     assert_eq!(studio["stopped"], true, "{studio}");
+}
+
+use ouro_daemon::heart::copies::{Kind, had_elsewhere_at};
+
+/// A daemon that stops has closed its senses, and the machine an agent left may be gone for good.
+#[test]
+fn a_machine_gone_for_weeks_still_says_what_last_worked_there() {
+    const DAYS: u64 = 24 * 60 * MINUTE;
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    // It comes up again with nothing connected, and says so.
+    let again = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(Here::default),
+        b.daemon.telemetry_sink(),
+    );
+    w.clock.advance(2 * DAYS);
+    again.beat();
+    // It is up, which is no word that it still does what it did two days ago.
+    let a = w.start("mini");
+    a.copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    let texts = found.find(Kind::Sense, "imessage").unwrap();
+    assert!(texts.ago_ms >= 2 * DAYS && !texts.alive, "{texts:?}");
+    w.clock.advance(30 * DAYS);
+
+    a.copies.beat();
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert_eq!(found.machines, ["studio"]);
+    let texts = found.had.iter().find(|h| h.name == "imessage").unwrap();
+    assert_eq!((texts.kind, texts.on.as_str()), (Kind::Sense, "studio"));
+    assert!(texts.ago_ms >= 32 * DAYS && !texts.alive, "{texts:?}");
+    // Every machine lists its own tasks, so a move can't lose that.
+    let tasks = For::ListScheduledTasks.tool();
+    assert!(found.had.iter().all(|h| h.name != tasks), "{found:?}");
+}
+
+/// The network may come up between the first look at the notes and this copy's own.
+#[test]
+fn a_first_note_waits_until_the_last_one_was_read() {
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    std::fs::remove_dir_all(w.root("studio").join("state/copies.git")).unwrap();
+    let reads = |by: &str| {
+        let config = ["config", "remote.origin.uploadpack", by];
+        git(&w.root("studio"), &config);
+    };
+    reads("false");
+    let again = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(Here::default),
+        b.daemon.telemetry_sink(),
+    );
+    w.clock.advance(MINUTE);
+    again.beat();
+    reads("git-upload-pack");
+    again.beat();
+
+    w.start("mini").copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert!(found.find(Kind::Sense, "imessage").is_some(), "{found:?}");
+}
+
+/// The notes may be fetched, and git then fail to list them.
+#[test]
+fn a_first_note_waits_until_the_last_one_could_be_listed() {
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    // What isn't a note has no date, and stops the listing.
+    let remote = w.dir.path().join("remote.git");
+    let file = w.dir.path().join("not-a-note");
+    std::fs::write(&file, "not a note").unwrap();
+    let blob = Command::new("git")
+        .arg("-C")
+        .arg(&remote)
+        .args(["hash-object", "-w"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(blob.status.success(), "{blob:?}");
+    let blob = String::from_utf8(blob.stdout).unwrap();
+    let odd = "refs/ouro/copies/odd";
+    git(&remote, &["update-ref", odd, blob.trim()]);
+    let again = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(Here::default),
+        b.daemon.telemetry_sink(),
+    );
+    w.clock.advance(MINUTE);
+    again.beat();
+    git(&remote, &["update-ref", "-d", odd]);
+    again.beat();
+
+    w.start("mini").copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert!(found.find(Kind::Sense, "imessage").is_some(), "{found:?}");
+}
+
+/// A copy on its own seldom writes a note, and its machine may stop without a last one.
+#[test]
+fn a_copy_on_its_own_says_at_once_what_newly_works() {
+    let w = World::new();
+    let b = w.start("studio");
+    let servers = Arc::new(Mutex::new(vec![("notes".to_string(), Some(false))]));
+    let up = Arc::clone(&servers);
+    let copies = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(move || Here {
+            servers: Some(up.lock().unwrap().clone()),
+            ..Here::default()
+        }),
+        b.daemon.telemetry_sink(),
+    );
+    copies.beat();
+    w.clock.advance(5 * MINUTE);
+    copies.beat();
+    assert!(copies.alone());
+    copies.beat();
+    servers.lock().unwrap()[0].1 = Some(true);
+    w.clock.advance(MINUTE);
+    copies.beat();
+
+    w.start("mini").copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert!(found.find(Kind::Server, "notes").is_some(), "{found:?}");
+}
+
+/// Has `machine`'s note on the remote read as a build before notes said what worked wrote it.
+fn as_an_older_build_wrote_it(w: &World, machine: &str, senses: Value, answers: Value) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use chacha20poly1305::aead::Aead;
+    use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
+    let remote = w.dir.path().join("remote.git");
+    let name = format!("refs/ouro/copies/{machine}");
+    let said = |args: &[&str]| {
+        let mut run = Command::new("git");
+        run.args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-C"]);
+        let out = run.arg(&remote).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let key = std::fs::read_to_string(w.root(machine).join("state/copies.key")).unwrap();
+    let key = XChaCha20Poly1305::new_from_slice(&BASE64.decode(key.trim()).unwrap()).unwrap();
+    let line = said(&["log", "-1", "--format=%s", &name]);
+    let sealed = BASE64.decode(line).unwrap();
+    let (nonce, text) = sealed.split_at(24);
+    let nonce = XNonce::from_slice(nonce);
+    let mut note: Value = serde_json::from_slice(&key.decrypt(nonce, text).unwrap()).unwrap();
+    for new in ["worked", "before", "older", "lost"] {
+        assert!(note.as_object_mut().unwrap().remove(new).is_some(), "{new}");
+    }
+    note["senses"] = senses;
+    note["answers"] = answers;
+    let text = key.encrypt(nonce, note.to_string().as_bytes()).unwrap();
+    let line = BASE64.encode([nonce.as_slice(), &text].concat());
+    let tree = said(&["rev-parse", &format!("{name}^{{tree}}")]);
+    let made = said(&["commit-tree", &tree, "-m", &line]);
+    said(&["update-ref", &name, &made]);
+}
+
+/// The Ouro on the old machine is updated on its last day, and nothing connects after that.
+#[test]
+fn a_new_build_keeps_what_the_old_builds_note_said() {
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    let whereabouts = For::Whereabouts.tool();
+    as_an_older_build_wrote_it(&w, "studio", json!(["imessage"]), json!([whereabouts]));
+    let servers = Arc::new(Mutex::new(vec![
+        ("notes".to_string(), None),
+        ("bank".to_string(), None),
+    ]));
+    let up = Arc::clone(&servers);
+    let again = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(move || Here {
+            servers: Some(up.lock().unwrap().clone()),
+            ..Here::default()
+        }),
+        b.daemon.telemetry_sink(),
+    );
+    w.clock.advance(MINUTE);
+    again.beat();
+
+    let a = w.start("mini");
+    a.copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    let texts = found.find(Kind::Sense, "imessage").unwrap();
+    assert!(texts.ago_ms >= MINUTE && !texts.alive, "{texts:?}");
+    assert!(found.find(Kind::Reader, whereabouts).is_some(), "{found:?}");
+    assert_eq!(found.older, ["studio"]);
+
+    // Once each tool server was started, it has said which work, also when one can't be.
+    servers.lock().unwrap()[0].1 = Some(true);
+    w.clock.advance(MINUTE);
+    again.beat();
+    a.copies.beat();
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert_eq!(found.older, ["studio"], "one wasn't tried");
+    servers.lock().unwrap()[1].1 = Some(false);
+    w.clock.advance(MINUTE);
+    again.beat();
+    a.copies.beat();
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert!(found.find(Kind::Server, "notes").is_some(), "{found:?}");
+    assert!(found.older.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_machine_that_was_off_when_the_key_was_replaced_says_that_it_lost_its_record() {
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    for machine in ["studio", "mini"] {
+        let new = format!("{}A=", "B".repeat(42));
+        std::fs::write(w.root(machine).join("state/copies.key"), new).unwrap();
+    }
+    let start = || {
+        Copies::new(
+            w.place("studio", "studio", "host-studio"),
+            b.store.clone(),
+            w.clock.clone(),
+            Box::new(Here::default),
+            b.daemon.telemetry_sink(),
+        )
+    };
+    w.clock.advance(MINUTE);
+    start().beat();
+    // It still says so after another start.
+    w.clock.advance(MINUTE);
+    start().beat();
+
+    w.start("mini").copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert_eq!(
+        (found.unreadable, &found.lost[..]),
+        (0, &["studio".to_string()][..])
+    );
+}
+
+/// As above, and the machine that was off is then replaced by one its home folder was copied to.
+#[test]
+fn a_machine_copied_from_one_whose_note_cannot_be_read_says_so() {
+    let w = World::new();
+    w.start_as("studio", "studio", "host-studio").copies.beat();
+    w.bundle("laptop");
+    for machine in ["studio", "mini", "laptop"] {
+        let new = format!("{}A=", "B".repeat(42));
+        std::fs::write(w.root(machine).join("state/copies.key"), new).unwrap();
+    }
+    w.start("laptop").copies.beat();
+    let place = w.place("mini", "studio", "host-mini");
+    let lost = || {
+        let found = had_elsewhere_at(&place, w.clock.now_ms());
+        assert_eq!(found.machines, ["laptop"], "{found:?}");
+        assert!(found.lost.is_empty(), "{found:?}");
+        found.lost_here
+    };
+    let new = w.start_as("mini", "studio", "host-mini");
+    for _ in 0..3 {
+        w.clock.advance(MINUTE);
+        new.copies.beat();
+        assert!(lost());
+    }
+}
+
+/// Migration Assistant copies the home folder, so both Macs have the same machine id.
+#[test]
+fn a_machine_copied_from_another_says_what_worked_on_that_one() {
+    let w = World::new();
+    let old = w.start_as("studio", "studio", "host-studio");
+    old.copies.beat();
+    let new = w.start_as("mini", "studio", "host-mini");
+    let place = w.place("mini", "studio", "host-mini");
+    // Its own notes replace the old one's, and keep what that one said.
+    for _ in 0..3 {
+        new.copies.beat();
+        w.clock.advance(MINUTE);
+        let found = had_elsewhere_at(&place, w.clock.now_ms());
+        let texts = found.find(Kind::Sense, "imessage").unwrap();
+        assert!(texts.on.contains("copied from"), "{found:?}");
+        assert!(!texts.alive, "{found:?}");
+    }
 }
 
 /// Copies on one machine go down together, and two that share a machine id share one note, so
@@ -3065,6 +3577,34 @@ mod machine_loss {
             .status
     }
 
+    /// As when a restarted daemon hasn't read the notes yet.
+    #[test]
+    fn a_loss_declared_before_the_first_beat_keeps_what_last_worked_here() {
+        let w = World::new();
+        let mut b = w.start("studio");
+        b.copies.beat();
+        // The backup has a watch the other machine kept.
+        b.machine = "mini";
+        watch(&b, "build", T0);
+        b.machine = "studio";
+        b.copies = Arc::new(Copies::new(
+            w.place("studio", "studio", "host-studio"),
+            b.store.clone(),
+            w.clock.clone(),
+            Box::new(Here::default),
+            b.daemon.telemetry_sink(),
+        ));
+        w.clock.advance(MINUTE);
+        let said = declare(&b, "mini", Trust::Family).unwrap();
+        assert!(!said.to_string().contains("have not been told"), "{said}");
+        b.copies.beat();
+
+        w.start("mini").copies.beat();
+        let place = w.place("mini", "mini", "host-mini");
+        let found = had_elsewhere_at(&place, w.clock.now_ms());
+        assert!(found.find(Kind::Sense, "imessage").is_some(), "{found:?}");
+    }
+
     #[test]
     fn unknown_is_a_separate_group_and_a_copied_job_is_only_a_record() {
         let w = World::new();
@@ -3149,6 +3689,77 @@ mod machine_loss {
         new.copies.beat();
         old.copies.beat();
         assert!(old.store.machine_losses().unwrap().is_empty());
+    }
+
+    /// Doctor's findings about machines it waits for, as `(message, repair)`.
+    fn waited_for(copy: &Copy) -> Vec<(String, String)> {
+        let doctor = copy.daemon.doctor();
+        let found = doctor["diagnostics"].as_array().unwrap().iter();
+        found
+            .filter(|d| d["code"] == "waiting_for_machine")
+            .map(|d| {
+                let text = |key: &str| d[key].as_str().unwrap().to_string();
+                (text("message"), text("repair"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_expired_watch_on_a_silent_machine_is_named_only_for_its_cut_off_turn() {
+        // Known from the copied database, and from the other machine's note alone.
+        for copied in [true, false] {
+            let w = World::new();
+            let old = w.start("mini");
+            if !copied {
+                w.copy_database();
+            }
+            watch(&old, "expired", T0);
+            watch(&old, "cut-off", T0);
+            watch(&old, "live", T0 + 30 * MINUTE);
+            old.copies.beat();
+            w.clock.advance(35 * MINUTE);
+            cut_off_in(
+                &old.store,
+                "scheduled:cut-off",
+                "scheduled:cut-off:1",
+                w.clock.now_ms(),
+            );
+            old.copies.beat();
+            if copied {
+                w.copy_database();
+            }
+            let new = w.start("studio");
+            w.clock.advance(20 * MINUTE);
+            new.copies.beat();
+            let before = waited_for(&new);
+            assert_eq!(before.len(), 1, "{before:?}");
+            assert!(before[0].0.contains("`expired`"), "{before:?}");
+
+            w.clock.advance(10 * MINUTE);
+            new.copies.beat();
+            let after = waited_for(&new);
+            assert_eq!(after.len(), 1, "{after:?}");
+            let (message, repair) = &after[0];
+            assert!(!message.contains("`expired`"), "{message}");
+            assert!(message.contains("watch `live`"), "{message}");
+            if copied {
+                assert!(message.contains("turn `scheduled:cut-off:1`"), "{message}");
+            }
+            assert!(repair.contains("`cancel_scheduled_task`"), "{repair}");
+            assert!(repair.contains("`declare_machine_lost`"), "{repair}");
+
+            // Once the last has expired too, only the turn is left to name.
+            w.clock.advance(30 * MINUTE);
+            new.copies.beat();
+            let last = waited_for(&new);
+            assert!(!format!("{last:?}").contains("`live`"), "{last:?}");
+            if copied {
+                assert!(last[0].0.contains("scheduled:cut-off:1"), "{last:?}");
+            }
+
+            let ended = declare(&new, "mini", Trust::Family).unwrap();
+            assert_eq!(ended["ended_watches"]["live"]["what"], "report live");
+        }
     }
 
     #[test]
@@ -5221,6 +5832,63 @@ fn a_handed_reminder_withdrawn_before_dispatch_reports_loss_even_after_a_crash()
 }
 
 #[test]
+fn a_refusal_before_handoff_on_another_copy_releases_the_words_only_when_nothing_went() {
+    struct RefuseOnce(AtomicBool);
+    impl SenseHandler for RefuseOnce {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            if self.0.swap(false, SeqCst) {
+                let mut error = RpcError::new(code::RETRYABLE, "helper offline");
+                error.data = Some(json!({"nothing_sent":true}));
+                return Err(error);
+            }
+            Ok(DeliveryReceipt {
+                external_message_id: "accepted".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let w = World::new();
+    let (mut first, mut second) = (w.start("mini"), w.start("studio"));
+    w.takes_teams_for_imessage(&mut first);
+    w.takes_teams_for_imessage(&mut second);
+    first.sense = w.connect_as(
+        "imessage",
+        &first,
+        Capabilities::default(),
+        Arc::new(RefuseOnce(true.into())),
+    );
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let send = |key: &'static str| {
+        let copies = second.copies.clone();
+        until_sent(
+            &w,
+            &up,
+            std::thread::spawn(move || {
+                copies.send_through_another(
+                    For::SendMessage,
+                    "cli:here",
+                    Trust::Family,
+                    key,
+                    &json!({"sense":"imessage","conversation_id":"room","text":"ready"}),
+                    &[],
+                    &CancelToken::new(),
+                )
+            }),
+        )
+    };
+    let failed = send("first").unwrap_err();
+    assert!(
+        failed.never_sent && failed.why.contains("helper offline"),
+        "{failed:?}"
+    );
+    assert!(!failed.why.contains("may have gone out"), "{failed:?}");
+    let receipt: Value = serde_json::from_str(&send("second").unwrap()).unwrap();
+    assert_eq!(receipt["delivered"], true);
+}
+
+#[test]
 fn a_message_goes_out_once_through_the_copy_that_has_the_sense() {
     let (w, first, second, teams) = teams_on_the_first();
     let on = second.copies.senses_elsewhere();
@@ -5369,10 +6037,11 @@ fn refusing(w: &World, what: &str) -> PathBuf {
 
 #[test]
 fn a_message_that_cannot_be_handed_over_is_tried_until_it_is_too_old_and_then_is_unsent() {
-    for comes_back in [true, false] {
+    // Rejecting just the route must also keep the message out of the other copy's inbox.
+    for (refused, comes_back) in [("calls", true), ("calls", false), ("unconfirmed", false)] {
         let (w, first, second, teams) = teams_on_the_first();
         let up = [&first, &second];
-        let hook = refusing(&w, "calls");
+        let hook = refusing(&w, refused);
         let send = sending(&second, "ready", "call-1");
         std::thread::sleep(Duration::from_secs(3));
         w.pass(MINUTE, &up);
@@ -5388,6 +6057,58 @@ fn a_message_that_cannot_be_handed_over_is_tried_until_it_is_too_old_and_then_is
         }
         assert_eq!(sent_by(&teams), usize::from(comes_back));
     }
+}
+
+#[test]
+fn a_saved_receipt_without_its_row_blocks_both_refusal_and_handoff() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let store = &second.store;
+    let now = w.clock.now_ms();
+    let key = "call-1";
+    store
+        .begin_side_effect(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: ouro_sense_sdk::method::OUTBOUND,
+                digest: "synthetic",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            now,
+        )
+        .unwrap();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_receipt BEFORE UPDATE ON side_effect_journal
+         WHEN NEW.status = 'receipt' BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;",
+    )
+    .unwrap();
+    assert!(
+        store
+            .record_receipt(key, &json!({"external_message_id":"sent"}), now)
+            .is_err()
+    );
+    db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+    db.execute(
+        "DELETE FROM side_effect_journal WHERE idempotency_key = ?1",
+        [key],
+    )
+    .unwrap();
+    assert!(store.has_saved_receipt(key).unwrap());
+
+    for paused in [true, false] {
+        store.set_flag("paused", paused, now).unwrap();
+        let error = until_sent(&w, &[&first, &second], sending(&second, "ready", key)).unwrap_err();
+        assert!(!error.never_sent, "{error:?}");
+        assert_eq!(sent_by(&teams), 0);
+    }
+    assert!(
+        store
+            .flight_events(&ouro_arc::day_from_ms(now))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed" || e["idempotency_key"] != key)
+    );
 }
 
 #[test]
@@ -5483,6 +6204,14 @@ fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
     let again = sending_to(&second, "a:chat", "ready", "call-2");
     let said = until_sent(&w, &up, again).unwrap_err();
     assert!(!said.never_sent && said.why.contains("paused"), "{said:?}");
+    assert!(
+        first
+            .store
+            .flight_events(&ouro_arc::day_from_ms(w.clock.now_ms()))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed")
+    );
     hangs.store(false, SeqCst);
 }
 
@@ -5644,6 +6373,15 @@ fn a_message_that_waits_for_another_copy_is_taken_back_when_its_sender_is_paused
 /// the sense has moved on.
 #[test]
 fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
+    takeover_after_lost_answer(true);
+}
+
+#[test]
+fn a_withdrawn_call_with_a_lost_answer_is_not_a_fresh_send_on_takeover() {
+    takeover_after_lost_answer(false);
+}
+
+fn takeover_after_lost_answer(crashed_before_withdrawal: bool) {
     let (w, first, second, teams) = teams_on_the_first();
     let hook = refusing(&w, "answers");
     let send = sending(&second, "ready", "call-1");
@@ -5656,14 +6394,17 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     until_sent(&w, &[&second], send).unwrap_err();
     drop(second);
     std::fs::remove_file(&hook).unwrap();
-    // It never got to take its call back.
-    let (commit, at) = left.split_once(' ').unwrap();
-    let put_back = Command::new("git")
-        .arg("--git-dir")
-        .arg(w.dir.path().join("remote.git"))
-        .args(["update-ref", at, commit])
-        .status();
-    assert!(put_back.unwrap().success());
+    if crashed_before_withdrawal {
+        let (commit, at) = left.split_once(' ').unwrap();
+        let put_back = Command::new("git")
+            .arg("--git-dir")
+            .arg(w.dir.path().join("remote.git"))
+            .args(["update-ref", at, commit])
+            .status();
+        assert!(put_back.unwrap().success());
+    } else {
+        assert_eq!(calls_left(&w), "");
+    }
     teams.sense.shutdown();
     until_teams_is_gone(&first);
     for machine in ["air", "pro"] {
@@ -5674,6 +6415,25 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     let up = [&first, &third, &fourth];
     w.pass(MINUTE, &up);
     assert_eq!(third.copies.senses_elsewhere()["teams"], ["pro"]);
+    let now = w.clock.now_ms();
+    third.store.set_flag("paused", true, now).unwrap();
+    let paused = sending(&third, "ready", "call-1")
+        .join()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        !paused.never_sent && paused.why.contains("paused"),
+        "{paused:?}"
+    );
+    assert!(
+        third
+            .store
+            .flight_events(&ouro_arc::day_from_ms(now))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed")
+    );
+    third.store.set_flag("paused", false, now).unwrap();
     // While it can't see what was left, it neither sends this nor says that nobody did.
     let (remote, away) = (
         w.dir.path().join("remote.git"),
@@ -5699,6 +6459,14 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
         (&json!(true), &json!("mini"))
     );
     assert_eq!(sent_by(&there), 0);
+    assert_eq!(teams.sent.lock().unwrap().as_slice(), ["ready"]);
+    let routes = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
+        .args(["for-each-ref", "refs/ouro/unconfirmed"])
+        .output()
+        .unwrap();
+    assert!(routes.status.success() && routes.stdout.is_empty());
 }
 
 /// The text goes out, and word of it can't get back before that machine goes quiet.
@@ -5776,7 +6544,7 @@ fn a_message_no_copy_can_send_is_said_to_be_unsent_and_why() {
     w.pass(6 * MINUTE, &[&second]);
     let said = sending(&second, "ready", "c").join().unwrap().unwrap_err();
     assert!(
-        said.never_sent && said.why.contains("can't be told"),
+        !said.never_sent && said.why.contains("can't be told"),
         "{said:?}"
     );
     assert_eq!(sent_by(&teams), 0);
@@ -5932,6 +6700,34 @@ fn tool_in(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Resul
         return Err(text.into());
     }
     Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()))
+}
+
+#[cfg(unix)]
+#[test]
+fn send_message_records_one_failure_before_handoff_when_paused_or_offline_everywhere() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(MINUTE, &[&first, &second]);
+    let now = w.clock.now_ms();
+    let store = &second.store;
+    store.set_flag("paused:imessage", true, now).unwrap();
+    for (sense, why) in [("imessage", "paused"), ("teams", "isn't connected")] {
+        let input = json!({"sense":sense, "conversation_id":"room", "text":"ready"});
+        let error = tool_on(&second, "send_message", input).unwrap_err();
+        assert!(error.contains(why), "{error}");
+        let events = store.flight_events(&ouro_arc::day_from_ms(now)).unwrap();
+        let mut failed = events.iter().filter(|e| {
+            e["event"] == "side_effect.failed"
+                && e["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains(why))
+        });
+        let key = failed.next().expect("missing refusal")["idempotency_key"]
+            .as_str()
+            .unwrap();
+        assert!(failed.next().is_none());
+        assert!(store.get_side_effect(key).unwrap().is_none());
+    }
 }
 
 #[cfg(unix)]
@@ -6742,6 +7538,10 @@ mod phone {
     }
 
     fn phone_on(w: &World, copy: &Copy) -> Phoning {
+        phone_that(w, copy, &[ActionName::VoicePlaceCall])
+    }
+
+    fn phone_that(w: &World, copy: &Copy, can: &[ActionName]) -> Phoning {
         let answered = json!({"call_id": "CA1", "to": "+15550142", "outcome": "answered"});
         let (rung, ends) = (Arc::default(), Arc::new(Mutex::new(Ok(answered))));
         let rings = Arc::new(AtomicBool::new(false));
@@ -6752,7 +7552,7 @@ mod phone {
         };
         let capabilities = Capabilities {
             voice_realtime: true,
-            actions: vec![ActionName::VoicePlaceCall.as_str().into()],
+            actions: can.iter().map(|a| a.as_str().into()).collect(),
             ..Capabilities::default()
         };
         let sense = w.connect_as("voice", copy, capabilities, Arc::new(line));
@@ -6792,6 +7592,22 @@ mod phone {
         assert_eq!(rung[0]["purpose"], "to say it's ready");
         assert_eq!(rung[0]["opening"], "Hi!");
         assert_eq!(calls_left(&w), "");
+    }
+
+    /// The turn that asked for it is on the other machine, so nobody could answer the voice there.
+    #[test]
+    fn a_phone_call_for_another_copy_is_not_the_voices_to_hold() {
+        let w = World::new();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let can = [ActionName::VoicePlaceCall, ActionName::VoiceFollow];
+        let phone = phone_that(&w, &first, &can);
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+        let receipt = until_sent(&w, &up, phoning(&second)).unwrap();
+        assert_eq!(receipt["outcome"], "answered");
+        let rung = phone.rung.lock().unwrap().clone();
+        assert_eq!(rung.len(), 1, "{rung:?}");
+        assert_eq!(rung[0].get("follow"), None);
     }
 
     #[test]
@@ -7491,6 +8307,7 @@ mod only_one_has {
     use super::*;
     use ouro_sense_sdk::{ActionName, ActionRequest, ActionResult};
     use std::io::BufRead;
+    use std::sync::atomic::AtomicUsize;
 
     /// A Find My: what it was asked, and what it answers.
     #[derive(Clone)]
@@ -7873,6 +8690,131 @@ mod only_one_has {
         timed("text-3", &both[1..]);
     }
 
+    /// The end of the read `asked` began on `from`, asked for again while it goes on.
+    fn until_read(
+        (w, up): (&World, &[&Copy]),
+        from: &Copy,
+        input: &Value,
+        mut asked: JoinHandle<Result<Value, String>>,
+    ) -> Result<Value, String> {
+        loop {
+            let said = until_sent(w, up, asked);
+            let goes_on = |v: &Value| v.as_str().is_some_and(|s| s.starts_with("Still reading"));
+            if !said.as_ref().is_ok_and(goes_on) {
+                return said;
+            }
+            asked = asks(from, "read_chat", input.clone());
+        }
+    }
+
+    #[test]
+    fn a_slow_read_on_another_machine_goes_on_there_and_its_answer_arrives() {
+        let w = World::new();
+        let folder = w.home("mini").join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&folder).unwrap();
+        let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+        let (held, methods) = (Arc::new(Mutex::new(())), Arc::new(Mutex::new(Vec::new())));
+        let (hold, log) = (Arc::clone(&held), Arc::clone(&methods));
+        std::thread::spawn(move || {
+            for stream in imsg.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                log.lock().unwrap().push(request["method"].clone());
+                drop(hold.lock().unwrap());
+                let chat = json!({"id": 7, "display_name": "Ski trip", "participants": ["Pat"]});
+                let sent = json!({"created_at": "T1", "sender": "Pat", "text": "at six"});
+                let answer = json!({"result": {"chats": [chat], "messages": [sent]}});
+                writeln!(stream, "{answer}").unwrap();
+            }
+        });
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+        let input = json!({"chat": "ski trip"});
+        let holding = held.lock().unwrap();
+        let said = until_sent(&w, &up, asks(&second, "read_chat", input.clone())).unwrap();
+        assert!(
+            said.as_str().unwrap().starts_with("Still reading"),
+            "{said}"
+        );
+        // Far past the two minutes a read used to have, and what one call to another Mac has.
+        for _ in 0..40 {
+            w.pass(15 * SECOND, &up);
+            first.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // It is out of reach for a while, and the read ends meanwhile.
+        w.pass(6 * MINUTE, &[&second]);
+        drop(holding);
+        w.pass(MINUTE, &up);
+        let asked = asks(&second, "read_chat", input.clone());
+        let said = until_read((&w, &up), &second, &input, asked).unwrap();
+        let said = said.as_str().unwrap();
+        assert!(
+            said.starts_with("Read on mini") && said.ends_with("Pat: at six"),
+            "{said}"
+        );
+        assert_eq!(*methods.lock().unwrap(), ["chats.list", "messages.history"]);
+        assert_eq!(left_of_calls(&w), "");
+    }
+
+    #[test]
+    fn a_machine_without_the_chat_reads_once_while_another_still_reads() {
+        let w = World::new();
+        w.bundle("attic");
+        let (held, attic_read) = (Arc::new(Mutex::new(())), Arc::new(AtomicUsize::new(0)));
+        for (machine, name) in [("attic", "Book club"), ("mini", "Ski trip")] {
+            let folder = w.home(machine).join(".ouro-cli/imsg");
+            std::fs::create_dir_all(&folder).unwrap();
+            let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+            let (hold, reads) = (Arc::clone(&held), Arc::clone(&attic_read));
+            std::thread::spawn(move || {
+                for stream in imsg.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    if machine == "attic" {
+                        reads.fetch_add(1, SeqCst);
+                    } else {
+                        drop(hold.lock().unwrap());
+                    }
+                    let chat = json!({"id": 7, "display_name": name, "participants": ["Pat"]});
+                    let sent = json!({"created_at": "T1", "sender": "Pat", "text": "at six"});
+                    let answer = json!({"result": {"chats": [chat], "messages": [sent]}});
+                    writeln!(stream, "{answer}").unwrap();
+                }
+            });
+        }
+        let (attic, mini, studio) = (w.start("attic"), w.start("mini"), w.start("studio"));
+        let up = [&attic, &mini, &studio];
+        w.pass(MINUTE, &up);
+        let input = json!({"chat": "ski trip"});
+        let holding = held.lock().unwrap();
+        let said = until_sent(&w, &up, asks(&studio, "read_chat", input.clone())).unwrap();
+        assert!(
+            said.as_str().unwrap().starts_with("Still reading"),
+            "{said}"
+        );
+        // Long enough for several rounds of asking.
+        for _ in 0..40 {
+            w.pass(15 * SECOND, &up);
+            attic.copies.make_calls();
+            mini.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(holding);
+        let asked = asks(&studio, "read_chat", input.clone());
+        let said = until_read((&w, &up), &studio, &input, asked).unwrap();
+        let said = said.as_str().unwrap();
+        assert!(
+            said.starts_with("Read on mini") && said.ends_with("Pat: at six"),
+            "{said}"
+        );
+        assert_eq!(attic_read.load(SeqCst), 1);
+    }
+
     #[test]
     fn a_friend_texting_from_a_new_number_is_known_by_a_card_on_the_other_machine() {
         let w = World::new();
@@ -7957,7 +8899,13 @@ mod only_one_has {
         let up = [&first, &second];
         w.pass(MINUTE, &up);
 
-        let out = until_sent(&w, &up, asks(&second, "read_chat", json!({}))).unwrap();
+        let out = until_read(
+            (&w, &up),
+            &second,
+            &json!({}),
+            asks(&second, "read_chat", json!({})),
+        );
+        let out = out.unwrap();
         let out = out.as_str().unwrap();
         assert!(
             out.starts_with("Read on mini") && out.contains("chat 7: \"Ski trip\""),
@@ -7966,8 +8914,9 @@ mod only_one_has {
         let here = tool_on(&first, "read_chat", json!({})).unwrap();
         assert!(!here.as_str().unwrap().contains("Read on"), "{here}");
         // A chat's files come along, and nothing of them stays on the way.
-        let asked = asks(&second, "read_chat", json!({"chat": 7, "files": "all"}));
-        let out = until_sent(&w, &up, asked).unwrap();
+        let files_of = json!({"chat": 7, "files": "all"});
+        let asked = asks(&second, "read_chat", files_of.clone());
+        let out = until_read((&w, &up), &second, &files_of, asked).unwrap();
         let (list, brought) = out.as_str().unwrap().rsplit_once(": ").unwrap();
         assert!(
             list.contains("gone.heic: gone from this Mac's Messages\n"),
@@ -8000,7 +8949,7 @@ mod only_one_has {
         };
         // What an answer cut short by a restart left is replaced, never taken for this one's.
         put(files);
-        let out = until_sent(&w, &up, asked).unwrap();
+        let out = until_read((&w, &up), &second, &files_of, asked).unwrap();
         let brought = out.as_str().unwrap().rsplit_once(": ").unwrap().1;
         assert_eq!(std::fs::read_to_string(brought).unwrap(), "two skis");
         std::fs::remove_dir_all(Path::new(brought).parent().unwrap()).unwrap();
@@ -8011,8 +8960,9 @@ mod only_one_has {
         first.copies.make_calls();
         assert_eq!(left_of_calls(&w), "");
         // What the reader says of a chat it doesn't have is about that machine.
-        let asked = asks(&second, "read_chat", json!({"chat": "book club"}));
-        let why = until_sent(&w, &up, asked).unwrap_err();
+        let club = json!({"chat": "book club"});
+        let asked = asks(&second, "read_chat", club.clone());
+        let why = until_read((&w, &up), &second, &club, asked).unwrap_err();
         assert!(
             why.starts_with("mini said: no chat on this Mac is called"),
             "{why}"
@@ -8030,24 +8980,117 @@ mod only_one_has {
 
     /// Answers `imsg`'s reads in the home folder `home` with what `has` holds by then.
     fn imsg_in(home: &Path, has: &Arc<Mutex<Value>>) {
+        slow_imsg_in(home, has, &Arc::default());
+    }
+
+    /// The same, which answers nothing while `held` is locked.
+    fn slow_imsg_in(home: &Path, has: &Arc<Mutex<Value>>, held: &Arc<Mutex<()>>) {
         let folder = home.join(".ouro-cli/imsg");
         std::fs::create_dir_all(&folder).unwrap();
         let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
-        let has = Arc::clone(has);
+        let (has, held) = (Arc::clone(has), Arc::clone(held));
         std::thread::spawn(move || {
             for mut stream in imsg.incoming().flatten() {
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
+                drop(held.lock().unwrap());
                 let answer = json!({"result": *has.lock().unwrap()});
                 let _ = writeln!(stream, "{answer}");
             }
         });
     }
 
-    #[test]
-    fn a_person_with_a_login_here_is_read_here_first_and_on_the_other_mac_for_the_rest() {
+    /// Lets the login whose home is `agent` read the Messages of the one whose home is `person`,
+    /// by a door in the folder this gives.
+    fn open_door(agent: &Path, person: PathBuf) -> PathBuf {
         use ouro_daemon::hands::messages::door;
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let me = agent.metadata().unwrap().uid();
+        let theirs = agent
+            .with_file_name("Shared")
+            .join(format!("ouro-messages-{me}-for-{me}"));
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // And the agent said yes to reading from that login.
+        let id = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        let login = String::from_utf8(id.stdout).unwrap();
+        let reads = agent.join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&reads).unwrap();
+        let folder = theirs.clone();
+        std::fs::write(reads.join("reads-from"), format!("{me} {login}")).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(theirs.join("sock")).unwrap();
+        std::thread::spawn(move || {
+            let id = |_: &str, _: &[&str]| Ok(me.to_string());
+            let named = door::Named {
+                login: "agent".into(),
+                uid: me,
+            };
+            for stream in listener.incoming().flatten() {
+                let _ = door::serve(&id, &person, &named, &stream);
+            }
+        });
+        folder
+    }
+
+    #[test]
+    fn a_kept_answer_of_another_mac_is_not_given_once_a_login_there_shut_its_door() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new();
+        let agent = w.home("mini");
+        std::fs::create_dir_all(&agent).unwrap();
+        let person = agent.with_file_name("pat");
+        let has = Arc::new(Mutex::new(json!({
+            "chats": [{"id": 7, "display_name": "Ski trip", "participants": ["Lee"]}],
+            "messages": [{"created_at": "T1", "sender": "Lee", "text": "at six"}],
+        })));
+        let held = Arc::default();
+        slow_imsg_in(&person, &has, &held);
+        let door = open_door(&agent, person);
+        let mode = |mode| {
+            std::fs::set_permissions(&door, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let (mini, studio) = (w.start("mini"), w.start("studio"));
+        let up = [&mini, &studio];
+        w.pass(MINUTE, &up);
+        let input = json!({"chat": "ski trip"});
+        let ask = || asks(&studio, "read_chat", input.clone());
+        let holding = held.lock().unwrap();
+        let said = until_sent(&w, &up, ask()).unwrap();
+        assert!(
+            said.as_str().unwrap().starts_with("Still reading"),
+            "{said}"
+        );
+        drop(holding);
+        // Its answer reaches studio while nobody asks.
+        for _ in 0..40 {
+            w.pass(15 * SECOND, &up);
+            mini.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Out of reach, mini can't say that it may still be given, so it stays kept.
+        let why = until_sent(&w, &[&studio], ask()).unwrap_err();
+        assert!(why.starts_with("The read has finished, but mini"), "{why}");
+        assert!(!why.contains("at six"), "{why}");
+
+        w.pass(MINUTE, &up);
+        mode(0o777);
+        let why = until_sent(&w, &up, ask()).unwrap_err();
+        assert!(why.contains("no longer lets this one read"), "{why}");
+        assert!(!why.contains("at six"), "{why}");
+
+        // Let in again, it is read afresh once mini has said that it can.
+        mode(0o755);
+        w.pass(MINUTE, &up);
+        let said = until_read((&w, &up), &studio, &input, ask()).unwrap();
+        assert!(said.as_str().unwrap().ends_with("Lee: at six"), "{said}");
+    }
+
+    #[test]
+    fn a_person_with_a_login_here_is_read_here_first_and_on_the_other_mac_for_the_rest() {
         let w = World::new();
         let chat = |id: u64, name: &str, at: &str| json!({"id": id, "display_name": name, "participants": ["+15550142", "lee@example.com"], "last_message_at": at});
         let message =
@@ -8067,38 +9110,14 @@ mod only_one_has {
             "messages": [message("2026-12-22T09:00:00Z", "newer words")],
         })));
         imsg_in(&person, &near);
-        let me = agent.metadata().unwrap().uid();
-        let theirs = agent
-            .with_file_name("Shared")
-            .join(format!("ouro-messages-{me}-for-{me}"));
-        std::fs::create_dir_all(&theirs).unwrap();
-        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // And the agent said yes to reading from that login.
-        let id = std::process::Command::new("/usr/bin/id")
-            .arg("-un")
-            .output()
-            .unwrap();
-        let login = String::from_utf8(id.stdout).unwrap();
-        let reads = agent.join(".ouro-cli/imsg");
-        std::fs::create_dir_all(&reads).unwrap();
-        std::fs::write(reads.join("reads-from"), format!("{me} {login}")).unwrap();
-        let listener = std::os::unix::net::UnixListener::bind(theirs.join("sock")).unwrap();
-        std::thread::spawn(move || {
-            let id = |_: &str, _: &[&str]| Ok(me.to_string());
-            let named = door::Named {
-                login: "agent".into(),
-                uid: me,
-            };
-            for stream in listener.incoming().flatten() {
-                let _ = door::serve(&id, &person, &named, &stream);
-            }
-        });
+        let theirs = open_door(&agent, person);
 
         let (mini, studio) = (w.start("mini"), w.start("studio"));
         let up = [&mini, &studio];
         w.pass(MINUTE, &up);
         let read = |input: Value| {
-            let said = until_sent(&w, &up, asks(&studio, "read_chat", input));
+            let asked = asks(&studio, "read_chat", input.clone());
+            let said = until_read((&w, &up), &studio, &input, asked);
             said.map(|said| said.as_str().unwrap().to_string())
         };
 

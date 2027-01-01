@@ -912,10 +912,12 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
             skills: Arc::new(d.extensions().skills.clone()),
             mcp_tools: Arc::clone(d.mcp_tools()),
             event_relay: None,
+            reader: None,
             runtime_info: ouro_daemon::RuntimeIntrospection::default(),
             session_locks: Default::default(),
             steering: None,
             copies: Arc::default(),
+            wakes: Arc::default(),
             extra: Vec::new(),
         });
 

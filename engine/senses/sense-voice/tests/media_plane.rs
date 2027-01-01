@@ -6,7 +6,7 @@ use crate::support::{RefusingAddress, recv_response, voiced_frames, wait_until};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::polled::PolledStream;
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockConnector, MockHost};
 use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, Decision, Frame, Limits, MemorySink, NullSink,
     OutboundKind, OutboundParams, RpcError, code, method, now_ms,
@@ -200,6 +200,11 @@ impl FakeCloud {
                         assert_eq!(model.as_deref(), Some("gpt-realtime"));
                         (bearer != Some("Bearer sk-test")).then_some(401)
                     }
+                    ("/voice-live/realtime", Some(OPENAI_KEY)) => {
+                        assert_eq!(request.query_param("api-version").as_deref(), Some("v1"));
+                        assert_eq!(model.as_deref(), Some("gpt-realtime-2.1"));
+                        None
+                    }
                     ("/openai/v1/realtime", Some(key)) => {
                         assert_eq!(bearer, None, "Azure would put it in an address");
                         match model.as_deref() {
@@ -348,7 +353,21 @@ impl FakeCloud {
 
     /// The model's answer to a `response.create`: created, one audio delta, and done.
     fn answer(&self, frame: &Value) -> Vec<Value> {
+        if frame["type"] == "conversation.item.create" {
+            return vec![json!({"type": "conversation.item.added", "item": frame["item"]})];
+        }
+        if frame["type"] == "session.update" {
+            let ears = &frame["session"]["audio"]["input"]["transcription"]["model"];
+            return vec![match ears.as_str() {
+                Some("gpt-nope") => json!({"type": "error", "error": {"message": "no such model"}}),
+                _ => json!({"type": "session.updated"}),
+            }];
+        }
         if frame["type"] != "response.create" {
+            return vec![];
+        }
+        // The model's own turn to speak: the test plays it.
+        if frame["response"].is_null() {
             return vec![];
         }
         if self.ignore_next_reply.swap(false, Ordering::SeqCst) {
@@ -379,6 +398,8 @@ impl FakeCloud {
     }
 
     fn push(&self, event: Value) {
+        // The model's session opens while the call connects.
+        assert!(wait_until(WAIT, || self.push.lock().unwrap().is_some()));
         self.push
             .lock()
             .unwrap()
@@ -483,6 +504,28 @@ impl TwilioPeer {
         // the sense has handled the mark, so the next reply must work on the first try.
         self.send(&json!({"event": "dtmf", "streamSid": "MZ1", "dtmf": {"digit": "1"}}));
         assert_eq!(inbound_text(host), "[DTMF 1]");
+    }
+
+    /// Waits until the sense has read all it was sent, or hung up: it answers a ping in turn.
+    fn is_read(&mut self) {
+        if self.ws.send(Message::Ping(Default::default())).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            match self.ws.read() {
+                Ok(Message::Pong(_) | Message::Close(_)) => return,
+                Ok(Message::Text(t)) => self.heard.push(serde_json::from_str(t.as_str()).unwrap()),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return,
+            }
+        }
+        panic!("the sense never read it");
     }
 
     /// Reads until `done` holds for what the caller has heard so far. `false` if the socket
@@ -2314,6 +2357,8 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
         .handler()
         .dialer()
         .is_ringing("CA-OUT1")));
+    // An update waits for a phone that rings, too.
+    assert_eq!(ouro_sense_sdk::SenseHandler::live(&**sense.handler()), 1);
     let calls = placed_calls(&cloud);
     assert_eq!(calls.len(), 1);
     let form = &calls[0];
@@ -2749,12 +2794,47 @@ const OPENING: &str = "Hi, this is Robin. Do you have a table for two tonight?";
 
 /// A phone line whose replies a speech model reads, and who it says it is.
 fn phone_line() -> (Arc<FakeCloud>, MockHost, VoiceSense, tempfile::TempDir) {
+    phone_line_with(|_| {})
+}
+
+fn phone_line_with(
+    change: impl FnOnce(&mut BridgeConfig),
+) -> (Arc<FakeCloud>, MockHost, VoiceSense, tempfile::TempDir) {
+    phone_line_that_waits(None, change)
+}
+
+fn phone_line_that_waits(
+    line_wait: Option<Duration>,
+    change: impl FnOnce(&mut BridgeConfig),
+) -> (Arc<FakeCloud>, MockHost, VoiceSense, tempfile::TempDir) {
+    phone_line_to(true, line_wait, change)
+}
+
+/// With `acks`, the host acknowledges every message at once.
+fn phone_line_to(
+    acks: bool,
+    line_wait: Option<Duration>,
+    change: impl FnOnce(&mut BridgeConfig),
+) -> (Arc<FakeCloud>, MockHost, VoiceSense, tempfile::TempDir) {
+    let (line, _) = phone_line_and_connector(acks, line_wait, change);
+    line
+}
+
+type PhoneLine = (Arc<FakeCloud>, MockHost, VoiceSense, tempfile::TempDir);
+
+/// Also gives what the sense connects with, to turn it away.
+fn phone_line_and_connector(
+    acks: bool,
+    line_wait: Option<Duration>,
+    change: impl FnOnce(&mut BridgeConfig),
+) -> (PhoneLine, MockConnector) {
     let (cloud, addr) = FakeCloud::start();
     let telemetry = Arc::new(MemorySink::default());
     let mut bridge = bridge_config(addr);
     bridge.on_azure(&format!("http://{addr}"));
     bridge.realtime_model = "rt".into();
     bridge.speech_model = Some("tts".into());
+    change(&mut bridge);
     let bridge = Arc::new(TwilioRealtimeBridge::new(
         bridge,
         Arc::clone(&telemetry) as _,
@@ -2768,25 +2848,34 @@ fn phone_line() -> (Arc<FakeCloud>, MockHost, VoiceSense, tempfile::TempDir) {
         audio.path().to_path_buf(),
     );
     cfg.greeting = Some(greeting(&cfg.agent_id));
-    let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
-    let sense =
-        VoiceSense::start(cfg, "tok-voice", Arc::new(connector), bridge, telemetry).unwrap();
+    cfg.line_wait = line_wait.unwrap_or(cfg.line_wait);
+    let (host, connector) = MockHost::new("tok-voice", Limits::default(), acks);
+    let ours = Arc::new(connector.share());
+    let sense = VoiceSense::start(cfg, "tok-voice", ours, bridge, telemetry).unwrap();
     assert!(sense.client().wait_connected(WAIT));
-    (cloud, host, sense, audio)
+    ((cloud, host, sense, audio), connector)
 }
 
 /// The agent calls someone with [`OPENING`], and they pick up.
 fn they_pick_up(host: &MockHost, sense: &VoiceSense) -> TwilioPeer {
-    let listen = sense.local_addr().unwrap();
     let asked = json!({"to": "+15550142", "purpose": "to book dinner", "opening": OPENING});
+    they_pick_up_when_asked(host, sense, asked).0
+}
+
+fn they_pick_up_when_asked(
+    host: &MockHost,
+    sense: &VoiceSense,
+    asked: Value,
+) -> (TwilioPeer, Value) {
+    let listen = sense.local_addr().unwrap();
     place_call(host, "place", asked);
     let ringing = || sense.handler().dialer().is_ringing("CA-OUT1");
     assert!(wait_until(WAIT, ringing));
     let answered = [("CallSid", "CA-OUT1"), ("Direction", "outbound-api")];
     let twiml = webhook(listen, "/incoming", &answered);
     let callee = stream(listen, "CA-OUT1", &twiml);
-    let _ = frames(host, &[method::ACTION_RESULT]);
-    callee
+    let placed = frames(host, &[method::ACTION_RESULT]).remove(method::ACTION_RESULT);
+    (callee, placed.unwrap()["result"].clone())
 }
 
 impl FakeCloud {
@@ -2823,6 +2912,7 @@ fn hears_us(peer: &mut TwilioPeer, within: Duration) -> Option<Duration> {
 fn hears_it_out(peer: &mut TwilioPeer, mark: &str) {
     assert!(peer.hear_until(|h| heard_mark(h, mark)));
     peer.send(&json!({"event": "mark", "streamSid": "MZ1", "mark": {"name": mark}}));
+    peer.is_read();
 }
 
 fn no_inbound(host: &MockHost, within: Duration) {
@@ -3049,5 +3139,1753 @@ fn an_answer_that_could_not_be_made_out_is_the_agents_to_ask_for_again() {
     let (_, said) = texts(&host);
     assert_eq!(said.len(), 1);
     assert!(said[0].contains("it couldn't be made out"), "{said:?}");
+    sense.stop();
+}
+
+/// The frames a call the model holds is made of, as the model sends and gets them.
+impl FakeCloud {
+    /// The model says `text`, a second for each byte in `seconds`, as its response `id`.
+    fn says(&self, id: &str, text: &str, seconds: usize) {
+        self.push(json!({"type": "response.created", "response": {"id": id}}));
+        self.push(
+            json!({"type": "response.output_audio.delta", "response_id": id,
+            "item_id": format!("item-{id}"), "content_index": 0,
+            "delta": STANDARD.encode(vec![1u8; seconds * 8_000])}),
+        );
+        self.push(
+            json!({"type": "response.output_audio_transcript.done", "response_id": id,
+            "item_id": format!("item-{id}"), "content_index": 0, "transcript": text}),
+        );
+    }
+
+    /// The model calls the tool `name` as the last thing in its response `id`.
+    fn calls(&self, id: &str, name: &str, args: &str) {
+        self.push(
+            json!({"type": "response.function_call_arguments.done", "response_id": id,
+            "name": name, "call_id": format!("call-{id}"), "arguments": args}),
+        );
+    }
+
+    fn done(&self, id: &str, status: &str) {
+        self.push(json!({"type": "response.done", "response": {"id": id, "status": status}}));
+    }
+
+    fn they_say(&self, item: &str, words: &str) {
+        self.starts_talking(item);
+        self.stops_talking(item);
+        self.writes_down(item, words);
+    }
+
+    /// What the model was told as conversation items, once there are `count`.
+    fn told(&self, count: usize) -> Vec<Value> {
+        let items = || self.frames_of("conversation.item.create");
+        assert!(wait_until(WAIT, || items().len() >= count), "{:?}", items());
+        let mut told: Vec<Value> = items().iter().map(|f| f["item"].clone()).collect();
+        for item in &mut told {
+            item.as_object_mut().unwrap().remove("id");
+        }
+        told
+    }
+}
+
+fn a_line_that_talks() -> (Arc<FakeCloud>, MockHost, VoiceSense, tempfile::TempDir) {
+    phone_line_with(|bridge| bridge.talks = true)
+}
+
+const FOLLOWED: &str = "CA-OUT1";
+
+/// They pick up a call the model may hold, and have heard the opening.
+fn the_model_holds_the_call(cloud: &FakeCloud, host: &MockHost, sense: &VoiceSense) -> TwilioPeer {
+    let asked = json!({"to": "+15550142", "purpose": "to book dinner for two, at eight or nine",
+        "opening": OPENING, "follow": true});
+    let (mut callee, placed) = they_pick_up_when_asked(host, sense, asked);
+    assert_eq!(placed["talks"], true, "{placed}");
+    cloud.they_say("hello", "Harbour Cafe.");
+    hears_it_out(&mut callee, "open:CA-OUT1");
+    assert!(wait_until(WAIT, || cloud.frames_of("session.update").len() == 2));
+    callee
+}
+
+/// What the agent hears of the call, having given `answer`. It asks again while there is none, as
+/// the daemon does.
+fn news(host: &MockHost, answer: Value) -> Value {
+    let mut news = follow(host, json!({"call_id": FOLLOWED, "answer": answer}));
+    while news["news"] == "none" {
+        news = follow(host, json!({"call_id": FOLLOWED}));
+    }
+    news
+}
+
+fn follow(host: &MockHost, args: Value) -> Value {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let id = format!("follow-{}", ASKED.fetch_add(1, Ordering::SeqCst));
+    let done = act(host, &id, ActionName::VoiceFollow, args);
+    assert_eq!(done["status"], "ok", "{done}");
+    done["result"].clone()
+}
+
+fn nothing_reached_the_host(sense: &VoiceSense) {
+    assert_eq!(sense.client().counters().get("inbound_sent"), None);
+}
+
+#[test]
+fn after_the_opening_the_model_answers_by_itself() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+    let sessions = cloud.frames_of("session.update");
+    let first = &sessions[0]["session"];
+    let brief = first["instructions"].as_str().unwrap();
+    for part in [
+        "You are Night Desk",
+        "+15550142",
+        OPENING,
+        "at eight or nine",
+    ] {
+        assert!(brief.contains(part), "no {part:?} in {brief}");
+    }
+    let tools = first["tools"].as_array().unwrap().iter();
+    let tools: Vec<_> = tools.map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(tools, ["ask", "hang_up", "press_keys", "stay_quiet"]);
+    // It answers nobody until the opening is over.
+    let answers = |s: &Value| s["session"]["audio"]["input"]["turn_detection"].clone();
+    assert_eq!(answers(&sessions[0])["create_response"], false);
+    assert_eq!(answers(&sessions[1])["create_response"], true);
+    assert_eq!(answers(&sessions[1])["interrupt_response"], true);
+    let told = cloud.told(1);
+    assert_eq!(told[0]["role"], "assistant");
+    assert_eq!(told[0]["content"][0]["text"], OPENING);
+
+    let before = played(&callee.heard);
+    cloud.they_say("yes", "Yes, at eight or nine?");
+    cloud.says("r1", "Eight, please.", 1);
+    cloud.done("r1", "completed");
+    hears_it_out(&mut callee, "talk:r1");
+    assert_eq!(played(&callee.heard) - before, 8_000);
+    // Nobody asked for that answer, and the agent isn't disturbed by it.
+    assert!(cloud.frames_of("response.create").is_empty());
+    std::thread::sleep(Duration::from_millis(200));
+    nothing_reached_the_host(&sense);
+    sense.stop();
+}
+
+/// Their answer over the opening is one the model never got to give a reply to.
+#[test]
+fn an_answer_over_the_opening_is_answered() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let asked = json!({"to": "+15550142", "opening": OPENING, "follow": true});
+    let (mut callee, _) = they_pick_up_when_asked(&host, &sense, asked);
+    cloud.has_read(3);
+    assert!(hears_us(&mut callee, WAIT).is_some());
+    cloud.they_say("yes", "Yes, we do.");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(cloud.frames_of("response.create").is_empty());
+    hears_it_out(&mut callee, "open:CA-OUT1");
+    assert!(wait_until(WAIT, || cloud
+        .frames_of("response.create")
+        .len()
+        == 1));
+    sense.stop();
+}
+
+#[test]
+fn a_question_reaches_the_agent_and_its_answer_the_model() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+    cloud.they_say("name", "What name is it?");
+    cloud.says("r1", "One moment, let me check.", 1);
+    cloud.calls("r1", "ask", r#"{"question": "What name is it for?"}"#);
+    let asks = news(&host, Value::Null);
+    assert_eq!(asks["news"], "asks");
+    assert_eq!(asks["question"]["text"], "What name is it for?");
+    let opening = format!("You: {OPENING}");
+    assert_eq!(
+        asks["said"],
+        json!([
+            "They: Harbour Cafe.",
+            opening,
+            "They: What name is it?",
+            "You: One moment, let me check."
+        ])
+    );
+
+    // The answer waits for the model to end the response it is in.
+    let id = asks["question"]["id"].clone();
+    let answer = json!({"id": id, "text": "Rivers"});
+    let waiting = std::thread::scope(|scope| {
+        let next = scope.spawn(|| news(&host, answer));
+        let told = cloud.told(2);
+        assert_eq!(
+            told[1],
+            json!({"type": "function_call_output", "call_id": "call-r1", "output": "Rivers"})
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(cloud.frames_of("response.create").is_empty());
+        cloud.done("r1", "completed");
+        assert!(wait_until(WAIT, || cloud
+            .frames_of("response.create")
+            .len()
+            == 1));
+        cloud.says("r2", "It's Rivers.", 1);
+        cloud.done("r2", "completed");
+        hears_it_out(&mut callee, "talk:r2");
+        cloud.they_say("size", "And for how many hours?");
+        cloud.says("r3", "One moment, let me check.", 1);
+        cloud.calls("r3", "ask", r#"{"question": "How long will they stay?"}"#);
+        next.join().unwrap()
+    });
+    // Only what's new since the last question.
+    assert_eq!(waiting["question"]["text"], "How long will they stay?");
+    assert_eq!(
+        waiting["said"],
+        json!([
+            "You: It's Rivers.",
+            "They: And for how many hours?",
+            "You: One moment, let me check."
+        ])
+    );
+    nothing_reached_the_host(&sense);
+    sense.stop();
+}
+
+/// The line carries this many seconds of silence from them, and as much of what we've said is
+/// played meanwhile.
+fn time_passes(cloud: &FakeCloud, peer: &mut TwilioPeer, seconds: f32) {
+    let before = cloud.heard().len();
+    let frames = (seconds * 50.0) as usize;
+    for _ in 0..frames {
+        peer.media(&[0xff; 160]);
+    }
+    assert!(wait_until(WAIT, || cloud.heard().len() - before == frames * 160));
+}
+
+#[test]
+fn talking_over_the_model_stops_it_and_tells_it_what_was_heard() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+    let opening = played(&callee.heard);
+    time_passes(&cloud, &mut callee, 1.0);
+    cloud.says("r1", "We'd like a table by the window at eight.", 4);
+    assert!(callee.hear_until(|h| played(h) == opening + 32_000));
+    time_passes(&cloud, &mut callee, 1.0);
+    cloud.starts_talking("wait");
+    assert!(callee.hear_until(|h| !of_event(h, "clear").is_empty()));
+    let truncated = || cloud.frames_of("conversation.item.truncate");
+    assert!(wait_until(WAIT, || truncated().len() == 1));
+    assert_eq!(
+        truncated()[0],
+        json!({"type": "conversation.item.truncate", "item_id": "item-r1",
+            "content_index": 0, "audio_end_ms": 1_000})
+    );
+    // What the model still sends of it isn't played.
+    cloud.push(
+        json!({"type": "response.output_audio.delta", "response_id": "r1",
+        "item_id": "item-r1", "content_index": 0, "delta": reply_audio(1)}),
+    );
+    cloud.done("r1", "cancelled");
+    cloud.stops_talking("wait");
+    cloud.writes_down("wait", "Sorry, which day?");
+    cloud.says("r2", "Tonight.", 1);
+    cloud.calls("r2", "ask", r#"{"question": "Is tonight right?"}"#);
+    cloud.done("r2", "completed");
+    hears_it_out(&mut callee, "talk:r2");
+    assert_eq!(played(&callee.heard), opening + 32_000 + 8_000);
+    let said = news(&host, Value::Null)["said"].clone();
+    assert_eq!(
+        said.as_array().unwrap()[2..],
+        [
+            "You: We'd like a table by the window at eight. (cut off)",
+            "They: Sorry, which day?",
+            "You: Tonight."
+        ]
+    );
+    assert!(host.recv_method(method::BARGE_IN, Duration::ZERO).is_none());
+    nothing_reached_the_host(&sense);
+    sense.stop();
+}
+
+fn hung_up(cloud: &FakeCloud) -> bool {
+    hung_up_on(cloud, FOLLOWED)
+}
+
+fn hung_up_on(cloud: &FakeCloud, call_id: &str) -> bool {
+    let calls = cloud.rest_calls();
+    calls
+        .iter()
+        .any(|(_, path, form)| path.contains(call_id) && form["Status"] == "completed")
+}
+
+#[test]
+fn the_model_hangs_up_once_its_goodbye_is_heard_and_not_while_they_talk() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+    cloud.says("r1", "Thanks, bye!", 1);
+    cloud.calls("r1", "hang_up", "{}");
+    cloud.done("r1", "completed");
+    assert!(callee.hear_until(|h| heard_mark(h, "talk:r1")));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!hung_up(&cloud), "they hadn't heard the goodbye");
+    // They have something to add.
+    cloud.starts_talking("oh");
+    let told = cloud.told(2);
+    assert_eq!(told[1]["call_id"], "call-r1");
+    let why = told[1]["output"].as_str().unwrap();
+    assert!(why.contains("still open"), "{why}");
+    cloud.stops_talking("oh");
+    cloud.writes_down("oh", "Oh, do you have a car?");
+    cloud.says("r2", "No. Bye now!", 1);
+    cloud.calls("r2", "hang_up", "{}");
+    cloud.done("r2", "completed");
+    assert!(callee.hear_until(|h| heard_mark(h, "talk:r2")));
+    assert!(!hung_up(&cloud));
+    hears_it_out(&mut callee, "talk:r2");
+    assert!(wait_until(WAIT, || hung_up(&cloud)));
+
+    let over = news(&host, Value::Null);
+    assert_eq!(
+        (&over["news"], &over["ended_by"]),
+        (&json!("over"), &json!("you"))
+    );
+    assert!(over["seconds"].is_u64(), "{over}");
+    let said = over["said"].as_array().unwrap();
+    assert_eq!(said.last().unwrap(), "You: No. Bye now!");
+    // Taken once, they are still there for an agent whose first answer got lost.
+    assert_eq!(news(&host, Value::Null), over);
+    nothing_reached_the_host(&sense);
+    sense.stop();
+}
+
+#[test]
+fn the_words_outlive_a_call_they_end_or_that_loses_the_model() {
+    let words = json!([
+        "They: Harbour Cafe.",
+        format!("You: {OPENING}"),
+        "They: Sorry, we're full."
+    ]);
+    for lost in [false, true] {
+        let (cloud, host, sense, _audio) = a_line_that_talks();
+        let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+        cloud.they_say("full", "Sorry, we're full.");
+        // Written down before the line goes.
+        cloud.says("r1", "", 0);
+        cloud.done("r1", "completed");
+        if lost {
+            cloud.says("r2", "", 0);
+            std::thread::sleep(Duration::from_millis(100));
+            cloud.refuse_sessions.store(true, Ordering::SeqCst);
+            cloud.drop_now.store(true, Ordering::SeqCst);
+            assert!(wait_until(WAIT, || hung_up(&cloud)));
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        callee.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+        let over = news(&host, Value::Null);
+        assert_eq!(over["news"], "over");
+        let by = if lost { "a lost connection" } else { "them" };
+        assert_eq!(over["ended_by"], by);
+        assert_eq!(over["said"], words);
+        assert!(callee.closed());
+        nothing_reached_the_host(&sense);
+        sense.stop();
+    }
+}
+
+#[test]
+fn a_new_model_session_knows_the_call_so_far_and_the_open_question() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+    cloud.they_say("name", "What name is it?");
+    cloud.says("r1", "One moment, let me check.", 1);
+    cloud.calls("r1", "ask", r#"{"question": "What name is it for?"}"#);
+    cloud.done("r1", "completed");
+    hears_it_out(&mut callee, "talk:r1");
+    let asks = news(&host, Value::Null);
+    let before = cloud.told(1).len();
+    cloud.drop_now.store(true, Ordering::SeqCst);
+    assert!(wait_until(WAIT, || cloud.sessions.load(Ordering::SeqCst) == 2));
+    let told = cloud.told(before + 5);
+    let mut sessions = cloud.frames_of("session.update");
+    // Whether it answers by itself is said again, in case that changed while the socket was down.
+    let listens = sessions.pop().unwrap();
+    assert_eq!(
+        listens["session"]["audio"]["input"]["turn_detection"]["create_response"],
+        true
+    );
+    let session = sessions.pop().unwrap();
+    assert!(
+        session["session"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("at eight or nine")
+    );
+    assert_eq!(
+        session["session"]["audio"]["input"]["turn_detection"]["create_response"],
+        true
+    );
+    let told: Vec<_> = told[before..]
+        .iter()
+        .map(|item| {
+            (
+                item["role"].as_str().unwrap(),
+                item["content"][0]["text"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        told[..4],
+        [
+            ("user", "Harbour Cafe."),
+            ("assistant", OPENING),
+            ("user", "What name is it?"),
+            ("assistant", "One moment, let me check.")
+        ]
+    );
+    assert_eq!(told[4].0, "system");
+    assert!(told[4].1.contains("What name is it for?"), "{}", told[4].1);
+
+    // The answer reaches a session that never made the call it answers.
+    let id = asks["question"]["id"].clone();
+    std::thread::scope(|scope| {
+        let next = scope.spawn(|| news(&host, json!({"id": id, "text": "Rivers"})));
+        let told = cloud.told(before + 6);
+        let answer = told[before + 5]["content"][0]["text"].as_str().unwrap();
+        assert!(answer.contains("Rivers"), "{answer}");
+        assert!(wait_until(WAIT, || !cloud
+            .frames_of("response.create")
+            .is_empty()));
+        // An answer given is still known after another drop.
+        let before = cloud.told(1).len();
+        cloud.drop_now.store(true, Ordering::SeqCst);
+        assert!(wait_until(WAIT, || cloud.sessions.load(Ordering::SeqCst) == 3));
+        let told = cloud.told(before + 5);
+        let known = told[before + 4]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            known.contains("What name is it for?") && known.contains("Rivers"),
+            "{known}"
+        );
+        callee.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+        assert_eq!(next.join().unwrap()["news"], "over");
+    });
+    sense.stop();
+}
+
+/// The model had called `hang_up` as they cut in, and its call comes after their first sound.
+#[test]
+fn a_hang_up_that_comes_as_they_start_to_talk_is_not_done() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+    cloud.says("r1", "Thanks, bye!", 1);
+    assert!(callee.hear_until(|h| played(h) > 0));
+    cloud.starts_talking("oh");
+    cloud.calls("r1", "hang_up", "{}");
+    cloud.done("r1", "cancelled");
+    let told = cloud.told(2);
+    assert_eq!(told[1]["call_id"], "call-r1");
+    assert!(told[1]["output"].as_str().unwrap().contains("still open"));
+    cloud.stops_talking("oh");
+    cloud.writes_down("oh", "Oh, and your number?");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!hung_up(&cloud), "they were asking something");
+    sense.stop();
+}
+
+/// People say the last thing and hang up, so it is written down after the line is gone.
+#[test]
+fn the_last_words_before_they_hang_up_are_kept() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+    cloud.says("r1", "Which day suits you?", 1);
+    cloud.done("r1", "completed");
+    hears_it_out(&mut callee, "talk:r1");
+    cloud.starts_talking("bye");
+    // The sense has heard that they began.
+    cloud.says("r2", "", 0);
+    std::thread::sleep(Duration::from_millis(100));
+    callee.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    // There is no pause after it for the model to notice, so it is told.
+    let commits = || cloud.frames_of("input_audio_buffer.commit").len();
+    assert!(wait_until(WAIT, || commits() == 1));
+    cloud.writes_down("bye", "Friday at eight. Bye!");
+    let over = news(&host, Value::Null);
+    assert_eq!(
+        (&over["news"], &over["ended_by"]),
+        (&json!("over"), &json!("them"))
+    );
+    let said = over["said"].as_array().unwrap();
+    assert_eq!(said.last().unwrap(), "They: Friday at eight. Bye!");
+    assert!(callee.closed());
+    sense.stop();
+}
+
+/// Times as they are on a call, through the loop that carries it.
+#[test]
+fn a_question_that_waits_is_spoken_about_on_the_line() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+    let asked = Instant::now();
+    cloud.says("r1", "One moment, let me check.", 1);
+    cloud.calls("r1", "ask", r#"{"question": "Which day?"}"#);
+    cloud.done("r1", "completed");
+    hears_it_out(&mut callee, "talk:r1");
+    let notes = || {
+        let items = cloud.frames_of("conversation.item.create");
+        let system = items
+            .iter()
+            .filter(|i| i["item"]["role"] == "system")
+            .count();
+        let outputs = cloud.told(1);
+        let outputs = outputs
+            .iter()
+            .filter(|i| i["type"] == "function_call_output");
+        (
+            system,
+            outputs.count(),
+            cloud.frames_of("response.create").len(),
+        )
+    };
+    assert!(
+        wait_until(4 * WAIT, || notes() == (1, 0, 1)),
+        "{:?}",
+        notes()
+    );
+    assert!(asked.elapsed() >= Duration::from_secs(10));
+    cloud.says("r2", "Still checking.", 1);
+    cloud.done("r2", "completed");
+    hears_it_out(&mut callee, "talk:r2");
+    assert!(
+        wait_until(6 * WAIT, || notes() == (1, 1, 2)),
+        "{:?}",
+        notes()
+    );
+    assert!(asked.elapsed() >= Duration::from_secs(30));
+    let told = cloud.told(3);
+    assert!(
+        told[1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("still checking")
+    );
+    assert!(
+        told[2]["output"]
+            .as_str()
+            .unwrap()
+            .contains("No answer came")
+    );
+    sense.stop();
+}
+
+/// Without a speech model the Realtime model reads the opening, and says what it read.
+#[test]
+fn an_opening_the_model_reads_is_written_down_once() {
+    for old in [false, true] {
+        let (cloud, host, sense, _audio) = phone_line_with(|bridge| {
+            bridge.talks = true;
+            bridge.speech_model = None;
+        });
+        cloud.hold_next_reply.store(true, Ordering::SeqCst);
+        let asked = json!({"to": "+15550142", "opening": OPENING, "follow": true});
+        let (mut callee, _) = they_pick_up_when_asked(&host, &sense, asked);
+        assert!(hears_us(&mut callee, WAIT).is_some());
+        let kind = |of: &str| match old {
+            true => format!("response.audio_transcript.{of}"),
+            false => format!("response.output_audio_transcript.{of}"),
+        };
+        let transcript = |id: &str, text: &str| {
+            let item = format!("item-{id}");
+            cloud.push(
+                json!({"type": kind("delta"), "response_id": id, "item_id": item, "delta": text}),
+            );
+            cloud.push(
+                json!({"type": kind("done"), "response_id": id, "item_id": item,
+                "output_index": 0, "content_index": 0, "transcript": text}),
+            );
+        };
+        transcript("rt-1", OPENING);
+        cloud.done("rt-1", "completed");
+        hears_it_out(&mut callee, "open:CA-OUT1");
+        assert!(wait_until(WAIT, || cloud.frames_of("session.update").len() == 2));
+        cloud.says("r1", "", 0);
+        transcript("r1", "Are you there?");
+        cloud.calls("r1", "ask", r#"{"question": "Shall I wait?"}"#);
+        let said = news(&host, Value::Null)["said"].clone();
+        assert_eq!(
+            said,
+            json!([format!("You: {OPENING}"), "You: Are you there?"])
+        );
+        sense.stop();
+    }
+}
+
+/// Whoever asked for a call and never heard its id finds it by what it was asked for under.
+#[test]
+fn a_call_is_found_by_the_key_it_was_asked_for_under() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let asked = json!({"to": "+15550142", "opening": OPENING, "follow": true, "key": "k1"});
+    let (_callee, _) = they_pick_up_when_asked(&host, &sense, asked);
+    let found = follow(&host, json!({"key": "k1"}));
+    assert_eq!(found, json!({"news": "none", "call_id": "CA-OUT1"}));
+    let other = act(
+        &host,
+        "other",
+        ActionName::VoiceFollow,
+        json!({"key": "k2"}),
+    );
+    assert_eq!(other["status"], "error", "{other}");
+    assert_eq!(placed_calls(&cloud).len(), 1);
+    // A word from the agent that answers no question.
+    let note = json!({"text": "Wrong number: apologise.", "note": true, "once": "a"});
+    for _ in 0..2 {
+        follow(&host, json!({"call_id": "CA-OUT1", "answer": note}));
+    }
+    let told = || cloud.frames_of("conversation.item.create");
+    let notes = || {
+        let told = told();
+        let text = |f: &Value| f["item"]["content"][0]["text"].to_string();
+        told.iter()
+            .filter(|f| text(f).contains("apologise"))
+            .count()
+    };
+    assert!(wait_until(WAIT, || notes() > 0));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(notes(), 1);
+    sense.stop();
+}
+
+/// A model that can't hold a conversation says so before a call, not on it.
+#[test]
+fn a_voice_that_talks_is_checked_with_the_session_it_will_need() {
+    let (cloud, addr) = FakeCloud::start();
+    let mut cfg = bridge_config(addr);
+    assert_eq!(verify_credentials(&cfg), Ok(()));
+    assert!(cloud.frames_of("session.update").is_empty());
+    cfg.talks = true;
+    assert_eq!(verify_credentials(&cfg), Ok(()));
+    let session = cloud.frames_of("session.update").remove(0)["session"].clone();
+    assert_eq!(session["tools"].as_array().unwrap().len(), 4);
+    cfg.transcription_model = "gpt-nope".into();
+    let Err(CredentialProblem::Rejected(why)) = verify_credentials(&cfg) else {
+        panic!("it can hold no call");
+    };
+    assert!(why.starts_with("OpenAI turned down"), "{why}");
+}
+
+#[test]
+fn voice_live_is_reached_and_set_up_as_it_was_when_it_worked() {
+    let mut cfg = BridgeConfig::new(ACCOUNT_SID, TWILIO_TOKEN, OPENAI_KEY);
+    cfg.realtime_model = "gpt-realtime-2.1".into();
+    cfg.on_azure("https://openai-phone.services.ai.azure.com/");
+    assert_eq!(
+        cfg.realtime_url(),
+        "wss://openai-phone.services.ai.azure.com/voice-live/realtime?api-version=v1&model=gpt-realtime-2.1"
+    );
+    cfg.on_azure("https://phone.openai.azure.com");
+    assert!(!cfg.voice_live);
+
+    let voice_live = |bridge: &mut BridgeConfig| {
+        bridge.voice_live = true;
+        bridge.talks = true;
+        bridge.realtime_model = "gpt-realtime-2.1".into();
+        bridge.transcription_model = "mai-transcribe-2".into();
+    };
+    // Its start-up check asks nothing of a deployment it hasn't got.
+    let (_cloud, addr) = FakeCloud::start();
+    let mut good = bridge_config(addr);
+    good.on_azure(&format!("http://{addr}"));
+    voice_live(&mut good);
+    good.speech_model = Some("tts".into());
+    assert_eq!(verify_credentials(&good), Ok(()));
+    good.transcription_model = "gpt-nope".into();
+    let Err(CredentialProblem::Rejected(why)) = verify_credentials(&good) else {
+        panic!("a session it turns down can take no calls");
+    };
+    assert!(why.contains("no such model"), "{why}");
+
+    let (cloud, host, sense, _audio) = phone_line_with(voice_live);
+    let _callee = the_model_holds_the_call(&cloud, &host, &sense);
+    let mut first = cloud.frames_of("session.update").remove(0);
+    let session = first["session"].as_object_mut().unwrap();
+    assert!(session.remove("instructions").is_some());
+    assert_eq!(
+        session.remove("tools").unwrap().as_array().unwrap().len(),
+        4
+    );
+    assert_eq!(
+        first,
+        json!({"type": "session.update", "session": {
+            "type": "realtime",
+            "output_modalities": ["audio"],
+            "reasoning": {"effort": "minimal"},
+            "tool_choice": "auto",
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcmu"},
+                    "transcription": {"model": "mai-transcribe-2"},
+                    "turn_detection": {"type": "server_vad", "create_response": false,
+                        "interrupt_response": false, "silence_duration_ms": 500},
+                },
+                "output": {"format": {"type": "audio/pcmu"}, "voice": "cedar"},
+            },
+        }})
+    );
+    sense.stop();
+}
+
+#[test]
+fn a_call_nobody_follows_or_a_voice_that_may_not_talk_is_the_agents_turn_by_turn() {
+    for (talks, follow) in [(true, false), (false, true)] {
+        let (cloud, host, sense, _audio) = phone_line_with(|bridge| bridge.talks = talks);
+        let hello = host.handshakes.lock().unwrap().recv_timeout(WAIT).unwrap();
+        let can = hello.capabilities.actions.contains(&"voice_follow".into());
+        assert_eq!(can, talks);
+        let mut asked = json!({"to": "+15550142", "purpose": "to book dinner", "opening": OPENING});
+        if follow {
+            asked["follow"] = json!(true);
+        }
+        let (mut callee, placed) = they_pick_up_when_asked(&host, &sense, asked);
+        assert_eq!(placed.get("talks"), None);
+        hears_it_out(&mut callee, "open:CA-OUT1");
+        cloud.they_say("yes", "Yes, at eight.");
+        assert_eq!(texts(&host).1[1], "Yes, at eight.");
+        // The agent hears of words nobody could write down, and speaks for itself.
+        cloud.starts_talking("mumble");
+        cloud.stops_talking("mumble");
+        let kind = "conversation.item.input_audio_transcription.failed";
+        cloud.push(json!({"type": kind, "item_id": "mumble"}));
+        let (_, heard) = texts(&host);
+        assert!(heard[0].contains("couldn't be written down"), "{heard:?}");
+        let session = cloud.frames_of("session.update");
+        assert_eq!(session.len(), 1);
+        assert_eq!(session[0]["session"].get("tools"), None);
+        assert!(cloud.frames_of("conversation.item.create").is_empty());
+        sense.stop();
+    }
+}
+
+/// A network that goes away closes nothing, so a silent line is asked whether it is still there.
+#[test]
+fn a_line_that_is_gone_ends_the_call_and_a_silent_one_does_not() {
+    let wait = Duration::from_millis(400);
+    let (_cloud, host, sense, _audio) =
+        phone_line_that_waits(Some(wait), |bridge| bridge.talks = true);
+    let asked = json!({"to": "+15550142", "purpose": "to book dinner", "opening": OPENING,
+        "follow": true});
+    let (mut callee, placed) = they_pick_up_when_asked(&host, &sense, asked);
+    assert_eq!(placed["talks"], true);
+    // Reading is what answers the pings. It sends nothing else.
+    assert!(!callee.hear_within(5 * wait, |_| false));
+    assert_eq!(
+        sense.handler().active_calls(),
+        1,
+        "a silent line is still a call"
+    );
+
+    // Its socket stays open, and nobody is behind it any more.
+    assert!(wait_until(WAIT, || sense.handler().active_calls() == 0));
+    let over = follow(&host, json!({"call_id": FOLLOWED}));
+    assert_eq!(
+        (&over["news"], &over["ended_by"]),
+        (&json!("over"), &json!("a lost connection"))
+    );
+    drop(callee);
+    sense.stop();
+}
+
+/// What they say while the socket is down is heard by a session that already knows the call: it
+/// answers by itself as soon as they stop.
+#[test]
+fn a_new_session_knows_the_call_before_it_hears_a_word() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
+    let (entered, opening) = mpsc::channel();
+    let (release, go_on) = mpsc::channel();
+    *cloud.handshake.lock().unwrap() = Some(HeldHandshake {
+        entered,
+        release: go_on,
+    });
+    let from = cloud.model_frames.lock().unwrap().len();
+    cloud.drop_now.store(true, Ordering::SeqCst);
+    opening.recv_timeout(WAIT).unwrap();
+    for _ in 0..5 {
+        callee.media(&[0x10; 160]);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    release.send(()).unwrap();
+    let after = || cloud.model_frames.lock().unwrap()[from..].to_vec();
+    let is = |frame: &Value, kind: &str| frame["type"] == kind;
+    let heard = |frames: &[Value]| (frames.iter()).position(|f| is(f, "input_audio_buffer.append"));
+    assert!(wait_until(WAIT, || heard(&after()).is_some()));
+    std::thread::sleep(Duration::from_millis(200));
+    let frames = after();
+    let last_told = frames
+        .iter()
+        .rposition(|f| is(f, "conversation.item.create"));
+    // A few of the old session's frames can come first, so it counts from the new one's.
+    let new = frames.iter().position(|f| is(f, "session.update")).unwrap();
+    let first_heard = heard(&frames[new..]).unwrap() + new;
+    assert!(last_told.unwrap() < first_heard, "{frames:?}");
+    sense.stop();
+}
+
+/// The agent's side can lose its connection while the phone is still being dialed, and ask again
+/// under the key it asked for the call by.
+#[test]
+fn a_call_asked_for_by_key_says_what_became_of_it_when_nobody_answers() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let asked = json!({"to": "+15550142", "purpose": "to book dinner", "opening": OPENING,
+        "follow": true, "key": "k1"});
+    place_call(&host, "place", asked);
+    assert!(wait_until(WAIT, || !placed_calls(&cloud).is_empty()));
+    let ringing = || sense.handler().dialer().is_ringing(FOLLOWED);
+    assert!(wait_until(WAIT, ringing));
+    let still = follow(&host, json!({"key": "k1"}));
+    assert_eq!(
+        (&still["news"], &still["call_id"]),
+        (&json!("none"), &json!(FOLLOWED))
+    );
+    let missed = [("CallSid", FOLLOWED), ("CallStatus", "no-answer")];
+    webhook(sense.local_addr().unwrap(), "/call-status", &missed);
+    let placed = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
+    assert_eq!(placed["result"]["outcome"], "no-answer");
+    for by in [json!({"key": "k1"}), json!({"call_id": FOLLOWED})] {
+        let news = follow(&host, by);
+        assert_eq!(
+            (
+                &news["news"],
+                &news["outcome"],
+                &news["call_id"],
+                &news["key"]
+            ),
+            (
+                &json!("unanswered"),
+                &json!("no-answer"),
+                &json!(FOLLOWED),
+                &json!("k1")
+            )
+        );
+    }
+    assert_eq!(placed_calls(&cloud).len(), 1);
+    sense.stop();
+}
+
+const RANG: &str = "CA-IN";
+const GREETING: &str = "Hi, this is Night Desk.";
+
+/// Somebody rings an agent whose voice may talk, and has heard the greeting. The host has had the
+/// message that says so.
+fn they_ring(cloud: &FakeCloud, host: &MockHost, sense: &VoiceSense) -> TwilioPeer {
+    cloud.has_read(1);
+    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    let (inbound, _) = texts(host);
+    assert_eq!(inbound["idempotency_key"], "voice:connected:CA-IN");
+    hears_it_out(&mut caller, "open:CA-IN");
+    assert!(wait_until(WAIT, || answers_by_itself(cloud)));
+    caller
+}
+
+/// The key the host gives the `n`th thing a turn writes, by the message that turn has: `about`.
+fn turn_key(about: &str, n: u32) -> String {
+    format!("out:voice:voice_pstn:voice:{about}:{n}")
+}
+
+/// Whether the model has been told to answer what it hears.
+fn answers_by_itself(cloud: &FakeCloud) -> bool {
+    let sessions = cloud.frames_of("session.update");
+    sessions.last().is_some_and(|last| {
+        last["session"]["audio"]["input"]["turn_detection"]["create_response"] == true
+    })
+}
+
+/// The agent's turn writes `text`, as its message `key`.
+fn the_agent_writes(host: &MockHost, id: u64, key: &str, text: &str) -> Value {
+    let reply = outbound(host, RANG, key, text);
+    assert!(host.push(method::OUTBOUND, &reply, Some(id)));
+    recv_response(host, id, WAIT).unwrap()
+}
+
+/// The agent hangs up on a caller with these last words. `during` gets the mark that follows them.
+fn the_agent_hangs_up(
+    host: &MockHost,
+    caller: &mut TwilioPeer,
+    last_words: &str,
+    during: impl FnOnce(&mut TwilioPeer, &str),
+) -> Value {
+    let from = caller.heard.len();
+    std::thread::scope(|scope| {
+        let args = json!({"call_id": RANG, "last_words": last_words});
+        let id = format!("end-{from}");
+        let end = scope.spawn(move || act(host, &id, ActionName::VoiceEndCall, args));
+        let last = |h: &[Value]| {
+            let marks = of_event(&h[from..], "mark").into_iter();
+            let mut names = marks.filter_map(|m| m["mark"]["name"].as_str());
+            names.find(|n| n.starts_with("last:")).map(str::to_string)
+        };
+        assert!(caller.hear_until(|h| last(h).is_some()), "no last words");
+        let mark = last(&caller.heard).unwrap();
+        during(caller, &mark);
+        end.join().unwrap()
+    })
+}
+
+#[test]
+fn a_caller_is_answered_by_the_model_once_greeted() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    cloud.has_read(1);
+    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    // The agent hears of the call while the greeting plays.
+    let (inbound, said) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:connected:CA-IN");
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains(GREETING), "{said:?}");
+    assert!(said[0].contains("who this is"), "{said:?}");
+    assert!(!answers_by_itself(&cloud), "they are still being greeted");
+    hears_it_out(&mut caller, "open:CA-IN");
+    assert!(wait_until(WAIT, || answers_by_itself(&cloud)));
+
+    let first = cloud.frames_of("session.update")[0]["session"].clone();
+    let brief = first["instructions"].as_str().unwrap();
+    for part in ["You are Night Desk", GREETING, "rang you", "ask"] {
+        assert!(brief.contains(part), "no {part:?} in {brief}");
+    }
+    assert!(!brief.contains("+15550101"), "{brief}");
+    let tools = first["tools"].as_array().unwrap().iter();
+    let tools: Vec<_> = tools.map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(tools, ["ask", "hang_up", "stay_quiet"]);
+
+    let before = played(&caller.heard);
+    cloud.they_say("hi", "Hi, how are you?");
+    cloud.says("r1", "Good, thanks. And you?", 1);
+    cloud.done("r1", "completed");
+    hears_it_out(&mut caller, "talk:r1");
+    assert_eq!(played(&caller.heard) - before, 8_000);
+    assert!(cloud.frames_of("response.create").is_empty());
+    no_inbound(&host, Duration::from_millis(300));
+    sense.stop();
+}
+
+/// The host says whether they may talk to the agent, and can be slow to.
+#[test]
+fn a_caller_who_speaks_before_the_host_lets_them_in_is_answered_once_it_does() {
+    let (cloud, host, sense, _audio) = phone_line_to(false, None, |bridge| bridge.talks = true);
+    cloud.has_read(1);
+    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    let connected = host.recv_method(method::INBOUND, WAIT);
+    let Some(Frame::Request { id, .. }) = connected else {
+        panic!("the host never heard that they rang");
+    };
+    hears_it_out(&mut caller, "open:CA-IN");
+    cloud.they_say("hi", "Hi, is that you?");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!answers_by_itself(&cloud));
+    assert!(cloud.frames_of("response.create").is_empty());
+    host.answer(id, &json!({"accepted": true, "duplicate": false}));
+    let asked = || cloud.frames_of("response.create").len();
+    assert!(wait_until(WAIT, || asked() == 1));
+    assert!(answers_by_itself(&cloud));
+    sense.stop();
+}
+
+#[test]
+fn a_stranger_hears_the_hosts_last_words_and_never_the_model() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    host.accepts.store(false, Ordering::SeqCst);
+    cloud.has_read(1);
+    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    let (inbound, _) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:connected:CA-IN");
+    hears_it_out(&mut caller, "open:CA-IN");
+    let sorry = "Sorry, I can't take this call.";
+    // They talk over it, so the line stays open. The host hears what they say, and tries again.
+    let kept = the_agent_hangs_up(&host, &mut caller, sorry, |_, _| {
+        cloud.starts_talking("wait");
+        cloud.stops_talking("wait");
+    });
+    assert_eq!(kept["status"], "error", "{kept}");
+    // Only now: waiting for that result passes over any other message.
+    cloud.writes_down("wait", "Wait, it's only me.");
+    assert!(!hung_up_on(&cloud, RANG));
+    let (_, said) = texts(&host);
+    assert_eq!(said.last().unwrap(), "Wait, it's only me.");
+    let ended = the_agent_hangs_up(&host, &mut caller, sorry, |caller, mark| {
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!hung_up_on(&cloud, RANG), "they hadn't heard it");
+        hears_it_out(caller, mark);
+    });
+    assert_eq!(ended["status"], "ok", "{ended}");
+    assert!(hung_up_on(&cloud, RANG));
+    caller.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    assert!(caller.closed());
+    assert!(!answers_by_itself(&cloud));
+    assert!(cloud.frames_of("response.create").is_empty());
+    sense.stop();
+}
+
+#[test]
+fn what_the_model_asks_is_a_message_and_the_reply_its_answer() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut caller = they_ring(&cloud, &host, &sense);
+    cloud.they_say("when", "When is dinner?");
+    cloud.says("r1", "One moment, let me check.", 1);
+    cloud.calls("r1", "ask", r#"{"question": "When is dinner tonight?"}"#);
+    let (inbound, said) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:ask:CA-IN:q1");
+    assert_eq!(inbound["conversation_id"], RANG);
+    assert_eq!(inbound["sender_external_id"], "+15550101");
+    // It waits for a turn of its own, or the reply couldn't name it.
+    assert_eq!(inbound["transport_meta"]["mode"], "queue");
+    assert!(said[0].contains("\"When is dinner tonight?\""), "{said:?}");
+    // An answer sent that way wouldn't name the question, and what the turn writes would be lost.
+    assert!(said[0].contains("not with send_message"), "{said:?}");
+    let words = format!("You: {GREETING}\nThey: When is dinner?\nYou: One moment, let me check.");
+    assert_eq!(said[1..], [words]);
+
+    // Delivered twice, it answers once.
+    let first = the_agent_writes(&host, 1, &turn_key("ask:CA-IN:q1", 1), "At eight.");
+    assert_eq!(
+        the_agent_writes(&host, 2, &turn_key("ask:CA-IN:q1", 1), "At eight."),
+        first
+    );
+    cloud.done("r1", "completed");
+    let asked = || cloud.frames_of("response.create").len();
+    assert!(wait_until(WAIT, || asked() == 1));
+    let told = cloud.told(2);
+    let answer =
+        json!({"type": "function_call_output", "call_id": "call-r1", "output": "At eight."});
+    assert_eq!(told[1..], [answer]);
+    cloud.says("r2", "It's at eight.", 1);
+    cloud.done("r2", "completed");
+    hears_it_out(&mut caller, "talk:r1");
+    hears_it_out(&mut caller, "talk:r2");
+
+    // The rest of what the turn writes is for the model too, which has more to say then.
+    the_agent_writes(&host, 3, &turn_key("ask:CA-IN:q1", 2), "And it's pasta.");
+    let told = cloud.told(3);
+    assert_eq!(told[2]["role"], "system");
+    assert!(told[2].to_string().contains("And it's pasta."), "{told:?}");
+    assert!(wait_until(WAIT, || asked() == 2));
+    cloud.says("r3", "It's pasta.", 1);
+    cloud.done("r3", "completed");
+    hears_it_out(&mut caller, "talk:r3");
+
+    // The next question brings only what's new.
+    cloud.they_say("who", "Who's coming?");
+    cloud.calls("r4", "ask", r#"{"question": "Who is coming to dinner?"}"#);
+    let (inbound, said) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:ask:CA-IN:q2");
+    assert_eq!(
+        said[1],
+        "You: It's at eight.\nYou: It's pasta.\nThey: Who's coming?"
+    );
+    // Only the greeting was read out as it was written.
+    assert_eq!(cloud.speech.lock().unwrap().len(), 1);
+    sense.stop();
+}
+
+#[test]
+fn a_reply_to_no_question_is_for_the_model_to_know() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut caller = they_ring(&cloud, &host, &sense);
+    let before = played(&caller.heard);
+    let key = turn_key("connected:CA-IN", 1);
+    let receipt = the_agent_writes(&host, 1, &key, "This is Sam, about dinner.");
+    assert_eq!(receipt["external_message_id"], format!("resp:{key}"));
+    let told = cloud.told(2);
+    assert_eq!(told[1]["role"], "system");
+    assert!(told[1].to_string().contains("This is Sam, about dinner."));
+    // It cuts in on nobody, and nobody hears it.
+    assert_eq!(hears_us_after(&mut caller, before), 0);
+    assert!(cloud.frames_of("response.create").is_empty());
+    assert_eq!(cloud.speech.lock().unwrap().len(), 1);
+    sense.stop();
+}
+
+/// How much more of us they hear in a moment.
+fn hears_us_after(peer: &mut TwilioPeer, before: usize) -> usize {
+    peer.hear_within(Duration::from_millis(500), |h| played(h) > before);
+    played(&peer.heard) - before
+}
+
+#[test]
+fn a_call_that_is_over_is_one_message_with_all_that_was_said() {
+    for ours in [false, true] {
+        let (cloud, host, sense, _audio) = a_line_that_talks();
+        let mut caller = they_ring(&cloud, &host, &sense);
+        cloud.they_say("late", "Tell Sam I'm late.");
+        cloud.says("r1", "I will. Bye!", 1);
+        if ours {
+            cloud.calls("r1", "hang_up", "{}");
+        }
+        cloud.done("r1", "completed");
+        hears_it_out(&mut caller, "talk:r1");
+        assert!(wait_until(WAIT, || hung_up_on(&cloud, RANG) == ours));
+        caller.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+        let (inbound, said) = texts(&host);
+        assert_eq!(inbound["idempotency_key"], "voice:over:CA-IN");
+        assert_eq!(inbound["sender_external_id"], "+15550101");
+        let who = if ours { "you hung up" } else { "they hung up" };
+        assert!(
+            said[0].contains(who) && said[0].contains("second"),
+            "{said:?}"
+        );
+        let words = format!("You: {GREETING}\nThey: Tell Sam I'm late.\nYou: I will. Bye!");
+        assert_eq!(said[1..], [words]);
+        assert!(caller.closed());
+        no_inbound(&host, Duration::from_millis(300));
+        // A turn that was still writing hears that nobody is there.
+        let late = outbound(&host, RANG, "turn:9", "Hello?");
+        assert!(host.push(method::OUTBOUND, &late, Some(9)));
+        assert!(recv_response(&host, 9, WAIT).unwrap_err().is_call_ended());
+        sense.stop();
+    }
+}
+
+#[test]
+fn the_agents_last_words_are_heard_and_are_in_what_was_said() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut caller = they_ring(&cloud, &host, &sense);
+    // They talk over the first goodbye, and the model goes on from there.
+    let kept = the_agent_hangs_up(&host, &mut caller, "Bye now!", |_, _| {
+        cloud.they_say("wait", "Wait!");
+    });
+    assert_eq!(kept["status"], "error", "{kept}");
+    let told = cloud.told(3);
+    assert_eq!(told[1]["role"], "assistant");
+    assert_eq!(told[1]["content"][0]["text"], "Bye now!");
+    assert!(told[2].to_string().contains("didn't hear all"), "{told:?}");
+    let ended = the_agent_hangs_up(&host, &mut caller, "Goodbye, Sam.", |caller, mark| {
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!hung_up_on(&cloud, RANG), "they hadn't heard it");
+        hears_it_out(caller, mark);
+    });
+    assert_eq!(ended["status"], "ok", "{ended}");
+    assert!(hung_up_on(&cloud, RANG));
+    caller.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    let (_, said) = texts(&host);
+    assert!(said[0].contains("you hung up"), "{said:?}");
+    let words =
+        format!("You: {GREETING}\nYou: Bye now! (cut off)\nThey: Wait!\nYou: Goodbye, Sam.");
+    assert_eq!(said[1], words);
+    sense.stop();
+}
+
+#[test]
+fn a_question_asked_while_the_host_is_away_arrives_once_and_is_answered() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut caller = they_ring(&cloud, &host, &sense);
+    host.drop_connection();
+    cloud.they_say("when", "When is dinner?");
+    cloud.says("r1", "One moment, let me check.", 1);
+    cloud.calls("r1", "ask", r#"{"question": "When is dinner?"}"#);
+    cloud.done("r1", "completed");
+    hears_it_out(&mut caller, "talk:r1");
+    let (inbound, _) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:ask:CA-IN:q1");
+    no_inbound(&host, Duration::from_millis(600));
+    the_agent_writes(&host, 1, &turn_key("ask:CA-IN:q1", 1), "At eight.");
+    let answers = || {
+        let told = cloud.told(1);
+        let outputs = told.iter().filter(|i| i["call_id"] == "call-r1");
+        outputs.filter(|i| i["output"] == "At eight.").count()
+    };
+    assert!(wait_until(WAIT, || answers() == 1));
+    sense.stop();
+}
+
+/// What the model was given as the output of the tool it called in `response`.
+fn output_of(cloud: &FakeCloud, response: &str) -> Vec<String> {
+    let call = format!("call-{response}");
+    let told = cloud.told(1).into_iter();
+    let outputs = told.filter(|item| item["call_id"] == call.as_str());
+    outputs
+        .map(|item| item["output"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn cancelled(cloud: &FakeCloud, response: &str) -> bool {
+    let frames = cloud.frames_of("response.cancel");
+    frames.iter().any(|f| f["response_id"] == response)
+}
+
+#[test]
+fn a_reply_answers_the_question_its_turn_was_given_and_no_other() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let _caller = they_ring(&cloud, &host, &sense);
+    cloud.they_say("when", "When is dinner?");
+    cloud.calls("r1", "ask", r#"{"question": "When is dinner?"}"#);
+    texts(&host);
+    // The turn that began as they rang is still writing.
+    the_agent_writes(&host, 1, &turn_key("connected:CA-IN", 1), "This is Sam.");
+    // So is a tool of its own, and the host.
+    let own = "tool:send_message:voice_pstn:CA-IN:call-1:digest";
+    the_agent_writes(&host, 2, own, "Sam likes to be asked.");
+    let notice = "notice:voice:voice_pstn:voice:ask:CA-IN:q1:1:1";
+    the_agent_writes(&host, 3, notice, "I'm having trouble.");
+    for other in ["ask:CA-IN:q12", "ask:CA-OUT:q1", "ask:CA-IN:q1:x"] {
+        the_agent_writes(&host, 4, &turn_key(other, 1), "Not this one.");
+    }
+    cloud.told(7);
+    assert!(output_of(&cloud, "r1").is_empty());
+    // One the host picks up again after an outage has a key with more in front.
+    let again = "out:owed:v2:voice:voice_pstn:voice:ask:CA-IN:q1:1";
+    the_agent_writes(&host, 5, again, "At eight.");
+    assert!(wait_until(WAIT, || output_of(&cloud, "r1") == ["At eight."]));
+
+    cloud.calls("r2", "ask", r#"{"question": "Who is coming?"}"#);
+    texts(&host);
+    the_agent_writes(&host, 6, &turn_key("ask:CA-IN:q1", 2), "It's pasta.");
+    cloud.told(9);
+    assert!(output_of(&cloud, "r2").is_empty(), "it was about dinner");
+    the_agent_writes(&host, 7, &turn_key("ask:CA-IN:q2", 1), "Robin.");
+    assert!(wait_until(WAIT, || output_of(&cloud, "r2") == ["Robin."]));
+    sense.stop();
+}
+
+/// Somebody the agent stops knowing while they talk, or never quite did.
+#[test]
+fn a_caller_the_host_turns_away_later_loses_the_model_for_good() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut caller = they_ring(&cloud, &host, &sense);
+    host.accepts.store(false, Ordering::SeqCst);
+    cloud.they_say("when", "When is dinner?");
+    cloud.says("r1", "One moment, let me check.", 1);
+    cloud.calls("r1", "ask", r#"{"question": "When is dinner?"}"#);
+    texts(&host);
+    assert!(wait_until(WAIT, || cancelled(&cloud, "r1")));
+    assert!(wait_until(WAIT, || !answers_by_itself(&cloud)));
+    let last = cloud.frames_of("session.update").pop().unwrap();
+    assert_eq!(last["session"]["tools"], json!([]), "{last}");
+    // One it had begun before it heard so isn't heard either.
+    assert!(caller.hear_until(|h| !of_event(h, "clear").is_empty()));
+    let before = played(&caller.heard);
+    cloud.says("r2", "It's at eight, I think.", 1);
+    assert!(wait_until(WAIT, || cancelled(&cloud, "r2")));
+    assert_eq!(hears_us_after(&mut caller, before), 0);
+    assert!(cloud.frames_of("response.create").is_empty());
+    // From here the host has what they say, and the last word.
+    cloud.they_say("hello", "Hello?");
+    let (inbound, said) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:tx:CA-IN:hello");
+    assert_eq!(said, ["Hello?"]);
+    let ended = the_agent_hangs_up(&host, &mut caller, "Sorry, I can't talk.", hears_it_out);
+    assert_eq!(ended["status"], "ok", "{ended}");
+    assert!(hung_up_on(&cloud, RANG));
+    sense.stop();
+}
+
+#[test]
+fn the_model_never_talks_over_the_agents_last_words() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut caller = they_ring(&cloud, &host, &sense);
+    // It was about to speak.
+    let begins = |id: &str| cloud.push(json!({"type": "response.created", "response": {"id": id}}));
+    let speaks = |id: &str| {
+        cloud.push(
+            json!({"type": "response.output_audio.delta", "response_id": id,
+            "item_id": id, "content_index": 0, "delta": STANDARD.encode(vec![1u8; 8_000])}),
+        );
+        cloud.push(json!({"type": "response.done", "response": {"id": id, "status": "completed"}}));
+    };
+    begins("r1");
+    std::thread::sleep(Duration::from_millis(100));
+    let kept = the_agent_hangs_up(&host, &mut caller, "Bye now!", |caller, _| {
+        assert!(wait_until(WAIT, || cancelled(&cloud, "r1")));
+        let before = played(&caller.heard);
+        let words = "I'll do that.";
+        cloud.push(
+            json!({"type": "response.output_audio_transcript.done", "response_id": "r1",
+            "item_id": "r1", "content_index": 0, "transcript": words}),
+        );
+        cloud.calls("r1", "ask", r#"{"question": "Do it?"}"#);
+        speaks("r1");
+        begins("r2");
+        assert!(wait_until(WAIT, || cancelled(&cloud, "r2")));
+        speaks("r2");
+        assert_eq!(hears_us_after(caller, before), 0);
+        assert!(!hung_up_on(&cloud, RANG), "they hadn't heard it");
+        cloud.they_say("wait", "Wait!");
+    });
+    assert_eq!(kept["status"], "error", "{kept}");
+    // What it asked meanwhile went to nobody, and it knows.
+    assert!(wait_until(WAIT, || output_of(&cloud, "r1").len() == 1));
+    assert!(output_of(&cloud, "r1")[0].contains("nobody got it"));
+    // The line is open, so the model talks again, and knows what the agent was after.
+    let knows = || {
+        let told = cloud.told(3);
+        told.iter().any(|i| i.to_string().contains("wanted to end"))
+    };
+    assert!(wait_until(WAIT, knows));
+    cloud.says("r3", "Go on.", 1);
+    cloud.done("r3", "completed");
+    hears_it_out(&mut caller, "talk:r3");
+    assert!(!cancelled(&cloud, "r3"));
+    let ended = the_agent_hangs_up(&host, &mut caller, "Goodbye.", hears_it_out);
+    assert_eq!(ended["status"], "ok", "{ended}");
+    // Nobody heard what was called off, and nobody is asked for it.
+    caller.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    let (inbound, said) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:over:CA-IN");
+    assert!(!said[1].contains("I'll do that."), "{said:?}");
+    assert!(said[1].contains("You: Go on."), "{said:?}");
+    sense.stop();
+}
+
+#[test]
+fn a_voice_that_stops_says_first_what_was_said() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let _caller = they_ring(&cloud, &host, &sense);
+    cloud.they_say("late", "Tell Sam I'm late.");
+    cloud.says("r1", "I will.", 1);
+    std::thread::sleep(Duration::from_millis(200));
+    sense.stop();
+    let (inbound, said) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:over:CA-IN");
+    assert!(said[0].contains("connection was lost"), "{said:?}");
+    let words = format!("You: {GREETING}\nThey: Tell Sam I'm late.\nYou: I will.");
+    assert_eq!(said[1..], [words]);
+    no_inbound(&host, Duration::from_millis(300));
+}
+
+/// A restart brings the daemon back before it stops the voice, which can still be waiting to try it
+/// again.
+#[test]
+fn a_voice_that_stops_does_not_wait_to_reach_a_host_that_is_back() {
+    let talks = |bridge: &mut BridgeConfig| bridge.talks = true;
+    let ((cloud, host, sense, _audio), connector) = phone_line_and_connector(true, None, talks);
+    let _caller = they_ring(&cloud, &host, &sense);
+    cloud.they_say("late", "Tell Sam I'm late.");
+    MockHost::refuse_next(&connector, 5);
+    host.drop_connection();
+    let tries = || sense.client().counters().get("reconnects").copied();
+    assert!(wait_until(2 * WAIT, || tries() >= Some(6)), "{:?}", tries());
+    // It waits four seconds now, and a voice that stops only three.
+    sense.stop();
+    let (inbound, said) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:over:CA-IN");
+    assert!(said[1].contains("Tell Sam I'm late."), "{said:?}");
+}
+
+/// The same restart, and the call ended while the host was away.
+#[test]
+fn a_call_that_ended_while_the_host_was_away_is_told_of_before_the_voice_stops() {
+    let talks = |bridge: &mut BridgeConfig| bridge.talks = true;
+    let ((cloud, host, sense, _audio), connector) = phone_line_and_connector(true, None, talks);
+    let mut caller = they_ring(&cloud, &host, &sense);
+    cloud.they_say("late", "Tell Sam I'm late.");
+    // The sense has it.
+    std::thread::sleep(Duration::from_millis(200));
+    MockHost::refuse_next(&connector, 5);
+    host.drop_connection();
+    caller.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    let tries = || sense.client().counters().get("reconnects").copied();
+    assert!(wait_until(2 * WAIT, || tries() >= Some(6)), "{:?}", tries());
+    sense.stop();
+    let (inbound, said) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:over:CA-IN");
+    assert!(said[1].contains("Tell Sam I'm late."), "{said:?}");
+}
+
+#[test]
+fn what_cannot_be_said_on_a_call_is_kept_from_the_model() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    // Only a sense that says it takes cards is sent one, and can say that nobody saw it.
+    let hello = host.handshakes.lock().unwrap().try_recv().unwrap();
+    assert!(hello.capabilities.composed_ui);
+    let _caller = they_ring(&cloud, &host, &sense);
+    cloud.calls("r1", "ask", r#"{"question": "What does it run?"}"#);
+    texts(&host);
+    let mut card = outbound(&host, RANG, &turn_key("ask:CA-IN:q1", 1), "Approval needed");
+    card.composed_ui = serde_json::from_value(json!({"title": "Approval needed", "body": "",
+        "facts": [], "actions": []}))
+    .unwrap();
+    assert!(host.push(method::OUTBOUND, &card, Some(1)));
+    let refused = recv_response(&host, 1, WAIT).unwrap_err();
+    assert!(!refused.is_retryable() && !refused.is_call_ended());
+    assert!(refused.message.contains("approve"), "{refused}");
+    // They aren't left waiting for it.
+    let asked = || cloud.frames_of("response.create").len();
+    assert!(wait_until(WAIT, || asked() == 1));
+    let told = output_of(&cloud, "r1");
+    assert!(
+        told[0].contains("can't be settled on this call"),
+        "{told:?}"
+    );
+    cloud.says("r2", "I can't do that on the phone.", 1);
+    cloud.done("r2", "completed");
+    // What the turn still writes is known for what they asked.
+    let text = "This:\n```\nrm -r build\n```\nThat's all.";
+    the_agent_writes(&host, 2, &turn_key("ask:CA-IN:q1", 2), text);
+    let told = cloud.told(3).remove(2).to_string();
+    assert!(
+        told.contains("That's all.") && !told.contains("rm -r"),
+        "{told}"
+    );
+    assert!(told.contains("What does it run?"), "{told}");
+    sense.stop();
+}
+
+/// The host has had the message that they rang, under its own key, so a second one there is lost.
+#[test]
+fn a_stranger_turned_away_during_the_greeting_is_heard_of_again() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    host.accepts.store(false, Ordering::SeqCst);
+    cloud.has_read(1);
+    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    let (inbound, _) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:connected:CA-IN");
+    std::thread::sleep(Duration::from_millis(300));
+    hears_it_out(&mut caller, "open:CA-IN");
+    // They say nothing, and nobody is talking to them.
+    let (inbound, said) = texts(&host);
+    assert_ne!(inbound["idempotency_key"], "voice:connected:CA-IN");
+    assert!(said[0].contains("said nothing"), "{said:?}");
+    assert!(cloud.frames_of("response.create").is_empty());
+    sense.stop();
+}
+
+/// An agent that has sent a word first sends its answer the same way, and writes nothing after.
+#[test]
+fn an_answer_sent_as_a_message_lets_the_next_question_through() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut caller = they_ring(&cloud, &host, &sense);
+    cloud.they_say("when", "When is dinner?");
+    cloud.calls("r1", "ask", r#"{"question": "When is dinner?"}"#);
+    texts(&host);
+    let own = "tool:send_message:voice_pstn:CA-IN:call-1:digest";
+    the_agent_writes(&host, 1, own, "At eight.");
+    let asked = || cloud.frames_of("response.create").len();
+    assert!(wait_until(WAIT, || asked() == 1));
+    cloud.says("r2", "It's at eight.", 1);
+    cloud.calls("r2", "ask", r#"{"question": "Who is coming?"}"#);
+    cloud.done("r2", "completed");
+    hears_it_out(&mut caller, "talk:r2");
+    let (inbound, _) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:ask:CA-IN:q2");
+    assert!(output_of(&cloud, "r2").is_empty());
+    sense.stop();
+}
+
+/// The next message to a host that answers none by itself.
+fn next_message(host: &MockHost) -> (u64, Value) {
+    match host.recv_method(method::INBOUND, 2 * WAIT) {
+        Some(Frame::Request { id, params, .. }) => (id, params),
+        other => panic!("no inbound: {other:?}"),
+    }
+}
+
+/// Only a host that says so turns them away: one that fails has said nothing about them.
+#[test]
+fn a_host_that_fails_on_a_question_does_not_turn_the_caller_away() {
+    let (cloud, host, sense, _audio) = phone_line_to(false, None, |bridge| bridge.talks = true);
+    cloud.has_read(1);
+    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    host.answer(
+        next_message(&host).0,
+        &json!({"accepted": true, "duplicate": false}),
+    );
+    hears_it_out(&mut caller, "open:CA-IN");
+    assert!(wait_until(WAIT, || answers_by_itself(&cloud)));
+    cloud.they_say("when", "When is dinner?");
+    cloud.calls("r1", "ask", r#"{"question": "When is dinner?"}"#);
+    let (id, message) = next_message(&host);
+    assert_eq!(message["idempotency_key"], "voice:ask:CA-IN:q1");
+    host.answer(id, &json!("it broke"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(answers_by_itself(&cloud), "the model lost the call");
+    assert!(wait_until(WAIT, || output_of(&cloud, "r1").len() == 1));
+    assert!(output_of(&cloud, "r1")[0].contains("didn't get through"));
+    let before = played(&caller.heard);
+    cloud.says("r2", "I'm still here.", 1);
+    cloud.done("r2", "completed");
+    hears_it_out(&mut caller, "talk:r2");
+    assert_eq!(played(&caller.heard) - before, 8_000);
+    sense.stop();
+}
+
+/// It fails after the greeting, and whoever rang waits for somebody to speak.
+#[test]
+fn a_caller_the_host_failed_on_is_heard_of_again() {
+    let (cloud, host, sense, _audio) = phone_line_to(false, None, |bridge| bridge.talks = true);
+    cloud.has_read(1);
+    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    let (id, _) = next_message(&host);
+    hears_it_out(&mut caller, "open:CA-IN");
+    std::thread::sleep(Duration::from_millis(100));
+    host.answer(id, &json!("it broke"));
+    let (_, message) = next_message(&host);
+    assert_eq!(message["idempotency_key"], "voice:greeted:CA-IN");
+    // The agent speaks for itself from here.
+    the_agent_writes(&host, 1, "out:x:1", "Hello, who is this?");
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:out:x:1")));
+    assert!(!answers_by_itself(&cloud));
+    sense.stop();
+}
+
+/// Without a speech model the Realtime model says them, and its socket can be down just then.
+#[test]
+fn last_words_asked_for_while_the_model_is_away_are_said_once_it_is_back() {
+    let (cloud, host, sense, _audio) = phone_line_with(|bridge| {
+        bridge.talks = true;
+        bridge.speech_model = None;
+    });
+    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    texts(&host);
+    hears_it_out(&mut caller, "open:CA-IN");
+    assert!(wait_until(WAIT, || answers_by_itself(&cloud)));
+    let (entered, reached) = mpsc::channel();
+    let (go, release) = mpsc::channel();
+    *cloud.handshake.lock().unwrap() = Some(HeldHandshake { entered, release });
+    cloud.drop_now.store(true, Ordering::SeqCst);
+    reached.recv_timeout(WAIT).unwrap();
+    std::thread::scope(|scope| {
+        let args = json!({"call_id": RANG, "last_words": "Goodbye, Sam."});
+        let end = scope.spawn(|| act(&host, "end", ActionName::VoiceEndCall, args));
+        std::thread::sleep(Duration::from_millis(300));
+        go.send(()).unwrap();
+        let last = |h: &[Value]| {
+            let marks = of_event(h, "mark").into_iter();
+            let mut names = marks.filter_map(|m| m["mark"]["name"].as_str());
+            names.find(|n| n.starts_with("last:")).map(str::to_string)
+        };
+        assert!(caller.hear_until(|h| last(h).is_some()), "no last words");
+        let mark = last(&caller.heard).unwrap();
+        hears_it_out(&mut caller, &mark);
+        assert_eq!(end.join().unwrap()["status"], "ok");
+    });
+    assert!(hung_up_on(&cloud, RANG));
+    sense.stop();
+}
+
+/// What they said right before is still being written down, or is even still being said.
+#[test]
+fn a_voice_that_stops_waits_for_their_last_words() {
+    for talks_on in [false, true] {
+        let (cloud, host, sense, _audio) = a_line_that_talks();
+        let _caller = they_ring(&cloud, &host, &sense);
+        cloud.starts_talking("late");
+        if !talks_on {
+            cloud.stops_talking("late");
+        }
+        // The sense has heard that they began.
+        std::thread::sleep(Duration::from_millis(200));
+        std::thread::scope(|scope| {
+            scope.spawn(|| sense.stop());
+            std::thread::sleep(Duration::from_millis(300));
+            let commits = cloud.frames_of("input_audio_buffer.commit").len();
+            assert_eq!(commits, usize::from(talks_on));
+            cloud.writes_down("late", "Tell Sam I'm late.");
+        });
+        let (_, said) = texts(&host);
+        let words = format!("You: {GREETING}\nThey: Tell Sam I'm late.");
+        assert_eq!(said[1..], [words]);
+    }
+}
+
+/// A restart ends the process with a signal, as `launchctl` does.
+#[cfg(unix)]
+#[test]
+fn a_voice_told_to_stop_by_a_signal_says_first_what_was_said() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--nocapture", "--exact"])
+        .arg("media_plane::a_call_until_a_signal")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let said = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut said = said.map_while(Result::ok);
+    let up = said.any(|line| line.contains("the call is on"));
+    let pid = child.id().to_string();
+    let killed = Command::new("/bin/kill").args(["-TERM", &pid]).status();
+    let over = said.find(|line| line.contains("voice:over:CA-IN"));
+    let ended = child.wait().unwrap();
+    assert!(up && killed.unwrap().success());
+    let over = over.expect("the host never heard what was said");
+    assert!(over.contains("Tell Sam I'm late."), "{over}");
+    assert_eq!(ended.signal(), Some(15), "{ended}");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "child-process helper; run by the test above"]
+fn a_call_until_a_signal() {
+    let (cloud, host, sense, _audio) = phone_line_to(false, None, |bridge| bridge.talks = true);
+    let caller = std::thread::scope(|scope| {
+        let rings = scope.spawn(|| {
+            cloud.has_read(1);
+            let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+            hears_it_out(&mut caller, "open:CA-IN");
+            caller
+        });
+        let accepts = json!({"accepted": true, "duplicate": false});
+        host.answer(next_message(&host).0, &accepts);
+        rings.join().unwrap()
+    });
+    cloud.they_say("late", "Tell Sam I'm late.");
+    std::thread::sleep(Duration::from_millis(200));
+    println!("the call is on");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (id, message) = next_message(&host);
+            println!("{message}");
+            host.answer(id, &json!({"accepted": true, "duplicate": false}));
+        });
+        // Nobody is left to wait for if the signal never comes.
+        let shutdown = Arc::clone(sense.handler());
+        scope.spawn(move || {
+            std::thread::sleep(4 * WAIT);
+            ouro_sense_sdk::SenseHandler::shutdown(&*shutdown, "test");
+        });
+        sense.run();
+    });
+    drop(caller);
+}
+
+/// They've asked something and heard that it's being checked.
+fn they_wait_for_an_answer(cloud: &FakeCloud, host: &MockHost, caller: &mut TwilioPeer) {
+    cloud.they_say("when", "When is dinner?");
+    cloud.says("r1", "One moment, let me check.", 1);
+    cloud.calls("r1", "ask", r#"{"question": "When is dinner?"}"#);
+    cloud.done("r1", "completed");
+    hears_it_out(caller, "talk:r1");
+    let (inbound, _) = texts(host);
+    assert_eq!(inbound["idempotency_key"], "voice:ask:CA-IN:q1");
+}
+
+fn hears_last_words(h: &[Value]) -> Option<String> {
+    let marks = of_event(h, "mark").into_iter();
+    let mut names = marks.filter_map(|m| m["mark"]["name"].as_str());
+    names.find(|n| n.starts_with("last:")).map(str::to_string)
+}
+
+/// The model has the answer and hasn't begun to say it.
+#[test]
+fn the_agent_hangs_up_only_once_its_answer_is_heard() {
+    for last_words in [None, Some("Goodbye.")] {
+        let (cloud, host, sense, _audio) = a_line_that_talks();
+        let mut caller = they_ring(&cloud, &host, &sense);
+        they_wait_for_an_answer(&cloud, &host, &mut caller);
+        the_agent_writes(&host, 1, &turn_key("ask:CA-IN:q1", 1), "At eight.");
+        std::thread::scope(|scope| {
+            let args = json!({"call_id": RANG, "last_words": last_words});
+            let end = scope.spawn(|| act(&host, "end", ActionName::VoiceEndCall, args));
+            let early = |h: &[Value]| hears_last_words(h).is_some() || hung_up_on(&cloud, RANG);
+            assert!(!caller.hear_within(Duration::from_millis(500), early));
+            assert!(!hung_up_on(&cloud, RANG), "they hadn't heard the answer");
+            cloud.says("r2", "It's at eight.", 1);
+            cloud.done("r2", "completed");
+            assert!(caller.hear_until(|h| heard_mark(h, "talk:r2")));
+            assert!(!cancelled(&cloud, "r2") && !hung_up_on(&cloud, RANG));
+            hears_it_out(&mut caller, "talk:r2");
+            if last_words.is_some() {
+                assert!(caller.hear_until(|h| hears_last_words(h).is_some()));
+                let mark = hears_last_words(&caller.heard).unwrap();
+                hears_it_out(&mut caller, &mark);
+            }
+            assert_eq!(end.join().unwrap()["status"], "ok");
+        });
+        assert!(hung_up_on(&cloud, RANG));
+        sense.stop();
+    }
+}
+
+/// The line is to drop as soon as they've heard the model's goodbye.
+#[test]
+fn an_answer_that_comes_as_they_hear_the_goodbye_is_heard_too() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut caller = they_ring(&cloud, &host, &sense);
+    they_wait_for_an_answer(&cloud, &host, &mut caller);
+    cloud.they_say("bye", "I have to go.");
+    cloud.says("r2", "Goodbye!", 1);
+    cloud.calls("r2", "hang_up", "{}");
+    cloud.done("r2", "completed");
+    assert!(wait_until(WAIT, || output_of(&cloud, "r2").len() == 1));
+    hears_it_out(&mut caller, "talk:r2");
+    cloud.says("r3", "It's been asked. Goodbye!", 1);
+    cloud.calls("r3", "hang_up", "{}");
+    cloud.done("r3", "completed");
+    assert!(caller.hear_until(|h| heard_mark(h, "talk:r3")));
+    the_agent_writes(&host, 1, &turn_key("ask:CA-IN:q1", 1), "At eight.");
+    hears_it_out(&mut caller, "talk:r3");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!hung_up_on(&cloud, RANG), "they hadn't heard the answer");
+    assert!(output_of(&cloud, "r3")[0].contains("still open"));
+    cloud.says("r4", "It's at eight. Goodbye!", 1);
+    cloud.done("r4", "completed");
+    hears_it_out(&mut caller, "talk:r4");
+    cloud.calls("r5", "hang_up", "{}");
+    assert!(wait_until(WAIT, || hung_up_on(&cloud, RANG)));
+    sense.stop();
+}
+
+/// The agent asks to hang up and is let; what comes of it is `came_of`'s.
+fn wants_to_hang_up(host: &MockHost, id: &str, last_words: Value) {
+    let req = ActionRequest {
+        meta: host.meta(),
+        request_id: id.into(),
+        action: ActionName::VoiceEndCall,
+        args: json!({"call_id": RANG, "last_words": last_words}),
+        deadline: now_ms() + 60_000,
+    };
+    assert!(host.push(method::ACTION_REQUEST, &req, None));
+    let allowed = ActionAuthorize {
+        meta: host.meta(),
+        request_id: id.into(),
+        decision: Decision::Granted,
+        approval_digest: Some(req.digest()),
+        expires_at: now_ms() + 60_000,
+    };
+    assert!(host.push(method::ACTION_AUTHORIZE, &allowed, None));
+}
+
+fn came_of(host: &MockHost, within: Duration) -> Value {
+    match host.recv_method(method::ACTION_RESULT, within) {
+        Some(Frame::Notification { params, .. }) => params,
+        _ => panic!("nothing came of the action"),
+    }
+}
+
+/// The voice never says what it was told. Told so, the agent can go all the same.
+#[test]
+fn a_voice_that_never_says_the_answer_does_not_hold_the_line_for_ever() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut caller = they_ring(&cloud, &host, &sense);
+    they_wait_for_an_answer(&cloud, &host, &mut caller);
+    the_agent_writes(&host, 1, &turn_key("ask:CA-IN:q1", 1), "At eight.");
+    let ends = |id: &str, last_words: Value| {
+        wants_to_hang_up(&host, id, last_words);
+        came_of(&host, 4 * WAIT)
+    };
+    let kept = ends("first", json!("Goodbye."));
+    assert_eq!(kept["status"], "error", "{kept}");
+    let why = kept["error"]["message"].as_str().unwrap();
+    assert!(why.contains("may not have heard what came of \"When is dinner?\""));
+    assert!(!hung_up_on(&cloud, RANG) && hears_last_words(&caller.heard).is_none());
+    assert_eq!(ends("second", Value::Null)["status"], "ok");
+    assert!(hung_up_on(&cloud, RANG));
+    caller.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    let (_, said) = texts(&host);
+    assert!(said[0].contains("They may not have heard"), "{said:?}");
+    sense.stop();
+}
+
+/// What the agent writes as its last words are said would go unheard, unless the call goes on.
+#[test]
+fn a_reply_during_the_agents_last_words_is_not_taken_as_heard() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let mut caller = they_ring(&cloud, &host, &sense);
+    they_wait_for_an_answer(&cloud, &host, &mut caller);
+    let key = turn_key("ask:CA-IN:q1", 1);
+    let reply = outbound(&host, RANG, &key, "At eight.");
+    wants_to_hang_up(&host, "end", json!("Bye now!"));
+    assert!(caller.hear_until(|h| hears_last_words(h).is_some()));
+    assert!(host.push(method::OUTBOUND, &reply, Some(1)));
+    assert!(recv_response(&host, 1, WAIT).unwrap_err().is_retryable());
+    cloud.they_say("wait", "Wait!");
+    let kept = came_of(&host, WAIT);
+    assert_eq!(kept["status"], "error", "{kept}");
+    // The host sends it again.
+    the_agent_writes(&host, 2, &key, "At eight.");
+    assert!(wait_until(WAIT, || output_of(&cloud, "r1") == ["At eight."]));
     sense.stop();
 }

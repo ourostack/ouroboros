@@ -21,6 +21,11 @@ const SETTLES: Duration = Duration::from_secs(3);
 /// (ourostack/ouroboros#4687), a guess well above the milliseconds that takes, for a busy computer.
 const SAYS_WHO: Duration = Duration::from_secs(2);
 
+/// How long a daemon tries to leave its reason while `up` reads an older one, since Windows doesn't
+/// replace a file that is open. 2 seconds: chosen by slugger-mini-ouroboros-3824 on 2026-12-31, a
+/// guess well above the milliseconds a read takes and below [`SETTLES`], when `up` stops looking.
+const REPLACES: Duration = Duration::from_secs(2);
+
 /// The problem of a daemon that found another one starting.
 pub(crate) const LOST: &str = "another daemon is starting";
 
@@ -70,7 +75,14 @@ pub(crate) fn leave(root: &Path, error: &AxErrorShape) {
         .and_then(|()| tempfile::NamedTempFile::new_in(root.join("state")))
         .and_then(|mut file| {
             serde_json::to_writer(&mut file, &left)?;
-            file.persist(path(root))?;
+            let until = Instant::now() + REPLACES;
+            while let Err(open) = file.persist(path(root)) {
+                if !cfg!(windows) || Instant::now() >= until {
+                    return Err(open.error);
+                }
+                file = open.file;
+                std::thread::sleep(Duration::from_millis(20));
+            }
             Ok(())
         });
     if let Err(e) = kept {
@@ -178,6 +190,24 @@ mod tests {
         crate::failure("up", "control_api_error", "made up".into(), "try".into())
             .error
             .unwrap()
+    }
+
+    #[test]
+    fn a_reason_is_left_while_an_older_one_is_being_read() {
+        let dir = bundle();
+        leave(dir.path(), &reason());
+        let reading = std::fs::File::open(path(dir.path())).unwrap();
+        let read = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(reading);
+        });
+        let newer = AxErrorShape {
+            problem: "newer".into(),
+            ..reason()
+        };
+        leave(dir.path(), &newer);
+        read.join().unwrap();
+        assert_eq!(left(dir.path(), 0, None).unwrap().problem, "newer");
     }
 
     #[test]

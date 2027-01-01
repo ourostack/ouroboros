@@ -7,8 +7,9 @@
 //! - A turn reports the prompt-cache reads and writes of all its steps, in its report and in
 //!   its `turn_usage` telemetry.
 //! - Before a turn, once the session measures over `maxTokens`, old tool output leaves and then
-//!   the oldest messages. After a provider `ContextOverflow` more goes and the step is sent
-//!   again, twice at most; nothing is summarized (docs/design/context.md).
+//!   the oldest messages. After a provider `ContextOverflow` more goes, the turn's own older
+//!   output last, and the step is sent again, twice at most; nothing is summarized
+//!   (docs/design/context.md).
 //! - Images leave a request before any message does: the oldest go once they outgrow it, and
 //!   more go when a provider still refuses its size, each leaving a note that says how to see
 //!   it again.
@@ -24,7 +25,7 @@ use ouro_core::{
     ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust, Usage,
 };
-use ouro_daemon::{Daemon, TurnReport, TurnRequest};
+use ouro_daemon::{Daemon, LaneExecutorRegistry, SyntheticModel, TurnReport, TurnRequest};
 use ouro_hands::VisionTools;
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{
@@ -41,6 +42,21 @@ const NEW_YEAR_MS: u64 = 1_767_225_600_000;
 /// A `maxTokens` with room for far longer instructions and tools than today's. The estimate counts
 /// them too, so with a tight limit a sentence added to them trims messages a test needs.
 const ROOMY: usize = 100_000;
+
+#[test]
+fn context_budget_reserves_the_model_output_unless_the_lane_sets_a_limit() {
+    let settings = ouro_mind::bundle::ContextSettings::default();
+    let budget = ouro_daemon::context_budget("o3", None, &settings);
+    assert_eq!(budget.trims_past(), 100_000);
+    assert_eq!(
+        ouro_daemon::context_budget("o3", Some(2_048), &settings).trims_past(),
+        197_952
+    );
+    assert_eq!(
+        ouro_daemon::context_budget("unknown-output-model", None, &settings).trims_past(),
+        200_000 - 16_384
+    );
+}
 
 fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
@@ -91,7 +107,11 @@ enum Call {
 
 fn call_kind(request: &ModelRequest) -> Call {
     let system: String = request.system.iter().map(|s| s.text.as_str()).collect();
-    if system.contains(TURN_CONTEXT_CONTRACT) || system.contains("sense: subagent") {
+    // A habit's own turn has neither of the first two.
+    if system.contains(TURN_CONTEXT_CONTRACT)
+        || system.contains("sense: subagent")
+        || system.contains("You are the agent described by the psyche above.")
+    {
         Call::Loop
     } else if system.starts_with("beforeTrim memory flush") {
         Call::Flush
@@ -886,6 +906,554 @@ fn a_retried_turn_gives_up_its_earlier_output_when_nothing_older_is_left() {
     assert_eq!(left, [ouro_mind::context::OUTPUT_LEFT]);
     // Messages left in the same cut, so the notice says so.
     cut_notice(&calls[1]);
+}
+
+/// A long report on the batch it is asked for, and a `send_message` that answers at length unless
+/// the daemon has its own.
+struct LongJobTools {
+    sends: bool,
+}
+
+const LONG_REPORT: usize = 50_000;
+
+fn long_report(batch: u64) -> String {
+    format!("Batch {batch} matched the export.\n").repeat(LONG_REPORT / 27)
+}
+
+impl ToolExecutor for LongJobTools {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let tool = |name| ToolDescriptor::new(name, "Synthetic.", json!({"type": "object"}));
+        let mut tools = vec![tool("fetch_report")];
+        if self.sends {
+            tools.push(tool("send_message"));
+        }
+        tools
+    }
+
+    fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        ToolOutcome::ok(match call.name.as_str() {
+            "send_message" => "Sent to Nora. ".repeat(100),
+            _ => long_report(call.input["batch"].as_u64().unwrap()),
+        })
+    }
+}
+
+const LONG_JOB_STEPS: usize = 30;
+
+/// What a provider with a window of 200,000 tokens takes, at 4 bytes a token.
+const WINDOW_BYTES: usize = 800_000;
+
+fn request_bytes(request: &ModelRequest) -> usize {
+    unmarked(&request.messages).len()
+        + serde_json::to_string(&request.system).unwrap().len()
+        + serde_json::to_string(&request.tools).unwrap().len()
+}
+
+fn said_at(step: usize) -> String {
+    format!("Step {step}: these two batches agree.")
+}
+
+/// A model with that window which fetches two reports a step, and answers after
+/// [`LONG_JOB_STEPS`]. It says how large each request was if it `counts`, and sends a message
+/// first if it `sends`.
+fn long_job(counts: bool, sends: bool) -> Arc<Scripted> {
+    let step = std::sync::atomic::AtomicUsize::new(0);
+    Scripted::new(move |_, request| {
+        let bytes = request_bytes(request);
+        if bytes > WINDOW_BYTES {
+            return Err(overflow());
+        }
+        let counted = usage(if counts { bytes as u64 / 4 } else { 0 }, 12, 0, 0);
+        let n = step.fetch_add(1, Ordering::SeqCst);
+        if n % (LONG_JOB_STEPS + 1) == LONG_JOB_STEPS {
+            return reply("All of them agree.", counted);
+        }
+        let call = |id: String, name: &str, batch: usize| {
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                id,
+                name,
+                json!({"batch": batch}),
+            )))
+        };
+        let mut events = vec![Ok(ModelEvent::TextDelta(said_at(n)))];
+        if sends && n == 0 {
+            events.push(call("sent".into(), "send_message", 0));
+        }
+        events.extend(
+            [2 * n, 2 * n + 1].map(|batch| call(format!("b{batch}"), "fetch_report", batch)),
+        );
+        events.push(Ok(ModelEvent::Usage(counted)));
+        events.push(Ok(ModelEvent::Stop(StopReason::ToolUse)));
+        stream(events)
+    })
+}
+
+/// The id of each tool call that has its result in `messages`, and that result.
+fn tool_results(messages: &[Message]) -> Vec<(String, String)> {
+    (messages.iter().flat_map(|m| &m.content))
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } => Some((tool_use_id.clone(), content.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One turn that works for hours fills the window with what its own calls returned. Its older
+/// output leaves, as often as it takes, and it goes on to its answer.
+#[test]
+fn a_turn_that_fills_the_window_itself_gives_up_its_older_output_and_finishes() {
+    let asked = "Reconcile the batches, and keep the back door locked.";
+    // Cut by the size the provider counted, and by the harder cut when it counts nothing.
+    for counts in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path(), json!({}));
+        let (d, _) = daemon(&root);
+        let d = d.with_tools(Box::new(LongJobTools { sends: true }));
+        let model = long_job(counts, true);
+
+        let report = d
+            .run_turn(&turn("job", asked, "k1"), model.as_ref())
+            .unwrap();
+
+        assert_completed(&report);
+        assert_eq!(report.text, "All of them agree.");
+        assert_eq!(report.trimmed_messages, 0);
+        assert!(report.overflow_retries >= 2, "{report:?}");
+        let requests = model.requests(Call::Loop);
+        let taken = requests.iter().filter(|r| request_bytes(r) <= WINDOW_BYTES);
+        let taken: Vec<_> = taken.map(|r| r.messages.clone()).collect();
+        assert_eq!(taken.len(), LONG_JOB_STEPS + 1);
+        let saved = saved_history(&root, "job");
+        let whole = |(id, content): &(String, String)| match id.strip_prefix('b') {
+            Some(batch) => *content == long_report(batch.parse().unwrap()),
+            None => *content == "Sent to Nora. ".repeat(100),
+        };
+        for (n, sent) in taken.iter().enumerate().chain([(LONG_JOB_STEPS, &saved)]) {
+            assert_eq!(spoken(&sent[0]), asked);
+            let words = unmarked(sent);
+            assert!((0..n).all(|earlier| words.contains(&said_at(earlier))));
+            assert!(!words.contains(CUT), "no message left");
+            let results = tool_results(sent);
+            assert_eq!(results.len(), if n == 0 { 0 } else { 2 * n + 1 });
+            let left = results.iter().filter(|r| !whole(r)).count();
+            // The oldest reports left, each with the line that says so, and nothing else did.
+            for (at, result) in results.iter().enumerate() {
+                let gone = (1..=left).contains(&at);
+                assert_eq!(whole(result), !gone, "{} at step {n}", result.0);
+                assert!(!gone || result.1 == ouro_mind::context::OUTPUT_LEFT);
+            }
+            assert!(left <= (2 * n).saturating_sub(2), "the newest step stays");
+        }
+        let cuts = events(&d, "context_overflow_retry");
+        let left = attr(&cuts[0], "outputs_dropped").as_u64().unwrap();
+        // It stops at the margin: about half of what filled the window, or a quarter.
+        let range = if counts { 5..=10 } else { 8..=14 };
+        assert!(range.contains(&left), "{left} of about 15 left");
+    }
+}
+
+struct StreamOverflow(Arc<Scripted>);
+
+struct ChildJobModel {
+    task: String,
+    child: Arc<dyn ModelExecutor>,
+}
+
+impl ModelExecutor for ChildJobModel {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        if request
+            .messages
+            .first()
+            .is_some_and(|m| spoken(m) == self.task)
+        {
+            return self.child.complete(request, cancel);
+        }
+        if let Some(last) = request.messages.last()
+            && let Some((_, content)) = tool_results(std::slice::from_ref(last)).last()
+        {
+            return reply(content, Usage::default());
+        }
+        SyntheticModel.complete(request, cancel)
+    }
+}
+
+impl ModelExecutor for StreamOverflow {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        match self.0.complete(request, cancel) {
+            Err(error @ ModelError::ContextOverflow(_)) => stream(vec![Err(error)]),
+            other => other,
+        }
+    }
+}
+
+#[test]
+fn a_child_that_fills_its_window_finishes_without_losing_its_task_or_words() {
+    let asked = "Reconcile every batch, and keep the back door locked.";
+    let mut first_cuts = Vec::new();
+    for margin in [10, 80] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(
+            dir.path(),
+            json!({"context": {"maxTokens": 180_000, "contextMargin": margin}}),
+        );
+        let (d, _) = daemon(&root);
+        let d = d.with_extra_tools(Arc::new(LongJobTools { sends: false }));
+        let model = long_job(true, false);
+        // Both a refusal at the call and one in the stream before any output.
+        let child_model: Arc<dyn ModelExecutor> = if margin == 80 {
+            Arc::new(StreamOverflow(Arc::clone(&model)))
+        } else {
+            Arc::clone(&model) as Arc<dyn ModelExecutor>
+        };
+        let result = if margin == 10 {
+            d.delegate_subagent("parent", asked, LaneName::Inner, Trust::Family, child_model)
+                .unwrap()
+        } else {
+            let parent_model: Arc<dyn ModelExecutor> = Arc::new(ChildJobModel {
+                task: asked.into(),
+                child: child_model,
+            });
+            let call = |tool: &str, input: Value| {
+                let report = d
+                    .run_turn_arc(
+                        &turn("parent", &format!("/tool {tool} {input}"), tool),
+                        Arc::clone(&parent_model),
+                    )
+                    .unwrap();
+                assert_completed(&report);
+                serde_json::from_str::<Value>(&report.text).unwrap()
+            };
+            let child = call(
+                "subagent_spawn",
+                json!({"task": asked, "allowed_tools": ["fetch_report"]}),
+            );
+            let waited = call(
+                "subagent_wait",
+                json!({"id": child["id"], "timeout_ms": 60_000}),
+            );
+            json!({"result": waited})
+        };
+        assert_eq!(result["result"]["status"], "completed", "{result}");
+        assert_eq!(result["result"]["summary"], "All of them agree.");
+        let refs = result["result"]["evidence_refs"].as_array().unwrap();
+        assert_eq!(refs.len(), 2 * LONG_JOB_STEPS);
+        for (batch, reference) in refs.iter().enumerate() {
+            assert_eq!(*reference, format!("b{batch}"));
+        }
+
+        let requests = model.requests(Call::Loop);
+        let taken: Vec<_> = requests
+            .iter()
+            .filter(|r| request_bytes(r) <= WINDOW_BYTES)
+            .collect();
+        assert_eq!(taken.len(), LONG_JOB_STEPS + 1, "no tool step replays");
+        for (n, request) in taken.into_iter().enumerate() {
+            assert_eq!(spoken(&request.messages[0]), asked);
+            let assistants: Vec<_> = request
+                .messages
+                .iter()
+                .filter(|m| m.role == ouro_core::Role::Assistant)
+                .collect();
+            assert_eq!(assistants.len(), n);
+            for (step, assistant) in assistants.into_iter().enumerate() {
+                assert_eq!(spoken(assistant), said_at(step));
+                let calls: Vec<_> = assistant
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::ToolUse {
+                            id, name, input, ..
+                        } => Some((id.clone(), name.clone(), input.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    calls,
+                    [2 * step, 2 * step + 1].map(|batch| (
+                        format!("b{batch}"),
+                        "fetch_report".into(),
+                        json!({"batch": batch}),
+                    ))
+                );
+            }
+            let results = tool_results(&request.messages);
+            assert_eq!(results.len(), 2 * n);
+            let left = results
+                .iter()
+                .take_while(|(_, content)| content == ouro_mind::context::OUTPUT_LEFT)
+                .count();
+            for (batch, (_, content)) in results.iter().enumerate().skip(left) {
+                assert_eq!(*content, long_report(batch as u64));
+            }
+            assert!(
+                left <= (2 * n).saturating_sub(2),
+                "newest output stays whole"
+            );
+        }
+        let cuts = events(&d, "context_overflow_retry");
+        assert!(cuts.len() >= 2, "{cuts:?}");
+        assert!(cuts.iter().all(|e| attr(e, "messages_dropped") == 0));
+        first_cuts.push(attr(&cuts[0], "outputs_dropped").as_u64().unwrap());
+        assert_eq!(model.requests(Call::Flush).len(), 0);
+        assert_eq!(model.requests(Call::Summary).len(), 0);
+    }
+    assert!(
+        first_cuts[1] > first_cuts[0],
+        "bundle context margin reaches children: {first_cuts:?}"
+    );
+}
+
+#[test]
+fn a_child_fails_explicitly_when_its_newest_output_alone_exceeds_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    let d = d.with_extra_tools(Arc::new(LongJobTools { sends: false }));
+    let step = std::sync::atomic::AtomicUsize::new(0);
+    let model = Scripted::new(move |_, request| {
+        if request_bytes(request) > WINDOW_BYTES {
+            return Err(overflow());
+        }
+        let n = step.fetch_add(1, Ordering::SeqCst);
+        let batches = match n {
+            0 => 0..1,
+            1 => 1..19,
+            _ => panic!("the newest output cannot fit"),
+        };
+        let mut events = vec![Ok(ModelEvent::TextDelta(said_at(n)))];
+        events.extend(batches.map(|batch| {
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                format!("b{batch}"),
+                "fetch_report",
+                json!({"batch": batch}),
+            )))
+        }));
+        events.push(Ok(ModelEvent::Stop(StopReason::ToolUse)));
+        stream(events)
+    });
+    let asked = "Reconcile the oversized batch without losing it.";
+    let result = d
+        .delegate_subagent(
+            "parent",
+            asked,
+            LaneName::Inner,
+            Trust::Family,
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+    assert_eq!(result["result"]["status"], "failed", "{result}");
+    assert!(
+        result["result"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("prompt is too long")
+    );
+    let requests = model.requests(Call::Loop);
+    assert_eq!(requests.len(), 4, "one retry after the older output leaves");
+    for request in &requests {
+        assert_eq!(spoken(&request.messages[0]), asked);
+    }
+    let last = requests.last().unwrap();
+    let results = tool_results(&last.messages);
+    assert_eq!(results.len(), 19);
+    assert_eq!(results[0].1, ouro_mind::context::OUTPUT_LEFT);
+    for (batch, (_, content)) in results.iter().enumerate().skip(1) {
+        assert_eq!(*content, long_report(batch as u64));
+    }
+    for n in 0..2 {
+        assert!(unmarked(&last.messages).contains(&said_at(n)));
+    }
+    assert_eq!(
+        result["result"]["evidence_refs"].as_array().unwrap().len(),
+        19
+    );
+}
+
+/// The newest step's output stays even when it is larger than what the cut aims for: the model
+/// hasn't read it yet.
+#[test]
+fn an_oversized_newest_step_keeps_all_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(LongJobTools { sends: false }));
+    let step = std::sync::atomic::AtomicUsize::new(0);
+    let model = Scripted::new(move |_, request| {
+        if request_bytes(request) > WINDOW_BYTES {
+            return Err(overflow());
+        }
+        let batches = match step.fetch_add(1, Ordering::SeqCst) {
+            n @ 0..3 => 2 * n..2 * n + 2,
+            3 => 6..16,
+            _ => return reply("All of them agree.", Usage::default()),
+        };
+        let mut events = Vec::from_iter(batches.map(|batch| {
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                format!("b{batch}"),
+                "fetch_report",
+                json!({"batch": batch}),
+            )))
+        }));
+        events.push(Ok(ModelEvent::Stop(StopReason::ToolUse)));
+        stream(events)
+    });
+
+    let report = d
+        .run_turn(&turn("job", "Reconcile the batches.", "k1"), model.as_ref())
+        .unwrap();
+
+    assert_completed(&report);
+    let requests = model.requests(Call::Loop);
+    let results = tool_results(&requests.last().unwrap().messages);
+    assert_eq!(results.len(), 16);
+    for (batch, (_, content)) in results.iter().enumerate() {
+        match batch {
+            0..6 => assert_eq!(content, ouro_mind::context::OUTPUT_LEFT),
+            _ => assert_eq!(*content, long_report(batch as u64)),
+        }
+    }
+}
+
+/// The turn's own output leaves last: only once every older message has gone and the request is
+/// still too long.
+#[test]
+fn a_long_turns_own_output_leaves_only_after_everything_older() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"context": {"contextMargin": 20}}));
+    let earlier: Vec<_> = (0..10)
+        .map(|n| {
+            let text = format!("Row {n} is about the shed. ").repeat(1_100);
+            match n % 2 {
+                0 => Message::user_text(text),
+                _ => Message::assistant_text(text),
+            }
+        })
+        .collect();
+    seed_history(&root, "job", &earlier);
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(LongJobTools { sends: false }));
+    let model = long_job(true, false);
+    let asked = "Reconcile the batches.";
+
+    let report = d
+        .run_turn(&turn("job", asked, "k1"), model.as_ref())
+        .unwrap();
+
+    assert_completed(&report);
+    assert_eq!(report.trimmed_messages, earlier.len());
+    let requests = model.requests(Call::Loop);
+    let taken = requests.iter().filter(|r| request_bytes(r) <= WINDOW_BYTES);
+    // How many of the older messages each request still had, and how many outputs had left it.
+    let kept: Vec<(usize, usize)> = taken
+        .map(|r| {
+            let older = r.messages.iter().position(|m| spoken(m) == asked).unwrap();
+            for (left, was) in r.messages[..older].iter().rev().zip(earlier.iter().rev()) {
+                assert_eq!(spoken(left), spoken(was));
+            }
+            let results = tool_results(&r.messages);
+            let gone =
+                |(_, content): &&(String, String)| content == ouro_mind::context::OUTPUT_LEFT;
+            (older, results.iter().filter(gone).count())
+        })
+        .collect();
+    assert_eq!(kept[0], (earlier.len(), 0));
+    assert!(
+        kept.iter()
+            .any(|(older, _)| (1..earlier.len()).contains(older))
+    );
+    assert!(
+        kept.iter().all(|(older, gone)| *older == 0 || *gone == 0),
+        "{kept:?}"
+    );
+    assert!(kept.last().unwrap().1 > 0, "{kept:?}");
+}
+
+/// A habit started by hand builds its own turn. It saves what its long run kept, so the next run
+/// starts from a chat that fits.
+#[test]
+fn a_habit_run_that_fills_the_window_itself_saves_only_what_it_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    write(
+        &root,
+        "habits/audit.md",
+        "---\ntitle: Audit\ncadence: daily\nstatus: active\n---\nReconcile the batches.\n",
+    );
+    let (d, clock) = daemon(&root);
+    let d = d.with_extra_tools(Arc::new(LongJobTools { sends: false }));
+    let model = long_job(false, false);
+    let executor = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    d.set_lane_executors(LaneExecutorRegistry::new(Arc::clone(&executor)).with_inner(executor));
+    let mut openings = Vec::new();
+    for key in ["k1", "k2"] {
+        let mut by_hand = turn("chat", r#"/tool run_habit_now {"id":"audit"}"#, key);
+        by_hand.trust = Trust::Family;
+        openings.push(model.requests(Call::Loop).len());
+        let report = d.run_turn(&by_hand, &SyntheticModel).unwrap();
+        let completed = r#""outcome":"completed""#;
+        assert!(report.text.contains(completed), "{report:?}");
+        clock.advance(60_000);
+    }
+    let requests = model.requests(Call::Loop);
+    let second = request_bytes(&requests[openings[1]]);
+    assert!(second <= WINDOW_BYTES, "the second run began at {second}");
+}
+
+/// A habit run that cuts older messages and ends before the model answers leaves the next run to
+/// tell of it, once.
+#[test]
+fn a_cut_no_model_answered_reaches_the_habits_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    write(
+        &root,
+        "habits/audit.md",
+        "---\ntitle: Audit\ncadence: daily\nstatus: active\n---\nReconcile the batches.\n",
+    );
+    let (d, clock) = daemon(&root);
+    let run = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (current, step) = (Arc::clone(&run), std::sync::atomic::AtomicUsize::new(0));
+    let model = Scripted::new(move |_, _| match current.load(Ordering::SeqCst) {
+        1 => match step.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(overflow()),
+            // Its thinking used up the output limit, so nothing of the reply is kept.
+            1 => stream(vec![Ok(ModelEvent::Stop(StopReason::MaxTokens))]),
+            _ => Err(ModelError::Unavailable("synthetic outage".into())),
+        },
+        _ => reply(&"Checked. ".repeat(400), Usage::default()),
+    });
+    let executor = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    d.set_lane_executors(LaneExecutorRegistry::new(Arc::clone(&executor)).with_inner(executor));
+    let mut last = Vec::new();
+    for n in 0..4 {
+        run.store(n, Ordering::SeqCst);
+        let by_hand = turn(
+            "chat",
+            r#"/tool run_habit_now {"id":"audit"}"#,
+            &format!("k{n}"),
+        );
+        let report = d.run_turn(&by_hand, &SyntheticModel).unwrap();
+        assert_eq!(report.text.contains("Checked."), n != 1, "{report:?}");
+        last.push(model.requests(Call::Loop).pop().unwrap());
+        clock.advance(60_000);
+    }
+
+    let told = format!("{CUT} Known turn time: 2026-01-01T00:00:00Z.");
+    assert!(cut_notice(&last[1]).starts_with(&told));
+    assert!(cut_notice(&last[2]).starts_with(&told));
+    assert!(!unmarked(&last[3].messages).contains(CUT));
 }
 
 #[test]

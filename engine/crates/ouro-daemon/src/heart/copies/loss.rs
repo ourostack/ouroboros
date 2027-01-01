@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const WAITING: &str = "waiting_for_machine";
+/// Whether work waits for another machine couldn't be found out.
+pub const UNCHECKED: &str = "machine_work_unchecked";
 const UNKNOWN: &str = "machine unknown";
 
 fn label(id: &str) -> &str {
@@ -36,6 +38,8 @@ struct Orphan {
     restart: Value,
     #[serde(skip)]
     remote_only: bool,
+    #[serde(skip)]
+    expires_at_ms: Option<u64>,
 }
 
 impl Group {
@@ -49,6 +53,7 @@ impl Group {
                     turns: watch.turns.iter().cloned().collect(),
                     restart: monitors::restart(&watch.task, &watch.monitor),
                     remote_only: false,
+                    expires_at_ms: Some(watch.monitor.expires_at_ms),
                 },
             );
         }
@@ -124,6 +129,7 @@ fn groups(
                 restart: watch.map(|w| &w.restart).filter(|v| !v.is_null()).cloned()
                     .unwrap_or_else(|| json!("Older copy: check the original condition, then use shell with wake_on or schedule_task with on_event.")),
                 remote_only: true,
+                expires_at_ms: watch.and_then(|w| w.ends_at_ms.or(w.expires_at_ms)),
             });
             // The backup may be from before the pause.
             orphan.paused |= watch.is_some_and(|w| w.paused);
@@ -154,18 +160,31 @@ pub(crate) fn diagnostics(daemon: &Daemon) -> ouro_arc::Result<Vec<Diagnostic>> 
     let Some(store) = daemon.report_store()? else {
         return Ok(Vec::new());
     };
-    let groups = groups(
-        &store,
-        daemon.copies(),
-        Some(daemon),
-        daemon.clock().now_ms(),
-    )?;
+    let now = daemon.clock().now_ms();
+    let groups = groups(&store, daemon.copies(), Some(daemon), now)?;
     let mut out = Vec::new();
-    for (id, group) in groups {
+    for (id, mut group) in groups {
+        // The task list calls an expired watch on a silent machine `ended`, but its cut-off
+        // turn still waits.
+        group
+            .watches
+            .retain(|_, w| !w.turns.is_empty() || w.expires_at_ms.is_none_or(|at| now < at));
         if group.heard || group.empty() {
             continue;
         }
         let machine = label(&id);
+        let cancel = if group.watches.is_empty() {
+            ""
+        } else {
+            "If a watch is no longer wanted, cancel it: `cancel_scheduled_task` with its id. "
+        };
+        // Its name goes in the advice: doctor tells a problem from another by the message, and a
+        // name that is only sometimes known would make it a new one.
+        let named = if group.name.is_empty() {
+            "it"
+        } else {
+            &group.name
+        };
         let mut items = Vec::new();
         for (id, watch) in group.watches {
             let mut what = format!("watch `{id}`");
@@ -179,7 +198,7 @@ pub(crate) fn diagnostics(daemon: &Daemon) -> ouro_arc::Result<Vec<Diagnostic>> 
             Severity::Error, WAITING,
             daemon.redactor().redact(&format!("Waiting for {machine}: {}", items.join("; "))),
             RepairActor::HumanChoice,
-            format!("Reconnect it. Only if permanently lost, ask in a Family turn: `declare_machine_lost` with machine `{machine}`. Silence alone does not mean it is lost"),
+            format!("Reconnect {named}. {cancel}Only if permanently lost, ask in a Family turn: `declare_machine_lost` with machine `{machine}`. Silence alone does not mean it is lost"),
         ));
     }
     Ok(out)

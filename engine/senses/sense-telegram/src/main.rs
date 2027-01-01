@@ -13,7 +13,10 @@ use std::sync::Arc;
 const USAGE: &str = "usage: sense-telegram (--sense-socket <path> | --stdio) --token-file <path> \\
 (--bot-token-file <path> | --bot-token-keychain <service>) \
 (--listen <addr:port> --webhook-secret-file <path> | --offset-file <path>) \\
-[--sent-file <path>] [--api-root <url>]";
+[--sent-file <path>] [--staging-dir <path>] [--api-root <url>]\n  \
+--staging-dir is where files people send are kept, under the agent's state/senses; without it, \
+staging beside the offset file\n  \
+--api-root is https, or http to a proxy on this computer such as http://127.0.0.1:8081";
 
 /// The keychain account the bot token is saved under.
 const KEYCHAIN_ACCOUNT: &str = "senses/telegram";
@@ -40,6 +43,8 @@ struct Args {
     offset_file: Option<PathBuf>,
     /// Where how far each message with files got is kept. Beside the offset file without it.
     sent_file: Option<PathBuf>,
+    /// Where files people send are kept. Beside the offset file without it.
+    staging_dir: Option<PathBuf>,
     api_root: Option<String>,
 }
 
@@ -59,6 +64,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--offset-file" => a.offset_file = Some(val("--offset-file")?.into()),
             "--sent-file" => a.sent_file = Some(val("--sent-file")?.into()),
+            "--staging-dir" => a.staging_dir = Some(val("--staging-dir")?.into()),
             "--api-root" => a.api_root = Some(val("--api-root")?),
             other => return Err(format!("unknown argument {other}")),
         }
@@ -122,7 +128,9 @@ fn run() -> Result<(), String> {
         bot_token,
         api_root: a.api_root.unwrap_or_else(|| DEFAULT_API_ROOT.into()),
         mode,
-        allow_loopback_http: false,
+        // Plain http to any other computer is refused.
+        allow_loopback_http: true,
+        staging_dir: a.staging_dir,
         outbound: OutboundConfig {
             sent_file: a.sent_file,
             ..OutboundConfig::default()

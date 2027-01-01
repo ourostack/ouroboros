@@ -16,7 +16,7 @@ def job(name, status="completed", conclusion="success"):
     return {"name": name, "status": status, "conclusion": conclusion if status == "completed" else None}
 
 
-PASSED = [job("resolve release version"), job("build (x86_64-unknown-linux-gnu)"), job("container (amd64)")]
+PASSED = [job(r.AHEAD), job("resolve release version"), job("build (x86_64-unknown-linux-gnu)"), job("container (amd64)")]
 
 
 class Take(unittest.TestCase):
@@ -113,12 +113,29 @@ class Take(unittest.TestCase):
         self.takes = {}
         for end in "failure", "cancelled", "skipped":
             with self.subTest(end):
-                self.jobs = {3: [job("build (x86_64-unknown-linux-gnu)", conclusion=end)]}
+                self.jobs = {3: [job(r.AHEAD, conclusion="failure"), job("build (x86_64-unknown-linux-gnu)", conclusion=end)]}
                 self.assertEqual(self.take(), 2)
 
     def test_one_whose_other_builds_are_still_going_can_be_taken(self):
-        self.jobs[3] = [job("build (x86_64-unknown-linux-gnu)", "queued"), job(r.MAC, "in_progress")]
+        self.jobs[3] = [job(r.AHEAD, conclusion="failure"), job("build (x86_64-unknown-linux-gnu)", "queued"), job(r.MAC, "in_progress")]
         self.assertEqual(self.take(), 3)
+
+    def test_it_waits_to_hear_whether_the_newest_was_built_ahead(self):
+        looking = [], [job(r.AHEAD, "in_progress")], [job(r.AHEAD)]
+        published = [job(r.AHEAD), job(r.NUMBER, conclusion="skipped"), job("build (${{ matrix.target }})", conclusion="skipped")]
+        for its in looking:
+            for then, takes in (published, None), (PASSED, 3):
+                self.jobs[3] = its
+                with mock.patch.object(r.time, "sleep", lambda _: self.jobs.update({3: then})):
+                    self.assertEqual(self.take(), takes)
+
+    def test_it_doesnt_wait_for_ever_or_for_a_cancelled_one(self):
+        self.jobs[3] = [job(r.AHEAD, "in_progress")]
+        clock = iter(range(0, 10**6, 600))
+        with mock.patch.object(r.time, "monotonic", lambda: next(clock)), mock.patch.object(r.time, "sleep"):
+            self.assertEqual(self.take(), 2)  # this Mac has come, so it doesn't leave with nothing
+        self.jobs[3] = [job(r.AHEAD, conclusion="cancelled"), job(r.NUMBER, conclusion="skipped"), job("build (${{ matrix.target }})", conclusion="skipped")]
+        self.assertEqual(self.take(), 2)
 
     def test_versions_only_go_up_and_dont_depend_on_what_came_out_meanwhile(self):
         first = [r.version(c) for c in self.commits[1:]]

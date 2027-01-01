@@ -1,0 +1,1 @@
+`ouro-v2 ax usage` now says how long an agent's steps take, for its own turns and its sub-agents: the average, the longest, and how many took 10 minutes or more, or an hour or more. Until now only whole turns were timed.

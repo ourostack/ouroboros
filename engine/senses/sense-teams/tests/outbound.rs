@@ -139,8 +139,8 @@ fn err_of(r: Result<ouro_sense_sdk::DeliveryReceipt, RpcError>) -> RpcError {
 #[test]
 fn capabilities_are_declared_honestly() {
     let c = capabilities();
-    assert!(c.threading && c.typing && c.streaming_edits && c.composed_ui);
-    assert!(!c.reactions && !c.media_upload && !c.voice_realtime);
+    assert!(c.threading && c.typing && c.streaming_edits && c.composed_ui && c.media_upload);
+    assert!(!c.reactions && !c.voice_realtime);
 }
 
 #[test]
@@ -536,13 +536,18 @@ fn outbound_attachments_are_noted_not_silently_dropped() {
         ),
         attachment("attachment:x:2", None, "image/png", 512),
     ];
-    r.handler.outbound(p).unwrap();
+    let err = err_of(r.handler.outbound(p));
+    assert_eq!(err.data, Some(json!({"partial": true})));
     let text = r.fake.posts()[0].body["text"].as_str().unwrap().to_string();
     assert_eq!(
         text,
-        "here you go\n\n(2 attachments not delivered: this Teams connection cannot upload \
-         files)\n- `Q3 report final.pdf` (application/pdf, 12.1 KB)\n- `attachment 2` \
+        "here you go\n\n(2 attachments not delivered)\n- `Q3 report final.pdf` (application/pdf, 12.1 KB)\n- `attachment 2` \
          (image/png, 512 B)"
+    );
+    assert_eq!(
+        err.message,
+        "The text arrived. `Q3 report final.pdf` didn't arrive: its file isn't here. \
+         `attachment 2` didn't arrive: its file isn't here. Don't send again what arrived."
     );
     let noted = r.events("attachments_not_delivered");
     assert_eq!(noted.len(), 1);
@@ -558,10 +563,11 @@ fn attachment_note_stands_alone_counts_the_overflow_and_trims_long_labels() {
         .map(|i| attachment(&format!("attachment:x:{i}"), None, "", 5 * 1024 * 1024))
         .collect();
     p.attachments[0].name = Some("n".repeat(200));
-    r.handler.outbound(p).unwrap();
+    let err = err_of(r.handler.outbound(p));
+    assert_eq!(err.data, Some(json!({"partial": true})));
     let text = r.fake.posts()[0].body["text"].as_str().unwrap().to_string();
     assert!(
-        text.starts_with("(12 attachments not delivered:"),
+        text.starts_with("(12 attachments not delivered)"),
         "the note stands alone: {text}"
     );
     assert!(text.contains(&format!("- `{}\u{2026}` (", "n".repeat(79))));
@@ -577,9 +583,9 @@ fn attachment_note_stands_alone_counts_the_overflow_and_trims_long_labels() {
         "text/plain",
         3 << 30,
     )];
-    r.handler.outbound(one).unwrap();
+    err_of(r.handler.outbound(one));
     let text = r.fake.posts()[1].body["text"].as_str().unwrap().to_string();
-    assert!(text.contains("(1 attachment not delivered:"), "{text}");
+    assert!(text.contains("(1 attachment not delivered)"), "{text}");
     assert!(text.ends_with("- `a.txt` (text/plain, 3.0 GB)"), "{text}");
 }
 
@@ -602,11 +608,215 @@ fn stream_attachments_are_listed_under_the_final_text() {
     r.handler.outbound(fin).unwrap();
     let text = &r.chat()[0].0;
     assert!(
-        text.starts_with("Partial answer\n\n(1 attachment not delivered:"),
+        text.starts_with("Partial answer\n\n(1 attachment not delivered)"),
         "{text}"
     );
     assert!(text.contains("- `one.png` (image/png, 10 B)"), "{text}");
     assert_eq!(r.events("attachments_not_delivered").len(), 1);
+}
+
+/// A `w` by `h` PNG that any reader opens, uncompressed.
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let mut rows = Vec::new();
+    for y in 0..h {
+        rows.push(0);
+        rows.extend((0..w * 3).map(|x| (x ^ y) as u8));
+    }
+    let mut zlib = vec![0x78, 1];
+    let mut chunks = rows.chunks(65_535).peekable();
+    while let Some(c) = chunks.next() {
+        let len = c.len() as u16;
+        zlib.push(u8::from(chunks.peek().is_none()));
+        zlib.extend(len.to_le_bytes());
+        zlib.extend((!len).to_le_bytes());
+        zlib.extend(c);
+    }
+    let (a, b) = rows.iter().fold((1u32, 0u32), |(a, b), &x| {
+        let a = (a + u32::from(x)) % 65_521;
+        (a, (b + a) % 65_521)
+    });
+    zlib.extend((b << 16 | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let head = [&w.to_be_bytes()[..], &h.to_be_bytes(), &[8, 2, 0, 0, 0]].concat();
+    for (kind, data) in [(b"IHDR", head), (b"IDAT", zlib), (b"IEND", vec![])] {
+        let body = [&kind[..], &data].concat();
+        let crc = body.iter().fold(!0u32, |crc, &x| {
+            (0..8).fold(crc ^ u32::from(x), |c, _| {
+                c >> 1 ^ (0xedb8_8320 & (c & 1).wrapping_neg())
+            })
+        });
+        out.extend((data.len() as u32).to_be_bytes());
+        out.extend(body);
+        out.extend((!crc).to_be_bytes());
+    }
+    out
+}
+
+/// A staged file, as the host hands one over.
+fn staged(dir: &std::path::Path, name: &str, mime: &str, bytes: &[u8]) -> AttachmentRef {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    AttachmentRef {
+        path: Some(path.to_string_lossy().into_owned()),
+        ..attachment(name, Some(name), mime, bytes.len() as u64)
+    }
+}
+
+/// The picture a post carries: its type, its name and its bytes.
+fn shown(body: &serde_json::Value) -> (String, String, Vec<u8>) {
+    use base64::Engine as _;
+    let a = &body["attachments"][0];
+    let mime = a["contentType"].as_str().unwrap().to_string();
+    let url = a["contentUrl"].as_str().unwrap();
+    let data = url.strip_prefix(&format!("data:{mime};base64,")).unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data);
+    (mime, a["name"].as_str().unwrap().into(), bytes.unwrap())
+}
+
+#[test]
+fn pictures_arrive_inside_their_own_messages_under_the_words() {
+    let r = rig(4000);
+    let dir = tempfile::tempdir().unwrap();
+    let small = png(3, 2);
+    let mut p = msg("k", "The plan so far:");
+    p.attachments = vec![
+        staged(dir.path(), "one.png", "image/png", &small),
+        staged(dir.path(), "two.png", "image/png", &small),
+    ];
+    let receipt = r.handler.outbound(p.clone()).unwrap();
+    assert_eq!(receipt.external_message_id, "m1");
+    assert_eq!(receipt.other_message_ids, ["m2", "m3"]);
+    let posts = r.fake.posts();
+    assert_eq!(posts.len(), 3);
+    assert_eq!(posts[0].body["text"], "The plan so far:");
+    assert!(posts[0].body.get("attachments").is_none());
+    for (post, name) in posts[1..].iter().zip(["one.png", "two.png"]) {
+        assert_eq!(post.body["text"], "");
+        assert_eq!(post.body["attachments"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            shown(&post.body),
+            ("image/png".into(), name.into(), small.clone())
+        );
+    }
+    // The same send again posts nothing more and says the same.
+    let again = r.handler.outbound(p).unwrap();
+    assert_eq!(again.external_message_id, "m1");
+    assert_eq!(again.other_message_ids, ["m2", "m3"]);
+    assert_eq!(r.fake.posts().len(), 3);
+
+    let mut alone = msg("alone", " ");
+    alone.attachments = vec![staged(dir.path(), "one.png", "image/png", &small)];
+    r.handler.outbound(alone).unwrap();
+    let posts = r.fake.posts();
+    assert_eq!(posts.len(), 4, "a picture needs no words");
+    assert_eq!(shown(&posts[3].body).1, "one.png");
+    assert!(r.events("attachments_not_delivered").is_empty());
+}
+
+#[test]
+fn a_picture_too_big_for_teams_is_made_to_fit() {
+    if !cfg!(target_os = "macos") && std::process::Command::new("ffmpeg").output().is_err() {
+        return;
+    }
+    let r = rig(4000);
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = msg("k", "");
+    p.attachments = vec![staged(dir.path(), "wide.png", "image/png", &png(2048, 512))];
+    r.handler.outbound(p).unwrap();
+    let (mime, name, bytes) = shown(&r.fake.posts()[0].body);
+    assert!(bytes.len() <= 1024 * 1024);
+    assert_eq!((mime.as_str(), name.as_str()), ("image/png", "wide.png"));
+    assert_eq!(bytes[16..24], [0, 0, 4, 0, 0, 0, 1, 0], "1024 by 256");
+}
+
+/// #5503: the words arrive whatever becomes of the files, and the agent hears which didn't.
+#[test]
+fn a_refused_file_takes_no_words_with_it() {
+    let r = rig(4000);
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = msg("k", "Here you go");
+    p.attachments = vec![
+        staged(dir.path(), "notes.pdf", "application/pdf", b"%PDF-1.7"),
+        staged(dir.path(), "one.png", "image/png", &png(3, 2)),
+        staged(dir.path(), "two.png", "image/png", &png(2, 3)),
+    ];
+    r.fake.fail_next_after(1, 413);
+    let err = err_of(r.handler.outbound(p.clone()));
+    assert_eq!(
+        err.message,
+        "The text arrived. `notes.pdf` didn't arrive: Teams takes only pictures from an agent. \
+         `one.png` didn't arrive: connector answered HTTP 413. `two.png` arrived. Don't send \
+         again what arrived."
+    );
+    assert_eq!(err.data, Some(json!({"partial": true})));
+    let chat = r.fake.chat();
+    assert!(
+        chat[0]
+            .text
+            .starts_with("Here you go\n\n(1 attachment not delivered)")
+    );
+    assert_eq!(
+        chat.len(),
+        2,
+        "the words and the picture after the refused one"
+    );
+    // Asked again, it says the same and posts nothing.
+    let posts = r.fake.posts().len();
+    assert_eq!(err_of(r.handler.outbound(p)).message, err.message);
+    assert_eq!(r.fake.posts().len(), posts);
+
+    // A refusal is still told once a later picture, held up at first, has gone.
+    let mut p = msg("k2", "");
+    p.attachments = vec![
+        staged(dir.path(), "one.png", "image/png", &png(3, 2)),
+        staged(dir.path(), "two.png", "image/png", &png(2, 3)),
+        staged(dir.path(), "three.png", "image/png", &png(2, 3)),
+    ];
+    r.fake.fail_next(413, None);
+    r.fake.fail_next(429, None);
+    let held = err_of(r.handler.outbound(p.clone()));
+    assert_eq!(held.code, code::RETRYABLE);
+    assert_eq!(
+        held.message,
+        "`one.png` didn't arrive: connector answered HTTP 413. `two.png` didn't get an answer: \
+         connector answered HTTP 429. `three.png` wasn't tried. Don't send again what arrived."
+    );
+    // What went is counted by file, so one that can only be read later isn't sent in its place.
+    let before = r.fake.posts().len();
+    let then = err_of(r.handler.outbound(p));
+    assert!(
+        then.message.starts_with("`one.png` didn't arrive: "),
+        "{then:?}"
+    );
+    assert_eq!(r.fake.posts().len(), before + 2);
+}
+
+#[test]
+fn a_picture_whose_answer_is_lost_is_not_posted_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = msg("k", "Here you go");
+    p.attachments = vec![staged(dir.path(), "one.png", "image/png", &png(3, 2))];
+    let mut r = Restarting::new();
+    r.dies_at(2);
+    let first = r.rig.handler.outbound(p.clone()).unwrap_err();
+    assert_eq!(first.code, code::UNCONFIRMED);
+    assert!(
+        first
+            .message
+            .starts_with("The text arrived. `one.png` didn't get an answer: "),
+        "{first:?}"
+    );
+    r.restart_from("then.json");
+    assert_eq!(r.send(&p).unwrap_err().code, code::UNCONFIRMED);
+    assert_eq!(r.rig.fake.posts().len(), 2);
+
+    // One Teams was too busy for goes out on the next try, without the words again.
+    let mut r = Restarting::new();
+    r.rig.fake.fail_next_after(1, 429);
+    assert_eq!(r.send(&p).unwrap_err().code, code::RETRYABLE);
+    r.restart_from("live.json");
+    assert_eq!(r.send(&p).unwrap(), "m1");
+    assert_eq!(r.rig.fake.chat().len(), 2);
 }
 
 /// The wire shape of Teams' own streaming: the first piece opens it, each later one holds the

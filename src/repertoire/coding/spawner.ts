@@ -4,6 +4,7 @@ import * as os from "os"
 import * as path from "path"
 
 import { emitNervesEvent } from "../../nerves/runtime"
+import { TURN_ENV } from "../mcp-write-guard"
 import type { CodingRunner, CodingSessionRequest } from "./types"
 
 export type CodingProcess = Pick<ChildProcessWithoutNullStreams, "pid" | "stdin" | "stdout" | "stderr" | "on" | "kill">
@@ -127,7 +128,7 @@ export function spawnCodingProcess(request: CodingSessionRequest, deps: SpawnCod
 
   const prompt = buildCodingPrompt(request, { existsSync, readFileSync })
   const { command, args } = buildCommandArgs(request.runner, request.workdir, request.parentAgent)
-  const env = buildSpawnEnv(baseEnv, homeDir)
+  const env = { ...buildSpawnEnv(baseEnv, homeDir), ...(request.turn === undefined ? {} : { [TURN_ENV]: request.turn }) }
 
   emitNervesEvent({
     component: "repertoire",

@@ -7,12 +7,12 @@
 #   cargo on-macos test …     run on a macOS runner (on-windows likewise)
 #   cargo on-host test …      run on this Mac
 #   cargo --private test …    send the run to ourostack/ouroboros-private-builds instead of origin
-#   cargo --remote-only on-macos test …   require a runner and bound the wait
+#   cargo --remote-only on-macos test …   require a runner and bound failed calls
 set -uo pipefail
 
 workflow=cargo-off-host.yml
 os=ubuntu-latest
-remote_only= private=
+remote_only= private= sent=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --remote-only) remote_only=1 ;;
@@ -22,9 +22,18 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 say() { printf 'cargo-off-host: %s\n' "$*" >&2; }
+private_notice() {
+  say "Public runs on standard GitHub-hosted runners are free. Private runs use the plan's included compute, then charges go to the account owner."
+  say "Use --private only for code that must not be public yet, such as an unpublished security fix."
+}
 stop() {
   say "$*"
-  [ -n "$remote_only" ] || say "To run it on this Mac instead: cargo on-host $quoted_args"
+  if [ -n "$remote_only" ]; then exit 1; fi
+  if [ -n "$sent" ]; then
+    say "To run it on GitHub again, use the same command."
+  else
+    say "To run it on this Mac instead: cargo on-host $quoted_args"
+  fi
   exit 1
 }
 here() {
@@ -95,6 +104,65 @@ fi
 
 # 30s: launcher author 2026-12-24, allow a slow transfer without hanging on Git or gh; guess.
 call_limit=30
+
+# Validate only selectors we can identify unambiguously; Cargo remains authoritative.
+packages=() tests=() whole= ambiguous=
+for ((i = 1; i < ${#args[@]}; i++)); do
+  case "${args[i]}" in
+    --) break ;;
+    -p | --package | --test)
+      option=${args[i]}; i=$((i + 1))
+      [ "$i" -lt "${#args[@]}" ] || { ambiguous=1; break; }
+      if [ "$option" = --test ]; then tests+=("${args[i]}"); else packages+=("${args[i]}"); fi ;;
+    --package=*) packages+=("${args[i]#*=}") ;;
+    -p=*) packages+=("${args[i]#*=}") ;;
+    -p?*) packages+=("${args[i]#-p}") ;;
+    -[!-]*p*) ambiguous=1 ;; # -qp name
+    --test=*) tests+=("${args[i]#*=}") ;;
+    --workspace | --all) whole=1 ;;
+    --manifest-path | --features | -F | --target | --profile | --jobs | -j)
+      i=$((i + 1)) ;;
+  esac
+done
+[ -z "$whole" ] || packages=()
+# A package can be given as a URL or version, and either name as a pattern.
+for name in ${packages[@]+"${packages[@]}"} ${tests[@]+"${tests[@]}"}; do
+  [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || ambiguous=1
+done
+if [ -z "$ambiguous" ] && [ -n "${packages[*]-}${tests[*]-}" ] &&
+  metadata_timer=$(command -v timeout || command -v gtimeout) &&
+  metadata=$(RUSTUP_AUTO_INSTALL=0 "$metadata_timer" -s KILL "$call_limit" bash -c \
+    'exec -a cargo "$@"' _ "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" metadata --locked --no-deps --format-version 1 \
+    --manifest-path "${manifest_path:-$manifest_dir/Cargo.toml}" 2>/dev/null) &&
+  jq -e '(.packages | type == "array") and (.workspace_members | type == "array") and
+    all(.packages[]; (.name | type == "string") and (.id | type == "string") and (.targets | type == "array"))' \
+    >/dev/null 2>&1 <<< "$metadata" &&
+  locked=$(grep '^name = ' "$(jq -r .workspace_root <<< "$metadata")/Cargo.lock" 2>/dev/null); then
+  package_json=$(jq -cn '$ARGS.positional' --args -- ${packages[@]+"${packages[@]}"})
+  test_json=$(jq -cn '$ARGS.positional' --args -- ${tests[@]+"${tests[@]}"})
+  # Cargo also takes a dependency's name, which the lock file lists, or a manifest if it is new. Its tests aren't known here.
+  validation=$(jq -r --argjson requested "$package_json" --argjson tests "$test_json" --arg locked "$locked" '
+    .workspace_members as $members |
+    [.packages[] | select(.id as $id | $members | index($id))] as $available |
+    [$available[] | .name] as $names |
+    ($requested - $names) as $others |
+    ($others - [$locked | split("\n")[] | ltrimstr("name = \"") | rtrimstr("\"")]
+      - [.packages[].dependencies[]?.name]) as $missing |
+    [$available[] | select(.name as $name | ($requested | length) == 0 or ($requested | index($name)))
+      | .targets[] | select(.kind | index("test")) | .name] as $targets |
+    ($tests - $targets) as $missing_tests |
+    if ($missing | length) > 0 then
+      "Unknown package(s): \($missing | join(", ")). Available packages: \($names | sort | join(", "))."
+    elif ($others | length) == 0 and ($missing_tests | length) > 0 then
+      "Unknown test target(s): \($missing_tests | join(", ")). Available test targets: \($targets | unique | join(", "))."
+    else empty end
+  ' <<< "$metadata" 2>/dev/null) || validation=
+  if [ -n "$validation" ]; then
+    say "$validation Nothing sent."
+    exit 1
+  fi
+fi
+
 network() {
   if [ -z "$remote_only" ]; then "$@"; return; fi
   "$timer" -s KILL "$call_limit" "$@"
@@ -243,8 +311,10 @@ if [ -n "$private" ]; then
   target_git+=(-c "remote.$target.url=$destination" -c "remote.$target.pushurl=$destination" -c http.followRedirects=false)
   same_target || stop "Git redirects the URL for $repo. Check your Git URL rewrites. Nothing sent."
   say "Sending your worktree, including uncommitted changes, to the private repository $repo."
+  private_notice
 elif [ "$(tr '[:upper:]' '[:lower:]' <<< "$repo")" = ourostack/ouroboros ]; then
   say "Sending your worktree, including uncommitted changes, to the public repository $repo. Anyone can still read the commit after we delete the temporary ref."
+  private_notice
   say "For a private run next time: cargo --private ${remote_only:+--remote-only }${selector:+$selector }$quoted_args"
 else
   say "Sending your worktree, including uncommitted changes, to $repo. If it's public, anyone can still read the commit after we delete the temporary ref."
@@ -262,7 +332,7 @@ reply=$(jq -n --arg sha "$sha" --arg os "$os" --arg dir "${dir:-.}" --arg args "
   --arg seed "${OURO_SIM_SEED-}" --arg seeds "${OURO_SIM_SEEDS-}" \
   '{ref: "main", return_run_details: true, inputs: {sha: $sha, os: $os, dir: $dir, args: $args, "sim-seed": $seed, "sim-seeds": $seeds}}' |
   network gh api -X POST "repos/$repo/actions/workflows/$workflow/dispatches" --input - --jq .workflow_run_id) && [[ "$reply" =~ ^[1-9][0-9]*$ ]] || exit 1
-url=https://github.com/$repo/actions/runs/$reply run=$reply dispatching=
+url=https://github.com/$repo/actions/runs/$reply run=$reply dispatching= sent=1
 say "running on $os: $url"
 
 start_wait() {
@@ -273,6 +343,7 @@ start_wait() {
 
 check_wait() {
   local now
+  [ -n "${deadline-}" ] || return 0
   now=$(date +%s) || stop "couldn't read the clock while waiting for $url."
   remaining=$((deadline - now))
   [ "$remaining" -gt "$1" ] || stop "timed out waiting for $url."
@@ -299,7 +370,7 @@ read_api() {
   local status=0 limit=$call_limit refusal='' interrupted=''
   if [ -z "$remote_only" ]; then answer=$(gh api "$@" 2>&1); return; fi
   check_wait 0
-  if [ "$remaining" -lt "$limit" ]; then limit=$remaining; fi
+  if [ -n "${deadline-}" ] && [ "$remaining" -lt "$limit" ]; then limit=$remaining; fi
   # An interrupt must not send finish to the cancellation API before we know
   # whether this bounded status call already received a refusal.
   if [ -n "$run" ]; then trap 'interrupted=1' INT TERM HUP; fi
@@ -316,7 +387,12 @@ read_api() {
   trap 'exit 130' INT TERM HUP
   [ -z "$interrupted" ] || exit 130
   [ -z "$refusal" ] || exit 1
-  case "$status" in 124 | 137) stop "GitHub request timed out: $url" ;; esac
+  case "$status" in
+    124 | 137)
+      # While the run is going, a stalled reply is one missed look, not a reason to cancel it.
+      [ -n "$run" ] || stop "GitHub request timed out: $url"
+      answer="no reply within ${limit}s" ;;
+  esac
   return "$status"
 }
 
@@ -352,18 +428,21 @@ read_status() {
 
 SECONDS=0 seen='' attempt='' etag=''
 # 300s: tooling drain 2026-12-24, protect shared quota; documented in #3644.
-# Four checks: launcher author 2026-12-24, allow 15 minutes of queueing; guess.
-# Even a stalled API gets at most four calls and three sleeps (17 minutes total).
+# Four looks in a row without a usable answer: launcher author 2026-12-24, allow transient errors; guess.
+# A run that is queued or going is waited for: GitHub ends one that hangs or never gets a runner.
 checks=4 interval=300
-[ -z "$remote_only" ] || start_wait "$((checks * call_limit + (checks - 1) * interval))"
+deadline=
 # A dropped connection is worth waiting out; a run or sign-in that is gone is not. GitHub can also
 # answer 404 for a run it has just made: three did on 2026-12-23. The minute it gets to show up is
 # this script's author's guess.
-until read_status && [ "$answer" = completed ]; do
+while :; do
+  status_ok=
+  if read_status; then status_ok=1; fi
+  [ -z "$status_ok" ] || [ "$answer" != completed ] || break
   case "$answer" in
     *"HTTP 401"*) stop "can't follow $url: $answer" ;;
     *"HTTP 404"*) [ -z "$seen" ] && [ "$SECONDS" -lt 60 ] || stop "can't follow $url: $answer" ;;
-    queued | in_progress) seen=1 ;;
+    queued | in_progress | waiting | pending | requested) if [ -n "$status_ok" ]; then seen=1; checks=5; fi ;;
   esac
   if [ -n "$remote_only" ]; then
     # Even the first sleep takes us past the initial 404 grace period.

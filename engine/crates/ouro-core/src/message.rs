@@ -165,12 +165,56 @@ pub(crate) fn tail(text: &str) -> String {
 }
 
 /// What the agent is told about a call the output token limit cut, or `None` for a whole call.
+///
+/// A provider may hold each argument back until it is complete, as Claude's API does, so one cut
+/// inside a long file can arrive with none of it. What arrived then says nothing about how much was
+/// written, and half its size is no advice.
 pub fn cut_off_call(input: &Value) -> Option<String> {
     let got = input.as_str()?;
-    let (sent, end) = (got.chars().count(), tail(got));
+    let end = tail(got);
+    let (arrived, size) = if got.trim().trim_start_matches('{').trim().is_empty() {
+        (
+            "None of them arrived, so how much you had written isn't known.".to_string(),
+            "smaller parts",
+        )
+    } else if ends_inside_a_value(got) {
+        (
+            format!(
+                "They were cut at {} characters, ending `{end}`.",
+                got.chars().count()
+            ),
+            "parts of half that size or less",
+        )
+    } else {
+        (
+            format!(
+                "What arrived ends `{end}`, before the next value, so how much you had written isn't known."
+            ),
+            "smaller parts",
+        )
+    };
     Some(format!(
-        "not run: your step reached its output token limit before this call's arguments were complete, so nothing was run or changed. They were cut at {sent} characters, ending `{end}`. Send it again in parts of half that size or less, one part per step: for a long file, write only its start now, then add each next part with append_file. Thinking, text and every call in a step share the one limit."
+        "not run: your step reached its output token limit, or filled the model's context window, before this call's arguments were complete, so nothing was run or changed. {arrived} Send it again in {size}, one part per step: for a long file, write only its start now, then add each next part with append_file. Thinking, text and every call in a step share the one limit."
     ))
+}
+
+/// Whether cut arguments stop inside a string or a list's number. Then they came as they were
+/// written, and what arrived is how much that was. Anywhere else, a value may have been held back.
+fn ends_inside_a_value(json: &str) -> bool {
+    let (mut in_string, mut escaped, mut open) = (false, false, Vec::new());
+    for c in json.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '{' | '[' if !in_string => open.push(c),
+            '}' | ']' if !in_string => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    in_string || (open.last() == Some(&'[') && json.ends_with(|c: char| c.is_ascii_digit()))
 }
 
 /// What a provider is sent as the result of a stored tool call that never got one (a call
@@ -876,17 +920,22 @@ pub const REPEATABLE: &str = "repeatable";
 /// It is written for the agent's own sake: nobody receives it, and nothing checks it.
 pub const AS_SAID: &str = "as_said";
 
-/// `input` as what the call does: a `send_message` without its [`AS_SAID`], which is worded
-/// afresh each time, so the same message is still the same call.
+/// The same for each file the call sends: what looks different in it, and what they'd ask about it.
+pub const AS_SEEN: &str = "as_seen";
+
+/// `input` as what the call does: a `send_message` without its [`AS_SAID`] and [`AS_SEEN`], which
+/// are worded afresh each time, so the same message is still the same call.
 pub fn deed<'a>(tool: &str, input: &'a Value) -> Cow<'a, Value> {
-    match input.as_object() {
-        Some(args) if tool == "send_message" && args.contains_key(AS_SAID) => {
-            let mut args = args.clone();
-            args.remove(AS_SAID);
-            Cow::Owned(args.into())
-        }
-        _ => Cow::Borrowed(input),
+    if tool != "send_message" || !input.is_object() {
+        return Cow::Borrowed(input);
     }
+    let mut input = input.clone();
+    let files = input.get_mut("attachments").and_then(Value::as_array_mut);
+    for file in files.into_iter().flatten().filter_map(Value::as_object_mut) {
+        file.remove(AS_SEEN);
+    }
+    input.as_object_mut().map(|args| args.remove(AS_SAID));
+    Cow::Owned(input)
 }
 
 /// The argument that says most about a tool call: its path, command, query or URL, else its first

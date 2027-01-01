@@ -45,6 +45,17 @@ const WHOLE_LINES: &str = "Where a link reads [REDACTED:link-key], its key lets 
     cancelling this again from the chat in `created_by_session` shows it whole, and so does \
     list_scheduled_tasks with the watch's `id` on the machine that ran it.";
 
+/// Said when a repeat is set: `next` is what a long run does to the one after it. somebody asked
+/// for a 5 minute heartbeat, got 10 looks in 2.5 hours, and heard that 5 minutes is the soonest
+/// only when they asked why.
+fn soonest(next: &str) -> Value {
+    json!(format!(
+        "The soonest it runs, one run at a time: {next}. If somebody asked for this rhythm and its \
+         runs may be long enough to slow it, tell them now how often it will really run. To keep \
+         to it, have a run pass long work to a job of its own."
+    ))
+}
+
 const WHOLE_HABIT: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
     list_scheduled_tasks with the habit's `id` shows it whole in `last_receipt`.";
 
@@ -259,6 +270,7 @@ impl ScheduleTools {
             "status": status,
             "enabled": (!task.enabled).then_some(false),
             "schedule": self.brief(&task.schedule),
+            "really": self.really(task, status),
             "next_run_utc": task.next_run_ms.map(format_iso8601_utc),
             "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
             "last_outcome": last.map(|r| r.outcome),
@@ -275,6 +287,22 @@ impl ScheduleTools {
                 "expires_utc": format_iso8601_utc(m.expires_at_ms),
             }))),
         }))
+    }
+
+    /// How a live repeating `task` really runs, when its own runs hold it up.
+    fn really(&self, task: &ScheduledTask, status: &str) -> Option<String> {
+        if task.one_shot || !matches!(status, "active" | "running") {
+            return None;
+        }
+        let session = format!("scheduled:{}", task.id);
+        self.held_up(&session, &task.schedule)
+    }
+
+    fn held_up(&self, session: &str, rhythm: &str) -> Option<String> {
+        self.store
+            .held_up_by_its_runs(session, rhythm, self.clock.now_ms())
+            .ok()
+            .flatten()
     }
 
     /// `schedule_task` with `on_event`: an event monitor, which reads the events log from its
@@ -374,7 +402,7 @@ impl ScheduleTools {
         let (schedule, next_run_ms, one_shot) = if let Some(ts) = run_at {
             let run_at_ms = match &zone {
                 Some((tz, _)) if parse_iso8601_utc_ms(ts).is_err() => {
-                    crate::local_time::local_run_at(tz, ts, now_ms)?
+                    crate::local_time::local_time_ms(tz, "run_at", ts, now_ms)?
                 }
                 _ => parse_iso8601_utc_ms(ts).map_err(|e| e.to_string())?,
             };
@@ -449,6 +477,8 @@ impl ScheduleTools {
             .store
             .tool_source(ctx, now_ms)
             .map_err(|e| e.to_string())?;
+        // Before the task exists, so it can't come due unknown to its job.
+        hand_off::scheduled(&self.store, &ctx.session_id, &task.id)?;
         self.store
             .create_local_task(&task, Some(&source))
             .map_err(|e| e.to_string())?;
@@ -461,6 +491,10 @@ impl ScheduleTools {
             "task": task,
             "next_run_utc": format_iso8601_utc(next_run_ms),
         });
+        if !one_shot {
+            payload["rhythm"] =
+                soonest("a run that takes longer holds up the next until it's over");
+        }
         if let Some((tz, whose)) = &zone {
             payload["next_run_local"] =
                 json!(crate::local_time::local_label(tz, next_run_ms, whose));
@@ -636,6 +670,7 @@ impl ScheduleTools {
                 "title": task.title,
                 "prompt": task.prompt,
                 "schedule": task.schedule,
+                "really": self.really(&task, status),
                 "next_run_ms": task.next_run_ms,
                 "next_run_utc": task.next_run_ms.map(format_iso8601_utc),
                 "last_run_ms": task.last_run_ms,
@@ -739,12 +774,17 @@ impl ScheduleTools {
             let next_run_utc = next_run_ms.map(format_iso8601_utc);
             let machine = rec.body["frontmatter"]["machine"].as_str().map(machine);
             let after_activity_minutes = due.after_activity_ms.map(|ms| ms / 60_000);
+            let really = cadence
+                .as_deref()
+                .filter(|_| status == "active" && after_activity_minutes.is_none())
+                .and_then(|cadence| self.held_up(&format!("habit:{}", rec.id), cadence));
             if asked.is_none() {
                 habits.push(said(json!({
                     "id": rec.id,
                     "title": self.brief(&title),
                     "status": status,
                     "cadence": cadence,
+                    "really": really,
                     "machine": machine,
                     "after_activity_minutes": after_activity_minutes,
                     "last_run_utc": last_run_utc,
@@ -758,6 +798,7 @@ impl ScheduleTools {
                 "title": title,
                 "status": status,
                 "cadence": cadence,
+                "really": really,
                 "machine": machine,
                 "after_activity_minutes": after_activity_minutes,
                 "last_run_ms": effective_last,
@@ -1400,6 +1441,20 @@ impl ScheduleTools {
             "next_run": next,
             "also_on": [],
         });
+        if changes.iter().any(|(k, _)| *k == "cadence")
+            && status == "active"
+            && due.after_activity_ms.is_none()
+        {
+            match due.cadence.as_deref().map(ScheduleExpr::parse) {
+                Some(Ok(ScheduleExpr::Interval { .. })) => {
+                    result["cadence"] = soonest("the wait for the next starts when a run ends");
+                }
+                Some(Ok(ScheduleExpr::Cron(_))) => {
+                    result["cadence"] = soonest("a time that comes during a run is skipped");
+                }
+                _ => {}
+            }
+        }
         drop(_habit_write);
         if !made_for_another
             && let Some(status) = requested_status
@@ -1554,7 +1609,7 @@ impl ToolExecutor for ScheduleTools {
                         "prompt": {"type": "string", "description": "What to do when it wakes. This text stays as you write it now, so name a card (`track/slug`) or file instead of copying its state or asks: a card you name is shown as it reads then, if that is news."},
                         "run_at": {"type": "string", "description": "One-shot ISO-8601 UTC timestamp (for example `2026-12-10T17:00:00Z`)."},
                         "in_minutes": {"type": "integer", "minimum": 1, "description": "One-shot delay in minutes from the current time."},
-                        "every_minutes": {"type": "integer", "minimum": 1, "description": "Recurring interval in minutes. Every tick is a model turn, even when nothing changed: to look for a change, loop in a `shell` wake_on: line script instead."},
+                        "every_minutes": {"type": "integer", "minimum": 1, "description": "Recurring interval in minutes, the soonest it runs: a run that takes longer holds up the next. Every tick is a model turn, even when nothing changed: to look for a change, loop in a `shell` wake_on: line script instead."},
                         "cron": {"type": "string", "description": "Recurring 5-field UTC cron expression (`min hour dom month dow`, for example `0 9 * * 1-5`). Every tick is a model turn, as with every_minutes."},
                         "time_zone": {"type": "string", "description": "Optional: read `run_at` and `cron` as local time here: an IANA zone (`Europe/London`) or a friend's id or name for their time (\"9am Sam's time\" is `run_at: \"9am\", time_zone: \"Sam\"`). `run_at` is then `HH:MM` or `9am` (next occurrence) or `2026-12-21T09:00`."},
                         "target_sense": {"type": "string", "description": "Optional connected sense id (for example `teams`, `imessage`, `mail`) paired with `target_conversation_id` for proactive delivery."},
@@ -1591,7 +1646,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. One another machine runs says `ended` once it is over there or its expiry has passed, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
+                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. `really` says how one runs when its own runs are too long for its rhythm. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. One another machine runs says `ended` once it is over there or its expiry has passed, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1644,7 +1699,7 @@ impl ToolExecutor for ScheduleTools {
                     "required": ["id"],
                     "properties": {
                         "id": {"type": "string", "description": "Habit identifier (stem of `habits/<id>.md`)."},
-                        "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). `none` drops it."},
+                        "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). One run at a time: an interval counts from the end of the last run, and a cron time that comes during a run is skipped. `none` drops it."},
                         "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you in a chat (`10m`; MCP and CLI sessions don't count), at most once per conversation. `none` drops it."},
                         "status": {"type": "string", "enum": ["active", "paused", "cancelled"], "description": "`paused` stops it until you set `active` again; run_habit_now still works. `cancelled` permanently ends it: it never runs."},
                         "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. `none` lets any copy run it."}

@@ -1,0 +1,3 @@
+A tool server that Ouro restarts partway through a step can no longer get a tool past approval. If the restart marks a tool destructive on a server with `"requireApproval": true`, a call the policy let through before the restart is refused and the agent is told to ask for approval, even when another call in the same step caused the restart. Before, that call ran. Standing grants still work; one that covers such a call takes effect when the agent calls again.
+
+When a server lists two tools that Ouro gives the same name (`do.thing` and `do_thing`), the agent is now offered the one its call reaches. Before, it was offered the other, so a destructive tool could run by the rules of a harmless one.

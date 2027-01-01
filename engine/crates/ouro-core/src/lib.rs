@@ -7,6 +7,7 @@
 pub mod accept;
 pub mod breaker;
 pub mod build;
+pub mod console;
 pub mod effort;
 pub mod exec;
 pub mod friend_files;
@@ -16,6 +17,7 @@ pub mod message;
 pub mod ouro_cli;
 pub mod panics;
 pub mod policy;
+pub mod polled;
 pub mod private_files;
 pub mod redact;
 pub mod subagent;

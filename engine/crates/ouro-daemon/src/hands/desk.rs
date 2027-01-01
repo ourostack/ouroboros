@@ -2,7 +2,8 @@
 //! `desk.lock.json` pins, the same Desk that Claude Code, Codex and Copilot run.
 //!
 //! An agent works at its own desk, `<bundle>/desk`, through the `desk` server, and at each other
-//! desk `desks` names in agent.json through `desk-<name>`. `"desk": false` turns it off.
+//! desk `desks` names in agent.json through `desk-<name>`. `desk-web` opens a private copy of the
+//! person's own signed-in browser. `"desk": false` turns them all off.
 //!
 //! `"plugins"` in agent.json names other plugins of that repository, such as `people-skills`, whose
 //! skills the agent also wants. They come from the same pinned commit, so what moves Desk moves
@@ -27,6 +28,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 const SERVER: &str = "desk";
+/// The browser's server. It serves no desk.
+pub const BROWSER: &str = "desk-web";
+/// What runs [`BROWSER`], from Desk's folder.
+const BROWSER_PROGRAM: &str = "mcp/web.cjs";
 /// The record, friend notes and friction have tools of their own that write to the same folder,
 /// so this says what Desk's are for and rules nothing out.
 const CARDS: &str =
@@ -321,27 +326,48 @@ pub fn load(home: &Path) -> Result<Plugin, String> {
     })
 }
 
-/// A server for the agent's own desk and one for each other desk that is on this machine, run from
-/// the Desk at `root`, which [`restore`] gets if it is gone when one starts.
+/// A server for the agent's own desk, one for each other desk that is on this machine and the
+/// browser's, run from the Desk at `root`, which [`restore`] gets if it is gone when one starts.
 pub(crate) fn servers(root: &Path, bundle: &Path) -> Vec<McpServerEntry> {
+    let entry = |name: String, args: &[&Path]| McpServerEntry {
+        name,
+        transport: McpEntryTransport::Stdio {
+            command: "node".into(),
+            args: args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect(),
+            env: Default::default(),
+            cwd: Some(root.into()),
+        },
+        require_approval: false,
+        sampling: false,
+    };
     let boot = root.join("mcp/bootstrap.cjs");
-    desk_roots(bundle)
+    let mut servers: Vec<_> = desk_roots(bundle)
         .into_iter()
         .filter(|(_, folder)| folder.is_dir())
-        .map(|(name, folder)| McpServerEntry {
-            name: name.map_or_else(|| SERVER.into(), |name| format!("{SERVER}-{name}")),
-            transport: McpEntryTransport::Stdio {
-                command: "node".into(),
-                args: [boot.as_path(), Path::new("--root"), &folder]
-                    .map(|arg| arg.to_string_lossy().into_owned())
-                    .into(),
-                env: Default::default(),
-                cwd: Some(root.into()),
-            },
-            require_approval: false,
-            sampling: false,
+        .map(|(name, folder)| {
+            let name = name.map_or_else(|| SERVER.into(), |name| format!("{SERVER}-{name}"));
+            entry(name, &[&boot, Path::new("--root"), &folder])
         })
-        .collect()
+        .collect();
+    // A desk somebody named `web` keeps its server.
+    if servers.iter().all(|s| s.name != BROWSER) {
+        servers.push(entry(BROWSER.into(), &[&root.join(BROWSER_PROGRAM)]));
+    }
+    servers
+}
+
+/// Whether `entry` runs Desk's browser from its own file, whatever it is called: it opens what the
+/// person is signed in to, so only a turn with Family trust may use it.
+pub(crate) fn is_browser(entry: &McpServerEntry) -> bool {
+    match &entry.transport {
+        McpEntryTransport::Stdio { args, .. } => args
+            .iter()
+            .any(|arg| Path::new(arg).ends_with(BROWSER_PROGRAM)),
+        McpEntryTransport::Http { .. } => false,
+    }
 }
 
 /// An agent's instructions: with how to use Desk only when Desk serves its own desk, since an
@@ -416,7 +442,7 @@ mod tests {
         );
         assert!(!told_of_desk(&daemon));
         let daemon = daemon.with_desk(Some(home.path().into()));
-        assert_eq!(server_names(&daemon), ["desk", "desk-ari"]);
+        assert_eq!(server_names(&daemon), ["desk", "desk-ari", "desk-web"]);
         assert!(told_of_desk(&daemon));
         let skills = &daemon.extensions().skills;
         assert_eq!(skills.get("start-task").unwrap().description, "from Desk");
@@ -428,6 +454,10 @@ mod tests {
         };
         assert_eq!(command, "node");
         assert!(args[0].ends_with("bootstrap.cjs"), "{args:?}");
+        assert_eq!(
+            entries.iter().map(is_browser).collect::<Vec<_>>(),
+            [false, false, true]
+        );
         assert_eq!(
             args[1..],
             ["--root".to_string(), ari.path().display().to_string()]
@@ -450,7 +480,7 @@ mod tests {
         let daemon = daemon.with_desk(Some(home.path().into()));
         assert!(!told_of_desk(&daemon), "those are not Desk's tools");
         let (entries, _) = daemon.mcp_entries();
-        assert_eq!(entries.len(), 1);
+        assert_eq!(server_names(&daemon), ["desk", "desk-web"]);
         assert!(matches!(&entries[0].transport,
             McpEntryTransport::Stdio { command, .. } if command == "my-desk"));
     }
@@ -712,6 +742,263 @@ mod tests {
         );
         assert_eq!(disabled["issue"]["result"], "not_filed", "{disabled}");
         assert_eq!(fs::read_to_string(desk.join("writes")).unwrap(), writes);
+    }
+
+    /// A Desk whose filer posts through the runner it is given, as the real one does, to a GitHub
+    /// kept in files: `mode` says how it answers a post, `issues` holds a line for each it took.
+    fn home_with_github() -> (tempfile::TempDir, PathBuf) {
+        let home = home_with_desk();
+        let desk = root(home.path());
+        let factory = desk.join("mcp/src/factory");
+        fs::create_dir_all(&factory).unwrap();
+        fs::create_dir_all(desk.join("mcp/src/desk")).unwrap();
+        for (path, text) in [
+            ("package.json", r#"{"type":"module"}"#),
+            (
+                "src/desk/card-text.js",
+                "export const withoutFences = s => s",
+            ),
+            (
+                "src/factory/kaizen-file.js",
+                "export const isGeneric = () => true
+                export const normalizeTitle = s => s.toLowerCase()
+                export const rewritePrivate = text => ({text})",
+            ),
+            (
+                "src/factory/tool-issue-file.js",
+                r#"
+                export const OWNED_TOOLS = { ouroboros: "test/harness" }
+                export const toolIssueFingerprint = (tool, title) => tool + title
+                export const ownedToolFor = name => Object.hasOwn(OWNED_TOOLS, name) ? name : null
+                export async function fileToolIssue(env, {tool, title, body, runner}) {
+                    const text = `${body} <!-- desk-tool-issue: ${tool + title} -->`
+                    const args = ["api", "--method", "POST", `repos/${OWNED_TOOLS[tool]}/issues`, "--input", "-"]
+                    const answer = await runner(args, {input: JSON.stringify({title, body: text})})
+                    if (answer.noAccount) return {result:"not_filed", reason:"no_suitable_account"}
+                    if (answer.timedOut) return {result:"not_filed", reason:"timeout"}
+                    if (answer.code !== 0) return {result:"not_filed", reason:"http_error"}
+                    return {result:"filed", url: JSON.parse(answer.stdout).html_url}
+                }
+                "#,
+            ),
+            (
+                "src/factory/flush.js",
+                r#"
+                import { appendFileSync, existsSync, readFileSync } from "node:fs"
+                const issues = () => existsSync("issues") ? readFileSync("issues", "utf8").trim().split("\n").map(l => JSON.parse(l)) : []
+                export const chooseAccount = async () => ({result:"account_found", account:"kit"})
+                export const ghRunner = () => async (args, options) => {
+                    if (args[0] === "auth") return {code:0, stdout:"fixture", stderr:""}
+                    if (args.includes("graphql")) return {code:0, stdout:JSON.stringify({data:{repository:{issue:{duplicateOf:null}}}})}
+                    const route = args.find(a => a.startsWith("repos/"))
+                    if (readFileSync("mode", "utf8") === "signed out") return {code:4, stdout:"", stderr:"run: gh auth login"}
+                    if (readFileSync("mode", "utf8") === "hang") process.exit(1)
+                    if (args.includes("POST")) {
+                        const mode = readFileSync("mode", "utf8")
+                        appendFileSync("posts", mode + "\n")
+                        if (mode === "no account") return {code:0, noAccount:true, stdout:""}
+                        const limit = "gh: You have exceeded a secondary rate limit (HTTP 403)"
+                        if (mode === "refuse") return {code:1, stdout:"HTTP/2.0 403 Forbidden\nRetry-After: 1800\r\n\r\n{}", stderr:limit}
+                        if (mode === "refuse without a time") return {code:1, stdout:"HTTP/2.0 403 Forbidden\n\r\n{}", stderr:limit}
+                        if (mode === "reject") return {code:1, stdout:"HTTP/2.0 410 Gone\n\r\n{}", stderr:"gh: Issues has been disabled in this repository. (HTTP 410)"}
+                        const {title, body} = JSON.parse(options.input)
+                        const number = issues().length + 1
+                        const issue = {number, title, body, state:"open", html_url:`https://github.com/test/harness/issues/${number}`,
+                            created_at:new Date(Number(readFileSync("now", "utf8"))).toISOString()}
+                        appendFileSync("issues", JSON.stringify(issue) + "\n")
+                        if (mode === "lose the answer") return {code:null, stdout:"", stderr:"", timedOut:true}
+                        return {code:0, stdout:`HTTP/2.0 201 Created\nServer: test\r\n\r\n${JSON.stringify(issue)}`, stderr:""}
+                    }
+                    if (route.includes("/comments")) return {code:0, stdout:"[[]]"}
+                    const one = /issues\/(\d+)$/.exec(route)
+                    if (one) return {code:0, stdout:JSON.stringify(issues()[one[1] - 1])}
+                    const marker = /contains\("([^"]+)"\)/.exec(args.join(" "))[1]
+                    const found = issues().filter(i => route.includes("state=all") || i.state === "open")
+                    return {code:0, stderr:"", stdout:found.map(i => JSON.stringify({number:i.number, title:i.title,
+                        url:i.html_url, created_at:i.created_at, marked:i.body.includes(marker), labelled:true})).join("\n")}
+                }
+                "#,
+            ),
+        ] {
+            fs::write(desk.join("mcp").join(path), text).unwrap();
+        }
+        (home, desk)
+    }
+
+    #[test]
+    fn a_report_github_refused_is_filed_later_and_gets_one_link() {
+        use ouro_core::{Clock, ManualClock, ToolCall, ToolContext, Trust};
+        use serde_json::Value;
+        use std::sync::Arc;
+
+        const MINUTE: u64 = 60_000;
+        let (home, desk) = home_with_github();
+        let bundle = agent(json!({"name":"kit"}));
+        let clock = Arc::new(ManualClock::new(1_798_700_000_000));
+        let start = || {
+            let daemon = Daemon::open(bundle.path())
+                .unwrap()
+                .with_clock(clock.clone())
+                .with_desk(Some(home.path().into()));
+            daemon
+                .ensure_state()
+                .unwrap()
+                .arc
+                .set_machine("here")
+                .unwrap();
+            daemon.steering.look(("cli:kit", true), &[], (0, 1), true);
+            daemon
+        };
+        let call = |daemon: &Daemon, name: &str, input: Value| {
+            let out = daemon.ensure_state().unwrap().base_tools.execute(
+                &ToolCall {
+                    id: "test".into(),
+                    name: name.into(),
+                    input,
+                },
+                &ToolContext {
+                    bundle_id: "kit".into(),
+                    session_id: "cli:kit".into(),
+                    trust: Trust::Family,
+                    approved: false,
+                    subagent_depth: 0,
+                    action_key: None,
+                },
+            );
+            assert!(!out.is_error, "{}", out.content);
+            serde_json::from_str::<Value>(&out.content).unwrap()
+        };
+        let github = |mode: &str| {
+            fs::write(desk.join("mode"), mode).unwrap();
+            fs::write(desk.join("now"), clock.now_ms().to_string()).unwrap();
+        };
+        let lines = |file: &str| {
+            let text = fs::read_to_string(desk.join(file)).unwrap_or_default();
+            text.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let later = |daemon: &Daemon, minutes: u64| {
+            clock.advance(minutes * MINUTE);
+            fs::write(desk.join("now"), clock.now_ms().to_string()).unwrap();
+            crate::hands::friction_issue::file_due(daemon);
+        };
+        let report = |title: &str, public: &str| {
+            json!({"component":"tool:shell", "severity":"high", "symptom":format!("private {title}"),
+                "public_title":public, "public_body":"A command stops halfway."})
+        };
+        let kept = |said: &Value| {
+            let path = bundle.path().join(said["path"].as_str().unwrap());
+            serde_json::from_str::<Value>(&fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let mut daemon = start();
+
+        // GitHub said to wait half an hour. Nobody is said to have it, and nothing goes out early,
+        // not even when it is reported again.
+        github("refuse");
+        let refused = call(&daemon, "report_friction", report("one", "Shell stops"));
+        assert_eq!(refused["issue"]["result"], "waiting", "{refused}");
+        assert!(refused["issue"]["url"].is_null());
+        assert_eq!(refused["ownership"], "unclaimed");
+        let check = json!({"check":refused["offer"]});
+        let checked = call(&daemon, "report_friction", check.clone());
+        assert_eq!(checked["issue"]["result"], "waiting", "{checked}");
+        github("take");
+        let again = call(&daemon, "report_friction", report("one", "Shell halts"));
+        assert_eq!(again["issue"]["result"], "waiting", "{again}");
+        later(&daemon, 29);
+        assert_eq!(lines("posts"), ["refuse"]);
+
+        // It outlives the daemon, and ends as one issue with only the public words.
+        drop(daemon);
+        daemon = start();
+        later(&daemon, 2);
+        later(&daemon, 120);
+        let issues = lines("issues");
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(issues[0].contains("Shell stops") && !issues[0].contains("private"));
+        let linked = call(&daemon, "report_friction", check);
+        let url = "https://github.com/test/harness/issues/1";
+        assert_eq!(linked["issue"]["url"], url, "{linked}");
+        assert_eq!(kept(&refused)["offer"]["issue_url"], url);
+        assert!(kept(&refused)["offer"]["filing"].is_null());
+
+        // The post landed but its answer was lost, and the issue was even closed before the next try.
+        github("lose the answer");
+        let lost = call(&daemon, "report_friction", report("two", "Shell forgets"));
+        assert_eq!(lost["issue"]["result"], "waiting", "{lost}");
+        let text = fs::read_to_string(desk.join("issues")).unwrap();
+        let closed = text.replace("\"state\":\"open\"", "\"state\":\"closed\"");
+        fs::write(desk.join("issues"), closed).unwrap();
+        github("take");
+        later(&daemon, 2);
+        assert_eq!(lines("issues").len(), 2);
+        assert_eq!(
+            kept(&lost)["offer"]["issue_url"],
+            "https://github.com/test/harness/issues/2"
+        );
+
+        // Without a time from GitHub each wait is longer. Closing the report ends it.
+        github("refuse without a time");
+        let posts = lines("posts").len();
+        let slow = call(&daemon, "report_friction", report("three", "Shell waits"));
+        for (minutes, tries) in [(1, 2), (1, 2), (1, 3), (3, 3), (1, 4)] {
+            later(&daemon, minutes);
+            assert_eq!(lines("posts").len() - posts, tries, "after {minutes} more");
+        }
+        let close =
+            json!({"fingerprints":[slow["fingerprint"]], "status":"resolved", "resolution":"gone"});
+        call(&daemon, "resolve_friction", close);
+        github("take");
+        later(&daemon, 600);
+        assert_eq!(lines("issues").len(), 2);
+
+        // An issue that closed covers nothing, so the problem coming back is kept too, whatever
+        // stopped it: here the filer died before it could read the old one.
+        github("hang");
+        let back = call(&daemon, "report_friction", report("one", "Shell stops"));
+        assert_eq!(kept(&back)["offer"]["filing"]["tries"], 1, "{back}");
+        github("refuse");
+        later(&daemon, 2);
+        assert_eq!(kept(&back)["linked_issue"], url);
+        assert_eq!(kept(&back)["offer"]["filing"]["tries"], 2);
+        // The limit is on the account: while it refuses one, the other isn't sent.
+        let more = call(&daemon, "report_friction", report("five", "Shell naps"));
+        assert_eq!(more["issue"]["result"], "waiting", "{more}");
+        let posts = lines("posts").len();
+        later(&daemon, 31);
+        later(&daemon, 2);
+        assert_eq!(lines("posts").len(), posts + 1);
+        // A sign-in that is gone for a while loses nothing.
+        for mode in ["signed out", "no account"] {
+            github(mode);
+            later(&daemon, 61);
+        }
+        assert_eq!(kept(&back)["offer"]["filing"]["title"], "Shell stops");
+        github("take");
+        later(&daemon, 120);
+        assert_eq!(lines("issues").len(), 4);
+        for said in [&back, &more] {
+            assert!(kept(said)["offer"]["issue_url"].is_string());
+        }
+
+        // What GitHub will never take isn't kept.
+        github("reject");
+        let rejected = call(&daemon, "report_friction", report("four", "Shell sulks"));
+        assert_eq!(rejected["issue"]["result"], "unknown", "{rejected}");
+        assert!(kept(&rejected)["offer"]["filing"].is_null());
+        github("take");
+        later(&daemon, 600);
+        assert_eq!(lines("issues").len(), 4);
+    }
+
+    #[test]
+    fn a_desk_named_web_keeps_its_server() {
+        let home = home_with_desk();
+        let web = tempfile::tempdir().unwrap();
+        let bundle = agent(json!({"name": "a", "desks": {"web": web.path()}}));
+        let daemon = Daemon::open(bundle.path()).unwrap();
+        let daemon = daemon.with_desk(Some(home.path().into()));
+        assert_eq!(server_names(&daemon), ["desk", "desk-web"]);
+        assert!(!daemon.mcp_entries().0.iter().any(is_browser));
     }
 
     #[test]
@@ -1003,7 +1290,7 @@ mod tests {
         assert_eq!(daemon.desk().unwrap().unwrap_err(), why);
         // Its server gets the copy when it starts.
         assert!(told_of_desk(&daemon));
-        assert_eq!(server_names(&daemon), ["desk"]);
+        assert_eq!(server_names(&daemon), ["desk", "desk-web"]);
     }
 
     #[test]
@@ -1027,8 +1314,11 @@ mod tests {
         let away = home.path().join("away");
         fs::rename(root(home.path()), &away).unwrap();
         let lane = json!({"provider": "synthetic", "model": "m"});
-        let bundle = agent(json!({"name": "a", "outward": lane, "inner": lane}));
-        // With a desk of its own, the turn would start Desk's server, which downloads the real one.
+        // Any server of Desk's would download the real one when the turn starts it. So the agent has
+        // no desk of its own, and names another program as its browser's server.
+        let servers = json!({BROWSER: {"command": "my-browser"}});
+        let bundle =
+            agent(json!({"name": "a", "outward": lane, "inner": lane, "mcpServers": servers}));
         fs::remove_dir(bundle.path().join("desk")).unwrap();
         let daemon = Daemon::open(bundle.path()).unwrap();
         let daemon = daemon.with_desk(Some(home.path().into()));

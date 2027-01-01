@@ -122,6 +122,8 @@ pub struct Step {
     /// work now. Family only.
     pub by: Vec<String>,
     pub row: Option<CardRow>,
+    /// It is only in words, and the card it is on is gone, cancelled or can't be read.
+    pub lost: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +165,7 @@ impl Step {
     /// work judges a wait that is only in words.
     fn held(&self) -> bool {
         !self.by.is_empty()
+            && !self.lost
             && self.row.as_ref().is_none_or(|row| {
                 let done = |state: &str| matches!(state, "delivered" | "dropped");
                 match &row.state {
@@ -183,6 +186,12 @@ impl Step {
         match &self.row {
             Some(row) if !row.id.ends_with(&format!("#{}", self.text)) => {
                 format!("#{} {text} (no row {})", self.number, clean(&row.id))
+            }
+            None if self.lost => {
+                format!(
+                    "#{} {text} (can't check its card's Steps table)",
+                    self.number
+                )
             }
             _ => format!("#{} {text}", self.number),
         }
@@ -299,6 +308,21 @@ pub struct Untold {
     pub words: String,
     /// The steps it was closed with still to do.
     pub left: Vec<String>,
+}
+
+/// A handed-off job whose own reminder was refused or kept failing, so no turn has dealt with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unheard {
+    pub id: String,
+    /// The reminder that was lost, which holds the news.
+    pub wake: String,
+    pub chat: Named,
+    pub ago_ms: u64,
+    /// It waits for an answer, rather than having ended.
+    pub asks: bool,
+    pub stopped: bool,
+    /// The model refused it, so its brief isn't one to read again.
+    pub refused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,6 +473,8 @@ pub struct NowBoard {
     pub rested: Vec<Rested>,
     pub asked: Vec<Asked>,
     pub untold: Vec<Untold>,
+    /// Handed-off jobs whose end or question no turn has dealt with, where only Family reads.
+    pub unheard: Vec<Unheard>,
     /// Where only Family reads: work keeping asks, and other open cards with nothing live.
     pub work: Vec<Work>,
     pub problems: Problems,
@@ -492,6 +518,7 @@ impl NowBoard {
             && self.untold.is_empty()
             && (!self.all_family
                 || (self.work.is_empty()
+                    && self.unheard.is_empty()
                     && self.paused_watches.is_empty()
                     && self.family_requests.is_empty()
                     && !self.family_requests_unknown
@@ -562,6 +589,31 @@ impl NowBoard {
         let mut left = Left::default();
         self.show_asks(&mut out, Some(&mut left));
         self.show_untold(&mut out);
+        for u in self.unheard.iter().filter(|_| self.all_family) {
+            let how = match (u.asks, u.stopped) {
+                (true, _) => "waits for an answer nobody was asked for",
+                (_, true) => "stopped before it was done",
+                (_, false) => "finished, and its result reached nobody",
+            };
+            let id = clean(&u.id);
+            let look = match u.refused {
+                true => {
+                    "A model refused it: don't read its brief or its session, or retry it.".into()
+                }
+                false => {
+                    format!(
+                        "Its news is in list_scheduled_tasks {{\"id\": \"{}\"}}.",
+                        clean(&u.wake)
+                    )
+                }
+            };
+            out.push(format!(
+                "- job {id} from {} {how} {} ago; whoever waits for it may not know. {look} This stays until `hand_off` tells it to go on or \
+                 `cancel_scheduled_task` ends it.",
+                clean(&u.chat.to_string()),
+                ago(u.ago_ms),
+            ));
+        }
         if self.all_family {
             if self.family_requests_unknown {
                 out.push(
@@ -612,7 +664,12 @@ impl NowBoard {
         };
         // Someone below Family has no way to list the rest.
         let mut left = left.filter(|_| self.all_family && asked().count() > ASKS_IN_FULL);
-        for a in asked() {
+        // The ones nobody has, or that need the agent, come first; each group stays in its order.
+        let mut asks: Vec<&Asked> = asked().collect();
+        if self.all_family {
+            asks.sort_by_key(|a| self.held(a));
+        }
+        for a in asks {
             let held = left.is_some() && self.held(a);
             if let Some(left) = left.as_deref_mut().filter(|_| held && !a.here) {
                 *left.asks.entry(clean(&a.who)).or_default() += 1;
@@ -1084,6 +1141,7 @@ mod tests {
                 paused: false,
                 wait: Some(RowWait::Over("a/tool#3 closed 1h ago".into())),
             }),
+            lost: false,
         };
         assert_eq!(
             step.detail(false).unwrap().trim(),
@@ -1206,6 +1264,7 @@ mod tests {
             text: "call".into(),
             by: vec!["task call".into()],
             row: None,
+            lost: false,
         };
         let ask = |n: usize| Asked {
             id: format!("a{n}"),
@@ -1296,6 +1355,7 @@ mod tests {
                     Vec::new()
                 },
                 row,
+                lost: false,
             };
             let case = format!("{step:?}");
             let text = nine(step.clone(), false, false, on()).render().unwrap();
@@ -1347,12 +1407,43 @@ mod tests {
     }
 
     #[test]
+    fn an_ask_nobody_has_comes_before_the_covered_ones_on_the_board_and_in_the_list() {
+        let step = Step {
+            number: 1,
+            text: "pay".into(),
+            by: Vec::new(),
+            row: None,
+            lost: false,
+        };
+        let mut board = nine(step.clone(), false, false, Ok("trips/boat".into()));
+        for ask in &mut board.asked {
+            ask.here = true;
+        }
+        board.asked.rotate_left(1);
+        board.asked[4].left = vec![step];
+        let order = |text: &str| -> Vec<String> {
+            let asks = text.lines().filter(|l| l.contains(" asked: "));
+            asks.map(|l| l.split('"').nth(1).unwrap().replace("ring room ", ""))
+                .collect()
+        };
+        let want = ["5", "0", "1", "2", "3", "4", "6", "7", "8"];
+        assert_eq!(order(&board.render().unwrap()), want);
+        assert_eq!(order(&board.render_promises()), want);
+        // Below Family the board stays in the order they asked.
+        board.all_family = false;
+        board.direct_friend = Some("pat".into());
+        let asked = ["1", "2", "3", "4", "5", "6", "7", "8", "0"];
+        assert_eq!(order(&board.render().unwrap()), asked);
+    }
+
+    #[test]
     fn work_on_its_card_does_not_hide_an_ask_with_no_steps() {
         let step = Step {
             number: 1,
             text: "pay".into(),
             by: Vec::new(),
             row: None,
+            lost: false,
         };
         let mut board = nine(step, false, false, Ok("trips/boat".into()));
         board.asked[0].left.clear();
@@ -1376,6 +1467,7 @@ mod tests {
                 text: "pay".into(),
                 by: Vec::new(),
                 row: None,
+                lost: false,
             },
             false,
             false,
@@ -1558,6 +1650,7 @@ mod tests {
                     text: "private step".into(),
                     by: vec!["watch private-watch".into()],
                     row: None,
+                    lost: false,
                 }],
                 paused: false,
                 done: 0,

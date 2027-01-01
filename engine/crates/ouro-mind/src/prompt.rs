@@ -145,7 +145,7 @@ impl AssembledPrompt {
             system: self.system,
             messages: self.messages,
             tools: self.tools,
-            max_tokens,
+            max_tokens: Some(max_tokens),
             thinking: None,
             effort: None,
             fallback: None,

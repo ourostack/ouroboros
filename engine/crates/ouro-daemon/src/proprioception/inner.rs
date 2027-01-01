@@ -1,6 +1,7 @@
 //! What changed since this habit last felt the body. The Now board still holds the work.
 
 pub(crate) mod fix;
+mod own;
 
 use crate::heart::notes::{self, Past};
 use crate::heart::obligations::{ASKED, PROMISE_KINDS, due_ms, unkept};
@@ -8,11 +9,12 @@ use crate::proprioception::now_board::View;
 use crate::proprioception::related::Desk;
 use crate::senses::peers;
 use ouro_arc::{
-    ArcStore, JobStatus, KIND_HABITS, OwedChat, extract_habit_status, lifecycle_open,
-    record_due_ms, record_time_ms,
+    ArcStore, JobStatus, KIND_HABITS, KIND_OBLIGATIONS, OwedChat, extract_habit_status,
+    lifecycle_open, record_due_ms, record_time_ms,
 };
 use ouro_core::ModelExecutor;
 use ouro_core::exec::OutputOnceEnded;
+use ouro_core::redact::SecretRedactor;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::{OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS};
 use ouro_sense_host::steer::ActiveTurn;
@@ -30,19 +32,25 @@ pub(crate) fn shared_now(
     view: &View<'_>,
     inner: Option<&dyn ModelExecutor>,
     now_ms: u64,
+    redactor: &SecretRedactor,
 ) -> Vec<String> {
-    with_desk(view, inner, now_ms, None)
+    with_desk(view, inner, now_ms, None, None, redactor)
 }
 
+/// The body's reading and the Now board, with their secrets out. `turn` is the key of the turn this
+/// is for, the same when a restart runs it again. A habit run by hand has none.
 pub(crate) fn with_desk(
     view: &View<'_>,
     inner: Option<&dyn ModelExecutor>,
     now_ms: u64,
     desk: Option<&Desk>,
+    turn: Option<&str>,
+    redactor: &SecretRedactor,
 ) -> Vec<String> {
     let board = view.board(now_ms, desk);
     let body = inner.map(|model| {
-        sense(
+        sense_in(
+            turn,
             view.arc,
             view.bundle_root,
             &view.steering.active(None),
@@ -52,8 +60,29 @@ pub(crate) fn with_desk(
             &|| notes::past(view.arc, view.bundle_root, now_ms, &notes::on_github),
             now_ms,
         )
+        .redacted(redactor)
     });
-    body.into_iter().chain(board.render()).collect()
+    let board = board.render().map(|text| redactor.redact_elsewhere(&text));
+    body.into_iter().chain(board).collect()
+}
+
+/// What a habit reads of its body.
+struct Felt {
+    text: String,
+    /// Whether this beat is the agent's own.
+    own: bool,
+}
+
+impl Felt {
+    /// An own beat quotes the agent's page for it to use and rewrite, so its links keep working.
+    /// Any other reading quotes other sessions.
+    fn redacted(&self, redactor: &SecretRedactor) -> String {
+        if self.own {
+            redactor.redact(&self.text)
+        } else {
+            redactor.redact_elsewhere(&self.text)
+        }
+    }
 }
 
 /// Free space on the volume holding a path.
@@ -94,6 +123,31 @@ struct Baseline {
     unknown: Level,
     open: BTreeSet<String>,
     disk: Option<u64>,
+    /// Heartbeats since the last that was the agent's own. An older build's reading has none.
+    #[serde(default)]
+    since_own: u64,
+    /// The key of the last heartbeat counted, and whether it was the agent's own.
+    #[serde(default)]
+    last_beat: Option<(String, bool)>,
+}
+
+impl Baseline {
+    /// Counts this heartbeat, and says whether it is the agent's own. One that somebody waiting
+    /// takes is still due at the next. A beat run again after a restart is what it was before.
+    fn own_beat(&mut self, turn: &str, every: Option<u64>, somebody_waiting: bool) -> bool {
+        if let Some((last, own)) = &self.last_beat
+            && turn == last
+        {
+            return *own;
+        }
+        self.since_own = self.since_own.saturating_add(1);
+        let own = every.is_some_and(|n| self.since_own >= n) && !somebody_waiting;
+        if own {
+            self.since_own = 0;
+        }
+        self.last_beat = Some((turn.into(), own));
+        own
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -138,6 +192,26 @@ fn key(fields: &[&str]) -> String {
         digest.update(field.as_bytes());
     }
     format!("{:x}", digest.finalize())
+}
+
+fn chat_tag(inbound_key: &str) -> String {
+    key(&["chat", inbound_key])
+}
+
+fn chat_label(chat: &OwedChat) -> String {
+    label(&format!("{}:{}", chat.transport, chat.conversation_id))
+}
+
+/// One telling of a promise: heard again when it goes from soon to late, and when what kept it
+/// falls through.
+fn promise_tag(at: u64, kind: &str, id: &str, unkept: bool, now: u64) -> String {
+    key(&[
+        kind,
+        id,
+        &at.to_string(),
+        if at <= now { "late" } else { "soon" },
+        if unkept { "unkept" } else { "" },
+    ])
 }
 
 fn label(text: &str) -> String {
@@ -193,9 +267,11 @@ impl Changes {
     }
 }
 
-/// What changed in the body since this session's last reading. Quiet readings say “steady”.
+/// What changed in the body since this session's last reading. Quiet readings say “steady”. Only a
+/// heartbeat in a `turn` can be the agent's own: one run by hand is the round somebody asked for.
 #[allow(clippy::too_many_arguments)]
-fn sense(
+fn sense_in(
+    turn: Option<&str>,
     arc: &ArcStore,
     root: &Path,
     active: &[ActiveTurn],
@@ -204,14 +280,19 @@ fn sense(
     expires: Option<u64>,
     past: &dyn Fn() -> Vec<Past>,
     now: u64,
-) -> String {
-    read_body(arc, root, active, session, disk, expires, past, now).unwrap_or_else(|_| {
-        "body: incomplete — check unanswered turns and open promises with arc_query before resting.".into()
+) -> Felt {
+    read_body(
+        turn, arc, root, active, session, disk, expires, past, now,
+    )
+    .unwrap_or_else(|_| Felt {
+        text: "body: incomplete — check unanswered turns and open promises with arc_query before resting.".into(),
+        own: false,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn read_body(
+    turn: Option<&str>,
     arc: &ArcStore,
     root: &Path,
     active: &[ActiveTurn],
@@ -220,11 +301,11 @@ fn read_body(
     expires: Option<u64>,
     past: &dyn Fn() -> Vec<Past>,
     now: u64,
-) -> ouro_arc::Result<String> {
+) -> ouro_arc::Result<Felt> {
     let running = active.iter().filter(|t| t.session_id != session).count()
         + arc.list_jobs(Some(JobStatus::Running))?.len();
     let day_ago = now.saturating_sub(24 * HOUR_MS);
-    let (abandoned, unknown) = arc.failing_counts(day_ago)?;
+    let (abandoned, unknown) = arc.failures_since(day_ago)?;
     let chats = arc.owed_inbound(now.saturating_sub(OWED_WINDOW_MS))?;
     let streaks = fix::streaks(arc, root, &chats)?;
     let heartbeat = session == "habit:heartbeat";
@@ -267,8 +348,19 @@ fn read_body(
         now,
         heartbeat,
     };
-    let changes = arc.observe_body(session, |last| reading.compare(last))?;
-    Ok(changes.render(arc, heartbeat))
+    let beat = turn
+        .filter(|_| heartbeat)
+        .map(|turn| (turn, own::Page::read(root)));
+    let felt = arc.observe_body(session, |last: &mut Baseline| match &beat {
+        // What changed is left unread, so the next beat still tells it.
+        Some((turn, page)) if last.own_beat(turn, page.every(), reading.somebody_waiting(last)) => {
+            Err(page.render(&reading.waiting()))
+        }
+        _ => Ok(reading.compare(last)),
+    })?;
+    let own = felt.is_err();
+    let text = felt.map_or_else(|own| own, |changes| changes.render(arc, heartbeat));
+    Ok(Felt { text, own })
 }
 
 /// The agent's own sign-ins that end soon, as its doctor last told: each name, its end, and what to
@@ -302,7 +394,7 @@ fn sign_ins_ending(root: &Path, now: u64) -> Vec<(String, u64, &'static str)> {
 struct Reading {
     running: usize,
     abandoned: u64,
-    unknown: u64,
+    unknown: Vec<ouro_arc::UnconfirmedSend>,
     chats: Vec<OwedChat>,
     streaks: Vec<fix::Streak>,
     /// When each promise is due, its kind and id, and why nothing is set to keep it.
@@ -318,6 +410,29 @@ struct Reading {
 }
 
 impl Reading {
+    /// An unanswered message, or a promise to somebody that is overdue with nothing set to keep
+    /// it, that this habit hasn't been told of. One it has been told of stays in sight, and would
+    /// otherwise take every beat for as long as it stood.
+    fn somebody_waiting(&self, last: &Baseline) -> bool {
+        self.chats
+            .iter()
+            .filter_map(OwedChat::newest)
+            .any(|m| !last.open.contains(&chat_tag(&m.inbound_key)))
+            || self.due.iter().any(|(at, kind, id, unkept)| {
+                *at <= self.now
+                    && *kind == KIND_OBLIGATIONS
+                    && unkept.is_some()
+                    && !last
+                        .open
+                        .contains(&promise_tag(*at, kind, id, true, self.now))
+            })
+    }
+
+    /// The chats still waiting for an answer.
+    fn waiting(&self) -> Vec<String> {
+        self.chats.iter().map(chat_label).collect()
+    }
+
     fn compare(self, last: &mut Baseline) -> Changes {
         let Self {
             running,
@@ -347,11 +462,8 @@ impl Reading {
                 .is_some_and(|at| now.saturating_sub(at) >= OWED_ORIENT_AFTER_MS)
                 && let Some(message) = chat.newest()
             {
-                new += u64::from(fresh(key(&["chat", &message.inbound_key])));
-                waiting.push(label(&format!(
-                    "{}:{}",
-                    chat.transport, chat.conversation_id
-                )));
+                new += u64::from(fresh(chat_tag(&message.inbound_key)));
+                waiting.push(chat_label(chat));
             }
         }
         if !waiting.is_empty() {
@@ -383,14 +495,7 @@ impl Reading {
         let mut shown = 0;
         for (at, kind, id, unkept) in &due {
             let overdue = *at <= now;
-            let tag = key(&[
-                kind,
-                id,
-                &at.to_string(),
-                if overdue { "late" } else { "soon" },
-                // Heard again when what kept it falls through.
-                if unkept.is_some() { "unkept" } else { "" },
-            ]);
+            let tag = promise_tag(*at, kind, id, unkept.is_some(), now);
             if (shown < 3 || last.open.contains(&tag)) && fresh(tag) {
                 shown += 1;
                 let when = if overdue {
@@ -516,6 +621,24 @@ impl Reading {
         last.open = open;
         if last.at.is_none_or(|at| now > at) {
             last.at = Some(now);
+            let count = unknown.len() as u64;
+            if let Some((raised, usual)) = last.unknown.rise(count) {
+                let summary = format!("{count} unconfirmed sends in 24h");
+                let mut warning = format!(
+                    "{summary} (usual {usual}) — check each chat with peek_session before sending again:"
+                );
+                for send in unknown {
+                    let recipient = send
+                        .recipient
+                        .as_deref()
+                        .unwrap_or("recipient not recorded");
+                    let recipient =
+                        neutralize_turn_context_tags(recipient).replace(['\n', '\r'], " ");
+                    let reason = label(send.reason.as_deref().unwrap_or("no delivery receipt"));
+                    warning.push_str(&format!("\n  - {recipient}: {reason}"));
+                }
+                changes.add("failing", raised, summary, warning);
+            }
             for (level, n, kind, what, action) in [
                 (
                     &mut last.abandoned,
@@ -523,13 +646,6 @@ impl Reading {
                     "failing",
                     "abandoned turns in 24h",
                     "inspect turn_attempts with arc_query",
-                ),
-                (
-                    &mut last.unknown,
-                    unknown,
-                    "failing",
-                    "unconfirmed sends in 24h",
-                    "check side_effect_journal with arc_query before retrying",
                 ),
                 (
                     &mut last.running,
@@ -558,6 +674,64 @@ impl Reading {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A heartbeat run by hand, which always tells what changed.
+    #[allow(clippy::too_many_arguments)]
+    fn sense(
+        arc: &ArcStore,
+        root: &Path,
+        active: &[ActiveTurn],
+        session: &str,
+        disk: Option<Disk>,
+        expires: Option<u64>,
+        past: &dyn Fn() -> Vec<Past>,
+        now: u64,
+    ) -> String {
+        sense_in(None, arc, root, active, session, disk, expires, past, now).text
+    }
+
+    #[test]
+    fn a_heartbeat_run_by_hand_is_never_its_own_and_uses_none_of_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open(&dir.path().join("body.db")).unwrap();
+        let beat = |turn: Option<&str>| {
+            let past = &Vec::new;
+            let session = "habit:heartbeat";
+            sense_in(turn, &arc, dir.path(), &[], session, None, None, past, 1).own
+        };
+        for turn in [
+            None,
+            None,
+            None,
+            None,
+            Some("a"),
+            Some("b"),
+            Some("c"),
+            None,
+        ] {
+            assert!(!beat(turn), "{turn:?}");
+        }
+        assert!(beat(Some("d")));
+    }
+
+    #[test]
+    fn a_beat_run_again_after_a_restart_is_what_it_was() {
+        let mut last = Baseline::default();
+        let mut own = |turn: &str| last.own_beat(turn, Some(2), false);
+        assert_eq!(
+            ["a", "a", "b", "b", "c", "d"].map(&mut own),
+            [false, false, true, true, false, true]
+        );
+    }
+
+    #[test]
+    fn a_reading_an_older_build_kept_still_loads() {
+        let old = r#"{"at":1,"running":{"recent":[],"last_high":null,"shown":0},
+            "abandoned":{"recent":[],"last_high":null,"shown":0},
+            "unknown":{"recent":[],"last_high":null,"shown":0},"open":["x"],"disk":9}"#;
+        let last: Baseline = serde_json::from_str(old).unwrap();
+        assert_eq!((last.since_own, last.disk), (0, Some(9)));
+    }
 
     #[test]
     fn reads_df_and_refuses_what_it_cannot_parse() {
@@ -629,6 +803,80 @@ mod tests {
         let arc = ArcStore::open(&root.join("body.db")).unwrap();
         assert_eq!(arc.counter("inner.noticed.disk").unwrap(), 3);
         assert_eq!(arc.counter("inner.noticed.token").unwrap(), 2);
+    }
+
+    #[test]
+    fn an_unconfirmed_send_warning_pairs_each_chat_with_its_reason_and_omits_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open(&dir.path().join("body.db")).unwrap();
+        let read = |now| body_at(&arc, dir.path(), now);
+        let long_chat = "garden".repeat(20);
+        for (key, transport, chat, thread, why) in [
+            (
+                "a",
+                "imessage",
+                "orchard",
+                "ignored",
+                "sense did not answer in time",
+            ),
+            (
+                "b",
+                "telegram",
+                &long_chat,
+                "topic1",
+                "reply lost\non disconnect",
+            ),
+            ("c", "imessage", "kitchen", "ignored", "helper offline"),
+            ("d", "telegram", &long_chat, "topic2", "no response"),
+        ] {
+            let payload = json!({
+                "transport":transport, "conversation_id":chat, "thread_id":thread, "text":"private message"
+            });
+            arc.begin_side_effect_with_payload(&blind(key), &payload, None, 1)
+                .unwrap();
+            if key == "c" {
+                assert!(arc.record_failed_send(key, Some(1), why, 2).unwrap());
+            } else {
+                arc.unconfirmed_send(key, why, false, 2).unwrap();
+            }
+        }
+        for action in ["voice_call", "sense.reaction"] {
+            arc.begin_side_effect(
+                &ouro_arc::SideEffectAttempt {
+                    action,
+                    ..blind(action)
+                },
+                1,
+            )
+            .unwrap();
+            arc.quarantine_side_effect(action, 2).unwrap();
+        }
+        assert!(!read(3).contains("unconfirmed sends"));
+        let body = read(4);
+        assert!(body.contains("3 unconfirmed sends in 24h"), "{body}");
+        for (chat, why) in [
+            (
+                String::from("imessage:orchard"),
+                "sense did not answer in time",
+            ),
+            (
+                format!("telegram:{long_chat}#topic1"),
+                "reply lost on disconnect",
+            ),
+            (format!("telegram:{long_chat}#topic2"), "no response"),
+        ] {
+            assert!(
+                body.lines()
+                    .any(|line| line.contains(&format!("{chat}: {why}"))),
+                "{body}"
+            );
+        }
+        assert!(
+            !body.contains("kitchen") && !body.contains("private message"),
+            "{body}"
+        );
+        assert!(!read(5).contains("unconfirmed sends"));
+        eprintln!("{body}");
     }
 
     /// A store whose send under each of `keys` became unknown at 1, then read by the agent's body

@@ -22,7 +22,7 @@ import {
 // The crash and restart matrix is in approval-synthetic-crash-*.test.ts.
 afterEach(removeRememberedRoots)
 
-describe("synthetic approval vertical slice", { timeout: 20_000 }, () => {
+describe("synthetic approval vertical slice", () => {
   it("is explicitly wired to the real production approval and same-loop continuation seams", () => {
     expect(syntheticApprovalProductionSeams).toEqual(expect.objectContaining({
       runAgent: expect.any(Function),

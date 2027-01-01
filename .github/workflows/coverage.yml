@@ -4,7 +4,7 @@ on:
   pull_request:
   # The merge queue's build of main plus the queued pull requests. It runs every
   # job a push does except publish, verify-npm and github-release, which only a
-  # push to main runs.
+  # push to main runs, and the TypeScript tests when nothing they read changed.
   merge_group:
   push:
     branches:
@@ -38,18 +38,19 @@ env:
 # Merge queue builds and pushes to main ask for ubuntu-26.04, the image ubuntu-latest is, by its own name. Runners are handed
 # out in a separate line for each name, so these don't wait behind pull requests: on 29 Dec, in the same 25 minutes, queue jobs
 # waited a median of 4 minutes and pushes, still in the pull requests' line, 15 (#3074). Keep pull requests off that name.
-# integration-eval-sandbox is the exception: it needs ubuntu-24.04, and pull requests use that too.
+# integration-eval-sandbox and changes are the exceptions: they use ubuntu-24.04, and pull requests use that too.
 jobs:
-  # Fails in a minute or two on a release-metadata miss, a syntax error
-  # anywhere in src (tests included) or deploy/*.mjs, a type error, or a broken
-  # changed test file, instead of at the end of the coverage gate.
-  prepass:
+  # Most changes touch only engine/, and the 22 machines the tests below ask for then hold up everybody who waits for one. So
+  # they're asked for only when something a TypeScript check reads has changed since main, which passed them.
+  # On ubuntu-24.04, because the tests now wait for this job, and few jobs ask for that name: on 31 December pull requests waited
+  # a median of 1 minute for one, and 11 for ubuntu-latest.
+  changes:
+    name: coverage changes
     if: github.event_name != 'schedule'
-    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      typescript: ${{ steps.look.outputs.typescript }}
     steps:
       # A download from GitHub sometimes hangs until the job's time limit. Stop it, and download again.
       - &checkout-full
@@ -67,6 +68,33 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      # In the merge queue the pull requests ahead count too: a pass here can land them all (#3074). On main and by hand
+      # everything runs. The script comes from the base: a change to it can't decide that its own tests aren't needed.
+      - name: What the TypeScript checks read
+        id: look
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event_name == 'merge_group' && 'origin/main' || '' }}
+        run: |
+          if [ -n "$BASE" ] && git show "$BASE:.github/scripts/typescript-checks.cjs" > "$RUNNER_TEMP/typescript-checks.cjs"; then
+            node "$RUNNER_TEMP/typescript-checks.cjs" changed "$BASE" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "typescript=true" | tee -a "$GITHUB_OUTPUT"
+          fi
+
+  # Fails in a minute or two on a release-metadata miss, a syntax error
+  # anywhere in src (tests included) or deploy/*.mjs, a type error, or a broken
+  # changed test file, instead of at the end of the coverage gate.
+  prepass:
+    if: github.event_name != 'schedule'
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - *checkout-full
+      - *checkout-full-again
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -138,10 +166,11 @@ jobs:
   # waits for the slowest shard, and its whole run, publish included, has to fit
   # in 10 minutes. The split is by measured file duration, see
   # .github/scripts/coverage-shards.cjs. Thresholds are checked only on the
-  # merged coverage, in the coverage job. The shards start with the pre-pass
-  # instead of waiting for it: the coverage job still fails on a failed pre-pass.
+  # merged coverage, in the coverage job. The shards don't wait for the pre-pass:
+  # the coverage job still fails on a failed pre-pass.
   coverage-shard:
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: needs.changes.outputs.typescript == 'true'
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     # A shard takes 2 minutes, and the slowest of 8,734 took 10. One whose machine is lost only ends here, or up to
     # 5 minutes later when GitHub has to force it, and the merge queue waits for it.
@@ -152,6 +181,11 @@ jobs:
     steps:
       - *checkout-full
       - *checkout-full-again
+
+      - &leave-out
+        name: Leave out what no TypeScript check reads
+        if: github.event_name != 'push'
+        run: node .github/scripts/typescript-checks.cjs leave-out
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -204,13 +238,15 @@ jobs:
   # shard's capture, once the pre-pass and the static checks have passed.
   coverage:
     needs:
+      - changes
       - prepass
       - static-checks
       - coverage-shard
-    # Runs even when prepass or a shard fails, so the required `coverage` check
-    # reports a failure instead of being skipped (a skipped required check
-    # counts as passing).
-    if: ${{ !cancelled() && github.event_name != 'schedule' }}
+    # Skipped only when no test was needed and the rest passed: GitHub counts a skipped required check as a pass, and that needs
+    # no machine. Anything else runs it, so it reports a failure.
+    if: >-
+      !cancelled() && github.event_name != 'schedule' &&
+      !(needs.changes.result == 'success' && needs.changes.outputs.typescript == 'false' && needs.prepass.result == 'success' && needs.static-checks.result == 'success')
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
@@ -261,12 +297,15 @@ jobs:
           if-no-files-found: ignore
 
   integration-hermetic:
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: needs.changes.outputs.typescript == 'true'
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - *checkout-full
       - *checkout-full-again
+
+      - *leave-out
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -280,11 +319,38 @@ jobs:
       - name: Run Hermetic Integration Lane
         run: npm run test:integration
 
+  integration-windows-friends:
+    needs: changes
+    if: needs.changes.outputs.typescript == 'true'
+    runs-on: windows-latest
+    # 10 min: slugger-mini-ouroboros-3824 for #5358, 31 Dec, ten times the one run measured (1 min), for a slow npm install
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - *checkout-full
+      - *checkout-full-again
+
+      - *leave-out
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run Real Friend-Token Turns
+        run: npx vitest run --config vitest.integration.config.ts src/__tests__/integration/friends-turn.test.ts
+
   # The replay eval's book cases, each pass and fail script run through the real
   # two-container sandbox with a scripted provider (no model is called), and the
   # household fake's own Python tests. Pinned to ubuntu-24.04 for its Docker engine.
   integration-eval-sandbox:
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: needs.changes.outputs.typescript == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -299,6 +365,8 @@ jobs:
         if: steps.checkout.outcome == 'failure'
         timeout-minutes: 2
         uses: actions/checkout@v6
+
+      - *leave-out
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -325,32 +393,41 @@ jobs:
           docker network ls -q --filter label=ouro.eval=1 | xargs -r docker network rm
           docker image rm --force ouro-eval-sandbox:local ouro-eval-household:local 2>/dev/null || true
 
-  # `integration` is the required check and stands for both lanes; it runs even
-  # when a lane failed or was cancelled, so it reports a failure instead of being
-  # skipped (a skipped required check counts as passing).
+  # `integration` is the required check and stands for all lanes. It takes a
+  # machine only to report a failure: skipped, it counts as passing, so it's
+  # skipped when all passed or none was needed.
   integration:
     needs:
+      - changes
       - integration-hermetic
+      - integration-windows-friends
       - integration-eval-sandbox
-    if: ${{ !cancelled() && github.event_name != 'schedule' }}
+    if: >-
+      !cancelled() && github.event_name != 'schedule' &&
+      !(needs.changes.result == 'success' && needs.changes.outputs.typescript == 'false') &&
+      !(needs.integration-hermetic.result == 'success' && needs.integration-windows-friends.result == 'success' && needs.integration-eval-sandbox.result == 'success')
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
-      - name: Require both integration lanes
+      - name: Require all integration lanes
         run: |
           test "${{ needs.integration-hermetic.result }}" = success
+          test "${{ needs.integration-windows-friends.result }}" = success
           test "${{ needs.integration-eval-sandbox.result }}" = success
 
   # The package end-to-end lane is two jobs that run side by side, because one job
   # took 5 to 7 minutes and a pull request waits for it. `package-e2e` below is the
   # required check and stands for both.
   package-e2e-npm:
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: needs.changes.outputs.typescript == 'true'
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 40
     steps:
       - *checkout-full
       - *checkout-full-again
+
+      - *leave-out
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -370,13 +447,16 @@ jobs:
           npm run test:e2e:ouro-bot-package
           npm run test:e2e:self-update
 
-  # The required `package-e2e` check. It runs even when a lane failed or was
-  # cancelled, so it reports a failure instead of being skipped (a skipped
-  # required check counts as passing).
+  # The required `package-e2e` check, which takes a machine only to report a
+  # failure, as `integration` does.
   package-e2e:
     needs:
       - package-e2e-npm
-    if: ${{ !cancelled() && github.event_name != 'schedule' }}
+      - changes
+    if: >-
+      !cancelled() && github.event_name != 'schedule' &&
+      !(needs.changes.result == 'success' && needs.changes.outputs.typescript == 'false') &&
+      needs.package-e2e-npm.result != 'success'
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
@@ -385,7 +465,7 @@ jobs:
           test "${{ needs.package-e2e-npm.result }}" = success
 
   # Publishes the moment a commit lands on main. It does not wait for this run's own
-  # test jobs: the pull request ran every one of them, and the run's test jobs stay as
+  # test jobs: the pull request ran every one that its change could affect, and the run's test jobs stay as
   # the tripwire for anything that slips past that.
   # Pull requests never carry the version: this job works it out from main's history
   # (scripts/release-version.cjs) and writes it, with the changelog from the change

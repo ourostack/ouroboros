@@ -29,6 +29,9 @@
 //!   further previews in this process. If it matches the first part of the final exactly,
 //!   the agent hears of the uncertainty instead of a repeat or an orphaned continuation.
 //!   A restart before the final loses a preview without an id; the answer still goes out.
+//! * **Pictures.** Each goes out as its own message under the text, inside the request, made
+//!   small enough for Teams to show (see `picture.rs`). Teams splits a message with words and a
+//!   picture in two anyway, and this way a refused picture takes no words with it.
 //! * **Retries.** DNS and connection setup failures precede submission. HTTP 408 means an
 //!   incomplete request (RFC 9110, 15.5.9), 425 refuses early data (RFC 8470, 5.2), and 429
 //!   throttles. These stay retryable, unlike a timeout waiting for a response.
@@ -37,9 +40,14 @@
 //!   the answer after acceptance. `Retry-After` says when, not whether, to retry. Treat every
 //!   5xx on creation as uncertain (RFC 9110, 9.2.2), giving up automatic recovery from a
 //!   genuine 503 to avoid duplicates. Edits and closes name an existing id and keep their retries.
-//! * **Backpressure.** A saturated host answers Teams with 429 and `Retry-After`; work that
-//!   already got its 200 (attachment downloads) retries with backoff and logs loudly if it
-//!   finally gives up.
+//! * **Backpressure.** A saturated host answers Teams with 429 and `Retry-After`.
+//! * **Nothing answered 200 is lost.** Teams sends nothing again after a 200, and
+//!   [doesn't promise to after a 503](https://learn.microsoft.com/en-us/azure/reliability/reliability-ai-bot-service),
+//!   so a message with files, and any message while the host is away, is on disk before its 200
+//!   (`<staging>/.waiting/`). It stays there until the host has it or refuses it for good,
+//!   however long that takes, and the next start takes up what is left. The host's journal knows
+//!   a message handed over twice. A file that can't be fetched is asked for again for up to a
+//!   minute.
 //! * **Health.** `GET /health`, for callers on this machine only, reports whether the host link
 //!   is up, how many conversation references persist, consecutive send failures, when a send
 //!   last worked and when Teams last got through, and how many webhook deliveries were turned
@@ -65,9 +73,10 @@
 //!   [`resolve_conversations_file`]), and load on startup, so proactive messages work right
 //!   after a restart. With no state location at all they stay in memory and the sense logs
 //!   `conversations_not_persisted`.
-//! * No outbound media upload and no outbound reactions (Bot Framework offers neither for
-//!   Teams); both capabilities are declared `false`, and outbound attachments are listed by
-//!   name, type and size in a note under the text instead of silently dropped.
+//! * No outbound reactions (Bot Framework offers none for Teams), and no files but pictures: a
+//!   file goes out only after the person accepts it on a consent card, which isn't built. A file
+//!   that can't go is named with its type and size in a note under the text, and the agent is
+//!   told which and why.
 //! * Whether every Teams client shows a card message's `summary` in its notification is
 //!   unverified.
 //! * In a chat the agent answers at the top level unless it names a message, which posts to
@@ -76,6 +85,8 @@
 //! * Redirects on attachment downloads are not followed, and removed reactions are ignored.
 //! * Single process, in-memory dedupe: a restart forgets which webhook deliveries it has
 //!   seen; the host's idempotency journal still dedupes them.
+//! * While the sense itself restarts nothing listens, so a message sent in those moments
+//!   arrives only if Teams sends it again.
 //! * Bot Framework signing keys are verified by key id; per-channel endorsements are not
 //!   checked.
 //!
@@ -93,9 +104,11 @@ pub mod jwt;
 mod ledger;
 pub mod markdown;
 pub mod outbound;
+mod picture;
 pub mod server;
 mod smiley;
 pub mod token;
+mod waiting;
 pub mod webhook;
 
 use ouro_sense_sdk::telemetry::TelemetrySink;
@@ -130,7 +143,7 @@ pub fn capabilities() -> Capabilities {
         typing: true,
         reactions: false,
         streaming_edits: true,
-        media_upload: false,
+        media_upload: true,
         voice_realtime: false,
         composed_ui: true,
         actions: vec![ouro_sense_sdk::ActionName::PersonVouch.as_str().into()],
@@ -221,6 +234,7 @@ impl TeamsConfig {
 pub struct TeamsSense {
     client: Arc<SenseClient>,
     server: Option<WebhookServer>,
+    webhook: Arc<Webhook>,
     handler: Arc<TeamsHandler>,
     send_health: Arc<SendHealth>,
     shutdown: Arc<ShutdownSignal>,
@@ -315,6 +329,9 @@ impl TeamsSense {
             app_id: cfg.app_id.clone(),
             probes: Probes::default(),
         });
+        // Before it reads what an earlier process left, which takes no more messages once its port
+        // is free.
+        let listener = std::net::TcpListener::bind(&cfg.listen)?;
         let webhook = Arc::new(Webhook::new(
             JwtValidator::new(keys, &cfg.app_id),
             WebhookConfig {
@@ -326,7 +343,7 @@ impl TeamsSense {
             Arc::clone(&client) as Arc<dyn InboundSink>,
             telemetry,
         ));
-        let server = WebhookServer::start(&cfg.listen, webhook, health)?;
+        let server = WebhookServer::start_on(listener, Arc::clone(&webhook), health)?;
         let upkeep = {
             let handler = Arc::clone(&handler);
             let shutdown = Arc::clone(&shutdown);
@@ -348,6 +365,7 @@ impl TeamsSense {
         Ok(TeamsSense {
             client,
             server: Some(server),
+            webhook,
             handler,
             send_health,
             shutdown,
@@ -381,14 +399,14 @@ impl TeamsSense {
         if let Some(server) = self.server.take() {
             server.stop();
         }
+        self.webhook.stop();
         self.handler.stop_all_typing();
         self.handler.flush_all();
         self.shutdown.trigger();
         if let Some(t) = self.upkeep.take() {
             let _ = t.join();
         }
-        if let Ok(client) = Arc::try_unwrap(self.client) {
-            client.shutdown();
-        }
+        // A worker may still hold it.
+        self.client.shutdown();
     }
 }

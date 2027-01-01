@@ -344,6 +344,75 @@ fn a_live_monitor_and_a_running_turn_stay_on_their_machine() {
     assert_eq!((starts(&watched), starts(&asked)), (1, 1), "ran again");
 }
 
+/// The tool server is installed on the first machine only, and that machine is then gone.
+#[test]
+fn a_moved_agent_is_told_what_stayed_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
+    let mut first = Machine::new(dir.path(), "old-mac", "old-mac");
+    let mut second = Machine::new(dir.path(), "new-mac", "old-mac");
+    let installed = std::env::current_exe().unwrap();
+    for (machine, command) in [
+        (&first, installed),
+        (&second, dir.path().join("not-installed")),
+    ] {
+        let path = machine.root().join("agent.json");
+        let mut agent: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        agent["mcpServers"] = json!({"notes": {
+            "command": command,
+            "args": ["--ignored", "--exact", "mcp_cli::mock_mcp_server", "--nocapture"],
+            "env": {"MOCK_CALLS": dir.path().join("calls.log")},
+        }});
+        std::fs::write(&path, agent.to_string()).unwrap();
+    }
+    let moved = |machine: &Machine| -> (Option<i32>, Value) {
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["doctor", "--moved", "--json", "--bundle"])
+            .arg(machine.root())
+            .env("HOME", &machine.home)
+            .output()
+            .unwrap();
+        let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), said["data"].clone())
+    };
+    let notes = |said: &Value| {
+        let all = said["abilities"].as_array().unwrap();
+        let mut found = all.iter().filter(|a| a["name"] == "notes tools");
+        found.next().cloned().unwrap_or_else(|| panic!("{said}"))
+    };
+
+    first.start();
+    let (_, said) = moved(&first);
+    let here = notes(&said);
+    assert_eq!(here["state"], "untried", "{said}");
+    assert!(here["says"].as_str().unwrap().starts_with("running here"));
+    let down = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["down", "--bundle"])
+        .arg(first.root())
+        .env("HOME", &first.home)
+        .status();
+    assert!(down.unwrap().success());
+    first.daemon.take().unwrap().wait().unwrap();
+
+    second.start();
+    let said = wait_for("the old one's note", Duration::from_secs(90), || {
+        let (code, said) = moved(&second);
+        assert_eq!(said["ok"], false, "{said}");
+        assert_eq!(code, Some(3), "{said}");
+        let heard = said["compared_with"]["machines"].as_array()?;
+        (!heard.is_empty()).then_some(said)
+    });
+    let left = notes(&said);
+    assert_eq!(left["state"], "not_here", "{said}");
+    let says = left["says"].as_str().unwrap();
+    assert!(says.contains(" had it "), "{says}");
+    assert!(left["fix"].is_string(), "{said}");
+}
+
 /// It takes about 13 minutes, so it only runs when asked for:
 ///
 /// `cargo test -p ouro-cli --test ouro-cli two_machines -- --ignored --nocapture`

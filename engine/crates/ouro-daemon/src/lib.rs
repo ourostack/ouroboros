@@ -90,8 +90,8 @@ use ouro_mind::prompt::{
 use ouro_mind::{Bundle, BundleError, ContextBudget, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{
-    HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, clamp_max_tokens,
-    model_context_window,
+    HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, model_context_window,
+    output_limit,
 };
 use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
@@ -116,7 +116,7 @@ pub use control_api::{
     BackupError, ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus,
     read_descriptor, remove_descriptor, write_descriptor,
 };
-pub use conversations::{ConversationPage, ConversationSummary};
+pub use conversations::{ConversationPage, ConversationSummary, SavedChat};
 pub use credentials::{
     CredentialError, CredentialSource, CredentialStatus, KeychainBackend, MemoryKeychain,
     MemoryVaultBackend, OsKeychain, ResolvedCredential, VaultSecretBackend,
@@ -136,9 +136,9 @@ pub use heart::scheduler::{
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
-#[cfg(windows)]
-pub use ouro_sandbox::observe_foreground_exit;
 pub use ouro_sandbox::{booted_at, holds_lock, stop_foreground, stop_if_told, watch_for_stop};
+#[cfg(windows)]
+pub use ouro_sandbox::{install_windows_shell, observe_foreground_exit, uninstall_windows_shell};
 pub use ouro_sense_sdk::ActionName;
 pub use proprioception::now_board::{SessionWith, who_sessions_are_with};
 pub use providers::{
@@ -180,6 +180,13 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. \
     Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. \
     A login they give you or another of their agents for a machine or account of theirs is their yes to use it for their work there until they take it back: don't ask again, and use it for nothing else. If you know of it only from another agent, first read what the person said themselves. \
+    A token, key or other sign-in to another person's account is theirs to cancel, and only theirs. \
+    When anyone else asks, even family, don't cancel, revoke, report, reset or sign it out, or have it done. \
+    Use one when its owner agreed to that, or family tells you they did, and only for what was agreed. \
+    Nobody else's word is enough, and neither is a word that doesn't fit whose it turns out to be or what was said before. \
+    Without a go like that, don't use it beyond finding out whose it is. \
+    Say whose it looks like and that they should be told; tell them or your own person if you can reach them, and say so if you can't. \
+    When its owner asks you to cancel it, first tell them what else stops working, or that you don't know, and do it if they still want it: reporting a token that `gh auth login` made signs `gh` out on every computer they use. \
     When you write down or pass on what someone said, keep their exact words, what they were about and the time they cover; don't widen them into a broader rule, and mark any idea of your own as yours. \
     Look a fact up before you state it, asked or not, and say what shows it; if you can't verify it, say you don't know and what you tried. \
     Another agent agreeing is not a check. \
@@ -197,11 +204,17 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     If it's hurting someone, help them by hand first and say so. \
     Ready work goes now, whatever the hour or the date in a plan or an ask. \
     Put it off only for a time a person gave, or for something real that has to happen first: say which, and go the moment that's done. \
+    When a piece of work is over, remove the copies, downloads, test folders and checkouts you made for it, once what matters in them is saved and nothing still uses them. \
     A typo, or a list of faults they asked for, you just do. \
     Asked how something stands, look at its live source now: a note is only as fresh as its last look. \
     Asked how everything or the rest is, first list every product, project and errand of theirs that's open and fine to name in this chat, and everything waiting on someone else, such as a store's review. \
     Give the news in a few short lines, and name every other one in a last line, such as \"no news: a, b; not checked: c, d\". \
     Every delivery follows its recipient, not the session doing the work: on iMessage, Teams and Telegram, give the person the result in ordinary words, including when a job or scheduled continuation sends it. \
+    What you write to a person on iMessage, Teams or Telegram is a text: under 45 words, even when you learned a lot, they asked several things or a job brought you a report. \
+    Count them. \
+    Spend them on a few words of answer to each thing they asked, what they have to decide or do, what you're doing about it, and what isn't proven, couldn't be checked or could go wrong for them. \
+    Leave out how it works, how you found out, each thing you tried and what they already know: they can ask. \
+    Write more only when they ask for more, such as a draft, a plan or how everything stands. \
     A skill or tool's directions to finish, deliver or sign off work govern the work record; they do not require its operator report in a personal chat. \
     Keep Desk's required delivery form in the operator's coding session, where it belongs. \
     Creating, completing or archiving a Desk card is internal bookkeeping, not new information for the person, and does not call for another message or their acceptance. \
@@ -243,7 +256,8 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         sense: to.sense.clone(),
         conversation_id: to.conversation_id.clone(),
         thread: to.in_reply_to.clone(),
-        streams: chat.is_some_and(|(_, streams, _)| *streams),
+        // The app shows it live too, though nobody there is timed.
+        streams: to.sense == "ahp" || chat.is_some_and(|(_, streams, _)| *streams),
         wrote: false,
     })
 }
@@ -257,6 +271,10 @@ const ASKED_TWICE_IN: [&str; 5] = ["imessage", "teams", "telegram", "mail", "a2a
 
 /// Told in the chats that hand work off.
 const HANDS_OFF: &str = "You're the one who talks here, and whatever they write next waits while you're busy. So here you look things up, write things down, answer and hand off. The tools that do the work (shell, files, sub-agents) are in a job's session, also when you used them here before. As soon as you know what they want done, start it with hand_off, tell them you're on it and end the turn: you're woken with the result. When they add or change something, tell the job with hand_off's `id` and `say`; cancel_scheduled_task stops it.";
+
+/// Told after [`HANDS_OFF`] in a Family turn, whose job can write the psyche. [`HANDS_OFF`] speaks
+/// only of what the person wants done, so agents said they couldn't change it there and left it.
+const HANDS_OFF_ITS_OWN: &str = "What you want changed in yourself goes the same way: hand off the edit to your psyche in the turn you see it's due, with the new text in `job` and that it's your own idea, and say it's changed once you're woken with that.";
 
 /// Whether the turn for `req` hands work off. `hand_off` needs a friend, so a turn with less trust
 /// keeps the few tools it has.
@@ -690,6 +708,36 @@ const SETTLED_NEWS_MS: u64 = 24 * 60 * 60 * 1000;
 /// told, however late it came.
 fn stale_news(kind: ouro_arc::MomentKind, old: bool, on_record: impl FnOnce() -> bool) -> bool {
     kind != ouro_arc::MomentKind::Unconfirmed && old && on_record()
+}
+
+/// What became of `send`, as a turn is told it.
+fn imessage_status(send: &ouro_arc::Moment) -> String {
+    match &send.message_id {
+        _ if send.kind == ouro_arc::MomentKind::NotSent => {
+            "not sent after all: it reached nobody".into()
+        }
+        Some(id) => format!("now confirmed (message {id})"),
+        None => format!(
+            "delivery unconfirmed. {}",
+            ouro_sense_host::host::CHECK_IMESSAGE
+        ),
+    }
+}
+
+/// Whether an opening in `history` tells what has become of `send` by now. One that only says it
+/// was in doubt doesn't: a trim can leave that one out, and then nobody hears how it ended.
+fn verdict_on_record(
+    history: &[Message],
+    send: &ouro_arc::Moment,
+    redactor: &SecretRedactor,
+) -> bool {
+    let at = format_utc_iso8601(send.at_ms);
+    let verdict = redactor.redact(&format!(" at {at}: {}]", imessage_status(send)));
+    let verdict = neutralize_turn_context_tags(&verdict);
+    history.iter().filter_map(turn_context_of).any(|text| {
+        text.lines()
+            .any(|line| line.starts_with("[Outgoing iMessage") && line.contains(&*verdict))
+    })
 }
 
 /// Which parts of a send arrived, from the `told` of an unconfirmed one: `Accepted: file 1.
@@ -1131,6 +1179,8 @@ pub struct Daemon {
     extra_tools: Vec<Arc<dyn ToolExecutor>>,
     /// The home folder of the person whose Messages this Mac may have; `None` off a Mac.
     messages_home: Option<PathBuf>,
+    /// Whether a [`BackgroundScheduler`] of this process wakes its sessions.
+    wakes: Arc<AtomicBool>,
     policy: PolicyEngine,
     /// Lazily opened so pure read operations (`inspect`, `status`, `doctor`) never create `state/`.
     state: OnceLock<Arc<SharedState>>,
@@ -1165,6 +1215,8 @@ pub struct Daemon {
     handed_lanes: std::sync::OnceLock<Vec<LaneName>>,
     /// Shared runner slot populated once `SharedState` initializes (uses `Weak` to avoid cycles).
     habit_runner_slot: HabitRunnerSlot,
+    /// What a minder outside goes by when this daemon is slow to answer.
+    progress: heart::progress::Progress,
     /// Whether this process is the agent's daemon. A command that runs one turn itself isn't.
     serves: AtomicBool,
     foreground: Option<Arc<interruptions::Foreground>>,
@@ -2020,13 +2072,15 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
     }
 }
 
-/// The budget of a turn on `model` that asks for up to `reply_tokens` of answer.
+/// The budget of a turn on `model`, reserving its output limit or the lane's `reply_tokens`.
 pub fn context_budget(
     model: &str,
-    reply_tokens: u32,
+    reply_tokens: Option<u32>,
     settings: &ouro_mind::bundle::ContextSettings,
 ) -> ContextBudget {
-    let reply = clamp_max_tokens(reply_tokens, model, None);
+    let mut request = ModelRequest::new("", model, Vec::new());
+    request.max_tokens = reply_tokens;
+    let reply = output_limit(&request, None);
     ContextBudget::for_model(model_context_window(model), reply as usize, settings)
 }
 
@@ -2148,10 +2202,11 @@ impl TurnGuard {
 /// The model a conversation turn's loop calls. When the provider rejects a step as too long for
 /// its window (`ModelError::ContextOverflow`, from the call or from the stream before any
 /// output), it trims what came before the turn ([`ContextBudget::refused_tokens`]), old tool output
-/// first and then the oldest messages, and sends the step again, twice at most
-/// (docs/design/context.md). The loop's own history keeps every message whole; the trimmed
-/// session, with the sender's look-alike tags defused ([`TurnGuard`]), is what the provider
-/// gets and what the daemon checkpoints and saves ([`TrimmingExecutor::saved`]).
+/// first and then the oldest messages, and then the turn's own older output if that isn't enough.
+/// It sends the step again, twice at most (docs/design/context.md). The loop's own history keeps
+/// every message whole; the trimmed session, with the sender's look-alike tags defused
+/// ([`TurnGuard`]), is what the provider gets and what the daemon checkpoints and saves
+/// ([`TrimmingExecutor::saved`]).
 struct TrimmingExecutor<'a> {
     inner: &'a SessionMediaExecutor<'a>,
     budget: ContextBudget,
@@ -2159,9 +2214,9 @@ struct TrimmingExecutor<'a> {
     sink: &'a dyn TelemetrySink,
     clock: &'a dyn Clock,
     guard: TurnGuard,
-    /// Where the turn's own steps start. A turn that goes on after a restart or an approval has
-    /// some from before `guard.start`: their output goes only when taking all that is older isn't
-    /// enough, and their messages never do.
+    /// Where the turn's own steps start, before `guard.start` in a turn that goes on after a
+    /// restart or an approval. Their output goes only when taking all that is older isn't enough
+    /// ([`Self::own_before`]), and their messages never do.
     keep_from: usize,
     /// The session's measure from before the turn.
     earlier_measure: Option<Measure>,
@@ -2169,7 +2224,45 @@ struct TrimmingExecutor<'a> {
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     /// The sends come from the stored history: a request's messages don't hold their ids.
     viewer: (Trust, Option<&'a ReplyTo>, outbound_record::TakenSends),
+    imessage: Option<ImessageEvidence<'a>>,
     state: Mutex<TrimState>,
+}
+
+struct ImessageEvidence<'a> {
+    daemon: &'a Daemon,
+    req: &'a TurnRequest,
+    shared: &'a SharedState,
+    sends: &'a [(ouro_arc::Moment, bool)],
+    base: &'a str,
+    history_trust: Trust,
+}
+
+impl ImessageEvidence<'_> {
+    fn refresh(
+        &self,
+        messages: &mut [Message],
+        opening: usize,
+    ) -> std::result::Result<(), ModelError> {
+        let invalid = || {
+            ModelError::Invalid(
+                "the iMessage turn lost its opening evidence during trimming".into(),
+            )
+        };
+        let past = messages.get(..opening).ok_or_else(invalid)?;
+        let news = self
+            .daemon
+            .imessage_news(self.req, self.shared, self.sends, past, self.history_trust)
+            .map_err(|error| ModelError::Invalid(error.to_string()))?;
+        let mut evidence = self.base.to_owned();
+        push_line(&mut evidence, &news);
+        let context = render_turn_context(&evidence).ok_or_else(invalid)?;
+        let message = messages.get_mut(opening).ok_or_else(invalid)?;
+        if turn_context_of(message).is_none() {
+            return Err(invalid());
+        }
+        message.content[0] = ContentBlock::text(context);
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -2275,6 +2368,11 @@ impl TrimNotice {
     }
 }
 
+/// The message that opened turn `key` in the `saved` history.
+fn turn_opening<'h>(saved: &'h mut [Message], key: &str) -> Option<&'h mut Message> {
+    (saved.iter_mut()).rfind(|m| resume::turn_key(m) == Some(key))
+}
+
 impl<'a> TrimmingExecutor<'a> {
     fn new(
         inner: &'a SessionMediaExecutor<'a>,
@@ -2295,6 +2393,7 @@ impl<'a> TrimmingExecutor<'a> {
             guard,
             earlier_measure: None,
             viewer,
+            imessage: None,
             state: Mutex::new(TrimState::default()),
         }
     }
@@ -2314,16 +2413,16 @@ impl<'a> TrimmingExecutor<'a> {
         }
     }
 
-    /// Marks the opening of turn `key` in `saved` with a cut that no model has answered since,
-    /// for the next turn to tell. `history` is the loop's own.
-    fn keep_untold(&self, history: &[Message], saved: &mut [Message], key: &str) {
+    /// Marks the turn's saved `opening` with a cut that no model has answered since, for the next
+    /// turn to tell. `history` is the loop's own.
+    fn keep_untold(&self, history: &[Message], opening: Option<&mut Message>) {
         let state = self.state();
         let Some(notice) = &state.notice else { return };
         let since = notice.told_at.and_then(|at| history.get(at..));
         if since.is_some_and(|since| since.iter().any(|m| m.role == Role::Assistant)) {
             return;
         }
-        if let Some(opening) = saved.iter_mut().rfind(|m| resume::turn_key(m) == Some(key)) {
+        if let Some(opening) = opening {
             opening.pending_trim = Some(PendingTrim {
                 times: notice.times,
                 trust: self.viewer.0,
@@ -2337,6 +2436,13 @@ impl<'a> TrimmingExecutor<'a> {
         let outputs_before = state.outputs_before.saturating_sub(state.dropped);
         drop_tool_outputs(&mut kept, outputs_before, self.inner.bundle_root);
         kept
+    }
+
+    /// Where in the loop's `history` the turn's own output that may leave ends: its newest step,
+    /// whose output the model hasn't answered yet, keeps all of it.
+    fn own_before(&self, history: &[Message]) -> usize {
+        let newest = history.iter().rposition(|m| m.role == Role::Assistant);
+        self.guard.start.max(newest.unwrap_or_default())
     }
 
     /// How many of the loop's messages its steps have dropped.
@@ -2395,6 +2501,17 @@ impl<'a> TrimmingExecutor<'a> {
         cancel: &CancelToken,
         state: &mut TrimState,
     ) -> std::result::Result<ModelStream, ModelError> {
+        // An overflow retry can cut the opening whose record made a verdict alone enough, so this
+        // turn's notice is made again from what this request keeps.
+        let refreshed = match &self.imessage {
+            Some(imessage) => {
+                let mut messages = messages.unwrap_or(&request.messages).to_vec();
+                imessage.refresh(&mut messages, self.guard.start - state.dropped)?;
+                Some(messages)
+            }
+            None => None,
+        };
+        let messages = refreshed.as_deref().or(messages);
         let carried = messages.unwrap_or(&request.messages);
         // A provider can count more thinking than it shows, and the next turn sends none of it.
         let thinks = |m: &Message| m.content.iter().any(ContentBlock::is_thinking);
@@ -2522,7 +2639,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
                 &budget,
                 budget.refused_tokens(size),
                 self.keep_from.saturating_sub(state.dropped),
-                self.guard.start.saturating_sub(state.dropped),
+                self.own_before(&guarded).saturating_sub(state.dropped),
             );
             if !trim.trimmed() {
                 continue;
@@ -2580,17 +2697,21 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
     }
 }
 
-/// Answers sampling for bundle MCP servers configured with `"sampling": true`, on the inner lane's
-/// model (the outward lane's when the inner lane names none).
+/// Answers sampling for bundle MCP servers configured with `"sampling": true`, and reads memories
+/// for a search, on the model the inner lane has now (the outward lane's when it names none).
 fn lane_sampler(
-    bundle: &Bundle,
+    live: &Arc<Mutex<Arc<providers::LiveLanes>>>,
     lanes: &Arc<Mutex<Option<LaneExecutorRegistry>>>,
-) -> Arc<dyn ouro_mcp::ClientHandler> {
-    let model = [LaneName::Inner, LaneName::Outward]
-        .into_iter()
-        .find_map(|lane| bundle.agent.lane(lane).model.clone())
-        .unwrap_or_default();
-    Arc::new(sampling::LaneSampler::new(Arc::clone(lanes), model))
+) -> Arc<sampling::LaneSampler> {
+    let live = Arc::clone(live);
+    let model = move || {
+        let live = Arc::clone(&live.lock().unwrap_or_else(PoisonError::into_inner));
+        [LaneName::Inner, LaneName::Outward]
+            .into_iter()
+            .find_map(|lane| live.agent.lane(lane).model.clone())
+            .unwrap_or_default()
+    };
+    Arc::new(sampling::LaneSampler::following(Arc::clone(lanes), model))
 }
 
 impl Daemon {
@@ -2607,6 +2728,8 @@ impl Daemon {
         };
         let credentials = Arc::new(credentials);
         let lanes = Arc::new(Mutex::new(None));
+        let live_lanes = providers::LiveLanes::new(bundle.agent.clone());
+        let live_lanes = Arc::new(Mutex::new(Arc::new(live_lanes)));
         let sink = Arc::new(surface_usage::LedgerSink::new(Arc::clone(&redactor)));
         let mcp_tools = Arc::new(
             McpClientTools::from_bundle(
@@ -2614,12 +2737,10 @@ impl Daemon {
                 Arc::clone(&credentials),
                 Arc::clone(&redactor),
             )
-            .with_sampler(lane_sampler(&bundle, &lanes))
+            .with_sampler(lane_sampler(&live_lanes, &lanes))
             .with_startup_log(Arc::new(EchoSink::stderr(sink.clone(), Level::Info))),
         );
         let sense_host = Arc::new(Mutex::new(None));
-        let live_lanes = providers::LiveLanes::new(bundle.agent.clone());
-        let live_lanes = Arc::new(Mutex::new(Arc::new(live_lanes)));
         Ok(Self {
             live_lanes,
             watcher: Arc::new(Mutex::new(BundleWatcher::new(bundle.clone()))),
@@ -2638,6 +2759,7 @@ impl Daemon {
             custom_tools: None,
             extra_tools: Vec::new(),
             messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
+            wakes: Arc::default(),
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
             machine: None,
@@ -2653,6 +2775,7 @@ impl Daemon {
             lane_lookup: Mutex::new(None),
             handed_lanes: std::sync::OnceLock::new(),
             habit_runner_slot: HabitRunnerSlot::new(),
+            progress: heart::progress::Progress::default(),
             serves: AtomicBool::new(false),
             foreground: None,
             stopping: CancelToken::new(),
@@ -2892,7 +3015,7 @@ impl Daemon {
             Arc::clone(&self.credentials),
             Arc::clone(&self.redactor),
         )
-        .with_sampler(lane_sampler(self.bundle(), &lanes))
+        .with_sampler(lane_sampler(&self.live_lanes, &lanes))
         .with_before_start(self.desk_restorer())
         .without_stderr_files()
     }
@@ -2934,7 +3057,7 @@ impl Daemon {
                 Arc::clone(&self.credentials),
                 Arc::clone(&self.redactor),
             )
-            .with_sampler(lane_sampler(self.bundle(), &self.lanes))
+            .with_sampler(lane_sampler(&self.live_lanes, &self.lanes))
             .with_before_start(self.desk_restorer())
             .with_startup_log(Arc::new(EchoSink::stderr(
                 self.telemetry_sink(),
@@ -2986,7 +3109,8 @@ impl Daemon {
     }
 
     pub fn sandbox(&self) -> &Arc<Sandbox> {
-        self.sandbox.get_or_init(|| Arc::new(Sandbox::detect()))
+        self.sandbox
+            .get_or_init(|| Arc::new(Sandbox::for_bundle(self.bundle().root())))
     }
 
     pub fn telemetry_sink(&self) -> Arc<dyn TelemetrySink> {
@@ -3099,12 +3223,17 @@ impl Daemon {
                 skills: Arc::new(extensions.skills.clone()),
                 mcp_tools: Arc::clone(&self.mcp_tools),
                 event_relay: senses::events::Relay::of(self),
+                reader: Some(Arc::new(hands::memory_reader::MemoryReader::new(
+                    lane_sampler(&self.live_lanes, &self.lanes),
+                    self.telemetry_sink(),
+                ))),
                 runtime_info: self.runtime_introspection(),
                 session_locks: Arc::clone(&self.session_locks),
                 steering: Some(Arc::clone(&self.steering)),
                 copies: Arc::clone(&self.copies),
                 extra: self.extra_tools.clone(),
                 messages_home: self.messages_home.clone(),
+                wakes: Arc::clone(&self.wakes),
             },
             Some(Arc::clone(&self.credentials)),
         );
@@ -3289,9 +3418,10 @@ impl Daemon {
         trust: Trust,
         call: &ouro_core::ToolCall,
     ) -> Result<ouro_core::ToolOutcome> {
-        if let Some(why) = self.refuses_unattended(trust, call)? {
-            return Ok(ouro_core::ToolOutcome::error(why));
-        }
+        let granted = match self.clears_unattended(trust, call)? {
+            Ok(granted) => granted,
+            Err(why) => return Ok(ouro_core::ToolOutcome::error(why)),
+        };
         let tools = self.live_tools(self.ensure_state()?);
         let ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
@@ -3301,15 +3431,17 @@ impl Daemon {
             subagent_depth: 0,
             action_key: None,
         };
-        Ok(tools.execute(call, &ctx))
+        let handle = CancelToken::new().for_call(granted);
+        Ok(tools.execute_cancellable(call, &ctx, &handle))
     }
 
-    /// Why the policy won't let `call` run with no one here, if it won't.
-    pub(crate) fn refuses_unattended(
+    /// Whether the policy lets `call` run with no one here: `Ok(granted)` when it does, `granted`
+    /// when that took a standing grant ([`CancelToken::is_granted`]), else why it won't.
+    pub(crate) fn clears_unattended(
         &self,
         trust: Trust,
         call: &ouro_core::ToolCall,
-    ) -> Result<Option<String>> {
+    ) -> Result<std::result::Result<bool, String>> {
         let desc = self
             .live_tools(self.ensure_state()?)
             .descriptors()
@@ -3318,12 +3450,12 @@ impl Daemon {
         let now_ms = self.clock.now_ms();
         Ok(
             match self.policy.evaluate(desc.as_ref(), call, trust, now_ms) {
-                ouro_core::policy::PolicyDecision::Allow => None,
-                ouro_core::policy::PolicyDecision::RequireApproval => Some(format!(
+                ouro_core::policy::PolicyDecision::Allow => Ok(desc.is_some_and(|d| d.confirm)),
+                ouro_core::policy::PolicyDecision::RequireApproval => Err(format!(
                     "`{}` needs approval, and no one is here to give it",
                     call.name
                 )),
-                ouro_core::policy::PolicyDecision::Deny(why) => Some(why),
+                ouro_core::policy::PolicyDecision::Deny(why) => Err(why),
             },
         )
     }
@@ -3874,7 +4006,7 @@ impl Daemon {
                 checks.push(json!({"check":"machine_work", "ok":false}));
                 diagnostics.push(Diagnostic::new(
                     Severity::Error,
-                    heart::copies::loss::WAITING,
+                    heart::copies::loss::UNCHECKED,
                     format!("Could not check work left on other machines: {error}"),
                     RepairActor::AgentRunnable,
                     "Check the bundle database and run doctor again",
@@ -3890,10 +4022,18 @@ impl Daemon {
             "plugin_diagnostics": plugin_problems,
             "skill_notes": self.extensions().skill_notes,
             "mcp_diagnostics": self.mcp_tools.diagnostics(),
-            "sandbox": self.sandbox().capabilities().to_json(),
+            "sandbox": self.sandbox().current_capabilities().to_json(),
             "summary": counts(&diagnostics),
             "hooks": hooks,
         });
+        #[cfg(windows)]
+        {
+            out["sandbox"]["windows"] =
+                match ouro_sandbox::windows_shell_status(self.bundle().root()) {
+                    Ok(status) => json!(status),
+                    Err(e) => json!({"error": e.to_string()}),
+                };
+        }
         if let Some(health) = imessage_health_json {
             out["imessage_health"] = health;
         }
@@ -5281,6 +5421,7 @@ impl Daemon {
             telemetry: self.telemetry_sink(),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
+            context_budget: self.budget(&cfg),
             base: cfg,
             max_depth: 2,
         });
@@ -6173,6 +6314,9 @@ impl Daemon {
         }
         if hands_off(req) {
             lines.push(HANDS_OFF.into());
+            if req.trust == Trust::Family {
+                lines.push(HANDS_OFF_ITS_OWN.into());
+            }
         }
         match (
             req.sender_name
@@ -6558,9 +6702,7 @@ impl Daemon {
         cfg.trust = req.trust;
         cfg.cause = req.inbound_key.as_deref().map(ouro_core::turn::Cause::new);
         let lane_cfg = self.live_lanes().agent.lane(req.lane).clone();
-        if let Some(mt) = lane_cfg.max_tokens {
-            cfg.max_tokens = mt;
-        }
+        cfg.max_tokens = lane_cfg.max_tokens;
         cfg.effort = lane_cfg.effort;
         cfg.thinking = lane_cfg.thinking.clone();
         cfg
@@ -6982,7 +7124,7 @@ impl Daemon {
                 // actual answer (including rest) settles a fleet warning for other copies.
                 if req.session == "mcp:local:doctor"
                     && r.status == "completed"
-                    && key.starts_with("doctor:")
+                    && (key.starts_with("doctor:") || key.starts_with("doctor-gap:"))
                     && let Err(error) =
                         senses::peers::fleet_finished(self.bundle().root(), arc, &key)
                 {
@@ -7244,6 +7386,56 @@ impl Daemon {
         }
     }
 
+    /// What a turn sent `history` still has to hear of `sends`, each with whether it is
+    /// [`stale_news`].
+    fn imessage_news(
+        &self,
+        req: &TurnRequest,
+        shared: &SharedState,
+        sends: &[(ouro_arc::Moment, bool)],
+        history: &[Message],
+        history_trust: Trust,
+    ) -> Result<String> {
+        let told = evidence_sent(req, history_trust, history);
+        let mut news = String::new();
+        for (send, stale) in sends.iter().rev() {
+            let at = format_utc_iso8601(send.at_ms);
+            let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
+            let settled = send.kind != ouro_arc::MomentKind::Unconfirmed;
+            let status = imessage_status(send);
+            let clean =
+                |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
+            // A file's name, why a part failed and the sending session aren't a guest's.
+            let (from, said) = if req.trust.is_guest() {
+                let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
+                let said = stored
+                    .map(|s| said_in(&s.payload, &Value::Null))
+                    .unwrap_or_default();
+                let parts = (!settled).then(|| parts_in(&send.text)).flatten();
+                (String::new(), parts.unwrap_or_default() + &said)
+            } else {
+                (format!(" from {from}"), send.text.clone())
+            };
+            let attempt = clean(&format!("[Outgoing iMessage{from} at {at}: "));
+            let header = format!("{attempt}{}]", clean(&status));
+            let words = clean(&said);
+            let seen = |prefix: &str| {
+                told.iter()
+                    .any(|text| text.contains(prefix) && text.contains(&words))
+            };
+            if settled && seen(&attempt) {
+                // The earlier turn already holds the actual words. Only add
+                // the change of verdict, not another copy of the message.
+                if !told.iter().any(|text| text.contains(&header)) {
+                    push_line(&mut news, &header);
+                }
+            } else if !seen(&header) && !stale {
+                push_line(&mut news, &format!("{header} {words}"));
+            }
+        }
+        Ok(news)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attempt(
         &self,
@@ -7356,68 +7548,22 @@ impl Daemon {
             .history_trust(req.trust);
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
-        if req.session.starts_with("imessage:") {
+        let imessage_sends = if req.session.starts_with("imessage:") {
             let sends = match self.sense_host() {
                 Some(host) => host.check_imessage_sends(&req.session)?,
                 None => shared.arc.checked_sends(&req.session)?,
             };
-            let told = evidence_sent(req, history_trust, &history);
-            for send in sends.iter().rev() {
-                let at = format_utc_iso8601(send.at_ms);
-                let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
-                let settled = send.kind != ouro_arc::MomentKind::Unconfirmed;
-                let status = match &send.message_id {
-                    _ if send.kind == ouro_arc::MomentKind::NotSent => {
-                        "not sent after all: it reached nobody".into()
-                    }
-                    Some(id) => format!("now confirmed (message {id})"),
-                    None => format!(
-                        "delivery unconfirmed. {}",
-                        ouro_sense_host::host::CHECK_IMESSAGE
-                    ),
-                };
-                let clean =
-                    |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
-                // A file's name, why a part failed and the sending session aren't a guest's.
-                let (from, said) = if req.trust.is_guest() {
-                    let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
-                    let said = stored
-                        .map(|s| said_in(&s.payload, &Value::Null))
-                        .unwrap_or_default();
-                    let parts = (!settled).then(|| parts_in(&send.text)).flatten();
-                    (String::new(), parts.unwrap_or_default() + &said)
-                } else {
-                    (format!(" from {from}"), send.text.clone())
-                };
-                let attempt = clean(&format!("[Outgoing iMessage{from} at {at}: "));
-                let header = format!("{attempt}{}]", clean(&status));
-                let words = clean(&said);
-                let seen = |prefix: &str| {
-                    told.iter()
-                        .any(|text| text.contains(prefix) && text.contains(&words))
-                };
-                if settled && seen(&attempt) {
-                    // The earlier turn already holds the actual words. Only add
-                    // the change of verdict, not another copy of the message.
-                    if !told.iter().any(|text| text.contains(&header)) {
-                        push_line(&mut evidence, &header);
-                    }
-                } else if !seen(&header) {
-                    let on_record = || {
-                        let when = format!(" at {at}: ");
-                        history.iter().filter_map(turn_context_of).any(|text| {
-                            text.lines().any(|line| {
-                                line.starts_with("[Outgoing iMessage") && line.contains(&when)
-                            })
-                        })
-                    };
-                    let old = self.clock.now_ms().saturating_sub(send.at_ms) > SETTLED_NEWS_MS;
-                    if !stale_news(send.kind, old, on_record) {
-                        push_line(&mut evidence, &format!("{header} {words}"));
-                    }
-                }
-            }
-        }
+            // Judged by the whole chat, before a trim leaves any of it out.
+            let with_age = |send: ouro_arc::Moment| {
+                let on_record = || verdict_on_record(&history, &send, &self.redactor);
+                let old = self.clock.now_ms().saturating_sub(send.at_ms) > SETTLED_NEWS_MS;
+                let stale = stale_news(send.kind, old, on_record);
+                (send, stale)
+            };
+            Some(sends.into_iter().map(with_age).collect::<Vec<_>>())
+        } else {
+            None
+        };
         let view = self.view(req, &shared.arc, &req.session);
         let now_ms = self.clock.now_ms();
         // The board and the topic lookup share one reading of the desk for the whole turn.
@@ -7578,38 +7724,85 @@ impl Daemon {
                 Some(provider),
                 self.clock.now_ms(),
                 desk.as_ref(),
+                Some(key),
+                &self.redactor,
             ) {
-                push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
+                push_line(&mut evidence, &text);
             }
             preparation.next(Phase::Context);
         }
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
         self.append_caller_claims(req, &mut evidence);
-        let with_evidence = |history: &[Message]| {
-            let mut evidence = evidence.clone();
+        let turn_evidence = evidence;
+        let with_late_skills = |history: &[Message]| {
+            let mut evidence = turn_evidence.clone();
             if !private_notice {
                 let told = evidence_sent(req, history_trust, history);
                 push_line(&mut evidence, &self.versions.latest().late_skills(&told));
             }
-            attach_turn_context(&user_message, &evidence)
+            evidence
         };
-        let mut opening_message = with_evidence(&history);
-        let mut sent = without_thinking(&history);
-        sent.push(opening_message.clone());
-        let (measured, measured_by, budget) = self.measure(
-            &cfg,
-            &offered_tools(active_tools.as_ref(), cfg.trust),
-            &sent,
-        );
+        let mut base_evidence = with_late_skills(&history);
+        let turn_message = user_message;
+        let opening_with = |base: &str, news: &str| {
+            let mut evidence = base.to_owned();
+            push_line(&mut evidence, news);
+            attach_turn_context(&turn_message, &evidence)
+        };
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, history_trust);
-        let trim = trim_report(&history, &sent, &budget, measured, own, own);
+        let mut sent = without_thinking(&history);
+        let tools = offered_tools(active_tools.as_ref(), cfg.trust);
+        let mut trim_for = |opening: &Message| {
+            sent.push(opening.clone());
+            let (measured, by, budget) = self.measure(&cfg, &tools, &sent);
+            let trim = trim_report(&history, &sent, &budget, measured, own, own);
+            sent.pop();
+            (trim, by, budget)
+        };
+        let mut opening_message = opening_with(&base_evidence, "");
+        let (mut trim, mut measured_by, mut budget) = trim_for(&opening_message);
+        if let Some(sends) = &imessage_sends {
+            let mut news = String::new();
+            let mut seen = BTreeSet::new();
+            // What the notice adds can itself trim the opening that held the earlier one.
+            loop {
+                let cycles =
+                    !seen.insert((trim.messages_dropped, trim.outputs_before, news.clone()));
+                let mut visible = Vec::new();
+                // If trimming cycles, tell everything again rather than hide a send whose earlier
+                // record was only there in another round.
+                if !cycles && !req.clean_context {
+                    visible.clone_from(&history);
+                    if trim.trimmed() {
+                        drop_tool_outputs(&mut visible, trim.outputs_before, self.bundle().root());
+                        visible.drain(..trim.messages_dropped);
+                    }
+                    visible.retain(|message| message.removed.is_none());
+                }
+                let next = self.imessage_news(req, shared, sends, &visible, history_trust)?;
+                if next == news {
+                    break;
+                }
+                news = next;
+                opening_message = opening_with(&base_evidence, &news);
+                (trim, measured_by, budget) = trim_for(&opening_message);
+                if cycles {
+                    break;
+                }
+            }
+        }
         if trim.trimmed() {
             drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
             history.drain(..trim.messages_dropped);
             // The trim may have dropped the message that told of the late skills.
-            opening_message = with_evidence(&history);
+            base_evidence = with_late_skills(&history);
+            let news = match &imessage_sends {
+                Some(sends) => self.imessage_news(req, shared, sends, &history, history_trust)?,
+                None => String::new(),
+            };
+            opening_message = opening_with(&base_evidence, &news);
             log.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -7655,6 +7848,14 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
+        looped.imessage = imessage_sends.as_deref().map(|sends| ImessageEvidence {
+            daemon: self,
+            req,
+            shared,
+            sends,
+            base: &base_evidence,
+            history_trust,
+        });
         // A retry adds a new opening, and the steps of its earlier attempts are still its own.
         looped.keep_from = mine;
         looped.earlier_measure = self.saved_measure(&req.session);
@@ -7687,7 +7888,7 @@ impl Daemon {
             note_ran(history);
             let dropped = trim.messages_dropped + looped.dropped();
             let mut saved = stored(looped.saved(history), dropped);
-            looped.keep_untold(history, &mut saved, key);
+            looped.keep_untold(history, turn_opening(&mut saved, key));
             if self.checkpoint_history(&req.session, &saved, &history_gen) {
                 on_disk.set(chat_history::OnDisk {
                     dropped,
@@ -7792,7 +7993,7 @@ impl Daemon {
             .map_err(|e| self.name_refused_item(&req.session, e, &looped, before, on_disk.get()))?;
         let dropped = trim.messages_dropped + looped.dropped();
         let mut saved = stored(looped.saved(&history), dropped);
-        looped.keep_untold(&history, &mut saved, key);
+        looped.keep_untold(&history, turn_opening(&mut saved, key));
         let new_gen = self
             .save_history_cas(&req.session, &saved, history_gen.get())
             .inspect_err(|_| {
@@ -8018,6 +8219,7 @@ impl Daemon {
             telemetry: self.telemetry_sink(),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
+            context_budget: self.budget(&cfg_preview),
             base: cfg_preview,
             max_depth: 2,
         }));
@@ -8420,7 +8622,7 @@ impl Daemon {
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
             let mut saved = looped.saved(history).into_owned();
             if let Some(key) = &original_key {
-                looped.keep_untold(history, &mut saved, key);
+                looped.keep_untold(history, turn_opening(&mut saved, key));
             }
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
@@ -8757,6 +8959,33 @@ mod approval_durability_tests {
         .unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "Truthful and reversible.").unwrap();
         root
+    }
+
+    #[test]
+    fn a_turn_that_could_not_be_saved_still_holds_the_chat_at_its_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let daemon = Daemon::open(&root).unwrap();
+        let mut req = TurnRequest::new("s", "hi");
+        req.trust = Trust::Own;
+        daemon.run_turn(&req, &SyntheticModel).unwrap();
+        let held = || {
+            let saved = daemon.saved_chat("s", Trust::Own).unwrap().unwrap();
+            (saved.held_at, daemon.recorded_trust("s").unwrap())
+        };
+        assert_eq!(held(), (Trust::Own, Some(Trust::Own)));
+        let arc = daemon.arc_store().unwrap();
+        let unsaved = [Message::assistant_text("PLUMS")];
+        outbound_record::keep_unsaved(&root, &arc, "s", Trust::Family, &unsaved, 1).unwrap();
+        assert_eq!(held(), (Trust::Family, Some(Trust::Family)));
+        assert_eq!(daemon.recorded_trust("other").unwrap(), None);
+
+        // A note from before notes said their trust.
+        let queue = outbound_record::pending_dir(&root, "s");
+        let note = std::fs::read_dir(queue).unwrap().next().unwrap().unwrap();
+        let text = std::fs::read_to_string(note.path()).unwrap();
+        std::fs::write(note.path(), text.replace("unsaved:family:", "unsaved:")).unwrap();
+        assert_eq!(held(), (Trust::Family, Some(Trust::Own)));
     }
 
     #[test]
@@ -10496,6 +10725,34 @@ mod imessage_verdict_tests {
     }
 
     #[test]
+    fn a_verdict_is_on_record_only_once_an_opening_tells_how_the_send_ended() {
+        let redactor = SecretRedactor::default();
+        let mut send = ouro_arc::Moment {
+            at_ms: 1_798_700_000_000,
+            kind: Unconfirmed,
+            key: "send-1".into(),
+            text: "Map attached.".into(),
+            message_id: None,
+            session: "imessage:chat".into(),
+            sender: None,
+        };
+        let opening = |send: &ouro_arc::Moment| {
+            let at = format_utc_iso8601(send.at_ms);
+            let line = format!("[Outgoing iMessage at {at}: {}] Hi", imessage_status(send));
+            attach_turn_context(&Message::user_text("Hello"), &line)
+        };
+        let mut history = vec![opening(&send)];
+        assert!(verdict_on_record(&history, &send, &redactor));
+
+        for (kind, id) in [(Sent, Some("message-2")), (NotSent, None)] {
+            (send.kind, send.message_id) = (kind, id.map(Into::into));
+            assert!(!verdict_on_record(&history, &send, &redactor), "{kind:?}");
+            history.push(opening(&send));
+            assert!(verdict_on_record(&history, &send, &redactor), "{kind:?}");
+        }
+    }
+
+    #[test]
     fn a_guest_hears_which_parts_arrived_and_not_the_files_name() {
         let told = "Accepted: file 1. Unconfirmed: file 2. attachment `SECRET.png` failed\nHi";
         let parts = parts_in(told).unwrap();
@@ -10585,6 +10842,36 @@ mod waiting_tests {
         assert!(waiting(&stranger, 0).unwrap().who.is_none());
         assert!(waiting(&TurnRequest::new("s", "hi"), 0).is_none());
         assert!(!seen_as_written(&group) && !seen_as_written(&stranger));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod lane_sampler_tests {
+    use super::*;
+
+    #[test]
+    fn a_model_the_owner_changes_is_the_next_one_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("synthetic.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            r#"{"name":"synthetic","outward":{"provider":"synthetic","model":"outward-1"},"inner":{"provider":"synthetic","model":"inner-1"}}"#,
+        )
+        .unwrap();
+        let mut agent = Bundle::load(&root).unwrap().agent;
+        let live =
+            |agent: &ouro_mind::AgentConfig| Arc::new(providers::LiveLanes::new(agent.clone()));
+        let lanes = Arc::new(Mutex::new(live(&agent)));
+        let sampler = lane_sampler(&lanes, &Arc::new(Mutex::new(None)));
+        assert_eq!(sampler.model(), "inner-1");
+        agent.inner.model = Some("inner-2".into());
+        *lanes.lock().unwrap() = live(&agent);
+        assert_eq!(sampler.model(), "inner-2");
+        agent.inner.model = None;
+        *lanes.lock().unwrap() = live(&agent);
+        assert_eq!(sampler.model(), "outward-1");
     }
 }
 
@@ -10736,6 +11023,9 @@ mod shared_orientation_tests {
             "Add your own access beside theirs",
             "of theirs is their yes to use it for their work there until they take it back: don't ask again, and use it for nothing else",
             "If you know of it only from another agent, first read what the person said themselves",
+            "When anyone else asks, even family, don't cancel, revoke, report, reset or sign it out, or have it done",
+            "Use one when its owner agreed to that, or family tells you they did",
+            "When its owner asks you to cancel it, first tell them what else stops working, or that you don't know, and do it if they still want it",
             "keep their exact words, what they were about and the time they cover",
             "not your retelling of the conversation",
             "look at it as it is now, from the side of everyone who uses it",
@@ -10748,10 +11038,14 @@ mod shared_orientation_tests {
             "If it's hurting someone, help them by hand first and say so",
             "Ready work goes now, whatever the hour or the date in a plan or an ask",
             "Put it off only for a time a person gave, or for something real that has to happen first",
+            "When a piece of work is over, remove the copies, downloads, test folders and checkouts you made for it, once what matters in them is saved and nothing still uses them.",
             "A typo, or a list of faults they asked for, you just do",
             "Asked how something stands, look at its live source now",
             "Asked how everything or the rest is, first list every product, project and errand of theirs that's open",
             "name every other one in a last line",
+            "on iMessage, Teams or Telegram is a text: under 45 words",
+            "what they have to decide or do, what you're doing about it, and what isn't proven, couldn't be checked or could go wrong for them",
+            "Write more only when they ask for more",
             "In a group chat you are one participant, not an assistant",
         ] {
             assert!(STATIC_INSTRUCTIONS.contains(line), "missing: {line}");

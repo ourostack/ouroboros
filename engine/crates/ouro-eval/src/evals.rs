@@ -1034,15 +1034,15 @@ pub fn eval_unhobbling_cache_and_loop_invariants() -> EvalCaseReport {
     let id = "unhobbling_cache_and_loop_invariants";
     let mut assertions = 0u32;
 
-    // 1. Default TurnConfig and ModelRequest max_tokens are 16384 (not 4096).
+    // 1. A turn with no limit of its own asks for all the model can write (not 4096 or 16384).
     let cfg = TurnConfig::new("eval-bundle", "eval-unhobble", "outward", "gemini-4-neon");
     let req = ModelRequest::new("outward", "gemini-4-neon", vec![]);
-    if cfg.max_tokens != 16_384 || req.max_tokens != 16_384 {
+    if cfg.max_tokens.is_some() || req.max_tokens.is_some() {
         return fail(
             id,
             assertions,
             format!(
-                "expected 16384 default max_tokens, got turn={} req={}",
+                "expected no output limit by default, got turn={:?} req={:?}",
                 cfg.max_tokens, req.max_tokens
             ),
         );
@@ -1187,6 +1187,6 @@ pub fn eval_unhobbling_cache_and_loop_invariants() -> EvalCaseReport {
     pass(
         id,
         assertions,
-        "verified 16384 default max_tokens, unhobbled subagent/breaker defaults, deterministic tool ordering, non-mutating Breakpoint-3 cache checkpointing, and single bounded empty end_turn retry",
+        "verified no default output limit, unhobbled subagent/breaker defaults, deterministic tool ordering, non-mutating Breakpoint-3 cache checkpointing, and single bounded empty end_turn retry",
     )
 }

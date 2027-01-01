@@ -32,7 +32,7 @@ All prompt constants and tool descriptors across `engine/crates/` were scanned:
 
 | Check / Metric | Before | After |
 |---|---|---|
-| Default `TurnConfig` / `ModelRequest` `max_tokens` | `4,096` | `16,384` (clamped safely to catalog limit per model) |
+| Default `TurnConfig` / `ModelRequest` `max_tokens` | `4,096` | `16,384` (clamped safely to catalog limit per model); since [#5268](https://github.com/ourostack/ouroboros/issues/5268), the model's own limit |
 | Default context window (`gemini-4-neon` / unknown model) | `128,000` / `128,000` | `1,048,576` / `200,000` |
 | Sub-agent defaults (`max_steps` / `max_tokens` / `timeout_ms`) | `8` / `20,000` / `60,000` (`120,000` in tool) | none unless the parent sets one |
 | `LoopBreaker` defaults (`max_steps` / `repeat_limit` / `poll_limit`) | `40` / `4` / `3` | no step limit; a note from the third same call, and an end after 50 repeats in a row that got the same result |

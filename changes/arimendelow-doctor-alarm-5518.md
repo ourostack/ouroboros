@@ -1,0 +1,1 @@
+When a machine can't reach any of an agent's models at more than one provider, `ouro doctor --probe` now says so once and lists the models, instead of going red for each. If memory pressure is critical as well, the line mentions it as something to look at.

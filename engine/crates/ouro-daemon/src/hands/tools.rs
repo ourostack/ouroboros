@@ -9,6 +9,8 @@
 //! in-process sub-agent spawning (`DaemonSubagentSpawner`), whose children every turn of the
 //! bundle shares through one registry (`child_registry`).
 
+#[path = "child_calls.rs"]
+mod child_calls;
 #[path = "child_registry.rs"]
 pub(crate) mod child_registry;
 #[path = "family_request.rs"]
@@ -36,13 +38,14 @@ use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
 use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
+use child_calls::ChildCalls;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
-    ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES,
-    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark,
-    Moment, MomentKind, QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, Span, TABLES_IN_WORDS,
-    TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc, inspect_db_stats,
-    query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
+    ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES, KIND_OBLIGATIONS,
+    KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind,
+    QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, SideEffectWithPayloadOutcome, Span,
+    TABLES_IN_WORDS, TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc,
+    inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -51,10 +54,10 @@ use ouro_core::subagent::{NarrowedTools, stopped_short};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
 use ouro_core::{
-    AS_SAID, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor, OsRng,
-    Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentState,
-    SubagentStatus, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage,
-    deed, random_hex,
+    AS_SAID, AS_SEEN, Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError,
+    ModelExecutor, OsRng, Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner,
+    SubagentSpec, SubagentState, SubagentStatus, ToolCall, ToolContext, ToolDescriptor,
+    ToolExecutor, ToolOutcome, Trust, Usage, deed, random_hex,
 };
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -63,7 +66,7 @@ use ouro_hands::{
     JobManager, PatchTools, Place, SearchHit, SearchKeyProvider, ShellTools, VisionTools,
     WebSearchTools, WebTools,
 };
-use ouro_mind::{DeskKind, DeskRecord};
+use ouro_mind::{ContextBudget, DeskKind, DeskRecord};
 use ouro_providers::{
     BuildContext, CopilotProvider, ProviderSettings, TransportConfig, UreqTransport,
 };
@@ -74,13 +77,13 @@ use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
 use ouro_sense_sdk::protocol::HealthReport;
-use ouro_sense_sdk::{ActionName, ActionStatus, code};
+use ouro_sense_sdk::{ActionName, ActionResult, ActionStatus, code};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SUBAGENT_ARC_KIND: &str = "subagents";
 const MAX_SEARCH_MATCHES: usize = 50;
@@ -130,6 +133,9 @@ pub struct DaemonTools {
     /// By session and message, the copy it was told had already gone: its next call sends, unless
     /// another copy went since.
     told_sent: Mutex<HashMap<(String, String), String>>,
+    /// By phone call, the question of the voice's that an answer is for, or `None` when it has asked
+    /// none since the last answer. A call from before a restart isn't here.
+    phone_questions: Mutex<HashMap<String, Option<String>>>,
 }
 
 /// The sense that knows where people who share their location are.
@@ -151,6 +157,13 @@ const VOICE_SENSE: &str = "voice";
 /// How long `voice_call` waits to hear whether the call was answered: the sense's own wait
 /// (the ring and a margin) and the trip to it.
 const VOICE_CALL_WAIT: Duration = Duration::from_secs(55);
+/// How long a call the voice holds is followed while the sense says nothing: past the 45 seconds
+/// each look takes, and long enough for a sense that lost its connection to be back. Chosen by the
+/// agent on issue 5606 on 2026-12-31; a guess.
+const VOICE_LOST: Duration = Duration::from_secs(90);
+
+/// How often a wait on a phone call looks whether its turn was stopped.
+const PHONE_LOOK: Duration = Duration::from_millis(250);
 
 /// A refusal that is the harness falling short, not a slip in the call, so noticing a gap and
 /// starting its fix are the same moment.
@@ -283,6 +296,7 @@ impl DaemonTools {
             steering: None,
             copies: Arc::default(),
             told_sent: Mutex::default(),
+            phone_questions: Mutex::default(),
         }
     }
 
@@ -1333,6 +1347,32 @@ impl DaemonTools {
             }
         }
         let host = self.connected_host(sense)?;
+        // What a handed-off job has for a person's chat goes in that chat, for its turn to say.
+        // One an older version sent or handed over goes on as it began.
+        let unsent = || -> ouro_arc::Result<bool> {
+            Ok(host.store().get_side_effect(&idempotency_key)?.is_none()
+                && !host.was_handed(sense, &idempotency_key)?)
+        };
+        if attachments.is_empty()
+            && sense != receipts::PEERS
+            && crate::heart::hand_off::of_job(host.store(), &ctx.session_id)
+            && unsent().map_err(|e| e.to_string())?
+            && let Some(mut asked) = crate::heart::hand_off::asked_in(
+                host.store(),
+                &ctx.session_id,
+                sense,
+                conversation_id,
+            )
+            .or_else(|| host.person_in(sense, conversation_id))
+        {
+            if let Some(id) = to.in_reply_to {
+                asked.transport_meta["reply_to"] = json!({"message_id": id});
+            }
+            let (from, trust) = (&ctx.session_id, ctx.trust);
+            host.put_in_chat(sense, &asked, from, trust, &idempotency_key, text)?;
+            let note = "it goes in that chat, and what's said there is decided there";
+            return Ok(handed_over(sense, conversation_id, note));
+        }
         if sense == IMESSAGE_SENSE && made_here && ctx.subagent_depth == 0 && !ctx.approved {
             bind_imessage_call(
                 host.store(),
@@ -1528,6 +1568,21 @@ impl DaemonTools {
                 ctx.trust
             ));
         }
+        let filled = |field: &str| {
+            input[field]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(on) = filled("call_id") {
+            let answer = filled("answer").map(|text| {
+                // The same call to this tool, made again, gives the same answer.
+                let id = action_id(ctx, call_id);
+                let once = self.call_key("voice_call", &ctx.session_id, id, text);
+                json!({"text": text, "once": once})
+            });
+            return self.on_the_phone(Phoned::Call(on.into()), answer, cancel);
+        }
         let to = required_str(input, "to")?.trim();
         let purpose = input["purpose"].as_str().map(str::trim).unwrap_or("");
         let content = phoned_by(input);
@@ -1580,25 +1635,51 @@ impl DaemonTools {
             supports_idempotency: false,
             can_reconcile: false,
         };
-        let began = store.begin_side_effect(&attempt, self.clock.now_ms());
-        if let AttemptOutcome::Existing(earlier) = began.map_err(|e| e.to_string())? {
-            let mut receipt = earlier.receipt.ok_or(
-                "this call was tried before and nothing says how it ended; the phone may have rung",
-            )?;
+        // The voice holds the call by itself only for somebody who stays with it, and another
+        // machine's turn can't.
+        let follows = made_here && host.offers(VOICE_SENSE, ActionName::VoiceFollow);
+        // Who was called and why, for the turn that hears them ring back.
+        let call = json!({"to": to, "purpose": purpose});
+        let began =
+            store.begin_side_effect_with_payload(&attempt, &call, None, self.clock.now_ms());
+        let earlier = match began.map_err(|e| e.to_string())? {
+            SideEffectWithPayloadOutcome::Started { .. } => None,
+            SideEffectWithPayloadOutcome::Existing { record, .. } => Some(record),
+            SideEffectWithPayloadOutcome::PayloadConflict { .. } => {
+                return Err(
+                    "the record of this call doesn't match it, so nobody was called".into(),
+                );
+            }
+        };
+        if let Some(earlier) = earlier {
+            let Some(mut receipt) = earlier.receipt else {
+                let unsure = "this call was tried before and nothing says how it ended; the phone may have rung";
+                if !follows {
+                    return Err(unsure.into());
+                }
+                // The voice may still be on it, or have its words. It is never dialed again.
+                return self
+                    .on_the_phone(Phoned::Key(key), None, cancel)
+                    .map_err(|why| format!("{unsure}. Asked about it, the voice says: {why}"));
+            };
             receipt["replayed"] = json!(true);
             return Ok(receipt.to_string());
         }
+        let mut args = json!({"to": to, "purpose": purpose, "opening": opening, "key": key});
+        if follows {
+            args["follow"] = json!(true);
+        }
         let request = host
-            .request_action(
-                VOICE_SENSE,
-                ActionName::VoicePlaceCall,
-                json!({"to": to, "purpose": purpose, "opening": opening, "key": key}),
-            )
+            .request_action(VOICE_SENSE, ActionName::VoicePlaceCall, args)
             .map_err(|e| {
                 let _ = store.clear_side_effect(&key, self.clock.now_ms());
                 e.to_string()
             })?;
-        let result = host.wait_action_result(&request, VOICE_CALL_WAIT);
+        // On a lost connection the voice still has the call, which can be asked for by its key.
+        let result = match follows {
+            true => wait_while_connected(&host, &request, || false),
+            false => host.wait_action_result(&request, VOICE_CALL_WAIT),
+        };
         let now = self.clock.now_ms();
         let rang = match &result {
             Some(r) if r.status == ActionStatus::Ok => true,
@@ -1612,18 +1693,24 @@ impl DaemonTools {
         } else {
             store.clear_side_effect(&key, now)
         };
+        if result.is_none() && follows {
+            return self
+                .on_the_phone(Phoned::Key(key), None, cancel)
+                .map_err(|why| format!("{why}. The phone may have rung, so don't call again."));
+        }
         let result = result
             .ok_or("the voice sense didn't say within a minute whether the call went through; it may still be ringing, so don't call again: if they pick up, the call starts its own session")?;
         match (result.status, result.result) {
             (ActionStatus::Ok, Some(mut call)) => {
                 let outcome = call["outcome"].as_str().unwrap_or("").to_string();
                 let id = call["call_id"].as_str().unwrap_or("").to_string();
-                call["note"] = json!(match outcome.as_str() {
-                    "answered" => format!("they (or their voicemail) picked up; the call is its own session (`voice_pstn:{id}`), which starts once they've answered your opening, or kept quiet for a few seconds after it"),
-                    "ringing" => "still ringing when the wait ran out, so don't call again: if they pick up, the call starts its own session".into(),
-                    "hung-up" => "they picked up but hung up before anything was said".into(),
-                    _ => "they didn't pick up; nothing was said".into(),
-                });
+                if call["talks"] == true {
+                    let mut questions = lock_questions(&self.phone_questions);
+                    questions.insert(id.clone(), None);
+                    drop(questions);
+                    return self.on_the_phone(Phoned::Call(id), None, cancel);
+                }
+                call["note"] = json!(became_of(&outcome, &id));
                 let _ = store.record_receipt(&key, &call, now);
                 Ok(call.to_string())
             }
@@ -1635,6 +1722,136 @@ impl DaemonTools {
                     false => why,
                 })
                 .unwrap_or_else(|| "the voice sense refused the call without a reason".into())),
+        }
+    }
+
+    /// Stays with a call the voice holds by itself, until it asks something or is over. `answer` is
+    /// for the question it asked last, or a note if it asked none.
+    fn on_the_phone(
+        &self,
+        mut call: Phoned,
+        mut answer: Option<Value>,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let _open = cancel.alive_while(Alive::WaitingFor("a phone call"));
+        let host = self.connected_host(VOICE_SENSE)?;
+        let questions = || lock_questions(&self.phone_questions);
+        if let (Phoned::Call(id), Some(answer)) = (&call, &mut answer) {
+            match questions().get(id) {
+                Some(Some(question)) => answer["id"] = json!(question),
+                Some(None) => answer["note"] = json!(true),
+                // From before a restart: the voice knows what it is waiting for.
+                None => {}
+            }
+        }
+        let mut heard = Instant::now();
+        loop {
+            if cancel.is_cancelled() {
+                let why = "stopped; the call goes on without you, and the voice ends it";
+                return Err(call.named(why));
+            }
+            let mut args = match &call {
+                Phoned::Call(id) => {
+                    // Whoever writes meanwhile isn't kept waiting for the call to end. An answer
+                    // goes first.
+                    if answer.is_none() && cancel.has_steering() {
+                        return Ok(json!({
+                            "call_id": id,
+                            "outcome": "on",
+                            "note": "a message came for you, so read it. The call goes on by itself: stay with it again with `voice_call` {call_id}, or nobody answers what they ask",
+                        })
+                        .to_string());
+                    }
+                    json!({"call_id": id})
+                }
+                Phoned::Key(key) => json!({"key": key}),
+            };
+            cancel.beat();
+            if let Some(answer) = &answer {
+                args["answer"] = answer.clone();
+            }
+            let asked = host.request_action(VOICE_SENSE, ActionName::VoiceFollow, args);
+            let done = asked.ok().and_then(|request| {
+                wait_while_connected(&host, &request, || {
+                    // Until the call has a name, there would be nothing to come back to.
+                    let named = matches!(call, Phoned::Call(_));
+                    cancel.is_cancelled() || (named && answer.is_none() && cancel.has_steering())
+                })
+            });
+            let Some(done) = done else {
+                if heard.elapsed() > VOICE_LOST {
+                    let why = "the voice sense has stopped answering, so nothing says how the call is going; it may still be on, so don't call again";
+                    return Err(call.named(why));
+                }
+                std::thread::sleep(PHONE_LOOK);
+                continue;
+            };
+            heard = Instant::now();
+            let news = match (done.result, done.error) {
+                (Some(news), None) => news,
+                (_, why) => {
+                    let why = why.map(|e| e.message);
+                    let why = why.unwrap_or_else(|| "the voice sense gave no reason".into());
+                    return Err(call.named(&why));
+                }
+            };
+            if let Some(id) = news["call_id"].as_str() {
+                call = Phoned::Call(id.into());
+            }
+            let Phoned::Call(id) = &call else {
+                return Err("the voice sense didn't say which call it is".into());
+            };
+            if answer.take().is_some() {
+                questions().insert(id.clone(), None);
+            }
+            match news["news"].as_str() {
+                Some("unanswered") => {
+                    questions().remove(id);
+                    let outcome = news["outcome"].as_str().unwrap_or_default();
+                    let call = json!({
+                        "call_id": id,
+                        "to": news["to"],
+                        "from": news["from"],
+                        "outcome": outcome,
+                        "note": became_of(outcome, id),
+                    });
+                    if let Some(key) = news["key"].as_str() {
+                        let _ = host.store().record_receipt(key, &call, self.clock.now_ms());
+                    }
+                    return Ok(call.to_string());
+                }
+                Some("asks") => {
+                    let question = news["question"]["id"].as_str().map(str::to_string);
+                    questions().insert(id.clone(), question);
+                    return Ok(json!({
+                        "call_id": id,
+                        "outcome": "asks",
+                        "question": news["question"]["text"],
+                        "said": news["said"],
+                        "note": "they're on the line, waiting: answer with `voice_call` {call_id, answer}, and the voice tells them. If you can't, say so in `answer`",
+                    })
+                    .to_string());
+                }
+                Some("over") => {
+                    questions().remove(id);
+                    let mut over = json!({
+                        "call_id": id,
+                        "outcome": "over",
+                        "said": news["said"],
+                        "seconds": news["seconds"],
+                        "ended_by": news["ended_by"],
+                    });
+                    if let Some(unheard) = news["unheard"].as_str().filter(|what| !what.is_empty())
+                    {
+                        over["note"] = json!(format!("they may not have heard {unheard}"));
+                    }
+                    if let Some(key) = news["key"].as_str() {
+                        let _ = host.store().record_receipt(key, &over, self.clock.now_ms());
+                    }
+                    return Ok(over.to_string());
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1971,6 +2188,8 @@ impl DaemonTools {
                 friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
             {
                 result["issue"] = issue;
+            } else if let Some(issue) = friction_issue::pending(&self.bundle_root, &result) {
+                result["issue"] = issue;
             }
             return Ok(self.friction_receipt(result));
         }
@@ -2011,16 +2230,21 @@ impl DaemonTools {
                 if self.redactor.redact(title) != title || self.redactor.redact(body) != body {
                     friction_issue::local("Remove secrets from public_title and public_body.")
                 } else {
-                    let product = friction_issue::product(component, &self.builtins);
-                    friction_issue::file(&self.bundle_root, &result, &desk, product, title, body)
+                    let text = friction_issue::Text {
+                        product: friction_issue::product(component, &self.builtins),
+                        title,
+                        body,
+                    };
+                    let now_ms = || self.clock.now_ms();
+                    friction_issue::file(&self.bundle_root, &result, &desk, &now_ms, Some(text))
                 }
             }
             (Some(_), Some(_)) => friction_issue::local(
                 "Use a top-level Family-only session on the machine offering this problem.",
             ),
-            _ => {
+            _ => friction_issue::pending(&self.bundle_root, &result).unwrap_or_else(|| {
                 friction_issue::local("To file publicly, supply both public_title and public_body.")
-            }
+            }),
         };
         if issue["url"].is_string() {
             result.as_object_mut().map(|r| r.remove("linked_issue"));
@@ -2289,11 +2513,12 @@ impl ToolExecutor for DaemonTools {
                         "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file. Before you say something they asked for is ready, read what they asked where they said it and open the finished thing as they will. Where the two differ, fix it, or say so plainly here."},
                         "attachments": {
                             "type": "array",
-                            "description": "Any file by absolute path (Family trust), up to 25 MiB each. A2A takes up to 10 files totaling 512 KiB with the caption. Older peers get just the text; check `attachment_error`.",
+                            "description": "Any file by absolute path (Family trust), up to 25 MiB each. Teams takes only pictures. A2A takes up to 10 files totaling 512 KiB with the caption. Older peers get just the text; check `attachment_error`.",
                             "items": {
                                 "type": "object",
-                                "required": ["path"],
+                                "required": [AS_SEEN, "path"],
                                 "properties": {
+                                    AS_SEEN: {"type": "string", "description": "Before this call, open the file as they will. Write what stands out in it as different from the rest of it, from the other files or from what `text` says, and the question they'd ask on seeing that, in their words. Answer the question in `text`, even if only to say you don't know yet, or put the file right first. If nothing stands out, write \"none\" and leave `text` as it was. If you can't open the file, write what you checked instead."},
                                     "path": {"type": "string", "description": "Absolute path of the file, for example a photo you received or an image you saved in the workspace."},
                                     "name": {"type": "string", "description": "Optional file name the recipient sees; the file's own name by default."},
                                     "mime": {"type": "string", "description": "Optional type, used only when the file's bytes don't show it."}
@@ -2307,14 +2532,15 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "voice_call",
-                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. They hear `opening` as soon as they've said hello. The call is then its own session (named in the receipt), whose first turn has what was said and why you called. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
+                "Phone someone in your own voice, from your own number. They hear `opening` once they've said hello. If your voice can hold the call, it does, from `purpose`, and `outcome` is `asks` (a `question`: they're waiting, so answer at once with `call_id` and `answer`), `over` (all both sides said) or `on` (a message came for you; `call_id` alone goes back to the call). Otherwise it says whether they picked up (voicemail counts), and the call is its own session, named in the receipt. A number still ringing isn't rung twice. Another of your machines may phone (`via`), in up to 4 minutes. Family only.",
                 json!({
                     "type": "object",
-                    "required": ["to", "opening"],
                     "properties": {
-                        "to": {"type": "string", "description": "The number to call, in E.164 form, for example `+15551234567`."},
+                        "to": {"type": "string", "description": "To call someone (with `opening`): the number, in E.164 form, for example `+15551234567`."},
                         "opening": {"type": "string", "description": "Your first words, exactly as they'll hear them: who you are and what you'd like, in one or two short sentences. Whoever picks up hangs up on silence, so it's said for you, with no turn first."},
-                        "purpose": {"type": "string", "description": "Why you're calling, in a sentence. You're reminded of it when they pick up."}
+                        "purpose": {"type": "string", "description": "Why you're calling: what to find out or settle, every fact they may ask for, and what may be agreed to without asking you. Your voice knows nothing else about it."},
+                        "call_id": {"type": "string", "description": "Instead of `to`: the call to answer a question on, or to stay with."},
+                        "answer": {"type": "string", "description": "With `call_id`: what you'd have the voice tell them, in a sentence. It answers the question it asked you. If it asked none, it still hears this at once and acts on it, for example `Wrong number: apologise and hang up`."}
                     }
                 }),
             )
@@ -2647,6 +2873,58 @@ pub(crate) fn phones(host: &Host) -> bool {
     host.offers(VOICE_SENSE, ActionName::VoicePlaceCall)
 }
 
+/// A phone call the voice holds by itself: its id or, until the voice has told it, the key it was
+/// asked for under.
+enum Phoned {
+    Call(String),
+    Key(String),
+}
+
+impl Phoned {
+    /// `why`, with which call it is about.
+    fn named(&self, why: &str) -> String {
+        match self {
+            Self::Call(id) => format!("{why} (`call_id` {id})"),
+            Self::Key(_) => why.into(),
+        }
+    }
+}
+
+fn lock_questions(
+    of: &Mutex<HashMap<String, Option<String>>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, Option<String>>> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a call the voice doesn't hold came to, for the agent that made it.
+fn became_of(outcome: &str, id: &str) -> String {
+    match outcome {
+        "answered" => format!("they (or their voicemail) picked up; the call is its own session (`voice_pstn:{id}`), which starts once they've answered your opening, or kept quiet for a few seconds after it"),
+        "ringing" => "still ringing when the wait ran out, so don't call again: if they pick up, the call starts its own session".into(),
+        "hung-up" => "they picked up but hung up before anything was said".into(),
+        _ => "they didn't pick up; nothing was said".into(),
+    }
+}
+
+/// The voice's result for `request`, for as long as the connection that brings it is there and
+/// nobody says `enough`.
+fn wait_while_connected(
+    host: &Host,
+    request: &str,
+    enough: impl Fn() -> bool,
+) -> Option<ActionResult> {
+    let began = Instant::now();
+    loop {
+        // Asked first: a result that came before the connection went is still there.
+        let last = !host.may_answer(request) || enough() || began.elapsed() > VOICE_CALL_WAIT;
+        let look = if last { Duration::ZERO } else { PHONE_LOOK };
+        match host.wait_action_result(request, look) {
+            None if !last => {}
+            done => return done,
+        }
+    }
+}
+
 /// What the `voice_call` with `input` does, as its key and its journal digest it.
 pub(crate) fn phoned_by(input: &Value) -> String {
     let word = |name: &str| input[name].as_str().unwrap_or_default().trim();
@@ -2934,7 +3212,7 @@ fn outbound_files(value: &Value) -> Result<Vec<OutboundFile>, String> {
         Value::Array(items) => items,
         _ => {
             return Err(
-                "`attachments` must be a list of files, like [{\"path\": \"/full/path/photo.jpg\"}]"
+                "`attachments` must be a list of files, like [{\"as_seen\": \"One face is cut off: why?\", \"path\": \"/full/path/photo.jpg\"}]"
                     .into(),
             );
         }
@@ -2985,6 +3263,8 @@ pub struct BaseToolsSpec<'a> {
     pub skills: Arc<SkillRegistry>,
     pub mcp_tools: Arc<McpClientTools>,
     pub event_relay: Option<crate::senses::events::Relay>,
+    /// The agent's own model, which reads what a memory search finds and picks what matters.
+    pub reader: Option<Arc<crate::hands::memory_reader::MemoryReader>>,
     pub runtime_info: RuntimeIntrospection,
     /// The daemon's per-session turn locks, so `send_message` records sends without racing turns.
     pub session_locks: SessionLocks,
@@ -2994,6 +3274,8 @@ pub struct BaseToolsSpec<'a> {
     pub copies: CopiesSlot,
     /// Whose Messages `read_chat` reads here; `None` leaves the tool out.
     pub messages_home: Option<PathBuf>,
+    /// Whether this process runs the scheduler, so a session can be woken from here.
+    pub wakes: Arc<std::sync::atomic::AtomicBool>,
     pub extra: Vec<Arc<dyn ToolExecutor>>,
 }
 
@@ -3168,9 +3450,11 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.clock),
         Arc::clone(&spec.redactor),
     )
-    .with_sessions(spec.steering, Arc::clone(&spec.copies));
+    .with_sessions(spec.steering, Arc::clone(&spec.copies))
+    .with_reader(spec.reader);
     let skill_tools = SkillTools::new(spec.skills);
     let cards = cards_of(Arc::clone(&spec.store), spec.bundle_root.to_path_buf());
+    let store = Arc::clone(&spec.store);
     let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
     let fs = FsTools::new(place.clone());
     let patch = PatchTools::new(place.clone());
@@ -3224,10 +3508,12 @@ pub fn build_base_tools_with_credentials(
     if let Some(home) = spec.messages_home {
         members.push(Arc::new(MessagesTools {
             home,
+            store,
             copies: spec.copies,
             kvm: crate::senses::peers::this_kvm,
             clock: spec.clock,
             ear: Arc::new(voice_note_transcriber(&spec.bundle_root.join("state"))),
+            wakes: spec.wakes,
         }));
     }
     members.extend(spec.extra);
@@ -3253,6 +3539,7 @@ pub struct DaemonSubagentRuntime {
     pub telemetry: Arc<dyn TelemetrySink>,
     pub store: Arc<ArcStore>,
     pub bundle_root: PathBuf,
+    pub context_budget: ContextBudget,
     pub base: TurnConfig,
     pub max_depth: u32,
 }
@@ -3323,6 +3610,7 @@ fn run_child(
     spec: &SubagentSpec,
     cfg: TurnConfig,
     cancel: &CancelToken,
+    save_calls: &dyn Fn(&Value),
 ) -> SubagentResult {
     let approvals = MemoryApprovalStore::default();
     let child_tools = NarrowedTools::new(Arc::clone(&rt.tools), spec.allowed_tools.clone());
@@ -3331,6 +3619,23 @@ fn run_child(
         &rt.bundle_root,
         rt.telemetry.as_ref(),
         rt.clock.as_ref(),
+    );
+    let model = crate::TrimmingExecutor::new(
+        &model,
+        rt.context_budget.clone(),
+        &cfg.session_id,
+        rt.telemetry.as_ref(),
+        rt.clock.as_ref(),
+        crate::TurnGuard {
+            start: spec.context_slice.len(),
+            attempts: Vec::new(),
+            evidence_first: false,
+        },
+        (
+            cfg.trust,
+            None,
+            crate::outbound_record::TakenSends::of(&spec.context_slice),
+        ),
     );
     let deps = TurnDeps {
         model: &model,
@@ -3346,12 +3651,19 @@ fn run_child(
     };
     let mut history: Vec<Message> = spec.context_slice.clone();
     let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
+    let mut calls = ChildCalls::new(&child_tools.descriptors(), &rt.redactor);
+    let mut note = |history: &[Message]| {
+        if let Some(calls) = calls.note(history) {
+            save_calls(&calls);
+        }
+    };
     let result = run_turn_observed(
         &deps,
         &cfg,
         &mut history,
         Message::user_text(spec.task.clone()),
         TurnObserver {
+            on_step_complete: Some(&mut note),
             news: Some(&mut |history| Ok(own_jobs.news(history))),
             ..TurnObserver::default()
         },
@@ -3469,7 +3781,21 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         let started = std::thread::Builder::new()
             .name(format!("ouro-{id}"))
             .spawn(move || {
-                let ran = ouro_core::panics::catch(|| run_child(&rt, &spec, cfg, &cancel));
+                let save_calls = |calls: &Value| {
+                    if !children.note_calls(&child_id, calls) {
+                        rt.telemetry.emit(
+                            TelemetryEvent::new(
+                                "subagents",
+                                "subagent_calls_not_saved",
+                                Level::Warn,
+                                rt.clock.now_ms(),
+                            )
+                            .attr("subagent_id", child_id.as_str()),
+                        );
+                    }
+                };
+                let ran =
+                    ouro_core::panics::catch(|| run_child(&rt, &spec, cfg, &cancel, &save_calls));
                 let result = ran.unwrap_or_else(|said| {
                     let why = format!("the sub-agent hit a bug and stopped: {said}");
                     ended(SubagentStatus::Interrupted, why)

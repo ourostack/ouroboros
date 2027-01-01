@@ -41,6 +41,10 @@ pub mod method {
     pub const ANSWERED: &str = "sense.answered";
 }
 
+/// What a sense with no live test says to `sense.probe`. One that has a test but can't run it yet
+/// says something else.
+pub const NO_PROBE: &str = "no round trip to try";
+
 /// JSON-RPC error codes used by the protocol.
 pub mod code {
     pub const PARSE_ERROR: i64 = -32700;
@@ -347,9 +351,16 @@ pub struct HealthReport {
     /// The addresses people reach its account at. Empty from a sense that can't tell.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<String>,
+    /// How many live conversations a restart would end for good, such as phone calls.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub live: usize,
     /// The git commit the sense binary was built from; empty from a sense built before this.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub commit: String,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Replay protection carried by every host-to-plugin frame.
@@ -573,6 +584,9 @@ pub enum ActionName {
     VoiceEndCall,
     #[serde(rename = "voice_place_call")]
     VoicePlaceCall,
+    /// Waits for news of a call the voice holds by itself: a question for the agent, or its end.
+    #[serde(rename = "voice_follow")]
+    VoiceFollow,
     #[serde(rename = "response.cancel")]
     ResponseCancel,
     #[serde(rename = "channel.react")]
@@ -600,6 +614,7 @@ impl ActionName {
             ActionName::VoiceSendDtmf => "voice_send_dtmf",
             ActionName::VoiceEndCall => "voice_end_call",
             ActionName::VoicePlaceCall => "voice_place_call",
+            ActionName::VoiceFollow => "voice_follow",
             ActionName::ResponseCancel => "response.cancel",
             ActionName::ChannelReact => "channel.react",
             ActionName::ChannelEdit => "channel.edit",
@@ -747,6 +762,10 @@ pub struct ActionAuthorize {
 pub struct BargeIn {
     pub transport: String,
     pub call_id: String,
+    /// The idempotency key of the message whose turn the person stopped, when they stopped one by
+    /// name. That turn is over even if it waits to be tried again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

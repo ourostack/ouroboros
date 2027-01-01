@@ -1,0 +1,2 @@
+- A Teams message with a file is no longer lost when the agent restarts or stays away for more than a few minutes. Messages without one are kept too while the agent's daemon is away.
+- After a restart, an agent hears what its cut-off sub-agent had already sent or changed, so it can check before starting the same work again.

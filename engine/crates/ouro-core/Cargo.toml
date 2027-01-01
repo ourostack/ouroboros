@@ -24,6 +24,12 @@ rusqlite.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Windows' character sets, as safe code: only ouro-sandbox may use `unsafe`.
+codepage-strings = "1.0.2"
+# `event`: waiting on a socket without `unsafe`.
+rustix = { workspace = true, features = ["event"] }
+
 [lints]
 workspace = true
 

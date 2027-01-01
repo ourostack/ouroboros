@@ -6,7 +6,8 @@ use super::{
     spoken_text,
 };
 use ouro_arc::{ArcError, ArcStore, bundle_db_path};
-use ouro_core::{Message, Role};
+use ouro_core::policy::ApprovalStage;
+use ouro_core::{Message, Role, Trust};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
@@ -30,6 +31,17 @@ pub struct ConversationPage {
     pub store_error: Option<ArcError>,
 }
 
+/// A saved chat, for whoever opens it again.
+pub struct SavedChat {
+    /// The highest trust it was held at.
+    pub held_at: Trust,
+    /// What was said in it, oldest first and redacted; empty for a viewer below `held_at`.
+    pub said: Vec<(Role, String)>,
+    /// The approvals nobody answered, expired ones too: checkpoint id and digest. A call that was
+    /// approved keeps that answer, so it isn't one of them.
+    pub waiting: Vec<(String, String)>,
+}
+
 struct SavedHistory {
     id: String,
     updated_at_ms: u64,
@@ -51,6 +63,57 @@ fn authoritative(store: Option<&ArcStore>, id: &str) -> Result<bool> {
 }
 
 impl Daemon {
+    /// The chat saved as `session`, for a viewer of trust `viewer`; `None` when nothing was saved.
+    pub fn saved_chat(&self, session: &str, viewer: Trust) -> Result<Option<SavedChat>> {
+        let history = self.inspect_conversation(session)?;
+        if history.is_empty() {
+            return Ok(None);
+        }
+        // A waiting note counts as it will once it's in the history.
+        let notes = self.waiting_trusts(session)?.into_iter();
+        let held_at = notes
+            .map(|trust| trust.unwrap_or(Trust::Family))
+            .fold(crate::recent_exchange::highest_trust(&history), Trust::max);
+        let mut said = Vec::new();
+        if viewer >= held_at {
+            said = crate::recent_exchange::as_said(viewer, &history);
+            for (_, text) in &mut said {
+                *text = self.redactor.redact(text);
+            }
+        }
+        let mut waiting = Vec::new();
+        if let Some(store) = self.report_store()? {
+            for approval in store.list_approvals(None)? {
+                if approval.session_id == session && approval.stage == ApprovalStage::Pending {
+                    waiting.push((approval.id, approval.digest));
+                }
+            }
+        }
+        Ok(Some(SavedChat {
+            held_at,
+            said,
+            waiting,
+        }))
+    }
+
+    /// The highest trust on record for what the next turn in `session` would read: its saved
+    /// turns, and the notes of turns that could not be saved.
+    pub fn recorded_trust(&self, session: &str) -> Result<Option<Trust>> {
+        let history = self.inspect_conversation(session)?;
+        let saved = crate::recent_exchange::recorded_trust(&history);
+        let notes = self.waiting_trusts(session)?.into_iter();
+        Ok(notes.fold(saved, Option::max))
+    }
+
+    fn waiting_trusts(&self, session: &str) -> Result<Vec<Option<Trust>>> {
+        crate::outbound_record::waiting_trusts(self.bundle().root(), session).map_err(|detail| {
+            DaemonError::History {
+                path: self.history_path(session),
+                detail,
+            }
+        })
+    }
+
     /// The store for a report, which never sets it up or writes to it; `None` when there is none.
     pub(crate) fn report_store(&self) -> ouro_arc::Result<Option<ArcStore>> {
         match self.state.get() {

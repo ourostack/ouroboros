@@ -4,8 +4,9 @@
 use ouro_arc::{ArcStore, SideEffectAttempt, SideEffectRecord, SideEffectStatus};
 use ouro_core::exec::{CancelToken, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
-use ouro_core::{ContentBlock as Block, Message, ModelEvent, StopReason};
+use ouro_core::{ContentBlock as Block, Message, ModelError, ModelEvent, StopReason};
 use ouro_daemon::{ControlConfig, ControlServer, Daemon, TurnRequest as RequestTurn};
+use ouro_mind::prompt::turn_context_of;
 use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
@@ -153,7 +154,8 @@ fn connect_with_timeout(
         root.join("state/senses/imessage-staging"),
     );
     cfg.outbound.max_chars = 20;
-    cfg.catch_up_every = WAIT;
+    // Its query names no chat, which `Chat` refuses, so keep it out of even the slowest test.
+    cfg.catch_up_every = Duration::from_secs(60 * 60);
     // Use the sense's normal verdict budget for loopback HTTP, below the host's send timeout.
     cfg.request_timeout = timeout.unwrap_or(cfg.outbound.verdict_wait);
     let sense =
@@ -205,9 +207,18 @@ fn send_message_explains_an_ambiguous_reply_before_uploading_the_file() {
     let mut turn = RequestTurn::new("trip", "Reply with the plan.");
     turn.trust = Trust::Family;
     turn.inbound_key = Some("trip:reply".into());
+    // Each heartbeat may read the account's own addresses, which sends nothing.
+    let next = |until: Instant| loop {
+        let wait = until.saturating_duration_since(Instant::now());
+        let request = server.recv_timeout(wait).unwrap()?;
+        if !request.url().starts_with("/api/v1/icloud/account?") {
+            break Some(request);
+        }
+        request.respond(Response::from_string("{}")).unwrap();
+    };
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            let mut request = server.recv_timeout(WAIT).unwrap().unwrap();
+            let mut request = next(Instant::now() + WAIT).unwrap();
             assert!(request.url().starts_with("/api/v1/message/query?"));
             let ask: Value = serde_json::from_reader(request.as_reader()).unwrap();
             assert_eq!(ask["chatGuid"], CHAT);
@@ -245,9 +256,10 @@ fn send_message_explains_an_ambiguous_reply_before_uploading_the_file() {
         assert!(refusal.contains(expected), "{refusal}");
     }
     assert!(!refusal.contains("unconfirmed"), "{refusal}");
+    let extra = next(Instant::now());
     assert!(
-        server.try_recv().unwrap().is_none(),
-        "the service saw another request"
+        extra.is_none(),
+        "the service saw another request: {extra:?}"
     );
     sense.stop();
     host.shutdown();
@@ -912,14 +924,63 @@ fn next_turn_as(daemon: &Daemon, id: &str, trust: Trust) -> Vec<Message> {
     model.requests()[0].messages.clone()
 }
 
+fn refused_turn(daemon: &Daemon, id: &str) -> Vec<Message> {
+    let model = ScriptedModel::new(Box::new(|_, step| {
+        if step == 0 {
+            Ok(vec![
+                ModelEvent::Block(Block::tool_use(
+                    "peek",
+                    "peek_session",
+                    json!({"session": format!("imessage:{CHAT}")}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        } else {
+            Err(ModelError::Refused("withheld refused reply".into()))
+        }
+    }));
+    let mut turn = RequestTurn::new(&format!("imessage:{CHAT}"), "Check the update.");
+    turn.trust = Trust::Family;
+    turn.transport = Some("imessage".into());
+    turn.inbound_key = Some(id.into());
+    assert_eq!(daemon.run_turn(&turn, &model).unwrap().status, "refused");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|b| matches!(b, Block::ToolResult { tool_use_id, .. } if tool_use_id == "peek")),
+        "the refused turn must have called a tool"
+    );
+    requests[0].messages.clone()
+}
+
 fn live_send(
     view: Option<History>,
     stop_at: usize,
     check: impl FnOnce(&Daemon, &Mutex<History>, bool, &str, Value),
 ) {
+    live_send_with_context(view, stop_at, None, check);
+}
+
+fn live_send_with_context(
+    view: Option<History>,
+    stop_at: usize,
+    max_tokens: Option<usize>,
+    check: impl FnOnce(&Daemon, &Mutex<History>, bool, &str, Value),
+) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("testagent.ouro");
     setup(&root);
+    if let Some(max_tokens) = max_tokens {
+        let path = root.join("agent.json");
+        let mut agent: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        agent["context"]["maxTokens"] = json!(max_tokens);
+        std::fs::write(path, agent.to_string()).unwrap();
+    }
     let file = root.join("map.txt");
     let bytes = "x".repeat(148 * 1024);
     std::fs::write(&file, &bytes).unwrap();
@@ -1080,6 +1141,238 @@ fn each_trust_is_told_once_what_became_of_an_unconfirmed_imessage() {
                 assert!(told.contains("now confirmed (message message-2)"), "{told}");
                 assert!(!told.contains("Map attached."), "{told}");
             }
+        },
+    );
+}
+
+#[test]
+fn an_unconfirmed_imessage_is_told_again_after_a_tool_turn_is_refused() {
+    live_send(Some(History::MissingLast), 2, |daemon, _, error, _, _| {
+        assert!(error);
+        let refused = refused_turn(daemon, "refused-unconfirmed");
+        let original = turn_context_of(refused.last().unwrap()).unwrap();
+        assert!(original.contains("Map attached.") && original.contains("delivery unconfirmed"));
+
+        let next = ouro_core::message::sendable_messages(&next_turn_as(
+            daemon,
+            "after-refusal",
+            Trust::Family,
+        ));
+        let evidence = turn_context_of(next.last().unwrap()).unwrap();
+        assert_eq!(evidence.matches("Map attached.").count(), 1, "{evidence}");
+        assert_eq!(
+            evidence.matches("delivery unconfirmed").count(),
+            1,
+            "{evidence}"
+        );
+        assert!(
+            next.iter()
+                .all(|message| !message.text().contains("Check the update.")
+                    && message.tool_uses().iter().all(|(id, _, _)| *id != "peek")
+                    && message.content.iter().all(|block| !matches!(
+                        block, Block::ToolResult { tool_use_id, .. } if tool_use_id == "peek"
+                    ))),
+            "{next:?}"
+        );
+        assert_eq!(
+            next.iter()
+                .filter_map(turn_context_of)
+                .map(|context| context.matches("Map attached.").count())
+                .sum::<usize>(),
+            1
+        );
+    });
+}
+
+#[test]
+fn a_confirmation_after_refusal_keeps_the_words_with_the_latest_verdict() {
+    live_send(
+        Some(History::MissingLast),
+        2,
+        |daemon, view, error, _, _| {
+            assert!(error);
+            refused_turn(daemon, "refused-before-confirmation");
+            *view.lock().unwrap() = History::Actual;
+
+            let next = ouro_core::message::sendable_messages(&next_turn_as(
+                daemon,
+                "confirmed-after-refusal",
+                Trust::Family,
+            ));
+            let evidence = turn_context_of(next.last().unwrap()).unwrap();
+            assert_eq!(evidence.matches("Map attached.").count(), 1, "{evidence}");
+            assert_eq!(
+                evidence
+                    .matches("now confirmed (message message-2)")
+                    .count(),
+                1,
+                "{evidence}"
+            );
+            assert!(!evidence.contains("delivery unconfirmed"), "{evidence}");
+            assert!(
+                next.iter()
+                    .all(|message| !message.text().contains("Check the update.")
+                        && message.tool_uses().iter().all(|(id, _, _)| *id != "peek")
+                        && message.content.iter().all(|block| !matches!(
+                            block, Block::ToolResult { tool_use_id, .. } if tool_use_id == "peek"
+                        ))),
+                "{next:?}"
+            );
+            assert_eq!(
+                next.iter()
+                    .filter_map(turn_context_of)
+                    .map(|context| context.matches("Map attached.").count())
+                    .sum::<usize>(),
+                1
+            );
+        },
+    );
+}
+
+#[test]
+fn a_trimmed_opening_does_not_count_as_the_next_turn_hearing_the_imessage() {
+    live_send_with_context(
+        Some(History::MissingLast),
+        2,
+        Some(12_000),
+        |daemon, _, error, _, _| {
+            assert!(error);
+            let first = next_turn_as(daemon, "before-trim", Trust::Family);
+            assert!(
+                turn_context_of(first.last().unwrap())
+                    .unwrap()
+                    .contains("Map attached.")
+            );
+            let skill = daemon.bundle().root().join("skills").join("maps");
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                "---\nname: maps\ndescription: Reads route maps.\n---\nRead the map.\n",
+            )
+            .unwrap();
+            let before_trim = next_turn_as(daemon, "late-skill-before-trim", Trust::Family);
+            assert!(
+                turn_context_of(before_trim.last().unwrap())
+                    .unwrap()
+                    .contains("- maps: Reads route maps.")
+            );
+
+            let session = format!("imessage:{CHAT}");
+            let arc = daemon.arc_store().unwrap();
+            let stored = arc
+                .session_history_blob_with_generation(&session)
+                .unwrap()
+                .unwrap();
+            let mut history: Vec<Message> = serde_json::from_str(&stored.body).unwrap();
+            for index in 0..8 {
+                history.push(Message::user_text(format!("Routine update {index}.")));
+                history.push(Message::assistant_text("Routine progress. ".repeat(900)));
+            }
+            let history = serde_json::to_string(&history).unwrap();
+            assert!(
+                arc.put_session_history_blob_cas(&session, &history, stored.generation)
+                    .unwrap()
+                    .is_some()
+            );
+
+            let model = ScriptedModel::new(Box::new(|_, _| {
+                Ok(vec![
+                    ModelEvent::TextDelta("Noted.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            }));
+            let mut turn = RequestTurn::new(&session, "And what about the map?");
+            turn.trust = Trust::Family;
+            turn.transport = Some("imessage".into());
+            turn.inbound_key = Some("after-trim".into());
+            let report = daemon.run_turn(&turn, &model).unwrap();
+            assert!(report.trimmed_messages > 0, "{report:?}");
+            let request = &model.requests()[0];
+            let contexts: Vec<_> = request
+                .messages
+                .iter()
+                .filter_map(turn_context_of)
+                .collect();
+            let current = turn_context_of(request.messages.last().unwrap()).unwrap();
+            assert!(
+                !contexts
+                    .iter()
+                    .take(contexts.len().saturating_sub(1))
+                    .any(|context| context.contains("Map attached.")),
+                "the old opening should be cut: {contexts:?}"
+            );
+            assert!(
+                current.contains("Map attached."),
+                "current turn context: {current}"
+            );
+            assert_eq!(current.matches("Map attached.").count(), 1, "{current}");
+            assert_eq!(
+                current.matches("- maps: Reads route maps.").count(),
+                1,
+                "{current}"
+            );
+        },
+    );
+}
+
+#[test]
+fn an_overflow_retry_keeps_the_imessage_whose_opening_it_trims() {
+    live_send(
+        Some(History::MissingLast),
+        2,
+        |daemon, view, error, _, _| {
+            assert!(error);
+            next_turn_as(daemon, "before-overflow", Trust::Family);
+            *view.lock().unwrap() = History::Actual;
+            let model = ScriptedModel::new(Box::new(|_, step| {
+                if step == 0 {
+                    return Err(ModelError::ContextOverflow("too long".into()));
+                }
+                Ok(vec![
+                    ModelEvent::TextDelta("Noted.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            }));
+            let mut turn = RequestTurn::new(&format!("imessage:{CHAT}"), "And the map?");
+            turn.trust = Trust::Family;
+            turn.transport = Some("imessage".into());
+            turn.inbound_key = Some("overflow".into());
+            let report = daemon.run_turn(&turn, &model).unwrap();
+            assert_eq!(report.overflow_retries, 1, "{report:?}");
+            let requests = model.requests();
+            assert_eq!(requests.len(), 2);
+            let first = turn_context_of(requests[0].messages.last().unwrap()).unwrap();
+            assert!(!first.contains("Map attached."), "{first}");
+            assert!(
+                requests[0].messages[..requests[0].messages.len() - 1]
+                    .iter()
+                    .filter_map(turn_context_of)
+                    .any(|context| context.contains("Map attached."))
+            );
+            let retry = &requests[1].messages;
+            assert!(
+                retry[..retry.len() - 1]
+                    .iter()
+                    .filter_map(turn_context_of)
+                    .all(|context| !context.contains("Map attached.")),
+                "{retry:?}"
+            );
+            let current = turn_context_of(retry.last().unwrap()).unwrap();
+            assert_eq!(current.matches("Map attached.").count(), 1, "{current}");
+            assert_eq!(
+                current.matches("now confirmed (message message-2)").count(),
+                1,
+                "{current}"
+            );
+            assert!(!current.contains("delivery unconfirmed"), "{current}");
+            let next = next_turn_as(daemon, "after-overflow", Trust::Family);
+            assert!(
+                next.iter()
+                    .filter_map(turn_context_of)
+                    .any(|context| context.contains("Map attached.")
+                        && context.contains("now confirmed (message message-2)")),
+                "{next:?}"
+            );
         },
     );
 }

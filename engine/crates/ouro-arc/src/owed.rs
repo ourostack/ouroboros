@@ -216,8 +216,10 @@ chat AS NOT MATERIALIZED (
   -- The stop belongs to this inbound, not to every message sharing its answerer.
   AND NOT EXISTS (SELECT 1 FROM side_effect_payloads p
                   WHERE p.idempotency_key = 'decisions:refusal_stop:' || i.idempotency_key)
-  -- What another of the agent's sessions handed the chat is neither owed nor an answer.
-  AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL
+  -- What another of the agent's sessions handed a turn to say as written, as older versions did,
+  -- is neither owed nor an answer. What one brought to the chat is owed like anything else there.
+  AND (json_type(i.payload, '$.params.transport_meta.relay') IS NULL
+       OR coalesce(json_extract(i.payload, '$.params.idempotency_key'), 'relay:') NOT LIKE 'relay:%')
 ),
 owed AS MATERIALIZED (
   SELECT c.seq, c.k, c.tr, c.conv, c.at, c.lost, c.last_error, c.machine_id
@@ -398,9 +400,32 @@ impl ArcStore {
     }
 
     /// Records that a message joined a running turn, before that turn's answer is sent: whatever
-    /// becomes of the answer is then true of the message too, across a crash.
+    /// becomes of the answer is then true of the message too, across a crash. Joining it again
+    /// keeps when it first did ([`Self::joined_at`]).
     pub fn join_turn(&self, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
-        self.set_flag(&joined_flag(turn_key, inbound_key), true, now_ms)
+        let now = to_i64(now_ms, "now_ms")?;
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2) \
+                 ON CONFLICT(name) DO NOTHING",
+                params![joined_flag(turn_key, inbound_key), now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// When a message joined turn `turn_key`, if it did.
+    pub fn joined_at(&self, turn_key: &str, inbound_key: &str) -> Result<Option<u64>> {
+        self.read_transaction(|tx| {
+            let at: Option<i64> = (tx.conn())
+                .query_row(
+                    "SELECT changed_at_ms FROM control_flags WHERE name = ?1",
+                    [joined_flag(turn_key, inbound_key)],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(at.and_then(|at| u64::try_from(at).ok()))
+        })
     }
 
     /// Records that the side turn `side_turn` answers `inbound_key`, for [`Self::read_by_answer`].
@@ -421,6 +446,25 @@ impl ArcStore {
             let sides = stmt.query_map([&prefix, &end], |r| r.get(0))?;
             Ok(sides.collect::<std::result::Result<_, _>>()?)
         })
+    }
+
+    /// The later sends of the side turn `side_turn`, by key: each has its own time after an `@`.
+    pub fn side_follow_ups(&self, side_turn: &str) -> Result<Vec<String>> {
+        // 'A' is the character after '@'.
+        let (from, end) = (format!("{side_turn}@"), format!("{side_turn}A"));
+        let mut keys: Vec<String> = self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT idempotency_key FROM side_effect_journal \
+                 WHERE idempotency_key >= ?1 AND idempotency_key < ?2 ORDER BY idempotency_key",
+            )?;
+            let keys = stmt.query_map([&from, &end], |r| r.get(0))?;
+            Ok(keys.collect::<std::result::Result<_, _>>()?)
+        })?;
+        keys.retain(|key| {
+            let at = &key[from.len()..];
+            !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit())
+        });
+        Ok(keys)
     }
 
     /// Takes back [`Self::join_turn`]: the turn ended without an answer for it.
@@ -744,6 +788,19 @@ mod tests {
     use rusqlite::StatementStatus;
     use serde_json::json;
 
+    #[test]
+    fn a_message_that_joins_its_turn_again_keeps_when_it_first_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        assert_eq!(store.joined_at("turn", "m1").unwrap(), None);
+        store.join_turn("turn", "m1", 5).unwrap();
+        store.join_turn("turn", "m1", 9).unwrap();
+        assert_eq!(store.joined_at("turn", "m1").unwrap(), Some(5));
+        store.leave_turn("turn", "m1").unwrap();
+        store.join_turn("turn", "m1", 9).unwrap();
+        assert_eq!(store.joined_at("turn", "m1").unwrap(), Some(9));
+    }
+
     /// SQLite's steps for looking over 40 turns, each its own chat's message, when `joined` of the
     /// agent's messages were read by another turn.
     fn steps(joined: usize) -> i32 {
@@ -1027,8 +1084,10 @@ chat AS (
   -- The stop belongs to this inbound, not to every message sharing its answerer.
   AND NOT EXISTS (SELECT 1 FROM side_effect_payloads p
                   WHERE p.idempotency_key = 'decisions:refusal_stop:' || i.idempotency_key)
-  -- What another of the agent's sessions handed the chat is neither owed nor an answer.
-  AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL
+  -- What another of the agent's sessions handed a turn to say as written, as older versions did,
+  -- is neither owed nor an answer. What one brought to the chat is owed like anything else there.
+  AND (json_type(i.payload, '$.params.transport_meta.relay') IS NULL
+       OR coalesce(json_extract(i.payload, '$.params.idempotency_key'), 'relay:') NOT LIKE 'relay:%')
 ),
 answered AS (
   SELECT tr, conv, answerer, CASE WHEN substr(k, 1, 5) = 'owed:' THEN (

@@ -491,6 +491,8 @@ impl TurnSignals {
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(
     Arc<TurnSignals>,
+    /// [`CancelToken::is_granted`]: what this handle says, not what the turn shares.
+    bool,
     #[cfg(windows)] Option<Arc<ForegroundScope>>,
 );
 
@@ -545,6 +547,7 @@ impl CancelToken {
                 approval_stop: Some(ApprovalStop(Box::new(stop))),
                 ..TurnSignals::default()
             }),
+            false,
             #[cfg(windows)]
             None,
         )
@@ -580,20 +583,36 @@ impl CancelToken {
                 parent: Some(Arc::clone(&self.0)),
                 ..TurnSignals::default()
             }),
+            false,
             #[cfg(windows)]
-            self.1.clone(),
+            self.2.clone(),
         )
+    }
+
+    /// This handle for one tool call. `granted` says a standing grant let the policy run a call
+    /// whose tool asks for approval.
+    pub fn for_call(&self, granted: bool) -> Self {
+        let mut handle = self.clone();
+        handle.1 = granted;
+        handle
+    }
+
+    /// Whether a standing grant covers the call this handle was made for. When it doesn't, and
+    /// [`ToolContext::approved`] is false too, the policy saw a tool that needs no approval, so
+    /// an executor whose tool needs it by now must not run the call.
+    pub fn is_granted(&self) -> bool {
+        self.1
     }
 
     #[cfg(windows)]
     pub fn with_foreground_scope(mut self, scope: ForegroundScope) -> Self {
-        self.1 = Some(Arc::new(scope));
+        self.2 = Some(Arc::new(scope));
         self
     }
 
     #[cfg(windows)]
     pub fn foreground_scope(&self) -> Option<&ForegroundScope> {
-        self.1.as_deref()
+        self.2.as_deref()
     }
 
     /// Says when its host took the turn up, before the engine had it.
@@ -784,9 +803,14 @@ impl CancelToken {
     pub fn still(&self) -> Duration {
         // The limit first: a call that ends beats before it takes its limit away.
         let limit = self.progress().limit;
+        self.since_beat().saturating_sub(limit)
+    }
+
+    /// How long ago the turn last beat, or began.
+    pub fn since_beat(&self) -> Duration {
         let at = &self.0.root().beat_at.0;
         let beat_at = *at.lock().unwrap_or_else(PoisonError::into_inner);
-        beat_at.elapsed().saturating_sub(limit)
+        beat_at.elapsed()
     }
 
     /// Queues guidance for the running turn. Blank text is ignored.
@@ -1135,6 +1159,11 @@ impl Drop for Waits {
 
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
+
+    /// Monotonic time for elapsed intervals, independent of `now_ms`. Tests can override it.
+    fn instant(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 pub struct SystemClock;
@@ -1148,7 +1177,7 @@ impl Clock for SystemClock {
     }
 }
 
-/// Settable clock for deterministic tests (no wall-clock sleeps).
+/// Settable wall clock for deterministic tests.
 #[derive(Debug, Default)]
 pub struct ManualClock(AtomicU64);
 
@@ -1216,8 +1245,8 @@ impl Usage {
     }
 }
 
-/// Default output token ceiling for modern reasoning/tool-using models.
-/// Provider adapters clamp this safely to each model's catalog `max_output_tokens`.
+/// The output token limit of a step whose lane sets none, on a model whose own limit neither its
+/// provider nor the built-in table gives. A model that gives a lower one gets that.
 pub const DEFAULT_MAX_TOKENS: u32 = 16_384;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1300,7 +1329,9 @@ pub struct ModelRequest {
     pub system: Vec<SystemBlock>,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDescriptor>,
-    pub max_tokens: u32,
+    /// The lane's output token limit, thinking included. `None` asks for as much as the model can
+    /// write in the room its window has left, which each provider adapter works out.
+    pub max_tokens: Option<u32>,
     pub thinking: Option<ThinkingConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
@@ -1410,7 +1441,7 @@ impl ModelRequest {
             system: Vec::new(),
             messages,
             tools: Vec::new(),
-            max_tokens: DEFAULT_MAX_TOKENS,
+            max_tokens: None,
             thinking: None,
             effort: None,
             fallback: None,

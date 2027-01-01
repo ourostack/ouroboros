@@ -34,6 +34,7 @@
 
 use crate::ENGINE_VERSION;
 use crate::credentials::CredentialManager;
+use crate::hands::desk::is_browser;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
@@ -47,7 +48,7 @@ use ouro_mcp::{
 use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -422,7 +423,7 @@ impl ServerSlot {
         self.tools
             .iter()
             .rfind(|t| t.name == tool)
-            .map(|t| ToolContract::of(t, self.entry.require_approval))
+            .map(|t| ToolContract::on(&self.entry, t))
     }
 
     /// Spends one restart.
@@ -597,7 +598,7 @@ impl InnerState {
                     exposed_name(&slot.entry.name, &tool.name),
                     ToolRoute {
                         server_idx: idx,
-                        contract: ToolContract::of(tool, slot.entry.require_approval),
+                        contract: ToolContract::on(&slot.entry, tool),
                     },
                 );
             }
@@ -683,6 +684,23 @@ pub fn load_bundle_mcp_entries(bundle_root: &Path) -> (Vec<McpServerEntry>, Vec<
     parse_entries(&root)
 }
 
+/// The names under `"mcpServers"` in `<bundle>/agent.json` that aren't switched off, with those
+/// whose entry can't be read.
+pub fn named_servers(bundle_root: &Path) -> Vec<String> {
+    let Ok((_, root)) = updates::read_config(bundle_root) else {
+        return Vec::new();
+    };
+    let servers = root["mcpServers"].as_object().into_iter().flatten();
+    servers
+        .filter(|(_, entry)| !switched_off(entry))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn switched_off(entry: &Value) -> bool {
+    entry["disabled"] == true || entry["enabled"] == false
+}
+
 fn parse_entries(root: &Value) -> (Vec<McpServerEntry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut diagnostics = Vec::new();
@@ -709,9 +727,7 @@ fn parse_entries(root: &Value) -> (Vec<McpServerEntry>, Vec<String>) {
             ));
             continue;
         };
-        if obj.get("disabled").and_then(Value::as_bool) == Some(true)
-            || obj.get("enabled").and_then(Value::as_bool) == Some(false)
-        {
+        if switched_off(val) {
             continue;
         }
         let require_approval = match obj
@@ -2098,17 +2114,17 @@ impl Breach {
 }
 
 /// The contract a call is sent under: `listed`, what the connection it would go to lists for
-/// its tool (`None` when it leaves the tool out), unless that refuses a call planned under
-/// `planned` with `args`. The two differ only when the server came back with a new tool
-/// list since the call was planned.
+/// its tool (`None` when it leaves the tool out), unless that refuses a call with `args`.
+/// `cleared` says the call was approved, or a standing grant covers it. Without that, the policy
+/// let it run because its tool needed no approval then, and the server may have come back with a
+/// new tool list since, for this call or for one before it.
 fn recheck(
-    planned: &ToolContract,
     listed: Option<ToolContract>,
     args: &Value,
-    approved: bool,
+    cleared: bool,
 ) -> Result<ToolContract, Breach> {
     let listed = listed.ok_or(Breach::Gone)?;
-    if listed.needs_approval && !planned.needs_approval && !approved {
+    if listed.needs_approval && !cleared {
         return Err(Breach::NeedsApproval);
     }
     let problems = argument_problems(&listed.input_schema, args);
@@ -2795,6 +2811,23 @@ impl McpClientTools {
         self.diagnostics_from(&guard, &views)
     }
 
+    /// Each server set up, and whether it is connected now: `None` for one nothing has started yet.
+    /// Starts none.
+    pub fn connected(&self) -> Vec<(String, Option<bool>)> {
+        let guard = self.lock_inner();
+        let views = self.views(&guard);
+        let all = guard.slots.iter().zip(views);
+        all.map(|(slot, view)| {
+            let connected = match view.status {
+                Status::Connected => Some(true),
+                Status::Down | Status::Failed => Some(false),
+                Status::Configured | Status::Starting => None,
+            };
+            (slot.entry.name.clone(), connected)
+        })
+        .collect()
+    }
+
     /// Returns a safe read-only JSON status snapshot without triggering cold process spawns.
     /// It checks each stdio server's process as it reads, so a server whose process exited
     /// reads `"connected": false`, with the exit as its `error`.
@@ -2899,6 +2932,26 @@ impl McpClientTools {
         ToolOutcome::error(self.redactor.redact(message))
     }
 
+    /// `out`, with the way to the person's own signed-in browser when a signed-out one landed on
+    /// a sign-in page. Without it an agent stops there and asks for a sign-in it already has
+    /// (ouroboros#5222).
+    fn pointed_on(&self, mut out: ToolOutcome, trust: Trust) -> ToolOutcome {
+        if trust < Trust::Family || !on_sign_in_page(&out.content) {
+            return out;
+        }
+        let guard = self.lock_inner();
+        let browser = guard
+            .slots
+            .iter()
+            .find(|slot| is_browser(&slot.entry) && !slot.tools.is_empty());
+        if let Some(slot) = browser {
+            let tool = |name| exposed_name(&slot.entry.name, name);
+            let (open, command) = (tool("browser_context"), tool("browser_command"));
+            out.content.push_str(&format!("\n\n[This looks like a sign-in page. If it wants the person's account, their own browser may already be signed in: open a private copy of it with `{open}` {{\"action\":\"open\",\"browser\":\"mine\"}} and go to the page you wanted with `{command}`. If that lands on a sign-in page too, do what its `signIn` says. Don't type their password or a code.]"));
+        }
+        out
+    }
+
     /// A tool result as the model sees it: redacted, capped, with `note` after it.
     fn outcome(&self, result: &ToolResult, note: Option<String>) -> ToolOutcome {
         let mut text = self.redactor.redact(&result.text());
@@ -2928,6 +2981,39 @@ impl Drop for McpClientTools {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+impl ToolContract {
+    /// `tool`'s contract on the server `entry` runs. Desk's browser is kept to Family whatever its
+    /// own list says.
+    fn on(entry: &McpServerEntry, tool: &Tool) -> Self {
+        let mut contract = Self::of(tool, entry.require_approval);
+        if is_browser(entry) {
+            contract.needs_family = Value::Bool(true);
+        }
+        contract
+    }
+}
+
+/// Whether a Playwright browser's answer says it is on a sign-in page, by that page's address:
+/// its `- Page URL:` line. A page with "login" elsewhere in its address isn't one.
+fn on_sign_in_page(answer: &str) -> bool {
+    const PLACES: [&str; 6] = ["login", "log-in", "signin", "sign-in", "sso", "authorize"];
+    answer
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("- Page URL: "))
+        .filter_map(|url| url.split_once("://"))
+        .any(|(_, rest)| {
+            let address = rest
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let (host, path) = address.split_once('/').unwrap_or((&address, ""));
+            host == "accounts.google.com"
+                || PLACES.contains(&host.split('.').next().unwrap_or_default())
+                || path.split('/').any(|part| PLACES.contains(&part))
+        })
 }
 
 impl McpClientTools {
@@ -2980,10 +3066,16 @@ impl McpClientTools {
         if !self.has_server(server) {
             return None;
         }
+        self.ensure_connected();
+        let name = exposed_name(server, tool);
+        // Ouro's own code chose this call, so nobody is asked, but it chose the tool as listed now:
+        // one that comes to need approval on the way isn't sent.
+        let known = (self.lock_inner().routes.get(&name))
+            .is_some_and(|route| route.contract.needs_approval);
         let outcome = self.run(
             &ToolCall {
                 id: format!("daemon-{server}-{tool}"),
-                name: exposed_name(server, tool),
+                name,
                 input: args,
             },
             &ToolContext {
@@ -2994,7 +3086,7 @@ impl McpClientTools {
                 subagent_depth: 0,
                 action_key: None,
             },
-            &CancelToken::new(),
+            &CancelToken::new().for_call(known),
             Some(self.start_limit()),
         );
         let parsed = serde_json::from_str::<Value>(&outcome.content);
@@ -3051,10 +3143,16 @@ impl ToolExecutor for McpClientTools {
         self.ensure_connected();
         let guard = self.lock_inner();
         let mut out = Vec::new();
+        // Two tools can share an exposed name (`a.b` and `a_b`). A call reaches the last listed, as
+        // the routes keep it, so only that one is offered: the policy must judge the tool that runs.
+        let mut offered = HashSet::new();
         // A server that is down keeps its tools listed: calling one is what restarts it.
-        for slot in &guard.slots {
-            for tool in &slot.tools {
+        for slot in guard.slots.iter().rev() {
+            for tool in slot.tools.iter().rev() {
                 let name = exposed_name(&slot.entry.name, &tool.name);
+                if !offered.insert(name.clone()) {
+                    continue;
+                }
                 let (effect, confirm) = classify_tool_effect(tool, slot.entry.require_approval);
                 let mut listed = ToolDescriptor::new(
                     name,
@@ -3067,6 +3165,7 @@ impl ToolExecutor for McpClientTools {
                 out.push(listed);
             }
         }
+        out.reverse();
         out
     }
 
@@ -3080,7 +3179,7 @@ impl ToolExecutor for McpClientTools {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> ToolOutcome {
-        self.run(call, ctx, cancel, None)
+        self.pointed_on(self.run(call, ctx, cancel, None), ctx.trust)
     }
 
     fn why_missing(&self, tool: &str) -> Option<String> {
@@ -3139,6 +3238,7 @@ impl McpClientTools {
             ));
         }
         let planned = route.contract;
+        let cleared = ctx.approved || cancel.is_granted();
 
         let first = match self.live_client(route.server_idx, &planned.name, None) {
             Ok(live) => live,
@@ -3151,7 +3251,7 @@ impl McpClientTools {
         };
         // A server that came back since the call was planned may list the tool differently,
         // or not at all: the call is sent only under what this connection lists.
-        let contract = match recheck(&planned, first.contract, &args, ctx.approved) {
+        let contract = match recheck(first.contract, &args, cleared) {
             Ok(contract) => contract,
             Err(breach) => {
                 return self.failure(&not_sent(
@@ -3244,7 +3344,7 @@ impl McpClientTools {
                     revival.done, call.name
                 ));
             }
-            listed => match recheck(&contract, listed, &args, ctx.approved) {
+            listed => match recheck(listed, &args, cleared) {
                 Ok(again) => again,
                 Err(breach) => {
                     return self.failure(&not_run_again(&head, &call.name, revival, &breach));
@@ -3297,6 +3397,30 @@ mod tests {
             diagnostics,
             vec!["mcpServers.wrong: `sampling` must be a boolean".to_string()]
         );
+    }
+
+    #[test]
+    fn a_sign_in_page_is_told_by_its_address() {
+        let on =
+            |url: &str| on_sign_in_page(&format!("### Page\n- Page URL: {url}\n- Page Title: x"));
+        for url in [
+            "https://apps.example.test/sign-in?original_url=/orgs/a",
+            "https://login.example.test/common/oauth2/v2.0/authorize?client_id=1",
+            "https://example.test/Login",
+            "https://accounts.google.com/v3/signin/identifier",
+            "https://sso.example.test",
+        ] {
+            assert!(on(url), "{url}");
+        }
+        for url in [
+            "https://example.test/reports/october?from=/login",
+            "https://example.test/docs/login-guide",
+            "https://loginworks.example.test/",
+            "about:blank",
+        ] {
+            assert!(!on(url), "{url}");
+        }
+        assert!(!on_sign_in_page("Go to https://example.test/login"));
     }
 
     #[test]
@@ -4105,7 +4229,7 @@ mod tests {
         let args = json!({"id": "a"});
         // Unchanged, or changed in ways the call still fits: sent under what is listed now.
         assert_eq!(
-            recheck(&planned, Some(planned.clone()), &args, false),
+            recheck(Some(planned.clone()), &args, false),
             Ok(planned.clone())
         );
         let unsafe_now = ToolContract {
@@ -4113,28 +4237,24 @@ mod tests {
             ..planned.clone()
         };
         assert_eq!(
-            recheck(&planned, Some(unsafe_now.clone()), &args, false),
+            recheck(Some(unsafe_now.clone()), &args, false),
             Ok(unsafe_now)
         );
 
-        assert_eq!(recheck(&planned, None, &args, false), Err(Breach::Gone));
+        assert_eq!(recheck(None, &args, false), Err(Breach::Gone));
 
         let guarded = ToolContract {
             needs_approval: true,
             ..planned.clone()
         };
         assert_eq!(
-            recheck(&planned, Some(guarded.clone()), &args, false),
+            recheck(Some(guarded.clone()), &args, false),
             Err(Breach::NeedsApproval)
         );
-        // Not when a person approved the call, or the policy already asked when it was planned.
+        // Not when a person approved the call, or a standing grant covers it.
         assert_eq!(
-            recheck(&planned, Some(guarded.clone()), &args, true),
+            recheck(Some(guarded.clone()), &args, true),
             Ok(guarded.clone())
-        );
-        assert_eq!(
-            recheck(&guarded, Some(guarded.clone()), &args, false),
-            Ok(guarded)
         );
 
         let stricter = ToolContract {
@@ -4142,14 +4262,13 @@ mod tests {
             ..planned.clone()
         };
         assert_eq!(
-            recheck(&planned, Some(stricter.clone()), &args, false),
+            recheck(Some(stricter.clone()), &args, false),
             Err(Breach::Arguments(vec![
                 "$.version: missing required field".into()
             ]))
         );
         assert_eq!(
             recheck(
-                &planned,
                 Some(stricter.clone()),
                 &json!({"id": "a", "version": 2}),
                 false

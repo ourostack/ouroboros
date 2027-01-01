@@ -65,7 +65,7 @@ describe("pending claims at a stop", () => {
     const { exit, dir } = await runHolding("bare", [])
     expect(exit).toEqual({ code: null, signal: "SIGTERM" })
     expect(stored(dir)).not.toHaveProperty("failedTries")
-  }, 30_000)
+  })
 
   it("leaves a process's own graceful shutdown to finish, and puts the claim back when it exits", async () => {
     const { exit, dir } = await runHolding("graceful", [
@@ -73,7 +73,7 @@ describe("pending claims at a stop", () => {
     ])
     expect(exit).toEqual({ code: 0, signal: null })
     expect(stored(dir)).not.toHaveProperty("failedTries")
-  }, 30_000)
+  })
 
   it("still ends the process when another termination guard (sync's) is listening too", async () => {
     const { exit, dir } = await runHolding("guarded", [
@@ -84,5 +84,5 @@ describe("pending claims at a stop", () => {
     ])
     expect(exit).toEqual({ code: null, signal: "SIGTERM" })
     expect(stored(dir)).not.toHaveProperty("failedTries")
-  }, 30_000)
+  })
 })

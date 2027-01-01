@@ -21,8 +21,8 @@ use sense_voice::twilio::{
     MediaFrameOutcome, compute_twilio_signature, handle_media_stream_frame, stream_failure_twiml,
 };
 use sense_voice::{
-    CallControlSink, NO_MEDIA_ACTUATOR, PromptDelivery, ShutdownSignal, TRANSPORT_PSTN,
-    UnconfiguredCallControl, VoiceConfig, VoiceHandler, VoiceSense,
+    CallControlSink, NO_MEDIA_ACTUATOR, ShutdownSignal, TRANSPORT_PSTN, UnconfiguredCallControl,
+    VoiceConfig, VoiceHandler, VoiceSense,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -391,25 +391,21 @@ fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavaila
         Some("+15550101")
     );
 
-    // A failed transcription is not "recovered" when nothing can play the prompt.
+    // Even with no actuator, the agent hears that the words couldn't be written down. Nobody
+    // tries a canned spoken recovery.
     let failed = json!({"type": "conversation.item.input_audio_transcription.failed"});
-    let RealtimeEventOutcome::TranscriptionRecovery(recovery) = handle_realtime_event(
+    let outcome = handle_realtime_event(
         "CA-DIRECT",
         &failed,
         handler,
         Some(sense.client()),
         now_ms(),
-    ) else {
-        panic!("a failed transcription must attempt recovery");
+    );
+    let RealtimeEventOutcome::TranscriptForwarded(text) = outcome else {
+        panic!("the agent should hear that it failed");
     };
-    assert_eq!(recovery.consecutive_failures, 1);
-    let PromptDelivery::Failed(err) = &recovery.delivery else {
-        panic!(
-            "the prompt must not count as spoken: {:?}",
-            recovery.delivery
-        );
-    };
-    assert_eq!(err.code, code::UNSUPPORTED);
+    assert!(text.contains("couldn't be written down"));
+    assert!(!text.contains("transfer") && !text.contains("repeat"));
 
     // Caller audio has nowhere to go. That is reported once, not once per 20 ms frame.
     for frame in voiced_frames(3, 2_000.0) {
@@ -431,7 +427,11 @@ fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavaila
 fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playback_at_once() {
     let audio_dir = tempfile::tempdir().unwrap();
     let cfg = config(audio_dir.path());
-    let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+    let limits = Limits {
+        heartbeat_interval_ms: 200,
+        ..Limits::default()
+    };
+    let (host, connector) = MockHost::new("tok-voice", limits, true);
     let leg = Arc::new(RecordingCallControl::default());
     let sense = VoiceSense::start(
         cfg.clone(),
@@ -487,6 +487,18 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
     assert_eq!(params["sender_external_id"], "+15550101");
     assert_eq!(params["transport_meta"]["dialed_line"], "+15550199");
     assert_eq!(get_health(listen).1["active_calls"], 1);
+    // And its heartbeat says so, which is what keeps an update from cutting the call off.
+    let told = std::time::Instant::now();
+    loop {
+        let Some(Frame::Notification { params, .. }) = host.recv_method(method::HEALTH, WAIT)
+        else {
+            panic!("the host must hear the call is on");
+        };
+        if params["live"] == 1 {
+            break;
+        }
+        assert!(told.elapsed() < WAIT, "{params}");
+    }
 
     // Synthetic caller speech reaches the model leg byte for byte, in order.
     let question = voiced_frames(10, 9_000.0);

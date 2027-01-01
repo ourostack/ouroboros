@@ -11,9 +11,10 @@ use crate::ax::TOOL_NAME;
 use crate::doctor_fix::STATE_PERMISSIONS_LOOSE;
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
+use ouro_daemon::hands::desk::BROWSER;
 use ouro_daemon::heart::launchd;
 use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
-use ouro_daemon::providers::{LaneProbe, Silence, lane_probe_diagnostics};
+use ouro_daemon::providers::{LaneProbe, NONE_REACHED, Silence, lane_probe_diagnostics};
 use ouro_daemon::senses::peers::SIGN_IN_ENDS;
 use ouro_daemon::{Daemon, HABIT_CANNOT_RUN, HABIT_LATE, nerves::imessage_health};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
@@ -55,10 +56,13 @@ fn add_updates(
         .ok()
         .and_then(|exe| ouro_daemon::installation::Record::read(&exe))
         .and_then(|record| record.tag);
+    let mut state = crate::auto_update::read_state(home);
+    // Only what launchd's job is doing now, not what one that died left there.
+    state.restarting = crate::auto_update::restarting(state.clone(), launchctl);
     let update = crate::auto_update::line(
         daemon.bundle().agent.auto_update,
         installed.as_deref(),
-        &crate::auto_update::read_state(home),
+        &state,
         crate::updater::default_install_dir()
             .ok()
             .and_then(|dir| crate::previous::hold(&dir, daemon.clock().now_ms()))
@@ -120,13 +124,16 @@ pub(super) fn report_with(
         crate::doctor_fix::add_findings(&mut data, &[lost]);
         return data;
     }
-    let status = crate::live_status_for(daemon.bundle().root());
+    let crate::LiveStatus { status, silent } = crate::live_status_for(daemon.bundle().root());
     let restarting = crate::auto_update::restarting_now(home);
     let mut data = bundle_report(daemon, status.as_ref(), restarting.as_ref());
     if let Some((pid, _)) = database {
         data["database"] = json!({"pid": pid, "locked": true});
     }
-    imessage_health::extend_doctor(daemon, status.as_ref(), &mut data);
+    let unasked = silent
+        .as_ref()
+        .map(|_| json!({"senses": {"daemon_silent": true}}));
+    imessage_health::extend_doctor(daemon, status.as_ref().or(unasked.as_ref()), &mut data);
     crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
     if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
         if failed.severity == ouro_mind::Severity::Error {
@@ -239,16 +246,21 @@ pub(super) fn report_with(
         data["sync"] = sync;
     }
     if let Some(memory) = crate::memory::read() {
+        note_memory(&mut data, &memory);
         data["memory"] = memory;
     }
     let mut copies =
         ouro_daemon::heart::copies::report(daemon.bundle().root(), daemon.clock().now_ms());
-    // Its last note outlives a daemon that died.
+    // Its last note outlives a daemon that died. One that is only slow is judged by its note's age.
     let here = copies.as_array_mut().into_iter().flatten();
-    for c in here.filter(|c| c["here"] == true && status.is_none()) {
+    let gone = status.is_none() && silent.is_none();
+    for c in here.filter(|c| c["here"] == true && gone) {
         c["alive"] = json!(false);
     }
-    if !copies_line(&copies).ok {
+    if !real && agent_cfg.name == crate::tryout::NAME {
+        // Nobody needs a second copy of a throwaway.
+        copies = Value::Null;
+    } else if !copies_line(&copies).ok {
         data["ok"] = json!(false);
     }
     if teams_bot_line(&copies).is_some_and(|line| !line.ok) {
@@ -305,8 +317,21 @@ pub(super) fn report_with(
             data["ok"] = json!(false);
         }
     }
-    if let Some(servers) = status.as_ref().map(|s| &s["mcp_servers"]["servers"]) {
-        let mut servers = servers.clone();
+    let named = ouro_daemon::hands::mcp_client::named_servers(daemon.bundle().root());
+    let configured = daemon.mcp_tools().status_snapshot();
+    if let Some(unlisted) = unlisted_servers(status.as_ref(), &configured, &named) {
+        data["mcp"] = unlisted;
+    } else if let Some(servers) = status.as_ref().map(|s| &s["mcp_servers"]["servers"]) {
+        let asked = probe.then(|| {
+            let (_, client) = crate::live_client_for(daemon.bundle().root())?;
+            let list = || Some(crate::live_status(&client).ok()?["mcp_servers"]["servers"].clone());
+            ask_sign_ins(list, || client.mcp_sign_ins().ok())
+        });
+        // Null when the daemon couldn't be asked.
+        let (mut servers, sign_ins, changed) = match asked.flatten() {
+            Some(asked) => asked,
+            None => (servers.clone(), Value::Null, false),
+        };
         let kept = daemon.bundle().root().join("state").join("mcp");
         let redactor = daemon.redactor();
         for server in servers.as_array_mut().into_iter().flatten() {
@@ -319,9 +344,9 @@ pub(super) fn report_with(
             }
         }
         data["mcp"] = json!({"servers": servers});
-        if probe && let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
-            // Null when the daemon couldn't be asked.
-            data["mcp"]["sign_ins"] = client.mcp_sign_ins().unwrap_or_default();
+        if probe {
+            data["mcp"]["sign_ins"] = sign_ins;
+            data["mcp"]["changed"] = json!(changed);
         }
         if mcp_lines(&data["mcp"]).iter().any(|line| !line.ok) {
             data["ok"] = json!(false);
@@ -329,6 +354,7 @@ pub(super) fn report_with(
     }
     data["build"] = crate::doctor_build::report(
         status.as_ref(),
+        silent.as_deref(),
         probe.then_some(github),
         restarting.as_ref(),
     );
@@ -661,10 +687,13 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
             continue;
         };
         if let Some(says) = answer["says"].as_str() {
+            s["tried"] = json!(true);
             if s["ok"] == false {
                 continue;
             }
             s["says"] = json!(format!("{}; {says}", text(&s["says"])));
+        } else if answer["has_none"] == json!(true) {
+            s["has_no_test"] = json!(true);
         } else if answer["ok"] == json!(false) {
             failed = true;
             // A sense that knows the repair ends its error with `Fix: ` and what to do.
@@ -707,6 +736,9 @@ pub(crate) struct Line {
     /// there. Such a line that is `ok` prints as `unproven`, not `green`.
     /// With a `problem` too, a line that is `ok` says that only for the problem.
     pub unread: bool,
+    /// Problems that may still be there though no line is red for them: what they are about hasn't
+    /// been tried yet.
+    pub untried: Vec<String>,
     /// Traffic alone can't prove delivery. Unlike an unread check, it doesn't keep a
     /// previous fault open after the sense has recovered.
     pub incoming_unproven: bool,
@@ -1416,7 +1448,7 @@ fn copies_line(copies: &Value) -> Line {
             "agent-runnable",
         ),
         (of::COPIES_TOO_FEW, Some(_)) => (
-            "`sync` is off in agent.json, so this agent runs as one copy, on this machine. If it goes down, the agent goes dark".to_string(),
+            "`sync` is off in agent.json, so this agent runs as one copy, on this machine. One is enough to run it, but if this machine goes down, the agent goes dark".to_string(),
             format!("turn on `sync` with a git remote and {add}"),
             "human-choice",
         ),
@@ -2187,7 +2219,8 @@ fn desk_line(desk: &Value) -> Option<Line> {
         .iter()
         .filter(|s| name(s) == "desk" || name(s).starts_with("desk-"))
         .collect();
-    if desks.is_empty() {
+    // Desk's browser is served whether or not the agent has a desk.
+    if desks.iter().all(|s| name(s) == BROWSER) {
         let says = format!("{has}, but the running daemon started without it");
         return Some(red(says, "run `ouro-v2 restart`"));
     }
@@ -2242,8 +2275,9 @@ fn stderr_tail(kept: &std::path::Path, file: &std::path::Path) -> Option<String>
     Some(format!("…{}", &tail[cut..]))
 }
 
-fn is_desk_server(server: &Value) -> bool {
-    let name = text(&server["name"]);
+pub(crate) mod moved;
+
+pub(crate) fn is_desk_server(name: &str) -> bool {
     name == "desk" || name.starts_with("desk-")
 }
 
@@ -2301,17 +2335,75 @@ fn package_line(server: &Value) -> Option<Line> {
     Some(line)
 }
 
+/// The names of the tool servers this agent has, when `status` doesn't list how they are: no
+/// daemon answered, as while one starts, or it couldn't read its own status. What they were red
+/// for has not cleared. `configured` leaves out an entry it can't read, which `named` still has.
+fn unlisted_servers(status: Option<&Value>, configured: &Value, named: &[String]) -> Option<Value> {
+    if status.is_some_and(|s| s["mcp_servers"]["servers"].is_array()) {
+        return None;
+    }
+    let servers = configured["servers"].as_array()?;
+    let unread = named
+        .iter()
+        .filter(|name| servers.iter().all(|s| s["name"] != name.as_str()))
+        .map(|name| json!({"name": name}));
+    let names: Vec<Value> = servers
+        .iter()
+        .cloned()
+        .chain(unread)
+        .filter(|s| s.get("package").is_some() || !is_desk_server(&text(&s["name"])))
+        .map(|s| s["name"].clone())
+        .collect();
+    (!names.is_empty()).then(|| json!({"unlisted": names}))
+}
+
+/// The tool servers as the daemon lists them now, and what they say of their sign-ins. The daemon
+/// may have restarted since this doctor began, and a server that isn't connected may not be asked,
+/// so this also says whether the connected ones changed or restarted meanwhile: then no answer is
+/// no good news.
+fn ask_sign_ins(
+    list: impl Fn() -> Option<Value>,
+    ask: impl FnOnce() -> Option<Value>,
+) -> Option<(Value, Value, bool)> {
+    let connected = |servers: &Value| -> Option<Vec<(String, Value)>> {
+        let up = servers.as_array()?.iter();
+        Some(
+            up.filter(|s| s["status"] == "connected")
+                .map(|s| (text(&s["name"]), s["restarts"].clone()))
+                .collect(),
+        )
+    };
+    let servers = list()?;
+    let before = connected(&servers)?;
+    let said = ask()?;
+    let changed = list().and_then(|after| connected(&after)) != Some(before);
+    Some((servers, said, changed))
+}
+
 /// The `mcp` lines for the running daemon's MCP servers other than Desk's, which `desk` covers:
 /// one red line per server that isn't running and won't come back on a call, saying when Ouro
-/// tries again, and per server that says it is signed out, or one green line. None without a
-/// daemon or servers.
+/// tries again, and per server that says it is signed out, or one green line. One unread line when
+/// the daemon didn't list the agent's servers. None without servers.
 fn mcp_lines(mcp: &Value) -> Vec<Line> {
+    if let Some(names) = mcp["unlisted"].as_array() {
+        let names: Vec<String> = names.iter().map(|n| format!("`{}`", text(n))).collect();
+        return vec![Line {
+            unread: true,
+            ..Line::green(
+                "mcp",
+                format!(
+                    "couldn't check {}: the daemon isn't running, or hasn't said how its tool servers are",
+                    names.join(", ")
+                ),
+            )
+        }];
+    }
     let Some(servers) = mcp["servers"].as_array() else {
         return Vec::new();
     };
     let servers: Vec<&Value> = servers
         .iter()
-        .filter(|s| s.get("package").is_some() || !is_desk_server(s))
+        .filter(|s| s.get("package").is_some() || !is_desk_server(&text(&s["name"])))
         .collect();
     if servers.is_empty() {
         return Vec::new();
@@ -2355,7 +2447,9 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
         .count();
     // One that isn't running wasn't asked, so what it was red for has not cleared.
     let asked = mcp.get("sign_ins");
-    let unread = asked.is_some_and(|said| said.is_null() || connected < servers.len());
+    let unread = asked.is_some_and(|said| {
+        said.is_null() || connected < servers.len() || mcp["changed"] == json!(true)
+    });
     let mut unsaid = Vec::new();
     for (name, said) in asked.and_then(Value::as_object).into_iter().flatten() {
         let problem = Some(format!("mcp_signed_out:{name}"));
@@ -2395,6 +2489,13 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
         out.push(Line::green("mcp", says));
     }
     out[0].unread = unread;
+    // A server starts with the first turn or call that needs it, so after a restart one that
+    // failed is only waiting.
+    out[0].untried = servers
+        .iter()
+        .filter(|s| s["status"] != "connected" && s["status"] != "failed")
+        .map(|s| format!("mcp_server_failed:{}", text(&s["name"])))
+        .collect();
     out.extend(servers.iter().filter_map(|s| package_line(s)));
     out.extend(unsaid);
     out
@@ -2412,8 +2513,9 @@ const FAILED_TURN_RED_MS: u64 = 3 * 60 * 60 * 1_000;
 /// The area of the heartbeat, and of each habit that can't run, which the agent is told of once.
 pub(crate) const HABITS: &str = "habits";
 
-const RUNTIME_CODES: [&str; 6] = [
+const RUNTIME_CODES: [&str; 7] = [
     "waiting_for_machine",
+    "machine_work_unchecked",
     imessage_health::codes::TURN_STUCK,
     imessage_health::codes::TURN_FAILED_RECENTLY,
     imessage_health::codes::OUTBOUND_SEND_UNRESOLVED,
@@ -2430,9 +2532,27 @@ const LANE_RED_CODES: [&str; 5] = [
     "lane_model_busy",
 ];
 
+/// Says so in the finding that no model could be reached when memory pressure is critical too. A
+/// Mac that swaps hard can fail to connect, but this run doesn't prove that it did.
+fn note_memory(data: &mut Value, memory: &Value) {
+    if memory["pressure"] != "critical" {
+        return;
+    }
+    let found = data["diagnostics"].as_array_mut().into_iter().flatten();
+    for d in found.filter(|d| d["code"] == NONE_REACHED) {
+        d["message"] = json!(format!(
+            "{}. Memory pressure here is critical too: look at that as well, though it may not be the cause",
+            text(&d["message"])
+        ));
+    }
+}
+
 /// The model a lane finding is about, which stays its problem whichever way it fails. The words
 /// alone can't tell two models apart: a line is compared without its numbers.
 fn silent_model(d: &Value) -> Option<String> {
+    if d["code"] == NONE_REACHED {
+        return Some("no model can be reached".into());
+    }
     let message = text(&d["message"]);
     let mut quoted = message.split('`').skip(1).step_by(2);
     let model = match d["code"].as_str() {
@@ -2469,6 +2589,31 @@ pub(crate) fn imessage_week(data: &Value) -> Option<String> {
     Some(line)
 }
 
+/// `lines` as the JSON report lists them. An update puts the old build back when a line that was
+/// green before it is no longer there (`auto_update::restart_one`), so `refusals` and `turns` are
+/// here with nothing to say as well. What wasn't read stays out.
+pub(crate) fn listed(data: &Value, lines: &[Line]) -> Value {
+    let lost = |d: &Value| d["code"] == DATABASE_LOCK_LOST;
+    let read = data["diagnostics"]
+        .as_array()
+        .is_some_and(|found| !found.iter().any(lost));
+    let quiet = [
+        (read, "refusals", "the model refused no turn lately"),
+        (
+            read && data["detached_turns"].is_array(),
+            "turns",
+            "none runs on with nobody waiting for its reply",
+        ),
+    ];
+    let mut listed: Vec<Value> = lines.iter().map(Line::to_json).collect();
+    for (read, area, says) in quiet {
+        if read && !lines.iter().any(|l| l.area == area) {
+            listed.push(Line::green(area, says).to_json());
+        }
+    }
+    Value::Array(listed)
+}
+
 /// The report's lines, read from its JSON alone.
 pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let empty = Vec::new();
@@ -2496,6 +2641,57 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         ));
     }
 
+    // A copy with neither piece has not opted in. Plain doctor prints its setup note
+    // separately, so an intentional uninstall never becomes a recurring fleet alert.
+    if let Some(status) = data["sandbox"].get("windows")
+        && (status["profile"] != false || status["entry"] != false)
+    {
+        let native = &data["sandbox"]["native"];
+        let present = |key: &str| {
+            if status[key] == true {
+                "present"
+            } else {
+                "missing"
+            }
+        };
+        let ready = status["profile"] == true
+            && status["entry"] == true
+            && native["guarantees"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|g| g == "network denial"));
+        let mut says = match status["error"].as_str() {
+            Some(e) => {
+                format!("could not check the AppContainer profile and bundle access entry: {e}")
+            }
+            None => format!(
+                "AppContainer profile {}, bundle access entry {}",
+                present("profile"),
+                present("entry")
+            ),
+        };
+        let unread = status["error"].is_string();
+        if !ready
+            && status["profile"] == true
+            && status["entry"] == true
+            && let Some(why) = native["missing"][0].as_str()
+        {
+            says.push_str(&format!("; {why}"));
+        }
+        let fix = if unread || (status["profile"] == true && status["entry"] == true) {
+            "check this account's bundle access and Windows network isolation, then run `ouro-v2 doctor --bundle <path>` again"
+        } else {
+            "run `ouro-v2 doctor --bundle <path> --windows-shell install` in the account that runs this copy"
+        };
+        out.push(Line {
+            area: "shell".into(),
+            says,
+            ok: ready,
+            unread,
+            fix: (!ready).then(|| fix.into()),
+            actor: (!ready).then(|| "agent-runnable".into()),
+            ..Line::default()
+        });
+    }
     for s in data["senses"].as_array().unwrap_or(&empty) {
         let area = text(&s["sense"]);
         out.push(if s["ok"] == json!(true) {
@@ -2653,6 +2849,8 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     } else {
         out.extend(lane_red.iter().map(|d| Line {
             problem: silent_model(d),
+            // It says nothing of each model, so one told earlier hasn't cleared.
+            unread: d["code"] == NONE_REACHED,
             ..Line::red("lanes", d)
         }));
         for l in incomplete.into_iter().filter(|_| !says_incomplete) {
@@ -2772,7 +2970,13 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     out.extend(work.iter().map(|d| {
         // The latest failure is the news; its age, and older ones leaving the window, aren't.
         let problem = (d["code"] == "turn_failed_recently" && latest.is_u64())
-            .then(|| format!("turn failed at {latest}"));
+            .then(|| format!("turn failed at {latest}"))
+            // One of its watches expiring isn't news.
+            .or_else(|| {
+                let waiting = d["code"] == "waiting_for_machine";
+                let machine = text(&d["message"]).split(": ").next().map(str::to_string);
+                machine.filter(|_| waiting)
+            });
         Line {
             problem,
             ..Line::red("work", d)
@@ -2929,17 +3133,33 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     ] {
         let update = &data[key];
         if update.is_object() {
-            out.push(Line {
-                area: area.into(),
-                ok: update["ok"] != json!(false),
-                says: text(&update["says"]),
-                fix: update["fix"].as_str().map(str::to_string),
-                actor: update["actor"].as_str().map(str::to_string),
-                problem: update["problem"].as_str().map(str::to_string),
-                unread: update["unread"] == true,
-                ..Line::default()
-            });
+            let reports = if area == "events" {
+                ouro_daemon::senses::events::doctor_lines(update)
+            } else {
+                vec![update.clone()]
+            };
+            for update in reports {
+                out.push(Line {
+                    area: area.into(),
+                    ok: update["ok"] != json!(false),
+                    says: text(&update["says"]),
+                    fix: update["fix"].as_str().map(str::to_string),
+                    actor: update["actor"].as_str().map(str::to_string),
+                    problem: update["problem"].as_str().map(str::to_string),
+                    unread: update["unread"] == true,
+                    ..Line::default()
+                });
+            }
         }
+    }
+    // One copy is normal for somebody's first agent and stops nothing, so what does comes first.
+    let one_copy = Some(ouro_daemon::heart::copies::COPIES_TOO_FEW);
+    if let Some(copies) = out
+        .iter()
+        .position(|l| l.area == "copies" && l.problem.as_deref() == one_copy)
+        && let Some(last) = out.iter().rposition(|l| !l.ok)
+    {
+        out[copies..=last].rotate_left(1);
     }
     out
 }
@@ -3897,6 +4117,50 @@ for line in sys.stdin:
         assert_eq!(saved(), good);
     }
 
+    /// #5395: the list and the answers came from two daemons when one restarted during a probe.
+    #[test]
+    fn sign_ins_are_good_news_only_when_the_servers_asked_stayed_connected() {
+        let list = |web: &str, other: &str| json!([{"name": "web", "status": web}, {"name": "other", "status": other}]);
+        let asked = |before: Value, after: Value, said: Value| {
+            let lists = std::cell::RefCell::new(vec![after, before]);
+            let (servers, said, changed) =
+                ask_sign_ins(|| lists.borrow_mut().pop(), || Some(said)).unwrap();
+            mcp_lines(&json!({"servers": servers, "sign_ins": said, "changed": changed}))
+        };
+        let (up, waiting) = (
+            list("connected", "connected"),
+            list("configured", "connected"),
+        );
+        for (before, after) in [(&waiting, &waiting), (&waiting, &up), (&up, &waiting)] {
+            assert!(asked(before.clone(), after.clone(), json!({}))[0].unread);
+        }
+        let said = json!({"web": {"authenticated": true}});
+        assert!(!asked(up.clone(), up.clone(), said)[0].unread);
+        // It stopped and was back before the second list, so nobody asked it.
+        let mut back = up.clone();
+        back[0]["restarts"] = json!(1);
+        assert!(asked(up.clone(), back, json!({}))[0].unread);
+        // Asking can start a server that had stopped. What another one said is still told.
+        let said = json!({"web": {"authenticated": false}});
+        let lines = asked(list("connected", "down"), up, said);
+        assert_eq!(lines[0].problem.as_deref(), Some("mcp_signed_out:web"));
+        assert!(!lines[0].ok && lines[0].unread, "{lines:?}");
+    }
+
+    #[test]
+    fn tool_servers_are_unread_when_the_daemon_answers_without_listing_them() {
+        let has = json!({"servers": [{"name": "web"}, {"name": "desk"}]});
+        // What `/health` says when the daemon can't read its database.
+        let health = json!({"status": "ok", "senses": []});
+        let lines = mcp_lines(&unlisted_servers(Some(&health), &has, &[]).unwrap());
+        assert!(lines.len() == 1 && lines[0].unproven(), "{lines:?}");
+        assert!(lines[0].says.starts_with("couldn't check `web`:"));
+        let desk = json!({"servers": [{"name": "desk"}]});
+        assert_eq!(unlisted_servers(None, &desk, &["desk".into()]), None);
+        let listed = json!({"mcp_servers": {"servers": []}});
+        assert_eq!(unlisted_servers(Some(&listed), &has, &[]), None);
+    }
+
     #[test]
     fn the_mcp_line_is_red_for_a_server_that_wont_come_back_on_a_call_and_says_when_it_retries() {
         let lines = |servers: Value| mcp_lines(&json!({"servers": servers}));
@@ -4046,6 +4310,8 @@ for line in sys.stdin:
             says.ends_with("the running daemon started without it"),
             "{says}"
         );
+        let browser = json!([{"name": "desk-web", "connected": true}]);
+        assert!(!line(desk(browser)).unwrap().0, "a browser is no desk");
         let broken = json!([{"name": "desk", "connected": false, "last_error": "no node"}]);
         let (ok, says, _) = line(desk(broken)).unwrap();
         assert_eq!(
@@ -4388,6 +4654,29 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn the_lines_an_update_compares_stay_when_they_have_nothing_to_say() {
+        let areas = |d: &Value| -> Vec<(String, bool)> {
+            let all = listed(d, &lines(d));
+            let named = all.as_array().unwrap().iter();
+            let named = named.filter(|l| l["area"] == "turns" || l["area"] == "refusals");
+            named.map(|l| (text(&l["area"]), l["ok"] == true)).collect()
+        };
+        let both = vec![("refusals".to_string(), true), ("turns".to_string(), true)];
+        let busy = json!({
+            "diagnostics": [{"code": "turn_refused", "severity": "info", "message": "m", "repair": "r"}],
+            "detached_turns": [{"agent": "a", "session": "cli", "state": "running", "running_ms": 1}],
+        });
+        assert_eq!(areas(&busy), both);
+        let quiet = json!({"diagnostics": [], "detached_turns": []});
+        assert_eq!(areas(&quiet), both);
+        // A daemon that couldn't be asked says nothing about its turns.
+        assert_eq!(areas(&json!({"diagnostics": []})), both[..1]);
+        // With the database's lock lost, nothing else was read.
+        let lost = json!({"diagnostics": [{"code": DATABASE_LOCK_LOST}], "detached_turns": []});
+        assert!(areas(&lost).is_empty());
+    }
+
+    #[test]
     fn a_turn_nobody_waits_on_is_listed_and_red_only_when_it_will_not_stop() {
         let mut d = json!({"detached_turns": [{
             "agent": "slugger", "session": "cli", "transport": "cli", "state": "running",
@@ -4548,6 +4837,38 @@ for line in sys.stdin:
                 "{printed:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_machine_that_reaches_no_model_says_when_it_is_also_short_of_memory() {
+        let unreached = || {
+            let mut d = data();
+            d["diagnostics"] = json!([{"severity": "error", "code": NONE_REACHED,
+                "message": "this machine couldn't reach any", "repair": "r", "actor": "agent-runnable"}]);
+            d
+        };
+        for (pressure, says) in [("critical", true), ("warning", false)] {
+            let mut d = unreached();
+            note_memory(&mut d, &json!({"pressure": pressure}));
+            let lanes: Vec<_> = lines(&d)
+                .into_iter()
+                .filter(|l| l.area == "lanes")
+                .collect();
+            assert_eq!(lanes.len(), 1);
+            assert!(!lanes[0].ok);
+            assert_eq!(
+                lanes[0].says.contains("Memory pressure here is critical"),
+                says,
+                "{}",
+                lanes[0].says
+            );
+        }
+        let mut other = data();
+        other["diagnostics"] = json!([{"severity": "error", "code": "lane_model_unanswered",
+            "message": "m", "repair": "r"}]);
+        let before = other.clone();
+        note_memory(&mut other, &json!({"pressure": "critical"}));
+        assert_eq!(other, before);
     }
 
     #[test]
@@ -4870,6 +5191,18 @@ for line in sys.stdin:
         let mut d = data();
         d["copies"] = json!({"off": "sync_off"});
         assert!(lines(&d).iter().any(|l| l.area == "copies" && !l.ok));
+
+        // It comes after every red line that stops the agent.
+        d["diagnostics"] = json!([{"severity": "error", "code": "agent_name_invalid",
+            "message": "agent.json names no agent", "repair": "name it", "actor": "agent-runnable"}]);
+        let all = lines(&d);
+        let red: Vec<&str> = all
+            .iter()
+            .filter(|l| !l.ok)
+            .map(|l| l.area.as_str())
+            .collect();
+        assert!(red.contains(&"bundle"), "{red:?}");
+        assert_eq!(red.last(), Some(&"copies"), "{red:?}");
     }
 
     #[test]

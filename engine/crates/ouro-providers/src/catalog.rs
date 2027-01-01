@@ -6,7 +6,8 @@ use crate::wire::{
     anthropic_effort, anthropic_effort_levels, openai_effort, retry_after_hint_ms, send_checked,
     with_remaining_wait,
 };
-use ouro_core::exec::{Clock, Effort, ModelError};
+use ouro_core::exec::{Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelRequest};
+use ouro_core::message::estimate_tokens;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -143,18 +144,53 @@ pub fn static_lookup(model: &str) -> &'static StaticModel {
         .unwrap_or(&table.default)
 }
 
-/// Clamps a requested `max_tokens` safely to either a live discovered model limit or a
-/// matched static-catalog limit. Completely unknown models without live discovery keep
-/// their requested value so custom endpoints are not artificially truncated.
-pub fn clamp_max_tokens(requested: u32, model: &str, discovered_limit: Option<u32>) -> u32 {
-    if let Some(limit) = discovered_limit.filter(|l| *l > 0) {
-        return requested.min(limit).max(1);
+/// The bytes of a request counted as one token when working out the room left for output.
+// 3: slugger-mini-ouroboros-3921, 2026-12-30, fewer than the 4 the budget counts, since code and
+// JSON pack tighter than prose; guess, not measured. A provider that finds the sum too big is asked
+// again with the default limit (`wire::ask_with_room`), so a wrong guess costs one refused request.
+const BYTES_PER_TOKEN: usize = 3;
+
+/// The output token limit `req` is sent with. A limit the lane set wins, down to what the model can
+/// write. With none set, it is all the model can write, as far as its context window has room beside
+/// the prompt, and never below [`DEFAULT_MAX_TOKENS`] for want of room.
+///
+/// What it can write is what this route `discovered`, else the built-in table's figure. A listing
+/// may be another provider's, so it never changes a limit the lane set; without one, a listing's
+/// higher figure is tried, since a refusal of it is asked again (`wire::ask_with_room`). A model
+/// nobody knows gets the default, or the lane's own number.
+pub fn output_limit(req: &ModelRequest, discovered: Option<u32>) -> u32 {
+    let entry = static_lookup(&req.model);
+    let known = (!entry.prefix.is_empty()).then_some(entry.max_output_tokens);
+    let most = discovered
+        .or_else(|| match req.max_tokens {
+            Some(_) => known,
+            None => known.max(listed(&req.model).and_then(|d| d.max_output_tokens)),
+        })
+        .filter(|limit| *limit > 0);
+    match (req.max_tokens, most) {
+        (Some(asked), Some(most)) => asked.min(most).max(1),
+        (Some(asked), None) => asked.max(1),
+        (None, None) => DEFAULT_MAX_TOKENS,
+        (None, Some(most)) => {
+            let window = model_context_window(&req.model);
+            let room = window.saturating_sub(prompt_bytes(req).div_ceil(BYTES_PER_TOKEN));
+            let room = u32::try_from(room).unwrap_or(u32::MAX);
+            most.min(room.max(DEFAULT_MAX_TOKENS))
+        }
     }
-    let entry = static_lookup(model);
-    if !entry.prefix.is_empty() && entry.max_output_tokens > 0 {
-        return requested.min(entry.max_output_tokens).max(1);
-    }
-    requested.max(1)
+}
+
+/// How long a request's prompt is, with an image counted as the tokens it stands for and not as
+/// its bytes.
+fn prompt_bytes(req: &ModelRequest) -> usize {
+    let system: usize = req.system.iter().map(|s| s.text.len()).sum();
+    let tools: usize = req
+        .tools
+        .iter()
+        .map(|t| t.name.len() + t.description.len() + t.input_schema.to_string().len())
+        .sum();
+    // It counts four bytes to a token.
+    system + tools + estimate_tokens(&req.messages).saturating_mul(4)
 }
 
 /// Returns the model's context window: what a live provider listing in this process said of it,

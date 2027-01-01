@@ -76,7 +76,7 @@ impl Gate {
         self.cv.notify_all();
         let (_state, wait) = self
             .cv
-            .wait_timeout_while(state, T, |s| s.1 < arrival)
+            .wait_timeout_while(state, PARKED, |s| s.1 < arrival)
             .unwrap();
         assert!(!wait.timed_out(), "the turn was never let go");
     }
@@ -214,6 +214,36 @@ fn a_sense_that_stays_connected_gets_the_answer_once_the_model_is_back() {
     assert_eq!(replayed.len(), 1);
     assert_eq!(replayed[0].attrs["key"], json!(KEY));
     assert!(rig.host.take_alerts().is_empty());
+    client.shutdown();
+}
+
+/// A replay that comes due while the store can't be read waits another minute, and then runs.
+#[test]
+fn a_replay_the_store_could_not_claim_is_tried_again() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    provider.set_down(false);
+    clock.advance(15_000);
+
+    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
+    db.execute_batch("ALTER TABLE turn_attempts RENAME TO unreadable")
+        .unwrap();
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    db.execute_batch("ALTER TABLE unreadable RENAME TO turn_attempts")
+        .unwrap();
+    let alerts = rig.host.take_alerts();
+    assert!(alerts.iter().any(|a| a.kind == "outage_replay_failed"));
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+
+    clock.advance(59_999);
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    clock.advance(1);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Completed, 2));
+    assert_eq!(rec.texts()[1..], ["answer: are you there?"]);
     client.shutdown();
 }
 
@@ -732,4 +762,221 @@ fn separate_bursts_during_an_outage_get_separate_answers() {
         ]
     );
     client.shutdown();
+}
+
+fn barge(rig: &Rig, client: &SenseClient, message: Option<&str>) {
+    barge_in(rig, client, "c1", message);
+}
+
+fn barge_in(rig: &Rig, client: &SenseClient, chat: &str, message: Option<&str>) {
+    let handled = host_events(rig, "turn_barged_in").len();
+    client
+        .send_barge_in(&BargeIn {
+            transport: "chat-dm".into(),
+            call_id: chat.into(),
+            message: message.map(String::from),
+        })
+        .unwrap();
+    wait_for("barge-in handled", || {
+        host_events(rig, "turn_barged_in").len() > handled
+    });
+}
+
+#[test]
+fn stopping_a_queued_turn_leaves_the_running_one_alone() {
+    let (gate, ran) = (Arc::new(Gate::default()), Arc::new(Mutex::new(Vec::new())));
+    let (g, r) = (gate.clone(), ran.clone());
+    let runner = FnRunner::new(move |req, _| {
+        g.pass();
+        let cancelled = req.cancel.is_cancelled();
+        r.lock().unwrap().push((req.text.clone(), cancelled));
+        TurnReply::Text(format!("answer: {}", req.text))
+    });
+    let (rig, clock) = rig(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    let queued = |key: &str, text: &str| InboundParams {
+        transport_meta: json!({"mode": QUEUE_MODE}),
+        ..dm(key, text)
+    };
+    client.send_inbound(&queued("m1", "first")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&queued("m2", "second")).unwrap();
+    client.send_inbound(&queued("m3", "third")).unwrap();
+
+    barge(&rig, &client, Some("m2"));
+    assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed, "stopped");
+    barge(&rig, &client, Some("gone"));
+    gate.release();
+    gate.wait_reached(2);
+    barge(&rig, &client, Some("m3"));
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+
+    assert_eq!(
+        *ran.lock().unwrap(),
+        [("first".to_string(), false), ("third".to_string(), true)]
+    );
+    assert_eq!(rec.texts(), ["answer: first"]);
+    assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+    clock.advance(DAY_MS);
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    client.shutdown();
+}
+
+#[test]
+fn stopping_a_turn_whose_wait_is_over_but_has_not_started_ends_it() {
+    let (gate, provider) = (Arc::new(Gate::default()), Arc::new(Provider::default()));
+    let (rig, clock) = burst_rig(&provider, &gate);
+    let (client, rec) = typing_chat(&rig);
+    provider.set_down(true);
+    queue_pair(&rig, &client, &gate, 1, || {
+        client.send_inbound(&dm("m1", "flight is 1")).unwrap();
+        client.send_inbound(&dm("m2", "**4")).unwrap();
+    });
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+
+    provider.set_down(false);
+    clock.advance(15_000);
+    let mut hold = dm("hold-2", "hold");
+    hold.thread_id = Some("hold".into());
+    hold.transport_meta = json!({"mode": QUEUE_MODE});
+    client.send_inbound(&hold).unwrap();
+    gate.wait_reached(2);
+    assert_eq!(rig.host.poll_outage_replays(), 2);
+    barge(&rig, &client, Some("m1"));
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+
+    assert_eq!(provider.runs(), 1);
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
+    assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed);
+    assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+    assert_eq!(keys(&rec), [format!("notice:{KEY}:1:1")]);
+    client.shutdown();
+}
+
+#[test]
+fn stopping_a_turn_held_back_from_its_replay_ends_the_rest_of_its_burst_too() {
+    let (gate, provider) = (Arc::new(Gate::default()), Arc::new(Provider::default()));
+    let (rig, clock) = burst_rig(&provider, &gate);
+    let (client, rec) = typing_chat(&rig);
+    provider.set_down(true);
+    queue_pair(&rig, &client, &gate, 1, || {
+        client.send_inbound(&dm("m1", "flight is 1")).unwrap();
+        client.send_inbound(&dm("m2", "**4")).unwrap();
+    });
+    // What may be its approval card is still unconfirmed, so it isn't replayed, but "m2" is.
+    rig.store
+        .begin_side_effect(
+            &SideEffectAttempt {
+                idempotency_key: &format!("out:{KEY}:1"),
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            START_MS,
+        )
+        .unwrap();
+
+    provider.set_down(false);
+    clock.advance(15_000);
+    let mut hold = dm("hold-2", "hold");
+    hold.thread_id = Some("hold".into());
+    hold.transport_meta = json!({"mode": QUEUE_MODE});
+    client.send_inbound(&hold).unwrap();
+    gate.wait_reached(2);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Pending);
+    barge(&rig, &client, Some("m1"));
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+
+    assert_eq!(provider.runs(), 1, "neither runs again");
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
+    assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed);
+    assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+    assert_eq!(keys(&rec), [format!("notice:{KEY}:1:1")]);
+    client.shutdown();
+}
+
+#[test]
+fn stopping_a_failed_turn_that_no_replay_is_booked_for_ends_it() {
+    let provider = Arc::new(Provider::default());
+    let (rig, _clock) = rig(provider.runner(), |c| c.outage_replay.backoff_ms = vec![]);
+    let (client, _rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    barge(&rig, &client, Some("m1"));
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
+    assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn stopping_a_turn_that_waits_ends_it_and_no_other() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    client.send_inbound(&dm("m2", "and later?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+
+    let barge = |message| barge(&rig, &client, message);
+    barge(None);
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Pending, "talked over");
+    barge(Some("m1"));
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed, "stopped");
+    assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+
+    provider.set_down(false);
+    clock.advance(DAY_MS);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed);
+    let answers = rec.texts();
+    let answers: Vec<_> = answers.iter().filter(|t| t.starts_with("answer")).collect();
+    assert_eq!(answers, ["answer: and later?"]);
+    client.shutdown();
+}
+
+#[test]
+fn stopping_a_turn_whose_chat_waits_for_a_place_ends_it() {
+    for behind in [false, true] {
+        let (gate, ran) = (Arc::new(Gate::default()), Arc::new(Mutex::new(Vec::new())));
+        let (g, r) = (gate.clone(), ran.clone());
+        let runner = FnRunner::new(move |req, _| {
+            r.lock().unwrap().push(req.text.clone());
+            if req.text == "first" {
+                g.pass();
+            }
+            TurnReply::Text(format!("answer: {}", req.text))
+        });
+        let (rig, clock) = rig(runner, |cfg| cfg.max_queued_turns = 1);
+        let (client, rec) = connected(&rig, text_caps());
+        client.send_inbound(&dm("m1", "first")).unwrap();
+        gate.wait_reached(1);
+        let elsewhere = |key: &str, text: &str| {
+            let message = inbound("chat-dm", "c2", "alice-ext", key, text);
+            client.send_inbound(&message).unwrap();
+        };
+        elsewhere("m2", "second");
+        if behind {
+            elsewhere("m3", "third");
+        }
+        barge_in(&rig, &client, "c2", Some("m2"));
+        assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed, "at once");
+        if !behind {
+            elsewhere("m3", "third");
+        }
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+
+        assert_eq!(*ran.lock().unwrap(), ["first", "third"]);
+        assert_eq!(rec.texts(), ["answer: first", "answer: third"]);
+        assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+        clock.advance(DAY_MS);
+        assert_eq!(rig.host.poll_outage_replays(), 0);
+        assert_eq!(rig.host.idle_counts(), (0, 0), "each is let go of once");
+        client.shutdown();
+    }
 }

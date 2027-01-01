@@ -119,7 +119,8 @@ fn a_command_with_no_flag_finds_the_only_agent_on_ouro_v2() {
     let none = status(&elsewhere);
     assert_eq!(none["error"]["code"], "agent_not_found", "{none}");
     let fix = none["error"]["fix"].as_str().unwrap();
-    assert!(fix.contains("`ouro hatch`"), "{fix}");
+    assert!(fix.contains("`npx ouro.bot@latest hatch`"), "{fix}");
+    assert!(fix.contains("`ouro-v2 up --synthetic`"), "{fix}");
 
     // None of these is an agent it may pick: v1's, a library, and one that is turned off.
     agent("butler", "{}", "{}");
@@ -176,6 +177,20 @@ fn a_command_with_no_flag_finds_the_only_agent_on_ouro_v2() {
         several["error"]["fix"],
         "run it again with `--agent 'my pal'` or `--agent twin`"
     );
+    // One on v1 may be running there, so nobody is told to start it here.
+    let lane = serde_json::json!({"provider": "synthetic", "model": "synthetic-1"});
+    let ready = serde_json::json!({"outward": lane, "inner": lane});
+    write(&agents.join("old.ouro/agent.json"), &ready.to_string());
+    write(&agents.join("old.ouro/bundle-meta.json"), "{}");
+    let old = typed(&home, &elsewhere, &["status", "--agent", "old"]);
+    assert_eq!(old["summary"], "agent old: not running on ouro-v2", "{old}");
+    assert_eq!(old["data"]["ready"], true, "{old}");
+    assert_eq!(old["data"]["status"], "on_v1", "{old}");
+    // v1 may be answering there, so ouro-v2 doesn't say it can't.
+    let data = old["data"].as_object().unwrap();
+    assert!(data["can_answer"].is_null(), "{old}");
+    assert!(data["cannot_answer"].is_null(), "{old}");
+    assert!(!old["next"].to_string().contains("ouro-v2 up"), "{old}");
     let nobody = typed(&home, &elsewhere, &["status", "--agent", "nobody"]);
     let fix = nobody["error"]["fix"].as_str().unwrap();
     assert!(fix.contains("--agent 'my pal'"), "{fix}");
@@ -183,4 +198,75 @@ fn a_command_with_no_flag_finds_the_only_agent_on_ouro_v2() {
         typed(&home, &elsewhere, &["status", "--agent", "twin"])["data"]["agent"],
         "twin"
     );
+}
+
+#[test]
+fn up_synthetic_with_no_agent_makes_one_to_try_that_gives_way_to_a_real_one() {
+    let dir = tempfile::tempdir().unwrap();
+    // Not in a folder of its own: macOS allows 103 bytes for the path of the daemon's sense socket,
+    // and its temporary folder takes 59 of them.
+    let home = dir.path().to_path_buf();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let tryout = home.join("AgentBundles/tryout.ouro");
+
+    // Only that command makes one, and only when nobody was named.
+    let named = typed(
+        &home,
+        &elsewhere,
+        &["up", "--synthetic", "--agent", "nobody"],
+    );
+    assert_eq!(named["error"]["code"], "agent_not_found", "{named}");
+    let check = typed(&home, &elsewhere, &["up", "--synthetic", "--check"]);
+    assert_eq!(check["ok"], true, "{check}");
+    assert!(!tryout.exists());
+
+    let up = typed(&home, &elsewhere, &["up", "--synthetic"]);
+    let status = typed(&home, &elsewhere, &["status"]);
+    let said = typed(&home, &elsewhere, &["run-turn", "--message", "hello there"]);
+    let again = typed(&home, &elsewhere, &["up", "--synthetic"]);
+    let down = typed(&home, &elsewhere, &["down"]);
+    let after = typed(&home, &elsewhere, &["status"]);
+
+    assert_eq!(up["ok"], true, "{up}");
+    assert_eq!(up["data"]["made"]["agent"], "tryout", "{up}");
+    assert_eq!(up["next"][0]["command"], "ouro-v2 chat --agent tryout");
+    assert_eq!(status["data"]["ready"], true, "{status}");
+    assert_eq!(status["data"]["daemon_running"], true, "{status}");
+    assert!(
+        said.to_string().contains("synthetic reply: hello there"),
+        "{said}"
+    );
+    assert_eq!(again["data"]["already_running"], true, "{again}");
+    assert!(again["data"]["made"].is_null(), "{again}");
+    assert_eq!(down["ok"], true, "{down}");
+    assert_eq!(after["summary"], "agent tryout: stopped", "{after}");
+    assert_eq!(after["data"]["message"], "Agent `tryout` is stopped");
+
+    let real = home.join("AgentBundles/pebble.ouro");
+    write(&real.join("agent.json"), "{}");
+    write(&real.join("bundle-meta.json"), r#"{"engine": "rust-v2"}"#);
+    assert_eq!(
+        typed(&home, &elsewhere, &["status"])["data"]["agent"],
+        "pebble"
+    );
+}
+
+#[test]
+fn a_folder_already_called_tryout_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let theirs = home.join("AgentBundles/tryout.ouro/notes.md");
+    write(&theirs, "mine");
+    let up = typed(&home, dir.path(), &["up", "--synthetic"]);
+    assert_eq!(up["ok"], false, "{up}");
+    assert!(
+        up["error"]["fix"]
+            .as_str()
+            .unwrap()
+            .contains("nothing else is at that path"),
+        "{up}"
+    );
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "mine");
+    assert!(!theirs.with_file_name("agent.json").exists());
 }

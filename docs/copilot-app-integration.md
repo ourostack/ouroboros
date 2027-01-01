@@ -111,6 +111,7 @@ The client's prompts run at trust level `own` on the `outward` provider lane. To
 - **`session/cancel` stops the turn's model and tools**, and the prompt answers `cancelled`. No more text is sent after the cancel.
 - **Approvals show the tool call first.** The client gets a `tool_call` with the tool's name and input, then a permission request for it. Allowing it moves the call to `in_progress`, then `completed`; rejecting it marks it `failed` with "Not approved", and the tool does not run. If the client cancels instead of answering, the tool does not run, and the session's next prompt declines the approval before the turn starts, so the conversation carries on.
 - **Each ACP session is its own conversation**, kept by the daemon as session `acp:<sessionId>`.
+- **A closed chat can be opened again.** `session/load` opens a saved ACP chat by its `sessionId`, in the folder and with the MCP servers the client names, checked as in `session/new`. The client first gets what was said, as `user_message_chunk` and `agent_message_chunk` updates, without tool calls. An approval the chat was still waiting for is declined at the next prompt. An id with no saved chat gets `-32002`. A chat held at a higher trust than the server's `--trust` is refused, and the error names the trust to start with. So is the next prompt in a chat that a server of higher trust has gone on with since.
 
 | What happened | `stopReason` | What the client is shown |
 |---|---|---|
@@ -125,7 +126,6 @@ ACP defines `refusal` as a turn whose prompt is left out of everything the agent
 
 ## Limits
 
-- **ACP clients cannot resume a session.** `acp-serve` does not offer `session/load`, so reopening a client starts a new conversation. Offering it needs a change in the ACP server.
 - **ACP tool progress covers approval-gated tools only.** The daemon does not yet report each tool call to `acp-serve` while a turn runs.
 - **`acp-serve` runs turns in its own process** against the bundle. It does not attach to a running daemon, so the daemon's status does not show its turns.
 - **Loopback `ws://` only.** `wss://` is not implemented, and non-loopback addresses are refused.

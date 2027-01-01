@@ -4,10 +4,10 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 /// Settles `can_answer` where no daemon gave it: a daemon that is starting or silent hasn't said,
-/// and without one nothing answers.
+/// ouro-v2 can't tell for an agent on v1, and without a daemon nothing answers.
 pub(crate) fn settle(status: &mut Value) {
     let (can, cannot) = match status["status"].as_str() {
-        Some("starting" | "not_answering") => (Value::Null, Value::Null),
+        Some("starting" | "not_answering" | "on_v1") => (Value::Null, Value::Null),
         _ if status["daemon_running"] == false => (json!(false), json!({"reason": "not_running"})),
         _ => return,
     };

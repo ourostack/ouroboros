@@ -13,21 +13,35 @@ use ouro_core::{
     CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust,
 };
-use ouro_sandbox::{GUEST_PROGRAMS, Sandbox, SandboxSpec};
+use ouro_sandbox::{GUEST_PROGRAMS, Limits, Sandbox, SandboxSpec};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// The most `timeout_ms` can ask for in a sandbox that otherwise stops a command at `default_ms`.
+fn cap_ms(default_ms: u64) -> u64 {
+    default_ms.max(MAX_SHELL_TIMEOUT_MS)
+}
+
+/// The longest a `shell` call with `input` holds its turn under the default limits; 0 when its
+/// command runs in the background.
+pub fn held_ms(input: &Value) -> u64 {
+    let background = input["background"].as_bool().unwrap_or(false);
+    if background || !matches!(crate::monitor::Request::parse(input), Ok(None)) {
+        return 0;
+    }
+    let default_ms = Limits::default().timeout_ms;
+    let asked = input["timeout_ms"].as_u64();
+    asked.map_or(default_ms, |ms| ms.clamp(1, cap_ms(default_ms)))
+}
+
 /// The lines that open stdout and stderr in a saved full output.
-const STDOUT_HEADER: &str = "--- stdout ---";
 const STDERR_HEADER: &str = "--- stderr ---";
 
-/// A saved full output after scrubbing: how many lines it has, where stderr starts, and which
-/// streams reached the sandbox's capture limit, so their ends were not kept.
+/// A saved full output after scrubbing: how many lines it has and where stderr starts.
 struct SavedOutput {
     lines: usize,
     stderr_from: Option<usize>,
-    cut_streams: Vec<&'static str>,
 }
 
 /// `4 MiB`, `64 KiB` or `100 bytes`.
@@ -44,6 +58,13 @@ fn size(bytes: usize) -> String {
 /// What a sandboxed turn is told when its command fails. A refusal reads differently in every program
 /// (or not at all), so this states the limits instead of guessing from the output.
 fn if_blocked(guest: bool, editors: bool) -> Value {
+    if cfg!(windows) {
+        return json!({
+            "by": "the Windows shell sandbox",
+            "why": "AppContainer commands can run system programs but cannot open bundle files or use the network",
+            "fix": "use read_file or write_file for files this turn can reach; run commands in the foreground at the bundle root",
+        });
+    }
     let mut told = json!({
         "by": "the shell sandbox",
         "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, of the agent's bundle only `skills` and the files sent in that chat), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), can't remove or rename a folder it was given, only change what is in it, and has no network or keychain; a guest's makes no symbolic links or named pipes",
@@ -206,8 +227,7 @@ impl ShellTools {
         };
         let mut spec = self.effective_spec(ctx);
         if let Some(ms) = a.get("timeout_ms").and_then(Value::as_u64) {
-            let cap = self.spec.limits.timeout_ms.max(MAX_SHELL_TIMEOUT_MS);
-            spec = spec.timeout_ms(ms.clamp(1, cap));
+            spec = spec.timeout_ms(ms.clamp(1, cap_ms(self.spec.limits.timeout_ms)));
         }
         if let Some(monitor) = monitor {
             let id = self
@@ -269,7 +289,7 @@ impl ShellTools {
         let full_output_note = out
             .overflow_artifact
             .as_deref()
-            .and_then(|path| self.settle_overflow(path));
+            .and_then(|path| self.settle_overflow(path, &out.cut_streams));
         let mut body = json!({
             "exit_code": out.exit_code,
             "stdout": stdout,
@@ -284,14 +304,21 @@ impl ShellTools {
             body["if_blocked"] = if_blocked(spec.guest, self.place.is_editors());
         }
         if out.timed_out {
+            let more = if out.backend == "windows" {
+                ""
+            } else {
+                " or run it with background: true"
+            };
             body["note"] = json!(format!(
-                "stopped at the {} ms time limit; raise timeout_ms (up to {MAX_SHELL_TIMEOUT_MS}) or run it with background: true",
+                "stopped at the {} ms time limit; raise timeout_ms (up to {MAX_SHELL_TIMEOUT_MS}){more}",
                 spec.limits.timeout_ms
             ));
         } else if out.cancelled {
             body["note"] = json!("stopped because the turn was cancelled");
         }
-        if ctx.trust.is_guest() && body["output_truncated"] == true {
+        if out.backend == "windows" && body["output_truncated"] == true {
+            body["full_output_note"] = json!("the rest wasn't kept; narrow the command's output");
+        } else if ctx.trust.is_guest() && body["output_truncated"] == true {
             body["full_output_note"] = json!(
                 "the rest wasn't kept; send long output to a file in $TMPDIR and read it in parts"
             );
@@ -308,15 +335,15 @@ impl ShellTools {
 
     /// Scrubs the full output the sandbox saved raw, so a secret the inline output hides is not
     /// kept on disk or shown by a later read_file range that splits it, and returns how to page
-    /// it when the file tools can reach it.
-    fn settle_overflow(&self, path: &Path) -> Option<String> {
+    /// it when the file tools can reach it. The ends of `cut_streams` were not kept.
+    fn settle_overflow(&self, path: &Path, cut_streams: &[&str]) -> Option<String> {
         let text = std::fs::read_to_string(path).ok()?;
         let cap = self.spec.limits.max_capture_bytes;
         let clean = self.redactor.redact(&text);
         if clean != text {
             std::fs::write(path, clean.as_bytes()).ok()?;
         }
-        let saved = measure_saved_output(&text, &clean, cap);
+        let saved = measure_saved_output(&clean);
         let resolved = contain(&self.place.root, &path.to_string_lossy()).ok()?;
         let root = self.place.root.canonicalize().ok()?;
         let rel = resolved
@@ -328,7 +355,7 @@ impl ShellTools {
             .stderr_from
             .map(|line| format!(" and stderr from line {line}"))
             .unwrap_or_default();
-        let (all, cut) = if saved.cut_streams.is_empty() {
+        let (all, cut) = if cut_streams.is_empty() {
             ("All ", String::new())
         } else {
             (
@@ -336,7 +363,7 @@ impl ShellTools {
                 format!(
                     " Only the first {} of {} was kept.",
                     size(cap),
-                    saved.cut_streams.join(" and ")
+                    cut_streams.join(" and ")
                 ),
             )
         };
@@ -377,32 +404,18 @@ impl ShellTools {
     }
 }
 
-/// Measures a saved full output: its scrubbed lines, where stderr starts (the line after the
-/// first stderr header, which follows stdout) and, from the raw text as the sandbox wrote it,
-/// which streams filled the `cap` bytes it keeps of each.
-fn measure_saved_output(raw: &str, clean: &str, cap: usize) -> SavedOutput {
+/// Measures a saved full output: its scrubbed lines and where stderr starts (the line after the
+/// first stderr header, which follows stdout).
+fn measure_saved_output(clean: &str) -> SavedOutput {
     let mut saved = SavedOutput {
         lines: 0,
         stderr_from: None,
-        cut_streams: Vec::new(),
     };
     for (i, line) in clean.lines().enumerate() {
         if saved.stderr_from.is_none() && i > 0 && line == STDERR_HEADER {
             saved.stderr_from = Some(i + 2);
         }
         saved.lines = i + 1;
-    }
-    let body = raw
-        .strip_prefix(STDOUT_HEADER)
-        .and_then(|rest| rest.strip_prefix('\n'))
-        .unwrap_or(raw);
-    let separator = format!("\n{STDERR_HEADER}\n");
-    let (stdout, stderr) = body.split_once(&separator).unwrap_or((body, ""));
-    let stderr = stderr.strip_suffix('\n').unwrap_or(stderr);
-    for (name, stream) in [("stdout", stdout), ("stderr", stderr)] {
-        if stream.len() >= cap {
-            saved.cut_streams.push(name);
-        }
     }
     saved
 }
@@ -423,9 +436,13 @@ impl ToolExecutor for ShellTools {
         } else {
             " in sh"
         };
+        let confinement = if cfg!(windows) {
+            "otherwise run foreground commands at the bundle root without bundle files or network. Use file tools for permitted files. background and wake_on require Family trust on Windows."
+        } else {
+            "else a sandbox keeps it to the workspace (read-only in editor sessions) and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, only everyday commands (no Python or Git)."
+        };
         let shell_description = format!(
-            "Run a shell command{}. Unsandboxed in a Family turn (owner and family); else a sandbox keeps it to the workspace (read-only in editor sessions) and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, only everyday commands (no Python or Git). `sandbox` in the result says which. Output past {} per stream is in `full_output`'s file, except for guests. background true returns a job_id valid after a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
-            in_shell,
+            "Run a shell command{in_shell}. Unsandboxed in a Family turn (owner and family); {confinement} `sandbox` in the result says which. Output past {} per stream is in `full_output`'s file, except for guests. background true returns a job_id valid after a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
             size(self.spec.limits.max_capture_bytes)
         );
         vec![
@@ -504,16 +521,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn saved_output_is_measured_and_capped_streams_are_named() {
+    fn saved_output_is_measured() {
         let raw = "--- stdout ---\none\ntwo\n--- stderr ---\noops\n";
-        let saved = measure_saved_output(raw, raw, 100);
+        let saved = measure_saved_output(raw);
         assert_eq!(saved.lines, 5);
         assert_eq!(saved.stderr_from, Some(5));
-        assert!(saved.cut_streams.is_empty());
-        let capped = measure_saved_output(raw, raw, 4);
-        assert_eq!(capped.cut_streams, vec!["stdout", "stderr"]);
         let quiet = "--- stdout ---\n\n--- stderr ---\n\n";
-        assert_eq!(measure_saved_output(quiet, quiet, 100).stderr_from, Some(4));
+        assert_eq!(measure_saved_output(quiet).stderr_from, Some(4));
         assert_eq!(size(4 << 20), "4 MiB");
         assert_eq!(size(64 << 10), "64 KiB");
         assert_eq!(size(100), "100 bytes");

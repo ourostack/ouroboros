@@ -25,24 +25,25 @@ mod outbox;
 pub mod realtime;
 pub mod server;
 pub mod speech;
+mod talk;
 pub mod twilio;
 
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
-use ouro_sense_sdk::{Capabilities, ClientConfig, HealthStatus, SenseClient, now_ms};
+use ouro_sense_sdk::{ActionName, Capabilities, ClientConfig, HealthStatus, SenseClient, now_ms};
 use ouro_voice_sense::auth::PendingCallRegistry;
 use ouro_voice_sense::control::voice_action_capabilities;
 use ouro_voice_sense::reconnect::ReconnectConfig;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub use handler::{
-    ActiveCallState, CallControlSink, CallLeg, ModelEvents, NO_MEDIA_ACTUATOR, PromptDelivery,
-    ShutdownSignal, TranscriptionRecovery, UnconfiguredCallControl, VoiceHandler,
-    media_unavailable,
+    ActiveCallState, CallControlSink, CallLeg, ModelEvents, NO_MEDIA_ACTUATOR, ShutdownSignal,
+    UnconfiguredCallControl, VoiceHandler, media_unavailable,
 };
 pub use server::VoiceHttpServer;
 
@@ -72,6 +73,22 @@ pub fn capabilities(media_live: bool) -> Capabilities {
     }
 }
 
+/// [`capabilities`], with following a call when the model behind `control` may hold one by itself.
+pub(crate) fn capabilities_of(control: &dyn CallControlSink) -> Capabilities {
+    let mut can = capabilities(control.media_actuator().is_some());
+    if control.talks() {
+        // No call shows a card. The host only sends one, rather than words like any other, to a
+        // sense that takes them, and then it can hear that nobody on this call could answer it.
+        can.composed_ui = true;
+        can.actions.push(ActionName::VoiceFollow.as_str().into());
+    }
+    can
+}
+
+/// Twilio sends sound all through a call, so this long without any is unusual. Chosen by the agent
+/// on issue 5606 on 2026-12-31; a guess: long enough for a network to recover.
+const LINE_WAIT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone)]
 pub struct VoiceConfig {
     pub agent_id: String,
@@ -83,6 +100,9 @@ pub struct VoiceConfig {
     pub reconnect: ReconnectConfig,
     /// What a call to the agent is answered with, before any turn. Without it, a turn answers.
     pub greeting: Option<String>,
+    /// How long a call's stream can bring nothing before it is asked whether it is still there,
+    /// and then how long it has to answer.
+    pub line_wait: Duration,
 }
 
 impl VoiceConfig {
@@ -102,6 +122,7 @@ impl VoiceConfig {
             max_audio_bytes: 10 * 1024 * 1024,
             reconnect: ReconnectConfig::default(),
             greeting: None,
+            line_wait: LINE_WAIT,
         }
     }
 }
@@ -124,6 +145,7 @@ impl VoiceSense {
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<Self> {
         let media_live = control.media_actuator().is_some();
+        let can = capabilities_of(&*control);
         let pending = Arc::new(PendingCallRegistry::new(512));
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(VoiceHandler::new(
@@ -134,11 +156,12 @@ impl VoiceSense {
             Arc::clone(&shutdown),
         ));
         let client = Arc::new(SenseClient::start(
-            ClientConfig::new(SENSE_ID, sense_token, capabilities(media_live)),
+            ClientConfig::new(SENSE_ID, sense_token, can),
             host,
             Arc::clone(&handler) as Arc<dyn ouro_sense_sdk::SenseHandler>,
             Arc::clone(&telemetry),
         ));
+        handler.belongs_to(&cfg.agent_id);
         if let Some(greeting) = &cfg.greeting {
             handler.get_ready(greeting);
         }
@@ -190,16 +213,72 @@ impl VoiceSense {
         self.shutdown.wait(for_up_to)
     }
 
+    /// Runs until the host shuts the sense down, or whatever started this process ends it with a
+    /// signal, as a restart does. Either way it stops as [`Self::stop`] does.
+    pub fn run(self) {
+        let told = signals::watch();
+        while !self.shutdown.wait(Duration::from_millis(100)) {
+            if told.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+        }
+        self.stop();
+        signals::end_by(told.load(Ordering::SeqCst));
+    }
+
     pub fn stop(mut self) {
         if let Some(s) = self.server.take() {
             s.stop();
         }
+        // While the host can still be told.
+        self.handler.tell_every_end(&self.client);
         self.shutdown.trigger();
         if let Some(t) = self.health_upkeep.take() {
             let _ = t.join();
         }
         self.client.shutdown();
         self.handler.wait_delivered();
+    }
+}
+
+/// The signals that ask the sense to end.
+mod signals {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Holds the signal once one came. A second one ends the process at once.
+    pub fn watch() -> Arc<AtomicUsize> {
+        let told = Arc::new(AtomicUsize::new(0));
+        #[cfg(unix)]
+        {
+            use signal_hook::consts::{SIGINT, SIGTERM};
+            use signal_hook::flag;
+            let again = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            for signal in [SIGTERM, SIGINT] {
+                // In this order, so the first one only sets the flag. One that can't be watched
+                // ends the process as it would have.
+                let _ = flag::register_conditional_default(signal, Arc::clone(&again))
+                    .and_then(|_| flag::register(signal, Arc::clone(&again)))
+                    .and_then(|_| {
+                        flag::register_usize(
+                            signal,
+                            Arc::clone(&told),
+                            signal.unsigned_abs() as usize,
+                        )
+                    });
+            }
+        }
+        told
+    }
+
+    /// Ends the process by `signal`, so whoever sent it sees what it asked for.
+    pub fn end_by(signal: usize) {
+        #[cfg(unix)]
+        if let Some(signal) = i32::try_from(signal).ok().filter(|signal| *signal != 0) {
+            let _ = signal_hook::low_level::emulate_default_handler(signal);
+        }
+        #[cfg(not(unix))]
+        let _ = signal;
     }
 }
 

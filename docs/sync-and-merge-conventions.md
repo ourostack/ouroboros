@@ -27,49 +27,30 @@ Planner/doer/merger should read `AGENTS.md` to discover that location rather tha
 
 ## Conflict Resolution
 
-**A follow-up can settle a conflict between tips only if the queue can replay the earlier commits.** Don't merge `main` into the branch. The queue can skip the merge commit that holds the resolution, even when GitHub says `MERGEABLE` ([#2681](https://github.com/ourostack/ouroboros/issues/2681)).
+**If you pushed the branch's last commit yourself, settle the conflict on that branch.** The pull request keeps its number, description, comments and links.
 
-For a PR from this repository targeting `main`, confirm the [queue still rebases](https://github.com/ourostack/ouroboros/rules/28263131). Start on the clean PR branch. Fetch both branches and record their full commit IDs. Compare the PR head with your own last push and confirm your local branch contains it. If the branch is shared, another writer pushed or ownership or authority to update it is uncertain, [prepare a replacement](#replacement) without changing their branch.
+The [queue rebases](https://github.com/ourostack/ouroboros/rules/28263131): it replays each commit on `main` by itself and leaves merge commits out. So don't merge `main` in, because the resolution would be dropped with the merge, even when GitHub says `MERGEABLE` ([#2681](https://github.com/ourostack/ouroboros/issues/2681)). A new commit on top doesn't help either when an earlier one conflicts.
 
-### Normal push
+### On the same pull request
 
-Check `git replay -h` for `--linearize` and `--ref-action` ([Git 2.56](https://github.com/git/git/blob/v2.56.0/Documentation/RelNotes/2.56.0.adoc)). If either is missing, use a [replacement](#replacement). An unsupported command proves nothing about replay. Stop on other errors, including missing history or refs.
+**Check that the last push was yours.** Agents share a GitHub account, so a commit under its name can be another agent's. Yours is the newest `update by push` in `git reflog show --format='%H %gs' refs/remotes/origin/<branch>`, it's also in the log of the local branch you pushed it from (`git reflog show --format=%H <local branch>`), and `git ls-remote origin <branch>` still shows it. A commit you only fetched isn't yours. Worktrees of one clone share these logs, so they confirm a push you know this session, or the one it continues, made. If you can't tell, or somebody else is working on the branch, [open a replacement](#replacement).
 
-Run these separately. `merge-tree` checks the tips; `replay` tries the individual commits. Keep `--ref-action=print`: without it `git replay` can move branches. Never apply its output.
+1. **Fetch:** `git fetch origin`. Start with nothing uncommitted, on a branch whose history still holds the commit you last pushed. The old tip stays in `git reflog show <branch>`.
+2. **Join the commits if a replay can't work:** the branch merged `main`, or one commit undoes what another did. This keeps the files as they are, in one commit: `git reset --soft "$(git merge-base HEAD origin/main)" && git commit -m "<what the pull request does>"`. Keep every author's credit.
+3. **Rebase:** `git rebase --no-update-refs origin/main`. Settle each conflict so that both sides' intent stays, then `GIT_EDITOR=true git rebase --continue` until it's finished.
+4. **Check the result:** read `git diff origin/main...HEAD` against what the pull request changed before, and rerun the tests for what the conflict touched. If settling it took a judgement, have somebody else read that part.
+5. **Push the branch by name, never `HEAD`:** `git push --force-with-lease=<branch>:<full SHA you last pushed> origin <branch>`. In an unfinished rebase `HEAD` holds only what has been replayed so far, so pushing it would drop the rest or empty the pull request. If you settled the conflict on another branch, push that one: `origin <other>:<branch>`.
+6. **See that it will merge:** `gh ouro-pr status <number>`. If nothing is set to merge it, run `gh ouro-pr merge <number>`.
 
-```bash
-git merge-tree --write-tree origin/main HEAD
-echo "Tip exit: $?"
-git replay --ref-action=print --linearize --onto=origin/main origin/main..HEAD
-echo "Replay exit: $?"
-```
+**If the push is refused because the pull request is still queued,** wait until it has left the queue. Settle the conflict on another branch meanwhile if you like. **If the lease is refused as stale,** see whether the pull request has merged or your own push already landed. If not, somebody else has pushed: don't point the lease at their commit. Keep their work and open a replacement.
 
-1. **Replay succeeds, but the tips conflict.** Preserve both intents in a new commit on the PR branch. For example, if both sides picked the same default and a later PR commit changed it again, keep `main`'s default and move the PR's override to the caller. Run both checks again.
-2. **Both exit 0.** If there's no replay result, use a [replacement](#replacement). Compare the tree from `merge-tree` with the new commit in replay's `update <ref> <new> <old>` line: `git diff --exit-code <tree> <new>`. If the trees differ, use a replacement unless replay skipped a [saved resolution you are authorized to preserve](#authorized-rewrite-on-the-same-pr). Only after an empty diff and the [publication checks](#before-publishing), push the follow-up with `git push origin HEAD:refs/heads/<PR-branch>`. If refused, don't force it.
-3. **Replay conflicts (exit 1).** A normal push retains the commit where replay stopped. The queue won't reach a later fix. Use a [replacement](#replacement) unless the following exception applies.
-
-### Authorized rewrite on the same PR
-
-**A force push with a lease rewrites history.** [#2677](https://github.com/ourostack/ouroboros/pull/2677) kept its number this way. That is neither a normal push nor permission to repeat it.
-
-Check the repository rules already on `main` and the [Desk `git-hygiene` rule](https://github.com/ourostack/desk/blob/main/plugins/desk/skills/git-hygiene/SKILL.md) in effect for this session. Both must allow this specific rewrite. Obtain explicit operator permission for this push if required. A pending change to either rule cannot authorize itself. Never rewrite `main`, a release branch or a shared branch.
-
-Only the exclusive writer of this PR branch can use this route. Before rebasing, match your own last push receipt to the live PR head, the newest `update by push` in `git reflog show --format='%H %gs' refs/remotes/origin/<PR-branch>` and an entry in `git reflog show --format='%H' refs/heads/<PR-branch>`. Worktrees share the remote log. A login, a fetch or that log alone [can't identify the writer](https://github.com/ourostack/ouroboros/issues/4394#issuecomment-8139239869). If any evidence or permission is missing, use a [replacement](#replacement).
-
-Keep the original tip on a separate local branch before changing anything. **Only if a merge already holds the resolution**, prepare one ordinary commit containing the resolved files instead of replaying the merge. If the rules above don't permit this squash or combining the commits would lose necessary history or authors' credit, use a [replacement](#replacement).
-
-1. From a clean checkout, run `git merge-base --all <saved-tip> origin/main`. Require exactly one result. Start a new unpublished branch at that base, run `git merge --squash <saved-tip>` and commit once with the original credit.
-2. **Before rebasing**, compare `git rev-parse HEAD^{tree}` with `git rev-parse <saved-tip>^{tree}`. Require identical tree IDs, including any work after the merge. If the base or the saved result can't be verified, use a replacement.
-
-With or without a squash, rebase onto the latest `origin/main` with `--no-update-refs` to protect the saved tip. Resolve conflicts and compare the net change against current `main` and both sides' intent. Repeat the [publication checks](#before-publishing) on that result. If verified, use `git push --force-with-lease=refs/heads/<PR-branch>:<full-sha-you-last-pushed> origin HEAD:refs/heads/<PR-branch>`. The lease checks only the remote tip. If rejected, never refresh the expected SHA to retry. Preserve the latest remote work and use a replacement.
+Never rewrite `main`, a release branch or a branch somebody else is working on.
 
 ### Replacement
 
-Leave the original branch intact. Review the latest remote head, including other writers' changes, and preserve any local work separately. Follow the [shared recovery steps](https://github.com/ourostack/.github/blob/main/agents/prs-merge-within-30-minutes.md#a-rebase-queue-removed-a-mergeable-pr): `git switch --no-track -c <new-branch> <reviewed-main-sha>`, then `git merge --squash <reviewed-PR-head-sha>`. Resolve conflicts, include any outstanding local changes, check `git diff --cached` against both intents and commit once. Coordinate with the original writers before publishing. After the [publication checks](#before-publishing), publish with `gh ouro-pr --base main` and link the original. Don't close a PR someone still uses.
+Leave the original branch as it is. Run `git fetch origin`, `git switch --no-track -c <new-branch> origin/main`, `git fetch origin pull/<number>/head` and `git merge --squash FETCH_HEAD`, which brings everything that was pushed. Then bring in your own unpushed commits and anything you've already settled. Settle the conflict, check `git diff --cached` against both sides' intent, commit once with the original credit, test, and publish with `gh ouro-pr --base main`.
 
-### Before publishing
-
-Review the net change against the latest target, get an independent read and rerun the applicable tests and release checks. Fetch again and compare `git ls-remote origin refs/heads/main refs/heads/<PR-branch>` with both recorded IDs. If the target moved, repeat the checks against it. If the PR moved, preserve the new work and [prepare a replacement](#replacement). Respect existing waits.
+**Link it in the description, not in comments.** Write `Replaces #<old>` and the issues it's for. GitHub then shows the link on the old pull request and on each issue. If the old one is yours, or its writer has finished, close it without a comment. Otherwise leave it open: the link tells them. A comment is for something the link can't say, such as a warning or what is left to do.
 
 ## PR Workflow
 

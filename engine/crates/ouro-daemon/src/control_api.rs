@@ -16,7 +16,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 mod turns;
 
 use ouro_arc::{DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt};
-use ouro_core::accept::{AcceptLoop, bind_loopback};
+use ouro_core::accept::{AcceptLoop, bind_loopback, finish_refusal};
 use ouro_core::exec::effective_trust;
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -82,6 +82,18 @@ pub struct WindowsDaemonProcess {
     bundle_id: Option<String>,
 }
 
+/// The id of the folder `path` leads to, the same through a link to it.
+#[cfg(windows)]
+fn folder_id(path: &Path) -> Option<String> {
+    let folder = match path.canonicalize() {
+        Ok(folder) => folder,
+        // Some virtual drives can't resolve a path, but still give a folder its id.
+        Err(_) if !path.is_symlink() => path.to_path_buf(),
+        Err(_) => return None,
+    };
+    Some(ouro_sandbox::windows_file(&folder).ok()?.id_text())
+}
+
 impl DaemonDescriptor {
     pub fn path_for(bundle_root: &Path) -> PathBuf {
         bundle_root.join(DESCRIPTOR_REL_PATH)
@@ -106,31 +118,55 @@ impl DaemonDescriptor {
         }
     }
 
+    /// Whether this record can lead to the daemon of the bundle at `root`: its process hasn't
+    /// provably ended, and it isn't provably another folder's. One nobody can place may be this
+    /// folder's own, so it counts as running.
     #[cfg(windows)]
     pub fn may_contact(&self, root: &Path) -> bool {
-        // A custom socket could be anywhere. Legacy records lack the identity needed
-        // to rule out a running daemon before asking it, even when its socket moved.
-        self.windows_process.is_none()
-            || (self.belongs_to_bundle(root) && !self.windows_process_gone())
+        self.recorded_for(root) != Some(false) && !self.windows_process_gone()
+    }
+
+    /// Whether this record is known to be the bundle's own, for stopping its daemon or removing
+    /// what it left.
+    #[cfg(windows)]
+    pub fn belongs_to_bundle(&self, root: &Path) -> bool {
+        // A daemon without a sense socket or a folder id recorded nothing to compare.
+        self.recorded_for(root)
+            .unwrap_or(self.recorded_bundle_id().is_none() && self.sense_socket.is_none())
     }
 
     #[cfg(windows)]
-    pub fn belongs_to_bundle(&self, root: &Path) -> bool {
-        if let Some(id) = self
-            .windows_process
-            .as_ref()
-            .and_then(|p| p.bundle_id.as_ref())
-        {
-            return ouro_sandbox::windows_file(root).is_ok_and(|file| file.id_text() == *id);
+    fn recorded_bundle_id(&self) -> Option<&str> {
+        self.windows_process.as_ref()?.bundle_id.as_deref()
+    }
+
+    /// Whether the bundle at `root` is the one this record was written for; `None` when that
+    /// can't be told.
+    #[cfg(windows)]
+    fn recorded_for(&self, root: &Path) -> Option<bool> {
+        if let Some(id) = self.recorded_bundle_id() {
+            // Earlier daemons started through a link recorded the link's own id.
+            return Some(
+                folder_id(root)? == id
+                    || ouro_sandbox::windows_file(root).is_ok_and(|link| link.id_text() == id),
+            );
         }
-        // Older daemons recorded the socket path but no directory identity.
-        self.sense_socket.as_deref().is_none_or(|socket| {
-            Path::new(socket).strip_prefix(root).is_ok_and(|relative| {
-                relative
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-            })
-        })
+        let socket = Path::new(self.sense_socket.as_deref()?);
+        if socket.strip_prefix(root).is_ok_and(|relative| {
+            relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        }) {
+            return Some(true);
+        }
+        // A custom socket can be anywhere, so one outside the bundle proves nothing, unless it's
+        // where another bundle keeps its own. Ids tell that from this folder by another path.
+        let other = socket.parent()?.parent()?;
+        if crate::default_sense_socket_path(other) != socket || !other.join("agent.json").is_file()
+        {
+            return None;
+        }
+        (folder_id(other)? != folder_id(root)?).then_some(false)
     }
 
     /// Keep a new daemon from publishing a replacement between the comparison and removal.
@@ -503,6 +539,9 @@ impl ControlServer {
             turns: ApiTurns::default(),
         });
 
+        // It has kept nobody waiting yet.
+        state.daemon.progress.answered(started_at_ms);
+
         // Notes a grant, so a build that loses it can tell.
         state.full_disk_access();
 
@@ -518,9 +557,7 @@ impl ControlServer {
                     identity: ouro_sandbox::WindowsProcessIdentity::current(
                         crate::heart::copies::host_id(),
                     ),
-                    bundle_id: ouro_sandbox::windows_file(daemon.bundle().root())
-                        .ok()
-                        .map(|file| file.id_text()),
+                    bundle_id: folder_id(daemon.bundle().root()),
                 }),
                 sense_socket_id: config.sense_socket_id.clone(),
                 sense_socket,
@@ -529,6 +566,9 @@ impl ControlServer {
                 DaemonError::ControlApi(format!("failed writing daemon descriptor: {e}"))
             })?;
             daemon.begin_run(started_at_ms);
+            // A minder can look from here on.
+            let shown = Arc::downgrade(&state);
+            std::thread::spawn(move || show_progress(&shown));
         }
 
         let sched_handle =
@@ -569,12 +609,13 @@ impl ControlServer {
             }
         });
 
-        let conn_state = Arc::clone(&state);
+        let (conn_state, busy) = (Arc::clone(&state), Arc::clone(&state));
         let accept = AcceptLoop::start(
             listener,
             stop,
             MAX_CONNECTIONS,
-            |stream| {
+            move |stream| {
+                busy.daemon.progress.answered(busy.daemon.clock().now_ms());
                 let _ = write_http(
                     &stream,
                     &HttpResp::json(
@@ -628,6 +669,32 @@ impl ControlServer {
 impl Drop for ControlServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Keeps `state/progress.json` up to date until the daemon stops.
+fn show_progress(shown: &Weak<ServerState>) {
+    let mut failed = false;
+    while let Some(state) = shown.upgrade() {
+        if state.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let daemon = &state.daemon;
+        let (bundle, clock) = (daemon.bundle(), daemon.clock());
+        let wrote = daemon
+            .progress
+            .write(bundle.root(), state.started_at_ms, || clock.now_ms());
+        // Told once, not at every try. A minder sees by the record's age that it is behind.
+        if let (Err(error), false) = (&wrote, failed) {
+            let now = clock.now_ms();
+            daemon.telemetry_sink().emit(
+                TelemetryEvent::new("control_api", "progress_not_written", Level::Warn, now)
+                    .attr("error", error.to_string()),
+            );
+        }
+        failed = wrote.is_err();
+        drop(state);
+        std::thread::sleep(crate::heart::progress::WRITE_EVERY);
     }
 }
 
@@ -901,6 +968,7 @@ fn handle_connection(state: &Arc<ServerState>, stream: Arc<TcpStream>) {
         Ok(r) => r,
         Err(resp) => {
             let _ = write_http(&stream, &resp);
+            finish_refusal(&stream);
             return;
         }
     };
@@ -952,6 +1020,11 @@ fn handle_connection(state: &Arc<ServerState>, stream: Arc<TcpStream>) {
         return;
     }
     let resp = dispatch_http(state, &req, &stream);
+    // Before it is sent: an asker that gave up is why a minder needs to know.
+    state
+        .daemon
+        .progress
+        .answered(state.daemon.clock().now_ms());
     let _ = write_http(&stream, &resp);
 }
 
@@ -1103,7 +1176,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                     "uptime_ms": now.saturating_sub(state.started_at_ms),
                     "paused": state.daemon.is_paused(),
                     // A minder outside asks whether the timers still move (`ouro-v2 mind`).
-                    "scheduler_tick_ms_ago": crate::heart::scheduler::ticked_ms_ago(now),
+                    "scheduler_tick_ms_ago": state.daemon.progress.ticked_ms_ago(now),
                 }),
             )
         }
@@ -1336,7 +1409,15 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
             Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
         },
         ("POST", ["v1", "mcp", "sign-ins"]) => {
-            HttpResp::json(200, "OK", &state.daemon.mcp_tools().sign_ins())
+            let servers = state.daemon.mcp_tools();
+            let ask: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            if ask["start"] == true {
+                servers.ensure_connected();
+                if let Some(copies) = state.daemon.copies() {
+                    copies.kick();
+                }
+            }
+            HttpResp::json(200, "OK", &servers.sign_ins())
         }
         ("GET", ["v1", "senses"]) => HttpResp::json(
             200,
@@ -1349,12 +1430,15 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                 .clone()
                 .or_else(|| state.daemon.sense_host());
             let method = format!("sense.{verb}");
-            let answer = host.map_or(Ok(None), |h| h.ask(&percent_decode(id), &method));
+            let answer = host.map_or(Ok((None, false)), |h| {
+                h.ask_if_it_can(&percent_decode(id), &method)
+            });
             HttpResp::json(
                 200,
                 "OK",
                 &match answer {
-                    Ok(says) => json!({"ok": true, "says": says}),
+                    Ok((says, false)) => json!({"ok": true, "says": says}),
+                    Ok((says, true)) => json!({"ok": true, "says": says, "has_none": true}),
                     Err(error) => json!({"ok": false, "error": error}),
                 },
             )
@@ -2557,14 +2641,22 @@ const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn build_control_agent(read_timeout: Option<Duration>) -> control_ureq::Agent {
+    control_agent(CONTROL_CONNECT_TIMEOUT, read_timeout, CONTROL_WRITE_TIMEOUT)
+}
+
+fn control_agent(
+    connect: Duration,
+    read: Option<Duration>,
+    write: Duration,
+) -> control_ureq::Agent {
     control_ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
         // ureq 3 reads HTTP_PROXY by default, which would send the daemon's token to the proxy.
         .proxy(None)
-        .timeout_connect(Some(CONTROL_CONNECT_TIMEOUT))
-        .timeout_per_read(read_timeout)
-        .timeout_per_write(Some(CONTROL_WRITE_TIMEOUT))
+        .timeout_connect(Some(connect))
+        .timeout_per_read(read)
+        .timeout_per_write(Some(write))
         .build()
         .into()
 }
@@ -2578,6 +2670,8 @@ pub struct ControlClient {
     agent: control_ureq::Agent,
     turn_agent: control_ureq::Agent,
     backup_agent: control_ureq::Agent,
+    #[cfg(windows)]
+    daemon: Option<Arc<DaemonDescriptor>>,
 }
 
 /// A daemon's rejection is distinct from a backup whose result the caller did not receive.
@@ -2605,16 +2699,47 @@ impl ControlClient {
             turn_agent: build_control_agent(Some(turn_timeout)),
             // A database copy has no turn deadline; connect and write remain bounded.
             backup_agent: build_control_agent(None),
+            #[cfg(windows)]
+            daemon: None,
         }
     }
 
     pub fn from_descriptor(desc: &DaemonDescriptor) -> Self {
-        Self::new(desc.base_url(), desc.token.clone())
+        let client = Self::new(desc.base_url(), desc.token.clone());
+        #[cfg(windows)]
+        let client = Self {
+            daemon: Some(Arc::new(desc.clone())),
+            ..client
+        };
+        client
+    }
+
+    /// Checked before every request ([`Self::url`]): once the daemon has ended, another program
+    /// can have its port, and would be sent its token.
+    #[cfg(windows)]
+    fn refuse_if_ended(&self) -> std::result::Result<(), String> {
+        match &self.daemon {
+            Some(desc) if desc.windows_process_gone() => {
+                // Callers know from these words that nobody is there.
+                Err(format!(
+                    "Connection refused: the daemon has ended (pid {})",
+                    desc.pid
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = timeout;
         self.agent = build_control_agent(Some(timeout));
+        self
+    }
+
+    /// Gives connecting, each write and each read `limit`, for a request nobody waits on.
+    pub fn within(mut self, limit: Duration) -> Self {
+        self.read_timeout = limit;
+        self.agent = control_agent(limit, Some(limit), limit);
         self
     }
 
@@ -2639,7 +2764,11 @@ impl ControlClient {
         self.turn_timeout
     }
 
+    /// Where to send a request for `path`. Every request asks here first, so none goes to an
+    /// address that isn't the daemon's.
     fn url(&self, path: &str) -> std::result::Result<String, String> {
+        #[cfg(windows)]
+        self.refuse_if_ended()?;
         let url = format!("{}{path}", self.base_url);
         // ureq 3 sends the request, token included, to port 80 when it can't read the port.
         match url.parse::<control_ureq::http::Uri>() {
@@ -2828,8 +2957,14 @@ impl ControlClient {
         expect_200(self.post_turn("/v1/mcp/sign-ins", &json!({})))
     }
 
+    /// Starts the MCP servers that no turn has started yet, for `doctor --moved`, and waits for
+    /// them. A daemon from before this starts none.
+    pub fn start_mcp_servers(&self) -> std::result::Result<(), String> {
+        expect_200(self.post_turn("/v1/mcp/sign-ins", &json!({"start": true}))).map(|_| ())
+    }
+
     /// The sense's live round trip (`verb` "probe", for `doctor --probe`) or its own repair
-    /// ("repair", for `doctor --fix`), or a "restart" of its process, answered once under way: `{ok, says}` (`says` null when it has none or repaired nothing) or
+    /// ("repair", for `doctor --fix`), or a "restart" of its process, answered once under way: `{ok, says}` (`says` null when it has no live test, which `has_none` then says, when it couldn't be asked or when it repaired nothing) or
     /// `{ok: false, error}`.
     pub fn ask_sense(&self, sense_id: &str, verb: &str) -> std::result::Result<Value, String> {
         expect_200(self.post(
@@ -3270,6 +3405,61 @@ mod tests {
         )
         .unwrap();
         (root, clock, daemon, server)
+    }
+
+    #[test]
+    fn an_answer_whose_asker_gave_up_still_shows_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, clock, daemon, server) = serve(dir.path());
+        let shown = || {
+            daemon.progress.write(&root, T0, || T0).unwrap();
+            crate::heart::progress::read(&root, T0).unwrap()
+        };
+        assert_eq!(shown().answered_ms, T0, "it has kept nobody waiting yet");
+        clock.advance(1_000);
+        let mut asker = TcpStream::connect(server.local_addr()).unwrap();
+        write!(
+            asker,
+            "GET /v1/health HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",
+            server.local_addr(),
+            server.bearer_token()
+        )
+        .unwrap();
+        drop(asker);
+        let began = std::time::Instant::now();
+        while shown().answered_ms == T0 && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(shown().answered_ms, T0 + 1_000);
+        assert!(shown().moves >= 2, "{:?}", shown());
+    }
+
+    #[test]
+    fn progress_that_cannot_be_written_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keeper.ouro");
+        write_bundle(&root);
+        // In the way of the file.
+        fs::create_dir_all(root.join("state/progress.json/taken")).unwrap();
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        daemon.capture_test_telemetry();
+        let _server = ControlServer::start(
+            Arc::clone(&daemon),
+            Arc::new(SyntheticModel),
+            None,
+            ControlConfig::default(),
+        )
+        .unwrap();
+        let told = || {
+            let events = daemon.telemetry();
+            let told = events.iter().filter(|e| e.name == "progress_not_written");
+            told.count()
+        };
+        let began = Instant::now();
+        while told() == 0 && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(told(), 1);
     }
 
     #[test]

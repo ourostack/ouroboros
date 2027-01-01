@@ -239,7 +239,7 @@ Add `--allow-loopback-http` when the BlueBubbles server runs on the same machine
 - A 1:1 chat is one session. An inline reply stays in it, and its turn opens with a quote of the message it answers.
 - `send_message` can attach files (up to 25 MiB each) from Family-trust turns.
 - Replies read like texts: Markdown markers come off, a link reads as `label (url)`, and a long reply splits at a paragraph, line or sentence break. A tapback is recorded on the message it reacts to without asking the model or replying.
-- `ouro-v2 doctor` probes the sense's `/health` (`http://127.0.0.1:18790/health` unless `senses.imessage.listen` or `port` names another address) and warns on rejected webhooks or failing sends.
+- `ouro-v2 doctor` probes the sense's `/health` (`http://127.0.0.1:18790/health` unless `senses.imessage.listen` or `port` names another address) and warns while BlueBubbles' webhooks are being rejected or sends are failing. Requests from other programs that reach the sense's port are only logged, as `stray_request` with their `user_agent` and `peer`.
 
 ### 3.3 Thin Teams Sense (`sense-teams`)
 
@@ -346,7 +346,13 @@ By hand, and on other systems:
      --offset-file ~/AgentBundles/<agent>.ouro/state/senses/telegram/offset
    ```
 
-   With `--offset-file` it asks Telegram for new messages, so nothing on the internet has to reach this machine. To have Telegram call a webhook instead, pass `--listen <addr:port> --webhook-secret-file <path> --sent-file <path>`. The last is where it records how far each message with files got, so a restart doesn't send a file twice; with `--offset-file` it goes beside that file. One bot token works in one place at a time: stop v1's Telegram sense, or a copy on another machine, first.
+   With `--offset-file` it asks Telegram for new messages, so nothing on the internet has to reach this machine. To have Telegram call a webhook instead, pass `--listen <addr:port> --webhook-secret-file <path> --sent-file <path>`. The last is where it records how far each message with files got, so a restart doesn't send a file twice; with `--offset-file` it goes beside that file.
+
+   Photos, voice notes, videos, stickers and files people send are kept in `staging` beside the offset file. The agent opens only what is under its bundle's `state/senses/`, so keep the offset file there, or pass `--staging-dir ~/AgentBundles/<agent>.ouro/state/senses/telegram/staging`. A webhook always needs `--staging-dir`; without it the agent is told a file came and that it couldn't be kept. Telegram gives bots files of up to 20 MB, and the agent is told when one was bigger.
+
+   `--api-root` sends every request, files included, to another address than `https://api.telegram.org`: https anywhere, or plain http to a proxy on this computer, such as `http://127.0.0.1:8081`. The proxy can then hold the real token, and `--bot-token-file` whatever the proxy expects in its place.
+
+   One bot token works in one place at a time: stop v1's Telegram sense, or a copy on another machine, first.
 4. Message the bot, then run `ouro doctor --agent <agent>` (`agent-runnable`).
 
 ---

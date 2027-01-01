@@ -21,6 +21,11 @@ use std::time::{Duration, Instant};
 /// long, and a shorter bound fails a correct host (#2757).
 pub const T: Duration = Duration::from_secs(30);
 
+/// How long a parked turn waits to be let go. The test takes several steps meanwhile, each of
+/// which may take up to `T` on a slow runner, so this outlasts them together. It only ends a
+/// test that failed before letting its turn go.
+pub const PARKED: Duration = Duration::from_secs(300);
+
 #[derive(Default)]
 pub struct Recorder {
     /// Runs once, while the next message is being delivered.
@@ -81,6 +86,9 @@ impl SenseHandler for Recorder {
             Some(Err(why)) if why.starts_with("unknown method") => {
                 Err(RpcError::new(code::METHOD_NOT_FOUND, why))
             }
+            Some(Err(why)) if why.starts_with("not serving") => {
+                Err(RpcError::new(code::UNSUPPORTED, why))
+            }
             Some(Err(why)) => Err(RpcError::new(code::RETRYABLE, why)),
             None => Err(RpcError::new(code::UNSUPPORTED, "no round trip to try")),
         }
@@ -131,7 +139,10 @@ impl Gate {
         state.0 += 1;
         let me = state.0;
         self.cv.notify_all();
-        let (_state, wait) = self.cv.wait_timeout_while(state, T, |s| s.1 < me).unwrap();
+        let (_state, wait) = self
+            .cv
+            .wait_timeout_while(state, PARKED, |s| s.1 < me)
+            .unwrap();
         assert!(!wait.timed_out(), "arrival {me} was never let go");
     }
 
@@ -281,7 +292,7 @@ pub fn reopen_on(clock: Arc<dyn Clock>, rig: Rig, runner: Arc<dyn TurnRunner>) -
     rig_in(dir, runner, |_| {}, friends(), clock)
 }
 
-fn rig_in(
+pub fn rig_in(
     dir: tempfile::TempDir,
     runner: Arc<dyn TurnRunner>,
     tweak: impl FnOnce(&mut HostConfig),

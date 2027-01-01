@@ -56,10 +56,10 @@ pub use export::{
 };
 pub use family_requests::{FamilyDecision, FamilyRequest, FamilyReview, TargetSession};
 pub use fts::{
-    DEFAULT_MEMORY_LIMIT, FoundAs, KIND_DIARY, KIND_FRIENDS, KIND_NOTES, MAX_MEMORY_LIMIT,
-    MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit, MemorySearchOptions, MemorySyncReceipt,
-    build_fts_query_candidates, dated_lines, lifecycle_open, record_due_ms, record_file_ms,
-    record_time_ms, without_forgotten,
+    Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, KIND_DIARY, KIND_FRIENDS, KIND_NOTES,
+    MAX_MEMORY_LIMIT, MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit, MemorySearchOptions,
+    MemorySyncReceipt, build_fts_query_candidates, dated_lines, lifecycle_open, record_due_ms,
+    record_file_ms, record_time_ms, warning_places, without_forgotten,
 };
 pub use habits::{
     HabitInput, HabitOrigin, HabitSyncReceipt, cuts_habit_header, is_operational_habit_file,
@@ -73,14 +73,17 @@ pub use jobs::{
     NewJob, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
 };
 pub use journals::{
-    ApprovalStop, AttemptOutcome, ForwardedReminder, InboundEvent, InboundOutcome, RecentTurn,
-    ReconcileResult, RecoveryDecision, ReminderHandoffs, ReminderRelay, ReplayTurn, SENT_ELSEWHERE,
-    SideEffectAttempt, SideEffectRecord, SideEffectRecovery, SideEffectStatus,
+    ApprovalStop, AttemptOutcome, CallMade, ForwardedReminder, InboundEvent, InboundOutcome,
+    RecentTurn, ReconcileResult, RecoveryDecision, ReminderHandoffs, ReminderRelay, ReplayTurn,
+    SENT_ELSEWHERE, SideEffectAttempt, SideEffectRecord, SideEffectRecovery, SideEffectStatus,
     SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart, TurnStatus,
 };
 pub use machine::UNKNOWN_MACHINE;
 pub use machine_work::{LEFT_ELSEWHERE, MachineWork, WatchWork};
-pub use now::{Answer, Mark, Moment, MomentKind, RunningInbound, Span, UNIFIED_THREAD_TRANSPORTS};
+pub use now::{
+    Answer, Mark, Moment, MomentKind, RunningInbound, Span, UNIFIED_THREAD_TRANSPORTS,
+    UnconfirmedSend,
+};
 pub use owed::{
     HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
     SIDE_TURN_PREFIX, answered_sql, answers,

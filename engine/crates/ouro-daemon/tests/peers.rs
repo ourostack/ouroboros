@@ -7,8 +7,8 @@ use ouro_core::ManualClock;
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
     CHECK_EVERY, DARK_AFTER, Fault, Peer, READ_EVERY, RESTART_TAKES, SAY_AGAIN, Seen, check,
-    daemon_answers, dark_prompt, doctor_probed, names_a_restart, names_an_upgrade, observe, peers,
-    probe_card, recovery, report, spawn, told, watch_own,
+    daemon_answers, dark_prompt, doctor_probed, doctor_said, names_a_restart, names_an_upgrade,
+    observe, peers, probe_card, recovery, report, spawn, told, watch_own,
 };
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -1039,6 +1039,93 @@ fn doctor_sees_the_watched_peers_only_with_the_a2a_sense_on() {
         json!({"name": "The-Butler", "host": "sanctuary", "dark": false, "link_broken": false, "elsewhere": null, "fix": null, "error": null,
             "doctor_read_ago_ms": null, "doctor_error": null})
     );
+}
+
+#[test]
+fn a_gap_receipt_failure_keeps_other_peers_running_and_defers_only_busy_notices() {
+    use ouro_daemon::senses::peers::lock_doctor_said;
+
+    for corrupt in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(
+            parse_iso8601_utc_ms("2026-12-29T10:00:00Z").unwrap(),
+        ));
+        let daemon = a2a_daemon(dir.path(), two_peers()).with_clock(clock.clone());
+        let root = daemon.bundle().root();
+        let held = (!corrupt).then(|| lock_doctor_said(root).unwrap());
+        if corrupt {
+            std::fs::create_dir_all(root.join("state")).unwrap();
+            std::fs::write(doctor_said(root), "broken JSON").unwrap();
+        }
+        let probe = |peer: &Peer| {
+            if peer.name == "Ouroboros" {
+                Ok(json!({"name":"ouroboros", "metadata":{"ouro":{"machine":"synthetic"}}}))
+            } else {
+                Err("synthetic outage".into())
+            }
+        };
+        let read = |_: &str, _: &str| {
+            Ok(vec![
+                json!({"area":"events","ok":false,"says":"dropped 3 events",
+                "problem":"missed relayed events at 7"}),
+                json!({"area":"mail","ok":false,"says":"mail is off","actor":"agent-runnable"}),
+            ])
+        };
+        for _ in 0..DARK_AFTER {
+            check(&daemon, &probe, &unasked, &idle, &no_kvm, &read).unwrap();
+            clock.advance(CHECK_EVERY.as_millis() as u64);
+        }
+        let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+        assert_eq!(
+            tasks.len(),
+            if corrupt { 2 } else { 1 },
+            "receipt corruption preserves mail; a live writer owns it until release"
+        );
+        let state: Value = serde_json::from_slice(
+            &std::fs::read(root.join("state/events/a2a-peers.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state["The-Butler"]["dark"], true);
+        assert!(
+            state["Ouroboros"]["doctor"]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("doctor notice:")
+        );
+        drop(held);
+        if corrupt {
+            std::fs::write(doctor_said(root), "{}").unwrap();
+        }
+        clock.advance(30 * 60_000);
+        check(&daemon, &probe, &unasked, &idle, &no_kvm, &read).unwrap();
+        let accepted = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+        assert_eq!(accepted.len(), if corrupt { 3 } else { 2 });
+        assert_eq!(
+            accepted
+                .iter()
+                .filter(|task| { task.prompt.contains("dropped 3 events") })
+                .count(),
+            1
+        );
+        assert_eq!(
+            accepted
+                .iter()
+                .filter(|task| { task.prompt.contains("mail is off") })
+                .count(),
+            1
+        );
+        clock.advance(30 * 60_000);
+        check(&daemon, &probe, &unasked, &idle, &no_kvm, &read).unwrap();
+        assert_eq!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .list_scheduled_tasks()
+                .unwrap()
+                .len(),
+            accepted.len()
+        );
+    }
 }
 
 #[test]

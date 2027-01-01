@@ -217,7 +217,10 @@ impl Host {
         }
         for m in &owed[skip..] {
             let params = &m.payload["params"];
-            let who = self.sender_name(params);
+            let who = match crate::relay::is_relay(&params["transport_meta"]) {
+                true => "another of your sessions".into(),
+                false => self.sender_name(params),
+            };
             let unconfirmed = m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
             let replied = if unconfirmed && params["transport"] == "imessage" {
                 " (you replied, but it may not have arrived; delivery unconfirmed)"

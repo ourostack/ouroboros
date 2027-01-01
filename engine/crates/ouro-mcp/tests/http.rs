@@ -723,3 +723,37 @@ fn client_talks_to_http_server_end_to_end() {
     client.ping().unwrap();
     client.close();
 }
+
+/// Sends a request with a body over the limit, all of it, then reads to the end of the reply.
+fn send_too_much(addr: std::net::SocketAddr) -> std::io::Result<String> {
+    let mut caller = TcpStream::connect(addr)?;
+    caller.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let body = vec![b'x'; 8 * 1024 * 1024];
+    let length = body.len();
+    write!(
+        caller,
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {length}\r\n\r\n"
+    )?;
+    caller.write_all(&body)?;
+    let mut reply = String::new();
+    caller.read_to_string(&mut reply)?;
+    Ok(reply)
+}
+
+#[test]
+fn a_caller_that_sends_too_much_reads_the_refusal_and_then_the_end() {
+    let (server, _) = bind();
+    let reply = send_too_much(server.local_addr()).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 413 "), "{reply}");
+    assert!(reply.ends_with("\r\n\r\n"), "{reply}");
+}
+
+#[test]
+fn a_caller_past_the_connection_limit_reads_the_refusal_and_then_the_end() {
+    let (server, _) = bind();
+    let addr = server.local_addr();
+    let _served: Vec<_> = (0..64).map(|_| TcpStream::connect(addr).unwrap()).collect();
+    let reply = send_too_much(addr).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+    assert!(reply.ends_with("\r\n\r\n"), "{reply}");
+}

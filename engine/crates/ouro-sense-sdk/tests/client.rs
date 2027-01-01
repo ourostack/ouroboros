@@ -14,9 +14,13 @@ struct Recorder {
     outbound: Mutex<Vec<OutboundParams>>,
     paused: Mutex<Vec<bool>>,
     executed: Mutex<Vec<String>>,
+    live: std::sync::atomic::AtomicUsize,
 }
 
 impl SenseHandler for Recorder {
+    fn live(&self) -> usize {
+        self.live.load(std::sync::atomic::Ordering::SeqCst)
+    }
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         self.outbound.lock().unwrap().push(p);
         Ok(DeliveryReceipt {
@@ -165,6 +169,26 @@ fn inbound_is_acked_and_heartbeats_flow() {
     assert!(ack.accepted);
     let hb = host.recv_method(method::HEALTH, T).unwrap();
     assert_eq!(frame_method(&hb), Some(method::HEALTH));
+}
+
+/// The host forgets the last report when a sense reconnects, and an update must not take that for "no call".
+#[test]
+fn a_live_call_is_reported_as_soon_as_the_sense_connects() {
+    let (host, connector) = MockHost::new("secret", Limits::default(), true);
+    let handler = Arc::new(Recorder::default());
+    handler.live.store(1, std::sync::atomic::Ordering::SeqCst);
+    let mut cfg = ClientConfig::new("voice", "secret", caps());
+    cfg.heartbeat_override = Some(Duration::from_secs(3600));
+    let _client = SenseClient::start(
+        cfg,
+        Arc::new(connector_clone(&connector)),
+        handler,
+        Arc::new(MemorySink::default()),
+    );
+    let Some(Frame::Notification { params, .. }) = host.recv_method(method::HEALTH, T) else {
+        panic!("the host must hear of the call before the first heartbeat is due");
+    };
+    assert_eq!(params["live"], 1);
 }
 
 #[test]
@@ -321,6 +345,32 @@ fn reconnects_after_host_drop_with_backoff() {
     assert!(client.wait_connected(T));
     assert!(host.is_connected());
     assert!(client.counters().get("reconnects").copied().unwrap_or(0) >= 2);
+}
+
+/// The host came back while the client waits to try again, and the sense is about to stop.
+#[test]
+fn a_client_in_a_hurry_does_not_wait_out_its_backoff() {
+    let (host, connector) = MockHost::new("secret", Limits::default(), true);
+    let mut cfg = ClientConfig::new("voice", "secret", caps());
+    cfg.reconnect = ReconnectPolicy {
+        base: Duration::from_millis(500),
+        max: Duration::from_secs(3_600),
+    };
+    MockHost::refuse_next(&connector, 3);
+    let handler = Arc::new(Recorder::default());
+    let sink = Arc::new(MemorySink::default());
+    let client = SenseClient::start(cfg, Arc::new(connector), handler, sink);
+    let refused = || client.counters().get("reconnects").copied();
+    let end = std::time::Instant::now() + T;
+    while refused() < Some(3) {
+        assert!(std::time::Instant::now() < end, "never refused");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // It waits two seconds now.
+    client.hurry();
+    assert!(client.wait_connected(Duration::from_secs(1)));
+    assert!(host.is_connected());
+    client.shutdown();
 }
 
 /// A frozen daemon keeps its socket open and sends nothing. One built before daemons answered

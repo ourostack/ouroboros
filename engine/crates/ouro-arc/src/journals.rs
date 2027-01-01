@@ -309,6 +309,18 @@ pub enum AttemptOutcome {
     Existing(SideEffectRecord),
 }
 
+/// A phone call the agent made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallMade {
+    /// Why it called, or empty.
+    pub purpose: String,
+    /// How it went, as the voice sense said it; `None` when nobody knows.
+    pub outcome: Option<String>,
+    /// The conversation it became, when they or their voicemail picked up.
+    pub session: Option<String>,
+    pub at_ms: u64,
+}
+
 /// Outcome of atomically persisting a write-once `side_effect_payloads` row and beginning its
 /// `side_effect_journal` row in one SQLite `IMMEDIATE` transaction.
 #[derive(Debug, Clone, PartialEq)]
@@ -445,6 +457,14 @@ fn set_side_effect(
     receipt: Option<&Value>,
     now_ms: u64,
 ) -> Result<()> {
+    // Replace an older warning only when the new attempt actually becomes unknown.
+    // A pause can still withdraw a booked send and leave its earlier verdict in force.
+    if status == SideEffectStatus::Unknown {
+        tx.conn().execute(
+            "DELETE FROM runtime_blobs WHERE key = 'send-check:' || ?1",
+            [key],
+        )?;
+    }
     tx.conn().execute(
         "UPDATE side_effect_journal SET status = ?1, receipt = COALESCE(?2, receipt), \
          resolved_at_ms = ?3, generation = generation + 1 WHERE idempotency_key = ?4",
@@ -481,6 +501,15 @@ fn note_send_check(tx: &Tx<'_>, key: &str, detail: &str, partial: bool) -> Resul
 // A cleared effect normally permits another attempt. A target's terminal refusal does not.
 fn terminal_refusal(tx: &Tx<'_>, key: &str) -> Result<bool> {
     flag_in(tx, &format!("refused:{key}"))
+}
+
+fn set_refused(tx: &Tx<'_>, key: &str, now_ms: u64) -> Result<()> {
+    set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
+    tx.conn().execute(
+        "INSERT OR REPLACE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
+        params![format!("refused:{key}"), to_i64(now_ms, "now_ms")?],
+    )?;
+    Ok(())
 }
 
 fn flag_in(tx: &Tx<'_>, name: &str) -> Result<bool> {
@@ -1126,7 +1155,7 @@ impl ArcStore {
             let asked = |row: &str| {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
-                     '$.stepped', '$.alive_ms')"
+                     '$.stepped', '$.stalls', '$.alive_ms')"
                 )
             };
             let sql = format!(
@@ -1341,6 +1370,21 @@ impl ArcStore {
                 params![inbound_key],
             )?;
             Ok(())
+        })
+    }
+
+    /// Notes that a turn's attempt stood still until it was given up, as `stalls` in its inbound
+    /// payload, and says how many of its attempts have. A step finished in between doesn't start
+    /// the count over.
+    pub fn note_turn_stall(&self, inbound_key: &str) -> Result<u32> {
+        self.transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.stalls', \
+                 coalesce(json_extract(payload, '$.stalls'), 0) + 1) WHERE idempotency_key = ?1 \
+                 RETURNING json_extract(payload, '$.stalls')",
+                [inbound_key],
+                |r| r.get(0),
+            )?)
         })
     }
 
@@ -1835,11 +1879,8 @@ impl ArcStore {
             {
                 return Ok(false);
             }
-            if let Some((detail, partial)) = detail {
-                note_send_check(tx, key, detail, partial)?;
-            }
             match rec.status {
-                SideEffectStatus::Unknown => Ok(true),
+                SideEffectStatus::Unknown => {}
                 SideEffectStatus::Attempted => {
                     set_side_effect(tx, key, SideEffectStatus::Unknown, None, now_ms)?;
                     flight(
@@ -1848,14 +1889,80 @@ impl ArcStore {
                         "side_effect.unknown",
                         &require_side_effect(tx, key)?,
                     )?;
-                    Ok(true)
                 }
-                _ => Err(not_allowed(
-                    key,
-                    &rec,
-                    "only `attempted` records can be quarantined",
-                )),
+                _ => {
+                    return Err(not_allowed(
+                        key,
+                        &rec,
+                        "only `attempted` records can be quarantined",
+                    ));
+                }
             }
+            if let Some((detail, partial)) = detail {
+                note_send_check(tx, key, detail, partial)?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// A refusal before dispatch proves nothing about an earlier or concurrent send.
+    /// Before an attempt, log the failure without claiming the key: a waiting relay still needs it.
+    pub fn record_failed_send(
+        &self,
+        key: &str,
+        attempt: Option<u32>,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let _guard = self.receipt_mutation(key)?;
+        self.transaction(|tx| {
+            let row = load_side_effect(tx, key)?;
+            match (&row, attempt) {
+                (None, None) => {}
+                (Some(rec), Some(1))
+                    if rec.action == "sense.outbound"
+                        && rec.status == SideEffectStatus::Attempted
+                        && rec.attempts == 1 =>
+                {
+                    set_refused(tx, key, now_ms)?;
+                }
+                _ => return Ok(false),
+            }
+            tx.append_flight_event(
+                &day_from_ms(now_ms),
+                &json!({
+                    "event": "side_effect.failed",
+                    "idempotency_key": key,
+                    "action": "sense.outbound",
+                    "digest": row.as_ref().map(|r| &r.digest),
+                    "attempts": attempt.unwrap_or_default(),
+                    "reason": reason,
+                    "at_ms": now_ms,
+                }),
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// For the copy answering a fresh send request. A cleared attempt alone could be
+    /// an old unknown that aged out. Check its refusal in the same snapshot.
+    pub fn send_never_left(&self, key: &str) -> Result<bool> {
+        let guard = self
+            .receipt_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.has_saved_receipt_in(&guard, key)? {
+            return Ok(false);
+        }
+        self.read_transaction(|tx| {
+            let Some(row) = load_side_effect(tx, key)? else {
+                return Ok(true);
+            };
+            Ok(row.action == "sense.outbound"
+                && row.status == SideEffectStatus::Cleared
+                && row.attempts == 1
+                && row.receipt.is_none()
+                && terminal_refusal(tx, key)?)
         })
     }
 
@@ -1889,7 +1996,7 @@ impl ArcStore {
                 }
                 note_send_check(tx, key, "iMessage refused the send.", false)?;
             }
-            set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
+            set_refused(tx, key, now_ms)?;
             let mark = |name: String| -> Result<()> {
                 tx.conn().execute(
                     "INSERT OR REPLACE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
@@ -1897,7 +2004,6 @@ impl ArcStore {
                 )?;
                 Ok(())
             };
-            mark(format!("refused:{key}"))?;
             if let Some(inbound) = turn_key
                 && let Some(turn) = load_turn(tx, inbound)?
             {
@@ -1926,11 +2032,7 @@ impl ArcStore {
                     "only an unconfirmed send can be refused late",
                 ));
             }
-            set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
-            tx.conn().execute(
-                "INSERT OR REPLACE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
-                params![format!("refused:{key}"), to_i64(now_ms, "now_ms")?],
-            )?;
+            set_refused(tx, key, now_ms)?;
             flight(tx, now_ms, "side_effect.cleared", &rec)
         })
     }
@@ -2106,6 +2208,7 @@ impl ArcStore {
                 } else if rec.can_reconcile {
                     RecoveryDecision::NeedsReconcile
                 } else {
+                    set_side_effect(tx, &key, SideEffectStatus::Unknown, None, now_ms)?;
                     // Any sense can be the first to reconnect. This row won't be
                     // offered to iMessage again once it leaves `attempted`.
                     if rec.action == "sense.outbound"
@@ -2121,7 +2224,6 @@ impl ArcStore {
                     {
                         note_send_check(tx, &key, INTERRUPTED_IMESSAGE, false)?;
                     }
-                    set_side_effect(tx, &key, SideEffectStatus::Unknown, None, now_ms)?;
                     flight(
                         tx,
                         now_ms,
@@ -2205,11 +2307,93 @@ impl ArcStore {
         self.record_local("rest", &format!("rest:{inbound}"), choice, now_ms)
     }
 
-    /// A stranger's message no turn answered, in the timeline as a rest under `stranger:<inbound>`.
-    /// It answers nothing the chat still owes.
-    pub fn hold_stranger(&self, inbound: &str, note: &Value, now_ms: u64) -> Result<()> {
+    /// A stranger's message no turn answered, in the timeline as a rest under `stranger:<under>`.
+    /// It answers nothing the chat still owes. The first note under a name stands, so a phone call
+    /// whose every sentence is held under the call is noted once.
+    pub fn hold_stranger(
+        &self,
+        inbound: &str,
+        under: &str,
+        note: &Value,
+        now_ms: u64,
+    ) -> Result<()> {
         self.mark_unanswered(inbound, now_ms)?;
-        self.record_local("rest", &format!("stranger:{inbound}"), note, now_ms)
+        let key = format!("stranger:{under}");
+        if self.get_side_effect(&key)?.is_some() {
+            return Ok(());
+        }
+        self.record_local("rest", &key, note, now_ms)
+    }
+
+    /// How many times the number `from` has rung, answered or not. Calls the agent placed to it
+    /// aren't among them.
+    pub fn rings_from(&self, from: &str) -> Result<u64> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT count(DISTINCT json_extract(payload, '$.params.conversation_id'))
+                 FROM inbound_journal
+                 WHERE transport = 'voice_pstn'
+                   AND json_extract(payload, '$.params.sender_external_id') = ?1
+                   AND json_extract(payload, '$.params.transport_meta.direction') = 'inbound'",
+                [from],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// The newest call the agent made to the number `to` in the `within_ms` before the call `ring`
+    /// from it came in, or before `now_ms` when nothing of that call is journaled yet. One that
+    /// never rang is cleared from the journal, so it isn't one.
+    pub fn call_before(
+        &self,
+        to: &str,
+        ring: &str,
+        now_ms: u64,
+        within_ms: u64,
+    ) -> Result<Option<CallMade>> {
+        self.read_transaction(|tx| {
+            Ok(tx
+                .conn()
+                .query_row(
+                    "WITH rang(at_ms) AS (SELECT coalesce(
+                       (SELECT received_at_ms FROM inbound_journal
+                        WHERE transport = 'voice_pstn'
+                          AND json_extract(payload, '$.params.conversation_id') = ?2
+                        ORDER BY seq LIMIT 1), ?3))
+                     SELECT coalesce(json_extract(p.payload, '$.purpose'), ''),
+                       json_extract(j.receipt, '$.outcome'),
+                       (SELECT json_extract(i.payload, '$.params.conversation_id')
+                        FROM inbound_journal i
+                        WHERE i.transport = 'voice_pstn' AND i.received_at_ms >= j.attempted_at_ms
+                          AND json_extract(i.payload, '$.params.sender_external_id') = ?1
+                          AND json_extract(i.payload, '$.params.transport_meta.direction')
+                            = 'outbound'
+                        ORDER BY i.seq LIMIT 1),
+                       j.attempted_at_ms
+                     FROM rang CROSS JOIN side_effect_journal j
+                     LEFT JOIN side_effect_payloads p USING (idempotency_key)
+                     WHERE j.action = 'voice_call' AND j.status <> 'cleared'
+                       AND j.attempted_at_ms BETWEEN rang.at_ms - ?4 AND rang.at_ms
+                       AND coalesce(json_extract(p.payload, '$.to'),
+                         json_extract(j.receipt, '$.to')) = ?1
+                     ORDER BY j.attempted_at_ms DESC LIMIT 1",
+                    params![
+                        to,
+                        ring,
+                        to_i64(now_ms, "now_ms")?,
+                        to_i64(within_ms, "within_ms")?
+                    ],
+                    |r| {
+                        Ok(CallMade {
+                            purpose: r.get(0)?,
+                            outcome: r.get(1)?,
+                            session: r.get(2)?,
+                            at_ms: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
     }
 
     /// Guidance one of the agent's sessions left for another, listed in the other's timeline

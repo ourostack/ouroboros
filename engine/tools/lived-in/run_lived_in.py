@@ -75,7 +75,8 @@ CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
 SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
-                "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF")
+                "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF",
+                "AG")
 # Scenarios that spend minutes waiting on the agent's own clocks run on a thread of their own,
 # beside the others, each in worlds of its own (`run`): N lets a look-up run for minutes, and V
 # waits for one copy to take over another.
@@ -98,6 +99,9 @@ FIRST_START_SECONDS = 120.0
 # minute. A guess, from one run.
 DESK_FETCH_SECONDS = 60.0
 DESK_FETCH_TRIES = 3
+# The same for the release before, about 26 MB, which AG starts on. A guess, from the same run.
+RELEASE_FETCH_SECONDS = 120.0
+RELEASE_FETCH_TRIES = 3
 RESTART_WAIT_SECONDS = 3.0
 # How long a sense that just connected gets to reconcile before a held turn goes on.
 RECONCILE_SECONDS = 2.0
@@ -531,6 +535,8 @@ class BlueBubblesMock:
     set to an event, a text send is recorded at once but delivered and answered only once the
     event is set (at most `SEND_HOLD_LIMIT_SECONDS` later), keeping it in flight. An attachment
     upload is summarized in its call and its file's exact bytes kept in `uploads`, by call `seq`.
+    While `history` is a list, the Messages database can be read: it holds each message the friend
+    sent, in row order, for the sense to find one whose webhook it refused.
     """
 
     def __init__(self, password: str, edit_fault: Optional[str] = None,
@@ -541,6 +547,7 @@ class BlueBubblesMock:
         self.edit_fault = edit_fault
         self.edit_stall_s = edit_stall_s
         self.hold_sends: Optional[threading.Event] = None
+        self.history: Optional[List[Dict[str, Any]]] = None
         self.lock = threading.Lock()
         self.calls: List[Dict[str, Any]] = []
         self.bubbles: List[Bubble] = []
@@ -669,6 +676,8 @@ class BlueBubblesMock:
         if method == "POST" and rest == ["message", "query"] and isinstance(summary, dict) \
                 and "chatGuid" in summary:
             return self._reply_targets(h, call, summary)
+        if method == "POST" and rest == ["message", "query"] and self.history is not None:
+            return self._rows(h, call, summary)
         if method == "POST" and len(rest) == 3 and rest[0] == "message" and rest[2] == "edit":
             return self._edit(h, call, rest[1], summary if isinstance(summary, dict) else {})
         if method == "POST" and rest == ["message", "attachment"]:
@@ -687,6 +696,16 @@ class BlueBubblesMock:
             call["status"], call["outcome"] = 200, f"served {len(data)} bytes"
             return h.send_body(200, data, mime)
         return self._answer(h, call, 404, {"status": 404, "message": "Not found"})
+
+    def _rows(self, h: _Handler, call: Dict[str, Any], ask: Dict[str, Any]) -> None:
+        """The messages between two rows of the Messages database, as catch-up asks for them."""
+        args = ask["where"][0]["args"]
+        with self.lock:
+            rows = [{**message, "originalROWID": n} for n, message in enumerate(self.history, 1)
+                    if args["row"] <= n <= args.get("end", n)]
+        found = rows[:ask["limit"]]
+        return self._answer(h, call, 200, {"status": 200, "data": found, "metadata": {
+            "offset": 0, "limit": ask["limit"], "total": len(rows), "count": len(found)}})
 
     def _answer(self, h: _Handler, call: Dict[str, Any], status: int, payload: Any,
                 outcome: Optional[str] = None) -> None:
@@ -1885,6 +1904,8 @@ class World:
         if self.ctx.desk is not None:
             shutil.copytree(self.ctx.desk, self.home / DESK_CACHE)
         self.webhooks: Dict[str, Dict[str, Any]] = {}
+        # Where the programs run from, once `install_release_before` has put an older build there.
+        self.installed: Optional[Path] = None
 
     # -- lifecycle ---------------------------------------------------------------------------
 
@@ -1977,7 +1998,38 @@ class World:
         return self.state / "senses" / "imessage-staging"
 
     def _bin(self, name: str) -> str:
-        return str(self.ctx.bin_dir / name)
+        return str((self.installed or self.ctx.bin_dir) / name)
+
+    def install_release_before(self) -> str:
+        """Installs the newest published release in this world with this build's own updater, and
+        runs the programs from there from now on. Returns its version."""
+        folder = self.root / "bin"
+        self._run.mkdir(folder)
+        for attempt in range(1, RELEASE_FETCH_TRIES + 1):
+            try:
+                code, said, text = self.run_cli("update", "--install-dir", str(folder), "--json",
+                                                timeout=RELEASE_FETCH_SECONDS)
+            except HarnessError as err:
+                code, said, text = None, None, str(err)
+            needed = ("ouro-v2", "sense-imessage")
+            if code == 0 and all((folder / name).is_file() for name in needed):
+                self.installed = folder
+                return str(said["data"]["latest_version"])
+            log(f"scenario {self.label}: the release before, try {attempt} of "
+                f"{RELEASE_FETCH_TRIES}: exit {code}: {text.strip()[:400]}")
+            time.sleep(5 * attempt)
+        raise HarnessError("could not install the newest published release from GitHub")
+
+    def stage_this_build(self) -> None:
+        """Copies this build beside the installed one, for `install_staged`."""
+        for name in BINARIES:
+            shutil.copy2(self.ctx.bin_dir / name, self.installed / f"{name}.staged")
+
+    def install_staged(self) -> None:
+        """Puts the staged build in place while the old programs run, each by a rename, as the
+        updater does."""
+        for name in BINARIES:
+            (self.installed / f"{name}.staged").replace(self.installed / name)
 
     def _spawn(self, name: str, args: List[str],
                env: Optional[Dict[str, str]] = None) -> Child:
@@ -2298,6 +2350,9 @@ class World:
         if attachments:
             data["attachments"] = attachments
         self.webhooks[guid] = {"type": "new-message", "data": data}
+        if self.bb.history is not None:
+            with self.bb.lock:
+                self.bb.history.append(data)
         return self.redeliver(guid)
 
     def redeliver(self, guid: str) -> int:
@@ -3440,7 +3495,8 @@ def _with_train_skills(w: World) -> None:
     desk = release / "desk"
     (desk / ".ouro-desk.json").write_text(json.dumps({"tree": pin["tree"]}))
     (desk / "mcp").mkdir()
-    (desk / "mcp/bootstrap.cjs").write_text("""\
+    for server in ("bootstrap.cjs", "web.cjs"):
+        (desk / "mcp" / server).write_text("""\
 require("readline").createInterface({input: process.stdin}).on("line", line => {
   const {id, method, params} = JSON.parse(line);
   if (id === undefined) return;
@@ -5830,6 +5886,109 @@ def scenario_af(ctx: Context) -> ScenarioResult:
     return r
 
 
+def scenario_ag(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("AG", TITLES["AG"])
+    ask, answer = "Is the ferry on Sunday running?", "Yes, the Sunday ferry leaves at 10:15."
+    work, worked = "Tidy the download folder.", "I was cut off, and the folder is tidy now."
+    late, late_answer = "And is there parking at the pier?", "Yes, the pier car park opens at 9."
+    note, cut_off = "Sunday ferry: 10:15.", "it may or may not have finished"
+    keys = [imessage_turn_key("li-ag-1"), "lived-in-ag-work"]
+    hold = threading.Event()
+    with World("AG", ctx) as w:
+        (w.bundle / "notes").mkdir(exist_ok=True)
+        (w.bundle / "notes" / "ferry.md").write_text(note + "\n")
+        ran = w.root / "ran"
+
+        def runs() -> int:
+            return len(ran.read_text().splitlines()) if ran.exists() else 0
+
+        def asked(rule: str) -> int:
+            return len(w.model.requests_where(lambda q: q.rule == rule))
+
+        def about(question: str, *seen: str) -> Callable[[ModelRequest], bool]:
+            """A request of the turn that `question` opened, whose texts hold each of `seen`. The
+            harness adds messages of its own after it, such as how long the friend has waited."""
+            def matches(q: ModelRequest) -> bool:
+                asks = [text.rstrip() for text, message in zip(q.all_texts(), q.messages)
+                        if message.get("role") == "user"]
+                last = next((text for text in reversed(asks)
+                             if text.endswith((ask, work, late))), "")
+                return last.endswith(question) and all(
+                    any(part in text for text in q.all_texts()) for part in seen)
+            return matches
+
+        w.model.add_rule("cut-off", about(work, cut_off), Reply(text=worked))
+        w.model.add_rule("tidy", about(work), Reply(tool_name="shell", tool_args={
+            "command": f"echo ran >> '{ran}'; sleep 300", "timeout_ms": 600_000}))
+        w.model.add_rule("parking", about(late), Reply(text=late_answer))
+        w.model.add_rule("noted", about(ask, note), Reply(
+            text=answer, hold=hold, hold_s=2 * START_SECONDS))
+        w.model.add_rule("ferry", about(ask), Reply(
+            tool_name="read_file", tool_args={"path": "notes/ferry.md"}))
+        w.bb.history = []
+        before = w.install_release_before()
+        try:
+            w.start()
+            old = w.control("GET", "/v1/status")[1]["engine"]["commit"]
+            # The sense notes its place in the message list 10 s after its first start ever, and
+            # reads on from there after each later one.
+            if not wait_until((w.staging_dir / "catch-up.json").exists, 45):
+                raise HarnessError("sense-imessage never noted its place in the message list")
+            w.stage_this_build()
+            # One turn is inside a command; the other has done a step and waits for the model.
+            w.stream_turn({"session": STREAM_SESSION, "message": work, "inbound_key": keys[1],
+                           "trust": "family"})
+            mid_turn = wait_until(runs, 45)
+            w.deliver("li-ag-1", ask)
+            mid_turn = wait_until(lambda: asked("noted"), 25) and mid_turn
+            at_swap = [w.turn_status(key) for key in keys]
+            swapped = time.monotonic()
+            w.install_staged()
+            # The update restarts the daemon first, and the senses once it answers. launchd ends
+            # it with a signal, whatever it runs.
+            w.stop_daemon()
+            refused = w.deliver("li-ag-2", late)
+            # Messages lists it only once the sense is back, so that it never joins the turn before.
+            row = w.bb.history.pop()
+            w.start_daemon()
+            back = round(time.monotonic() - swapped, 1)
+            new = w.control("GET", "/v1/status")[1]["engine"]["commit"]
+            w.stop_sense()
+            w.start_sense()
+        finally:
+            hold.set()
+        settled = [w.wait_turn_settled(key, 60) for key in keys]
+        w.bb.history.append(row)
+        caught_up = wait_until(lambda: w.bb.agent_bubbles_with(late_answer), 45)
+        time.sleep(GRACE_SECONDS)
+        turns = [w.turn(key) for key in keys]
+        sees = [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
+        code, doctor, _ = w.run_cli("doctor", "--json")
+        work_line = next((line for line in (doctor or {}).get("data", {}).get("lines", [])
+                          if line.get("area") == "work"), None)
+        r.metrics.update({"release_before": before, "commits": [old, new], "turns": turns,
+                          "seconds_without_a_daemon": back, "late_message_status": refused,
+                          "work_line": work_line})
+        this = describe_build(ctx.bin_dir)["ouro-v2"].get("version", "")
+        r.check("replaced_mid_turn", mid_turn and at_swap == ["running", "running"] and new and new in this,
+                f"turns {at_swap} when {before} ({old[:12]}) was replaced by {new[:12]} ({this})")
+        r.check("both_turns_go_on", settled == [True, True] and all(
+            turn == {"status": "completed", "attempts": 2} for turn in turns),
+                f"after the update the turns were {turns}")
+        steps = [asked("ferry"), runs(), asked("cut-off")]
+        r.check("no_step_runs_twice", steps[:2] == [1, 1] and steps[2] > 0,
+                f"the model chose the first turn's look-up {steps[0]} time(s), the second's "
+                f"command ran {steps[1]} time(s), and the model was told {steps[2]} time(s) that "
+                "it may or may not have finished")
+        r.check("each_answered_once", refused == 503 and caught_up
+                and sees == [answer, late_answer],
+                f"the friend saw {sees!r}, the second to a message that sense-imessage answered "
+                f"with HTTP {refused} while no daemon ran")
+        r.check("doctor_finds_no_lost_work", work_line is not None and work_line.get("ok") is True,
+                f"doctor's work line says {work_line}")
+    return r
+
+
 def _tool_result(text: str) -> Dict[str, Any]:
     try:
         value = json.loads(text)
@@ -5876,6 +6035,7 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "AD": scenario_ad,
     "AE": scenario_ae,
     "AF": scenario_af,
+    "AG": scenario_ag,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -5909,6 +6069,7 @@ TITLES = {
     "AD": "Two messages sent mid-turn reach the very next step once each, in order",
     "AE": "A text sent while work they asked for runs is answered in seconds, and the work reports",
     "AF": "Repeated unchanged tools warn and stop, while changing results keep going",
+    "AG": "A release installed in the middle of two turns loses neither, and no message",
 }
 
 
