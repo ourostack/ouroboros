@@ -78,6 +78,7 @@ struct Model {
     looks_up: Option<&'static str>,
     /// Its provider refuses this copy's sign-in.
     refused: AtomicBool,
+    unready: AtomicBool,
 }
 
 /// Counts its calls on every copy.
@@ -116,6 +117,13 @@ impl ModelCall {
 }
 
 impl ModelExecutor for Model {
+    fn not_yet(&self) -> Option<ouro_core::NotYet> {
+        self.unready.load(SeqCst).then(|| ouro_core::NotYet {
+            provider: "synthetic".into(),
+            why: "fictional provider is unavailable".into(),
+        })
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -411,6 +419,7 @@ impl World {
             tool: Arc::clone(&self.tool),
             looks_up: self.looks_up,
             refused: AtomicBool::new(false),
+            unready: AtomicBool::new(false),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
         let host = if self.one_turn == Some(machine) {
@@ -2724,6 +2733,623 @@ fn a_copied_task_not_yet_due_when_its_machine_dies_runs_once_on_the_other() {
             assert_eq!(ran, expected, "{id}, marked: {marked}");
         }
     }
+}
+
+fn orphaned_command_watch(first: &Copy, now: u64, portable: bool) {
+    let mut task: ScheduledTask = serde_json::from_value(json!({
+        "id": "orphan-watch", "title": "Fictional delivery",
+        "prompt": "remember fictional delivery", "schedule": "when a line matches READY",
+        "enabled": true, "one_shot": true, "status": "watching"
+    }))
+    .unwrap();
+    task.status = ouro_arc::TASK_WATCHING.into();
+    task.next_run_ms = None;
+    task.created_at_ms = Some(now);
+    task.created_by_session = Some("cli".into());
+    task.trust = Some("Family".into());
+    task.machine_id = Some(first.machine.into());
+    first.store.create_scheduled_task(&task).unwrap();
+    first
+        .store
+        .put_record(
+            ouro_arc::KIND_JOB_MONITORS,
+            &task.id,
+            &json!({
+                "job_id": "fictional-lost-job",
+                "command": if portable { "echo READY fictional delivery" } else { "fictional-command-that-must-not-run" },
+                "cwd": first.daemon.bundle().root().to_str().unwrap(),
+                "wake_on": "line", "pattern": "^READY", "expires_at_ms": now + 60 * MINUTE,
+                "max_wakes": 1, "portable": portable
+            }),
+        )
+        .unwrap();
+}
+
+fn watch_before_loss(portable: bool) -> (World, Copy, Copy) {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    orphaned_command_watch(&first, w.clock.now_ms(), portable);
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    second.copies.beat();
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    (w, first, second)
+}
+
+#[test]
+fn a_watch_whose_machine_died_still_wakes_the_agent_from_the_other() {
+    let (w, first, second) = watch_before_loss(true);
+    w.pass(2 * MINUTE, &[&second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    w.pass(4 * MINUTE, &[&second]);
+    assert_eq!(first.requests_with(|b| matches!(b, ouro_core::ContentBlock::Text { text, .. } if text.contains("remember fictional delivery"))), 0);
+    assert_eq!(total(&[&second], "remember fictional delivery"), 1);
+    assert_eq!(second.asked("READY fictional delivery"), 1);
+}
+
+#[test]
+fn a_watch_that_cannot_move_wakes_the_agent_once_and_says_why() {
+    let (w, first, second) = watch_before_loss(false);
+    w.pass(8 * MINUTE, &[&second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+    assert_eq!(second.asked("not declared portable"), 1);
+    assert_eq!(second.asked("fictional-command-that-must-not-run"), 1);
+    assert!(second.store.list_jobs(None).unwrap().is_empty());
+    w.pass(4 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+    assert!(first.store.list_jobs(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_machine_that_comes_back_does_not_wake_the_agent_for_the_same_thing_again() {
+    let (w, first, second) = watch_before_loss(true);
+    w.pass(6 * MINUTE, &[&second]);
+    assert_eq!(total(&[&second], "remember fictional delivery"), 1);
+    w.pass(4 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+    assert!(first.store.list_jobs(None).unwrap().is_empty());
+    let task = first
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.body.machine_id.as_deref(), Some("studio"));
+}
+
+#[test]
+fn a_paused_or_unready_copy_takes_no_orphaned_command_watch() {
+    for paused in [true, false] {
+        let (w, first, second) = watch_before_loss(true);
+        if paused {
+            second
+                .store
+                .set_flag("paused", true, w.clock.now_ms())
+                .unwrap();
+        } else {
+            second.model.unready.store(true, SeqCst);
+        }
+        w.pass(5 * MINUTE, &[&second]);
+        assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+        assert!(second.store.list_jobs(None).unwrap().is_empty());
+        let task = second
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.body.machine_id.as_deref(), Some("mini"));
+        second
+            .store
+            .set_flag("paused", false, w.clock.now_ms())
+            .unwrap();
+        second.model.unready.store(false, SeqCst);
+        w.pass(3 * MINUTE, &[&second]);
+        assert_eq!(total(&[&second], "remember fictional delivery"), 1);
+    }
+}
+
+#[test]
+fn an_explicitly_paused_or_cancelled_orphaned_command_is_not_started() {
+    for status in [ouro_arc::TASK_PAUSED, "cancelled"] {
+        let (w, first, second) = watch_before_loss(true);
+        let rec = first
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap();
+        let mut task = rec.body;
+        task.status = status.into();
+        task.enabled = false;
+        first
+            .store
+            .cas_update(
+                ouro_arc::KIND_SCHEDULED_TASKS,
+                &rec.id,
+                rec.generation,
+                &serde_json::to_value(task).unwrap(),
+            )
+            .unwrap();
+        w.clock.advance(30 * SECOND);
+        first.copies.beat();
+        second.copies.beat();
+        w.pass(5 * MINUTE, &[&second]);
+        assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+        assert!(second.store.list_jobs(None).unwrap().is_empty());
+    }
+}
+
+/// A durable, fictional condition, queried only over loopback. The first request can finish
+/// while its daemon is absent; a later request still finds the same event.
+struct FictionalCondition {
+    address: SocketAddr,
+    ready: Arc<AtomicBool>,
+    later: Option<Arc<AtomicBool>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FictionalCondition {
+    fn new() -> Self {
+        Self::with_history(false)
+    }
+
+    fn with_history(history: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (ready, stop) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let later = history.then(|| Arc::new(AtomicBool::new(false)));
+        let (r, s) = (ready.clone(), stop.clone());
+        let next = later.clone();
+        let thread = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            while !s.load(SeqCst) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        let (r, s, next) = (r.clone(), s.clone(), next.clone());
+                        requests.push(std::thread::spawn(move || {
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(30)))
+                            .unwrap();
+                        let mut request = Vec::new();
+                        let mut chunk = [0; 4096];
+                        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let read = socket.read(&mut chunk).unwrap();
+                            assert!(read > 0);
+                            request.extend_from_slice(&chunk[..read]);
+                        }
+                        while !r.load(SeqCst) && !s.load(SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        if s.load(SeqCst) {
+                            return;
+                        }
+                        let body = if next.is_some() { "READY event A\nREADY event B\n" } else { "READY fictional delivery\n" };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let write = |socket: &mut TcpStream, bytes: &[u8]| {
+                        if let Err(error) = socket.write_all(bytes) {
+                            assert!(matches!(
+                                error.kind(),
+                                std::io::ErrorKind::BrokenPipe
+                                    | std::io::ErrorKind::ConnectionReset
+                            ));
+                        }
+                        };
+                        write(&mut socket, response.as_bytes());
+                        if let Some(next) = next {
+                            write(&mut socket, b"READY event A\n");
+                            while !next.load(SeqCst) && !s.load(SeqCst) {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            if !s.load(SeqCst) {
+                                write(&mut socket, b"READY event B\n");
+                            }
+                        } else {
+                            write(&mut socket, body.as_bytes());
+                        }
+                        }));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("fictional source: {error}"),
+                }
+            }
+            for request in requests {
+                request.join().unwrap();
+            }
+        });
+        Self {
+            address,
+            ready,
+            later,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn watch(&self, copy: &Copy) -> (String, String) {
+        let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+        let input = json!({
+            "command": format!("{curl} --fail --silent http://{}/condition", self.address),
+            "wake_on": "line", "match": "^READY", "portable": true,
+            "prompt": "remember fictional delivery"
+        });
+        let result = tool_on(copy, "shell", input.clone()).unwrap();
+        assert_eq!(result["portable"], true, "{result}");
+        eprintln!("fictional caller: shell {input}\nreal tool result: {result}");
+        (
+            result["watch_id"].as_str().unwrap().into(),
+            result["job_id"].as_str().unwrap().into(),
+        )
+    }
+}
+
+impl Drop for FictionalCondition {
+    fn drop(&mut self) {
+        self.stop.store(true, SeqCst);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn a_command_event_in_the_missed_interval_is_found_on_the_other_copy() {
+    let w = World::new();
+    let condition = FictionalCondition::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    let (id, old_job) = condition.watch(&first);
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    second.copies.beat();
+    w.pass(MINUTE, &[&second]);
+    condition.ready.store(true, SeqCst);
+    w.pass(MINUTE, &[&second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    w.pass(4 * MINUTE, &[&second]);
+    assert_eq!(second.asked("READY fictional delivery"), 1);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+    w.pass(3 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+    assert_eq!(
+        first
+            .store
+            .get_scheduled_task(&id)
+            .unwrap()
+            .unwrap()
+            .body
+            .machine_id
+            .as_deref(),
+        Some("studio")
+    );
+    assert_ne!(
+        tool_on(&first, "job_status", json!({"job_id": old_job})).unwrap()["status"],
+        "running"
+    );
+    let calls = second.model.asked.lock().unwrap();
+    for call in calls
+        .iter()
+        .filter_map(|c| c.last.as_ref())
+        .filter(|m| says(m, "READY fictional delivery"))
+    {
+        eprintln!(
+            "real surviving-agent input: {}",
+            serde_json::to_string(call).unwrap()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_returning_copy_stops_only_its_obsolete_command_before_the_event() {
+    let w = World::new();
+    let condition = FictionalCondition::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    let (id, old_job) = condition.watch(&first);
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    second.copies.beat();
+    w.pass(4 * MINUTE, &[&second]);
+    let monitor = second
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, &id)
+        .unwrap()
+        .unwrap()
+        .body;
+    let new_job = monitor["job_id"].as_str().unwrap();
+    assert_ne!(new_job, old_job);
+    assert_eq!(
+        tool_on(&second, "job_status", json!({"job_id": new_job})).unwrap()["status"],
+        "running"
+    );
+    w.pass(MINUTE, &[&first, &second]);
+    assert_ne!(
+        tool_on(&first, "job_status", json!({"job_id": old_job})).unwrap()["status"],
+        "running"
+    );
+    assert_eq!(
+        tool_on(&second, "job_status", json!({"job_id": new_job})).unwrap()["status"],
+        "running"
+    );
+    condition.ready.store(true, SeqCst);
+    w.pass(3 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+}
+
+#[test]
+fn a_repeatable_but_host_bound_command_is_not_restarted_on_another_copy() {
+    let (w, first, second) = watch_before_loss(false);
+    let mut rec = first
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+        .unwrap()
+        .unwrap();
+    rec.body.as_object_mut().unwrap().remove("portable");
+    rec.body["repeatable"] = json!(true);
+    rec.body["cwd"] = json!("fictional-directory-only-on-the-first-computer");
+    first
+        .store
+        .cas_update(
+            ouro_arc::KIND_JOB_MONITORS,
+            &rec.id,
+            rec.generation,
+            &rec.body,
+        )
+        .unwrap();
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    second.copies.beat();
+    w.pass(5 * MINUTE, &[&second]);
+    assert_eq!(second.asked("remember fictional delivery"), 1);
+    assert_eq!(second.asked("not declared portable"), 1);
+    assert!(second.store.list_jobs(None).unwrap().is_empty());
+}
+
+#[test]
+fn an_invalid_portable_declaration_refuses_before_starting_the_command() {
+    let w = World::new();
+    let first = w.start("mini");
+    let error = tool_on(
+        &first,
+        "shell",
+        json!({
+            "command": "fictional-command-that-must-not-run", "wake_on": "exit", "portable": "yes"
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("`portable` must be true or false"),
+        "{error}"
+    );
+    assert!(first.store.list_jobs(None).unwrap().is_empty());
+    eprintln!("real caller refusal: {error}");
+}
+
+#[test]
+fn an_orphaned_watch_keeps_buffered_and_queued_events_without_running_its_command() {
+    for queued in [false, true] {
+        let (w, first, second) = watch_before_loss(false);
+        let mut rec = first
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+            .unwrap()
+            .unwrap();
+        if queued {
+            rec.body["wakes"] = json!(1);
+            rec.body["wake"] = json!({
+                "reason": "matched", "lines": ["READY saved event"], "last": true,
+                "at_ms": w.clock.now_ms(), "attempts": 0
+            });
+        } else {
+            rec.body["matched"] = json!(["READY saved event"]);
+            rec.body["matched_since_ms"] = json!(w.clock.now_ms());
+        }
+        first
+            .store
+            .cas_update(
+                ouro_arc::KIND_JOB_MONITORS,
+                &rec.id,
+                rec.generation,
+                &rec.body,
+            )
+            .unwrap();
+        w.clock.advance(30 * SECOND);
+        first.copies.beat();
+        second.copies.beat();
+        w.pass(5 * MINUTE, &[&second]);
+        assert_eq!(second.asked("READY saved event"), 1);
+        assert_eq!(second.asked("not declared portable"), 1);
+        assert_eq!(second.asked("No line matched"), 0);
+        assert!(second.store.list_jobs(None).unwrap().is_empty());
+        w.pass(2 * MINUTE, &[&first, &second]);
+        assert_eq!(total(&[&first, &second], "READY saved event"), 1);
+    }
+}
+
+#[test]
+fn a_watch_turn_already_running_is_not_transferred_as_a_command_watch() {
+    let (w, first, second) = watch_before_loss(true);
+    let rec = first
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap();
+    let mut task = rec.body;
+    task.status = "running".into();
+    task.next_run_ms = Some(w.clock.now_ms());
+    first
+        .store
+        .cas_update(
+            ouro_arc::KIND_SCHEDULED_TASKS,
+            &rec.id,
+            rec.generation,
+            &serde_json::to_value(task).unwrap(),
+        )
+        .unwrap();
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    second.copies.beat();
+    w.pass(5 * MINUTE, &[&second]);
+    assert!(second.store.list_jobs(None).unwrap().is_empty());
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    assert_eq!(
+        second
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap()
+            .body
+            .machine_id
+            .as_deref(),
+        Some("mini")
+    );
+}
+
+#[test]
+fn cancelling_a_note_only_orphan_prevents_its_command_and_its_wake() {
+    for portable in [true, false] {
+        let (w, first, second) = watch_before_loss(portable);
+        assert!(
+            second
+                .store
+                .get_scheduled_task("orphan-watch")
+                .unwrap()
+                .is_none()
+        );
+        w.clock.advance(4 * MINUTE);
+        second.copies.beat();
+        let cancelled = tool_on(
+            &second,
+            "cancel_scheduled_task",
+            json!({"id": "orphan-watch"}),
+        )
+        .unwrap();
+        assert_eq!(cancelled["cancelled"], true);
+        assert!(
+            second
+                .store
+                .get_scheduled_task("orphan-watch")
+                .unwrap()
+                .is_none()
+        );
+        w.pass(3 * MINUTE, &[&second]);
+        assert!(second.store.list_jobs(None).unwrap().is_empty());
+        assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+        w.pass(2 * MINUTE, &[&first, &second]);
+        assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    }
+}
+
+#[test]
+fn a_pause_not_yet_published_survives_takeover_and_return_until_explicit_resume() {
+    let (w, first, second) = watch_before_loss(true);
+    let rec = first
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap();
+    let mut task = rec.body;
+    task.status = "paused".into();
+    task.enabled = false;
+    let mut monitor = first
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+        .unwrap()
+        .unwrap();
+    monitor.body["paused_from"] = json!({"status": "watching", "next_run_ms": null});
+    monitor.body["resume_job"] = json!(true);
+    monitor.body["control_epoch"] = json!(1);
+    first
+        .store
+        .transaction(|tx| {
+            tx.cas_update(
+                ouro_arc::KIND_SCHEDULED_TASKS,
+                &rec.id,
+                rec.generation,
+                &serde_json::to_value(task).unwrap(),
+            )?;
+            tx.cas_update(
+                ouro_arc::KIND_JOB_MONITORS,
+                &monitor.id,
+                monitor.generation,
+                &monitor.body,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    w.clock.advance(4 * MINUTE);
+    second.copies.beat();
+    w.clock.advance(2 * MINUTE);
+    second.copies.beat();
+    let report = second.scheduler.tick();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    w.clock.advance(30 * SECOND);
+    second.copies.beat();
+    first.copies.beat();
+    first.scheduler.tick();
+    w.pass(2 * MINUTE, &[&first, &second]);
+    for copy in [&first, &second] {
+        assert_eq!(
+            copy.store
+                .get_scheduled_task("orphan-watch")
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "paused"
+        );
+    }
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    tool_on(
+        &second,
+        "tune_watch",
+        json!({"id": "orphan-watch", "status": "watching"}),
+    )
+    .unwrap();
+    w.pass(2 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+}
+
+#[test]
+fn a_portable_standing_watch_replays_missed_history_without_repeating_an_answered_event() {
+    let w = World::new();
+    let condition = FictionalCondition::with_history(true);
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    condition.ready.store(true, SeqCst);
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let result = tool_on(&first, "shell", json!({
+        "command": format!("{curl} --no-buffer --fail --silent http://{}/condition", condition.address),
+        "wake_on": "line", "match": "^READY", "portable": true, "max_wakes": 2,
+        "prompt": "remember fictional delivery"
+    })).unwrap();
+    w.pass(MINUTE, &[&first, &second]);
+    let id = result["watch_id"].as_str().unwrap();
+    assert_eq!(total(&[&first], "remember fictional delivery"), 1);
+    w.pass(MINUTE, &[&second]);
+    condition.later.as_ref().unwrap().store(true, SeqCst);
+    w.pass(5 * MINUTE, &[&second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 2);
+    assert_eq!(second.asked("Matched lines:\nREADY event A"), 0);
+    assert_eq!(second.asked("Matched lines:\nREADY event B"), 1);
+    assert_eq!(
+        second
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, id)
+            .unwrap()
+            .unwrap()
+            .body["wakes"],
+        2
+    );
+    w.pass(2 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 2);
 }
 
 /// The database was copied while the task ran, so its copy there reads as interrupted; then the
@@ -6727,12 +7353,10 @@ fn a_task_held_back_here_lets_the_next_one_run() {
 }
 
 /// The result of `tool` called on `daemon` from a Family turn.
-#[cfg(unix)]
 fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
     tool_in("cli", daemon, tool, input)
 }
 
-#[cfg(unix)]
 fn tool_in(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
     let mut req = TurnRequest::new(chat, &format!("/tool {tool} {input}"));
     req.trust = Trust::Family;
@@ -6785,7 +7409,6 @@ fn send_message_records_one_failure_before_handoff_when_paused_or_offline_everyw
     }
 }
 
-#[cfg(unix)]
 fn tool_on(copy: &Copy, tool: &str, input: Value) -> Result<Value, String> {
     tool_by(&copy.daemon, tool, &input)
 }
