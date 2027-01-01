@@ -1,0 +1,1 @@
+When several people share a phone number, your agent is told so before it chooses its first words, and so is its voice on the call. It finds out who picked up before it says anything private, and if nobody does, a voicemail about something private says only who rang, who it's for and to ring back.
