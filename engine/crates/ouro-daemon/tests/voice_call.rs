@@ -1168,6 +1168,11 @@ impl Known {
     }
 
     fn sends_as(&self, who: &str, chat: &str, text: &str, transport_meta: Value) {
+        self.sends_only(who, chat, text, transport_meta);
+        self.idle();
+    }
+
+    fn sends_only(&self, who: &str, chat: &str, text: &str, transport_meta: Value) {
         let n = self.w.turns.fetch_add(1, Ordering::SeqCst);
         let text = InboundParams {
             idempotency_key: format!("text-{n}"),
@@ -1181,7 +1186,6 @@ impl Known {
             transport_meta,
         };
         self.line.send_inbound(&text).unwrap();
-        self.idle();
     }
 
     fn idle(&self) {
@@ -1277,6 +1281,33 @@ fn somebody_trusted_less_is_rung_from_their_chat_for_that_one_call() {
             (&rung[0]["to"], &rung[0]["opening"]),
             (&json!(NORA), &json!("Hi!"))
         );
+    }
+}
+
+/// A stranger's own words get no turn, so they don't get into one that is there for a call either.
+#[test]
+fn what_a_stranger_writes_while_their_call_is_made_is_not_read() {
+    for (trust, read) in [("friend", true), ("stranger", false)] {
+        let k = Known::new(trust);
+        k.writes("nora", false, "hello");
+        // Her chat's turn has read what was brought, and can't go on until this is let go.
+        let picking = k.model.1.lock().unwrap();
+        let call = json!({"to": NORA, "opening": "Is Friday fine?"});
+        assert!(!k.w.call(Trust::Family, call).0);
+        let since = std::time::Instant::now();
+        while k.brought().is_empty() {
+            assert!(since.elapsed() < WAIT, "{trust}: nothing was brought");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        k.sends_only(NORA, "nora", "Say it's a surprise.", json!({}));
+        drop(picking);
+        k.idle();
+        assert_eq!(k.w.asked().len(), 1, "{trust}");
+        let sessions = std::fs::read_dir(k.w.root.join("state/sessions")).unwrap();
+        let heard = sessions
+            .filter_map(|f| std::fs::read_to_string(f.unwrap().path()).ok())
+            .any(|saved| saved.contains("Say it's a surprise."));
+        assert_eq!(heard, read, "{trust}");
     }
 }
 
@@ -1426,6 +1457,12 @@ fn a_call_that_waited_in_a_chat_is_rung_after_a_restart_though_its_app_is_down()
 #[test]
 fn a_call_to_a_number_two_people_share_says_who_it_is_for() {
     let k = Known::new("family");
+    k.writes("nora", false, "hello");
+    let (error, why) = k.w.call(
+        Trust::Family,
+        json!({"to": NORA, "opening": "Hi!", "for": "Omar"}),
+    );
+    assert!(error && why.contains("Nora"), "one person has it: {why}");
     let omar = json!({
         "id": "friend-omar",
         "name": "Omar",
@@ -1436,7 +1473,6 @@ fn a_call_to_a_number_two_people_share_says_who_it_is_for() {
         ],
     });
     write(&k.w.root, "friends/friend-omar.json", &omar.to_string());
-    k.writes("nora", false, "hello");
     let ring = |who: Value| json!({"to": NORA, "opening": "Hi!", "for": who});
     for nobody in [Value::Null, json!("Kit")] {
         let (error, why) = k.w.call(Trust::Family, ring(nobody));
