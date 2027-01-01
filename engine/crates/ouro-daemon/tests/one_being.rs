@@ -759,7 +759,7 @@ fn what_an_older_version_kept_open_is_on_the_first_turn_as_a_card() {
     assert_eq!(kept, april);
 
     let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
-    // The four still open; the kept one is on a card in the archive.
+    // The four still open; the kept one waits until the engine is open.
     assert!(
         seen.contains("nothing I can see running on them or set to wake me: 4 ("),
         "{seen}"
