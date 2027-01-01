@@ -104,7 +104,8 @@ pub(super) fn run(
                 .ok_or("the vault is unavailable; retry `keep_secret` when it is available")?;
             let secret = vault
                 .read(item, cancel)?
-                .ok_or("the vault has no such item; check the reference from the saved chat")?;
+                .filter(|secret| !secret.is_empty())
+                .ok_or("the vault has no usable secret for this item; check the reference from the saved chat")?;
             redactor.add_vault_value(&secret);
             let (hidden, note) = match store.keep_chat_secret(item, &secret) {
                 Ok(()) => (
@@ -252,6 +253,16 @@ mod tests {
         assert!(
             read["secret"] == secret,
             "the later vault value is not usable"
+        );
+
+        vault
+            .values
+            .lock()
+            .unwrap()
+            .insert("chat-secrets/empty".into(), String::new());
+        assert!(
+            call("keep_secret", json!({"item":"chat-secrets/empty"})).is_error,
+            "an empty vault item was falsely reported usable"
         );
 
         let retry = format!("retry-{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
