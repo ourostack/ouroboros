@@ -292,7 +292,9 @@ fn what_a_request_let_go_for_a_first_word_used_is_recorded() {
     let mut rig = Rig::new(None);
     // Already there when the request goes out, so a slow machine reads it in time too.
     rig.usage(1);
-    rig.cancel = CancelToken::new().child_until(std::time::Instant::now() + WATCHDOG / 5);
+    let turn = CancelToken::new();
+    turn.set_turn_id(42);
+    rig.cancel = turn.child_until(std::time::Instant::now() + WATCHDOG / 5);
     let stream = rig.stream(true);
     rig.start();
     assert_eq!(collect_response(stream).unwrap_err(), ModelError::Cancelled);
@@ -302,6 +304,7 @@ fn what_a_request_let_go_for_a_first_word_used_is_recorded() {
     let discarded = rig.discarded.recv_timeout(WATCHDOG).unwrap();
     assert_eq!(discarded.attrs["output_tokens"], 7);
     assert_eq!(discarded.attrs["usage_complete"], false);
+    assert_eq!(discarded.attrs["turn_id"], 42);
 }
 
 /// The same request, told that it goes out beside another.

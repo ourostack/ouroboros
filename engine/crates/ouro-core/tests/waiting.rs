@@ -647,7 +647,7 @@ impl ModelExecutor for Thinker {
 
 /// `send_message`, `shell`, `set_effort` and `rest`; keeps each call but the last's.
 #[derive(Default)]
-struct Kept(Mutex<Vec<(String, Value)>>);
+struct Kept(Mutex<Vec<(String, Value)>>, CancelToken);
 
 impl ToolExecutor for Kept {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
@@ -662,6 +662,9 @@ impl ToolExecutor for Kept {
     fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
         if call.name == "rest" {
             return ToolOutcome::ok("rested");
+        }
+        if call.input["command"] == "stop" {
+            self.1.cancel();
         }
         let kept = (call.name.clone(), call.input.clone());
         self.0.lock().unwrap().push(kept);
@@ -678,6 +681,8 @@ struct Ran {
     answered: Vec<(bool, Option<Effort>)>,
     /// What was shown as it was written.
     shown: String,
+    /// What its records say of the word, each with the turn's id.
+    told: Vec<String>,
 }
 
 /// Runs a turn whose first word is due after `within`.
@@ -713,7 +718,7 @@ fn speak_on(
         steps: Mutex::new(steps.into()),
         answered: Mutex::default(),
     };
-    let tools = Kept::default();
+    let tools = Kept(Mutex::default(), cancel.clone());
     let (hooks, policy, approvals, sink) = (
         Hooks::empty(),
         PolicyEngine::default(),
@@ -757,7 +762,14 @@ fn speak_on(
         model.steps.lock().unwrap().is_empty(),
         "the turn ended early"
     );
+    let events = sink.events();
+    let word = events.iter().filter(|e| e.name.starts_with("first_word_"));
+    let told = word.map(|e| {
+        assert_eq!(e.attrs["turn_id"], events[0].attrs["turn_id"]);
+        e.name["first_word_".len()..].to_string()
+    });
     Ran {
+        told: told.collect(),
         history,
         calls: tools.0.into_inner().unwrap(),
         answered: model.answered.into_inner().unwrap(),
@@ -804,6 +816,65 @@ fn a_model_that_thinks_on_in_silence_is_asked_for_a_word_and_then_goes_on() {
     // Only the word is written with little thought.
     assert_eq!(ran.answered, [WORD, STEP, STEP]);
     assert!(!ran.history.iter().any(|m| m.text().contains(ASKED)));
+}
+
+/// Each word asked for has one ending on record, with the turn's own id.
+#[test]
+fn the_record_says_whose_words_reached_them() {
+    let word = || Says(says("Checking the timetable."));
+    let blank = || Says(vec![ModelEvent::Stop(StopReason::EndTurn)]);
+    let text = || Says(says("At 4."));
+    let whole = || Says(calls("At 4.", &[("r", "rest", json!({}))]));
+    for streams in [false, true] {
+        let told = |words, steps| speak(ari(streams), SOON, words, steps).told;
+        assert_eq!(
+            told(vec![word()], vec![Silence, Says(rest())]),
+            ["due", "from_word_step"]
+        );
+        assert_eq!(
+            told(vec![whole()], vec![Silence]),
+            ["due", "from_word_step"]
+        );
+        assert_eq!(
+            told(vec![blank(), blank()], vec![Silence, text()]),
+            ["due", "from_turn"]
+        );
+        assert_eq!(
+            told(vec![blank(), blank()], vec![Silence, Says(rest())]),
+            ["due", "none"]
+        );
+    }
+    let send = || Says(calls("", &[self::word("w", false)]));
+    let ran = speak(
+        ari(false),
+        SOON,
+        vec![blank(), blank()],
+        vec![Silence, send(), Says(rest())],
+    );
+    assert_eq!(ran.told, ["due", "from_turn"]);
+    // The turn is stopped after the send.
+    let stops = ("s", "shell", json!({"command": "stop"}));
+    let both = Says(calls("", &[self::word("w", false), stops]));
+    let ran = speak(
+        ari(false),
+        SOON,
+        vec![blank(), blank()],
+        vec![Silence, both],
+    );
+    assert_eq!(ran.told, ["due", "from_turn"]);
+    // Plain text was on their screen as it was written, though the turn had to go on.
+    let mut wrote_call = says("Let me check.");
+    wrote_call.pop();
+    wrote_call.push(ModelEvent::Stop(StopReason::WroteCall));
+    let ran = speak(
+        ari(true),
+        SOON,
+        vec![blank(), blank()],
+        vec![Silence, Says(wrote_call), Says(rest())],
+    );
+    assert_eq!(ran.told, ["due", "from_turn"]);
+    let quick = speak(ari(false), LATER, vec![], vec![text()]);
+    assert!(quick.told.is_empty());
 }
 
 #[test]
@@ -1121,6 +1192,8 @@ fn a_word_cut_off_by_its_length_is_finished_not_sent_in_part() {
         assert!(ran.calls.is_empty(), "{:?}", ran.calls);
         assert!(lines(&ran.history).is_empty(), "told the word was whole");
         assert_eq!(ran.history.last().unwrap().text(), "is at 4.");
+        let whose = ["from_turn", "from_word_step"][usize::from(streams)];
+        assert_eq!(ran.told, ["due", whose]);
     }
 }
 

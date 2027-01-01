@@ -612,6 +612,30 @@ fn a_restarted_daemon_can_find_a_warning_and_pair_a_real_turn_with_arc_query() {
     );
 }
 
+/// A word that was asked for can be looked up afterwards, by the turn it was for.
+#[test]
+fn how_a_first_word_ended_is_kept_with_its_turn_and_nothing_else() {
+    let (_dir, store) = store();
+    let sink = LedgerSink::default();
+    sink.attach(UsageLedger::new(Arc::clone(&store)));
+    let kept = [
+        ("engine", "first_word_due", Level::Info),
+        ("providers", "silent_chat_discarded_usage", Level::Warn),
+        ("engine", "first_word_from_word_step", Level::Info),
+    ];
+    for (component, name, level) in kept {
+        sink.emit(
+            TelemetryEvent::new(component, name, level, T0)
+                .attr("turn_id", 42)
+                .attr("session_id", "private session"),
+        );
+    }
+    let sql = "SELECT kind, turn_id FROM daemon_events ORDER BY seq";
+    let found = (store.query_readonly(sql, QueryOptions::default())).unwrap();
+    let expected = kept.map(|(_, name, _)| json!({"kind": name, "turn_id": 42}));
+    assert_eq!(found.rows, expected);
+}
+
 #[test]
 fn a_daemon_records_the_tool_calls_its_turns_report() {
     let dir = tempfile::tempdir().unwrap();

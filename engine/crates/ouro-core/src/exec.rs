@@ -702,6 +702,8 @@ struct TurnSignals {
     tried: Mutex<Vec<TriedModel>>,
     parent: Option<Arc<TurnSignals>>,
     runs_out: Option<RunsOut>,
+    /// The number of the turn in its records, which a sub-agent's has too.
+    turn_id: Mutex<Option<i64>>,
 }
 
 /// When a token cancels itself, unless [`CancelToken::keep`] comes first.
@@ -984,6 +986,21 @@ impl CancelToken {
     /// Whether its time ran out, or that of one it came from.
     pub fn ran_out(&self) -> bool {
         self.0.line().any(TurnSignals::ran_out)
+    }
+
+    /// Says which turn this is in its records.
+    pub fn set_turn_id(&self, id: i64) {
+        *self
+            .0
+            .turn_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(id);
+    }
+
+    /// The turn this is part of, or the sub-agent's in it, as [`Self::set_turn_id`] said.
+    pub fn turn_id(&self) -> Option<i64> {
+        let mut line = self.0.line();
+        line.find_map(|s| *s.turn_id.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Returns a child token that observes cancellation from `self` and shares `self`'s
