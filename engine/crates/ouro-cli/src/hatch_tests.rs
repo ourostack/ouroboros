@@ -818,7 +818,7 @@ fn the_skill_says_what_copilot_takes() {
     assert_eq!(
         ["gh auth token", "githubToken"].map(|old| skill.contains(old)),
         [CLIENT_ID.is_none(); 2],
-        "with a GitHub app, the skill's Copilot line is: a GitHub account that has Copilot; they allow it by typing a code on their phone, so leave `credentials` out"
+        "with a client ID, the skill's Copilot line is: a GitHub account that has Copilot; they allow it by typing a code on their phone, so leave `credentials` out"
     );
 }
 

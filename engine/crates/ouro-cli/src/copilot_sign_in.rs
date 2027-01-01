@@ -9,8 +9,9 @@ use ouro_providers::{HttpRequest, HttpTransport, Sleeper};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-/// Ouro's GitHub app. None until ourostack registers it
-/// (<https://github.com/ourostack/ouroboros/issues/4900>), and until then nobody is offered a code.
+/// The client ID of Ouro's GitHub app, which is `Ov23ctbQRDytv6E2PQOK`. None until Copilot has been
+/// shown to accept a sign-in from it (<https://github.com/ourostack/ouroboros/issues/4900>), and
+/// until then nobody is offered a code.
 /// The `set-up-an-agent` skill says what Copilot takes, so it changes with this. Never
 /// put another program's here: undoing an app's access ends every token made through that app.
 pub(crate) const CLIENT_ID: Option<&str> = None;
