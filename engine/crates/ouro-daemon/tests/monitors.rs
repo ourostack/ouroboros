@@ -1412,10 +1412,55 @@ fn a_burst_of_matching_lines_wakes_once_after_the_debounce() {
     assert_eq!(woke.monitors_fired, vec![id.clone()]);
     let prompt = w.model.all().pop().unwrap();
     assert!(prompt.contains("hit a\nhit b\nhit c"), "{prompt}");
+    assert!(!prompt.contains("more line"), "{prompt}");
     let (_, is_error) = w.call("cancel_scheduled_task", json!({"id": id}));
     assert!(!is_error);
     w.scheduler.tick();
     assert!(wait_for(|| w.job(&id).status == JobStatus::Killed));
+}
+
+#[test]
+fn a_wake_says_how_many_matching_lines_it_leaves_out() {
+    let w = world();
+    let burst = "i=0; while [ $i -lt 32 ]; do echo hit $i; i=$((i+1)); done; sleep 60";
+    let line = json!({"wake_on": "line", "match": "hit", "debounce_seconds": 30, "max_wakes": 5});
+    let Some(id) = w.monitor(burst, line) else {
+        return;
+    };
+    w.wait_output(&id, "hit 31");
+    w.scheduler.tick();
+    w.clock.advance(30_000);
+    assert_eq!(w.scheduler.tick().monitors_fired, [id.as_str()]);
+    let prompt = w.model.all().pop().unwrap();
+    let job = w.record(&id).job_id;
+    let left_out = format!(
+        "hit 31\n12 more lines matched before these and can't be shown here. The job's whole \
+         output is in the log that `job_status` with id `{job}` names.\n"
+    );
+    assert!(prompt.contains("Matched lines:\nhit 12\n"), "{prompt}");
+    assert!(prompt.contains(&left_out), "{prompt}");
+    let (log, failed) = w.call("job_status", json!({"job_id": job}));
+    let log = log["job"]["log_path"].as_str().or(log["log_path"].as_str());
+    assert!(
+        !failed
+            && std::fs::read_to_string(log.unwrap())
+                .unwrap()
+                .contains("hit 11\n")
+    );
+    let (answer, _) = w.call("cancel_scheduled_task", json!({"id": id}));
+    assert!(answer.get("unsent_left_out").is_none(), "{answer}");
+
+    let made = json!({"title": "Build", "prompt": "Check it", "on_event": "^build"});
+    let (made, _) = w.call("schedule_task", made);
+    let events: Vec<String> = (0..21).map(|i| format!("build {i}")).collect();
+    ouro_daemon::senses::events::append(&w.root, &events).unwrap();
+    assert_eq!(
+        w.scheduler.tick().monitors_fired,
+        [made["watch_id"].as_str().unwrap()]
+    );
+    let prompt = w.model.all().pop().unwrap();
+    let left_out = "build 20\n1 more line matched before these and can't be shown here. Look at";
+    assert!(prompt.contains(left_out), "{prompt}");
 }
 
 #[test]
@@ -1548,8 +1593,10 @@ fn cancelling_a_watch_gives_the_matched_lines_no_turn_has_had() {
     let burst = watch("i=0; while [ $i -lt 30 ]; do echo READY $i; i=$((i+1)); done; sleep 60");
     let burst = burst.unwrap();
     w.wait_output(&burst, "READY 29");
-    let lines = cancel(&burst)["unsent_lines"].clone();
-    assert_eq!(lines.as_array().unwrap().len(), 30, "{lines}");
+    let answer = cancel(&burst);
+    let lines = answer["unsent_lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 30, "{answer}");
+    assert!(answer.get("unsent_left_out").is_none(), "{answer}");
 
     // One longer than a single read (8 MiB) and than 1,000 lines gives the latest 1,000.
     let flood = "i=0; while [ $i -lt 1200 ]; do echo READY $i; i=$((i+1)); done; \
@@ -1557,9 +1604,11 @@ fn cancelling_a_watch_gives_the_matched_lines_no_turn_has_had() {
     let flood = watch(flood).unwrap();
     w.wait_output(&flood, "READY 1200");
     let latest: Vec<String> = (201..=1200).map(|i| format!("READY {i}")).collect();
-    let lines = cancel(&flood)["unsent_lines"].clone();
+    let answer = cancel(&flood);
+    assert_eq!(answer["unsent_left_out"], 201);
+    let lines = &answer["unsent_lines"];
     assert!(
-        lines == json!(latest),
+        *lines == json!(latest),
         "{} lines",
         lines.as_array().unwrap().len()
     );
@@ -1569,10 +1618,26 @@ fn cancelling_a_watch_gives_the_matched_lines_no_turn_has_had() {
                 done; echo written; sleep 60";
     let long = watch(long).unwrap();
     w.wait_output(&long, "written");
-    let lines = cancel(&long)["unsent_lines"].clone();
-    let lines: Vec<String> = serde_json::from_value(lines).unwrap();
+    let answer = cancel(&long);
+    assert_eq!(answer["unsent_left_out"], 1);
+    let lines: Vec<String> = serde_json::from_value(answer["unsent_lines"].clone()).unwrap();
     assert!(lines.len() == 1 && lines[0].starts_with("READY 2 x"));
     assert_eq!(lines[0].len(), "READY 2 ".len() + 60_000);
+
+    // A wake still queued that had no room for all, with more printed since it. The count stays
+    // with the lines, also when asked for again.
+    let over = "i=0; while [ $i -lt 23 ]; do echo READY $i; i=$((i+1)); done; \
+                while [ ! -f more ]; do sleep 0.1; done; echo READY 23; sleep 60";
+    let over = watch(over).unwrap();
+    w.wait_output(&over, "READY 22");
+    let now_ms = w.daemon.clock().now_ms();
+    assert_eq!(scan(&w.daemon, now_ms).fired, [over.as_str()]);
+    w.touch("more");
+    w.wait_output(&over, "READY 23");
+    assert_eq!(cancel(&over)["unsent_left_out"], 3);
+    let (again, _) = w.call("cancel_scheduled_task", json!({"id": over}));
+    assert_eq!(again["unsent_left_out"], 3);
+    assert_eq!(again["unsent_lines"].as_array().unwrap().len(), 21);
 
     // A wake still queued, with more printed since it. The answer may be lost, so asking again
     // gives the lines again, also after a scan.

@@ -35,6 +35,8 @@ const MS_PER_MINUTE: u64 = 60_000;
 const UNSENT_LINES: &str = "unsent_lines";
 /// The same for those an earlier run of the command had printed too.
 const UNSENT_REPEATS: &str = "unsent_repeats";
+/// How many lines matched before those the answer has room for.
+const UNSENT_LEFT_OUT: &str = "unsent_left_out";
 
 /// How the agent gets a link that another session put in a task.
 const WHOLE_TASK: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
@@ -1074,7 +1076,7 @@ impl ScheduleTools {
                     let watch = copies.watch(&by, id, task.body.created_at_ms);
                     match copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel) {
                         Ok(done) => {
-                            for key in [UNSENT_LINES, UNSENT_REPEATS] {
+                            for key in [UNSENT_LINES, UNSENT_REPEATS, UNSENT_LEFT_OUT] {
                                 if let Some(lines) = done.get(key) {
                                     unsent.insert(key.into(), lines.clone());
                                 }
@@ -1126,7 +1128,8 @@ impl ScheduleTools {
             let now_ms = self.clock.now_ms();
             let found = monitors::end_cancelled(jobs, &self.redactor, root, &was, now_ms);
             let runs_with = resolve_task_trust(&was);
-            let count = found.lines.len() + found.repeats.len();
+            let left_out = found.left_out.total();
+            let count = found.lines.len() + found.repeats.len() + left_out;
             if ctx.trust.is_guest() && runs_with > ctx.trust {
                 if count > 0 {
                     let why = format!(
@@ -1143,6 +1146,9 @@ impl ScheduleTools {
                     if !lines.is_empty() {
                         unsent.insert(key.into(), json!(lines));
                     }
+                }
+                if left_out > 0 {
+                    unsent.insert(UNSENT_LEFT_OUT.into(), json!(left_out));
                 }
             }
         }
@@ -1682,7 +1688,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "cancel_scheduled_task",
-                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. `unsent_lines` in the answer has the matched lines (the latest 1,000, or 100 KB) no turn has had: act on them, because nothing will wake you for them. `unsent_repeats` has those an earlier run of its command printed too, so maybe old news. If that machine can't be heard, the cancel is saved for it and `job` says so; cancel again later for its lines. To pause a watch, use tune_watch. Habit files under `habits/` are not touched.",
+                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. `unsent_lines` in the answer has the matched lines (the latest 1,000, or 100 KB) no turn has had: act on them, because nothing will wake you for them. `unsent_repeats` has those an earlier run of its command printed too, so maybe old news. `unsent_left_out` is how many more matched before all those. If that machine can't be heard, the cancel is saved for it and `job` says so; cancel again later for its lines. To pause a watch, use tune_watch. Habit files under `habits/` are not touched.",
                 json!({
                     "type": "object",
                     "required": ["id"],

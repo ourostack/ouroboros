@@ -386,6 +386,9 @@ pub struct JobMonitor {
     /// The same, for lines an earlier run of the command had printed too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repeats: Vec<String>,
+    /// How many lines before those weren't kept.
+    #[serde(default, skip_serializing_if = "LeftOut::is_none")]
+    pub left_out: LeftOut,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_since_ms: Option<u64>,
     /// Hashes of the matching lines earlier runs printed, less those this run has printed again.
@@ -423,6 +426,26 @@ pub struct JobMonitor {
     pub done: bool,
 }
 
+/// How many matching lines a monitor let go of, because it keeps only the latest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LeftOut {
+    #[serde(default)]
+    pub matched: usize,
+    /// Those an earlier run of the command had printed too, counted apart.
+    #[serde(default)]
+    pub repeats: usize,
+}
+
+impl LeftOut {
+    pub fn total(&self) -> usize {
+        self.matched + self.repeats
+    }
+
+    fn is_none(&self) -> bool {
+        self.total() == 0
+    }
+}
+
 /// How a monitored job ended.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MonitorEnd {
@@ -443,6 +466,9 @@ pub struct MonitorWake {
     /// Lines an earlier run of the command had printed too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repeats: Vec<String>,
+    /// How many lines before those weren't kept.
+    #[serde(default, skip_serializing_if = "LeftOut::is_none")]
+    pub left_out: LeftOut,
     #[serde(default)]
     pub exit_code: Option<i32>,
     #[serde(default)]

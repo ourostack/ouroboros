@@ -1,0 +1,239 @@
+{
+  "engine/crates/ouro-arc/src/backup.rs": {
+    "prune": 1
+  },
+  "engine/crates/ouro-arc/src/export.rs": {
+    "headline": 1
+  },
+  "engine/crates/ouro-arc/src/fts.rs": {
+    "truncate_chars": 2,
+    "parse_iso_timestamp_ms": 1,
+    "friend_world": 1,
+    "around": 1,
+    "whole_words": 1,
+    "shows": 1,
+    "listed_recall": 1
+  },
+  "engine/crates/ouro-arc/src/query.rs": {
+    "validate_readonly_sql": 1
+  },
+  "engine/crates/ouro-arc/src/retention.rs": {
+    "session_file_stem": 2
+  },
+  "engine/crates/ouro-arc/src/schedule.rs": {
+    "parse_iso8601_utc_ms": 1
+  },
+  "engine/crates/ouro-core/src/console.rs": {
+    "after_cut": 1
+  },
+  "engine/crates/ouro-core/src/friend_files.rs": {
+    "hash": 1
+  },
+  "engine/crates/ouro-core/src/hooks.rs": {
+    "read_pipe": 2
+  },
+  "engine/crates/ouro-core/src/turn.rs": {
+    "deliver_steering": 2
+  },
+  "engine/crates/ouro-daemon/src/composed_ui.rs": {
+    "build_approvals_view": 1
+  },
+  "engine/crates/ouro-daemon/src/control_api.rs": {
+    "read_line_capped": 1,
+    "results": 2
+  },
+  "engine/crates/ouro-daemon/src/conversations.rs": {
+    "conversation_summaries": 1
+  },
+  "engine/crates/ouro-daemon/src/friend_context.rs": {
+    "truncate_chars": 2,
+    "describe": 1
+  },
+  "engine/crates/ouro-daemon/src/hands/mcp_client.rs": {
+    "exposed_name": 1,
+    "format_json_preview": 1,
+    "format_enum_preview": 1,
+    "outcome": 1
+  },
+  "engine/crates/ouro-daemon/src/hands/memory_reader.rs": {
+    "pick": 3
+  },
+  "engine/crates/ouro-daemon/src/hands/memory_tools.rs": {
+    "bounded_text": 1,
+    "short_hash": 1,
+    "told_about": 1
+  },
+  "engine/crates/ouro-daemon/src/hands/messages.rs": {
+    "read_from": 1
+  },
+  "engine/crates/ouro-daemon/src/hands/messages/places.rs": {
+    "read_places": 1
+  },
+  "engine/crates/ouro-daemon/src/hands/messages/second_login_tests.rs": {
+    "a_reader_that_cannot_answer_or_is_slow_is_passed_by_with_its_reason": 1
+  },
+  "engine/crates/ouro-daemon/src/heart/monitors.rs": {
+    "note_printed": 1,
+    "line_hash": 1,
+    "read_from": 1
+  },
+  "engine/crates/ouro-daemon/src/heart/scheduler.rs": {
+    "was_cut_off": 1
+  },
+  "engine/crates/ouro-daemon/src/installation.rs": {
+    "read_binary": 2
+  },
+  "engine/crates/ouro-daemon/src/lib.rs": {
+    "complete": 1,
+    "attempt": 2
+  },
+  "engine/crates/ouro-daemon/src/nerves/friction.rs": {
+    "canonical_fingerprint": 1
+  },
+  "engine/crates/ouro-daemon/src/nerves/imessage_health.rs": {
+    "fetch_loopback_health_json": 1,
+    "runtime_diagnostics": 1,
+    "sanitize_diagnostic": 1
+  },
+  "engine/crates/ouro-daemon/src/proprioception/inner.rs": {
+    "render": 1,
+    "compare": 2
+  },
+  "engine/crates/ouro-daemon/src/proprioception/lessons.rs": {
+    "again": 1
+  },
+  "engine/crates/ouro-daemon/src/proprioception/now_board.rs": {
+    "resolve": 2
+  },
+  "engine/crates/ouro-daemon/src/proprioception/peer_board.rs": {
+    "made": 1
+  },
+  "engine/crates/ouro-daemon/src/proprioception/related.rs": {
+    "opening": 1,
+    "step": 1
+  },
+  "engine/crates/ouro-daemon/src/recent_exchange.rs": {
+    "keep_said": 1
+  },
+  "engine/crates/ouro-daemon/src/senses/events.rs": {
+    "pull": 1
+  },
+  "engine/crates/ouro-daemon/src/senses/teams_endpoint.rs": {
+    "digest": 1
+  },
+  "engine/crates/ouro-daemon/src/synthetic.rs": {
+    "clip": 1
+  },
+  "engine/crates/ouro-hands/src/amazon.rs": {
+    "parse_amazon_results": 1
+  },
+  "engine/crates/ouro-hands/src/diagnose.rs": {
+    "locate": 5,
+    "line_list": 1
+  },
+  "engine/crates/ouro-hands/src/fs.rs": {
+    "is_head": 1,
+    "files_under_skipping": 1,
+    "same_name_hint": 1,
+    "glob": 1,
+    "render_list": 1
+  },
+  "engine/crates/ouro-hands/src/grep.rs": {
+    "grep": 1
+  },
+  "engine/crates/ouro-hands/src/jobs.rs": {
+    "read_exit": 1,
+    "read_boot_id": 1,
+    "log_tail": 1
+  },
+  "engine/crates/ouro-hands/src/patch.rs": {
+    "apply": 1
+  },
+  "engine/crates/ouro-hands/src/search.rs": {
+    "clean_hosted_hits": 1,
+    "truncate_chars": 2,
+    "parse_wikipedia_json": 1
+  },
+  "engine/crates/ouro-hands/src/vision.rs": {
+    "view_image": 1
+  },
+  "engine/crates/ouro-hands/src/web.rs": {
+    "with_pictures": 1,
+    "http_get": 1,
+    "read_response_body": 2,
+    "paginate_chars": 1
+  },
+  "engine/crates/ouro-mcp/src/client/executor.rs": {
+    "exposed_name": 1
+  },
+  "engine/crates/ouro-mcp/src/client/http.rs": {
+    "status_error": 1,
+    "post": 1
+  },
+  "engine/crates/ouro-mcp/src/client/stdio.rs": {
+    "spawn": 1,
+    "pump_stdout": 1
+  },
+  "engine/crates/ouro-mcp/src/oauth/flow.rs": {
+    "read_json": 1
+  },
+  "engine/crates/ouro-mcp/src/server/http.rs": {
+    "read_line": 1
+  },
+  "engine/crates/ouro-mind/src/context.rs": {
+    "trim_messages": 1
+  },
+  "engine/crates/ouro-mind/src/now.rs": {
+    "show_working": 1
+  },
+  "engine/crates/ouro-providers/src/anthropic.rs": {
+    "build_body_with_options": 1
+  },
+  "engine/crates/ouro-providers/src/catalog.rs": {
+    "parse_listing": 1
+  },
+  "engine/crates/ouro-providers/src/copilot.rs": {
+    "parse_copilot_search": 2
+  },
+  "engine/crates/ouro-providers/src/minimax.rs": {
+    "take": 1
+  },
+  "engine/crates/ouro-providers/src/transport.rs": {
+    "read_body_capped": 1
+  },
+  "engine/crates/ouro-providers/src/wire.rs": {
+    "message_from_body": 1,
+    "heard": 1,
+    "next": 1
+  },
+  "engine/crates/ouro-sense-host/src/copies.rs": {
+    "may_take": 1
+  },
+  "engine/crates/ouro-sense-host/src/host.rs": {
+    "read": 1,
+    "clip": 1,
+    "failure_detail": 1,
+    "short_reason": 2,
+    "stop_refused_answer": 1,
+    "had_its_say": 1,
+    "settle_read": 1,
+    "tell_agent": 1,
+    "snippet": 1,
+    "arguments_block": 1
+  },
+  "engine/crates/ouro-sense-host/src/media.rs": {
+    "read_vlm_image_bytes": 1,
+    "outbound_name": 1
+  },
+  "engine/crates/ouro-sense-host/src/owed.rs": {
+    "settle_judged": 2,
+    "owed_to_answer": 1
+  },
+  "engine/crates/ouro-sense-host/src/runner.rs": {
+    "drive": 1,
+    "resume_with_disposition": 1
+  },
+  "engine/crates/ouro-sense-sdk/src/transport.rs": {
+    "next_frame": 1
+  }
+}

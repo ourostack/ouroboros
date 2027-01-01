@@ -73,8 +73,8 @@ pub use import::{
     Diagnostic, IMPORTER_VERSION, ImportReceipt, RECEIPT_NAME, find_v1_locks, import_v1_arc,
 };
 pub use jobs::{
-    JobMonitor, JobRecord, JobStatus, KIND_HAND_OFFS, KIND_JOB_MONITORS, MonitorEnd, MonitorWake,
-    NewJob, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
+    JobMonitor, JobRecord, JobStatus, KIND_HAND_OFFS, KIND_JOB_MONITORS, LeftOut, MonitorEnd,
+    MonitorWake, NewJob, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
 };
 pub use journals::{
     ApprovalStop, AttemptOutcome, CallMade, ForwardedReminder, HAS_STEPPED, InboundEvent,

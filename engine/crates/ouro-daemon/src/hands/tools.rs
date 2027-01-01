@@ -2565,13 +2565,20 @@ impl DaemonTools {
     }
 
     /// Searches `desk/_record/diary`, `desk/_record/notes`, and live `arc` records, newest first.
+    /// `could_not_read` names those that couldn't be read, so the matches have nothing of theirs.
     pub fn search(&self, query: &str) -> Value {
         let needle = query.trim().to_ascii_lowercase();
         let hit = |text: &str| !needle.is_empty() && text.to_ascii_lowercase().contains(&needle);
         // (day, source, line, text): sorting backwards puts the last line of the last day first.
         let mut found: Vec<(String, String, usize, String)> = Vec::new();
+        // What can't be read must not look like nothing found.
+        let mut unread: Vec<String> = Vec::new();
         for (kind, label) in [(DeskKind::Diary, "diary"), (DeskKind::Notes, "notes")] {
-            for entry in self.desk.entries(kind).unwrap_or_default() {
+            let entries = self.desk.entries(kind).unwrap_or_else(|_| {
+                unread.push(format!("desk/{label}"));
+                Vec::new()
+            });
+            for entry in entries {
                 let file_ms = record_file_ms(&entry.name, &entry.path).unwrap_or(0);
                 let lines = dated_lines(&entry.name, &entry.content, file_ms).enumerate();
                 for (idx, (at_ms, line)) in lines.filter(|(_, (_, line))| hit(line)) {
@@ -2585,12 +2592,20 @@ impl DaemonTools {
             Some(s) => Some(s.as_ref()),
             None if ouro_arc::bundle_db_path(&self.bundle_root).exists() => {
                 opened = ArcStore::open_bundle(&self.bundle_root).ok();
+                if opened.is_none() {
+                    unread.push("arc".into());
+                }
                 opened.as_ref()
             }
             None => None,
         };
         for kind in [KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_EPISODES] {
-            for r in store.and_then(|s| s.list(kind).ok()).unwrap_or_default() {
+            let records = store.map_or_else(|| Ok(Vec::new()), |s| s.list(kind));
+            let records = records.unwrap_or_else(|_| {
+                unread.push(format!("arc/{kind}"));
+                Vec::new()
+            });
+            for r in records {
                 let body = r.body.to_string();
                 if hit(&r.id) || hit(&body) {
                     let day = record_time_ms(&r.body).map_or_else(String::new, day_from_ms);
@@ -2602,6 +2617,7 @@ impl DaemonTools {
         let truncated = found.len() > MAX_SEARCH_MATCHES;
         let matches: Vec<Value> = found
             .into_iter()
+            // told: `truncated` in the answer
             .take(MAX_SEARCH_MATCHES)
             .map(|(day, source, line, text)| {
                 // A record can quote what another session said; the desk is the agent's own words.
@@ -2609,7 +2625,7 @@ impl DaemonTools {
                     true => self.redactor.redact_elsewhere(&text),
                     false => self.redactor.redact(&text),
                 };
-                let snippet: String = text.chars().take(240).collect();
+                let snippet = ouro_core::cut::cut(&text, 240);
                 let mut found = json!({"date": day, "source": source, "snippet": snippet});
                 if line > 0 {
                     found["line"] = json!(line);
@@ -2625,6 +2641,9 @@ impl DaemonTools {
         let mut out = json!({"query": query, "matches": matches, "truncated": truncated});
         if hidden {
             out["hidden"] = json!(crate::recent_exchange::WHOLE_LINK_IN_RECORD);
+        }
+        if !unread.is_empty() {
+            out["could_not_read"] = json!(unread);
         }
         out
     }
