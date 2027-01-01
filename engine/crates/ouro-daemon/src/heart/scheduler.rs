@@ -3455,6 +3455,8 @@ impl HabitRunner for LiveHabitRunner {
             )
         });
         crate::push_line(&mut evidence, &said.unwrap_or_default());
+        let about_tools = (applies.as_ref()).and_then(|a| a.about_tools(&history, &offered_names));
+        crate::push_line(&mut evidence, &about_tools.unwrap_or_default());
         let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
