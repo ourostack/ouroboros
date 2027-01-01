@@ -1838,6 +1838,24 @@ fn a_long_message_is_passed_on_exactly_as_it_was_sent() {
     assert_eq!(valid, &["a2a:sam-chat:m1", "a2a:pat-chat:m1"]);
     let pat = ["sessions", "--message", "a2a:pat-chat:m1", "--bundle", b];
     assert_eq!(call(&pat).stdout, "Hi\nthere\n");
+    // One that a model refused is never called exact, and the answer says what opens it.
+    let store = ArcStore::open_bundle(&root).unwrap();
+    store.begin_turn("a2a:pat-chat:m1", 1, JAN_2026).unwrap();
+    store
+        .refuse_turn(
+            "a2a:pat-chat:m1",
+            "refusal",
+            None,
+            &[],
+            &Default::default(),
+            JAN_2026,
+        )
+        .unwrap();
+    drop(store);
+    let (out, v) = call_json(&pat);
+    assert_eq!(v["data"]["refused"], true, "{out:?}");
+    assert_ne!(v["postcondition"]["holds"], true, "{out:?}");
+    assert!(out.stdout.contains("peek_session") && !out.stdout.contains("there"));
     let (_, v) = call_json(&["sessions", "--message", "m9", "--bundle", b]);
     assert_eq!(v["error"]["code"], "message_not_found");
 

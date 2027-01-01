@@ -3599,6 +3599,100 @@ fn a_refused_message_and_its_idle_note_stay_out_of_peek_and_reminders() {
     assert!(!sent.contains("MESSAGE_PRIVATE") && !sent.contains("IDLE_PRIVATE"));
 }
 
+/// Nobody has to send a refused message again for the agent to read it: it can open the words it
+/// has on purpose, and no later turn meets them by chance.
+#[test]
+fn a_refused_message_opens_on_purpose_and_only_for_that_turn() {
+    use ouro_core::{ModelEvent::*, StopReason};
+    let dir = tempfile::tempdir().unwrap();
+    let d = Arc::new(Daemon::open(bundle(dir.path())).unwrap());
+    let session = "mcp:local:project";
+    let send = |key: &str, text: &str, model: &dyn ouro_core::ModelExecutor| {
+        let mut req = TurnRequest::new(session, text);
+        req.transport = Some("mcp".into());
+        req.inbound_key = Some(key.into());
+        req.trust = Trust::Family;
+        d.run_turn(&req, model).unwrap().status
+    };
+    send("fine", "PLAIN_WORDS", &SyntheticModel);
+    let helper = d.clone();
+    let refusing = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+        if step > 0 {
+            return Err(ModelError::Refused("safety".into()));
+        }
+        let note = json!({"session": session, "guidance": "NOTE_PRIVATE"});
+        call(&helper, "cli", "steer_session", note);
+        Ok(vec![
+            Block(ContentBlock::tool_use("c", "sense_status", json!({}))),
+            Stop(StopReason::ToolUse),
+        ])
+    }));
+    assert_eq!(send("denied", "MESSAGE_PRIVATE", &refusing), "refused");
+
+    let listed = call(&d, "cli", "peek_session", json!({"session": session}));
+    assert!(!listed.to_string().contains("PRIVATE"), "{listed}");
+    assert!(listed["to_open"].as_str().unwrap().contains("`message`"));
+    let refused: Vec<&serde_json::Value> = (listed["newest_first"].as_array().unwrap().iter())
+        .filter(|entry| entry["refused"] == true)
+        .collect();
+    assert_eq!(refused.len(), 2, "{listed}");
+
+    // From the chat itself, by the ids that the list gives, in turns whose replies quote nothing.
+    let open = |id: &serde_json::Value| -> serde_json::Value {
+        let input = json!({"message": id});
+        let reads = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+            Ok(if step == 0 {
+                vec![
+                    Block(ContentBlock::tool_use("p", "peek_session", input.clone())),
+                    Stop(StopReason::ToolUse),
+                ]
+            } else {
+                vec![TextDelta("read".into()), Stop(StopReason::EndTurn)]
+            })
+        }));
+        send(&format!("open-{id}"), "what did it say?", &reads);
+        let asked = reads.requests();
+        let blocks = asked[1].messages.iter().rev().flat_map(|m| &m.content);
+        let result = blocks.clone().find_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        });
+        serde_json::from_str(&result.unwrap()).unwrap()
+    };
+    let mut words: Vec<String> = Vec::new();
+    for entry in refused {
+        let opened = open(&entry["id"]);
+        let [one] = &opened["newest_first"].as_array().unwrap()[..] else {
+            panic!("{opened}");
+        };
+        assert_eq!((&one["id"], &one["refused"]), (&entry["id"], &json!(true)));
+        words.push(one["text"].as_str().unwrap().into());
+    }
+    words.sort();
+    assert_eq!(words, ["MESSAGE_PRIVATE", "NOTE_PRIVATE"]);
+    let plain = open(&json!("fine"));
+    assert_eq!(plain["newest_first"][0]["text"], "PLAIN_WORDS");
+    assert_eq!(plain["newest_first"][0]["refused"], json!(null));
+
+    let next = Recording(Mutex::default());
+    send("next", "new question", &next);
+    let sent = serde_json::to_string(&next.0.lock().unwrap()[0].messages).unwrap();
+    assert!(!sent.contains("_PRIVATE"), "{sent}");
+    assert_eq!(
+        sent.matches("Make the same call to read it again").count(),
+        3
+    );
+
+    let peek = |trust, id: &str| {
+        let input = json!({"message": id});
+        call_as(&d, "cli", trust, "peek_session", input).to_string()
+    };
+    let missing = peek(Trust::Family, "nothing");
+    assert!(missing.contains("No message here has the id"), "{missing}");
+    let friend = peek(Trust::Friend, "denied");
+    assert!(!friend.contains("PRIVATE"), "{friend}");
+}
+
 #[test]
 fn a_steer_read_before_a_refusal_is_not_delivered_twice() {
     use ouro_core::{ModelEvent::*, StopReason};

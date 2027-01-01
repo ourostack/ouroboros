@@ -187,7 +187,9 @@ impl ChatHistory {
             .is_some_and(|i| self.stored[i].removed.as_deref() == Some(crate::resume::REFUSED))
         {
             return Err(
-                "The model refused that turn. Its contents cannot be restored or resent.".into(),
+                "The model refused that turn, so it can't be put back in this chat. `peek_session` \
+                 with `message` set to the message's `id` opens what was written."
+                    .into(),
             );
         }
         let why = input

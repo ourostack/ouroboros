@@ -171,7 +171,7 @@ pub fn refusal_notice(
     Ok(store.wake_task(
         format!("refusal-{digest}"),
         "A model refused a turn".into(),
-        format!("The model refused {channel} message `{message}` from {who}. The turn ended before completion. Account for confirmed actions and identify what you still owe the sender. Do not fetch, repeat, reword or retry the request. This is a private notice; do not send another reply automatically."),
+        format!("The model refused {channel} message `{message}` from {who}. The turn ended before completion. Account for confirmed actions and identify what you still owe the sender. Do not repeat, reword or retry the request. This is a private notice; do not send another reply automatically."),
         &format!("{trust:?}").to_ascii_lowercase(),
         now,
     ))
