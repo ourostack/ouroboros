@@ -3079,7 +3079,7 @@ fn a_peers_watch_covers_the_card_it_names_until_expiry_and_notes_from_older_copi
         let mut note = note.clone();
         note["watching"] = json!([watch]);
         hear(note);
-        let seen = view.board(now, None).render().unwrap();
+        let seen = board(now);
         let offered = seen.contains("names no card and may cover some");
         assert_eq!(
             offered,
