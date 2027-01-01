@@ -185,11 +185,16 @@ pub fn kill_tree(pid: u32, container: Option<&ContainerHandle>) {
     let _ = try_kill_tree(pid, container);
 }
 
-fn stop_tree(pid: u32, _same: impl FnOnce(&crate::ProcInfo) -> bool) -> std::io::Result<bool> {
+fn stop_tree(
+    pid: u32,
+    _same: impl FnOnce(&crate::ProcInfo) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         ouro_core::process_tree::Workers::stop_if(pid, || {
-            procinfo::inspect(pid).map(|info| info.as_ref().is_some_and(_same))
+            procinfo::inspect(pid)?
+                .as_ref()
+                .map_or(Ok(false), _same)
         })
         .finish_tree()
     }
@@ -207,6 +212,15 @@ pub fn try_kill_tree_if(
     pid: u32,
     container: Option<&ContainerHandle>,
     same: impl FnOnce(&crate::ProcInfo) -> bool,
+) -> std::io::Result<bool> {
+    try_kill_tree_checked(pid, container, |info| Ok(same(info)))
+}
+
+/// Checks saved identity after opening the root, preserving inspection failures.
+pub fn try_kill_tree_checked(
+    pid: u32,
+    container: Option<&ContainerHandle>,
+    same: impl FnOnce(&crate::ProcInfo) -> std::io::Result<bool>,
 ) -> std::io::Result<bool> {
     let stopped = stop_tree(pid, same);
     if let Some(c) = container {

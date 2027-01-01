@@ -182,3 +182,35 @@ fn escaped_workers_left_behind() {
     );
     fixture.prove_stopped();
 }
+#[cfg(target_os = "macos")]
+#[test]
+fn escaped_workers_saved_birth_refuses_same_second_replacement_and_legacy_note() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("12")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let (seconds, micros) = ouro_sandbox::inspect_process_birth(child.id()).unwrap().unwrap();
+    let legacy = ouro_sandbox::inspect_process(child.id()).unwrap().unwrap().start_token;
+    let path = dir.path().join("saved.json");
+    // A prior generation in the same second has the same legacy hash, but another raw birth.
+    let mut saved = serde_json::json!({
+        "pid": child.id(), "start": legacy, "birth": [seconds, micros ^ 1], "owner": "fixture"
+    });
+    std::fs::write(&path, saved.to_string()).unwrap();
+    let stopped = ouro_sandbox::stop_left_behind(dir.path(), |_| true);
+    let untouched = child.try_wait().unwrap().is_none();
+    let retained = path.exists();
+    saved.as_object_mut().unwrap().remove("birth");
+    std::fs::write(&path, saved.to_string()).unwrap();
+    let legacy_stopped = ouro_sandbox::stop_left_behind(dir.path(), |_| true);
+    let legacy_untouched = child.try_wait().unwrap().is_none();
+    let legacy_retained = path.exists();
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(stopped == 0 && untouched && retained);
+    assert!(legacy_stopped == 0 && legacy_untouched && legacy_retained);
+}
+

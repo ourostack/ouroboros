@@ -524,6 +524,33 @@ mod tests {
     }
 
     #[test]
+    fn escaped_workers_ouro_cli_keeps_the_launcher_until_the_timeout_decision() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let leader = dir.path().join("leader");
+        let mut cmd = Command::new("/usr/bin/perl");
+        cmd.args(["-e", "open my $f, '>', $ARGV[0] or die $!; print $f \"$$\\n\"; close $f; my $pid = fork(); defined($pid) or die $!; if (!$pid) { sleep 1; exit; } exit;"])
+            .arg(&leader);
+        let retained = AtomicBool::new(false);
+        let result = crate::ouro_cli::output_until(&mut cmd, &|| {
+            let Ok(pid) = std::fs::read_to_string(&leader) else {
+                return false;
+            };
+            // Let the finite child close the pipes while this timeout decision is in progress.
+            std::thread::sleep(Duration::from_secs(2));
+            retained.store(
+                inspect(pid.trim().parse().unwrap())
+                    .unwrap()
+                    .is_some_and(|info| info.zombie),
+                Ordering::SeqCst,
+            );
+            true
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(retained.load(Ordering::SeqCst), "output collection released the launcher");
+    }
+
+    #[test]
     fn escaped_workers_keychain() {
         let dir = tempfile::tempdir().unwrap();
         let mut cmd = Command::new("/usr/bin/perl");

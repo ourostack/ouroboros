@@ -223,9 +223,9 @@ fn reap_if_ended_with(
     if stopped.load(Ordering::SeqCst) {
         return child.try_wait();
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if ouro_core::hooks::peek_child(child)?.is_some() {
         stopped.store(true, Ordering::SeqCst);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         _stop(child.id());
     } else {
         return Ok(None);
@@ -389,13 +389,10 @@ mod tests {
         assert_eq!(transport.exit_status(), None);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn escaped_workers_reaped_launcher_is_never_signalled_twice() {
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "exit 7"])
-            .spawn()
-            .unwrap();
+        let (command, args) = shell("exit 7");
+        let mut child = Command::new(&command).args(&args).spawn().unwrap();
         let stopped = AtomicBool::new(false);
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -416,6 +413,11 @@ mod tests {
                 Some(7)
             );
         }
+        assert!(stopped.load(Ordering::SeqCst));
+        let transport = StdioTransport::spawn(&command, &args, &[], None).unwrap();
+        eventually("natural exit before close", || transport.exit_status().is_some());
+        transport.close();
+        assert_eq!(transport.exit_status().and_then(|status| status.code()), Some(7));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

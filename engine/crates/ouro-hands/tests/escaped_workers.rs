@@ -39,6 +39,42 @@ fn escaped_workers_job_kill() {
             {
                 break pids;
             }
+
+            #[cfg(target_os = "macos")]
+            #[test]
+            fn escaped_workers_recovered_job_refuses_same_second_replacement_and_legacy_record() {
+                use ouro_arc::NewJob;
+                use std::os::unix::process::CommandExt;
+                let dir = tempfile::tempdir().unwrap();
+                let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+                let job_dir = dir.path().join("jobs").join("recovered");
+                std::fs::create_dir_all(&job_dir).unwrap();
+                let mut child = std::process::Command::new("/bin/sleep")
+                    .arg("12")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                let (seconds, micros) = ouro_sandbox::inspect_process_birth(child.id()).unwrap().unwrap();
+                let legacy = inspect_process(child.id()).unwrap().unwrap().start_token;
+                let birth = job_dir.join("birth");
+                let mut original = seconds.to_le_bytes().to_vec();
+                original.extend_from_slice(&(micros ^ 1).to_le_bytes());
+                std::fs::write(&birth, original).unwrap();
+                store.register_job(&NewJob {
+                    job_id: "recovered".into(), pid: child.id(), pgid: Some(child.id()),
+                    start_time_ns: legacy & i64::MAX as u64, command: "sleep 12".into(),
+                    sandbox_profile: "none:fixture".into(), log_path: job_dir.join("out.log").to_string_lossy().into_owned(),
+                }).unwrap();
+                let jobs = JobManager::new(store, Arc::new(Sandbox::detect()), dir.path().join("jobs"));
+                let refused = jobs.kill_if_running("recovered").is_err();
+                let untouched = child.try_wait().unwrap().is_none();
+                std::fs::remove_file(&birth).unwrap();
+                let legacy_refused = jobs.kill_if_running("recovered").is_err();
+                let legacy_untouched = child.try_wait().unwrap().is_none();
+                let _ = child.kill();
+                child.wait().unwrap();
+                assert!(refused && untouched && legacy_refused && legacy_untouched);
+            }
         }
         assert!(Instant::now() < deadline, "job did not become ready");
         std::thread::sleep(Duration::from_millis(10));

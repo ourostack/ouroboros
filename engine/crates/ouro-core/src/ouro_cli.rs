@@ -92,32 +92,103 @@ fn capture(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let identity = match crate::hooks::child_identity(&child) {
+        Ok(identity) => identity,
+        Err(error) => {
+            crate::hooks::kill_group(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
     if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
         // A child that exits without reading gets a broken pipe here; its status says why.
         std::thread::spawn(move || {
             let _ = pipe.write_all(&input);
         });
     }
-    let pid = child.id();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
     let (tx, rx) = channel();
-    std::thread::spawn(move || tx.send(child.wait_with_output()));
+    std::thread::spawn(move || {
+        let result = std::thread::scope(|scope| {
+            let stdout = scope.spawn(|| read_output(stdout));
+            let stderr = read_output(stderr);
+            stdout
+                .join()
+                .map_err(|_| std::io::Error::other("stdout reader panicked"))?
+                .and_then(|stdout| stderr.map(|stderr| (stdout, stderr)))
+        });
+        let _ = tx.send(result);
+    });
+    let mut output = None;
     loop {
-        match rx.recv_timeout(Duration::from_millis(5)) {
-            Ok(out) => return out,
-            Err(RecvTimeoutError::Timeout) if !stop() => {}
-            Err(_) => {
-                crate::hooks::kill_group(pid);
-                // The thread reaps it, at once unless something it started left the group.
-                *partial = rx
-                    .recv_timeout(Duration::from_secs(1))
-                    .ok()
-                    .and_then(Result::ok);
-                return Err(ErrorKind::TimedOut.into());
+        if output.is_none() {
+            match rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(Ok(bytes)) => output = Some(bytes),
+                Ok(Err(error)) => {
+                    stop_output(&mut child, &identity);
+                    return Err(error);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    stop_output(&mut child, &identity);
+                    return Err(std::io::Error::other("output reader disconnected"));
+                }
             }
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = match crate::hooks::peek_child(&mut child) {
+            Ok(status) => status,
+            Err(error) => {
+                stop_output(&mut child, &identity);
+                return Err(error);
+            }
+        };
+        if status.is_some()
+            && let Some((stdout, stderr)) = output.take()
+        {
+            return child.wait().map(|status| std::process::Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        if stop() {
+            stop_output(&mut child, &identity);
+            let bytes = output.or_else(|| {
+                rx.recv_timeout(Duration::from_secs(1))
+                    .ok()
+                    .and_then(Result::ok)
+            });
+            if let Some((stdout, stderr)) = bytes {
+                *partial = child.wait().ok().map(|status| std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            return Err(ErrorKind::TimedOut.into());
         }
     }
 }
 
+fn read_output(pipe: Option<impl std::io::Read>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes)?;
+    }
+    Ok(bytes)
+}
+
+fn stop_output(child: &mut std::process::Child, identity: &crate::hooks::ChildIdentity) {
+    #[cfg(windows)]
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    crate::hooks::stop_process_group(child, identity);
+}
 /// What to say when `ouro` couldn't start for want of Node, which its launcher says on stderr.
 pub fn no_node(stderr: &[u8]) -> Option<&'static str> {
     stderr
