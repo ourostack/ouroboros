@@ -2,8 +2,8 @@
 //! its own session with the answer, or with none once its time is up.
 
 use super::hand_off;
-use super::scheduler::scheduler_lane;
-use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnRequest};
+use super::scheduler::{Lost, scheduler_lane, tell_lost, tells_of_lost};
+use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnReport, TurnRequest};
 use ouro_arc::{ArcError, ArcStore, ScheduledTask, TurnStatus};
 use ouro_core::policy::{
     ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStage,
@@ -583,9 +583,47 @@ fn step(
         .attr("checkpoint_id", cp.id.as_str())
         .attr("session_id", cp.session_id.as_str())
         .attr("approved", answer.approved)
-        .attr("status", report.status),
+        .attr("status", report.status.as_str()),
     );
+    tell_if_refused(daemon, arc, &host, &cp.id, &report)?;
     settled(arc, &cp.id)
+}
+
+/// Tells the chat where its question was answered that the model refused the turn which went on with
+/// the job, or wakes the agent about it when nobody there can be told. The chat of a handed-off job
+/// is given its news instead.
+fn tell_if_refused(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    host: &Host,
+    checkpoint_id: &str,
+    ran: &TurnReport,
+) -> Result<(), Again> {
+    let Some(ask) = (host.asked(checkpoint_id)?).filter(|_| ran.status == "refused") else {
+        return Ok(());
+    };
+    let job = ask.session.strip_prefix(JOB).unwrap_or_default();
+    let task = arc.get_scheduled_task(job).map_err(|e| e.to_string())?;
+    let Some(task) = task.filter(|_| hand_off::of(arc, job).is_none()) else {
+        return Ok(());
+    };
+    let (task, now) = (task.body, daemon.clock().now_ms());
+    let lane = scheduler_lane(daemon);
+    let refusal = hand_off::Refusal {
+        model: (daemon.live_lanes().agent.lane(lane).model.clone()).unwrap_or_default(),
+        category: ran.refusal_code.clone(),
+        tried: hand_off::redacted(ran.models_tried.clone(), &daemon.redactor()),
+    };
+    let why = (ran.inbound_key.as_str(), &refusal);
+    // A crash before this is settled comes here again, so neither way of telling goes by the time.
+    let told = hand_off::tell_refused(host, arc, &daemon.redactor(), &task, Some(&ask), why, now);
+    if let Err(e) = &told {
+        emit(daemon, "refused_job_not_told", checkpoint_id, e);
+    }
+    if !told.unwrap_or(false) && task.one_shot && !tells_of_lost(job) {
+        tell_lost(daemon, arc, &task, ask.number, "", Lost::Refused).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Goes on with the job behind `checkpoint_id`, whose approval is used up, in a new turn of its
@@ -671,6 +709,7 @@ fn go_on(
             .map_err(|e| Again::Slower(daemon.redactor().redact(&e.to_string())))?
             .ok_or("its session is busy")?;
         if ran.status != "abandoned" {
+            tell_if_refused(daemon, arc, host, checkpoint_id, &ran)?;
             return settled(arc, checkpoint_id);
         }
     }

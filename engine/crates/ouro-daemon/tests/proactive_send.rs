@@ -3083,6 +3083,44 @@ fn an_approved_call_runs_in_its_job_while_the_chat_answers() {
     assert!(!world.job_said("dinner").contains("denied"));
 }
 
+/// Whoever gave the answer hears once, in that chat, that the job stopped, and whether the call ran:
+/// after a yes, a no and an answer that came too late.
+#[test]
+fn a_job_refused_after_its_answer_is_told_of_where_it_was_answered() {
+    let ran = "Finished in that turn: `book` (1)";
+    let none = "no finished step";
+    for (answer, late, did) in [
+        ("approve", false, ran),
+        ("deny", false, none),
+        ("approve", true, none),
+    ] {
+        let (world, clock, scheduler) = waiting_jobs(&["the refused table"]);
+        world.ari_says(answer);
+        for hour in [u64::from(late), 1, 1, 1] {
+            clock.advance(hour * 60 * 60 * 1000);
+            scheduler.tick();
+            assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+        }
+        let requests = world.model.requests.lock().unwrap();
+        let news: Vec<_> = (requests.iter().filter_map(|r| r.messages.last()))
+            .map(ouro_core::Message::text)
+            .filter(|text| text.contains("Then a turn of it was refused"))
+            .collect();
+        assert_eq!(news.len(), 1, "{answer}: {news:?}");
+        for part in ["(request 101)", "its category `cyber`", did] {
+            assert!(
+                news[0].contains(part),
+                "{answer} {late}, {part}: {}",
+                news[0]
+            );
+        }
+        assert!(!news[0].contains("Book"), "{}", news[0]);
+        let store = world.daemon.arc_store().unwrap();
+        let tasks = store.list_scheduled_tasks().unwrap();
+        assert_eq!(tasks.len(), 1, "one turn tells them, not two: {tasks:?}");
+    }
+}
+
 #[test]
 fn two_jobs_can_each_wait_for_a_yes() {
     let (world, _, scheduler) = waiting_jobs(&["lunch", "supper"]);

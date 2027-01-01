@@ -142,10 +142,20 @@ const NEWS_REFUSAL_REPLY: &str =
     "The AI model I run on refused to continue, so I couldn’t pass on ";
 
 /// What a chat is told when no model would tell it the news another session had for it. `about` is
-/// the job the news is of. Nobody here wrote it, so it speaks of no message of theirs.
+/// the job or reminder the news is of. Nobody here wrote it, so it speaks of no message of theirs.
 pub(crate) fn news_refusal_reply(about: Option<About>, now_ms: u64, asked: Option<&str>) -> String {
     let (what, state) = match about {
-        Some(About { asked_ms, stopped }) => (
+        Some(About {
+            asked_ms,
+            reminder: true,
+            ..
+        }) => (
+            format!("a reminder I set up {}", how_long_ago(now_ms, asked_ms)),
+            "",
+        ),
+        Some(About {
+            asked_ms, stopped, ..
+        }) => (
             format!(
                 "news of the job I started {}",
                 how_long_ago(now_ms, asked_ms)
