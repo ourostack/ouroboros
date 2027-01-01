@@ -640,6 +640,42 @@ fn a_family_turn_places_a_call_and_hears_whether_they_picked_up() {
 }
 
 #[test]
+fn a_call_refused_before_dialing_can_be_retried_but_an_unconfirmed_call_cannot() {
+    let w = World::new(&[ActionName::VoicePlaceCall]);
+    let call = json!({"to": "+15550142", "opening": "Hi!"});
+    w.answers(Err(RpcError::new(
+        code::TERMINAL,
+        "nobody was called: the answer callback reaches another phone line",
+    )));
+    let (error, refusal) = w.repeats(&call);
+    assert!(
+        error && refusal.starts_with("nobody was called"),
+        "{refusal}"
+    );
+    assert!(!refusal.contains("may have rung"), "{refusal}");
+
+    w.answers(Ok(json!({"call_id": "CA1", "outcome": "answered"})));
+    let (error, answered) = w.repeats(&call);
+    assert!(!error && answered.contains("answered"), "{answered}");
+    let asked = w.asked();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0]["key"], asked[1]["key"]);
+
+    for (number, code) in [
+        ("+15550143", code::UNCONFIRMED),
+        ("+15550144", code::RETRYABLE),
+    ] {
+        let uncertain = json!({"to": number, "opening": "Hi!"});
+        w.answers(Err(RpcError::new(code, "could not reach Twilio")));
+        assert!(w.repeats(&uncertain).1.contains("may have rung"));
+        w.answers(Ok(json!({"call_id": "CA2", "outcome": "answered"})));
+        let (error, refusal) = w.repeats(&uncertain);
+        assert!(error && refusal.contains("may have rung"), "{refusal}");
+    }
+    assert_eq!(w.asked().len(), 4);
+}
+
+#[test]
 fn only_family_may_call_and_only_through_a_sense_that_can() {
     let w = World::new(&[ActionName::VoicePlaceCall]);
     let (error, text) = w.call(Trust::Friend, json!({"to": "+15550142", "opening": "Hi!"}));

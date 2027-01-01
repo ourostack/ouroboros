@@ -163,11 +163,11 @@ const MAIL_SENSE: &str = "mail";
 const DECIDE_WAIT: Duration = Duration::from_secs(60);
 /// The sense that places phone calls.
 const VOICE_SENSE: &str = "voice";
-/// How long `voice_call` waits to hear whether the call was answered: the sense's own wait
-/// (the ring and a margin) and the trip to it.
-const VOICE_CALL_WAIT: Duration = Duration::from_secs(55);
-/// How long a call the voice holds is followed while the sense says nothing: past the 45 seconds
-/// each look takes, and long enough for a sense that lost its connection to be back. Chosen by the
+/// Chosen for #5817 on 2027-01-01: the sense budgets 45 seconds for dialing and the answer,
+/// plus up to 10 for route verification. Allow 5 more for delivery within the host's deadline.
+const VOICE_CALL_WAIT: Duration = Duration::from_secs(60);
+/// How long a call the voice holds is followed while the sense says nothing: past the normal
+/// wait for an answer, and long enough for a sense that lost its connection to be back. Chosen by the
 /// agent on issue 5606 on 2026-12-31; a guess.
 const VOICE_LOST: Duration = Duration::from_secs(90);
 

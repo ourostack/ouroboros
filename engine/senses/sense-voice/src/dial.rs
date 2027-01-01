@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 /// How long Twilio lets the phone ring before it gives up (`no-answer`).
 pub const RING_SECONDS: u32 = 30;
-/// How long placing a call may take in all, dialing included: the ring time and a margin,
-/// inside the 55 seconds the `voice_call` tool waits.
+/// The ring time and a margin for dialing and its result. The public route check has its own
+/// bounded allowance so it does not shorten that window.
 pub const OUTCOME_WAIT: Duration = Duration::from_secs(45);
 /// How long a placed call is remembered, for a retried request and a late status callback.
 const KEEP_MS: u64 = 10 * 60 * 1000;
@@ -124,7 +124,7 @@ impl Dialer {
         purpose: Option<String>,
         opening: Option<String>,
         key: Option<String>,
-        now_ms: u64,
+        now_ms: impl FnOnce() -> u64,
         dial: impl FnOnce() -> Result<PlacedCall, RpcError>,
     ) -> Result<(String, bool), RpcError> {
         let _placing = lock(&self.placing);
@@ -133,7 +133,7 @@ impl Dialer {
         }
         let placed = dial()?;
         let sid = placed.call_sid.clone();
-        self.record(placed, to, purpose, opening, key, now_ms);
+        self.record(placed, to, purpose, opening, key, now_ms());
         Ok((sid, true))
     }
 

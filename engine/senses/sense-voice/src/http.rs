@@ -118,6 +118,14 @@ impl HttpListener {
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(listen)
             .map_err(|e| std::io::Error::other(format!("bind {listen}: {e}")))?;
+        Self::start_on(listener, max_body, service)
+    }
+
+    pub(crate) fn start_on(
+        listener: TcpListener,
+        max_body: usize,
+        service: Arc<dyn HttpService>,
+    ) -> std::io::Result<Self> {
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));

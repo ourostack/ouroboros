@@ -11,12 +11,12 @@ use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunn
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
-    ActionName, ActionRequest, ActionStatus, Capabilities, ClientConfig, ContentBlock,
-    InboundParams, Limits, NullSink, SenseClient, SenseHandler, code, now_ms,
+    ActionName, ActionRequest, ActionStatus, ContentBlock, InboundParams, Limits, NullSink,
+    SenseHandler, code, now_ms,
 };
-use ouro_voice_sense::reconnect::ReconnectConfig;
-use sense_voice::{SENSE_ID, ShutdownSignal, TRANSPORT_PSTN, VoiceHandler};
+use sense_voice::{SENSE_ID, TRANSPORT_PSTN, VoiceConfig, VoiceSense};
 use serde_json::{Value, json};
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,14 +90,6 @@ fn paused_call(voice_alone: bool) {
         telemetry: Arc::new(NullSink),
     });
     let leg = Arc::new(RecordingCallControl::default());
-    let handler = Arc::new(VoiceHandler::new(
-        "https://voice.example.test",
-        ReconnectConfig::default(),
-        leg.clone(),
-        Arc::new(NullSink),
-        Arc::new(ShutdownSignal::default()),
-    ));
-    handler.register_call("CA1", TRANSPORT_PSTN, CALLER, Some("MZ1"));
     let h = host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
@@ -105,19 +97,27 @@ fn paused_call(voice_alone: bool) {
         std::thread::spawn(move || h.serve_connection(host_end));
         Ok(plugin_end)
     };
-    let client = SenseClient::start(
-        ClientConfig::new(
-            SENSE_ID,
-            "tok-voice",
-            Capabilities {
-                actions: vec![ActionName::VoicePlaceCall.as_str().into()],
-                ..Capabilities::default()
-            },
-        ),
-        Arc::new(connector),
-        handler.clone(),
-        Arc::new(NullSink),
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = listener.local_addr().unwrap();
+    let cfg = VoiceConfig::new(
+        "testagent",
+        &listen.to_string(),
+        &format!("http://{listen}"),
+        "test-twilio-token",
+        dir.path().join("audio"),
     );
+    let sense = VoiceSense::start_on(
+        listener,
+        cfg,
+        "tok-voice",
+        Arc::new(connector),
+        leg.clone(),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let client = sense.client();
+    let handler = sense.handler();
+    handler.register_call("CA1", TRANSPORT_PSTN, CALLER, Some("MZ1"));
     assert!(client.wait_connected(T));
     let (action_host, _) = MockHost::new("tok-voice", Limits::default(), true);
     let act = |action: ActionName, args: Value| {
@@ -224,5 +224,5 @@ fn paused_call(voice_alone: bool) {
             expected
         );
     }
-    client.shutdown();
+    sense.stop();
 }
