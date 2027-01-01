@@ -553,6 +553,11 @@ mod tests {
                 if (route.includes("/issues?")) return {code:0, stdout:""}
                 const status = readFileSync("status", "utf8")
                 if (status === "crash") process.exit(1)
+                if (route.includes("/git/ref/")) {
+                    const tip = readFileSync("tip", "utf8")
+                    return tip.startsWith("gh:") ? {code:1, stdout:"", stderr:tip} : {code:0, stdout:JSON.stringify({object:{sha:tip}})}
+                }
+                if (route.includes("/commits?")) return {code:0, stdout:JSON.stringify([JSON.parse(readFileSync("commits"))])}
                 if (route.includes("/pulls?")) return {code:0, stdout:JSON.stringify([[{
                     body:"Relates to #17", head:{repo:{full_name:"test/harness"},ref:"my-branch"}
                 }]])}
@@ -594,6 +599,7 @@ mod tests {
             "fingerprint":"private-key","public_title":"Reviews stop","public_body":"Restart leaves reviews pending."});
         fs::write(desk.join("comments"), "[]").unwrap();
         fs::write(desk.join("status"), "open").unwrap();
+        fs::write(desk.join("tip"), "gh: Not Found (HTTP 404)").unwrap();
         for (field, value) in [
             ("public_body", json!(null)),
             ("public_title", json!(" ")),
@@ -713,6 +719,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(check()["issue"]["claimed_by"], "queue-worker");
+        // `gh ouro-pr` keeps newer claims as commits, newest first, and a later one can change or
+        // take back an earlier one's words.
+        fs::write(desk.join("comments"), "[]").unwrap();
+        fs::write(desk.join("activity"), "[]").unwrap();
+        let (one, two) = ("1".repeat(40), "2".repeat(40));
+        let commit = |sha: &str, text: &str| json!({"sha":sha, "commit":{"message":text, "committer":{"date":claim["created_at"]}}});
+        let commits = |list: &[serde_json::Value]| {
+            fs::write(desk.join("tip"), &two).unwrap();
+            fs::write(desk.join("commits"), json!(list).to_string()).unwrap();
+        };
+        let taken = commit(&one, "Claimed\n\n<!-- ouro-claim: git-worker -->");
+        commits(std::slice::from_ref(&taken));
+        assert_eq!(check()["issue"]["claimed_by"], "git-worker");
+        let said = format!(
+            "ouro-claim says {one}\nStill on it.\n\n<!-- ouro-claim: git-worker -->\n\nReady for review."
+        );
+        commits(&[commit(&two, &said), taken.clone()]);
+        assert_eq!(check()["issue"]["claimed_by"], "git-worker");
+        for over in [
+            format!("ouro-claim withdraws {one}"),
+            "Released\n\n<!-- ouro-claim-release: git-worker -->".into(),
+        ] {
+            commits(&[commit(&two, &over), taken.clone()]);
+            assert_eq!(check()["issue"]["claim"], "unclaimed", "{over}");
+        }
+        // A release goes in a comment when Git can't be reached, and it is still the later word.
+        commits(std::slice::from_ref(&taken));
+        let freed = json!({"body":"<!-- ouro-claim-release: git-worker -->",
+            "created_at": ouro_arc::format_iso8601_utc(daemon.clock.now_ms() + 60_000)});
+        fs::write(desk.join("comments"), json!([freed]).to_string()).unwrap();
+        assert_eq!(check()["issue"]["claim"], "unclaimed");
+        fs::write(desk.join("comments"), "[]").unwrap();
+        // Not being able to read them isn't the same as nobody having it.
+        fs::write(desk.join("tip"), "gh: Forbidden (HTTP 403)").unwrap();
+        assert_eq!(check()["issue"]["claim"], "unknown");
+        fs::write(desk.join("tip"), "gh: Not Found (HTTP 404)").unwrap();
         fs::write(desk.join("comments"), "null").unwrap();
         let unknown = check();
         assert_eq!(unknown["issue"]["claim"], "unknown");

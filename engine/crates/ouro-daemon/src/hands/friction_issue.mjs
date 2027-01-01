@@ -62,16 +62,38 @@ async function read(route, pages = false) {
 // only a later push to an open pull request that references this issue can do that.
 const lapse = 7200 * 1000
 
+// Where gh ouro-pr has kept claims since 2026-12-31: a commit each on the issue's own ref, oldest
+// first here, in the form GitHub gives comments. "says" has new words for an earlier one and
+// "withdraws" takes it back. Only the claim tool writes them, so its marker counts on any line.
+async function committed({ repo, number }) {
+  const tip = await runner(["api", `repos/${repo}/git/ref/ouro-claims/${number}`])
+  if (tip.code !== 0 && /\(HTTP (404|409)\)/u.test(tip.stderr ?? "")) return []
+  if (tip.code !== 0) throw new Error("GitHub read failed")
+  const { sha } = JSON.parse(tip.stdout).object
+  const claims = new Map()
+  for (const { sha: id, commit } of (await read(`repos/${repo}/commits?sha=${sha}&per_page=100`, true)).reverse()) {
+    const [, does, on, words] = /^ouro-claim (says|withdraws) ([0-9a-f]{40})(?:\n([^]*))?$/u.exec(commit.message) ?? []
+    if (!does) claims.set(id, { body: commit.message, created_at: commit.committer.date, git: true })
+    else if (does === "withdraws") claims.delete(on)
+    else if (claims.has(on)) claims.get(on).body = words ?? ""
+  }
+  return [...claims.values()]
+}
+
+const marker = /^<!-- ouro-claim(-release)?: ([\w.-]+) -->$/u
+
 async function claim({ repo, number, route }) {
   try {
     const issue = await read(route)
     if (issue.state === "closed") return { claim: "closed" }
     if (issue.state !== "open") return unknown
     let owner, since
-    for (const comment of await read(`${route}/comments?per_page=100`, true)) {
+    const said = [...await read(`${route}/comments?per_page=100`, true), ...await committed({ repo, number })]
+    for (const comment of said.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))) {
       const text = withoutFences(comment.body).trimEnd().replace(/\n<!-- ouro-drain-status -->$/u, "").trimEnd()
       const from = /^Taken over by \S+ from ([\w.-]+): /u.exec(text)?.[1]
-      const footer = /^<!-- ouro-claim(-release)?: ([\w.-]+) -->$/u.exec(text.split("\n").at(-1))
+      const lines = text.split("\n")
+      const footer = marker.exec((comment.git ? lines.find(line => marker.test(line)) : lines.at(-1)) ?? "")
       if (!footer) continue
       const [, released, name] = footer
       if (released) {

@@ -1,0 +1,1 @@
+`report_friction` now says who has a reported problem's issue when they took it with today's `gh ouro-pr`, which keeps claims in Git. It used to say `unclaimed`, so a second agent could start the same fix.
