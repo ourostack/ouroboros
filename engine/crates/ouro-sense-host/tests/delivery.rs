@@ -2731,7 +2731,7 @@ fn a_send_cut_off_by_a_sense_that_forgets_what_it_sent_is_not_asked_for_again() 
     let key = "tool:send_message:chat-dm:home:1:d";
     let told = rig.host.send_proactive("chat", "c1", ANSWER, key);
     let told = told.unwrap_err();
-    assert!(told.contains("Delivery unconfirmed"), "{told}");
+    assert!(told.contains("delivery unconfirmed"), "{told}");
     let sent = rig.store.get_side_effect(key).unwrap().unwrap();
     assert_eq!(sent.status, SideEffectStatus::Unknown);
     assert_eq!(message_keys(&sense), [key]);
