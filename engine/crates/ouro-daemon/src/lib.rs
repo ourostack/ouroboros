@@ -8615,6 +8615,7 @@ impl Daemon {
             push_line(&mut evidence, &injected.join("\n"));
         }
         // A phone call can't wait for a model to pick, and a turn that goes on was told as it opened.
+        let about_tools = applies.clone();
         let picks = applies.filter(|_| sense != "voice");
         let goes_on = cut_off.is_some();
         let user_message = match cut_off {
@@ -8656,6 +8657,11 @@ impl Daemon {
         let offered_names: Vec<String> = (offered_tools(active_tools.as_ref(), cfg.trust).iter())
             .map(|tool| tool.name.clone())
             .collect();
+        if let Some(text) = (about_tools.filter(|_| !goes_on))
+            .and_then(|applies| applies.about_tools(&history, &offered_names))
+        {
+            push_line(&mut evidence, &text);
+        }
         if let Some(applies) = picks.as_ref().filter(|_| !goes_on) {
             preparation.next(Phase::SaidBefore);
             let said = applies.opening(

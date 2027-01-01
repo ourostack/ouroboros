@@ -290,6 +290,26 @@ impl Applies {
         kept
     }
 
+    /// Names the tools this turn has that something was said about, without the words, which come
+    /// with the call. In #4130's replay a model that wasn't told so asked the person what they had
+    /// already answered, and made no call. A remark about only some uses of a tool isn't named.
+    pub(crate) fn about_tools(&self, history: &[Message], tools: &[String]) -> Option<String> {
+        let seen = blocks(history);
+        let mut kept = self.kept();
+        kept.retain(|k| k.applies.words.is_empty() && !shown(&seen, &k.mark()));
+        let about = tools.iter().filter(|t| kept.iter().any(|k| k.is_about(t)));
+        let names: Vec<String> = about.map(|tool| format!("`{tool}`")).collect();
+        (!names.is_empty()).then(|| {
+            format!(
+                "You've been told something before about using {}. You'll see it when you make the \
+                 call, and a call that changes something waits until you've read it. So if you \
+                 need the tool but aren't sure how it works, make the call before you ask anyone: \
+                 the answer may be there.",
+                names.join(", ")
+            )
+        })
+    }
+
     /// What to show as the turn opens on `message`, which the model picks from everything that may
     /// be shown here and from `skills`. Nothing, and no model is asked, when nobody said anything:
     /// the skills alone are in the instructions.

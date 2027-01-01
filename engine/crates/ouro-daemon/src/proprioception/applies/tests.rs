@@ -191,6 +191,9 @@ fn a_lesson_about_a_tool_shows_when_the_tool_is_used_and_not_before() {
     let steps = pip.turn("kit", "Book me in at three.", at_the_desk);
     assert_eq!(steps.len(), 3);
     assert!(!steps[0].contains(UTC), "{}", steps[0]);
+    // It's told that there is something, so that it makes the call instead of asking Kit.
+    let named = format!("before about using `{BOOK}`");
+    assert!(steps[0].contains(&named), "{}", steps[0]);
     assert!(
         steps[1].contains(UTC) && steps[1].contains("did not run yet"),
         "{}",
@@ -207,6 +210,18 @@ fn a_lesson_about_a_tool_shows_when_the_tool_is_used_and_not_before() {
     let steps = pip.turn("kit", "And at ten tomorrow.", at_the_desk);
     assert_eq!(steps.last().unwrap().matches(UTC).count(), 1);
     assert_eq!(pip.calendar.0.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_tool_is_named_only_to_who_spoke_of_it_and_for_all_its_uses() {
+    let pip = Pip::new(r#"{"picks":[]}"#, Vec::new());
+    let opens = || pip.turn("kit", "Hi.", at_the_desk).remove(0);
+    let scope = |words: Value| json!({"tool":["calendar"],"words":words});
+    pip.said("a1", "nora", "Calendar", UTC, scope(json!([])));
+    pip.said("a2", "kit", "Dentist", UTC, scope(json!(["dentist"])));
+    assert!(!opens().contains("before about using"));
+    pip.said("a3", "kit", "Calendar", UTC, scope(json!([])));
+    assert!(opens().contains("before about using"));
 }
 
 #[test]
