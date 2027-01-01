@@ -3376,7 +3376,7 @@ fn a_job_reads_what_its_chat_told_it_before_it_changes_anything() {
 fn a_job_that_goes_on_after_a_yes_reads_what_it_was_told_first_too() {
     let dir = tempfile::tempdir().unwrap();
     let ran = dir.path().join("ran");
-    let w = world_with_tool(
+    let w = world_with(
         model(|_, request| {
             let of_the_job = |m: &Message| m.text().contains("This job was handed to you");
             Ok(if request.messages.iter().any(of_the_job) {
@@ -3388,6 +3388,7 @@ fn a_job_that_goes_on_after_a_yes_reads_what_it_was_told_first_too() {
             })
         }),
         Some(Arc::new(Step(Arc::default()))),
+        false,
     );
     let req = text_from_nora("teams", Trust::Family, "compare the trams");
     let chat = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
