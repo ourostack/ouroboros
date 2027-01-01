@@ -1211,7 +1211,14 @@ fn a_cut_follow_up_read_again_alone_is_answered_once() {
         .unwrap();
     let (asked, trust) = (in_group("", "juno-ext", ""), Trust::Friend);
     (d.rig.host)
-        .put_in_chat("chat", &asked, "scheduled:job-1", trust, "job:1:1", "news")
+        .put_in_chat(
+            "chat",
+            &asked,
+            ("scheduled:job-1", trust),
+            None,
+            "job:1:1",
+            "news",
+        )
         .unwrap();
     continue_tx.send(()).unwrap();
     drop(continue_tx);
@@ -1964,7 +1971,7 @@ fn a_refusal_a_second_pause_held_is_kept_as_undelivered() {
     }));
     paused_during_the_next_send(&d, &rec, "paused", RpcError::paused("sense is paused"));
     resume(&d, &rec, "paused");
-    let turn = seen.lock().unwrap()[0].inbound_key.clone().unwrap();
+    let turn = seen.lock().unwrap()[1].inbound_key.clone().unwrap();
     let sent = d
         .rig
         .store
@@ -1972,7 +1979,11 @@ fn a_refusal_a_second_pause_held_is_kept_as_undelivered() {
         .unwrap();
     assert!(sent.is_some_and(|sent| sent.receipt.is_none()));
     resume(&d, &rec, "paused");
-    assert_eq!(seen.lock().unwrap().len(), 1, "the refused turn is over");
+    let turns = seen.lock().unwrap().len();
+    assert_eq!(
+        turns, 2,
+        "the refused turn and the one that tells it are over"
+    );
     stop(d, client);
 }
 

@@ -33,6 +33,7 @@ use ouro_hands::alarms::brief;
 use ouro_mind::bundle::desk_roots;
 use ouro_mind::now::{NEWS_PREFIX, gist};
 use ouro_sense_host::host::Host;
+use ouro_sense_host::relay::About;
 use ouro_sense_sdk::InboundParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1085,6 +1086,18 @@ pub(crate) fn of_job(store: &ArcStore, session: &str) -> bool {
     job_in(session).is_some_and(|id| of(store, id).is_some())
 }
 
+/// What `job` leaves with its news, in case no model will tell it.
+fn about(job: &ScheduledTask, stopped: bool) -> Option<About> {
+    let asked_ms = job.created_at_ms?;
+    Some(About { asked_ms, stopped })
+}
+
+/// [`about`] for what the job in `session` writes while it is at work.
+pub(crate) fn about_job_in(store: &ArcStore, session: &str) -> Option<About> {
+    let job = store.get_scheduled_task(job_in(session)?).ok()??;
+    about(&job.body, false)
+}
+
 /// The id of the task whose turn, or a sub-agent of it, runs in `session`.
 pub(crate) fn job_in(session: &str) -> Option<&str> {
     session.strip_prefix("scheduled:")?.split("/sub-").next()
@@ -1884,7 +1897,8 @@ fn wake(
             format!("scheduled:{}", row.id),
             format!("job:{}:{}", row.id, row.job.news_n),
         );
-        if let Err(e) = host.put_in_chat(sense, asked, &from, trust, &key, &text) {
+        let about = about(&task.body, news.kind == Kind::Ended && news.stopped);
+        if let Err(e) = host.put_in_chat(sense, asked, (&from, trust), about, &key, &text) {
             scan.errors.push(format!("job `{}`: {e}", row.id));
             return Ok(());
         }

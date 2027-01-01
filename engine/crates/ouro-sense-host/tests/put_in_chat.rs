@@ -2,7 +2,9 @@
 //! joins the turn running there or gets one of its own, and that turn decides what to say.
 
 use crate::common::*;
+use ouro_arc::TurnStatus;
 use ouro_core::exec::Trust;
+use ouro_sense_host::relay::About;
 use ouro_sense_host::runner::{TurnReply, TurnRequest};
 use ouro_sense_sdk::{InboundParams, SenseClient};
 use serde_json::json;
@@ -16,7 +18,9 @@ fn dm(key: &str, text: &str) -> InboundParams {
 }
 
 fn put(rig: &Rig, asked: &InboundParams, trust: Trust, key: &str, text: &str) {
-    (rig.host.put_in_chat("chat", asked, FROM, trust, key, text)).unwrap();
+    (rig.host
+        .put_in_chat("chat", asked, (FROM, trust), None, key, text))
+    .unwrap();
 }
 
 /// What a turn was asked, who it answered at what trust, and what it read as it ran.
@@ -338,15 +342,87 @@ fn what_was_refused_together_with_news_is_read_again_alone_and_once() {
     gate.release();
     idle(&rig);
     let ran = ran(&log);
-    assert_eq!(ran.len(), 4, "{ran:?}");
+    assert_eq!(ran.len(), 5, "{ran:?}");
     assert_eq!(ran[0].read.len(), 2, "{ran:?}");
     assert_eq!(ran[1].asked, "wait: my question");
     assert!(ran[1].read.is_empty(), "it is read alone: {ran:?}");
     assert_eq!(ran[2].asked, "and one more");
     assert!(ran[3].asked.ends_with(news) && ran[3].read.is_empty());
+    let facts = "something your session scheduled:job-1 had for this chat";
+    assert!(ran[4].asked.contains(facts) && !ran[4].asked.contains(news));
     let said = rec.texts();
-    assert_eq!(said[..2], ["ok", "ok"], "{said:?}");
-    assert_eq!(said.len(), 3, "the refusal is said once: {said:?}");
+    assert_eq!(said, ["ok", "ok", "ok"], "the refusal is said once");
+    client.shutdown();
+}
+
+/// No model will read how a job ended, or tell the chat that. They hear once which job it was, in
+/// words that don't hold what was refused or speak of a message of theirs, and a restart adds none.
+#[test]
+fn news_of_a_stopped_job_that_no_model_tells_is_still_told_once() {
+    let refused = |_: &Ran| TurnReply::Refused {
+        reason: "cyber".into(),
+        already_sent: false,
+    };
+    let (run, log) = runner(&Arc::default(), refused);
+    let rig = rig_with(run, |_| {});
+    let (client, rec) = open(&rig);
+    // Both wait for the chat's free place, and neither hides the other.
+    let news = |rig: &Rig, n: u64, stopped: bool| {
+        let about = Some(About {
+            asked_ms: 1_798_765_500_000 + n * 60_000,
+            stopped,
+        });
+        let (from, key) = (format!("scheduled:job-{n}"), format!("job:{n}:1"));
+        let from = (from.as_str(), Trust::Family);
+        let text = "Book the PRIVATE_BRIEF table";
+        (rig.host
+            .put_in_chat("chat", &dm("k0", ""), from, about, &key, text))
+        .unwrap();
+    };
+    // Its turn is still open as the line goes out, so a crash in between runs it again.
+    let (store, open_then) = (rig.store.clone(), Arc::new(Mutex::new(None)));
+    let kept = open_then.clone();
+    *rec.during.lock().unwrap() = Some(Box::new(move || {
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key LIKE ?1";
+        let telling = store.find_payload(sql, &["%#refused"]).unwrap().unwrap();
+        let turn = store.turn_attempt(telling["key"].as_str().unwrap());
+        *kept.lock().unwrap() = Some(turn.unwrap().unwrap().status);
+    }));
+    news(&rig, 0, true);
+    idle(&rig);
+    assert_eq!(*open_then.lock().unwrap(), Some(TurnStatus::Running));
+    news(&rig, 1, false);
+    idle(&rig);
+    let told = ran(&log);
+    assert_eq!(told.len(), 4, "the news and its one telling: {told:?}");
+    let facts = &told[1].asked;
+    for part in [
+        "scheduled:job-0",
+        "2027-01-01T01:05:00Z",
+        "stopped before it was done",
+    ] {
+        assert!(facts.contains(part), "{part}: {facts}");
+    }
+    assert!(!facts.contains("PRIVATE_BRIEF"), "{facts}");
+    let after = " I won’t try to tell you again by myself. Anything already done still stands, so \
+                 check what was before asking for it again.";
+    let line = |at: &str| {
+        format!(
+            "The AI model I run on refused to continue, so I couldn’t pass on news of the job I \
+             started on 1 January 2027 at {at} UTC."
+        )
+    };
+    let stopped = line("01:05") + " That job stopped before it was done." + after;
+    assert_eq!(rec.texts(), [stopped, line("01:06") + after]);
+    client.shutdown();
+    let (run, log) = runner(&Arc::default(), refused);
+    let rig = reopen(rig, run);
+    let (client, rec) = open(&rig);
+    news(&rig, 0, true);
+    rig.host.replay_owed("chat");
+    idle(&rig);
+    assert!(ran(&log).is_empty(), "{:?}", ran(&log));
+    assert!(rec.texts().is_empty(), "{:?}", rec.texts());
     client.shutdown();
 }
 
