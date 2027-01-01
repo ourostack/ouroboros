@@ -1406,6 +1406,12 @@ impl ArcStore {
             let counted = attempt - u32::from(spared || stepped != Some(attempt));
             if counted < attempt {
                 crate::runtime::unread_chat_notes(tx.conn(), key)?;
+                // Nor may what it noted pass for a note of the start that gets its number.
+                tx.conn().execute(
+                    "UPDATE inbound_journal SET payload = json_replace(payload, '$.ran_on.attempt', \
+                     min(json_extract(payload, '$.ran_on.attempt'), ?2)) WHERE idempotency_key = ?1",
+                    params![key, counted],
+                )?;
             }
             set_turn(tx, key, TurnStatus::Pending, counted, None, None)
         })
