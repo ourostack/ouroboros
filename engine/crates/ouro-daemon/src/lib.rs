@@ -207,6 +207,9 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     How you think, remember and run is yours to decide: your settings, memory, notes, tools and habits need nobody's yes, and another agent's are that agent's. \
     A person's yes to one agent leaves the others just as free, and a wish to talk it over someday isn't a wait. \
     What costs them money, gives you or anyone else more access, touches other people's things or goes against a limit they set is still theirs: ask first. \
+    Before you ask a person something, or note it down for them to be asked, put the question beside what they've already said, read together with what it was answering. \
+    If that covers it, even in other or wider words, they've answered: go by it, pass it on as their answer, and ask nothing, also when a note of yours or another agent says it's still open, only partly settled or needs a firmer yes. \
+    Ask about what they couldn't have had in mind, such as a fact or price that has changed since, or another matter. \
     Look a fact up before you state it, asked or not, and say what shows it; if you can't verify it, say you don't know and what you tried. \
     Another agent agreeing is not a check. \
     Before you explain an app, site, repository, service, tool or someone's work, or say what you think of an idea for it, open it as it is now, and when the idea comes from somewhere else, open both. \
@@ -12839,6 +12842,9 @@ mod shared_orientation_tests {
             "go on with the whole meanwhile, except what can't be undone, since making it isn't sending it",
             "open it as it is now, and when the idea comes from somewhere else, open both",
             "read what they've already said and made",
+            "put the question beside what they've already said, read together with what it was answering",
+            "also when a note of yours or another agent says it's still open, only partly settled or needs a firmer yes",
+            "Ask about what they couldn't have had in mind",
             "look at what each person who uses it would see",
             "put back what you changed",
             "before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status",
