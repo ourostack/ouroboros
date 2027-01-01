@@ -1061,7 +1061,17 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
     drop(calls);
 
     // Idempotent replay returns cached receipt without hitting BlueBubbles again.
-    let before = bb_calls.lock().unwrap().len();
+    // Only sends count: the sense also looks things up in BlueBubbles by itself meanwhile.
+    let sends = || {
+        let calls = bb_calls.lock().unwrap();
+        calls
+            .iter()
+            .filter(|(u, _)| u.starts_with("/api/v1/message/"))
+            .filter(|(_, b)| b["chatGuid"].is_string())
+            .count()
+    };
+    let before = sends();
+    assert!(before > 0);
     assert!(matches!(
         outbound(52, &out),
         Frame::Response {
@@ -1069,7 +1079,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
             outcome: Ok(_)
         }
     ));
-    assert_eq!(bb_calls.lock().unwrap().len(), before);
+    assert_eq!(sends(), before);
 
     // Stream start -> final edits the message cleanly via BlueBubbles private API.
     let s_start = OutboundParams {
