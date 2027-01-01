@@ -424,7 +424,7 @@ pub struct Doctor {
 impl Doctor {
     /// What of `read` can be told at `now_ms`, and the areas of the red lines left to settle. Such a
     /// line stands there as `settling`, with its key, so that what was told of it before and whether
-    /// it is in hand stay as they were. The other lines of its area are read as ever.
+    /// it is in hand stay as they were. The rest of its area is read as ever, or unread if it says so.
     fn leave_to_settle(&mut self, read: DoctorRead, now_ms: u64) -> (Vec<Value>, Vec<String>) {
         let most = SETTLES.as_millis() as u64;
         // A daemon that keeps restarting is read at least this often, so after a longer gap (the
@@ -448,7 +448,8 @@ impl Doctor {
             let says = line["says"].as_str().unwrap_or_default();
             let key = problem(&area, line["problem"].as_str(), says);
             if line["ok"] == false && line["settles"] == true && !each_is_new(&key) {
-                *line = serde_json::json!({"area": area, "ok": true, "settling": key});
+                *line = serde_json::json!({"area": area, "ok": true, "settling": key,
+                    "unread": line["unread"]});
                 if !settling.contains(&area) {
                     settling.push(area);
                 }
