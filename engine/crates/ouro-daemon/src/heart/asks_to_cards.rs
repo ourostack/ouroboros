@@ -264,11 +264,12 @@ impl Import<'_> {
         let asks = asks.or_else(|| receipt["asks"].as_u64());
         let on: Option<BTreeMap<String, u64>> = serde_json::from_value(receipt["on"].clone()).ok();
         let records = self.records()?;
+        let files: Option<Written> = serde_json::from_value(receipt["files"].clone()).ok();
+        let files = files.unwrap_or_default();
         let at = created_ms(&json!({"createdAt": receipt["at"]}));
         let on = match on {
             Some(on) => on,
-            // 2.0.775 kept no such list: it had put on cards what was there by then. Where it was
-            // stopped before it said when, the cards say which they have.
+            // 2.0.775 kept no such list: it had put on cards what was there by then.
             None if at.is_some() => {
                 let since = |body: &Value| {
                     let times = [closed_ms(body), record_time_ms(body), created_ms(body)];
@@ -277,20 +278,49 @@ impl Import<'_> {
                 let had = records.iter().filter(|(_, _, r)| !since(&r.body));
                 had.map(|(asked, ..)| asked.clone()).collect()
             }
+            None if receipt["files"].is_array() => self.left_on_cards(&files, &records)?,
             None => BTreeMap::new(),
         };
         let had = |(asked, ..): &(Asked, _, _)| on.get(&asked.0) == Some(&asked.1);
         if done && records.iter().all(had) {
             return Ok(None);
         }
-        let files = serde_json::from_value(receipt["files"].clone());
         Ok(Some(SoFar {
-            files: files.unwrap_or_default(),
+            files,
             on,
             asks: asks.unwrap_or_default() as usize,
             told_unknown: receipt["told_unknown"].clone(),
             placed: false,
         }))
+    }
+
+    /// The open records that 2.0.775 had put on cards when it was stopped before it said when: a card
+    /// says so, or the one it wrote in `files` has gone since. What became of those is their owner's.
+    fn left_on_cards(
+        &self,
+        files: &Written,
+        records: &[(Asked, &'static str, Record)],
+    ) -> Result<BTreeMap<String, u64>, String> {
+        let cards = cards_on(&self.desks()?);
+        let texts = cards.iter().flat_map(|seen| [&seen.card.text, &seen.log]);
+        let lines = texts.flat_map(|text| text.lines());
+        let named: HashSet<&str> = lines.filter_map(old_record).collect();
+        let gone = files.iter().filter(|file| !file.0.join(&file.1).exists());
+        let gone = gone.filter_map(|file| file.1.parent()?.file_name()?.to_str());
+        let gone: HashSet<&str> = gone.filter_map(|name| name.rsplit('-').next()).collect();
+        let on = records.iter().filter(|((key, _), kind, record)| {
+            lifecycle_open(kind, &record.body) != Some(false)
+                && (named.contains(&*record.id) || gone.contains(&*mark(key)))
+        });
+        Ok(on.map(|(asked, ..)| asked.clone()).collect())
+    }
+
+    fn desks(&self) -> Result<DeskRoots, String> {
+        let desks = DeskRoots::read(self.bundle);
+        match desks.partial {
+            true => Err("agent.json, or a desk it names, can't be read".into()),
+            false => Ok(desks),
+        }
     }
 
     /// Every old record, with its table.
@@ -398,11 +428,7 @@ impl Import<'_> {
         if records.is_empty() {
             return Ok(());
         }
-        let desks = DeskRoots::read(self.bundle);
-        if desks.partial {
-            return Err("agent.json, or a desk it names, can't be read".into());
-        }
-        let cards = cards_on(&desks);
+        let cards = cards_on(&self.desks()?);
         let ids = records.iter().map(|(_, _, record)| record.id.as_str());
         let naming = naming(&cards, &ids.collect());
         let friends = FriendRoster::load(self.bundle);
@@ -735,12 +761,28 @@ fn wrote(text: &str, id: &str, label: &str) -> bool {
     })
 }
 
+/// The mark in the name of an ask's own card. The same record gets the same card on each of the
+/// agent's machines.
+fn mark(key: &str) -> String {
+    let mut mark = hash(key);
+    // unseen: a hash, for the card's file name
+    mark.truncate(6);
+    mark
+}
+
+/// The record that `line` says an ask came from, as [`Ask::telling`] does.
+fn old_record(line: &str) -> Option<&str> {
+    line.strip_prefix("- Old record: `")?
+        .trim_end()
+        .strip_suffix('`')
+}
+
 /// The records that the step to tell them on `card` is for.
 fn to_be_told(card: &str) -> HashSet<&str> {
     let (mut id, mut found) = (None, HashSet::new());
     for line in card.lines() {
-        if let Some(said) = line.strip_prefix("- Old record: `") {
-            id = said.trim_end().strip_suffix('`');
+        if let Some(said) = old_record(line) {
+            id = Some(said);
         } else if line.starts_with(&format!("- `{TELL}`: ")) {
             found.extend(id);
         }
@@ -877,10 +919,7 @@ impl Ask {
                 kept_on: on.map(|(by, row)| (by.into(), row.into())),
             });
         }
-        // The same record gets the same card on each of the agent's machines.
-        let mut mark = hash(format!("{kind}/{}", record.id));
-        // unseen: a hash, for the card's file name
-        mark.truncate(6);
+        let mark = mark(&format!("{kind}/{}", record.id));
         let who = body["origin"]["friendId"].as_str();
         let who = who.map(|id| friends.identity_for_turn(id).display_name().to_string());
         let untold = untold(kind, body);
@@ -1424,65 +1463,111 @@ fn as_written((desk, path, was, from): &Item) -> bool {
 }
 
 /// Commits those of `files` that are as they were written, and nothing else that is staged or
-/// changed there.
+/// changed there. The agent is at work by now, so what it changes or commits during these steps stays.
 fn commit(desk: &Path, files: &[&Item], agent: &str, limit: Duration) -> Result<(), String> {
     let git = |args: &[&str], paths: Option<&str>| git(desk, args, paths, limit);
     let Some(changes) = changes(desk, &[], limit)? else {
         return Ok(());
     };
-    // Each file's path, after the one it was moved from.
-    let listed = |files: &[&Item], from_too: bool| {
-        let mut paths = Vec::new();
-        for (_, path, _, from) in files {
-            let from = from.as_deref().map(slashed);
-            paths.extend(from.filter(|from| from_too && changes.contains(from)));
-            paths.push(slashed(path));
-        }
-        paths.join("\0")
-    };
-    let changed = |file: &Item| {
+    // Where each file was moved from, if Git has to be told that it is gone.
+    let from = |file: &Item| {
         let from = file.3.as_deref().map(slashed);
-        changes.contains(&slashed(&file.1)) || from.is_some_and(|from| changes.contains(&from))
+        from.filter(|from| changes.contains(from))
     };
-    // The agent is at work by now. Git takes copies of the files as they were written, so what it
-    // changes during these steps stays its own to commit.
-    let failed = |e: std::io::Error| format!("a copy for Git: {e}");
-    let copies = tempfile::tempdir().map_err(failed)?;
-    let top = copies.path().canonicalize().map_err(failed)?;
-    let at = ["rev-parse", "--absolute-git-dir", "--show-prefix"];
-    let said = git(&at, None)?;
-    let (repo, prefix) = said.split_once('\n').unwrap_or((&said, ""));
-    let here = top.join(prefix.trim_end_matches('\n'));
-    std::fs::create_dir_all(&here).map_err(failed)?;
-    let mut copied: Vec<&Item> = Vec::new();
-    for file in files.iter().filter(|f| changed(f) && as_written(f)) {
-        let copy = here.join(&file.1);
-        std::fs::create_dir_all(copy.parent().unwrap_or(&here)).map_err(failed)?;
-        std::fs::copy(desk.join(&file.1), &copy).map_err(failed)?;
-        if std::fs::read(&copy).is_ok_and(|text| hash(&text) == file.2) {
-            copied.push(file);
-        }
-    }
-    if copied.is_empty() {
+    let changed = |file: &&&Item| changes.contains(&slashed(&file.1)) || from(file).is_some();
+    let files = files.iter().filter(changed).copied();
+    let files: Vec<&Item> = files.filter(|file| as_written(file)).collect();
+    if files.is_empty() {
         return Ok(());
     }
-    let from_copies = |args: &[&str], paths: &str| {
-        let mut c = git_in(&here);
-        c.env("GIT_DIR", repo).env("GIT_WORK_TREE", &top);
-        run_git(c, args, Some(paths), limit)
+    let said = git(&["rev-parse", "--absolute-git-dir", "--show-prefix"], None)?;
+    let mut lines = said.lines();
+    let repo = Path::new(lines.next().unwrap_or_default());
+    let prefix = lines.next().unwrap_or_default();
+    for merging in ["MERGE_HEAD", "CHERRY_PICK_HEAD"] {
+        if repo.join(merging).exists() {
+            return Err(format!(
+                "git: {merging} is there, so that is to be finished first"
+            ));
+        }
+    }
+    let paths = |files: &[&Item]| {
+        let paths: Vec<String> = files.iter().map(|file| slashed(&file.1)).collect();
+        paths.join("\0")
     };
     // They go in on stdin, since hundreds don't fit on a command line on Windows.
     let stdin = ["--pathspec-from-file=-", "--pathspec-file-nul"];
-    // Forced, for a file Git had where it was moved from but ignores. Git refuses to add one that is
-    // gone once it has been told so, and commits it all the same.
-    let add = [&["add", "-f"], &stdin[..]].concat();
-    from_copies(&add, &listed(&copied, false))?;
+    // Forced, for a file Git had where it was moved from but ignores.
+    git(&[&["add", "-f"], &stdin[..]].concat(), Some(&paths(&files)))?;
+    // First which commit this goes on and then whether the files are as they were written, so a
+    // change to one is seen here, or its commit is when this one is put in place.
+    let head = git(&["rev-parse", "--revs-only", "HEAD"], None)?;
+    let head = head.trim();
+    let (kept, theirs): (Vec<&Item>, Vec<&Item>) = files.iter().partition(|file| as_written(file));
+    if !theirs.is_empty() {
+        git(
+            &[&["reset", "-q"], &stdin[..]].concat(),
+            Some(&paths(&theirs)),
+        )?;
+    }
+    if kept.is_empty() {
+        return Ok(());
+    }
+    // What Git read of each, and nothing for where it was.
+    let ours: HashSet<String> = kept.iter().map(|f| slashed(&f.1)).collect();
+    let staged = git(&["ls-files", "-s", "-z", "--full-name"], None)?;
+    let staged = staged.split('\0').filter(|entry| {
+        let path = entry.split_once('\t').map(|(_, path)| path);
+        path.and_then(|path| path.strip_prefix(prefix))
+            .is_some_and(|path| ours.contains(path))
+    });
+    let gone: Vec<String> = kept.iter().filter_map(|file| from(file)).collect();
+    let none = "0".repeat(40.max(head.len()));
+    let left = gone.iter().map(|path| format!("0 {none}\t{prefix}{path}"));
+    let entries: Vec<String> = staged.map(String::from).chain(left).collect();
+    // The commit is made beside the index, which can have someone's work in it.
+    let failed = |e: std::io::Error| format!("an index for Git: {e}");
+    let beside = tempfile::tempdir().map_err(failed)?;
+    let beside_git = |args: &[&str], paths: Option<&str>| {
+        let mut c = git_in(desk);
+        c.env("GIT_INDEX_FILE", beside.path().join("index"));
+        let whole = ["-c", "core.splitIndex=false", "-c", "index.sparse=false"];
+        run_git(c, &[&whole[..], args].concat(), paths, limit)
+    };
+    let onto = if head.is_empty() { "--empty" } else { head };
+    beside_git(&["read-tree", onto], None)?;
+    let entries = entries.join("\0") + "\0";
+    beside_git(&["update-index", "-z", "--index-info"], Some(&entries))?;
+    let tree = beside_git(&["write-tree"], None)?;
     let name = format!("user.name={agent}");
     let email = address(|args| git(args, None), agent, "HEAD");
     let email = format!("user.email={email}");
-    let commit = ["-c", &name, "-c", &email, "commit", "-q", "--only"];
-    let commit = [&commit[..], &["-m", "Put earlier asks on cards"], &stdin].concat();
-    from_copies(&commit, &listed(&copied, true)).map(drop)
+    let message = "Put earlier asks on cards";
+    let mut commit = vec![
+        "-c",
+        &name,
+        "-c",
+        &email,
+        "commit-tree",
+        tree.trim(),
+        "-m",
+        message,
+    ];
+    if !head.is_empty() {
+        commit.extend(["-p", head]);
+    }
+    let commit = git(&commit, None)?;
+    if !gone.is_empty() {
+        let args = ["update-index", "-z", "--force-remove", "--stdin"];
+        git(&args, Some(&gone.join("\0")))?;
+    }
+    let was = if head.is_empty() { &none } else { head };
+    let log = format!("commit: {message}");
+    git(
+        &["update-ref", "-m", &log, "HEAD", commit.trim(), was],
+        None,
+    )
+    .map(drop)
 }
 
 #[cfg(test)]
@@ -2831,28 +2916,78 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_made_while_git_commits_is_left_to_its_author() {
+    fn an_edit_made_while_git_reads_the_cards_is_left_to_its_author() {
+        for committed in [false, true] {
+            let agent = Agent::with_desk(true);
+            agent.ask("1764579600001-aa", open_ask());
+            agent.import(NOW).start().unwrap();
+            let (at, _) = agent.card("1764579600001-aa");
+            let attributes = agent.desk().join(".git/info/attributes");
+            std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+            std::fs::write(&attributes, "earlier-asks/** filter=busy\n").unwrap();
+            // Someone edits the card, and may commit it, after Git has read it.
+            let commit = format!(
+                "export GIT_INDEX_FILE=.git/theirs\ngit read-tree HEAD\ngit add '{at}'\n\
+                 git -c user.name=Nora -c user.email=nora@example.com commit -qm Mine\n"
+            );
+            let edit = format!(
+                "cat\necho >> .git/reads\ntest $(wc -l < .git/reads) -eq 2 || exit 0\n\
+                 exec > /dev/null\necho Mine >> '{at}'\n{}",
+                if committed { &commit } else { "" }
+            );
+            std::fs::write(agent.desk().join(".git/busy.sh"), edit).unwrap();
+            // By a path from the top, as a repository that carries its own filter names it.
+            agent.git(&["config", "filter.busy.clean", "sh .git/busy.sh"]);
+            agent.git(&["config", "filter.busy.required", "true"]);
+            agent.import(NOW).finish().unwrap();
+            let ours = agent.git(&["log", "-1", "--format=%an", "--", "earlier-asks/track.md"]);
+            assert_eq!(ours, "Pip\n");
+            assert!(agent.read(&at).ends_with("Mine\n"));
+            let theirs = agent.git(&["log", "--format=%an", "--", &at]);
+            let status = agent.git(&["status", "--porcelain", "-uall"]);
+            if committed {
+                assert_eq!((&*theirs, &*status), ("Nora\n", ""));
+            } else {
+                assert_eq!((&*theirs, status), ("", format!("?? {at}\n")));
+            }
+        }
+    }
+
+    #[test]
+    fn a_merge_in_progress_is_left_alone() {
         let agent = Agent::with_desk(true);
         agent.ask("1764579600001-aa", open_ask());
+        let head = agent.git(&["rev-parse", "HEAD"]);
+        let merge = agent.desk().join(".git/MERGE_HEAD");
+        std::fs::write(&merge, head).unwrap();
+        assert!(agent.run().is_err());
+        assert_eq!(agent.git(&["diff", "--cached", "--name-only"]), "");
+        std::fs::remove_file(&merge).unwrap();
+        assert_eq!(agent.run(), Ok(Some(1)));
+        assert_eq!(agent.git(&["status", "--porcelain"]), "");
+    }
+
+    /// 2.0.775 wrote the cards and was stopped before it committed them.
+    #[test]
+    fn what_was_done_on_a_card_since_an_older_version_wrote_it_stays_done() {
+        let agent = Agent::with_desk(true);
+        let (done, gone) = ("1764579600001-aa", "1764579600002-bb");
+        agent.ask(done, open_ask());
+        let mut other = open_ask();
+        other["words"] = "Can you find the tent?".into();
+        agent.ask(gone, other);
         agent.import(NOW).start().unwrap();
-        let attributes = agent.desk().join(".git/info/attributes");
-        std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
-        std::fs::write(&attributes, "earlier-asks/** filter=busy\n").unwrap();
-        // Git reads both files to add them, and again to commit them.
-        let desk = agent.desk().to_string_lossy().replace('\\', "/");
-        let edit = format!(
-            "cat; echo >> '{desk}/.git/reads'; if test $(wc -l < '{desk}/.git/reads') -eq 3; then \
-             for f in '{desk}'/earlier-asks/*/task.md '{desk}/earlier-asks/track.md'; do \
-             echo Mine >> \"$f\"; done; fi"
-        );
-        agent.git(&["config", "filter.busy.clean", &edit]);
-        agent.import(NOW).finish().unwrap();
-        let committed = agent.git(&["show", "HEAD"]);
-        assert!(committed.contains("Can you book the boat"), "{committed}");
-        assert!(!committed.contains("Mine"), "{committed}");
-        assert!(agent.read("earlier-asks/track.md").ends_with("Mine\n"));
-        let status = agent.git(&["status", "--porcelain"]);
-        assert_eq!(status.matches(" M earlier-asks/").count(), 2, "{status}");
+        let receipt = agent.arc.migration_receipt(RECEIPT).unwrap().unwrap();
+        let (at, card) = agent.card(done);
+        let card = card.replace("status: processing", "status: done");
+        std::fs::write(agent.desk().join(&at), &card).unwrap();
+        let (removed, _) = agent.card(gone);
+        std::fs::remove_dir_all(agent.desk().join(removed).parent().unwrap()).unwrap();
+        let placed = json!({"done": false, "files": receipt["files"], "placed": 2});
+        keep(&agent.arc, placed).unwrap();
+        assert_eq!(agent.run(), Ok(Some(2)));
+        assert_eq!(agent.read(&at), card);
+        assert_eq!(card_files(&agent.desk()).len(), 2);
     }
 
     #[test]
