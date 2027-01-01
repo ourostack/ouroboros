@@ -74,16 +74,25 @@ impl Mailbox {
 }
 
 impl Conv {
-    /// The person has had `sent`: a handed line with the same words that the turn hasn't read no
-    /// longer says that they haven't.
-    pub(super) fn already_went(&mut self, sent: &OutboundParams) {
+    /// An unread hand-off with the same words describes the submission already made.
+    pub(super) fn already_went(
+        &mut self,
+        sent: &OutboundParams,
+        submission: Option<A2aSubmission>,
+    ) {
         let framed = |job: &mut Job| {
+            if job.handoff_submission == Some(A2aSubmission::Receiver)
+                && submission == Some(A2aSubmission::Relay)
+            {
+                return None;
+            }
             let handed = Handed::of(&job.params).filter(|handed| {
                 handed.key != sent.idempotency_key
                     && handed.in_reply_to == sent.in_reply_to.as_deref()
                     && handed.text.trim() == sent.text.trim()
             })?;
-            let (was, now) = (job.steer.clone()?, handed.went());
+            let (was, now) = (job.steer.clone()?, handed.went(submission));
+            job.handoff_submission = submission;
             job.steer = Some(now.clone());
             Some((was, now))
         };

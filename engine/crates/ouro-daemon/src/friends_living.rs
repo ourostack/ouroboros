@@ -212,7 +212,9 @@ pub fn to_room<'a>(
     delivered: &'a [Delivered],
 ) -> impl Iterator<Item = &'a Delivered> {
     let reply = req.reply_to.as_ref();
-    (delivered.iter()).filter(move |d| reply.is_some_and(|r| d.is_to(&r.sense, &r.conversation_id)))
+    delivered.iter().filter(move |d| {
+        !d.relay_queued() && reply.is_some_and(|r| d.is_to(&r.sense, &r.conversation_id))
+    })
 }
 
 /// One message the agent wrote, answering `reply_to`.
@@ -299,6 +301,15 @@ pub fn outbound_observation(
         event
     };
     let mut events = untold(req, delivered, told, now_ms);
+    if events.is_empty()
+        && told.wrote == 0
+        && rest.is_none()
+        && delivered
+            .iter()
+            .any(|d| d.relay_queued() && d.is_to(&reply.sense, &reply.conversation_id))
+    {
+        return None;
+    }
     if events.is_empty() && told.wrote > 0 {
         // It answered already. What it read after that it either chose to leave, or still owes.
         let left = rest.is_some_and(|r| !r.via_hook && r.react.is_none());
@@ -408,6 +419,43 @@ mod tests {
     }
 
     const NOW: u64 = 1_798_113_600_500;
+
+    #[test]
+    fn a_relay_submission_does_not_answer_the_chat_in_friends() {
+        let mut req = turn(false);
+        req.reply_to.as_mut().unwrap().sense = "a2a".into();
+        let relay = Delivered {
+            sense: "a2a".into(),
+            submission: Some(ouro_sense_sdk::A2aSubmission::Relay),
+            ..sent("chat1", Some("relay:first"))
+        };
+        assert!(
+            sent_observation(
+                &req,
+                std::slice::from_ref(&relay),
+                &ToldSoFar::default(),
+                NOW
+            )
+            .is_none()
+        );
+        assert!(
+            outbound_observation(
+                &req,
+                "completed",
+                "",
+                std::slice::from_ref(&relay),
+                None,
+                &ToldSoFar::default(),
+                NOW
+            )
+            .is_none()
+        );
+        let direct = Delivered {
+            submission: Some(ouro_sense_sdk::A2aSubmission::Receiver),
+            ..relay
+        };
+        assert!(sent_observation(&req, &[direct], &ToldSoFar::default(), NOW).is_some());
+    }
 
     #[test]
     fn a_message_has_the_time_it_was_sent_unless_that_is_still_to_come() {
@@ -566,6 +614,7 @@ mod tests {
             message_id: id.map(str::to_string),
             text: "on it".into(),
             at_ms: Some(1_798_113_600_123),
+            submission: None,
         }
     }
 

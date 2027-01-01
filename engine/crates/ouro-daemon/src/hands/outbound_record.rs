@@ -42,6 +42,7 @@ use ouro_sense_host::host::{Host, PeerDelivery};
 use ouro_sense_host::media::OutboundMedia;
 use ouro_sense_host::relay;
 use ouro_sense_host::runner::ReplyTo;
+use ouro_sense_sdk::A2aSubmission;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -57,6 +58,7 @@ pub enum SessionRecord {
     Deferred,
     AlreadyRecorded,
     SkippedCurrentSession,
+    QueuedAtRelay,
     Failed(String),
 }
 
@@ -92,6 +94,24 @@ pub(crate) fn is_unconfirmed(receipt: &Value) -> bool {
     receipt["confirmed"] == false || receipt["delivered_at"] == ouro_sense_sdk::DELIVERY_UNCONFIRMED
 }
 
+pub(crate) fn report_a2a_submission(receipt: &mut Value) {
+    if receipt["sense"].as_str().map(str::trim) != Some("a2a") || receipt["delivered"] != true {
+        return;
+    }
+    if let Some((submission, _)) = receipt["message_id"]
+        .as_str()
+        .and_then(A2aSubmission::from_receipt)
+        && let Some(fields) = receipt.as_object_mut()
+    {
+        fields.remove("delivered");
+        if let Some(at) = fields.remove("delivered_at") {
+            fields.insert("submitted_at".into(), at);
+        }
+        fields.insert("sense".into(), json!("a2a"));
+        fields.insert("submission".into(), json!(submission.as_str()));
+    }
+}
+
 impl ProactiveSend {
     /// The receipt both senders return.
     pub fn receipt(&self, sense: &str, conversation_id: &str) -> Value {
@@ -116,6 +136,7 @@ impl ProactiveSend {
         if !self.confirmed {
             say_unconfirmed(&mut out);
         }
+        report_a2a_submission(&mut out);
         out
     }
 }
@@ -375,7 +396,14 @@ impl OutboundRecorder {
         let mut steered = false;
         let record = match (&conversation, session.as_deref()) {
             (Some((transport, conversation_id)), Some(target)) => {
-                if replayed {
+                if transport == "a2a"
+                    && matches!(
+                        A2aSubmission::from_receipt(&delivered.message_id),
+                        Some((A2aSubmission::Relay, _))
+                    )
+                {
+                    SessionRecord::QueuedAtRelay
+                } else if replayed {
                     SessionRecord::AlreadyRecorded
                 } else if current_session == Some(target) {
                     SessionRecord::SkippedCurrentSession

@@ -1436,6 +1436,74 @@ fn a_hand_off_whose_words_went_meanwhile_is_not_called_unseen() {
 }
 
 #[test]
+fn a_handed_a2a_line_keeps_its_submission_distinct_from_delivery() {
+    for (receipts, expected) in [
+        (&["relay:queued"][..], "the relay queued it"),
+        (&["direct:accepted"][..], "the receiving agent accepted it"),
+        (
+            &["direct:accepted", "relay:queued"][..],
+            "the receiving agent accepted it",
+        ),
+    ] {
+        let hold = Arc::new(Hold::default());
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let (hanging, notes) = (hold.clone(), read.clone());
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let rig = rig_on(
+            clock.clone(),
+            FnRunner::new(move |req, _| {
+                hanging.arrive_and_wait();
+                *notes.lock().unwrap() = req.cancel.take_steering();
+                TurnReply::Silent
+            }),
+            |config| {
+                config.senses.push(SenseBinding::new(
+                    "a2a",
+                    "tok-a2a",
+                    vec![TransportBinding {
+                        transport: "a2a".into(),
+                        trust_ceiling: Trust::Family,
+                    }],
+                    true,
+                ));
+            },
+        );
+        let (client, rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+        assert!(client.wait_connected(T));
+        let peer = "did:key:butler";
+        let mut msg = inbound("a2a", peer, peer, "k1", "Synthetic question");
+        msg.transport_meta = json!({"peer":true});
+        assert!(client.send_inbound(&msg).unwrap().accepted);
+        hold.wait_arrived();
+        let result = rig
+            .host
+            .relay("a2a", peer, &handed(LINK, "l1"), Trust::Family);
+        let sent: Vec<_> = receipts
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                *rec.receipt_id.lock().unwrap() = Some((*id).into());
+                clock.advance(1_000);
+                rig.host
+                    .send_proactive("a2a", peer, LINK, &format!("send-{index}"))
+            })
+            .collect();
+        hold.release();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(result, Ok(Relayed::Handed));
+        assert_eq!(
+            sent.into_iter().collect::<Result<Vec<_>, _>>().unwrap(),
+            receipts
+        );
+        let notes = read.lock().unwrap().join("\n");
+        assert!(notes.contains(expected), "{notes}");
+        assert!(!notes.contains("they have it"), "{notes}");
+        assert_eq!(rec.texts(), vec![LINK; receipts.len()]);
+        client.shutdown();
+    }
+}
+
+#[test]
 fn a_hand_off_settles_nothing_the_person_is_owed() {
     let down = || TurnReply::Failed {
         retryable: true,

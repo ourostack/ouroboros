@@ -37,6 +37,7 @@ pub struct Recorder {
     pub holding: Mutex<bool>,
     /// Whether it can't tell that what it sent arrived.
     pub unconfirmed: std::sync::atomic::AtomicBool,
+    pub receipt_id: Mutex<Option<String>>,
     pub typing: Mutex<Vec<TypingState>>,
     pub paused: Mutex<Vec<bool>>,
     pub executed: Mutex<Vec<String>>,
@@ -67,7 +68,12 @@ impl SenseHandler for Recorder {
             return Err(error);
         }
         Ok(DeliveryReceipt {
-            external_message_id: "ext-1".into(),
+            external_message_id: self
+                .receipt_id
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "ext-1".into()),
             delivered_at: match self.unconfirmed.load(std::sync::atomic::Ordering::SeqCst) {
                 true => ouro_sense_sdk::DELIVERY_UNCONFIRMED,
                 false => 1,

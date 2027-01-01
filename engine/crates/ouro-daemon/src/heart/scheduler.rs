@@ -20,7 +20,6 @@
 //! removed, or no longer defines a habit, is retired from `ouro.db` and logs
 //! `daemon.habit_retired`. A habit saved any other way is left alone.
 
-use crate::Delivered;
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
@@ -2043,10 +2042,11 @@ impl BackgroundScheduler {
             ),
         };
         if relay == ReminderRelay::Waiting {
-            arc.record_habit_receipt(&receipt)?;
+            arc.record_scheduled_receipt(&run, &receipt)?;
             return Ok(true);
         }
         let delivered = relay == ReminderRelay::Delivered;
+        let submitted = relay == ReminderRelay::Submitted;
         let diagnostic = format!(
             "Reminder `{}` ({}) was handed to {sense} conversation `{chat}`, but its delivery \
              was not confirmed. Check that conversation before sending it again.",
@@ -2055,6 +2055,10 @@ impl BackgroundScheduler {
         if delivered {
             receipt.outcome = "completed".into();
             receipt.summary = "The busy chat sent the reminder.".into();
+        } else if submitted {
+            receipt.outcome = "submitted".into();
+            receipt.summary =
+                "The relay queued the reminder; the receiver has not confirmed delivery.".into();
         } else {
             receipt.outcome = "undelivered".into();
             receipt.summary = truncate_summary(&format!("Not delivered: {diagnostic}"));
@@ -2085,7 +2089,7 @@ impl BackgroundScheduler {
         }
         self.daemon.mark_snapshots_dirty();
         let now = self.daemon.clock().now_ms();
-        if !delivered {
+        if !delivered && !submitted {
             self.emit(
                 TelemetryEvent::new("scheduler", "reminder_delivery_failed", Level::Error, now)
                     .attr("task_id", task.id.as_str())
@@ -2095,11 +2099,12 @@ impl BackgroundScheduler {
             );
             report.errors.push(diagnostic);
         }
-        self.publish_event(
-            "scheduler_task_settled",
-            json!({"task_id": task.id, "outcome": receipt.outcome, "delivered": delivered}),
-            now,
-        );
+        let mut event =
+            json!({"task_id": task.id, "outcome": receipt.outcome, "delivered": delivered});
+        if submitted {
+            event["submission"] = json!("relay_queued");
+        }
+        self.publish_event("scheduler_task_settled", event, now);
         Ok(true)
     }
 
@@ -2389,6 +2394,18 @@ impl BackgroundScheduler {
             (delivered.iter())
                 .any(|d: &Delivered| is_there((&d.sense, &d.conversation_id), sense, conv))
         };
+        let sends_to_target: Vec<_> = target
+            .iter()
+            .filter(|_| !handed)
+            .flat_map(|(sense, conv)| {
+                delivered.iter().filter(|d| {
+                    // The turn may still name it by the DID its notes hold.
+                    d.is_to(sense, conv)
+                        || address(&d.conversation_id)
+                            .is_some_and(|now| d.sense == *sense && now == *conv)
+                })
+            })
+            .collect();
         let verdict = target.as_ref().map(|(sense, conv)| {
             if !handed && wrote_in(sense, conv) {
                 return ReminderVerdict::Delivered;
@@ -2509,7 +2526,14 @@ impl BackgroundScheduler {
         });
 
         // A reminder's state follows its delivery, not just how the turn ended.
+        let relay_only =
+            !sends_to_target.is_empty() && sends_to_target.iter().all(|d| d.relay_queued());
         let task_outcome = match verdict {
+            Some(ReminderVerdict::Delivered) if relay_only => {
+                outcome_str = "submitted".into();
+                summary = "The relay queued the reminder; delivery is unconfirmed.".into();
+                "submitted".into()
+            }
             Some(ReminderVerdict::Delivered) => "completed".to_string(),
             Some(ReminderVerdict::Rested(_)) => "rested".to_string(),
             _ => outcome_str.clone(),
@@ -2839,10 +2863,15 @@ impl BackgroundScheduler {
             }
         }
         self.daemon.mark_snapshots_dirty();
-        let delivered_to_target = verdict
-            .as_ref()
-            .filter(|_| !handed)
-            .map(|v| matches!(v, ReminderVerdict::Delivered));
+        let delivered_to_target = verdict.as_ref().filter(|_| !handed).map(|v| {
+            matches!(v, ReminderVerdict::Delivered)
+                && sends_to_target.iter().any(|d| !d.relay_queued())
+        });
+        let submission = sends_to_target
+            .iter()
+            .filter_map(|d| d.submission)
+            .max_by_key(|s| *s == ouro_sense_sdk::A2aSubmission::Receiver)
+            .map(|s| s.as_str());
         let mut ran =
             TelemetryEvent::new("scheduler", "scheduled_task_ran", Level::Info, finished_ms)
                 .attr("task_id", claimed.task.id.as_str())
@@ -2852,22 +2881,23 @@ impl BackgroundScheduler {
         if let Some(delivered) = delivered_to_target {
             ran = ran.attr("delivered", delivered).attr("attempt", attempt);
         }
+        let mut event = json!({
+            "task_id": claimed.task.id,
+            "title": claimed.task.title,
+            "outcome": outcome_str,
+            "steps": steps,
+            "one_shot": claimed.task.one_shot,
+            "delivered": delivered_to_target,
+            "attempt": target.as_ref().map(|_| attempt),
+            "retry_at_ms": retry_at_ms,
+            "diagnostic": diagnostic,
+        });
+        if let Some(submission) = submission {
+            ran = ran.attr("submission", submission);
+            event["submission"] = json!(submission);
+        }
         self.emit(ran);
-        self.publish_event(
-            "scheduler_task_ran",
-            json!({
-                "task_id": claimed.task.id,
-                "title": claimed.task.title,
-                "outcome": outcome_str,
-                "steps": steps,
-                "one_shot": claimed.task.one_shot,
-                "delivered": delivered_to_target,
-                "attempt": target.as_ref().map(|_| attempt),
-                "retry_at_ms": retry_at_ms,
-                "diagnostic": diagnostic,
-            }),
-            finished_ms,
-        );
+        self.publish_event("scheduler_task_ran", event, finished_ms);
         report.tasks_ran.push(claimed.task.id);
         true
     }

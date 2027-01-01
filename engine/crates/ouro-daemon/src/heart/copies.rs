@@ -218,6 +218,8 @@ struct Note {
     holding: HashMap<String, String>,
     #[serde(default)]
     relay_answers: HashMap<String, ouro_arc::ReminderRelay>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    relay_submissions: Vec<String>,
     /// Chats where it asked for an approval that is still open.
     #[serde(default)]
     asking: Vec<String>,
@@ -479,6 +481,7 @@ impl Here {
         let mut answers = vec![
             For::ListScheduledTasks.tool().into(),
             For::TuneHabit.tool().into(),
+            For::SentMessageStatus.tool().into(),
         ];
         if host.is_some_and(crate::hands::tools::finds_people) {
             answers.push(For::Whereabouts.tool().into());
@@ -1691,6 +1694,7 @@ impl Copies {
             .map(|(_, key, until)| (key.clone(), *until))
             .collect();
         let mut relay_answers = HashMap::new();
+        let mut relay_submissions = Vec::new();
         for (send, start_before) in requested {
             // Sample live dispatch first. Once the deadline has passed, nothing
             // can start between this check and reading the durable result.
@@ -1710,7 +1714,10 @@ impl Copies {
                         if row.action == ouro_sense_sdk::method::OUTBOUND
                             && row.receipt.is_some() =>
                     {
-                        ouro_arc::ReminderRelay::Delivered
+                        row.receipt.as_ref().map_or(
+                            ouro_arc::ReminderRelay::Unconfirmed,
+                            ouro_arc::ReminderRelay::from_receipt,
+                        )
                     }
                     Some(row) if row.status == ouro_arc::SideEffectStatus::Attempted => {
                         ouro_arc::ReminderRelay::Waiting
@@ -1727,6 +1734,14 @@ impl Copies {
                     }
                     _ => ouro_arc::ReminderRelay::Unconfirmed,
                 },
+            };
+            // Older copies must still be able to read this note. A relay submission
+            // is not delivery evidence in the shared reminder protocol.
+            let outcome = if outcome == ouro_arc::ReminderRelay::Submitted {
+                relay_submissions.push(send.clone());
+                ouro_arc::ReminderRelay::Unconfirmed
+            } else {
+                outcome
             };
             relay_answers.insert(send, outcome);
         }
@@ -1805,6 +1820,7 @@ impl Copies {
             handed,
             holding: store.held_reminders().map_err(err)?,
             relay_answers,
+            relay_submissions,
             turns_since_ms,
             given_up,
             teams: here.teams,
@@ -2149,7 +2165,14 @@ impl Copies {
             receipts.extend(note.receipts.iter().cloned());
             for (send, status) in &note.relay_answers {
                 if *status != ouro_arc::ReminderRelay::Waiting {
-                    relay_answers.push((note.machine.clone(), send.clone(), *status));
+                    let status = if *status == ouro_arc::ReminderRelay::Unconfirmed
+                        && note.relay_submissions.contains(send)
+                    {
+                        ouro_arc::ReminderRelay::Submitted
+                    } else {
+                        *status
+                    };
+                    relay_answers.push((note.machine.clone(), send.clone(), status));
                 }
             }
             let ran = note.turns.iter().filter(|t| t.state == "done");

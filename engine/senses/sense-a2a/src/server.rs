@@ -520,6 +520,14 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
     };
     let id = rpc.get("id").cloned().unwrap_or(Value::Null);
     let method_name = rpc.get("method").and_then(Value::as_str).unwrap_or("");
+    if method_name == crate::status::METHOD {
+        let (status, reply) = match crate::status::answer(&ctx.intake, &rpc) {
+            Ok(sealed) => (200, json!({"jsonrpc": "2.0", "id": id, "result": sealed})),
+            Err((status, error)) => (status, json!({"jsonrpc": "2.0", "id": id, "error": error})),
+        };
+        respond(req, status, reply.to_string(), true);
+        return;
+    }
     if method_name != "message/send" && method_name != "SendMessage" {
         refuse(
             req,
