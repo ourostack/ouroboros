@@ -1,0 +1,1 @@
+- `ouro-v2 doctor --tell` and `doctor --all --tell` no longer miss a red line that comes back after three green hours just as the daemon restarts. A daemon that keeps restarting gets its 10 minutes to settle once, even when doctor finds it down in between.
