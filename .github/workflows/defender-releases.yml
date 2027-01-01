@@ -1,0 +1,58 @@
+name: Defender and our releases
+# Asks Microsoft Defender every few hours about the releases agents are running, and opens an issue when it flags one.
+# A failed run means it couldn't tell. Why, and what it does: .github/scripts/defender-releases.cjs (#5831).
+on:
+  schedule:
+    - cron: "23 */3 * * *"
+  workflow_dispatch:
+  # A rehearsal: it plants a test file in a copy of a release, has to find it there, and tells nobody.
+  pull_request:
+    paths:
+      - ".github/workflows/defender-releases.yml"
+      - ".github/scripts/defender-releases*"
+permissions:
+  contents: read
+concurrency:
+  group: defender-releases-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  look:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - run: node --test .github/scripts/defender-releases.node-test.cjs
+      - name: Look at the releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Service WinDefend -StartupType Automatic -ErrorAction SilentlyContinue
+          Start-Service WinDefend -ErrorAction SilentlyContinue
+          # Cloud lookups on, so the newest models answer. Samples are never sent.
+          Set-MpPreference -MAPSReporting Advanced -SubmitSamplesConsent NeverSend
+          function Find-Scanner {
+            $newest = Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+            if ($newest) { $newest.FullName } else { "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" }
+          }
+          # Old definitions, or no cloud, would call everything clean.
+          foreach ($what in '-SignatureUpdate', '-ValidateMapsConnection') {
+            foreach ($try in 1..3) {
+              & (Find-Scanner) $what | Out-Host
+              if ($LASTEXITCODE -eq 0) { break }
+              if ($try -eq 3) { throw "Defender's $what failed three times, so nothing was checked." }
+              Start-Sleep -Seconds 20
+            }
+          }
+          $definitions = (Get-MpComputerStatus).AntivirusSignatureVersion
+          $link = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          $mode = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { @('--rehearse') } else { @() }
+          node .github/scripts/defender-releases.cjs $env:GITHUB_REPOSITORY (Find-Scanner) $definitions $link @mode
+          exit $LASTEXITCODE
