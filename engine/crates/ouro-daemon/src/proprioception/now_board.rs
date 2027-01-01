@@ -14,6 +14,7 @@ use crate::heart::monitors;
 use crate::local_time;
 use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
 use crate::proprioception::card_words::CardDesks;
+use crate::proprioception::peer_board::is_agent;
 use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
@@ -769,10 +770,7 @@ impl<'a> Labels<'a> {
         let with = chat.and_then(|(transport, conv)| self.chat(transport, conv).ok()?);
         with.is_some_and(|with| {
             let mut friends = self.friends.records().into_iter();
-            with.group
-                || friends.any(|f| {
-                    with.friend_id.as_ref() == Some(&f.id) && f.kind.as_deref() != Some("agent")
-                })
+            with.group || friends.any(|f| with.friend_id.as_ref() == Some(&f.id) && !is_agent(&f))
         })
     }
 
