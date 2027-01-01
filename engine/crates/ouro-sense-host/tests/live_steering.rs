@@ -1526,6 +1526,74 @@ fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
     }
 }
 
+/// An approval is carried out by a turn that knows what else was written: what an outage kept from
+/// being answered, and what somebody else in the group writes while it is decided.
+#[test]
+fn a_turn_that_carries_out_a_yes_is_told_what_still_waits_to_be_answered() {
+    let down = Arc::new(AtomicBool::new(true));
+    let gate = Arc::new(Gate::default());
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let (out, g, heard) = (down.clone(), gate.clone(), told.clone());
+    let runner = Scripted::with_resume(
+        move |req, _| match req.text.as_str() {
+            text if text.contains("deploy it") => TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: "cp1".into(),
+                digest: "dig1".into(),
+                summary: "Run `deploy`".into(),
+                min_trust: Trust::Friend,
+                expires_at_ms: u64::MAX,
+            }),
+            _ if out.load(Ordering::SeqCst) => TurnReply::Failed {
+                retryable: true,
+                outage: true,
+                detail: "the model is away".into(),
+            },
+            text => TurnReply::Text(format!("re: {text}")),
+        },
+        move |_, cancel| {
+            heard.lock().unwrap().push(cancel.take_steering());
+            g.pass();
+            heard.lock().unwrap().push(cancel.take_steering());
+            TurnReply::Text("done".into())
+        },
+    );
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    let group = |who: &str, key: &str, text: &str| {
+        let mut p = inbound("chat-dm", "room", who, key, text);
+        p.transport_meta = json!({"is_group": true, "admitted": true});
+        client.send_inbound(&p).unwrap();
+    };
+    group("alice-ext", "ask", "deploy it");
+    assert!(rig.host.wait_idle(T));
+    group("alice-ext", "terms", "only to the test site");
+    assert!(rig.host.wait_idle(T));
+    group("alice-ext", "yes", "1");
+    gate.wait_reached(1);
+    group("bob-ext", "no", "it broke there last time");
+    wait_for("Bob's text to come in", || {
+        let kept = rig.store.turn_attempt("chat:chat-dm:no");
+        kept.unwrap().is_some()
+    });
+    down.store(false, Ordering::SeqCst);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+
+    let told = told.lock().unwrap();
+    let [before, during] = &told[..] else {
+        panic!("{told:?}");
+    };
+    assert_eq!((before.len(), during.len()), (1, 1), "{told:?}");
+    assert!(before[0].contains("only to the test site"), "{told:?}");
+    assert!(during[0].contains("it broke there last time"), "{told:?}");
+    // Each still gets a turn of its own.
+    let texts = rec.texts().join("\n");
+    assert!(texts.contains("it broke there last time"), "{texts}");
+    let terms = rig.store.turn_attempt("chat:chat-dm:terms").unwrap();
+    assert_eq!(terms.unwrap().status, TurnStatus::Pending);
+    client.shutdown();
+}
+
 #[test]
 fn a_message_taken_in_by_a_turn_that_asks_for_approval_gets_its_own_answer() {
     let gate = Arc::new(Gate::default());

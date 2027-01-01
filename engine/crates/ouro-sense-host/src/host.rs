@@ -754,6 +754,8 @@ struct Turn {
     opening: Job,
     /// Where what it answers was asked, when that was another message: it goes on after an approval.
     asked_in: Option<Place>,
+    /// Whether it answers a request for a yes, so what was said since may change what it does.
+    decides: bool,
     /// Who hears each message it reads (see [`Host::said`]).
     tell: Option<Sender<Told>>,
     /// A normal omission is grouped only after this job has finished judging it.
@@ -876,6 +878,7 @@ impl Turn {
             mixed: false,
             opening: job.clone(),
             asked_in: None,
+            decides: false,
             tell: None,
             left_out: None,
         }
@@ -1107,8 +1110,8 @@ impl Conv {
         joined
     }
 
-    /// Tells a turn with news in it what people wrote that waits for a turn of its own, each once:
-    /// it may change what the turn says of the news.
+    /// Tells a turn with news in it, or one that carries out an answer, what people wrote that waits
+    /// for a turn of its own, each once: it may change what the turn says or does.
     fn overhear(&mut self, ck: &str) {
         let Turn {
             mailbox: Some(mailbox),
@@ -1116,6 +1119,7 @@ impl Conv {
             absorbed,
             overheard,
             session_id,
+            decides,
             ..
         } = &mut self.turn
         else {
@@ -1123,7 +1127,7 @@ impl Conv {
         };
         let steers = mailbox.steers.iter().flatten();
         let mut read = std::iter::once(&*opening).chain(&*absorbed).chain(steers);
-        if !read.any(Job::is_news) {
+        if !*decides && !read.any(Job::is_news) {
             return;
         }
         for job in &self.queue {
@@ -1138,8 +1142,15 @@ impl Conv {
     }
 
     /// Opens the mailbox for a turn whose model loop is about to run in `session_id`, and takes
-    /// in what arrived while it was starting. Returns how many joined.
-    fn open(&mut self, ck: &str, session_id: &str, token: CancelToken) -> usize {
+    /// in what arrived while it was starting. What it isn't given of the `unread`, it is told. Returns
+    /// how many joined.
+    fn open(
+        &mut self,
+        ck: &str,
+        session_id: &str,
+        token: CancelToken,
+        unread: Vec<(String, String)>,
+    ) -> usize {
         self.turn.session_id = session_id.to_string();
         let talked_over = std::mem::take(&mut self.turn.talked_over);
         let carries_on = std::mem::take(&mut self.turn.carries_on);
@@ -1160,7 +1171,17 @@ impl Conv {
             token,
             steers: Vec::new(),
         });
-        self.join(ck)
+        let joined = self.join(ck);
+        for (key, words) in unread {
+            if !self.turn.holds(&key)
+                && self.turn.overheard.insert(key)
+                && let Some(mailbox) = &mut self.turn.mailbox
+            {
+                mailbox.token.steer_overheard(words);
+                mailbox.steers.push(Err(NoJob::Overheard));
+            }
+        }
+        joined
     }
 
     /// Closes the mailbox. Guidance the turn took stays with it; messages it never saw go back
@@ -4491,6 +4512,11 @@ impl Host {
         if job.unknown || job.is_news() || job.is_handed() || owed::is_owed_replay(&job.key) {
             return None;
         }
+        self.wrote_meanwhile(p)
+    }
+
+    /// The line for [`Self::overheard`] on `p`.
+    fn wrote_meanwhile(&self, p: &InboundParams) -> Option<String> {
         let friends = &self.inner.friends;
         let writer = friends.lookup_in_tenant(&p.transport, &p.sender_external_id, tenant_of(p));
         if writer.as_ref().is_some_and(|f| f.revoked()) {
@@ -5655,13 +5681,14 @@ impl Host {
 
     /// From here on the turn answers what the approval was asked for, where that was asked.
     fn answer_asked(&self, ctx: &mut Ctx<'_>, ck: &str, approved: &Approved) {
-        let Some(origin) = &approved.origin else {
-            return;
-        };
-        ctx.origin.clone_from(origin);
+        let origin = approved.origin.as_ref();
+        if let Some(origin) = origin {
+            ctx.origin.clone_from(origin);
+        }
         self.on_conv(ck, |conv| {
             if conv.turn.key == ctx.job.key {
-                conv.turn.asked_in.clone_from(&origin.place);
+                conv.turn.decides = true;
+                conv.turn.asked_in = origin.and_then(|origin| origin.place.clone());
             }
         });
     }
@@ -7899,16 +7926,49 @@ impl Host {
         turn.held |= owed::is_owed_replay(&turn.key) && self.holds_replays(&turn.sense_id);
     }
 
+    /// What people wrote in a chat that no turn has answered yet, by key, oldest first.
+    fn unread_in(&self, ck: &str, session_id: &str, turn: &Job) -> Vec<(String, String)> {
+        const UNREAD: &str = "SELECT json_group_array(json_array(key, json(params))) FROM (
+             SELECT i.idempotency_key AS key, json_extract(i.payload, '$.params') AS params
+             FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+             WHERE t.status = 'pending' AND i.transport = ?1
+               AND json_extract(i.payload, '$.params.conversation_id') = ?2
+               AND json_extract(i.payload, '$.unknown') IS NOT TRUE
+             ORDER BY i.seq)";
+        let p = &turn.params;
+        let store = &self.inner.store;
+        let wrote = store.find_payload(UNREAD, &[&p.transport, &p.conversation_id]);
+        let wrote = wrote.map_err(|e| e.to_string()).and_then(|all| {
+            serde_json::from_value(all.unwrap_or_else(|| json!([]))).map_err(|e| e.to_string())
+        });
+        let wrote: Vec<(String, InboundParams)> = wrote.unwrap_or_else(|why| {
+            self.alert("unread_not_read", &turn.key, &why);
+            Vec::new()
+        });
+        let theirs = |(key, p): &(String, InboundParams)| {
+            session_of(ck, p) == session_id
+                && !relay::is_relay(&p.transport_meta)
+                && Handed::of(p).is_none()
+                && !owed::is_owed_replay(key)
+        };
+        let told = |(key, p)| Some((key, self.wrote_meanwhile(&p)?));
+        wrote.into_iter().filter(theirs).filter_map(told).collect()
+    }
+
     /// Opens the conversation's mailbox for a turn whose model loop is about to run with
     /// `token`, taking in steering messages that arrived while it was starting.
     fn open_mailbox(&self, ck: &str, session_id: &str, token: &CancelToken) {
+        let decides = (lock(&self.inner.convs).running.get(ck))
+            .filter(|conv| conv.turn.decides)
+            .map(|conv| conv.turn.opening.clone());
+        let unread = decides.map_or_else(Vec::new, |turn| self.unread_in(ck, session_id, &turn));
         let (taken, transport) = {
             let mut convs = lock(&self.inner.convs);
             match convs.running.get_mut(ck) {
                 Some(conv) => {
                     self.keep_apart(&mut conv.turn);
                     (
-                        conv.open(ck, session_id, token.clone()),
+                        conv.open(ck, session_id, token.clone(), unread),
                         conv.turn.transport.clone(),
                     )
                 }

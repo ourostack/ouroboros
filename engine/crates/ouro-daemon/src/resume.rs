@@ -509,20 +509,22 @@ pub(crate) fn asked_at(history: &[Message], waiting: &ApprovalCheckpoint) -> Opt
 /// its history. So the step that asked moves there once it is answered, behind a note that opens
 /// its turn again, and the turn reads what was said meanwhile. Only the copy in memory changes:
 /// the turn saves it when it takes the answer up, and a crash before that starts over from here.
-/// `trust` is for a turn whose opening is no longer on record.
+/// `trust` is for a turn whose opening is no longer on record. `unsaved` gives what was said in the
+/// chat meanwhile that its history couldn't take yet.
 pub(crate) fn bring_back(
     history: &mut Vec<Message>,
     waiting: &ApprovalCheckpoint,
     trust: Trust,
     now_ms: u64,
-) {
+    unsaved: impl FnOnce(&[Message]) -> Result<Vec<Message>, String>,
+) -> Result<(), String> {
     let expires = matches!(
         waiting.stage,
         ApprovalStage::Pending | ApprovalStage::Expiring { .. }
     );
     if expires && now_ms >= waiting.expires_at_ms {
         // An expired call is settled where it is.
-        return;
+        return Ok(());
     }
     let at = asked_at(history, waiting);
     let step = match at {
@@ -533,8 +535,13 @@ pub(crate) fn bring_back(
                         if *tool_use_id == waiting.tool_call.id)
                 })
             };
-            if history.get(at + 1).is_none_or(answered) {
-                return;
+            if history.get(at + 1).is_some_and(answered) {
+                return Ok(());
+            }
+            let unsaved = unsaved(history)?;
+            history.extend(unsaved);
+            if history.len() == at + 1 {
+                return Ok(());
             }
             Some(at)
         }
@@ -549,7 +556,7 @@ pub(crate) fn bring_back(
         {
             None
         }
-        None => return,
+        None => return Ok(()),
     };
     let opening = step.and_then(|at| {
         let asked = &history[..=at];
@@ -592,6 +599,7 @@ pub(crate) fn bring_back(
         removed: None,
         ..step
     }));
+    Ok(())
 }
 
 /// The messages of turn `key` in `history`, wherever it stopped and went on.
@@ -945,6 +953,10 @@ mod tests {
         (dir, store)
     }
 
+    fn back(history: &mut Vec<Message>, waiting: &ApprovalCheckpoint, trust: Trust, now: u64) {
+        bring_back(history, waiting, trust, now, |_| Ok(Vec::new())).unwrap();
+    }
+
     #[test]
     fn a_call_that_had_ended_keeps_its_result_when_a_later_one_is_cut_off() {
         let (_dir, store) = store();
@@ -995,17 +1007,17 @@ mod tests {
         ];
 
         let mut last = asked.clone();
-        bring_back(&mut last, &waiting, Trust::Friend, 1);
+        back(&mut last, &waiting, Trust::Friend, 1);
         assert_eq!(last, asked, "a step still at the end stays where it is");
 
         let mut history = asked.clone();
         history.push(opening("what's the weather", "later"));
         history.push(Message::assistant_text("Dry."));
         let mut late = history.clone();
-        bring_back(&mut late, &waiting, Trust::Friend, 100);
+        back(&mut late, &waiting, Trust::Friend, 100);
         assert_eq!(late, history, "an expired call is settled where it is");
 
-        bring_back(&mut history, &waiting, Trust::Friend, 1);
+        back(&mut history, &waiting, Trust::Friend, 1);
         let ids: Vec<_> = history.iter().map(|m| m.id.as_deref()).collect();
         assert_eq!(ids.last(), Some(&Some("step")));
         assert_eq!(ids.iter().filter(|id| **id == Some("step")).count(), 1);
@@ -1021,7 +1033,7 @@ mod tests {
 
         // A step whose own opening is gone never passes for the turn that came after it.
         let mut cut = vec![asked[3].clone(), opening("what's the weather", "later")];
-        bring_back(&mut cut, &waiting, Trust::Family, 1);
+        back(&mut cut, &waiting, Trust::Family, 1);
         let note = &cut[cut.len() - 2];
         assert_eq!(turn_key(note), Some("approval:cp"));
         assert_eq!(opened(&cut), cut.len() - 2);
@@ -1034,7 +1046,7 @@ mod tests {
         let context = render_turn_context(context).unwrap();
         later.content.insert(0, ContentBlock::text(context));
         let mut cut = vec![asked[3].clone(), later];
-        bring_back(&mut cut, &waiting, Trust::Family, 1);
+        back(&mut cut, &waiting, Trust::Family, 1);
         assert_eq!(cut[cut.len() - 2].group_all_family, Some(false));
     }
 

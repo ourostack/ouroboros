@@ -1244,7 +1244,6 @@ enum TurnMailbox {
     Own {
         transport: String,
         attempt: Option<u32>,
-        #[cfg(windows)]
         cancel: CancelToken,
     },
     /// The caller's token (the sense host's, an ACP client's): steering the turn, and guidance
@@ -1264,7 +1263,6 @@ impl TurnMailbox {
         Self::Own {
             transport: transport.to_string(),
             attempt,
-            #[cfg(windows)]
             cancel: CancelToken::new(),
         }
     }
@@ -1277,7 +1275,6 @@ impl TurnMailbox {
         }
     }
 
-    #[cfg(windows)]
     fn cancel_token(&self) -> &CancelToken {
         match self {
             Self::Own { cancel, .. } | Self::Caller(cancel) => cancel,
@@ -6173,11 +6170,8 @@ impl Daemon {
             TurnMailbox::Own {
                 transport,
                 attempt,
-                #[cfg(windows)]
-                    cancel: token,
+                cancel: token,
             } => {
-                #[cfg(not(windows))]
-                let token = CancelToken::new();
                 self.steering.own().insert(
                     session.to_string(),
                     OwnTurn {
@@ -9318,7 +9312,15 @@ impl Daemon {
         };
         // The turn goes on under the board it started with; what came since is its news.
         if let Some(waiting) = &checkpoint {
-            resume::bring_back(&mut history, waiting, req.trust, self.clock.now_ms());
+            let root = self.bundle().root();
+            let unsaved = |history: &[Message]| {
+                let (arc, cancel) = (&shared.arc, mailbox.cancel_token());
+                outbound_record::since_asked(root, arc, &req.session, req.trust, cancel, history)
+            };
+            let now = self.clock.now_ms();
+            if let Err(e) = resume::bring_back(&mut history, waiting, req.trust, now, unsaved) {
+                return early_err(TurnError::HistoryPersist(e).into());
+            }
         }
         let origin = checkpoint
             .as_ref()

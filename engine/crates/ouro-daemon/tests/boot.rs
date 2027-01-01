@@ -924,6 +924,32 @@ fn an_approved_call_runs_at_once_when_nothing_was_said_since() {
     assert_eq!(ran.load(Ordering::SeqCst), 1);
 }
 
+/// The chat's history takes no note while a call waits there.
+#[test]
+fn what_another_session_told_the_chat_is_read_before_an_approved_call_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, yes, ran) = asked_to_wire(dir.path(), None);
+    let recorder = d.outbound_recorder("steer_session");
+    recorder.note("s3", "cli:helper", "1", "The shop has closed.", 1_000);
+    assert!(d.resume(&req, &yes, &Asked::with("outage")).is_err());
+    let model = Asked::with("STOP");
+    d.resume(&req, &yes, &model).unwrap();
+    let questions = model.questions.lock().unwrap();
+    assert_eq!(questions.len(), 1);
+    assert!(questions[0].contains("The shop has closed."));
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    let last = model.last.lock().unwrap();
+    assert_eq!(last.matches("The shop has closed.").count(), 1, "{last}");
+    drop(last);
+
+    let next = Asked::with("");
+    let mut later = TurnRequest::new("s3", "hello again");
+    later.trust = Trust::Family;
+    d.run_turn(&later, &next).unwrap();
+    let last = next.last.lock().unwrap();
+    assert_eq!(last.matches("The shop has closed.").count(), 1, "{last}");
+}
+
 #[test]
 fn an_outage_while_it_is_asked_leaves_the_approval_waiting() {
     let dir = tempfile::tempdir().unwrap();
@@ -1236,13 +1262,10 @@ fn check_approval_guidance(requester: Trust) {
     d.run_turn(&next, &model).unwrap();
     let heard = model.0.lock().unwrap();
     let tail = heard.find("tool_result").unwrap();
-    assert_eq!(
-        heard[tail..]
-            .matches("the invoice was already paid")
-            .count(),
-        1,
-        "{heard}"
-    );
+    let paid: Vec<_> = heard
+        .match_indices("the invoice was already paid")
+        .collect();
+    assert!(paid.len() == 1 && paid[0].0 < tail, "{heard}");
 }
 
 #[test]
