@@ -26,7 +26,7 @@ use crate::Daemon;
 use crate::canonical_session;
 use crate::hands::messages;
 use crate::heart::asks;
-use crate::heart::git::{address, git_in, run_until};
+use crate::heart::git::{address, git_in, run_until, run_with_all_it_starts};
 use crate::heart::monitors::{self, Watched};
 use crate::senses::peers;
 use crate::senses::teams_endpoint::{self, Word};
@@ -47,6 +47,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -60,6 +61,7 @@ pub(crate) mod cancels;
 mod cards;
 mod conversation;
 pub(crate) mod loss;
+mod remote;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 mod takeover;
@@ -98,18 +100,45 @@ const NOTE_WINDOW: u64 = 24 * 60 * MINUTE;
 const NOTE_TURNS: u32 = 300;
 /// The cut-off runs this copy gave up ([`Copies::give_up_old_runs`]).
 const KIND_GIVEN_UP: &str = "given_up_runs";
+/// How long one git command here may take, and one to the remote that somebody waits for: the last
+/// note of a daemon that stops, the first read of one that starts, and a note sent for a tool. A
+/// beat's read that takes longer counts as one that can't reach the remote until it has.
 const GIT_LIMIT: Duration = Duration::from_secs(20);
-/// How long the vault may take, first sign-in included. Shorter than [`SILENT`], since no note
-/// goes out meanwhile.
+/// How long a beat's note may take to reach the remote, and its read to come back. Nobody waits for
+/// them, and the next ones go a beat later whether or not these are back. So what the others hear is
+/// notes a beat apart, however long each was on the way.
+// As long as SILENT: Claude 01-01, #6357; derived: a copy whose notes take longer counts as gone before
+// the first slow one arrives. A beat apart, 6 are on the way at once, and with messages waiting
+// (GIT_LIMIT apart) at most 9.
+const REMOTE_LIMIT: Duration = Duration::from_millis(SILENT);
+/// Of how many notes the commits are kept, to know a newer one on the remote from an older one.
+// 64: Claude 01-01, #6357, a guess: many more than can be on the way at once. An older one is looked at
+// before it is replaced, which takes another trip.
+const WRITTEN: u64 = 64;
+/// How long a beat's read waits for its note to go out first. With that done, it also hears what
+/// the others said to the note.
+// 5 s: Claude 01-01, #6357, a guess: longer than a push takes on a machine that isn't busy, and short
+// beside the minutes a slow one may take.
+const HEAD_START: Duration = Duration::from_secs(5);
+/// How much longer than one command everything may take that a note needs which somebody waits for.
+// 3 times: Claude 01-01, #6357. It is what such a note could take when it had to wait for a beat's note and
+// its read to be over first, 20 s each.
+const WAITED_FOR: u32 = 3;
+/// How long the vault may take, first sign-in included. Shorter than [`SILENT`], since a copy
+/// without a key sends no note meanwhile.
 const VAULT_LIMIT: Duration = Duration::from_secs(120);
 /// How often the vault is asked again while the copies don't have the same key.
 const VAULT_AGAIN: u64 = 15 * MINUTE;
-/// Notes published between tidy-ups of the notes' own repository.
-const TIDY_EVERY: u32 = 1_000;
-/// The first note since the start to be followed by a tidy-up, about five minutes in when others
+/// Notes written, also those that never got out, between tidy-ups of the notes' own repository.
+const TIDY_EVERY: u64 = 1_000;
+/// The same after one that had to leave what was new.
+// 50: Claude 01-01, #6357, a guess: 25 minutes of notes that are a beat apart, so most of them are old
+// enough by then.
+const TIDY_AGAIN: u64 = 50;
+/// The first note written since the start to be followed by a tidy-up, about five minutes in when others
 /// are around. After the first notes a waiting message needs the repository
 /// ([`State::told_and_read`]).
-const TIDY_FIRST: u32 = 10;
+const TIDY_FIRST: u64 = 10;
 
 /// What a copy says of itself.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -695,10 +724,34 @@ impl State {
         told.is_some_and(|told| self.read_ms >= heard_ms.max(*told))
     }
 
+    /// Takes in that `read`, a beat's made with `connected`, hasn't reached the remote.
+    fn lose_remote(&mut self, read: &remote::Reading, connected: &[String], now: u64) {
+        if self.heard_read > read.number() {
+            return;
+        }
+        self.blind_since.get_or_insert(now);
+        self.slow_since.get_or_insert(now);
+        // A remote out of reach mustn't strand a listener that is back.
+        if now.saturating_sub(self.read_ms) >= SILENT {
+            for sense in connected {
+                self.absences.remove(sense);
+            }
+        }
+    }
+
     /// Whether there are others, and what they did lately isn't known here.
     fn misses_word(&self, now: u64) -> bool {
         self.heard_within(now, FORGOTTEN) && now.saturating_sub(self.read_ms) >= SILENT
     }
+}
+
+/// Who reads the notes.
+#[derive(Clone, Copy)]
+enum Reader<'a> {
+    /// A beat, while these senses are connected here.
+    Beat(&'a [String]),
+    /// A chat turn, which has someone waiting.
+    Chat,
 }
 
 enum Absence {
@@ -742,7 +795,22 @@ struct State {
     read_ms: u64,
     /// When this copy's own note last reached the remote.
     noted_ms: u64,
-    notes: u32,
+    /// How many notes were written, and the number of the last one that went out.
+    notes_written: u64,
+    note_out: u64,
+    /// The commit of this machine's note that the remote last had, as far as known; empty for none.
+    on_remote: String,
+    /// The commits of the last notes written, by number.
+    written: BTreeMap<u64, String>,
+    /// The last read whose refs were kept, and the last one that was taken in.
+    kept_read: u64,
+    heard_read: u64,
+    /// The notes' repository is to be tidied up.
+    tidy_due: bool,
+    /// The last tidy-up left what was new, since something was on the way.
+    tidied_partly: bool,
+    /// A round is asking the vault for the key.
+    asks_vault: bool,
     /// When each thing last worked here, for [`Note::worked`].
     worked: BTreeMap<String, u64>,
     /// What the last note that went out said worked here.
@@ -771,6 +839,8 @@ struct State {
     unread: Unread,
     /// Since when the notes can't be read.
     blind_since: Option<u64>,
+    /// Since when each read failed or was slow. What came is then old already.
+    slow_since: Option<u64>,
     /// It has been logged that this copy acts all the same.
     acts_blind: bool,
     /// Work this copy is on, with its chat and when it began.
@@ -876,12 +946,17 @@ pub struct Copies {
     here: Box<dyn Fn() -> Here + Send + Sync>,
     log: Arc<dyn TelemetrySink>,
     state: Mutex<State>,
-    /// Held while git runs, so two never do at once.
+    /// Held while git works in the notes' own repository, and never while it is on its way to the
+    /// remote or back.
     git: Mutex<()>,
+    /// How many reads and notes are on the way.
+    under_way: AtomicUsize,
     /// Takes the remote's place for the notes, in tests only.
     handed: Option<HandedNotes>,
     /// How long one git command may take. Its own, so a test can hold one for longer.
     git_limit: Duration,
+    /// How long a beat's note or read may be on the way: [`REMOTE_LIMIT`], but in tests.
+    remote_limit: Duration,
     /// How many chat turns wait for `git`. A beat lets them go first: someone waits for them.
     chats_waiting: AtomicUsize,
     /// A chat has something to tell that no note has yet.
@@ -1133,8 +1208,10 @@ impl Copies {
             log,
             state: Mutex::new(state),
             git: Mutex::new(()),
+            under_way: AtomicUsize::new(0),
             handed: None,
             git_limit: GIT_LIMIT,
+            remote_limit: REMOTE_LIMIT,
             chats_waiting: AtomicUsize::new(0),
             chat_news: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -1175,11 +1252,7 @@ impl Copies {
         stdin: Option<&str>,
         stop: &AtomicBool,
     ) -> Result<String, String> {
-        let mut c = git_in(repo);
-        // The bundle's own settings say how to reach and sign in to its remote.
-        let config = self.place.bundle.join(".git/config");
-        c.arg("-c")
-            .arg(format!("include.path={}", config.display()));
+        let mut c = self.git_in_bundles_terms(repo);
         if args.contains(&"commit-tree") {
             let bundle = &self.place.bundle;
             let in_bundle = |args: &[&str]| {
@@ -1192,9 +1265,19 @@ impl Copies {
             let email = address(in_bundle, &agent, &taken);
             c.args(["-c", "user.name=ouro", "-c", &format!("user.email={email}")]);
         }
-        c.args(["-c", "core.bare=true", "--git-dir=."]);
         c.args(args);
-        run_until(c, stdin, limit, stop).map(|s| s.trim().to_string())
+        run_with_all_it_starts(c, stdin, limit, stop, &|_| {}).map(|s| s.trim().to_string())
+    }
+
+    /// Git in `repo`, a bare one. The bundle's own settings say how to reach and sign in to its
+    /// remote.
+    fn git_in_bundles_terms(&self, repo: &Path) -> std::process::Command {
+        let mut c = git_in(repo);
+        let config = self.place.bundle.join(".git/config");
+        c.arg("-c")
+            .arg(format!("include.path={}", config.display()));
+        c.args(["-c", "core.bare=true", "--git-dir=."]);
+        c
     }
 
     /// Makes the notes' repository.
@@ -1230,10 +1313,12 @@ impl Copies {
                 let unread = unread.any(|(_, at)| now.saturating_sub(*at) < GONE);
                 (!gave || unread) && now.saturating_sub(asked) >= VAULT_AGAIN
             });
+            let ask = ask && !state.asks_vault;
             if ask && state.noted_ms == 0 {
                 // Until it knows what the others are on, it starts nothing.
                 state.settle_until = now + VAULT_LIMIT.as_millis() as u64 + SETTLE;
             }
+            state.asks_vault |= ask;
             ask
         };
         if ask {
@@ -1243,6 +1328,7 @@ impl Copies {
             let now = self.clock.now_ms();
             let mut state = lock(&self.state);
             state.vault = Some((now, gave));
+            state.asks_vault = false;
             if state.noted_ms == 0 {
                 state.settle_until = now + SETTLE;
             }
@@ -1303,30 +1389,7 @@ impl Copies {
     /// This copy's note as things stand. The caller holds the repository.
     fn note(&self, now: u64, stopped: bool) -> Result<Note, String> {
         // It replaces the last one, so it says what that one did. Without a remote there is none.
-        let (recalled, read_ms) = {
-            let state = lock(&self.state);
-            (state.recalled, state.read_ms)
-        };
-        if !recalled && !self.place.remote.is_empty() {
-            // It may be written before the first beat has read the last one, as when a machine is
-            // declared lost while the vault is asked for the key.
-            if read_ms == 0 {
-                key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
-                if self.handed.is_none() {
-                    let refs = format!("+{REFS}*:{REFS}*");
-                    self.git(
-                        &[
-                            "fetch",
-                            "-q",
-                            "--no-tags",
-                            "--no-filter",
-                            &self.place.remote,
-                            &refs,
-                        ],
-                        None,
-                    )?;
-                }
-            }
+        if !lock(&self.state).recalled && !self.place.remote.is_empty() {
             self.recall_working(true);
             if !lock(&self.state).recalled {
                 return Err("the notes can't be listed".into());
@@ -1595,113 +1658,113 @@ impl Copies {
         })
     }
 
-    /// Publishes this copy's note.
+    /// Publishes this copy's note, for a caller that waits for it.
     fn publish(&self, stopped: bool) -> Result<(), String> {
-        // The last note of a daemon that stops waits for nobody.
-        let _git = if stopped {
-            lock(&self.git)
-        } else {
-            self.git_after_chats()
+        // Stopping takes no longer than one command may, or two when a tool's note is on its way: it
+        // used to wait for that first, and now goes again if that got there just before it.
+        let all = match stopped {
+            true if self.under_way.load(Ordering::SeqCst) == 0 => 1,
+            true => 2,
+            false => WAITED_FOR,
         };
-        let now = self.clock.now_ms();
-        let claims = lock(&self.state).claims_at(Stage::Untold);
-        let note = self.note(now, stopped)?;
-        self.push(note, now, claims)
+        let all = self.git_limit * all;
+        self.publish_within(self.git_limit, all, stopped)
+            .map(|_| ())
     }
 
-    /// Puts `note`, written at `now`, on the remote, and marks the `claims` it has as told. The
-    /// caller holds the repository.
-    fn push(&self, note: Note, now: u64, claims: Vec<(String, u64)>) -> Result<(), String> {
+    /// Publishes this copy's note, unless a trip to the remote takes longer than `each` or they
+    /// take longer than `all`. Whether it told the others something that now waits for a read.
+    fn publish_within(&self, each: Duration, all: Duration, stopped: bool) -> Result<bool, String> {
+        let time = remote::Time::new(each, all);
+        let unread = {
+            let state = lock(&self.state);
+            !state.recalled && state.read_ms == 0
+        };
+        if unread && !self.place.remote.is_empty() {
+            // It replaces this machine's last note, and may be written before the first beat has
+            // read that, as when a machine is declared lost while the vault is asked for the key.
+            key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
+            self.look_at_remote(time, stopped)?;
+        }
+        let note = {
+            let _git = self.git_for_note(stopped);
+            let now = self.clock.now_ms();
+            let claims = lock(&self.state).claims_at(Stage::Untold);
+            let note = self.note(now, stopped)?;
+            self.make_ready(note, now, claims)?
+        };
+        let time = match stopped {
+            true => time,
+            false => remote::Time::new(each, all),
+        };
+        let told = self.send(note, time);
+        if !stopped {
+            self.tidy_when_due();
+        }
+        told
+    }
+
+    /// Makes `note`, written at `now` with these `claims`, ready to go out. The caller holds the
+    /// repository.
+    fn make_ready(
+        &self,
+        note: Note,
+        now: u64,
+        claims: Vec<(String, u64)>,
+    ) -> Result<remote::Outgoing<'_>, String> {
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
+        let words = self.keep_words(now, &key);
         let note = Note {
             // Without the daemon there is nobody to tell of the chats and cards again.
-            conversation: self.keep_words(now, &key).or(note.conversation),
+            conversation: words
+                .as_ref()
+                .map(|kept| kept.id.clone())
+                .or(note.conversation),
             ..note
         };
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
-        let (senses, teams) = (note.senses, note.teams);
-        let worked = note.worked.unwrap_or_default();
         // The remote can show the note before push returns, even if the reply is lost.
-        for (sense, ms) in note.without {
-            if ms >= SILENT {
+        for (sense, ms) in &note.without {
+            if *ms >= SILENT {
                 let mut state = lock(&self.state);
-                state.told_ms.remove(&sense);
+                state.told_ms.remove(sense);
                 let until = now.saturating_add(FRESH_ABSENCE);
-                state.absences.insert(sense, Absence::Pending(until));
+                let absence = Absence::Pending(until);
+                state.absences.insert(sense.clone(), absence);
             }
         }
-        if let Some(handed) = &self.handed {
+        let commit = if let Some(handed) = &self.handed {
             lock(handed).insert(self.place.machine.clone(), (now / 1_000, text));
+            String::new()
         } else {
             let tree = self.git(&["mktree"], Some(""))?;
-            let commit = self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?;
-            let to = format!("+{commit}:{REFS}{}", self.place.machine);
-            let words = self.words_ref();
-            let words = format!("+{words}:{words}");
-            let mut push = vec!["push", "-q", &self.place.remote, &to];
-            if note.conversation.as_ref().is_some_and(|id| !id.is_empty()) {
-                push.push(&words);
-            }
-            self.git(&push, None)?;
-        }
-        let tidy = {
-            let mut state = lock(&self.state);
-            state.noted_ms = now;
-            state.move_claims(claims, Stage::Told);
-            state.told_teams = teams;
-            state.told_worked = worked.into_keys().collect();
-            let told = self.clock.now_ms();
-            state.told_ms.retain(|sense, _| senses.contains(sense));
-            for sense in senses {
-                state.told_ms.entry(sense).or_insert(told);
-            }
-            state.notes += 1;
-            state.notes % TIDY_EVERY == TIDY_FIRST
+            self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?
         };
-        if tidy && self.handed.is_none() {
-            self.tidy();
-        }
-        Ok(())
-    }
-
-    /// Drops the notes that newer ones replaced. The caller holds the repository.
-    fn tidy(&self) {
-        // Git never drops what a pack with this mark holds. Reads made while the bundle is a
-        // partial clone used to leave the mark.
-        let packs = std::fs::read_dir(self.place.repo().join("objects/pack"));
-        for file in packs.into_iter().flatten().flatten() {
-            if file.path().extension().is_some_and(|e| e == "promisor") {
-                let _ = std::fs::remove_file(file.path());
-            }
-        }
-        let _ = self.git(&["gc", "-q", "--prune=now"], None);
-    }
-
-    /// Brings the notes on the remote here. Those handed over are here already.
-    fn fetch_notes(&self, limit: Duration) -> Result<(), String> {
-        if self.handed.is_some() {
-            return Ok(());
-        }
-        let refs = format!("+{REFS}*:{REFS}*");
-        let words = format!("+{WORDS}*:{WORDS}*");
-        self.git_for(
-            limit,
-            &self.place.repo(),
-            &[
-                "fetch",
-                "-q",
-                "--prune",
-                "--no-tags",
-                // Else a bundle that is a partial clone has git keep every note for good.
-                "--no-filter",
-                &self.place.remote,
-                &refs,
-                &words,
-            ],
-            None,
-            &self.stop,
-        )
-        .map(|_| ())
+        let number = {
+            let mut state = lock(&self.state);
+            state.notes_written += 1;
+            let number = state.notes_written;
+            state.written.insert(number, commit.clone());
+            state.written.retain(|n, _| n + WRITTEN > number);
+            let every = match state.tidied_partly {
+                true => TIDY_AGAIN,
+                false => TIDY_EVERY,
+            };
+            state.tidy_due |= number % every == TIDY_FIRST;
+            number
+        };
+        Ok(remote::Outgoing {
+            number,
+            now,
+            commit,
+            stopped: note.stopped,
+            words: words.and_then(|kept| kept.commit),
+            claims,
+            senses: note.senses,
+            teams: note.teams,
+            worked: note.worked.unwrap_or_default().into_keys().collect(),
+            _under_way: self.under_way(),
+        })
     }
 
     /// Every copy's note as last heard, as [`read_notes`] gives them.
@@ -1718,26 +1781,52 @@ impl Copies {
     }
 
     /// Reads the other copies' notes, and takes in the runs they tell of.
-    fn read(&self, connected: &[String]) -> Result<(), String> {
-        self.read_under(self.git_after_chats(), connected, self.git_limit)
+    fn read(&self, connected: &[String], limit: Duration) -> Result<(), String> {
+        let read = {
+            // Only for a moment, so no chat needs to go first.
+            let _git = lock(&self.git);
+            self.begin_read()
+        };
+        // Until it is back, one this slow is no better than one that failed.
+        let time = remote::Time::new(limit, limit);
+        let fetched = self.fetch_notes(&read, time, &|ran| {
+            if ran >= self.git_limit && !read.slow.replace(true) {
+                let now = self.clock.now_ms();
+                lock(&self.state).lose_remote(&read, connected, now);
+            }
+        });
+        if self.stop.load(Ordering::SeqCst) {
+            return Err("git: stopped".into());
+        }
+        let took_in = self.take_in(
+            self.git_after_chats(),
+            &read,
+            fetched,
+            Reader::Beat(connected),
+        );
+        drop(read);
+        self.tidy_when_due();
+        took_in
     }
 
-    fn read_under(
+    /// Takes in what `read` brought, or what was here already if it failed.
+    fn take_in(
         &self,
         _git: MutexGuard<'_, ()>,
-        connected: &[String],
-        limit: Duration,
+        read: &remote::Reading,
+        fetched: Result<(), String>,
+        reader: Reader,
     ) -> Result<(), String> {
-        let from = self.clock.now_ms();
-        let told = lock(&self.state).claims_at(Stage::Told);
-        let fetched = self.fetch_notes(limit);
+        let from = read.from;
+        let kept = self.keep_what_came(read, fetched.is_ok());
+        let fetched = fetched.and(kept);
         // Offline, what was last read still says who is around.
-        let read = self.heard();
-        let fetched = fetched.and_then(|()| match read {
+        let heard = self.heard();
+        let fetched = fetched.and_then(|()| match heard {
             Some(_) => Ok(()),
             None => Err("the notes can't be listed".to_string()),
         });
-        let (mut notes, mut unread) = read.unwrap_or_default();
+        let (mut notes, mut unread) = heard.unwrap_or_default();
         let losses = self.learn_losses(&notes).map_err(|error| {
             self.log.emit(
                 TelemetryEvent::new(
@@ -1835,53 +1924,59 @@ impl Copies {
         if known_here && !others && state.noted_ms == 0 {
             state.settle_until = 0;
         }
-        if fetched.is_ok() {
+        // A later read, back before this one, has told more of the remote than this one can.
+        let latest = read.number() > state.heard_read;
+        if latest && fetched.is_ok() {
             // Back from sleep or an outage: the others may be back only now too.
             if others && from.saturating_sub(state.read_ms) >= SILENT {
                 state.settle_until = now + SETTLE;
             }
+            state.heard_read = read.number();
             state.read_ms = from;
-            state.move_claims(told, Stage::Heard);
+            state.move_claims(read.told.clone(), Stage::Heard);
             state.blind_since = None;
             state.acts_blind = false;
-        } else if !self.stop.load(Ordering::SeqCst) {
-            // A read cut off because this copy stops says nothing of the remote.
-            // A chat's shorter read may only have run out of time. The next beat's says.
-            if limit >= GIT_LIMIT {
-                state.blind_since = state.blind_since.or(Some(now));
+            if !read.slow.get() {
+                state.slow_since = None;
             }
+        }
+        let connected = match reader {
+            Reader::Beat(connected) => connected,
+            // A chat's shorter read may only have run out of time. The next beat's says.
+            Reader::Chat => &[],
+        };
+        // A read cut off because this copy stops says nothing of the remote.
+        if fetched.is_err()
+            && !self.stop.load(Ordering::SeqCst)
+            && matches!(reader, Reader::Beat(_))
+        {
+            state.lose_remote(read, connected, now);
         }
         // Only a read started with the sense back can release it. Time asleep alone
         // isn't an outage, and a failed push mustn't strand a returning listener.
-        for sense in connected {
+        for sense in connected.iter().filter(|_| latest && fetched.is_ok()) {
             let Some(absence) = state.absences.get(sense) else {
                 continue;
             };
-            if fetched.is_ok() {
-                let alone = state.told_ms.contains_key(sense)
-                    && state.unread.is_empty()
-                    && (state.alone(now) || state.alone_hears(sense, now));
-                let silent = matches!(absence, Absence::Checked { at, .. } if from.saturating_sub(*at) >= SILENT);
-                if alone || silent {
-                    state.absences.remove(sense);
-                } else if matches!(absence, Absence::Pending(until) if from >= *until) {
-                    // A text can arrive before this read but be judged only afterwards.
-                    let queued = state
-                        .peers
-                        .values()
-                        .filter(|p| p.alive(now) && p.note.senses.contains(sense))
-                        .flat_map(|p| &p.note.turns)
-                        .filter(|t| t.state == "queued")
-                        .map(|t| answers(&t.key).to_owned())
-                        .collect();
-                    state
-                        .absences
-                        .insert(sense.clone(), Absence::Checked { at: now, queued });
-                }
-            } else if !self.stop.load(Ordering::SeqCst)
-                && now.saturating_sub(state.read_ms) >= SILENT
-            {
+            let alone = state.told_ms.contains_key(sense)
+                && state.unread.is_empty()
+                && (state.alone(now) || state.alone_hears(sense, now));
+            let silent = matches!(absence, Absence::Checked { at, .. } if from.saturating_sub(*at) >= SILENT);
+            if alone || silent {
                 state.absences.remove(sense);
+            } else if matches!(absence, Absence::Pending(until) if from >= *until) {
+                // A text can arrive before this read but be judged only afterwards.
+                let queued = state
+                    .peers
+                    .values()
+                    .filter(|p| p.alive(now) && p.note.senses.contains(sense))
+                    .flat_map(|p| &p.note.turns)
+                    .filter(|t| t.state == "queued")
+                    .map(|t| answers(&t.key).to_owned())
+                    .collect();
+                state
+                    .absences
+                    .insert(sense.clone(), Absence::Checked { at: now, queued });
             }
         }
         let blind = state.misses_word(now) && !state.unsure(now) && !state.acts_blind;
@@ -2523,19 +2618,26 @@ impl Copies {
 
     /// Publishes and reads until stopped, then says goodbye.
     fn run(&self) {
-        while !self.stop.load(Ordering::SeqCst) {
-            self.beat();
-            let wait = if self.alone() { LONE_LOOK } else { BEAT };
-            let guard = lock(&self.kicked.0);
-            let (mut kicked, _) = self
-                .kicked
-                .1
-                .wait_timeout_while(guard, Duration::from_millis(wait), |kicked| {
-                    !*kicked && !self.stop.load(Ordering::SeqCst)
-                })
-                .unwrap_or_else(PoisonError::into_inner);
-            *kicked = false;
-        }
+        // The last round that is over.
+        let over = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let mut round = 0;
+            while !self.stop.load(Ordering::SeqCst) {
+                round += 1;
+                let (began, over) = (Instant::now(), &over);
+                let beat = move || {
+                    self.beat();
+                    over.fetch_max(round, Ordering::SeqCst);
+                    let _kicked = lock(&self.kicked.0);
+                    self.kicked.1.notify_all();
+                };
+                let name = std::thread::Builder::new().name("ouro-beat".into());
+                if name.spawn_scoped(s, beat).is_err() {
+                    beat();
+                }
+                self.wait_for_next(began, || over.load(Ordering::SeqCst) == round);
+            }
+        });
         let reached = {
             let state = lock(&self.state);
             state.noted_ms != 0 && state.blind_since.is_none()
@@ -2546,12 +2648,44 @@ impl Copies {
         }
     }
 
+    /// Waits until the round after the one that began at `began` is to begin. It doesn't wait for a
+    /// slow one to be over, or one that hangs would leave this copy unheard for as long. However many
+    /// messages come, slow rounds begin no closer together than slow git was ended.
+    fn wait_for_next(&self, began: Instant, is_over: impl Fn() -> bool) {
+        loop {
+            let every = Duration::from_millis(if self.alone() { LONE_LOOK } else { BEAT });
+            let mut kicked = lock(&self.kicked.0);
+            if self.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let wait = match *kicked {
+                true if is_over() => Duration::ZERO,
+                true => self.git_limit.min(every),
+                false => every,
+            };
+            let left = wait.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                *kicked = false;
+                return;
+            }
+            drop(self.kicked.1.wait_timeout(kicked, left));
+        }
+    }
+
     /// One round. This copy speaks before it listens, so of two copies that start together at
     /// least one hears the other.
     pub fn beat(&self) {
-        let first = lock(&self.state).noted_ms == 0;
+        let first = {
+            let state = lock(&self.state);
+            let first = state.noted_ms == 0;
+            if first && state.asks_vault {
+                // Another round does, and goes on with the key it gets.
+                return;
+            }
+            first
+        };
         if first {
-            if !self.first_read() {
+            if !self.first_read(self.remote_limit) {
                 return;
             }
             self.recall_working(false);
@@ -2577,26 +2711,61 @@ impl Copies {
         let due = self.clock.now_ms().saturating_sub(noted) >= LONE_NOTE;
         // Also with no other copy up: one that starts once this machine has gone needs it then.
         let chat_news = self.chat_news.swap(false, Ordering::SeqCst) || self.cards_news();
-        if (first || news || due || chat_news || !self.alone())
-            && self.publish(false).is_err()
-            && chat_news
-        {
-            self.chat_news.store(true, Ordering::SeqCst);
-        }
         let alone = self.alone();
-        let _ = self.read(&connected);
+        if first || news || due || chat_news || !alone {
+            if self.speak_and_listen(&connected).is_err() && chat_news {
+                self.chat_news.store(true, Ordering::SeqCst);
+            }
+        } else {
+            let _ = self.read(&connected, self.remote_limit);
+        }
         if alone && !self.alone() {
             // Company, new or back: it must hear what happened before it starts to act.
-            let _ = self.publish(false);
+            let _ = self.publish_within(self.remote_limit, self.remote_limit, false);
         }
+    }
+
+    /// Publishes, then reads. While the note is slow to go out, the read goes on beside it, or the
+    /// others would go unheard; what the note told them then takes another read after it.
+    fn speak_and_listen(&self, connected: &[String]) -> Result<bool, String> {
+        let publish = || self.publish_within(self.remote_limit, self.remote_limit, false);
+        let listen = || {
+            let _ = self.read(connected, self.remote_limit);
+        };
+        std::thread::scope(|s| {
+            let (out, is_out) = std::sync::mpsc::channel();
+            let speak = move || {
+                let said = publish();
+                let _ = out.send(());
+                said
+            };
+            let name = std::thread::Builder::new().name("ouro-note".into());
+            let Ok(speaks) = name.spawn_scoped(s, speak) else {
+                let said = publish();
+                listen();
+                return said;
+            };
+            let slow = is_out.recv_timeout(HEAD_START) == Err(RecvTimeoutError::Timeout);
+            let beside = slow && {
+                let name = std::thread::Builder::new().name("ouro-read".into());
+                name.spawn_scoped(s, listen).is_ok()
+            };
+            let said = speaks
+                .join()
+                .unwrap_or_else(|_| Err("the note's thread ended early".into()));
+            if !beside || said == Ok(true) {
+                listen();
+            }
+            said
+        })
     }
 
     /// Whether this machine was here before shows only until its first note.
     /// Even without a key, read so Doctor can say another copy is there.
-    fn first_read(&self) -> bool {
+    fn first_read(&self, limit: Duration) -> bool {
         let ready = self.open().and_then(|()| self.have_key()).is_ok();
         // Never replace the only surviving note of a rebuilt machine before reading it.
-        self.read(&[]).is_ok() && ready
+        self.read(&[], limit).is_ok() && ready
     }
 
     /// Runs the beats on a thread of their own until the handle is dropped.
@@ -2685,7 +2854,7 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
         }
     };
     if returning {
-        copies.first_read();
+        copies.first_read(copies.git_limit);
     }
     if let Some(host) = host {
         host.set_copies(copies.clone());
@@ -2721,8 +2890,8 @@ pub fn say_stopped_from(
     let log = Arc::new(ouro_core::telemetry::NullSink);
     let copies = Copies::new(place, store, clock, Box::new(Here::default), log);
     // Word goes out also when no other machine is known: the agent may be moving to its first.
-    copies.read(&[])?;
-    let _git = lock(&copies.git);
+    copies.read(&[], copies.git_limit)?;
+    let git = lock(&copies.git);
     let now = copies.clock.now_ms();
     let (notes, unread) =
         read_notes(&copies.place).ok_or("the machines' notes can't be listed here")?;
@@ -2758,7 +2927,9 @@ pub fn say_stopped_from(
     if !gone() {
         return Ok(false);
     }
-    copies.push(note, now, Vec::new())?;
+    let note = copies.make_ready(note, now, Vec::new())?;
+    drop(git);
+    copies.send(note, remote::Time::new(copies.git_limit, copies.git_limit))?;
     Ok(true)
 }
 
@@ -2858,7 +3029,7 @@ impl OtherCopies for Copies {
         // only if this one restarted, or read no notes for that long, since it was handed over.
         let old = handed_ms < self.started_ms || now.saturating_sub(handed_ms) >= SETTLE;
         let stale = now.saturating_sub(state.read_ms) >= SETTLE
-            && (state.blind_since).is_none_or(|since| now.saturating_sub(since) < SETTLE);
+            && (state.slow_since).is_none_or(|since| now.saturating_sub(since) < SETTLE);
         if !old || now >= state.settle_until && !stale {
             return Say::Act;
         }

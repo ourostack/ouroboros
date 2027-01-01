@@ -35,9 +35,12 @@ describe("connect time", () => {
   })
 
   it("holds a vault request to its own time limit while it connects, not to the 5 s Node's agent gives", async () => {
-    const started = Date.now()
-    vi.spyOn(dns, "lookup").mockImplementation((() => undefined) as never)
+    // Node runs due timers in order, so after a stall the request's own limit still comes before this one.
+    let agentsLimitNear = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    vi.spyOn(dns, "lookup").mockImplementation((() => { timer = setTimeout(() => { agentsLimitNear = true }, 4_000) }) as never)
     await expect(nodeVaultRequest("http://vault.example.test/alive", { method: "GET", headers: {} }, 50)).rejects.toMatchObject({ name: "TimeoutError" })
-    expect(Date.now() - started).toBeLessThan(5_000)
+    clearTimeout(timer)
+    expect(agentsLimitNear).toBe(false)
   })
 })

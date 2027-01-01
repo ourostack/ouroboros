@@ -263,7 +263,7 @@ describe("teams stranger gate integration (pipeline-based)", () => {
       { _withSessionTurnLease: withSessionTurnLease } as any,
     )
 
-    await Promise.race([entered.promise, new Promise((_, reject) => setTimeout(() => reject(new Error("lease was not acquired")), 100))])
+    await Promise.race([entered.promise, running])
     expect(mockHandleInboundTurn).not.toHaveBeenCalled()
     expect(mockLoadSession).not.toHaveBeenCalled()
     expect(mockRunAgent).not.toHaveBeenCalled()

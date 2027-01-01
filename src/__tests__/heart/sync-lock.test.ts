@@ -665,9 +665,7 @@ describe("minor fixes", () => {
     await expect(acquireSyncLock(root, 5000, already.signal)).rejects.toMatchObject({ name: "AbortError" })
     const later = new AbortController()
     setTimeout(() => later.abort(), 150)
-    const started = Date.now()
-    await expect(acquireSyncLock(root, 5000, later.signal)).rejects.toMatchObject({ name: "AbortError" })
-    expect(Date.now() - started).toBeLessThan(2000)
+    await expect(acquireSyncLock(root, Number.POSITIVE_INFINITY, later.signal)).rejects.toMatchObject({ name: "AbortError" })
   })
 
   it("a signal that never aborts does not disturb the wait", async () => {

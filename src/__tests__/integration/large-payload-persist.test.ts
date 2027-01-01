@@ -18,11 +18,11 @@ function mb(bytes: number): string {
 }
 
 describe("large payload postTurnPersist integration", () => {
-  it("postTurnPersist caps a 300 MB tool result", { timeout: 30_000 }, () => {
+  it("postTurnPersist caps a 300 MB tool result", () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), "ouro-large-payload-"))
     const sessPath = join(tmpRoot, "session.json")
     const artifactPath = join(tmpRoot, "large-payload-rss.txt")
-    const start = performance.now()
+    const start = process.cpuUsage()
     const rssBeforeBuild = process.memoryUsage().rss
 
     try {
@@ -47,7 +47,8 @@ describe("large payload postTurnPersist integration", () => {
       } satisfies PostTurnPrepared
 
       const events = postTurnPersist(sessPath, prepared)
-      const elapsedMs = performance.now() - start
+      const used = process.cpuUsage(start)
+      const processorMs = (used.user + used.system) / 1_000
       const rssAfterPersist = process.memoryUsage().rss
       const persistRssDelta = rssAfterPersist - rssAfterBuild
       const totalRssDelta = rssAfterPersist - rssBeforeBuild
@@ -62,7 +63,7 @@ describe("large payload postTurnPersist integration", () => {
           "Unit 1d large-payload RSS smoke",
           `payloadChars=${LARGE_PAYLOAD_CHARS}`,
           `eventContentMaxChars=${EVENT_CONTENT_MAX_CHARS}`,
-          `elapsedMs=${elapsedMs.toFixed(1)}`,
+          `processorMs=${processorMs.toFixed(1)}`,
           `rssBeforeBuildBytes=${rssBeforeBuild} (${mb(rssBeforeBuild)} MB)`,
           `rssAfterBuildBytes=${rssAfterBuild} (${mb(rssAfterBuild)} MB)`,
           `rssAfterPersistBytes=${rssAfterPersist} (${mb(rssAfterPersist)} MB)`,
@@ -81,7 +82,7 @@ describe("large payload postTurnPersist integration", () => {
       expect(persistedContent).toContain(TAIL_MARKER)
       expect(persistedContent).toContain(MARKER_PREFIX)
       expect((persistedContent as string).length).toBeLessThanOrEqual(EVENT_CONTENT_MAX_CHARS)
-      expect(elapsedMs).toBeLessThan(10_000)
+      expect(processorMs).toBeLessThan(10_000)
       expect(persistRssDelta).toBeLessThanOrEqual(PERSIST_RSS_BUDGET_BYTES)
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true })

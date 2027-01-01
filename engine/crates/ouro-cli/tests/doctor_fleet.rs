@@ -584,6 +584,17 @@ fn github_that_cannot_be_asked_is_never_told_as_mail_being_down() {
     assert_eq!((new_red, cleared), (json!(0), json!(0)));
     ran("success");
     let (_, new_red, cleared) = look();
+    assert_eq!((new_red, cleared), (json!(0), json!(0)));
+    // Green for three hours.
+    let path = root.join("state/doctor-said.json");
+    let mut said: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for told in said.as_object_mut().unwrap().values_mut() {
+        if let Some(green) = told["green_ms"].as_u64() {
+            told["green_ms"] = json!(green - 3 * 3_600_000);
+        }
+    }
+    write(&path, &said.to_string());
+    let (_, new_red, cleared) = look();
     assert_eq!((new_red, cleared), (json!(0), json!(1)));
     drop(server);
 }

@@ -1,7 +1,10 @@
 //! Silence is a reason to ask, never to end work. Only the Family tool makes a
 //! declaration. The copies carry it in their encrypted notes, even after a return.
 
-use super::{Copies, Note, Place, SILENT, is_home, lock, monitors, read_notes};
+use super::{
+    Copies, GIT_LIMIT, Note, Place, SILENT, git_in, is_home, key, lock, monitors, read_notes,
+    run_until, unseal,
+};
 use crate::Daemon;
 use ouro_arc::{ArcStore, MachineWork, TASK_PAUSED, UNKNOWN_MACHINE};
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -9,6 +12,7 @@ use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
 
 pub const WAITING: &str = "waiting_for_machine";
 /// Whether work waits for another machine couldn't be found out.
@@ -349,5 +353,60 @@ impl Copies {
             );
         }
         Ok(known)
+    }
+}
+
+impl Place {
+    /// The last note this copy's daemon wrote since `since_ms`: when, whether it is out (`sent`)
+    /// and what it says about Teams. `null` when it wrote none this build can read, or said there
+    /// that it stops.
+    ///
+    /// A note is a commit before it is pushed, so one that isn't out is here with no ref to it,
+    /// among those of the other copies that newer ones replaced.
+    pub fn own_note(&self, since_ms: u64) -> Value {
+        self.find_own_note(since_ms).unwrap_or(Value::Null)
+    }
+
+    fn find_own_note(&self, since_ms: u64) -> Option<Value> {
+        let git = |args: &[&str], stdin: &str| {
+            let mut c = git_in(&self.repo());
+            c.arg("--git-dir=.").args(args);
+            run_until(c, Some(stdin), GIT_LIMIT, &AtomicBool::new(false)).ok()
+        };
+        let show = |format: &str, commits: &[&str]| {
+            // Without one named, git would show `HEAD`.
+            if commits.is_empty() {
+                return Some(String::new());
+            }
+            let format = format!("--format={format}");
+            let args = ["log", "--no-walk=unsorted", "--stdin", &format];
+            git(&args, &(commits.join("\n") + "\n"))
+        };
+        let all = [
+            "cat-file",
+            "--batch-all-objects",
+            "--unordered",
+            "--batch-check=%(objecttype) %(objectname)",
+        ];
+        let all = git(&all, "")?;
+        let commits: Vec<&str> = (all.lines())
+            .filter_map(|line| line.strip_prefix("commit "))
+            .collect();
+        let dated = show("%ct %H", &commits)?;
+        let recent: Vec<&str> = (dated.lines())
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(at, _)| at.parse().is_ok_and(|at: u64| at >= since_ms / 1_000))
+            .map(|(_, commit)| commit)
+            .collect();
+        let key = key(&self.bundle)?;
+        let texts = show("%s", &recent)?;
+        let own = (texts.lines())
+            .filter_map(|text| unseal::<Note>(text, &key))
+            .filter(|note| note.machine == self.machine && note.at_ms >= since_ms)
+            .max_by_key(|note| (note.at_ms, note.stopped))
+            .filter(|note| !note.stopped)?;
+        let (out, _) = read_notes(self)?;
+        let sent = (out.iter()).any(|n| n.machine == self.machine && n.at_ms == own.at_ms);
+        Some(json!({"at_ms": own.at_ms, "sent": sent, "teams": own.teams}))
     }
 }

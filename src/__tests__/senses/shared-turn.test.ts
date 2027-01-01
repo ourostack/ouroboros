@@ -648,7 +648,7 @@ describe("runSenseTurn", () => {
       userMessage: "hello",
       deliverySink: { onDelivery: () => { order.push("outward:delivered") } },
     })
-    await Promise.race([entered.promise, new Promise((_, reject) => setTimeout(() => reject(new Error("lease was not acquired")), 100))])
+    await Promise.race([entered.promise, running])
     expect(mockLoadSession).not.toHaveBeenCalled()
     expect(mockHandleInboundTurn).not.toHaveBeenCalled()
     release.resolve()

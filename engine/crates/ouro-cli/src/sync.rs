@@ -102,6 +102,19 @@ fn may_pass(why: &str) -> bool {
         || why.contains(" changed on the remote while being changed here. ")
 }
 
+/// What a step says that a stopping daemon didn't let begin.
+const STOPPED: &str = "the daemon stopped before this was done";
+
+/// Whether a step was ended before it was done, by its own limit or by a daemon that stops, or the
+/// remote took too long to answer. It says nothing of what the step would have come to.
+fn cut_off(why: &str) -> bool {
+    why == STOPPED
+        || why == "git: stopped"
+        || why.starts_with("git: no answer in ")
+        || why.contains("Connection timed out")
+        || why.contains("Operation timed out")
+}
+
 /// Starts the marker of an index that lacks what commits after the one it names changed.
 const BEHIND: &str = "behind ";
 
@@ -331,7 +344,7 @@ impl Repo<'_> {
 
     fn command(&self, env: &[(&str, &str)], args: &[&str]) -> Result<Command, String> {
         if self.stopped.load(Ordering::SeqCst) {
-            return Err("the daemon stopped before this was done".into());
+            return Err(STOPPED.into());
         }
         let mut c: Command = git_in(self.root);
         // The owner's own settings must not sign, stash or watch here.
@@ -2004,6 +2017,7 @@ fn cycle(
     stopped: &AtomicBool,
     unfinished: &RefCell<Unfinished>,
     now: Option<&SyncNow>,
+    push_failed: &Cell<bool>,
     mut again: u8,
 ) -> Result<Value, String> {
     let (remote, branch) = (to.remote.as_str(), to.branch.as_str());
@@ -2099,8 +2113,9 @@ fn cycle(
                 .long(&["ls-remote", remote, &head])
                 .is_ok_and(|now| !now.starts_with(&fetched));
             if moved && again > 0 {
-                return cycle(root, to, stopped, unfinished, now, again - 1);
+                return cycle(root, to, stopped, unfinished, now, push_failed, again - 1);
             }
+            push_failed.set(!cut_off(&why));
             return Err(why);
         }
         pushed = json!({"commit": commit, "commits": commits, "bytes": bytes, "at_ms": SystemClock.now_ms()});
@@ -2145,7 +2160,16 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
             crate::printing::say_err!("bundle sync: could not record that it is running: {e}");
         })
         .ok();
-    let done = cycle(root, to, stopped, &unfinished, going.as_ref(), 3);
+    let push_failed = Cell::new(false);
+    let done = cycle(
+        root,
+        to,
+        stopped,
+        &unfinished,
+        going.as_ref(),
+        &push_failed,
+        3,
+    );
     if stopped.load(Ordering::SeqCst) {
         // Cut short, not failed: the next daemon says how it stands.
         return false;
@@ -2167,6 +2191,8 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     // Also after a failure: a deletion waits from when it was first seen.
     now["unfinished"] = json!(unfinished.into_inner());
     now["at_ms"] = json!(SystemClock.now_ms());
+    // For the updater: whether this try pushed and failed, other than by being cut off.
+    now["push_failed"] = json!(push_failed.get());
     let pending = record_path(root).with_extension("json.new");
     if let Err(e) = fs::write(&pending, format!("{now:#}\n"))
         .and_then(|()| fs::rename(&pending, record_path(root)))
@@ -3122,6 +3148,7 @@ exec cat
                 &AtomicBool::new(false),
                 &RefCell::default(),
                 None,
+                &Cell::default(),
                 0
             )
             .is_err()
@@ -4242,6 +4269,40 @@ esac"#
         assert!(!may_pass(
             "git: Permission denied (publickey)\nfatal: Could not read from remote repository."
         ));
+    }
+
+    #[test]
+    fn a_step_that_ran_out_of_time_is_told_from_one_that_was_refused() {
+        // What git's own runner says, so that a change of its words shows here.
+        let mut c = Command::new("sleep");
+        c.arg("600");
+        let limit = Duration::from_millis(50);
+        let why = ouro_daemon::heart::git::run_until(c, None, limit, &AtomicBool::new(false));
+        assert!(cut_off(&why.unwrap_err().replace("sleep: ", "git: ")));
+        assert!(cut_off(
+            "git: ssh: connect to host example.test port 22: Operation timed out"
+        ));
+
+        assert!(!cut_off("git: remote: refused"));
+    }
+
+    #[test]
+    fn only_a_push_that_was_tried_is_recorded_as_failed() {
+        let w = World::new();
+        let failed = || report(&w.bundle(), SystemClock.now_ms()).unwrap()["push_failed"].clone();
+        assert!(w.sync());
+        assert_eq!(failed(), false);
+
+        w.sh("echo new > twin.ouro/new.md
+              printf '%s\\n' '#!/bin/sh' 'echo refused >&2' 'exit 1' > remote.git/hooks/pre-receive
+              chmod +x remote.git/hooks/pre-receive");
+        assert!(!w.sync());
+        assert_eq!(failed(), true);
+
+        // Out of reach before there was anything to push to.
+        w.sh("mv remote.git away.git");
+        assert!(!w.sync());
+        assert_eq!(failed(), false);
     }
 
     #[test]

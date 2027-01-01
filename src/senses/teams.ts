@@ -887,10 +887,10 @@ export function parseTeamsQuotedReply(
     if (attachment.contentType !== "text/html" || typeof attachment.content !== "string") continue
     const quote = /<blockquote[^>]*itemtype="http:\/\/schema\.skype\.com\/Reply"[^>]*>([\s\S]*?)<\/blockquote>/iu.exec(attachment.content)
     if (!quote) continue
-    const preview = /<p[^<>]*itemprop="preview"[^>]*>([\s\S]*?)<\/p>/iu.exec(quote[1])
+    const preview = /<p[^<>]*itemprop="preview"[^<>]*>([\s\S]*?)<\/p>/iu.exec(quote[1])
     const text = htmlBodyText(preview ? preview[1] : quote[1]).replace(/\s+/g, " ").slice(0, 1200)
     if (!text) continue
-    const mri = /itemprop="mri"[^>]*itemid="([^"]+)"/iu.exec(quote[1])?.[1]
+    const mri = /itemprop="mri"[^<>]*itemid="([^"]+)"/iu.exec(quote[1])?.[1]
     const bare = (id: string | undefined) => id?.replace(/^\d+:/u, "")
     const author: ReplyingToAuthor | undefined = !mri ? undefined
       : bare(mri) === bare(ids.botId) ? "agent"
