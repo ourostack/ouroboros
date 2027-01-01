@@ -1336,6 +1336,9 @@ pub(crate) struct Watched {
     pub steps: Vec<String>,
     /// It can wake more than once.
     pub standing: bool,
+    /// The handed-off job that it only wakes. Missing from a build that doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
     /// Kept there but doing no work now, so it covers nothing on the board. It is still told of,
     /// because a machine declared lost must name every watch it had.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1422,9 +1425,12 @@ pub(crate) fn watched(
     let kept = tasks.iter().filter(|t| kept.contains(&t.id));
     let redactor = SecretRedactor::new();
     let desks = CardDesks::read(root);
+    let woken = super::hand_off::woken(arc, tasks).unwrap_or_default();
     kept.filter_map(|t| {
         let monitor = of(arc, &t.id)?;
-        let live = live_on_board(t, Some(&monitor), paused);
+        let job = woken.get(&t.id);
+        let live =
+            live_on_board(t, Some(&monitor), paused) && !job.is_some_and(|job| job.cancelled);
         Some(Watched {
             id: t.id.clone(),
             what: ouro_mind::now::gist(&t.prompt),
@@ -1438,6 +1444,7 @@ pub(crate) fn watched(
                 .collect(),
             held: !live,
             standing: monitor.max_wakes > 1,
+            job: job.map(|job| job.job.clone()),
             paused: t.status == TASK_PAUSED,
             created_at_ms: t.created_at_ms,
             expires_at_ms: deadline(&monitor),

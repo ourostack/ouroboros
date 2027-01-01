@@ -391,8 +391,19 @@ pub(crate) fn woke(
 
 /// The job that waits for a task, or that was cancelled while it did.
 pub(crate) struct Waiting {
-    job: String,
-    cancelled: bool,
+    pub(crate) job: String,
+    pub(crate) cancelled: bool,
+}
+
+/// How job `id` is named to `session`, by its id only if that session may see the job.
+pub(crate) fn named(id: &str, session: &str, seen: bool) -> String {
+    if job_in(session) == Some(id) {
+        format!("this handed-off job (`{id}`)")
+    } else if seen {
+        format!("handed-off job `{id}`")
+    } else {
+        "the handed-off job that set it".into()
+    }
 }
 
 /// The job that each of `tasks` is for and nothing else, by the task's id, as [`woke`] decides it.
@@ -444,13 +455,7 @@ pub(crate) fn wakes_only(arc: &ArcStore, waiting: &Waiting, ctx: &ToolContext) -
             .is_none_or(|chat| task.created_by_session == Some(chat));
         Some(here && is_shown(&task, ctx.trust))
     };
-    let who = if job_in(&ctx.session_id) == Some(job) {
-        format!("this handed-off job (`{job}`)")
-    } else if seen() == Some(true) {
-        format!("handed-off job `{job}`")
-    } else {
-        "the handed-off job that set it".into()
-    };
+    let who = named(job, &ctx.session_id, seen() == Some(true));
     if waiting.cancelled {
         return format!("nobody: {who} was cancelled, so this starts nothing");
     }

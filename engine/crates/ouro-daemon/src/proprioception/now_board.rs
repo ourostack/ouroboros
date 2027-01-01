@@ -12,6 +12,7 @@
 
 use crate::hands::outbound_record::note_read;
 use crate::heart::copies::{Copies, same_chat};
+use crate::heart::hand_off;
 use crate::heart::monitors;
 use crate::heart::obligations::{
     ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, rows::Cards, title, unkept, waits::Answers,
@@ -28,7 +29,7 @@ use ouro_arc::{
 };
 use ouro_core::{Message, Role, Trust};
 use ouro_mind::now::{
-    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Work, Working,
+    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Wake, Work, Working,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
@@ -189,7 +190,7 @@ impl View<'_> {
                 Err(_) => board.family_requests_unknown = true,
             }
             board.problems = self.problems();
-            board.unheard = crate::heart::hand_off::unheard(arc)
+            board.unheard = hand_off::unheard(arc)
                 .into_iter()
                 .map(|job| ouro_mind::now::Unheard {
                     chat: labels.session(&job.asker),
@@ -200,9 +201,9 @@ impl View<'_> {
                     stopped: job.stopped,
                     refused: job.refused,
                     told: match job.plain {
-                        crate::heart::hand_off::Plain::Owed => Some(false),
-                        crate::heart::hand_off::Plain::Sent => Some(true),
-                        crate::heart::hand_off::Plain::Unsure => None,
+                        hand_off::Plain::Owed => Some(false),
+                        hand_off::Plain::Sent => Some(true),
+                        hand_off::Plain::Unsure => None,
                     },
                 })
                 .collect();
@@ -490,6 +491,10 @@ impl View<'_> {
                 |m: &JobMonitor| !ours(m) || monitors::deadline(m).is_some_and(|at| now_ms >= at);
             monitors::live_on_board(t, watch, paused) && !watch.is_some_and(over)
         });
+        let woken = hand_off::woken(self.arc, &tasks)?;
+        // It starts nothing once its job was cancelled, so it keeps no card going.
+        tasks.retain(|t| t.status == "running" || !woken.get(&t.id).is_some_and(|w| w.cancelled));
+        let job_named = |id: &str| hand_off::named(id, self.session, self.whole);
         if targets.is_empty() && nothing_asked {
             return Ok(());
         }
@@ -533,7 +538,7 @@ impl View<'_> {
         for ((task, _), cards) in live.iter().zip(&named) {
             let watch = watches.get(&task.id);
             let who = match (watch, task.status.as_str()) {
-                _ if crate::heart::hand_off::is_job(&task.id) => "job",
+                _ if hand_off::is_job(&task.id) => "job",
                 (Some(_), "running") => "running watch",
                 (Some(_), _) => "watch",
                 (None, "running") => "running task",
@@ -588,11 +593,19 @@ impl View<'_> {
                         work.running.push(what.clone());
                     } else {
                         let at = task.next_run_ms.map(|at| at.saturating_sub(now_ms));
-                        work.wakes.push((what.clone(), at));
+                        work.wakes.push(Wake {
+                            what: what.clone(),
+                            in_ms: at,
+                            job: woken.get(&task.id).map(|w| job_named(&w.job)),
+                        });
                     }
                 }
                 for (on, w) in there.iter().filter(|(_, w)| w.cards.contains(id)) {
-                    work.wakes.push((place(on, &w.what), None));
+                    work.wakes.push(Wake {
+                        what: place(on, &w.what),
+                        in_ms: None,
+                        job: w.job.as_deref().map(job_named),
+                    });
                 }
                 for s in on {
                     if s.running {

@@ -1299,6 +1299,33 @@ fn a_task_that_only_wakes_its_job_says_so_in_every_list() {
 
 #[cfg(unix)]
 #[test]
+fn the_board_says_a_cards_task_only_wakes_the_job_that_set_it() {
+    let once = json!({"title": "Look", "prompt": "Is site/boat dry?", "in_minutes": 60});
+    let w = world(waiter("schedule_task", once, "nothing says this"));
+    w.arc().set_machine("mini").unwrap();
+    let card = w.root.join("desk/site/boat");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+    let ask = json!({"status": "asked", "words": "dry it", "keptBy": "site/boat",
+        "createdAt": "2026-12-27T17:00:00Z", "origin": {"friendId": "friend-owner"}});
+    let kind = ouro_arc::KIND_OBLIGATIONS;
+    w.arc().put_record(kind, "dry", &ask).unwrap();
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let seen = w.board();
+    let line = format!("- on site/boat (\"Look\" wakes only handed-off job `{id}` in ");
+    assert!(seen.contains(&line), "{seen}");
+
+    w.arc().cancel_scheduled_task(&id).unwrap();
+    let seen = w.board();
+    assert!(
+        !seen.contains("\"Look\"") && seen.contains("site/boat (last update unknown"),
+        "its task starts nothing now: {seen}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn a_task_whose_job_stopped_early_is_not_said_to_wake_it() {
     let once = json!({"title": "Look", "prompt": "Fix boats/dock#7.", "in_minutes": 600});
     let w = world(model(move |_, request| {

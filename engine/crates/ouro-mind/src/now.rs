@@ -284,11 +284,21 @@ pub struct Work {
     pub updated_ago_ms: Option<u64>,
     /// The sessions and tasks running on it now.
     pub running: Vec<String>,
-    /// What will wake the agent for it, and in how long, where that has a time.
-    pub wakes: Vec<(String, Option<u64>)>,
+    /// What is set to go on with it.
+    pub wakes: Vec<Wake>,
     /// The sessions that worked on it and ended with nothing set to wake them, and how long ago
     /// each last started a turn.
     pub ended: Vec<Ended>,
+}
+
+/// A task or watch that wakes the agent, or only the handed-off job that set it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Wake {
+    pub what: String,
+    /// In how long, where that has a time.
+    pub in_ms: Option<u64>,
+    /// The job that it only wakes, as the reader may know it.
+    pub job: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,7 +416,10 @@ impl Left {
             ));
         }
         if self.wakes > 0 {
-            parts.push(format!("{} more things set to wake me", self.wakes));
+            parts.push(format!(
+                "{} more tasks or watches set to wake me or a job",
+                self.wakes
+            ));
         }
         let line = parts.join("; ");
         (!line.is_empty()).then(|| {
@@ -1019,9 +1032,15 @@ impl Work {
             .iter()
             .map(|r| format!("{} is running", gist(r)));
         let first = self.wakes.len().saturating_sub(later);
-        let wakes = self.wakes[..first].iter().map(|(what, when)| {
-            let when = when.map(|ms| format!(" in {}", ago(ms)));
-            format!("\"{}\" wakes me{}", gist(what), when.unwrap_or_default())
+        let wakes = self.wakes[..first].iter().map(|wake| {
+            let when = wake.in_ms.map(|ms| format!(" in {}", ago(ms)));
+            let job = wake.job.as_ref().map(|job| format!("only {}", clean(job)));
+            format!(
+                "\"{}\" wakes {}{}",
+                gist(&wake.what),
+                job.unwrap_or_else(|| "me".into()),
+                when.unwrap_or_default()
+            )
         });
         let ended: Vec<String> = self
             .ended
@@ -1037,7 +1056,7 @@ impl Work {
                 ended.join(", ")
             )
         });
-        let later = (later > 0).then(|| format!("{later} more set to wake me"));
+        let later = (later > 0).then(|| format!("{later} more set to wake me or a job"));
         let parts: Vec<String> = running
             .chain(wakes)
             .chain(later)
@@ -1484,17 +1503,21 @@ mod tests {
         board.work.push(Work {
             id: "trips/boat".into(),
             wakes: (1..=6)
-                .map(|n| (format!("Look {n}"), Some(n * 3_600_000)))
+                .map(|n| Wake {
+                    what: format!("Look {n}"),
+                    in_ms: Some(n * 3_600_000),
+                    job: None,
+                })
                 .collect(),
             ..Work::default()
         });
         let text = board.render().unwrap();
         assert!(
-            text.contains("\"Look 4\" wakes me in 4h; 2 more set to wake me)"),
+            text.contains("\"Look 4\" wakes me in 4h; 2 more set to wake me or a job)"),
             "{text}"
         );
         assert!(
-            text.contains("Not shown in full: 2 more things set to wake me.")
+            text.contains("Not shown in full: 2 more tasks or watches set to wake me or a job.")
                 && !text.contains("Look 5"),
             "{text}"
         );
@@ -1578,8 +1601,15 @@ mod tests {
                 Work {
                     running: vec!["script".into()],
                     wakes: vec![
-                        ("the job exits".into(), None),
-                        ("Ring Sam".into(), Some(7 * 3_600_000)),
+                        Wake {
+                            what: "the job exits".into(),
+                            ..Wake::default()
+                        },
+                        Wake {
+                            what: "Ring Sam".into(),
+                            in_ms: Some(7 * 3_600_000),
+                            job: None,
+                        },
                     ],
                     ended: vec![ended("art", 60_000, false), ended("ink", 120_000, false)],
                     ..work("site/film")

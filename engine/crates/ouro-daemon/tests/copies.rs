@@ -7511,6 +7511,22 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         assert!(seen.contains(line), "{seen}");
     }
 
+    // A handed-off job there set the first to go on by.
+    let task = json!({"id": "handoff-film", "title": "Film", "prompt": "Cut it.",
+        "schedule": "once", "status": "watching", "enabled": true, "one_shot": true});
+    for (kind, body) in [
+        (ouro_arc::KIND_SCHEDULED_TASKS, task),
+        (ouro_arc::KIND_HAND_OFFS, json!({"own": [ids[0]]})),
+    ] {
+        first.store.put_record(kind, "handoff-film", &body).unwrap();
+    }
+    let seen = board();
+    let line = "Read site/film and site/sound-day.\" wakes only handed-off job `handoff-film`)";
+    assert!(seen.contains(line), "{seen}");
+    first.store.cancel_scheduled_task("handoff-film").unwrap();
+    let seen = board();
+    assert!(!seen.contains("The film lane ended."), "{seen}");
+
     // Once they are over, nothing is.
     for id in &ids {
         tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
