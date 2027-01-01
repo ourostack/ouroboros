@@ -432,6 +432,83 @@ def build(number, engine, mac=(), others=None, whole=()):
             "same": False, "passed_at": "5" if mac == "P" else "", "out": others == "FAILURE"}
 
 
+class GiveWay(unittest.TestCase):
+    """Releases 1 and 2 were asked for before the way to release changed, 3 and 4 after. 9 is one that failed."""
+
+    def setUp(self):
+        self.macs = {n: "queued" for n in (1, 2, 3, 4)}
+        self.ways = {1: "old", 2: "old", 3: "new", 4: "new", 9: "old"}
+        self.waiting, self.failed_at, self.failed_job = [1, 2, 3, 4], "05", q.MAC_RELEASE
+        self.ended = []
+
+    def api(self, path):
+        if "/jobs" in path:
+            n = int(re.search(r"runs/(\d+)/", path)[1])
+            if n == 9:
+                return {"jobs": [{"name": self.failed_job, "status": "completed", "conclusion": "failure", "completed_at": self.failed_at}]}
+            return {"jobs": [{"name": q.MAC_RELEASE, "status": self.macs[n], "conclusion": None, "completed_at": None}]}
+        if "/releases?" in path:
+            return [{"tag_name": "v1-9", "published_at": "08"}, {"tag_name": "v2-2.0.1", "published_at": "04"}]
+        return {"workflow_runs": [{"id": n, "head_sha": str(n), "updated_at": "09"} for n in ([9] if "status=failure" in path else self.waiting)]}
+
+    def run_(self, *command):
+        if command[0] == "git":
+            return self.ways[int(command[2])]
+        self.ended.append(int(re.search(r"runs/(\d+)/cancel", command[-1])[1]))
+
+    def ends(self):
+        self.ended = []
+        with mock.patch.multiple(q, api=self.api, fetch=lambda *_: None, run=self.run_), mock.patch.dict(os.environ, GITHUB_REPOSITORY="o/r"), mock.patch("builtins.print"):
+            q.end_releases("4")
+        return self.ended
+
+    def test_releases_that_would_fail_again_leave_their_places_to_one_that_can_build_the_newest(self):
+        self.assertEqual(self.ends(), [1, 2])
+
+    def test_they_stay_while_what_they_build_hasnt_failed(self):
+        self.failed_at = "03"  # before the last release, in a run that ended after it
+        self.assertEqual(self.ends(), [])
+        self.failed_at, self.failed_job = "05", "build (windows)"
+        self.assertEqual(self.ends(), [])
+        self.failed_job = q.MAC_RELEASE
+        for way in "new", "a third":  # then the older one may be all that still works
+            self.ways[9] = way
+            self.assertEqual(self.ends(), [])
+
+    def test_only_those_of_the_way_that_failed_go(self):
+        self.ways[2] = "a third"
+        self.assertEqual(self.ends(), [1])
+
+    def test_they_stay_until_one_that_can_build_the_newest_waits_for_its_mac(self):
+        self.waiting = [1, 2]
+        self.assertEqual(self.ends(), [])
+        self.waiting, self.macs[3], self.macs[4] = [1, 2, 3, 4], "in_progress", "completed"
+        self.assertEqual(self.ends(), [])
+
+    def test_one_whose_mac_has_come_goes_on(self):
+        self.macs[1], self.macs[2] = "in_progress", "completed"
+        self.assertEqual(self.ends(), [])
+
+    def test_a_failed_look_doesnt_fail_the_asking(self):
+        self.ways = {}
+        self.assertEqual(self.ends(), [])
+        with mock.patch.object(q, "give_way", mock.Mock(side_effect=subprocess.CalledProcessError(1, "gh", stderr="no"))), mock.patch("builtins.print"):
+            q.end_releases("4")
+
+    def test_with_none_waiting_nothing_goes(self):
+        self.waiting = []
+        self.assertEqual(self.ends(), [])
+
+    def test_it_goes_by_what_a_release_goes_by(self):
+        """`why_not` in release_mac.py compares these two before it builds a commit newer than its own."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(q.__file__)), "release_mac.py")) as file:
+            said = file.read()
+        self.assertIn('f".github/workflows/{WORKFLOW}", "engine/tools/release_mac.py"]', said)
+        self.assertIn(f'WORKFLOW = "{q.RELEASES}"', said)
+        self.assertIn(f'"{q.MAC_RELEASE}"', said)
+        self.assertEqual(q.ITS_WAY, (f".github/workflows/{q.RELEASES}", "engine/tools/release_mac.py"))
+
+
 class Say(unittest.TestCase):
     def says(self, *builds):
         said = []
