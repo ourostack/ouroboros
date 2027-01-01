@@ -824,10 +824,13 @@ pub(crate) struct Line {
     pub owner: Option<crate::doctor_fleet::Owner>,
     /// This report actually completed the live lane probe.
     pub probed: bool,
+    /// On a report's first line: how long its daemon had been up. An older build doesn't say.
+    pub up_ms: Option<u64>,
     /// Each red is about messages of its own, so perhaps about another person than the last one.
     pub about_messages: bool,
     /// A daemon that has just started can be red here with nothing wrong, until it has settled
     /// ([`crate::passing_reds::settles`]). Whoever reads it judges by `up_ms` how long to allow.
+    /// Only [`crate::doctor_tell`] makes such a line `ok`, when it leaves it alone for now.
     pub settles: bool,
 }
 
@@ -852,7 +855,7 @@ fn about_messages(code: &Value, says: &str) -> bool {
 
 impl Line {
     pub(crate) fn unproven(&self) -> bool {
-        self.ok && (self.unread || self.incoming_unproven)
+        self.ok && (self.unread || self.incoming_unproven || self.settles)
     }
 
     pub(crate) fn green(area: &str, says: impl Into<String>) -> Self {

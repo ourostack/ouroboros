@@ -9,7 +9,7 @@ use ouro_daemon::senses::peers::{
     CHECK_EVERY, DARK_AFTER, DoctorRead, Fault, OWNER_DECIDES, Peer, READ_EVERY, RESTART_TAKES,
     SAY_AGAIN, SETTLES, Seen, check as check_with_tailscale, daemon_answers, dark_prompt,
     doctor_probed, doctor_said, names_a_restart, names_an_upgrade, observe, peers, probe_card,
-    recovery, report, spawn, told, watch_own,
+    recovery, report, spawn, told, told_but_settling, watch_own,
 };
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -2301,6 +2301,21 @@ fn a_line_that_clears_once_a_dark_peer_has_settled_starts_no_turn() {
     peer.says(&[]);
     peer.next_read();
     assert_eq!(peer.told(), [""; 0]);
+}
+
+/// This machine's fleet doctor left a line alone and then never ran again.
+#[test]
+fn a_line_the_fleet_doctor_left_to_settle_is_told_by_the_watch_if_no_run_follows() {
+    let peer = Restarting::new();
+    peer.minutes(28);
+    peer.restarts();
+    peer.says(&[connecting()]);
+    let root = peer.daemon.bundle().root();
+    told_but_settling(root, &["ouroboros"], peer.clock.now_ms()).unwrap();
+    peer.minutes(2 * SETTLES.as_secs() / 60 - 1);
+    assert_eq!((peer.reads.get(), peer.told().len()), (1, 0));
+    peer.minutes(1);
+    assert_eq!((peer.reads.get(), peer.told().len()), (2, 1));
 }
 
 #[test]
