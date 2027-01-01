@@ -299,6 +299,8 @@ struct World {
     vault: Option<AskVault>,
     /// How the copies hear each other without git. `None` in [`World::with_remote`].
     handed: Option<HandedNotes>,
+    /// Every copy started here.
+    started: Mutex<Vec<std::sync::Weak<Copies>>>,
 }
 
 struct Copy {
@@ -334,6 +336,7 @@ impl World {
             ticks: Mutex::default(),
             vault: None,
             handed: Some(HandedNotes::default()),
+            started: Mutex::default(),
         };
         init_remote(world.dir.path());
         for machine in ["mini", "studio"] {
@@ -519,6 +522,7 @@ impl World {
             Some(handed) => copies.with_handed_notes(handed.clone()),
             None => copies,
         });
+        self.started.lock().unwrap().push(Arc::downgrade(&copies));
         daemon.set_copies(copies.clone());
         copies.make_calls_with(&daemon);
         daemon.attach_sense_host(host.clone());
@@ -9224,17 +9228,33 @@ fn teams_on_the_first_in(w: World) -> (World, Copy, Copy, Chatting) {
 }
 
 /// Lets `up` go on, making calls, until `send` has an end.
+///
+/// What waits for an answer looks for it in real time, and gives up by the made-up clock. So that
+/// clock stands still until the request is left, and never gets more than about a minute ahead of
+/// the last look: a slow machine could otherwise give up before it saw an answer that was there.
 fn until_sent<T>(w: &World, up: &[&Copy], send: JoinHandle<T>) -> T {
-    let until = std::time::Instant::now() + Duration::from_secs(120);
-    while !send.is_finished() {
-        assert!(std::time::Instant::now() < until, "it still waits");
+    // 40 steps, 10 made-up minutes: Claude 2027-01-01, #6089, over twice the 3.5 minutes that a
+    // copy waits; derived.
+    for _ in 0..40 {
+        let keeps_up = || {
+            let started = w.started.lock().unwrap();
+            let copies = started.iter().filter_map(std::sync::Weak::upgrade);
+            let looked = copies.filter_map(|copy| copy.looked_for_answers()).min();
+            looked.is_some_and(|at| w.clock.now_ms() < at + MINUTE)
+        };
+        assert!(
+            crate::patience::eventually(|| send.is_finished() || keeps_up()),
+            "it has no end, and doesn't look for an answer, with the clock standing still"
+        );
+        if send.is_finished() {
+            return send.join().unwrap();
+        }
         w.pass(15 * SECOND, up);
         for copy in up {
             copy.copies.make_calls();
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    send.join().unwrap()
+    panic!("it still waits");
 }
 
 #[test]
@@ -12837,6 +12857,27 @@ mod only_one_has {
         }
     }
 
+    /// The end of a read from `from`, asked for again while it goes on. `go_on` runs before each look.
+    fn read_while(
+        what: &str,
+        from: &Copy,
+        input: &Value,
+        mut go_on: impl FnMut(),
+    ) -> Result<Value, String> {
+        let ask = || asks(from, "read_chat", input.clone());
+        let mut asked = Some(ask());
+        crate::patience::until_some(what, || {
+            go_on();
+            let said = asked.take_if(|asked| asked.is_finished())?.join().unwrap();
+            let goes_on = |v: &Value| v.as_str().is_some_and(|s| s.starts_with("Still reading"));
+            if said.as_ref().is_ok_and(goes_on) {
+                asked = Some(ask());
+                return None;
+            }
+            Some(said)
+        })
+    }
+
     #[test]
     fn a_slow_read_on_another_machine_goes_on_there_and_its_answer_arrives() {
         let w = World::new();
@@ -12881,8 +12922,12 @@ mod only_one_has {
         }
         // It is out of reach for a while, and the read ends meanwhile.
         w.pass(6 * MINUTE, &[&second]);
-        let away = asks(&second, "read_chat", input.clone());
-        let why = until_read((&w, &[&second]), &second, &input, away).unwrap_err();
+        // Nothing can come from mini, so the clock has nothing to wait for.
+        let why = read_while("the read ends without mini", &second, &input, || {
+            w.pass(15 * SECOND, &[&second]);
+            std::thread::sleep(Duration::from_millis(80));
+        })
+        .unwrap_err();
         assert!(
             (why.starts_with("mini can't be asked:") || why.starts_with("mini didn't answer."))
                 && why.contains("mini was still reading")
@@ -12894,23 +12939,9 @@ mod only_one_has {
         w.pass(MINUTE, &up);
         // The unavailable result was heard while mini was away; asking now joins the original read.
         // Its reader and calls finish in real time, so don't age the late answer out while waiting.
-        let mut asked = Some(asks(&second, "read_chat", input.clone()));
-        let said = crate::patience::until_some("the late read's answer arrives", || {
+        let said = read_while("the late read's answer arrives", &second, &input, || {
             for copy in up {
                 copy.copies.make_calls();
-            }
-            if !asked.as_ref().unwrap().is_finished() {
-                return None;
-            }
-            let said = asked.take().unwrap().join().unwrap();
-            if said.as_ref().is_ok_and(|said| {
-                said.as_str()
-                    .is_some_and(|s| s.starts_with("Still reading"))
-            }) {
-                asked = Some(asks(&second, "read_chat", input.clone()));
-                None
-            } else {
-                Some(said)
             }
         })
         .unwrap();

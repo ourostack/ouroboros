@@ -442,6 +442,8 @@ pub(super) struct Calls {
     tidied: AtomicBool,
     /// Some files came down, or a slow call has its answer, since the last look.
     look_now: AtomicBool,
+    /// The waits for an answer going on now, for [`Copies::looked_for_answers`].
+    waits: Mutex<Vec<std::sync::Weak<AtomicU64>>>,
 }
 
 /// A call's files, for as long as their folder is kept, and its input, which names them.
@@ -454,6 +456,15 @@ struct AnswerRead {
 }
 
 impl Calls {
+    /// A wait for an answer, over once this is dropped. It holds when its last whole look began.
+    fn wait(&self) -> Arc<AtomicU64> {
+        let wait = Arc::default();
+        let mut waits = lock(&self.waits);
+        waits.retain(|w| w.strong_count() > 0);
+        waits.push(Arc::downgrade(&wait));
+        wait
+    }
+
     pub(super) fn sending(&self, key: &str) -> bool {
         lock(&self.in_flight).contains(key)
     }
@@ -1465,7 +1476,9 @@ impl Copies {
         }
         let mut left = Err(String::new());
         let began = std::time::Instant::now();
+        let looked = self.calls.wait();
         loop {
+            let from = self.clock.now_ms();
             if left.is_err() {
                 left = self.leave_call(call);
             }
@@ -1490,8 +1503,19 @@ impl Copies {
                     _ => End::Silent,
                 };
             }
+            looked.store(from, Ordering::SeqCst);
             std::thread::sleep(LOOK_FOR_ANSWER);
         }
+    }
+
+    /// When the wait here that is furthest behind began its last whole look for its answer, by this
+    /// copy's clock: 0 before it has ended one, and `None` when nothing waits. For tests that move
+    /// the clock by hand: what waits looks again in real time, so the clock could pass the end of
+    /// the wait before it has looked.
+    pub fn looked_for_answers(&self) -> Option<u64> {
+        let waits = lock(&self.calls.waits);
+        let looked = waits.iter().filter_map(std::sync::Weak::upgrade);
+        looked.map(|at| at.load(Ordering::SeqCst)).min()
     }
 
     /// When the caller stopped before it heard back, the durable request still names
