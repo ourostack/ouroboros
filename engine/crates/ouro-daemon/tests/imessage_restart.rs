@@ -2,9 +2,9 @@
 //! A second process reopens the synthetic bundle. Only the loopback chat stays up.
 
 use ouro_arc::{ArcStore, SideEffectAttempt, SideEffectRecord, SideEffectStatus};
-use ouro_core::exec::{CancelToken, SystemClock, Trust};
+use ouro_core::exec::{CancelToken, Clock, ManualClock, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
-use ouro_core::{ContentBlock as Block, Message, ModelError, ModelEvent, StopReason};
+use ouro_core::{ContentBlock as Block, Message, ModelError, ModelEvent, Role, StopReason};
 use ouro_daemon::{ControlConfig, ControlServer, Daemon, TurnRequest as RequestTurn};
 use ouro_mind::prompt::turn_context_of;
 use ouro_mind::testing::ScriptedModel;
@@ -1941,4 +1941,274 @@ fn a_split_caption_keeps_the_file_id_and_the_first_text_as_primary() {
     );
     assert_eq!(recovered.posts, [FILE, "Here is the map.", "Meet at noon."]);
     recovered.confirmed("message-2", &["message-1", "message-3"]);
+}
+
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// A chat with iMessages nobody confirmed, in a daemon whose clock the test moves.
+struct Doubts {
+    _dir: tempfile::TempDir,
+    daemon: Daemon,
+    clock: Arc<ManualClock>,
+    turns: std::cell::Cell<usize>,
+}
+
+impl Doubts {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("testagent.ouro");
+        setup(&root);
+        let path = root.join("agent.json");
+        let mut agent: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        agent["context"]["maxTokens"] = json!(12_000);
+        std::fs::write(path, agent.to_string()).unwrap();
+        let clock = Arc::new(ManualClock::new(1_798_700_000_000));
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_messages_home(&root)
+            .with_machine("test")
+            .with_clock(clock.clone());
+        Self {
+            _dir: dir,
+            daemon,
+            clock,
+            turns: std::cell::Cell::new(0),
+        }
+    }
+
+    fn arc(&self) -> ArcStore {
+        self.daemon.arc_store().unwrap()
+    }
+
+    fn send(&self, n: usize) {
+        self.clock.advance(60_000);
+        let (key, now) = (format!("send-{n}"), self.clock.now_ms());
+        let attempt = SideEffectAttempt {
+            idempotency_key: &key,
+            action: "sense.outbound",
+            digest: "d",
+            supports_idempotency: true,
+            can_reconcile: false,
+        };
+        let payload = json!({"transport": "imessage", "conversation_id": CHAT,
+            "text": format!("Crate {n} is at the dock."), "kind": "message"});
+        let arc = self.arc();
+        arc.begin_side_effect_with_payload(&attempt, &payload, None, now)
+            .unwrap();
+        let detail = Some(("iMessage did not answer.", false));
+        assert!(arc.expire_imessage(&key, 1, detail, now).unwrap());
+    }
+
+    fn confirm(&self, n: usize) {
+        let now = self.clock.now_ms();
+        let receipt = json!({"delivered_at": now, "external_message_id": format!("message-{n}")});
+        self.arc()
+            .record_receipt(&format!("send-{n}"), &receipt, now)
+            .unwrap();
+    }
+
+    /// What a turn's own opening tells it, and the openings its request still holds from before.
+    fn turn(&self, trust: Trust) -> (String, String) {
+        self.turns.set(self.turns.get() + 1);
+        let messages = next_turn_as(&self.daemon, &format!("turn-{}", self.turns.get()), trust);
+        let mut openings: Vec<&str> = messages.iter().filter_map(turn_context_of).collect();
+        let own = openings.pop().unwrap().to_owned();
+        (own, openings.join("\n"))
+    }
+
+    fn rewrite(&self, change: impl FnOnce(&mut Vec<Message>)) {
+        let (arc, session) = (self.arc(), format!("imessage:{CHAT}"));
+        let stored = arc
+            .session_history_blob_with_generation(&session)
+            .unwrap()
+            .unwrap();
+        let mut history: Vec<Message> = serde_json::from_str(&stored.body).unwrap();
+        change(&mut history);
+        let history = serde_json::to_string(&history).unwrap();
+        let saved = arc.put_session_history_blob_cas(&session, &history, stored.generation);
+        assert!(saved.unwrap().is_some());
+    }
+
+    /// A turn that cuts all that was said before, and what it is told.
+    fn cut(&self, trust: Trust) -> String {
+        self.rewrite(|history| {
+            for index in 0..8 {
+                history.push(Message::user_text(format!("Routine update {index}.")));
+                history.push(Message::assistant_text("Routine progress. ".repeat(900)));
+            }
+        });
+        let (own, before) = self.turn(trust);
+        assert!(!before.contains("Crate "), "the cut left: {before}");
+        own
+    }
+}
+
+fn old_sends(count: usize) -> Doubts {
+    let doubts = Doubts::new();
+    for n in 0..count {
+        doubts.send(n);
+    }
+    let (own, _) = doubts.turn(Trust::Family);
+    assert_eq!(own.matches(" is at the dock.").count(), count, "{own}");
+    doubts.clock.advance(2 * DAY);
+    doubts
+}
+
+const COUNTED: &str = "iMessages to this chat whose delivery is still unconfirmed: ";
+
+#[test]
+fn a_cut_chat_does_not_hear_again_of_every_old_doubtful_send() {
+    let told = old_sends(15).cut(Trust::Family);
+    assert!(!told.contains(" is at the dock."), "{told}");
+    assert!(told.contains(&format!("{COUNTED}15,")), "{told}");
+}
+
+#[test]
+fn the_turn_after_a_cut_does_not_either() {
+    let doubts = old_sends(15);
+    doubts.cut(Trust::Family);
+    let (own, before) = doubts.turn(Trust::Family);
+    assert!(!own.contains(" is at the dock."), "{own}");
+    // It still has the line the turn before it was told.
+    assert!(!own.contains(COUNTED) && before.contains(COUNTED), "{own}");
+    // And once a cut takes that one out, it is told again.
+    assert!(doubts.cut(Trust::Family).contains(COUNTED));
+}
+
+#[test]
+fn a_doubtful_send_from_today_is_told_again_after_a_cut() {
+    let doubts = old_sends(15);
+    doubts.send(99);
+    let (own, _) = doubts.turn(Trust::Family);
+    assert!(own.contains("Crate 99 is at the dock."), "{own}");
+    let told = doubts.cut(Trust::Family);
+    assert!(told.contains("Crate 99 is at the dock."), "{told}");
+    assert!(
+        told.contains("Do not resend an unconfirmed iMessage"),
+        "{told}"
+    );
+    assert_eq!(told.matches(" is at the dock.").count(), 1, "{told}");
+}
+
+#[test]
+fn old_doubtful_sends_are_counted_with_how_to_read_them() {
+    let doubts = old_sends(25);
+    let told = doubts.cut(Trust::Family);
+    let line = told.lines().find(|l| l.contains(COUNTED)).unwrap();
+    assert!(
+        line.contains("Do not resend an unconfirmed iMessage"),
+        "{line}"
+    );
+    let call = line.split("`peek_session ").nth(1).unwrap();
+    let mut call: Value = serde_json::from_str(call.split('`').next().unwrap()).unwrap();
+    assert!(line.contains("`older`"), "{line}");
+    let mut read = String::new();
+    while call.is_object() {
+        let id = format!("read-{}", read.len());
+        let (error, page) = tool(&doubts.daemon, &id, "peek_session", call);
+        assert!(!error, "{page}");
+        call = serde_json::from_str::<Value>(&page).unwrap()["older"].clone();
+        read.push_str(&page);
+    }
+    for n in 0..25 {
+        let text = format!("Crate {n} is at the dock.");
+        assert!(read.contains(&text), "{text}: {read}");
+    }
+}
+
+/// No later turn is sent a refused turn's opening.
+#[test]
+fn a_verdict_only_a_refused_turn_was_told_comes_again() {
+    let doubts = old_sends(1);
+    doubts.cut(Trust::Family);
+    doubts.confirm(0);
+    refused_turn(&doubts.daemon, "refused");
+    let verdict = "now confirmed (message message-0)";
+    let (own, _) = doubts.turn(Trust::Family);
+    assert!(own.contains(verdict), "{own}");
+    let told = doubts.cut(Trust::Family);
+    assert!(!told.contains(verdict), "{told}");
+}
+
+/// A turn can save its opening and then end before a model reads it. A send from another session
+/// that follows it isn't an answer, and neither is one from a turn that wasn't sent that opening.
+#[test]
+fn an_opening_no_model_answered_told_nobody() {
+    for after in ["nothing", "a send", "a guest's turn"] {
+        let doubts = old_sends(1);
+        doubts.rewrite(|history| history.retain(|m| m.role != Role::Assistant));
+        if after == "a guest's turn" {
+            doubts.turn(Trust::Friend);
+        }
+        doubts.rewrite(|history| {
+            if after == "a send" {
+                history.push(Message::assistant_text("The ferry is in.").with_proactive_outbound());
+            }
+            let long = "Routine progress. ".repeat(900);
+            history.extend((0..8).map(|_| Message::user_text(&long)));
+        });
+        let (own, before) = doubts.turn(Trust::Family);
+        assert!(!before.contains("Crate 0"), "{after}: {before}");
+        assert!(own.contains("Crate 0 is at the dock."), "{after}: {own}");
+    }
+}
+
+/// Only a turn that can read the chat's sends is left with a count of them.
+#[test]
+fn a_turn_of_the_agents_own_is_told_old_doubtful_sends_whole() {
+    let told = old_sends(2).cut(Trust::Own);
+    assert_eq!(told.matches(" is at the dock.").count(), 2, "{told}");
+}
+
+/// Nobody has heard its words, so a count would hide what may be out there.
+#[test]
+fn an_old_doubtful_send_no_turn_was_told_of_is_told_whole() {
+    let doubts = old_sends(2);
+    doubts.send(7);
+    doubts.clock.advance(3 * DAY);
+    let told = doubts.cut(Trust::Family);
+    assert!(told.contains("Crate 7 is at the dock."), "{told}");
+    assert_eq!(told.matches(" is at the dock.").count(), 1, "{told}");
+    assert!(told.contains(&format!("{COUNTED}2,")), "{told}");
+}
+
+/// A refused turn's opening goes to no later turn.
+#[test]
+fn a_refused_turn_is_not_one_that_heard() {
+    let doubts = Doubts::new();
+    doubts.send(1);
+    refused_turn(&doubts.daemon, "refused");
+    doubts.clock.advance(2 * DAY);
+    let (own, _) = doubts.turn(Trust::Family);
+    assert!(own.contains("Crate 1 is at the dock."), "{own}");
+}
+
+/// A guest's turn can't read the chat's sends, so it gets the words.
+#[test]
+fn a_guest_is_told_old_doubtful_sends_whole() {
+    let doubts = old_sends(2);
+    doubts.turn(Trust::Friend);
+    let told = doubts.cut(Trust::Friend);
+    assert_eq!(told.matches(" is at the dock.").count(), 2, "{told}");
+    assert!(!told.contains("peek_session"), "{told}");
+}
+
+#[test]
+fn a_late_verdict_on_an_old_send_is_told_once_through_cuts() {
+    let doubts = old_sends(3);
+    doubts.cut(Trust::Family);
+    doubts.confirm(1);
+    let (own, _) = doubts.turn(Trust::Family);
+    assert!(
+        own.contains("now confirmed (message message-1)] Crate 1"),
+        "{own}"
+    );
+    assert!(own.contains(&format!("{COUNTED}2,")), "{own}");
+    for _ in 0..2 {
+        let told = doubts.cut(Trust::Family);
+        assert!(!told.contains("message-1"), "{told}");
+        let (own, _) = doubts.turn(Trust::Family);
+        assert!(!own.contains("message-1"), "{own}");
+    }
 }
