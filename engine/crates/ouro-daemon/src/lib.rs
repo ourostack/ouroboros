@@ -8768,6 +8768,9 @@ impl Daemon {
         cancel.beat();
         preparation.next(Phase::SessionStartHooks);
         let injected = ouro_core::turn::session_start(&opening, &cfg);
+        if cancel.overtaken() {
+            return Ok(report(key, "cancelled", ""));
+        }
         preparation.next(Phase::DeskContext);
         if !private_notice {
             push_line(&mut evidence, &injected.join("\n"));
@@ -8798,6 +8801,9 @@ impl Daemon {
         user_message.group_all_family = req.group.as_ref().map(|_| view.whole);
         preparation.next(Phase::TurnStartHooks);
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
+        if cancel.overtaken() {
+            return Ok(report(key, "cancelled", ""));
+        }
         preparation.next(Phase::Context);
         if let Some(reason) = started.blocked {
             // The prompt never reaches the model, and is not kept.
@@ -8827,6 +8833,9 @@ impl Daemon {
                 &self.extensions().skills,
                 &cancel,
             );
+            if cancel.overtaken() {
+                return Ok(report(key, "cancelled", ""));
+            }
             push_line(&mut evidence, &said.unwrap_or_default());
             cancel.beat();
             preparation.next(Phase::Context);
@@ -9021,6 +9030,11 @@ impl Daemon {
             let tools = receipts::ran(resume::own(history.get(mine..).unwrap_or_default(), key));
             self.steering.note_ran(&req.session, &cancel, tools);
         };
+        preparation.next(Phase::Quiet);
+        if !cancel.may_ask() {
+            return Ok(report(key, "cancelled", ""));
+        }
+        preparation.next(Phase::Context);
         note_ran(&history);
         let before = kept.len() + trim.messages_dropped;
         let on_disk = Cell::new(chat_history::OnDisk {

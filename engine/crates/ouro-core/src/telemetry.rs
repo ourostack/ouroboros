@@ -66,10 +66,12 @@ pub enum PreparationPhase {
     /// Picking what was said before that applies to this message.
     SaidBefore,
     Context,
+    /// Ready, and waiting for the person to stop writing.
+    Quiet,
 }
 
 impl PreparationPhase {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Host,
         Self::Friends,
         Self::Refresh,
@@ -90,6 +92,7 @@ impl PreparationPhase {
         Self::TurnStartHooks,
         Self::SaidBefore,
         Self::Context,
+        Self::Quiet,
     ];
 
     pub fn name(self) -> &'static str {
@@ -114,6 +117,7 @@ impl PreparationPhase {
             Self::SaidBefore => "said_before",
             Self::TurnStartHooks => "turn_start_hooks",
             Self::Context => "context",
+            Self::Quiet => "quiet",
         }
     }
 }

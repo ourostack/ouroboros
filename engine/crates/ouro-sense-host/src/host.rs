@@ -704,6 +704,23 @@ struct Turn {
     /// It answers owed messages and a pause holds that answer, so a message that comes now gets a
     /// turn of its own, whose answer goes out.
     held: bool,
+    /// Set while it gets ready and its sender may still be writing ([`Host::ready_early`]).
+    early: Option<Early>,
+    /// What [`Host::steer_active_note`] gave it meanwhile, which goes in as its mailbox opens.
+    passed: Vec<(String, Option<String>, bool)>,
+}
+
+/// A turn that gets ready before its burst is over. The rest of the burst stays in the queue
+/// until the turn may ask its model, as it does while [`Host::gather`] waits.
+struct Early {
+    /// The messages behind its own that it gets ready with, by key.
+    with: Vec<String>,
+    settle: Duration,
+    token: CancelToken,
+    /// Its model run has begun, so its mailbox opens once its sender has been quiet.
+    asks: bool,
+    /// Ends the wait in [`Host::quiet`] as this goes.
+    _over: Sender<()>,
 }
 
 /// One message a turn was given or wrote, in its sender's own words.
@@ -803,6 +820,8 @@ impl Turn {
             waits: false,
             stopped: false,
             held: false,
+            early: None,
+            passed: Vec::new(),
             notes: Default::default(),
             overheard: HashSet::new(),
             mixed: false,
@@ -960,33 +979,40 @@ impl Conv {
             .count()
     }
 
-    /// The rest of the burst `first` opened, taken off the queue: the same person's waiting
-    /// messages up to their first that is no part of it. Or, while more may come, how long until
-    /// `settle` has passed since the last of them.
+    /// The rest of the burst that a message with `burst` opened, as it waits in the queue: the
+    /// same person's messages up to their first that is no part of it, and whether there is one.
+    fn more(&mut self, burst: Option<&String>, ck: &str) -> (Vec<Job>, bool) {
+        // What the turn has learnt of its sender since it began doesn't change who wrote with them.
+        let trust = self.turn.trust.take();
+        let (mut more, mut over) = (Vec::new(), false);
+        for job in &self.queue {
+            // News is part of a burst only when a turn that is run again had read it.
+            let theirs = self.turn.same_voice(job, ck)
+                && !job.is_handed()
+                && (!job.is_news() || job.burst.as_ref() == burst);
+            over |= theirs && job.burst.as_ref() != burst;
+            if theirs && !over {
+                more.push(Job {
+                    burst: Some(self.turn.key.clone()),
+                    ..job.clone()
+                });
+            }
+        }
+        self.turn.trust = trust;
+        (more, over)
+    }
+
+    /// The rest of the burst `first` opened, taken off the queue, or only the first `most` of it.
+    /// Or, while more may come, how long until `settle` has passed since the last of them.
     fn burst(
         &mut self,
         first: &Job,
         ck: &str,
         settle: Duration,
         clock: &dyn Clock,
+        most: usize,
     ) -> Result<Vec<Job>, Duration> {
-        let (mut rest, mut more) = (VecDeque::new(), Vec::new());
-        let mut over = false;
-        for job in &self.queue {
-            // News is part of a burst only when a turn that is run again had read it.
-            let theirs = self.turn.same_voice(job, ck)
-                && !job.is_handed()
-                && (!job.is_news() || job.burst == first.burst);
-            over |= theirs && job.burst != first.burst;
-            if theirs && !over {
-                more.push(Job {
-                    burst: Some(self.turn.key.clone()),
-                    ..job.clone()
-                });
-            } else {
-                rest.push_back(job.clone());
-            }
-        }
+        let (mut more, over) = self.more(first.burst.as_ref(), ck);
         let elapsed = clock
             .instant()
             .saturating_duration_since(more.last().unwrap_or(first).at);
@@ -994,10 +1020,33 @@ impl Conv {
         if !over && !left.is_zero() {
             return Err(left);
         }
-        self.queue = rest;
+        more.truncate(most);
+        self.queue
+            .retain(|job| more.iter().all(|taken| taken.key != job.key));
         self.turn.absorbed.extend(more.iter().cloned());
         self.turn.opened_with = self.turn.absorbed.len();
         Ok(more)
+    }
+
+    /// Ends a turn's getting ready when its burst is no longer what it got ready with: more of it
+    /// came, or some of it was taken back. What came only after they had been quiet long enough is
+    /// no part of it, and joins the turn as it opens.
+    fn overtake(&mut self, ck: &str) {
+        let Some(early) = self.turn.early.take() else {
+            return;
+        };
+        let (more, _) = self.more(self.turn.opening.burst.clone().as_ref(), ck);
+        let had = early.with.len();
+        let whole = more.len() >= had && early.with.iter().eq(more[..had].iter().map(|j| &j.key));
+        let last = had.checked_sub(1).and_then(|at| more.get(at));
+        let last = last.unwrap_or(&self.turn.opening).at;
+        let grew = (more.get(had))
+            .is_some_and(|next| next.at.saturating_duration_since(last) < early.settle);
+        if !whole || grew {
+            early.token.cancel();
+        } else {
+            self.turn.early = Some(early);
+        }
     }
 
     /// Takes an arriving job onto the back of the queue, and from there into the running turn
@@ -1005,6 +1054,7 @@ impl Conv {
     fn admit(&mut self, job: Job, ck: &str) -> usize {
         self.queue.push_back(job);
         self.people_first();
+        self.overtake(ck);
         self.join(ck)
     }
 
@@ -1088,10 +1138,16 @@ impl Conv {
             token.opens_unasked();
         }
         self.turn.ran = true;
-        self.turn.mailbox = Some(Mailbox {
+        let mut mailbox = Mailbox {
             token,
             steers: Vec::new(),
-        });
+        };
+        for (note, id, urgent) in std::mem::take(&mut self.turn.passed) {
+            if mailbox.token.steer_note(&note, id.as_deref(), urgent) {
+                mailbox.steers.push(Err(NoJob::Host));
+            }
+        }
+        self.turn.mailbox = Some(mailbox);
         self.join(ck)
     }
 
@@ -1101,6 +1157,7 @@ impl Conv {
         let mut unseen = Unseen {
             transport: self.turn.transport.clone(),
             turn_key: self.turn.key.clone(),
+            dropped: std::mem::take(&mut self.turn.passed).len(),
             ..Unseen::default()
         };
         self.turn.closed = true;
@@ -1183,10 +1240,15 @@ impl Conv {
             // One that is about to go on is already back in the queue, and ends as it does.
             .partition(|job| !running && (job.key == key || job.burst.as_deref() == Some(key)));
         self.queue = rest;
+        let queued = Vec::from(queued);
+        let with = |early: &mut Early| queued.iter().any(|job| early.with.contains(&job.key));
+        if let Some(early) = self.turn.early.take_if(with) {
+            early.token.cancel();
+        }
         Stopped {
             running,
             unseen,
-            queued: queued.into(),
+            queued,
         }
     }
 
@@ -2326,12 +2388,19 @@ impl Host {
         let (session_id, added) = {
             let mut convs = lock(&self.inner.convs);
             convs.running.get_mut(&ck).and_then(|conv| {
-                let mailbox = conv.turn.open_mailbox()?;
-                let added = mailbox.token.steer_note(message, note_id, urgent);
-                if added {
-                    mailbox.steers.push(Err(NoJob::Host));
+                let turn = &mut conv.turn;
+                if let Some(mailbox) = turn.open_mailbox() {
+                    let added = mailbox.token.steer_note(message, note_id, urgent);
+                    if added {
+                        mailbox.steers.push(Err(NoJob::Host));
+                    }
+                    return Some((turn.session_id.clone(), added));
                 }
-                Some((conv.turn.session_id.clone(), added))
+                // What it read of the chat to get ready may not have this yet.
+                turn.early.as_ref()?;
+                let note_id = note_id.map(str::to_owned);
+                turn.passed.push((message.to_owned(), note_id, urgent));
+                Some((turn.session_id.clone(), true))
             })
         }
         .ok_or(SteerError::NotSteerable(ck))?;
@@ -3002,16 +3071,24 @@ impl Host {
     /// it runs, once its steps are saved, until [`Host::all_said`]. `None` when no such turn runs
     /// here. Words another of the agent's sessions handed over are no message of theirs.
     pub fn said(&self, turn_key: &str) -> Option<(Vec<Opened>, Receiver<Told>)> {
-        let (opening, read, started_ms, told) = self.on_turn(turn_key, |turn| {
+        let (opening, read, started_ms, told) = {
+            let mut convs = lock(&self.inner.convs);
+            let mut convs = convs.running.values_mut();
+            let Conv { turn, queue, .. } = convs.find(|conv| conv.turn.key == turn_key)?;
             let (tell, told) = std::sync::mpsc::channel();
             turn.tell = Some(tell);
-            let read = turn.read().filter(|job| !job.told).filter_map(|job| {
+            // A turn that gets ready early opens with these, though they wait in the queue.
+            let with = turn.early.as_ref().map(|early| early.with.clone());
+            let with = with.unwrap_or_default();
+            let with = (queue.iter_mut()).filter(|job| with.contains(&job.key));
+            let read = (turn.read().chain(with)).filter(|job| !job.told);
+            let read = read.filter_map(|job| {
                 job.told = true;
                 Some((job.key.clone(), job.said()?))
             });
             let read: Vec<_> = read.collect();
             (turn.opening.said(), read, turn.started_ms, told)
-        })?;
+        };
         let opening = opening.map(|said| Opened {
             said,
             read_ms: None,
@@ -4340,9 +4417,20 @@ impl Host {
             let Some((ck, mut job)) = self.take_up(ck, first) else {
                 return;
             };
-            self.gather(&mut job, &ck);
             let key = job.key.clone();
-            let outcome = ouro_core::panics::catch(|| self.process(&job, &ck));
+            let opening = job.clone();
+            let outcome = loop {
+                let early = self.ready_early(&mut job, &ck);
+                if early.is_none() {
+                    self.gather(&mut job, &ck);
+                }
+                let outcome = ouro_core::panics::catch(|| self.process(&job, &ck, early.clone()));
+                if early.is_none_or(|turn| turn.may_ask()) {
+                    break outcome;
+                }
+                // They wrote more, so it gets ready again with all of it.
+                job = opening.clone();
+            };
             let settled = outcome.unwrap_or_else(|said| {
                 let why = format!("turn worker panicked: {said}");
                 let store = &self.inner.store;
@@ -4410,27 +4498,121 @@ impl Host {
     /// typo and its fix) into it, once its sender has been quiet for `settle_ms`. Only where
     /// people type: a sense that shows typing. What comes later steers the running turn.
     fn gather(&self, job: &mut Job, ck: &str) {
-        let types = (lock(&self.inner.links).get(&job.sense_id))
-            .is_some_and(|link| link.capabilities.typing);
         // A replayed message goes with the turn that had read it, wherever it was typed.
         let replayed = job.burst.as_ref().is_some_and(|turn| !turn.is_empty());
-        if job.burst.is_none() || !(types || replayed) {
+        if job.burst.is_none() || !(self.types(job) || replayed) {
             return;
         }
         let settle = Duration::from_millis(self.inner.config.settle_ms);
         let burst = loop {
             let waiting = (lock(&self.inner.convs).running.get_mut(ck))
                 .map_or(Ok(Vec::new()), |conv| {
-                    conv.burst(job, ck, settle, self.inner.clock.as_ref())
+                    conv.burst(job, ck, settle, self.inner.clock.as_ref(), usize::MAX)
                 });
             match waiting {
                 Ok(burst) => break burst,
                 Err(left) => std::thread::sleep(left),
             }
         };
+        self.opens_with(ck, job, &burst);
+        self.merge(job, burst);
+    }
+
+    fn types(&self, job: &Job) -> bool {
+        (lock(&self.inner.links).get(&job.sense_id)).is_some_and(|link| link.capabilities.typing)
+    }
+
+    /// The turn `first` starts takes in `burst`, the rest of what it opens with.
+    fn opens_with(&self, ck: &str, first: &Job, burst: &[Job]) {
         if !burst.is_empty() {
-            self.opened_with(ck, std::iter::once(&*job).chain(&burst));
+            self.opened_with(ck, std::iter::once(first).chain(burst));
         }
+        for next in burst {
+            // A replay gathers them again, for the turn's saved steps may already hold them all.
+            self.reads(&first.key, &next.key);
+        }
+    }
+
+    /// Has the turn `job` starts get ready while its sender may still be writing, with what they
+    /// have written by now: puts that in `job`, and returns the token whose model is asked only
+    /// once they have been quiet for `settle_ms`. If more of the burst comes, the turn is
+    /// cancelled and starts again with it, so what it looked up is for all they wrote. `None`
+    /// leaves it to [`Self::gather`]: where the whole burst decides what the message is (it may
+    /// answer a card or a question, or come from someone unknown), and on a later try, which may
+    /// go on from what an earlier one did.
+    fn ready_early(&self, job: &mut Job, ck: &str) -> Option<CancelToken> {
+        let settle = Duration::from_millis(self.inner.config.settle_ms);
+        let plain = job.burst.as_ref().is_some_and(String::is_empty)
+            && job.ask.is_none()
+            && !job.unknown
+            && !job.is_news()
+            && matches!(job.bound_approval, IngressApprovalContext::NoneOpen);
+        let has_card = lock(&self.inner.approvals).contains_key(ck);
+        if settle.is_zero() || !plain || !self.types(job) || has_card {
+            return None;
+        }
+        let tried = self.inner.store.turn_attempt(&job.key).ok()??.attempts;
+        let token = CancelToken::new();
+        let (over, ended) = std::sync::mpsc::channel();
+        let waiting = {
+            let mut convs = lock(&self.inner.convs);
+            let conv = convs.running.get_mut(ck)?;
+            if tried != conv.turn.attempt.unwrap_or(0) {
+                return None;
+            }
+            let (waiting, _) = conv.more(job.burst.as_ref(), ck);
+            conv.turn.early = Some(Early {
+                with: waiting.iter().map(|job| job.key.clone()).collect(),
+                settle,
+                token: token.clone(),
+                asks: false,
+                _over: over,
+            });
+            waiting
+        };
+        let (host, chat, first) = (self.clone(), ck.to_string(), job.clone());
+        token.hold_until(move || host.quiet(&chat, &first, &ended));
+        self.merge(job, waiting);
+        Some(token)
+    }
+
+    /// Waits until the person who wrote `first`, whose turn gets ready early, has been quiet for
+    /// long enough, then gives the turn the rest of its burst and opens its mailbox. False once
+    /// the turn has to start again.
+    fn quiet(&self, ck: &str, first: &Job, ended: &Receiver<()>) -> bool {
+        let (burst, joined) = loop {
+            let left = {
+                let mut convs = lock(&self.inner.convs);
+                let Some(conv) = convs.running.get_mut(ck) else {
+                    return false;
+                };
+                conv.overtake(ck);
+                let Some(early) = &conv.turn.early else {
+                    return false;
+                };
+                let (settle, most) = (early.settle, early.with.len());
+                match conv.burst(first, ck, settle, self.inner.clock.as_ref(), most) {
+                    Err(left) => left,
+                    Ok(burst) => {
+                        let early = conv.turn.early.take().filter(|early| early.asks);
+                        let joined = early.map_or(0, |early| {
+                            self.keep_apart(&mut conv.turn);
+                            let session = conv.turn.session_id.clone();
+                            conv.open(ck, &session, early.token)
+                        });
+                        break (burst, joined);
+                    }
+                }
+            };
+            let _ = ended.recv_timeout(left);
+        };
+        self.opens_with(ck, first, &burst);
+        self.emit_steered(&first.params.transport, joined);
+        true
+    }
+
+    /// Puts the rest of the burst `job` opened into it.
+    fn merge(&self, job: &mut Job, burst: Vec<Job>) {
         // Written in one place, they are all answered where the turn's own `reply_to` says.
         let target = reply_target(&job.params);
         let apart = burst
@@ -4449,8 +4631,6 @@ impl Host {
         }
         let mut addressed = false;
         for next in burst {
-            // A replay gathers them again, for the turn's saved steps may already hold them all.
-            self.reads(&job.key, &next.key);
             let (into, from) = (&mut job.params, next.params);
             let heading = heading(&from);
             addressed |= heading.as_deref().is_some_and(gives_address);
@@ -4639,7 +4819,10 @@ impl Host {
     }
 
     /// Returns whether the turn was settled (completed), which the messages it took in follow.
-    fn process(&self, job: &Job, ck: &str) -> bool {
+    /// One that gets ready `early` settles nothing before it may ask its model.
+    fn process(&self, job: &Job, ck: &str, early: Option<CancelToken>) -> bool {
+        let turn = early.clone();
+        let overtaken = || turn.as_ref().is_some_and(|turn| !turn.may_ask());
         let began = Instant::now();
         #[cfg(windows)]
         let (link, decided) = {
@@ -4696,7 +4879,13 @@ impl Host {
         if job.is_unasked() && !asked() && self.held_by_pause(&job.key, &job.sense_id) {
             return false;
         }
-        let attempt = match self.inner.store.begin_turn(&job.key, max, self.now()) {
+        // One that starts again with more of its burst is still on the attempt it began.
+        let begun = (lock(&self.inner.convs).running.get(ck)).and_then(|conv| conv.turn.attempt);
+        let start = begun.map_or_else(
+            || self.inner.store.begin_turn(&job.key, max, self.now()),
+            |attempt| Ok(TurnStart::Started { attempt }),
+        );
+        let attempt = match start {
             Ok(TurnStart::Started { attempt }) => attempt,
             Ok(TurnStart::Exhausted { attempts }) => {
                 self.alert(
@@ -4729,6 +4918,9 @@ impl Host {
         let link = lock(&self.inner.links).get(&job.sense_id).cloned();
         #[cfg(not(windows))]
         let Some(link) = link.or_else(|| job.link_to_ring()) else {
+            if overtaken() {
+                return false;
+            }
             // The plugin is gone; the turn stays incomplete and replays when it returns.
             self.note_outage(&job.key, true);
             let _ = self.inner.store.fail_turn(&job.key, SENSE_GONE, max + 1);
@@ -4756,7 +4948,7 @@ impl Host {
             unread = friends.look_up(&p.sender_external_id, &others, self.now());
         }
         let Ok(mut sender) = identity::bind_inbound(binding, friends, p, vouched) else {
-            return self.inner.store.complete_turn(&job.key).is_ok();
+            return !overtaken() && self.inner.store.complete_turn(&job.key).is_ok();
         };
         let bound = sender.effective;
         if job.is_news() {
@@ -4765,6 +4957,9 @@ impl Host {
         self.on_conv(ck, |conv| conv.turn.trust = Some((bound, sender.effective)));
         // A message another of the agent's sessions left for this chat is the agent's own words.
         if sender.friend_trust == Trust::Stranger && !job.is_handed() && job.rings().is_none() {
+            if overtaken() {
+                return false;
+            }
             let replay = owed::is_owed_replay(&job.key);
             if replay {
                 // An older message it leaves owed has its own try to come.
@@ -4842,6 +5037,7 @@ impl Host {
             put_back: false,
             also_answers: Vec::new(),
             askers: Vec::new(),
+            early,
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -4859,6 +5055,9 @@ impl Host {
                 )
             },
         );
+        if overtaken() {
+            return false;
+        }
         if finished {
             self.retry_cut(job);
         }
@@ -5234,7 +5433,9 @@ impl Host {
         if let Some((request_id, digest, decision)) = answer {
             return self.handle_answer(ctx, &ck, &request_id, &digest, decision);
         }
-        if has_words {
+        // One that gets ready early answers no card, and is no control phrase
+        // ([`Self::ready_early`]).
+        if has_words && ctx.early.is_none() {
             let one_text = p.content_blocks.len() == 1 && p.attachments.is_empty();
             if one_text
                 && let Some(intent) = control::classify(&text)
@@ -5388,11 +5589,19 @@ impl Host {
             Some(preface) => format!("{preface}\n\n{text}"),
             None => text,
         };
-        let cancel = CancelToken::new();
+        let early = ctx.early.take();
+        let cancel = early.clone().unwrap_or_default();
         if let Some(began) = ctx.began.take() {
             cancel.set_taken_at(began);
         }
-        self.open_mailbox(ck, session_id, &cancel);
+        if early.is_none() {
+            self.open_mailbox(ck, session_id, &cancel);
+        } else {
+            self.on_conv(ck, |conv| {
+                let early = conv.turn.early.iter_mut();
+                early.for_each(|early| early.asks = true);
+            });
+        }
         let mut answers = vec![side::asked_in(&ctx.origin.key).to_string()];
         for key in ctx.also_answers.iter().map(|key| side::asked_in(key)) {
             if !answers.iter().any(|k| k == key) {
@@ -5445,6 +5654,13 @@ impl Host {
             },
         );
         let died = ran.as_ref().err().copied();
+        if !cancel.may_ask() {
+            // It starts again at once, so they still see it typing.
+            if let Some(still) = died {
+                self.leave_behind(&job.key, ctx.attempt, session_id, &cancel, still);
+            }
+            return false;
+        }
         ctx.stalled = died.is_some();
         let reply = ran.unwrap_or_else(stood_still);
         self.close_mailbox(ck, &reply, &cancel, None);
@@ -11159,6 +11375,8 @@ fn unless_cancelled(cancel: &CancelToken, reply: TurnReply) -> TurnReply {
 }
 
 struct Ctx<'a> {
+    /// The token of a turn that gets ready early, until its first model run has it.
+    early: Option<CancelToken>,
     /// When the turn was taken up, until its first model run has it for the records.
     began: Option<Instant>,
     origin: ApprovalOrigin,

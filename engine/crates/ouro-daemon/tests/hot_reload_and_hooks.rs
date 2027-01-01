@@ -116,6 +116,70 @@ fn preparation_names_the_delayed_startup_hook_without_recording_contents() {
     }
 }
 
+/// A turn that starts again with more of what the person wrote leaves nothing of the try it ended,
+/// and doesn't wait for that try's hooks.
+#[cfg(unix)]
+#[test]
+fn a_turn_that_may_not_ask_keeps_nothing_and_ends_its_hooks() {
+    for hook in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let began = dir.path().join("began");
+        if hook {
+            let script = format!("touch {}; sleep 3600", began.display());
+            let action = json!({"command": "sh", "args": ["-c", script]});
+            let hooks = json!({"hooks": [{
+                "event": "turnStart", "timeout_ms": 3_600_000, "action": action
+            }]});
+            write(&root, "hooks.json", &hooks.to_string());
+        }
+        let d = Daemon::open(&root).unwrap();
+        let model = Capturing::default();
+        let cancel = CancelToken::new();
+        cancel.hold_until(|| false);
+        let report = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                if hook {
+                    crate::patience::until("the hook to begin", || began.exists());
+                    cancel.cancel();
+                }
+            });
+            let request = TurnRequest::new("s", "half of it");
+            d.run_turn_unjournaled(&request, &model, cancel.clone())
+        });
+        assert_eq!(report.unwrap().status, "cancelled");
+        assert_eq!(model.calls(), 0);
+        if hook {
+            write(&root, "hooks.json", &json!({"hooks": []}).to_string());
+        }
+        d.run_turn(&TurnRequest::new("s", "all of it"), &model)
+            .unwrap();
+        let asked = serde_json::to_string(&model.seen.lock().unwrap()[0].messages).unwrap();
+        assert!(asked.contains("all of it") && !asked.contains("half of it"));
+    }
+}
+
+/// The time it waits for the person to finish writing isn't counted as work.
+#[test]
+fn the_wait_for_a_person_to_finish_is_its_own_step_of_getting_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::open(bundle(dir.path())).unwrap();
+    let cancel = CancelToken::new();
+    cancel.hold_until(|| {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        true
+    });
+    let model = Capturing::default();
+    d.run_turn_unjournaled(&TurnRequest::new("s", "hello"), &model, cancel)
+        .unwrap();
+    assert_eq!(model.calls(), 1);
+    let ready = d.telemetry().into_iter();
+    let ready = ready.filter(|event| event.name == "turn_preparation");
+    let ready: Vec<_> = ready.collect();
+    assert_eq!(ready.len(), 1);
+    assert!(ready[0].attrs["phases_ms"]["quiet"].as_u64().unwrap() >= 150);
+}
+
 #[test]
 fn psyche_edits_reach_the_next_turn_without_a_restart() {
     let dir = tempfile::tempdir().unwrap();

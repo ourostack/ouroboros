@@ -55,6 +55,9 @@ impl Scripted {
 
 impl TurnRunner for Scripted {
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        if !req.cancel.may_ask() {
+            return TurnReply::Silent;
+        }
         (self.run)(req, on_delta)
     }
 
@@ -63,7 +66,7 @@ impl TurnRunner for Scripted {
     }
 }
 
-fn dm(key: &str, text: &str) -> InboundParams {
+pub(crate) fn dm(key: &str, text: &str) -> InboundParams {
     inbound("chat-dm", "c1", "alice-ext", key, text)
 }
 
@@ -79,7 +82,7 @@ fn queued(mut p: InboundParams) -> InboundParams {
     p
 }
 
-fn connected(rig: &Rig, caps: Capabilities) -> (SenseClient, Arc<Recorder>) {
+pub(crate) fn connected(rig: &Rig, caps: Capabilities) -> (SenseClient, Arc<Recorder>) {
     let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
     assert!(client.wait_connected(T));
     (client, rec)
@@ -246,7 +249,7 @@ fn a_strangers_flood_is_limited_while_turns_are_free_and_never_shuts_out_someone
 }
 
 /// The host's own events called `name`, in order.
-fn host_events(rig: &Rig, name: &str) -> Vec<TelemetryEvent> {
+pub(crate) fn host_events(rig: &Rig, name: &str) -> Vec<TelemetryEvent> {
     rig.sink
         .events()
         .into_iter()
@@ -254,11 +257,11 @@ fn host_events(rig: &Rig, name: &str) -> Vec<TelemetryEvent> {
         .collect()
 }
 
-fn counts(events: &[TelemetryEvent]) -> Vec<Value> {
+pub(crate) fn counts(events: &[TelemetryEvent]) -> Vec<Value> {
     events.iter().map(|e| e.attrs["count"].clone()).collect()
 }
 
-fn status(rig: &Rig, key: &str) -> Option<TurnStatus> {
+pub(crate) fn status(rig: &Rig, key: &str) -> Option<TurnStatus> {
     rig.store.turn_attempt(key).unwrap().map(|t| t.status)
 }
 
@@ -1687,7 +1690,7 @@ fn with_file(
     p
 }
 
-fn photo(rig: &Rig, key: &str, words: &str) -> InboundParams {
+pub(crate) fn photo(rig: &Rig, key: &str, words: &str) -> InboundParams {
     let png = b"\x89PNG\r\n\x1a\npixels";
     with_file(rig, dm(key, words), &format!("{key}.png"), "image/png", png)
 }
@@ -2069,7 +2072,7 @@ fn a_photo_that_waited_out_a_restart_joins_the_turn_ahead_of_it() {
     client.shutdown();
 }
 
-fn typing_caps() -> Capabilities {
+pub(crate) fn typing_caps() -> Capabilities {
     Capabilities {
         typing: true,
         ..text_caps()
@@ -2077,14 +2080,14 @@ fn typing_caps() -> Capabilities {
 }
 
 /// The test holds monotonic time still until the host has acknowledged the whole burst.
-struct BurstClock {
-    wall: ManualClock,
+pub(crate) struct BurstClock {
+    pub(crate) wall: ManualClock,
     elapsed: ManualClock,
     origin: Instant,
 }
 
 impl BurstClock {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             wall: ManualClock::new(1_800_000_000_000),
             elapsed: ManualClock::new(0),
@@ -2092,7 +2095,7 @@ impl BurstClock {
         }
     }
 
-    fn settle(&self) {
+    pub(crate) fn settle(&self) {
         self.elapsed.advance(SETTLE_MS);
     }
 }
@@ -2110,7 +2113,7 @@ impl Clock for BurstClock {
 // 10 ms matches the existing test polling cadence; the test, not this wait, ends the quiet.
 const SETTLE_MS: u64 = 10;
 
-fn burst_rig(clock: Arc<BurstClock>, runner: Arc<dyn TurnRunner>) -> Rig {
+pub(crate) fn burst_rig(clock: Arc<BurstClock>, runner: Arc<dyn TurnRunner>) -> Rig {
     rig_on(clock, runner, |c| c.settle_ms = SETTLE_MS)
 }
 

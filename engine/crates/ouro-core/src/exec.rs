@@ -704,6 +704,26 @@ struct TurnSignals {
     runs_out: Option<RunsOut>,
     /// The number of the turn in its records, which a sub-agent's has too.
     turn_id: Mutex<Option<i64>>,
+    ask: Mutex<Ask>,
+}
+
+/// Whether the turn may ask its model ([`CancelToken::may_ask`]).
+#[derive(Default)]
+enum Ask {
+    #[default]
+    Free,
+    Held(Box<dyn FnOnce() -> bool + Send>),
+    Overtaken,
+}
+
+impl std::fmt::Debug for Ask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Free => "Free",
+            Self::Held(_) => "Held",
+            Self::Overtaken => "Overtaken",
+        })
+    }
 }
 
 /// When a token cancels itself, unless [`CancelToken::keep`] comes first.
@@ -1094,6 +1114,45 @@ impl CancelToken {
 
     pub fn is_cancelled(&self) -> bool {
         self.0.is_cancelled()
+    }
+
+    /// Lets the turn get ready at once, but ask its model only after `may`, which waits until the
+    /// person has stopped writing. False from it says they wrote more than the turn got ready
+    /// with.
+    pub fn hold_until(&self, may: impl FnOnce() -> bool + Send + 'static) {
+        *self.asking() = Ask::Held(Box::new(may));
+    }
+
+    /// Waits until the turn may ask its model, and says whether it still should: when not, it has
+    /// said and kept nothing, and its host starts it again with all the person wrote. A runner
+    /// calls it once it is ready to ask. The answer stays, so asking again costs nothing.
+    pub fn may_ask(&self) -> bool {
+        let mut ask = self.asking();
+        // Free first, so that one that panics is a turn that failed, not one to start again.
+        match std::mem::take(&mut *ask) {
+            Ask::Free => true,
+            Ask::Held(may) => {
+                let may = may();
+                if !may {
+                    *ask = Ask::Overtaken;
+                }
+                may
+            }
+            Ask::Overtaken => {
+                *ask = Ask::Overtaken;
+                false
+            }
+        }
+    }
+
+    /// Whether the turn was cancelled because its host starts it again with more of what the
+    /// person wrote, so that getting ready can end now.
+    pub fn overtaken(&self) -> bool {
+        self.is_cancelled() && !self.may_ask()
+    }
+
+    fn asking(&self) -> MutexGuard<'_, Ask> {
+        (self.0.root().ask.lock()).unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Cancels the turn for good: another attempt has taken its place, so whatever of it comes
@@ -1740,6 +1799,28 @@ mod cancelled_model_tests {
         drop(open);
         assert_eq!(turn.beats(), 0);
         assert_eq!(*turn.0.beat_at.0.lock().unwrap(), began);
+    }
+
+    #[test]
+    fn a_turn_asks_when_told_it_may_and_is_over_when_it_may_not() {
+        let free = CancelToken::new();
+        assert!(free.may_ask());
+        free.cancel();
+        assert!(!free.overtaken(), "cancelled, but not to start again");
+        for may in [true, false] {
+            let turn = CancelToken::new();
+            turn.hold_until(move || may);
+            assert!(!turn.overtaken());
+            // Its parts are told the same, however often they ask.
+            assert_eq!([turn.child().may_ask(), turn.may_ask()], [may; 2]);
+            turn.cancel();
+            assert_eq!(turn.overtaken(), !may);
+        }
+        let broken = CancelToken::new();
+        broken.hold_until(|| panic!("made to fail"));
+        let asked = crate::panics::catch(|| broken.may_ask());
+        assert!(asked.is_err());
+        assert!(broken.may_ask(), "a turn that failed isn't started again");
     }
 
     #[test]

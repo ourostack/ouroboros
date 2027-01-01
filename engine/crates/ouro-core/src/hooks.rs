@@ -671,10 +671,14 @@ impl Hooks {
                         .unwrap_or(DEFAULT_HOOK_TIMEOUT_MS)
                         .min(MAX_HOOK_TIMEOUT_MS);
                     let _alive = turn.within(Duration::from_millis(timeout_ms), Alive::Command);
-                    run_command(entry, command, args, &envelope, timeout_ms)
+                    run_command(entry, command, args, &envelope, timeout_ms, turn)
                         .and_then(|done| done.verdict(event))
                 }
             };
+            if turn.overtaken() {
+                // The turn starts again, and its hooks with it: this answer is for no one.
+                return outcome;
+            }
             let mut run = HookRun {
                 event,
                 source: entry.source.clone(),
@@ -1079,6 +1083,7 @@ fn run_command(
     args: &[String],
     envelope: &Value,
     timeout_ms: u64,
+    turn: &CancelToken,
 ) -> Result<Finished, Failure> {
     let mut cmd = Command::new(entry.program(command));
     cmd.args(args)
@@ -1128,6 +1133,10 @@ fn run_command(
                 stop_process_group(&mut child);
                 return Err(Failure::failed(format!("cannot wait for `{command}`: {e}")));
             }
+        }
+        if turn.overtaken() {
+            stop_process_group(&mut child);
+            return Err(Failure::failed("its turn starts again"));
         }
         let now = Instant::now();
         if now >= deadline {
