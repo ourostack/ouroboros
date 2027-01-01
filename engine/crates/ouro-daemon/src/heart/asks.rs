@@ -5,7 +5,7 @@ use super::hand_off;
 use super::scheduler::{Lost, scheduler_lane, tell_lost, tells_of_lost};
 use crate::hands::outbound_record::{OutboundRecorder, Sent};
 use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnReport, TurnRequest};
-use ouro_arc::{ArcError, ArcStore, ScheduledTask, TurnStatus, without_number};
+use ouro_arc::{ArcStore, ScheduledTask, TurnStatus, without_number};
 use ouro_core::exec::Trust;
 use ouro_core::policy::{
     ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStage,
@@ -176,11 +176,6 @@ pub(super) fn session_behind(arc: &ArcStore, made_by: String) -> Option<(String,
         .then(|| (sense.to_string(), chat.to_string()))
 }
 
-/// What a job's wait for a yes is brought to its chat under.
-fn facts_key(checkpoint_id: &str) -> String {
-    format!("ask:{checkpoint_id}")
-}
-
 /// The title of the job `cp` belongs to, and the chat its question goes to. The turn that reviews a
 /// request left for Family asks the owner: whoever left the request is trusted less, and may not
 /// see what a Family turn is about to do. That stays the chat it was first brought to while it is
@@ -195,7 +190,7 @@ fn question_chat(
     let (sense, chat) = match arc.reviews_family_request(id) {
         true => {
             let host = host?;
-            let brought = host.put_before(&facts_key(&cp.id)).ok()?;
+            let brought = host.put_before(&ask_send_key(&cp.id)).ok()?;
             let still_theirs = brought.filter(|(sense, chat)| {
                 let (transport, chat) = host.goes_to(sense, chat);
                 arc.is_one_to_one(&transport, &chat).unwrap_or(false)
@@ -251,14 +246,8 @@ pub(super) fn waits_for(arc: &ArcStore, id: &str, now: u64) -> ouro_arc::Result<
         return Ok(None);
     }
     let owed = || -> ouro_arc::Result<Option<WaitsFor>> {
-        let owed = arc
-            .counters_with_prefix(OWED)?
-            .into_iter()
-            .any(|(name, _)| {
-                let job = name.strip_prefix(OWED).map(|cp| owed_job(arc, cp));
-                matches!(job, Some(Ok(Some(job))) if job == id)
-            });
-        Ok(owed.then_some(WaitsFor::Turn))
+        let here = |cp: &String| matches!(asked_by(arc, cp), Ok(Some(job)) if job == session);
+        Ok(owed(arc)?.iter().any(here).then_some(WaitsFor::Turn))
     };
     // Before the approvals and after them: a job that asks again opens the next before it is owed
     // nothing, and one whose question is used up is owed a turn before that is gone.
@@ -322,15 +311,6 @@ fn waits_at(arc: &ArcStore, cp: &ApprovalCheckpoint, now: u64) -> WaitsFor {
     }
 }
 
-/// The job that has still to go on after the approval `checkpoint_id`.
-fn owed_job(arc: &ArcStore, checkpoint_id: &str) -> ouro_arc::Result<Option<String>> {
-    let ask = asked_in(arc, checkpoint_id).map_err(|detail| ArcError::Invalid {
-        what: "question",
-        detail,
-    })?;
-    Ok(ask.and_then(|ask| Some(ask.session.strip_prefix(JOB)?.to_string())))
-}
-
 /// Whether the question of `cp`, which hasn't been put yet, still goes to a chat. A job no chat
 /// made stays with `approvals`.
 fn can_ask(arc: &ArcStore, host: Option<&Host>, cp: &ApprovalCheckpoint, now: u64) -> bool {
@@ -350,8 +330,8 @@ pub(super) fn unanswered(arc: &ArcStore, now_ms: u64) -> ouro_arc::Result<HashSe
             sessions.insert(cp.session_id);
         }
     }
-    for (name, _) in arc.counters_with_prefix(OWED)? {
-        sessions.extend(asked_by(arc, name.trim_start_matches(OWED))?);
+    for id in owed(arc)? {
+        sessions.extend(asked_by(arc, &id)?);
     }
     Ok(sessions)
 }
@@ -502,11 +482,9 @@ fn cancelled(arc: &ArcStore, session: &str) -> bool {
     let Some(id) = session.strip_prefix(JOB) else {
         return false;
     };
-    let name = format!("{DROPPED}{id}");
-    let dropped = arc.counters_with_prefix(&name);
+    let dropped = arc.counter(&format!("{DROPPED}{id}"));
     let task = arc.get_scheduled_task(id).ok().flatten();
-    task.is_some_and(|t| t.body.status == "cancelled")
-        && dropped.is_ok_and(|all| all.iter().any(|(found, _)| *found == name))
+    task.is_some_and(|t| t.body.status == "cancelled") && dropped.is_ok_and(|times| times > 0)
 }
 
 /// Whether `session` reviews a request left for Family that needs no further turn.
@@ -686,7 +664,7 @@ fn chat_is_done(
     host: &Host,
     cp: &ApprovalCheckpoint,
 ) -> Result<bool, String> {
-    let key = facts_key(&cp.id);
+    let key = ask_send_key(&cp.id);
     let brought = host.put_before(&key).map_err(|e| e.to_string())?;
     let Some((sense, chat)) = brought else {
         return Ok(false);
@@ -772,7 +750,7 @@ fn step(
                 cp.id,
             );
             let from = (cp.session_id.as_str(), cp.asker_trust);
-            let key = (&*facts_key(&cp.id), false);
+            let key = (&*ask_send_key(&cp.id), false);
             return match tell_chat(daemon, &host, (&sense, &chat), from, key, &facts)? {
                 true => Ok(()),
                 false => Err("nobody the agent knows has written in its chat".into()),
@@ -976,7 +954,7 @@ fn go_on(
                 (None, false) if ask.text.is_empty() || !ask.unasked && ask.is_lost(arc)? => {
                     "The request couldn't be shown whole in the chat"
                 }
-                (None, false) if host.is_heard(&facts_key(checkpoint_id)).unwrap_or(false) => {
+                (None, false) if host.is_heard(&ask_send_key(checkpoint_id)).unwrap_or(false) => {
                     "The chat you work for ended its turn without asking anybody"
                 }
                 (None, false) => "Nobody was asked in time",

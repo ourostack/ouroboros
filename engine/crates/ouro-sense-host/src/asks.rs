@@ -120,17 +120,19 @@ impl Ask {
     /// Whether all of it is out: every part before the last is known to have arrived, and the last
     /// is out as [`is_out`] has it.
     pub fn is_out(&self, store: &ArcStore) -> Result<bool, String> {
-        let last = ask_send_key(&self.checkpoint_id);
         for (key, _) in self.messages() {
-            let there = match key == last {
-                true => is_out(store, &key)?,
-                false => arrived(store, &key)?,
-            };
-            if !there {
+            if !self.is_there(store, &key)? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    fn is_there(&self, store: &ArcStore, key: &str) -> Result<bool, String> {
+        match key == ask_send_key(&self.checkpoint_id) {
+            true => is_out(store, key),
+            false => arrived(store, key),
+        }
     }
 
     /// Whether no answer to it can ever count: nobody is asked, its arguments can't be read, a part
@@ -139,18 +141,13 @@ impl Ask {
         if self.unasked || self.text.is_empty() {
             return Ok(true);
         }
-        let last = ask_send_key(&self.checkpoint_id);
         for (key, _) in self.messages() {
             let sent = store.get_side_effect(&key).map_err(|e| e.to_string())?;
             use SideEffectStatus::{Cleared, Receipt, Unknown};
             let Some(Cleared | Receipt | Unknown) = sent.map(|r| r.status) else {
                 return Ok(false);
             };
-            let there = match key == last {
-                true => is_out(store, &key)?,
-                false => arrived(store, &key)?,
-            };
-            if !there {
+            if !self.is_there(store, &key)? {
                 return Ok(true);
             }
         }
@@ -325,24 +322,20 @@ impl Host {
         }
     }
 
+    fn kept(&self, checkpoint_id: &str) -> Option<ApprovalCheckpoint> {
+        let kept = self.inner.store.get_approval_with_generation(checkpoint_id);
+        Some(kept.ok()??.checkpoint)
+    }
+
     fn would_run_in_short(&self, ask: &Ask) -> String {
-        let kept = self
-            .inner
-            .store
-            .get_approval_with_generation(&ask.checkpoint_id);
-        match kept {
-            Ok(Some(kept)) => self.in_short(&prompt_of(&kept.checkpoint)),
-            _ => ask.summary.clone(),
-        }
+        self.kept(&ask.checkpoint_id)
+            .map_or_else(|| ask.summary.clone(), |cp| self.in_short(&prompt_of(&cp)))
     }
 
     /// [`Self::would_run`], or that it can't be read.
     fn would_run_for(&self, checkpoint_id: &str) -> String {
-        let kept = self.inner.store.get_approval_with_generation(checkpoint_id);
-        match kept {
-            Ok(Some(kept)) => self.would_run(&kept.checkpoint),
-            _ => "(It can't be read.)".into(),
-        }
+        self.kept(checkpoint_id)
+            .map_or("(It can't be read.)".into(), |cp| self.would_run(&cp))
     }
 
     /// The question `checkpoint` puts to `conversation`: `title` names the job. Asking again
@@ -790,7 +783,7 @@ impl Host {
             note += " If they meant one of these, ask which, and say what each would do.";
         }
         // A stranger may get no reply, so nobody hears it from theirs.
-        if self.trust_of(sense, p) == Trust::Stranger {
+        if self.sender_of(sense, p).1 == Trust::Stranger {
             ended.clear();
         }
         Ok(Some(AskReading {
@@ -812,20 +805,17 @@ impl Host {
             .map_err(|e| e.to_string())
     }
 
-    /// How far whoever sent `p` is trusted. A sense's word for a stranger lets them talk, never
-    /// approve.
-    fn trust_of(&self, sense: &str, p: &InboundParams) -> Trust {
+    /// Who sent `p`, and how far they are trusted. A sense's word for a stranger lets them talk,
+    /// never approve.
+    fn sender_of(&self, sense: &str, p: &InboundParams) -> (Option<String>, Trust) {
         (self.inner.config.binding(sense))
             .and_then(|b| identity::bind_inbound(b, &self.inner.friends, p, || false).ok())
-            .map_or(Trust::Stranger, |sender| sender.effective)
+            .map_or((None, Trust::Stranger), |s| (s.friend_id, s.effective))
     }
 
     fn answer_to(&self, sense: &str, p: &InboundParams, ask: &Ask, approved: bool) -> AskReading {
         let summary = &ask.summary;
-        // A sense's word for a stranger lets them talk, never approve.
-        let sender = (self.inner.config.binding(sense))
-            .and_then(|b| identity::bind_inbound(b, &self.inner.friends, p, || false).ok());
-        let trust = (sender.as_ref()).map_or(Trust::Stranger, |sender| sender.effective);
+        let (sender, trust) = self.sender_of(sense, p);
         if trust < ask.min_trust {
             return AskReading::nothing(format!(
                 "[This didn't answer the request ({summary}), which still waits: only \
@@ -837,7 +827,7 @@ impl Host {
         if identity::is_group(&p.transport, &p.transport_meta) {
             let source = self.inner.store.source_for_session(&ask.session, None);
             let asker = source.ok().and_then(|source| source.said_by);
-            if asker.is_none() || asker != sender.and_then(|sender| sender.friend_id) {
+            if asker.is_none() || asker != sender {
                 let who = match asker {
                     Some(_) => "only the person who asked for the job can answer it here",
                     None => {
