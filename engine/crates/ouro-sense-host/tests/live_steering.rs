@@ -1824,7 +1824,7 @@ fn an_agent_no_sense_brings_photos_to_gets_no_ffmpeg_and_clears_what_an_earlier_
         begun: true,
         ..NewEar::default()
     });
-    let started = |senses: &[&str]| {
+    let started = |senses: &[&str], has_ffmpeg: bool| {
         let rig = rig_with(echo_runner(), |c| {
             let like = c.senses[0].clone();
             c.senses = (senses.iter())
@@ -1834,7 +1834,17 @@ fn an_agent_no_sense_brings_photos_to_gets_no_ffmpeg_and_clears_what_an_earlier_
                 })
                 .collect();
             c.media.transcriber = Some(ear.clone());
-            c.media.ffmpeg = || Err("ffmpeg is not installed".into());
+            c.media.ffmpeg = if has_ffmpeg {
+                || {
+                    Ok(ouro_sense_host::preview::Ffmpeg {
+                        ffmpeg: "ffmpeg".into(),
+                        ffprobe: "ffprobe".into(),
+                        timeout: T,
+                    })
+                }
+            } else {
+                || Err("ffmpeg is not installed".into())
+            };
             c.media.get_ffmpeg = Some(|| {
                 GETS.fetch_add(1, Ordering::SeqCst);
                 Err("no network".into())
@@ -1846,10 +1856,10 @@ fn an_agent_no_sense_brings_photos_to_gets_no_ffmpeg_and_clears_what_an_earlier_
         rig.host.get_ready_for_files();
         rig
     };
-    started(&[]);
+    started(&[], false);
     assert_eq!(CLEARS.load(Ordering::SeqCst), 1);
     // What hears goes on with its own download, which comes after ffmpeg's where both are due.
-    let quiet = started(&["cli", "events", "mail", "voice"]);
+    let quiet = started(&["cli", "events", "mail", "voice"], false);
     wait_for("the try to hear", || {
         !host_events(&quiet, "files_not_ready").is_empty()
     });
@@ -1857,9 +1867,12 @@ fn an_agent_no_sense_brings_photos_to_gets_no_ffmpeg_and_clears_what_an_earlier_
     assert_eq!(CLEARS.load(Ordering::SeqCst), 2);
     assert!(quiet.host.photo_setup().is_none());
 
-    let _sent = started(&["cli", "telegram"]);
+    let _sent = started(&["cli", "telegram"], false);
     wait_for("ffmpeg's download", || GETS.load(Ordering::SeqCst) > 0);
     assert_eq!(CLEARS.load(Ordering::SeqCst), 2);
+    // Someone installed it after a failed try.
+    let _sent = started(&["telegram"], true);
+    assert_eq!(CLEARS.load(Ordering::SeqCst), 3);
 }
 
 #[test]

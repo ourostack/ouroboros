@@ -53,7 +53,7 @@ fn linux_photos(missing: Option<(String, Option<Waiting>)>) -> (Line, Value) {
         says.push_str(&format!("; {state}"));
         if matches!(waiting, Waiting::Failed(_)) {
             Some(
-                "check that ~/.ouro-cli/tools is writable and has room, GitHub is reachable and curl, tar and xz can run; the daemon tries again by itself",
+                "check that ~/.ouro-cli/tools is writable and has room, GitHub is reachable and curl, tar and xz can run; the daemon tries again within a minute, or after a day if the error names a file to delete to try sooner",
             )
         } else {
             fix
@@ -384,7 +384,9 @@ impl Missing {
             _ if coming => ("waits for its download".into(), None),
             Waiting::Failed(why) => (
                 why.clone(),
-                Some("clear what stops the download; a running daemon tries it every minute"),
+                Some(
+                    "clear what stops the download; a running daemon tries it every minute, or after a day if the error names a file to delete to try sooner",
+                ),
             ),
             Waiting::NotStarted => (
                 "not downloaded".into(),
