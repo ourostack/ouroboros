@@ -641,6 +641,11 @@ impl ModelCatalog {
         self.fetch(self.settled()).1
     }
 
+    /// Tests a backup sign-in without publishing its models to the active lanes' catalog.
+    pub fn lists_models(&self) -> Result<bool, ModelError> {
+        Ok(self.fetch_listing()?.keys().any(|id| !id.trim().is_empty()))
+    }
+
     /// Asks `/models` now: the URL it asked and the ids it lists, sorted. What `doctor` checks a
     /// lane's model against.
     pub fn offered(&self) -> Result<(String, Vec<String>), ModelError> {
