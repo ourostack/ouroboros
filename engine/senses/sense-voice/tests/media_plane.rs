@@ -3430,10 +3430,7 @@ fn an_answer_over_the_opening_is_answered() {
     std::thread::sleep(Duration::from_millis(200));
     assert!(cloud.frames_of("response.create").is_empty());
     hears_it_out(&mut callee, "open:CA-OUT1");
-    assert!(wait_until(WAIT, || cloud
-        .frames_of("response.create")
-        .len()
-        == 1));
+    asked_at_once(&cloud, 1);
     sense.stop();
 }
 
@@ -3471,10 +3468,7 @@ fn a_question_reaches_the_agent_and_its_answer_the_model() {
         std::thread::sleep(Duration::from_millis(200));
         assert!(cloud.frames_of("response.create").is_empty());
         cloud.done("r1", "completed");
-        assert!(wait_until(WAIT, || cloud
-            .frames_of("response.create")
-            .len()
-            == 1));
+        asked_at_once(&cloud, 1);
         cloud.says("r2", "It's Rivers.", 1);
         cloud.done("r2", "completed");
         hears_it_out(&mut callee, "talk:r2");
@@ -3699,9 +3693,7 @@ fn a_new_model_session_knows_the_call_so_far_and_the_open_question() {
         let told = cloud.told(before + 6);
         let answer = told[before + 5]["content"][0]["text"].as_str().unwrap();
         assert!(answer.contains("Rivers"), "{answer}");
-        assert!(wait_until(WAIT, || !cloud
-            .frames_of("response.create")
-            .is_empty()));
+        asked_at_once(&cloud, 1);
         // An answer given is still known after another drop.
         let before = cloud.told(1).len();
         cloud.drop_now.store(true, Ordering::SeqCst);
