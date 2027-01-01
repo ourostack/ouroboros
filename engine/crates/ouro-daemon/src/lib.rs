@@ -7686,6 +7686,7 @@ impl Daemon {
                                 req,
                                 cfg.waiting.as_ref().map(|w| w.wait.since_ms),
                             ),
+                            req.friend_id.clone(),
                             shared,
                             &hooks,
                             self.subagent_turn_config(req, &cfg, &evidence),
@@ -8234,6 +8235,7 @@ impl Daemon {
     fn tools_with_subagents(
         &self,
         origin: Option<ouro_arc::HabitOrigin>,
+        friend: Option<String>,
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
         cfg_preview: TurnConfig,
@@ -8243,7 +8245,7 @@ impl Daemon {
             return Arc::clone(&shared.base_tools);
         }
         let base = self.live_tools(shared);
-        let base = heart::hand_off::asked_by(origin.clone(), &shared.arc, base);
+        let base = heart::hand_off::asked_by(origin.clone(), friend, &shared.arc, base);
         let base = heart::scheduler::writing_for(origin, &shared.files, base);
         let bundle = self.bundle();
         let lane = [LaneName::Outward, LaneName::Inner]
@@ -8493,10 +8495,11 @@ impl Daemon {
             });
         let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
         let asked = history.get(opened).and_then(resume::turn_key);
-        let habit_origin = match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
-            Ok(origin) => origin,
-            Err(err) => return early_err(err.into()),
-        };
+        let (habit_origin, friend) =
+            match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
+                Ok(origin) => origin,
+                Err(err) => return early_err(err.into()),
+            };
         let original_key = history
             .get(opened)
             .and_then(resume::turn_key)
@@ -8553,6 +8556,7 @@ impl Daemon {
         let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
         let mut tools = self.tools_with_subagents(
             habit_origin,
+            friend,
             shared,
             &hooks,
             self.subagent_turn_config(req, &cfg, &evidence),

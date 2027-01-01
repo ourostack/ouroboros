@@ -2303,6 +2303,47 @@ fn a_habit_a_job_makes_says_who_asked_for_the_job() {
     );
 }
 
+/// However a turn makes a job, the job keeps who asked, and so does a job it makes itself.
+#[test]
+fn a_job_keeps_who_asked_for_it() {
+    let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+    let ask = |session: &str, friend: Option<&str>, tool: &str, input: Value| {
+        let mut req = TurnRequest::new(session, &format!("/tool {tool} {input}"));
+        req.trust = Trust::Family;
+        req.friend_id = friend.map(Into::into);
+        req.transport = session
+            .starts_with("scheduled:")
+            .then(|| "scheduler".into());
+        req.inbound_key = Some(format!("{session}:{input}"));
+        let before = w.arc().list_scheduled_tasks().unwrap();
+        let model = Arc::new(SyntheticModel);
+        let report = w.daemon.run_turn_arc(&req, model).unwrap();
+        let tasks = w.arc().list_scheduled_tasks().unwrap();
+        let made = (tasks.into_iter()).find(|t| !before.iter().any(|b| b.id == t.id));
+        let id = made.unwrap_or_else(|| panic!("{}", report.text)).id;
+        let source = w.arc().record_source(ouro_arc::KIND_SCHEDULED_TASKS, &id);
+        (id, source.unwrap().said_by)
+    };
+    let reminder = || json!({"title": "Trams", "prompt": "Compare them.", "in_minutes": 90});
+    let watch = json!({"command": "sleep 600", "wake_on": "exit", "expires_in_minutes": 5});
+    let nora = Some("friend-nora".to_string());
+    let chat = "teams:conv-nora";
+    for (tool, input) in [
+        ("hand_off", comparison()),
+        ("schedule_task", reminder()),
+        ("shell", watch),
+    ] {
+        let (id, asked) = ask(chat, nora.as_deref(), tool, input);
+        assert_eq!(asked, nora, "{tool}");
+        let job = format!("scheduled:{id}");
+        let (_, asked) = ask(&job, None, "schedule_task", reminder());
+        assert_eq!(asked, nora, "from a job {tool} made");
+    }
+    let unasked = json!({"title": "Fares", "prompt": "Check them.", "in_minutes": 90});
+    let (_, asked) = ask(chat, None, "schedule_task", unasked);
+    assert_eq!(asked, None, "nobody is guessed");
+}
+
 impl World {
     /// Lets the scheduler do all that is due for a while, whatever fails.
     fn run_on(&self) {

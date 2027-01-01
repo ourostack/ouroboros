@@ -657,18 +657,21 @@ impl Daemon {
     }
 
     /// An approval can arrive from someone else. Recover only the opening request's
-    /// identity and address, never the approver's or the text of the conversation.
+    /// identity and address, never the approver's or the text of the conversation. Beside it is
+    /// the friend who asked, by id.
     pub(crate) fn resumed_habit_origin(
         &self,
         store: &ArcStore,
         session: &str,
         key: Option<&str>,
-    ) -> ouro_arc::Result<Option<ouro_arc::HabitOrigin>> {
+    ) -> ouro_arc::Result<(Option<ouro_arc::HabitOrigin>, Option<String>)> {
         // `run_habit_now` runs a habit without a key or a journal row.
         let unasked = session
             .starts_with("habit:")
             .then_some(ouro_arc::HabitOrigin::SelfMade);
-        let Some(key) = key else { return Ok(unasked) };
+        let Some(key) = key else {
+            return Ok((unasked, None));
+        };
         let key = ouro_arc::answers(key);
         let sql = "SELECT json_object(
             'session', payload ->> '$.session',
@@ -679,10 +682,10 @@ impl Daemon {
             'friend', payload ->> '$.friend_id', 'name', payload ->> '$.sender_name'
         ) FROM inbound_journal WHERE idempotency_key = ?1";
         let Some(row) = store.find_payload(sql, &[key])? else {
-            return Ok(unasked);
+            return Ok((unasked, None));
         };
         let Some(sense) = row["sense"].as_str() else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let session = match row["chat"].as_str() {
             Some(chat) => format!("{sense}:{chat}"),
@@ -701,7 +704,7 @@ impl Daemon {
                 row["name"].as_str().map(str::to_owned),
             ),
         };
-        Ok(self.new_habit_origin(&req, None))
+        Ok((self.new_habit_origin(&req, None), req.friend_id))
     }
 }
 
