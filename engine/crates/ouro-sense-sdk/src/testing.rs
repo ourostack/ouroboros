@@ -217,11 +217,18 @@ impl MockHost {
         }
     }
 
-    /// The next frame the plugin sent, oldest first. Waits [`PATIENCE`] for it, as do
-    /// [`MockHost::next_method`] and [`MockHost::next_response`]: use these for what should come.
+    /// The next frame the plugin sent, oldest first, passing heartbeats by: one can come at any
+    /// moment on a busy machine. Waits [`PATIENCE`] for it, as do [`MockHost::next_method`] and
+    /// [`MockHost::next_response`]: use these for what should come.
     /// The `recv` functions take a limit, for what should not come and for time that is measured.
     pub fn next(&self) -> Option<Frame> {
-        self.recv(PATIENCE)
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let frame = self.recv(deadline.saturating_duration_since(Instant::now()))?;
+            if frame_method(&frame) != Some(method::HEALTH) {
+                return Some(frame);
+            }
+        }
     }
 
     /// [`MockHost::recv_method`] with [`PATIENCE`].

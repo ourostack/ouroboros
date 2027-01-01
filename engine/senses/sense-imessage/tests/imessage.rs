@@ -2757,7 +2757,7 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
         ],
     };
     let attempt = posts.push(&host, &sense, 401, method::OUTBOUND, &out, None);
-    // The very next frame has to be the receipt.
+    // The very next frame, heartbeats aside, has to be the receipt.
     match host.next() {
         Some(Frame::Response {
             id: 401,
@@ -2775,9 +2775,6 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
         }
         Some(Frame::Request { id, .. }) => {
             panic!("expected attachment success 401, got request {id}")
-        }
-        Some(Frame::Notification { method: name, .. }) if name == method::HEALTH => {
-            panic!("expected attachment success 401, got a heartbeat")
         }
         Some(Frame::Notification { .. }) => {
             panic!("expected attachment success 401, got a notification")
