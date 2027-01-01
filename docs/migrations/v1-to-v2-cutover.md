@@ -348,7 +348,7 @@ By hand, and on other systems:
      --offset-file ~/AgentBundles/<agent>.ouro/state/senses/telegram/offset
    ```
 
-   With `--offset-file` it asks Telegram for new messages, so nothing on the internet has to reach this machine. To have Telegram call a webhook instead, pass `--listen <addr:port> --webhook-secret-file <path> --sent-file <path>`. The last is where it records how far each message with files got, so a restart doesn't send a file twice; with `--offset-file` it goes beside that file.
+   With `--offset-file` it asks Telegram for new messages, so nothing on the internet has to reach this machine. To have Telegram call a webhook instead, pass `--listen <addr:port> --webhook-secret-file <path> --sent-file <path>`. The last is where it records how far each message got, so a restart doesn't send any of it twice; with `--offset-file` it goes beside that file.
 
    Photos, voice notes, videos, stickers and files people send are kept in `staging` beside the offset file. The agent opens only what is under its bundle's `state/senses/`, so keep the offset file there, or pass `--staging-dir ~/AgentBundles/<agent>.ouro/state/senses/telegram/staging`. A webhook always needs `--staging-dir`; without it the agent is told a file came and that it couldn't be kept. Telegram gives bots files of up to 20 MB, and the agent is told when one was bigger.
 

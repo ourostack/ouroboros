@@ -100,10 +100,11 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 // for the response to reach us; margin is a guess, not a measured transport bound.
 const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
 
-/// How long to wait for a message's receipt. A sense may upload its `files` one at a time.
+/// How long to wait for a message's receipt. A sense may send its text in several messages, and
+/// upload its files one at a time.
 fn receipt_timeout(transport: &str, attachments: &[AttachmentRef]) -> Duration {
     let files = attachments.len();
-    if transport == "telegram" && files > 0 {
+    if transport == "telegram" {
         return UploadTimes::default().whole_message(attachments.iter().map(|a| a.bytes));
     }
     // #4015, 2026-12-27: allow a second send for the caption if an older peer
@@ -7773,6 +7774,11 @@ impl Host {
         // pause or as too late. An attempt from before this call may have gone out.
         let mut still_unsent =
             retry.is_none() && turn.is_some_and(owed::is_owed_replay) && self.plain_answer(key);
+        // What the last try that got only part of it there said.
+        let mut stopped_partway: Option<RpcError> = None;
+        // An attempt from before this call may have got some of a streamed answer there. A sense
+        // that refuses every try as too late never looked.
+        let mut earlier_unknown = retry.is_some() && params.kind == OutboundKind::StreamFinal;
         loop {
             let error = match self.send_journaled(link, key, params, approval.clone(), retry) {
                 Ok(()) => return true,
@@ -7795,6 +7801,10 @@ impl Host {
             };
             let retryable =
                 refused.is_some_and(|e| matches!(e.code, code::RETRYABLE | code::BACKPRESSURE));
+            earlier_unknown &= refused.is_none_or(RpcError::is_too_late);
+            if let Some(e) = refused.filter(|_| error.partial().is_some()) {
+                stopped_partway = Some(e.clone());
+            }
             // A recovery lookup can carry a retryable transport code and still say
             // definitively that nothing went. Once its waits are spent, don't hide it as unknown.
             let recovering_message = retry.filter(|_| {
@@ -7895,6 +7905,17 @@ impl Host {
                     if let Some(attempt) = recovering_message {
                         return self.park_imessage(key, attempt, &detail, partial);
                     }
+                    let unknown = RpcError::new(code::UNCONFIRMED, e.message.clone());
+                    // A later try may never have begun, which says nothing of what is there.
+                    let (e, detail, partial) = match &stopped_partway {
+                        Some(known) if e.code != code::UNCONFIRMED => {
+                            let detail =
+                                failure_detail(&self.inner.config.redactor, &known.message);
+                            (known, detail, true)
+                        }
+                        None if earlier_unknown => (&unknown, detail, false),
+                        _ => (e, detail, partial),
+                    };
                     if let Err(error) =
                         self.inner
                             .store
@@ -8083,11 +8104,12 @@ impl Host {
 
     /// The original answer is now `unknown`: it may have partly landed.
     /// A streamed answer that could not be finished goes out whole as a new message, once, unless
-    /// it may already be there whole; anything else that said something is told to the agent on its next turn there.
+    /// part or all of it is already there for good; anything else that said something is told to the agent on its next turn there.
     fn give_up(&self, link: &SenseLink, params: &OutboundParams, refusal: &RpcError) -> bool {
         let key = params.idempotency_key.as_str();
         let says_something = !params.text.trim().is_empty() || params.composed_ui.is_some();
-        let may_be_whole = refusal.code == code::UNCONFIRMED;
+        let partial = refusal.data.as_ref().is_some_and(|d| d["partial"] == true);
+        let would_repeat = partial || refusal.code == code::UNCONFIRMED;
         // The host chose where its own words go, so when nothing went there (the message is gone,
         // or can't be looked up) they go to the main chat. The agent hears of its own sends.
         // A second copy isn't followed by a third: recovery looks for one, and the message stays
@@ -8103,7 +8125,7 @@ impl Host {
                 .as_ref()
                 .is_some_and(|d| d["nothing_sent"] == true);
         let unfinished = params.kind == OutboundKind::StreamFinal;
-        if (unfinished || misplaced) && says_something && !may_be_whole {
+        if (unfinished || misplaced) && says_something && !would_repeat {
             self.emit("outbound_sent_whole", Level::Warn, &[("key", json!(key))]);
             let whole = OutboundParams {
                 idempotency_key: format!("{key}:whole"),
@@ -8115,7 +8137,8 @@ impl Host {
             return self.deliver_params(link, &whole, None, key.starts_with(OWNER_NOTICE));
         }
         if says_something {
-            self.tell_agent(params, &refusal.message);
+            let sure = refusal.code != code::UNCONFIRMED;
+            self.tell_how_far(params, &refusal.message, partial, sure);
         }
         true
     }
@@ -8123,12 +8146,29 @@ impl Host {
     /// Leaves the agent a note, read at the top of its next turn in the conversation, that an
     /// answer of its there may not have arrived. When nothing else reached that chat either, the
     /// store owes its message again (`ouro_arc::REPLY_UNCONFIRMED`), which wakes the agent and
-    /// replaces the note ([`Self::take_notes`]). Only answers: the agent already hears of a send
-    /// of its own that failed, and a notice is the host's.
+    /// replaces the note ([`Self::take_notes`]). Only what a turn wrote, its answer or its
+    /// words before a tool call: the agent already hears of a send of its own that failed, and a
+    /// notice is the host's.
     fn tell_agent(&self, params: &OutboundParams, reason: &str) {
+        self.tell_how_far(params, reason, false, false);
+    }
+
+    /// [`Self::tell_agent`], where a `partial` reason says what became of each part. Only the note
+    /// says that, so an owed message doesn't replace it. Unless it is `sure`, all of it may be
+    /// there: a part's answer was lost.
+    fn tell_how_far(&self, params: &OutboundParams, reason: &str, partial: bool, sure: bool) {
         let key = params.idempotency_key.as_str();
         self.alert("outbound_failed", key, reason);
-        if !key.starts_with("out:") {
+        let wrote = key.starts_with("out:")
+            || params.kind == OutboundKind::StreamFinal
+            || key
+                .strip_suffix(":whole")
+                .is_some_and(|first| self.was_streamed(first));
+        // The host closes a failed turn's stream with nothing in it.
+        let empty = params.text.trim().is_empty()
+            && params.composed_ui.is_none()
+            && params.attachments.is_empty();
+        if !wrote || empty {
             return;
         }
         let words = if params.text.trim().is_empty() {
@@ -8146,15 +8186,35 @@ impl Host {
         let reason = failure_detail(&self.inner.config.redactor, reason);
         let next = if params.transport == "imessage" {
             owed::CHECK_IMESSAGE
+        } else if partial && !sure {
+            "Check the chat, then send only what isn't there."
+        } else if partial {
+            "If it still matters, send only what didn't arrive."
         } else {
             "If it still matters, say it again."
         };
-        let note = format!(
-            "[Ouro: your earlier reply here may not have fully arrived ({reason}). They may have \
-             seen part of it or none. It began: \"{start}\". {next}]"
-        );
+        let came = if partial && sure {
+            format!("only partly arrived ({reason}).")
+        } else if partial {
+            format!("may not have fully arrived ({reason}).")
+        } else {
+            format!("may not have fully arrived ({reason}). They may have seen part of it or none.")
+        };
+        let note = format!("[Ouro: your earlier reply here {came} It began: \"{start}\". {next}]");
         let chat = conv_key(&params.transport, &params.conversation_id);
-        self.leave_note(&chat, key, &note);
+        let kept_apart = format!("partial:{key}");
+        self.leave_note(&chat, if partial { &kept_apart } else { key }, &note);
+    }
+
+    /// Whether `key` ended a stream. A notice's second copy goes as a message either way, and only
+    /// words the agent wrote are streamed.
+    fn was_streamed(&self, key: &str) -> bool {
+        let stored = self.inner.store.side_effect_payload(key);
+        let Ok(Some(stored)) = stored else {
+            return false;
+        };
+        serde_json::from_value::<OutboundParams>(stored)
+            .is_ok_and(|p| p.kind == OutboundKind::StreamFinal)
     }
 
     fn leave_note(&self, ck: &str, key: &str, note: &str) {
@@ -10779,7 +10839,8 @@ mod card_tests {
         assert!(receipt_timeout("a2a", &files(1, 9)) >= SEND_TIMEOUT * 2);
         assert_eq!(receipt_timeout("teams", &[]), SEND_TIMEOUT);
         assert_eq!(receipt_timeout("teams", &files(2, 9)), SEND_TIMEOUT * 5);
-        assert_eq!(receipt_timeout("telegram", &[]), SEND_TIMEOUT);
+        // The last part of a text starts up to 30 s in, and may take 30 s itself.
+        assert!(receipt_timeout("telegram", &[]) > Duration::from_secs(60));
         // 20 MB at 2 Mbps takes 80 s, and a picture may go twice.
         let twice = Duration::from_secs(160);
         assert!(receipt_timeout("telegram", &files(1, 20_000_000)) > twice);

@@ -285,7 +285,8 @@ impl Lines {
 }
 
 /// How long stopping waits for sends still going. #5629, 2026-12-31: as long as the host waits
-/// for a message without files; a guess for longer uploads, which a restart then can't confirm.
+/// for one short message; a guess for long texts and uploads, where a restart can't confirm the
+/// part that was on its way.
 const STOP_WAITS: Duration = Duration::from_secs(15);
 
 struct State {
