@@ -887,7 +887,7 @@ fn update<T>(
 }
 
 /// `input[key]` as it was written, `None` when missing or blank.
-fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input[key].as_str().filter(|s| !s.trim().is_empty())
 }
 

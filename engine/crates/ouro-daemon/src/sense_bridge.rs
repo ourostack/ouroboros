@@ -967,6 +967,14 @@ fn default_transport(sense_id: &str) -> &str {
     }
 }
 
+/// The transport that begins the names of `sense_id`'s chats.
+pub(crate) fn transport_in(bundle_root: &Path, sense_id: &str) -> String {
+    let agent = std::fs::read(bundle_root.join("agent.json")).unwrap_or_default();
+    let agent: Value = serde_json::from_slice(&agent).unwrap_or_default();
+    let set = agent["senses"][sense_id]["transport"].as_str();
+    set.unwrap_or_else(|| default_transport(sense_id)).into()
+}
+
 /// Default Unix domain socket path for out-of-process sense plugins (`<bundle>/state/sense.sock`).
 pub fn default_sense_socket_path(bundle_root: &Path) -> PathBuf {
     bundle_root.join("state").join("sense.sock")

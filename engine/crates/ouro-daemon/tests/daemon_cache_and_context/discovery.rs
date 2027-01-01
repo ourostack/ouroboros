@@ -149,7 +149,7 @@ fn a_friends_chat_starts_with_the_way_to_get_what_it_cant_open() {
 }
 
 #[test]
-fn private_memory_tools_are_offered_and_found_only_for_own_and_family() {
+fn private_memory_tools_are_offered_and_found_only_where_they_open() {
     for settings in [json!({"desk":false}), json!({"desk":false,"frontTools":[]})] {
         let deferred = settings.get("frontTools").is_some();
         let dir = tempfile::tempdir().unwrap();
@@ -190,6 +190,8 @@ fn private_memory_tools_are_offered_and_found_only_for_own_and_family() {
             assert!(found("list_skills"));
             let allowed = matches!(trust, Trust::Own | Trust::Family);
             for name in ["look_up", "arc_query", "desk_search"] {
+                // A guest's turn looks up what was said in its own chat.
+                let allowed = allowed || name == "look_up";
                 let deferred = deferred || name != "look_up";
                 let tool = tools.iter().find(|t| t.name == name);
                 assert_eq!(tool.map(|t| t.defer_loading), allowed.then_some(deferred));

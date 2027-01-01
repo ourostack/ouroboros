@@ -1,5 +1,5 @@
 //! Heart: the beat, and only the beat. The scheduler that fires habits and reminders on time,
-//! the tools the agent uses to set its own rhythm, and the upkeep that keeps
+//! the tools the agent uses to set its own rhythm, the daily look back, and the upkeep that keeps
 //! `state/` bounded.
 
 pub(crate) mod asks;
@@ -7,6 +7,7 @@ mod asks_to_cards;
 pub(crate) mod cards;
 mod cares;
 pub mod copies;
+pub mod daily;
 pub(crate) mod family_reviews;
 pub mod git;
 mod keep_checking;

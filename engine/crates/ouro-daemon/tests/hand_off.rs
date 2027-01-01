@@ -2645,12 +2645,8 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
             let (tools, told) = holds(sense, trust);
             assert!(told, "{sense}");
             assert_eq!(tools, everywhere, "{sense}");
-            assert_eq!(
-                tools.iter().any(|t| t == "look_up"),
-                trust == Trust::Family,
-                "{sense} {trust:?}"
-            );
             for name in [
+                "look_up",
                 "hand_off",
                 "cancel_scheduled_task",
                 "send_message",

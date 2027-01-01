@@ -619,7 +619,7 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
     read_only.sort();
     read_only.dedup();
     assert!(read_only.iter().any(|name| name == "sense_status"));
-    for private in ["look_up", "arc_query", "desk_search"] {
+    for private in ["arc_query", "desk_search"] {
         assert!(!read_only.iter().any(|name| name == private));
     }
     assert!(!read_only.iter().any(|name| name == "desk_record_write"));

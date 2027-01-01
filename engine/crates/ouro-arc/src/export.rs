@@ -342,6 +342,12 @@ pub fn export_snapshots_with_options(
         assert_state_ignored(bundle_dir)?;
     }
     let arc = bundle_dir.join("arc");
+    // It holds what people wrote. Closing the folder closes every file in it, those that Git
+    // brings from another machine too.
+    std::fs::create_dir_all(&arc).map_err(|e| io_err(&arc, e))?;
+    // It may be a link to another disk. One that another account owns stays as it is.
+    #[cfg(unix)]
+    let _ = ouro_core::private_files::close_to_others(&arc.join("."));
     let prev_manifest = load_manifest(store);
     let mut next_manifest = BTreeMap::new();
     let files = collect(store)?;
