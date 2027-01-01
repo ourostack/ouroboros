@@ -45,6 +45,8 @@ pub mod codes {
     /// The sense told the daemon it is broken, or needs setting up.
     pub const SENSE_REPORTS_ERROR: &str = "sense_reports_error";
     pub const INTAKE_BUSY: &str = "intake_busy";
+    /// The model provider refuses the agent's sign-in, so the sense's messages go unanswered.
+    pub const SENSE_MODEL_REJECTED: &str = "sense_model_rejected";
     /// Replies on the sense went out with no delivery receipt.
     pub const SENSE_SENDS_UNCONFIRMED: &str = "sense_sends_unconfirmed";
     /// The latest message on a chat sense has waited too long with no reply.
@@ -308,6 +310,11 @@ pub fn check(
     copies: &dyn Fn() -> Value,
 ) -> Vec<SenseVerdict> {
     let copies = std::cell::LazyCell::new(copies);
+    let provider = bundle.agent.outward.provider.as_deref();
+    let renew = crate::providers::sign_in(
+        &ouro_core::ouro_cli::agent_word(bundle.root()),
+        provider.unwrap_or("<provider>"),
+    );
     let restart = crate::heart::launchd::restart_command(bundle.root());
     let enabled = bundle
         .agent
@@ -318,7 +325,7 @@ pub fn check(
         .map(|(id, _)| {
             let activity = read_activity(db, id, now_ms);
             let progress = turn_progress(turns, &activity);
-            let found = verdict(id, live, &restart, activity, progress, now_ms, redactor);
+            let found = verdict(id, live, (&restart, &renew), activity, progress, now_ms, redactor);
             // One connected here gets the messages that come here, even paused.
             let off_here = live.is_some_and(|live| {
                 let entry = live_entry(live, id).unwrap_or(&Value::Null);
@@ -436,7 +443,7 @@ fn crowded(refused: &Value, now: u64, redactor: &SecretRedactor) -> Option<(Stri
 fn verdict(
     id: &str,
     live: Option<&Value>,
-    restart: &str,
+    (restart, renew): (&str, &str),
     activity: SenseActivity,
     progress: Option<TurnProgress>,
     now_ms: u64,
@@ -479,6 +486,10 @@ fn verdict(
             RepairActor::AgentRunnable,
         );
     }
+    // Only for Teams so far (ourostack/ouroboros#3266): it answers every message with HTTP 200, so
+    // nobody there can tell that none is answered.
+    let refused = id == "teams" && entry["model_login_rejected"] == true;
+    const REFUSED: &str = "the model provider refuses the agent's sign-in, so messages are taken in and go unanswered";
     let status = entry["health"]["status"].as_str().unwrap_or("ready");
     if matches!(status, "error" | "needs_config") {
         let detail = entry["health"]["detail"]
@@ -493,9 +504,23 @@ fn verdict(
             format!("fix what sense-{id} names, then check again; its log has the details")
         };
         return red(
-            detail,
+            if refused {
+                format!("{detail}; also, {REFUSED}")
+            } else {
+                detail
+            },
             codes::SENSE_REPORTS_ERROR,
             fix,
+            RepairActor::AgentRunnable,
+        );
+    }
+    if refused {
+        return red(
+            format!("connected, but {REFUSED}"),
+            codes::SENSE_MODEL_REJECTED,
+            format!(
+                "sign in again: {renew}; a message that still waits is answered after that. `ouro-v2 doctor --probe` asks every configured model, in case another one's sign-in is the lost one"
+            ),
             RepairActor::AgentRunnable,
         );
     }
@@ -1799,7 +1824,7 @@ mod tests {
             let found = verdict(
                 "imessage",
                 Some(&l),
-                "",
+                ("", ""),
                 activity,
                 progress,
                 NOW,
@@ -2432,6 +2457,60 @@ mod tests {
         );
         let down = run(None, false, true, json!(["imessage"]));
         assert_eq!(down.problem.unwrap().code, codes::DAEMON_NOT_RUNNING);
+    }
+
+    #[test]
+    fn teams_says_when_the_model_refuses_the_sign_in_and_still_shows_a_failing_connector() {
+        let dir = tempfile::tempdir().unwrap();
+        let senses = json!({"teams": {"enabled": true}, "mail": {"enabled": true}});
+        let b = bundle(dir.path(), senses);
+        let db = bundle_db_path(b.root());
+        let with = |health: Option<Value>| {
+            let entries = ["teams", "mail"].map(|id| {
+                let mut entry = connected(id);
+                entry["model_login_rejected"] = json!(true);
+                if let Some(health) = &health {
+                    entry["health"] = health.clone();
+                }
+                entry
+            });
+            let all = run(&b, &db, Some(&live(json!(entries), false)));
+            let teams = all.iter().find(|v| v.sense == "teams").unwrap().clone();
+            let mail = all.iter().find(|v| v.sense == "mail").unwrap().clone();
+            (teams, mail)
+        };
+        let (teams, mail) = with(None);
+        let problem = teams.problem.unwrap();
+        assert_eq!(problem.code, codes::SENSE_MODEL_REJECTED);
+        assert_eq!(
+            teams.says,
+            "connected, but the model provider refuses the agent's sign-in, so messages are taken in and go unanswered"
+        );
+        assert!(problem.fix.contains("--provider "), "{}", problem.fix);
+        assert!(
+            problem.fix.contains(
+                "; a message that still waits is answered after that. `ouro-v2 doctor --probe` asks"
+            ),
+            "{}",
+            problem.fix
+        );
+        assert!(mail.ok());
+
+        let mut entry = connected("teams");
+        entry["model_login_rejected"] = json!(true);
+        let paused = run(&b, &db, Some(&live(json!([entry]), true)));
+        let teams = paused.iter().find(|v| v.sense == "teams").unwrap();
+        assert_eq!(
+            teams.problem.as_ref().unwrap().code,
+            codes::SENSE_MODEL_REJECTED,
+            "pausing still answers people, so it cannot hide a refused sign-in"
+        );
+
+        let failing = json!({"status": "error", "detail": "3 sends to Teams failed in a row"});
+        let (teams, _) = with(Some(failing));
+        assert_eq!(teams.problem.unwrap().code, codes::SENSE_REPORTS_ERROR);
+        assert!(teams.says.starts_with("3 sends to Teams failed in a row"));
+        assert!(teams.says.contains("refuses the agent's sign-in"));
     }
 
     #[test]

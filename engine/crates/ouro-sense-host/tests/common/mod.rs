@@ -402,6 +402,8 @@ pub struct FnRunner {
     pub sent_by: Mutex<Vec<String>>,
     /// The messages each of those sent, by whether it is known to have arrived.
     pub sends_arrive: Mutex<Vec<bool>>,
+    /// Whether its model's provider refuses the sign-in.
+    pub refused: std::sync::atomic::AtomicBool,
 }
 
 impl FnRunner {
@@ -426,6 +428,7 @@ impl FnRunner {
             }),
             sent_by: Mutex::default(),
             sends_arrive: Mutex::new(vec![true]),
+            refused: false.into(),
         })
     }
 }
@@ -433,6 +436,10 @@ impl FnRunner {
 impl TurnRunner for FnRunner {
     fn goes_on(&self, _: &str, _: &str) -> Result<bool, String> {
         Ok(self.goes_on.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn model_refused(&self) -> bool {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn already_sent(
         &self,

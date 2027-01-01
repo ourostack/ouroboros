@@ -601,6 +601,17 @@ pub struct PauseParams {
     pub paused: bool,
 }
 
+/// The host's answer to a sense's heartbeat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeartbeatAnswer {
+    #[serde(flatten)]
+    pub meta: HostMeta,
+    /// The agent's model provider refuses its sign-in, so messages are taken in and go
+    /// unanswered. A host too old to say leaves it out.
+    #[serde(default)]
+    pub model_login_rejected: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShutdownParams {
     #[serde(flatten)]

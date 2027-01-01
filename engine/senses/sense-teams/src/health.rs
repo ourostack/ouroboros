@@ -45,13 +45,21 @@ pub struct SendHealthSnapshot {
 }
 
 /// The `GET /health` body: [`SendHealthSnapshot`]'s counters plus the live link facts.
-/// `ok` holds only when the sense is linked to the host and outbound sends are healthy, since
-/// either one failing leaves Teams unanswered.
+/// `ok` holds only when the sense is linked to the host, outbound sends are healthy and the
+/// agent's model provider doesn't refuse its sign-in, since any one of them leaves Teams
+/// unanswered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthReport {
     pub ok: bool,
     /// The Sense Protocol link to the Ouroboros host is up.
     pub connected: bool,
+    /// The link and the sends to Teams work, whatever the model does.
+    #[serde(default)]
+    pub teams_ok: bool,
+    /// The agent's model provider refuses its sign-in, as the host said in its last heartbeat
+    /// answer: messages are taken in and go unanswered.
+    #[serde(default)]
+    pub model_login_rejected: bool,
     /// Conversation references saved to the conversations file, so proactive sends survive a
     /// restart (0 when no file is configured).
     pub persisted_routes: usize,
@@ -73,10 +81,18 @@ pub struct HealthReport {
 }
 
 impl HealthReport {
-    pub fn new(send: SendHealthSnapshot, connected: bool, persisted_routes: usize) -> Self {
+    pub fn new(
+        send: SendHealthSnapshot,
+        connected: bool,
+        model_login_rejected: bool,
+        persisted_routes: usize,
+    ) -> Self {
+        let teams_ok = send.ok && connected;
         Self {
-            ok: send.ok && connected,
+            ok: teams_ok && !model_login_rejected,
             connected,
+            teams_ok,
+            model_login_rejected,
             persisted_routes,
             consecutive_send_failures: send.consecutive_send_failures,
             last_error: send.last_error,
@@ -119,12 +135,14 @@ impl Probes {
     }
 }
 
-/// Everything `GET /health` reads: the send and webhook counters, plus two live probes (is the
-/// host link up, how many conversation references persist). The probes are closures, so the
+/// Everything `GET /health` reads: the send and webhook counters, plus three live probes (is the
+/// host link up, does the model's provider refuse the sign-in, how many conversation references
+/// persist). The probes are closures, so the
 /// listener holds no strong reference to the protocol client or the hub.
 pub struct HealthSources {
     pub send: Arc<SendHealth>,
     pub connected: Box<dyn Fn() -> bool + Send + Sync>,
+    pub model_login_rejected: Box<dyn Fn() -> bool + Send + Sync>,
     pub persisted_routes: Box<dyn Fn() -> usize + Send + Sync>,
     pub app_id: String,
     pub probes: Probes,
@@ -135,6 +153,7 @@ impl HealthSources {
         let mut report = HealthReport::new(
             self.send.snapshot(),
             (self.connected)(),
+            (self.model_login_rejected)(),
             (self.persisted_routes)(),
         );
         report.app_id.clone_from(&self.app_id);
