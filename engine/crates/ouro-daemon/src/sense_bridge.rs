@@ -384,6 +384,7 @@ impl DaemonTurnRunner {
         turn.reply_to = req.reply_to.clone();
         turn.clean_context = req.clean_context;
         turn.answers = req.answers.clone();
+        turn.askers.clone_from(&req.askers);
         turn.inbound_key = req.inbound_key.clone();
         turn
     }

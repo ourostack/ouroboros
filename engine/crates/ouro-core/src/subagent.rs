@@ -526,6 +526,7 @@ impl SubagentTools {
                     );
                 }
                 SubagentState::Finished(result) => {
+                    crate::exec::report_read(&handle.id);
                     return ToolOutcome::ok(serde_json::to_string(&result).unwrap_or_default());
                 }
                 SubagentState::Unknown => {

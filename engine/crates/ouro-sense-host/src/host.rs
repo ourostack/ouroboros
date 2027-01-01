@@ -4825,6 +4825,8 @@ impl Host {
             preface: None,
             with_owed: false,
             put_back: false,
+            also_answers: Vec::new(),
+            askers: Vec::new(),
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -5148,6 +5150,7 @@ impl Host {
                 self.note_shown(&ctx.job.key, &owed::quoted_whole(&owed, true));
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
+            ctx.owes(&owed);
             let brief = self.take_notes(ctx, &ck, &owed)
                 + &self.owed_replay_brief(&owed, self.tried_here(&ctx.job.key));
             let session_id = ctx.session_id.clone();
@@ -5325,6 +5328,7 @@ impl Host {
                 self.note_shown(&ctx.job.key, &owed::quoted_whole(&owed, false));
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
+            ctx.owes(&owed);
             ctx.preface = Some(self.owed_preface(&owed));
             ctx.with_owed = true;
         }
@@ -5374,6 +5378,12 @@ impl Host {
             cancel.set_taken_at(began);
         }
         self.open_mailbox(ck, session_id, &cancel);
+        let mut answers = vec![side::asked_in(&ctx.origin.key).to_string()];
+        for key in ctx.also_answers.iter().map(|key| side::asked_in(key)) {
+            if !answers.iter().any(|k| k == key) {
+                answers.push(key.into());
+            }
+        }
         let req = TurnRequest {
             session_id: session_id.to_string(),
             text,
@@ -5384,7 +5394,8 @@ impl Host {
             group: self.group_of(job),
             reply_to: self.turn_reply_to(ctx, session_id),
             clean_context: ctx.recovering,
-            answers: Some(ctx.origin.key.clone()),
+            answers,
+            askers: ctx.askers.clone(),
             inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();
@@ -6134,6 +6145,9 @@ impl Host {
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
+        ctx.owes(&earlier);
+        // All it read is from the one person whose message it opened with.
+        ctx.also_answers.extend(self.read_by_turn(&ck));
         let mut shown: Vec<String> = owed::quoted_whole(&earlier, false)
             .iter()
             .map(|m| m.inbound_key.clone())
@@ -11179,6 +11193,26 @@ struct Ctx<'a> {
     with_owed: bool,
     /// A pause held its answer, so the turn runs again at the next resume.
     put_back: bool,
+    /// The chat's owed messages it was asked to answer too, by key.
+    also_answers: Vec<String>,
+    /// Who wrote its message and those, when that is several people.
+    askers: Vec<String>,
+}
+
+impl Ctx<'_> {
+    /// It is asked to answer the chat's `owed` messages too.
+    fn owes(&mut self, owed: &[OwedMessage]) {
+        let mut askers = vec![self.job.params.sender_external_id.clone()];
+        let wrote = |m: &OwedMessage| {
+            let who = m.payload["params"]["sender_external_id"].as_str();
+            who.unwrap_or_default().to_string()
+        };
+        askers.extend(owed.iter().map(wrote));
+        askers.sort();
+        askers.dedup();
+        self.askers = if askers.len() > 1 { askers } else { Vec::new() };
+        self.also_answers = owed.iter().map(|m| m.inbound_key.clone()).collect();
+    }
 }
 
 #[derive(Default)]

@@ -682,7 +682,8 @@ fn when_nothing_gets_through_the_agent_is_told_on_its_next_turn_there() {
         next.contains("you replied, but it may not have arrived"),
         "{next}"
     );
-    assert!(next.contains("> tell me"), "{next}");
+    let words = format!("> tell me\n  Your reply was:\n  > {ANSWER}\n");
+    assert!(next.contains(&words), "{next}");
     assert!(!next.contains("[Ouro:"), "told one way: {next}");
     assert!(next.ends_with("hello?"), "{next}");
     // Told once.
@@ -758,7 +759,7 @@ fn an_answer_a_crash_left_unconfirmable_wakes_the_agent_once_however_often_it_re
     }
     let brief = turns.lock().unwrap()[0].clone();
     assert!(
-        brief.contains("(you replied, but it may not have arrived; if it still matters, say again what didn't):\n  > is it safe?"),
+        brief.contains("(you replied, but it may not have arrived; if it still matters, say again what didn't):\n  > is it safe?\n  Your reply was:\n  > "),
         "{brief}"
     );
     let first = rig.store.get_side_effect("out:chat:chat-dm:t1:1").unwrap();
