@@ -847,6 +847,8 @@ pub struct Copies {
     state: Mutex<State>,
     /// Held while git runs, so two never do at once.
     git: Mutex<()>,
+    /// Takes the remote's place for the notes, in tests only.
+    handed: Option<HandedNotes>,
     /// How long one git command may take. Its own, so a test can hold one for longer.
     git_limit: Duration,
     stop: AtomicBool,
@@ -1028,6 +1030,11 @@ fn unseal_bytes(line: &str, key: &XChaCha20Poly1305) -> Option<Vec<u8>> {
 /// Machines whose note can't be read, with when each wrote it.
 type Unread = Vec<(String, u64)>;
 
+/// Notes that copies in one process hand each other without the remote: each machine's, with when it
+/// was written, encrypted as on the remote. For tests of what copies do with the notes they hear:
+/// with git, starting its processes takes most of their time.
+pub type HandedNotes = Arc<Mutex<BTreeMap<String, (u64, String)>>>;
+
 /// Every copy's note as last fetched, and the machines whose note can't be read, with when it
 /// was written.
 fn read_notes(place: &Place) -> Option<(Vec<Note>, Unread)> {
@@ -1036,6 +1043,11 @@ fn read_notes(place: &Place) -> Option<(Vec<Note>, Unread)> {
     c.arg("--format=%(refname) %(committerdate:unix) %(contents:subject)");
     c.arg(REFS);
     let said = run_until(c, None, GIT_LIMIT, &AtomicBool::new(false)).ok()?;
+    unseal_notes(place, &said)
+}
+
+/// The notes in `said`, a line each: where it is kept, when it was written, and its text.
+fn unseal_notes(place: &Place, said: &str) -> Option<(Vec<Note>, Unread)> {
     let key = key(&place.bundle);
     let (mut notes, mut unread) = (Vec::new(), Vec::new());
     for line in said.lines() {
@@ -1073,11 +1085,21 @@ impl Copies {
             log,
             state: Mutex::new(state),
             git: Mutex::new(()),
+            handed: None,
             git_limit: GIT_LIMIT,
             stop: AtomicBool::new(false),
             kicked: (Mutex::new(false), Condvar::new()),
             calls: calls::Calls::default(),
         }
+    }
+
+    /// Has it give and hear notes through `handed` in place of the remote. What reads the notes
+    /// from disk, such as [`report`], hears of none.
+    #[cfg(feature = "handed-notes")]
+    #[must_use]
+    pub fn with_handed_notes(mut self, handed: HandedNotes) -> Self {
+        self.handed = Some(handed);
+        self
     }
 
     fn git(&self, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
@@ -1197,7 +1219,7 @@ impl Copies {
     /// Takes over what this machine's last note said worked, which a restart would forget. `fetched`
     /// says that the notes were just brought from the remote.
     fn recall_working(&self, fetched: bool) {
-        let Some((notes, unread)) = read_notes(&self.place) else {
+        let Some((notes, unread)) = self.heard() else {
             // They are there, but git couldn't list them: nothing was taken over yet.
             return;
         };
@@ -1234,18 +1256,20 @@ impl Copies {
             // declared lost while the vault is asked for the key.
             if read_ms == 0 {
                 key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
-                let refs = format!("+{REFS}*:{REFS}*");
-                self.git(
-                    &[
-                        "fetch",
-                        "-q",
-                        "--no-tags",
-                        "--no-filter",
-                        &self.place.remote,
-                        &refs,
-                    ],
-                    None,
-                )?;
+                if self.handed.is_none() {
+                    let refs = format!("+{REFS}*:{REFS}*");
+                    self.git(
+                        &[
+                            "fetch",
+                            "-q",
+                            "--no-tags",
+                            "--no-filter",
+                            &self.place.remote,
+                            &refs,
+                        ],
+                        None,
+                    )?;
+                }
             }
             self.recall_working(true);
             if !lock(&self.state).recalled {
@@ -1528,10 +1552,14 @@ impl Copies {
                 state.absences.insert(sense, Absence::Pending(until));
             }
         }
-        let tree = self.git(&["mktree"], Some(""))?;
-        let commit = self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?;
-        let to = format!("+{commit}:{REFS}{}", self.place.machine);
-        self.git(&["push", "-q", &self.place.remote, &to], None)?;
+        if let Some(handed) = &self.handed {
+            lock(handed).insert(self.place.machine.clone(), (now / 1_000, text));
+        } else {
+            let tree = self.git(&["mktree"], Some(""))?;
+            let commit = self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?;
+            let to = format!("+{commit}:{REFS}{}", self.place.machine);
+            self.git(&["push", "-q", &self.place.remote, &to], None)?;
+        }
         let tidy = {
             let mut state = lock(&self.state);
             state.noted_ms = now;
@@ -1546,7 +1574,7 @@ impl Copies {
             state.notes += 1;
             state.notes % TIDY_EVERY == TIDY_FIRST
         };
-        if tidy {
+        if tidy && self.handed.is_none() {
             self.tidy();
         }
         Ok(())
@@ -1565,13 +1593,13 @@ impl Copies {
         let _ = self.git(&["gc", "-q", "--prune=now"], None);
     }
 
-    /// Reads the other copies' notes, and takes in the runs they tell of.
-    fn read(&self, connected: &[String]) -> Result<(), String> {
-        let _git = lock(&self.git);
-        let from = self.clock.now_ms();
-        let told = lock(&self.state).claims_at(Stage::Told);
+    /// Brings the notes on the remote here. Those handed over are here already.
+    fn fetch_notes(&self) -> Result<(), String> {
+        if self.handed.is_some() {
+            return Ok(());
+        }
         let refs = format!("+{REFS}*:{REFS}*");
-        let fetched = self.git(
+        self.git(
             &[
                 "fetch",
                 "-q",
@@ -1583,10 +1611,31 @@ impl Copies {
                 &refs,
             ],
             None,
-        );
+        )
+        .map(|_| ())
+    }
+
+    /// Every copy's note as last heard, as [`read_notes`] gives them.
+    fn heard(&self) -> Option<(Vec<Note>, Unread)> {
+        let Some(handed) = &self.handed else {
+            return read_notes(&self.place);
+        };
+        let handed = lock(handed);
+        let lines = handed
+            .iter()
+            .map(|(machine, (at, text))| format!("{REFS}{machine} {at} {text}\n"));
+        unseal_notes(&self.place, &lines.collect::<String>())
+    }
+
+    /// Reads the other copies' notes, and takes in the runs they tell of.
+    fn read(&self, connected: &[String]) -> Result<(), String> {
+        let _git = lock(&self.git);
+        let from = self.clock.now_ms();
+        let told = lock(&self.state).claims_at(Stage::Told);
+        let fetched = self.fetch_notes();
         // Offline, what was last read still says who is around.
-        let read = read_notes(&self.place);
-        let fetched = fetched.and_then(|_| match read {
+        let read = self.heard();
+        let fetched = fetched.and_then(|()| match read {
             Some(_) => Ok(()),
             None => Err("the notes can't be listed".to_string()),
         });
