@@ -1369,18 +1369,32 @@ impl ModelExecutor for PausesAsItAnswers<'_> {
 
 #[test]
 fn a_turn_paused_during_its_last_reply_is_not_over_and_writes_it_again_after_new_words() {
+    #[derive(Default)]
+    struct Ended(Mutex<Vec<Reached>>);
+    impl OnBackup for Ended {
+        fn standing_in(&self, _: &StandIn) -> Option<String> {
+            None
+        }
+        fn answered(&self, _: &str, _: AnsweredBy) {}
+        fn answer_ended(&self, reached: Reached) {
+            self.0.lock().unwrap().push(reached);
+        }
+    }
     for (told, last, requests) in [(false, "done", 1), (true, "changed", 2)] {
         let rig = Rig::new(vec![say("done"), say("changed")]);
         let pause = Arc::new(Pause::default());
         rig.cancel.heed_pause(&pause);
         rig.cancel.before_changes(move || told);
         let model = PausesAsItAnswers(&rig.model, Arc::clone(&pause));
+        let ended = Arc::new(Ended::default());
+        let mut cfg = cfg();
+        cfg.on_backup = Some(BackupTeller(ended.clone()));
         let (over, out) = std::thread::scope(|scope| {
             let turn = scope.spawn(|| {
                 let mut deps = rig.deps();
                 deps.model = &model;
                 let user = Message::user_text("go");
-                run_turn(&deps, &cfg(), &mut Vec::new(), user).unwrap()
+                run_turn(&deps, &cfg, &mut Vec::new(), user).unwrap()
             });
             while !pause.is_paused() && !turn.is_finished() {
                 std::thread::sleep(Duration::from_millis(5));
@@ -1396,6 +1410,8 @@ fn a_turn_paused_during_its_last_reply_is_not_over_and_writes_it_again_after_new
         };
         assert_eq!(text, last);
         assert_eq!(rig.model.seen.lock().unwrap().len(), requests);
+        let all = [Reached::Nothing, Reached::Text];
+        assert_eq!(*ended.0.lock().unwrap(), all[2 - requests..]);
     }
 }
 

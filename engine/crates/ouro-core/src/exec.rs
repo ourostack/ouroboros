@@ -4,6 +4,7 @@
 use crate::message::{ContentBlock, Effect, Message, SILENT_REPLY, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -2359,6 +2360,13 @@ pub struct ModelRequest {
     /// without, since the first may be stuck on just that.
     #[serde(skip)]
     pub beside_another: bool,
+    /// Who words what a backup model is told. Never sent or saved.
+    #[serde(skip)]
+    pub on_backup: Option<BackupTeller>,
+    /// Set when this asks again after an answer the caller was already reading broke off. Nothing
+    /// waits for a sign-in from then on. Never sent or saved.
+    #[serde(skip)]
+    pub partway: bool,
 }
 
 /// What would end a turn with less than an answer: it won't ask again after one of these.
@@ -2536,6 +2544,126 @@ pub fn model_name(id: &str) -> String {
     name
 }
 
+/// A lane's backup model that is about to be asked, because those before it didn't answer.
+pub struct StandIn<'a> {
+    /// Each as `provider/model`.
+    pub backup: &'a str,
+    /// The models asked before it, the lane's own first, each with why it didn't answer.
+    pub out: &'a [(String, ModelError)],
+    /// It only writes a first word, while the request it was asked beside may still answer.
+    pub beside_answer: bool,
+}
+
+/// What a turn wants to say and hear when its lane has backup models.
+pub trait OnBackup: Send + Sync {
+    /// A line for the backup's copy of the request.
+    fn standing_in(&self, stand_in: &StandIn) -> Option<String>;
+    /// The lane whose own model is `main` (`provider/model`) got a whole answer to a step from it,
+    /// not a blank one, or a backup wrote something or used a tool other than `rest`.
+    fn answered(&self, main: &str, by: AnsweredBy);
+    /// The answer to a step has ended, along with the tools it called. One cut off by the token
+    /// limit ends with the steps that finish it. Called as soon as something it wrote got to
+    /// whoever the turn answers, because the turn may still fail.
+    fn answer_ended(&self, reached: Reached);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnsweredBy {
+    Main,
+    /// A backup wrote something itself. The step may start with what the main model wrote.
+    BackupText,
+    /// A backup only used a tool.
+    BackupTool,
+}
+
+/// What got to whoever the turn answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reached {
+    Nothing,
+    /// The answer's own text.
+    Text,
+    /// A `send_message` it called.
+    Message,
+}
+
+#[derive(Clone)]
+pub struct BackupTeller(pub Arc<dyn OnBackup>);
+
+impl fmt::Debug for BackupTeller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BackupTeller")
+    }
+}
+
+impl PartialEq for BackupTeller {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// One request's [`OnBackup`], when another may answer in its place. Which model answered it is told
+/// only once it is picked: a dropped request can end with a whole answer too, and nobody gets that
+/// one.
+pub struct Credit {
+    turn: BackupTeller,
+    cancel: CancelToken,
+    /// What to tell when it is picked. `None` from then on.
+    held: Mutex<Option<Vec<(String, AnsweredBy)>>>,
+}
+
+impl Credit {
+    pub fn held(turn: BackupTeller, cancel: CancelToken) -> Arc<Self> {
+        Arc::new(Self {
+            turn,
+            cancel,
+            held: Mutex::new(Some(Vec::new())),
+        })
+    }
+
+    pub fn picked(&self) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        for (main, by) in held.take().into_iter().flatten() {
+            self.turn.0.answered(&main, by);
+        }
+    }
+}
+
+impl OnBackup for Credit {
+    fn standing_in(&self, stand_in: &StandIn) -> Option<String> {
+        self.turn.0.standing_in(stand_in)
+    }
+
+    fn answered(&self, main: &str, by: AnsweredBy) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        match held.as_mut() {
+            Some(held) => held.push((main.into(), by)),
+            None if self.cancel.is_cancelled() => {}
+            None => self.turn.0.answered(main, by),
+        }
+    }
+
+    fn answer_ended(&self, reached: Reached) {
+        self.turn.0.answer_ended(reached);
+    }
+}
+
+/// What a first word is told while another request goes on: who answers it, and that this is not
+/// the place to mention it. The answer to come may, so they don't hear it twice.
+pub(crate) struct WordBeside(pub(crate) BackupTeller);
+
+impl OnBackup for WordBeside {
+    fn standing_in(&self, stand_in: &StandIn) -> Option<String> {
+        self.0.0.standing_in(&StandIn {
+            beside_answer: true,
+            ..*stand_in
+        })
+    }
+
+    fn answered(&self, _: &str, _: AnsweredBy) {}
+
+    fn answer_ended(&self, _: Reached) {}
+}
+
 impl ModelRequest {
     /// Whether this is the blocked request itself, which nothing may shorten.
     pub fn is_handed_over(&self) -> bool {
@@ -2586,6 +2714,8 @@ impl ModelRequest {
             silent_chat: None,
             ends_turn: EndsTurn::default(),
             beside_another: false,
+            on_backup: None,
+            partway: false,
         }
     }
 
@@ -2615,6 +2745,8 @@ impl ModelRequest {
             silent_chat: self.silent_chat.clone(),
             ends_turn: self.ends_turn,
             beside_another: self.beside_another,
+            on_backup: self.on_backup.clone(),
+            partway: self.partway,
         }
     }
 

@@ -155,6 +155,8 @@ pub struct TurnConfig {
     pub message: Option<Arc<crate::exec::Answering>>,
     /// What was said before about a tool, asked just before each call. Sub-agents have it too.
     pub remind: Option<Arc<dyn Remind>>,
+    /// Who words what a backup model is told when it answers a step of this turn.
+    pub on_backup: Option<crate::BackupTeller>,
 }
 
 /// What a host knows about a tool that the model should read before it uses it.
@@ -229,6 +231,7 @@ impl TurnConfig {
             cause: None,
             message: None,
             remind: None,
+            on_backup: None,
         }
     }
 }
@@ -6301,6 +6304,14 @@ fn drive_on<'scope>(
     let mut words_handed_back = false;
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
     let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
+    // A turn left behind reaches nobody, so it settles nothing for the one in its place.
+    let answer_ended = |reached: crate::Reached| {
+        if let Some(teller) = &cfg.on_backup
+            && !deps.cancel.is_abandoned()
+        {
+            teller.0.answer_ended(reached);
+        }
+    };
     // An earlier attempt's word that its steps don't time.
     if let Some(wait) = wait.as_mut().filter(|_| wrote) {
         wait.replied |= wait.last_word_ms.is_none();
@@ -6361,6 +6372,7 @@ fn drive_on<'scope>(
         };
         let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
         deps.cancel.set_ready(false);
+        let unseen_start = kept_back && mid_reply(history).0.is_some();
         // A blank reply can resend a result already prepared.
         let tool_result =
             history.len() > sent_len && history.last().is_some_and(is_tool_result_message);
@@ -6376,6 +6388,9 @@ fn drive_on<'scope>(
         let so_far = mid_reply(history).0;
         let continuing = so_far.is_some();
         kept_back &= continuing;
+        if unseen_start && !continuing {
+            answer_ended(crate::Reached::Nothing);
+        }
         let mut tools = offered_tools(deps.tools, cfg.trust);
         sort_tool_descriptors(&mut tools);
         let mut req_messages = replay_searches(history, &tools).into_owned();
@@ -6460,6 +6475,12 @@ fn drive_on<'scope>(
         request.effort = cfg.effort;
         request.fallback = fallback.as_ref().map(|(to, _)| to.clone());
         request.never_stand_in.clone_from(&cfg.never_stand_in);
+        // What it says about a step in question never goes out, so it has nothing to be told for.
+        request.on_backup = cfg.on_backup.clone().filter(|_| in_question.is_none());
+        if word_step && kept.is_some() {
+            let word = |turn| crate::BackupTeller(Arc::new(crate::exec::WordBeside(turn)));
+            request.on_backup = request.on_backup.map(word);
+        }
         request.silent_chat = cfg.hedge_silent_model.then(|| cfg.session_id.clone());
         request.beside_another = word_step && kept.is_some();
         let answers_a_chat = cfg.rest_enabled && cfg.chat.is_some();
@@ -6762,6 +6783,7 @@ fn drive_on<'scope>(
             && !says_or_does(&response)
             && !matches!(response.stop, StopReason::MaxTokens | StopReason::WroteCall)
         {
+            answer_ended(crate::Reached::Nothing);
             continue;
         }
         // Goes on if the word leaves the answer to it.
@@ -6771,19 +6793,28 @@ fn drive_on<'scope>(
             // Asked again, it might send what it just chose to keep to itself.
             first_word.tries = WORD_TRIES;
         } else if word_step && held && (overtaken || !says_or_does(&response)) {
+            answer_ended(crate::Reached::Nothing);
             first_word.asked(&[]);
             continue;
         }
+        let was_kept_back = kept_back;
         kept_back = keeps(&response) || overtaken && kept_back;
         if overtaken {
             deps.telemetry
                 .emit(event(deps, cfg, "news_reply_overtaken", Level::Info));
             match goes {
-                Some(StillGoes::Again | StillGoes::Silence) => in_question = None,
+                Some(StillGoes::Again | StillGoes::Silence) => {
+                    in_question = None;
+                    answer_ended(crate::Reached::Nothing);
+                }
+                // It hasn't ended: it may still go out.
                 None if !continuing && says_or_does(&response) => {
                     in_question = Some(response);
                 }
-                _ => {}
+                // The start it went on with may still go out too.
+                None if continuing => {}
+                None => answer_ended(crate::Reached::Nothing),
+                Some(StillGoes::Yes | StillGoes::Now) => {}
             }
             continue;
         }
@@ -6866,6 +6897,18 @@ fn drive_on<'scope>(
         if shown && !kept_back && !silent && !text.trim().is_empty() {
             first_word.record(deps, cfg, reached);
         }
+        // They have already read it, whatever the turn does next. A start that was kept back shows
+        // with this step, even one without words.
+        let start = so_far.as_deref().filter(|_| was_kept_back);
+        if on_screen
+            && !kept_back
+            && dctx.observer.on_delta.is_some()
+            && (cfg.waiting.as_ref()).is_none_or(|w| w.streams)
+            && !silent
+            && !(text.trim().is_empty() && start.is_none_or(|start| start.trim().is_empty()))
+        {
+            answer_ended(crate::Reached::Text);
+        }
         if word_step
             && !no_word
             && !silent
@@ -6875,6 +6918,7 @@ fn drive_on<'scope>(
                 // Nothing came of it, so the turn goes on as it was.
                 if asked.is_empty() {
                     kept = first;
+                    answer_ended(crate::Reached::Nothing);
                     continue;
                 }
             } else if let (false, Some(w)) = (live, &cfg.waiting) {
@@ -6952,6 +6996,10 @@ fn drive_on<'scope>(
                 });
                 dctx.observer.step_end(on_screen, line.flatten());
             }
+            // The start of a cut one may still go out.
+            if !continuing {
+                answer_ended(crate::Reached::Nothing);
+            }
             history.push(Message {
                 wait,
                 ..Message::user_text(WROTE_CALL_PROMPT)
@@ -6968,6 +7016,10 @@ fn drive_on<'scope>(
         if calls.is_empty() {
             // Otherwise it wrote this before it read what they said since, so it writes it again.
             if !deps.cancel.reply_stands() {
+                // The start of a cut one may still go out.
+                if !continuing {
+                    answer_ended(crate::Reached::Nothing);
+                }
                 continue;
             }
             // Explicit refusals have already ended the turn in the stream collector.
@@ -7028,6 +7080,7 @@ fn drive_on<'scope>(
             let handed_back = answered.is_some_and(|m| m.text() == NOT_SENT);
             if wrote && !handed_back && steps_left && !crate::is_silent_reply(&text) {
                 history.extend([message, Message::user_text(NOT_SENT)]);
+                answer_ended(crate::Reached::Nothing);
                 deps.telemetry
                     .emit(event(deps, cfg, "final_text_handed_back", Level::Info));
                 commit_step(
@@ -7066,8 +7119,14 @@ fn drive_on<'scope>(
                 dctx.commit_history,
                 dctx.ownership_fence,
             )?;
+            let text = so_far.unwrap_or_default() + &text;
+            answer_ended(if wrote || crate::is_silent_reply(&text) {
+                crate::Reached::Nothing
+            } else {
+                crate::Reached::Text
+            });
             return Ok(TurnOutcome::Completed {
-                text: so_far.unwrap_or_default() + &text,
+                text,
                 steps: breaker.steps(),
                 usage: *usage,
             });
@@ -7152,6 +7211,11 @@ fn drive_on<'scope>(
             first_word.record(deps, cfg, reached);
             kept = kept.map(Running::promise);
         }
+        answer_ended(if sent {
+            crate::Reached::Message
+        } else {
+            crate::Reached::Nothing
+        });
         match ran {
             Step::Rested(results) => {
                 history.push(Message::user(results));
