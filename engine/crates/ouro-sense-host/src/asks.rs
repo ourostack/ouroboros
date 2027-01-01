@@ -5,7 +5,7 @@
 //! (`decisions.rs`). The scheduler asks, and resumes the job on the answer or on silence.
 
 use super::{
-    Host, IngressApprovalContext, conv_key, reply_target, unified_threads, whole_arguments,
+    Host, IngressApprovalContext, OWN_SEND, conv_key, reply_target, unified_threads, whole_arguments,
 };
 use crate::runner::ApprovalPrompt;
 use crate::{compose, identity};
@@ -415,7 +415,7 @@ impl Host {
     }
 
     /// Whether anything but the message `key` came to `p`'s chat, or was first read there, since it
-    /// was told of the request for `checkpoint_id`.
+    /// was told of the request for `checkpoint_id`, or the agent wrote there from another session.
     fn talked_since(
         &self,
         p: &InboundParams,
@@ -429,13 +429,24 @@ impl Host {
              AND json_extract(i.payload, '$.params.conversation_id') = ?2 \
              AND i.idempotency_key NOT IN (?3, ?4, ?5) \
              AND (told.seq IS NULL OR i.seq > told.seq OR t.status = 'pending' \
-                  OR t.last_started_ms > told.received_at_ms) LIMIT 1";
+                  OR t.last_started_ms > told.received_at_ms) \
+             UNION ALL \
+             SELECT p.payload FROM side_effect_journal j \
+             JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
+             JOIN inbound_journal told ON told.idempotency_key = ?4 \
+             WHERE j.attempted_at_ms >= told.received_at_ms \
+             AND instr(j.idempotency_key, ?6) = 1 AND instr(j.idempotency_key, ?7) = 0 \
+             AND json_extract(p.payload, '$.transport') = ?1 \
+             AND replace(json_extract(p.payload, '$.conversation_id'), 'any;-;', 'iMessage;-;') \
+                 = replace(?2, 'any;-;', 'iMessage;-;') LIMIT 1";
         let store = &self.inner.store;
         let told = self.put_as(&ask_send_key(checkpoint_id));
         let told = told.map_err(|e| e.to_string())?;
         let told = told.map_or(String::new(), |(row, ..)| row);
         let alone = told.clone() + super::ALONE;
-        let bind = [&p.transport, &p.conversation_id, key, &told, &alone];
+        let own = format!("{OWN_SEND}{}:{}", p.transport, p.conversation_id);
+        let (transport, chat) = (&p.transport, &p.conversation_id);
+        let bind = [transport, chat, key, &told, &alone, OWN_SEND, &own];
         let talk = store.find_payload(TALK, &bind);
         Ok(talk.map_err(|e| e.to_string())?.is_some())
     }

@@ -3305,13 +3305,24 @@ fn two_jobs_can_each_wait_for_a_yes() {
 /// still goes, and the job hears when it didn't.
 #[test]
 fn a_yes_after_more_talk_runs_only_if_the_chat_says_it_still_goes() {
-    for (brought, ran) in [
-        (Brought::Asks("NO_REPLY"), true),
-        (Brought::HoldsBack, false),
+    for (brought, elsewhere, ran) in [
+        (Brought::Asks("NO_REPLY"), false, true),
+        (Brought::HoldsBack, false, false),
+        (Brought::HoldsBack, true, false),
     ] {
         let (world, _, scheduler) = waiting_jobs(&["dinner"]);
         *world.model.brought.lock().unwrap() = Some(brought);
-        world.ari_says("Only if it's under 80 a head.");
+        if elsewhere {
+            let (host, chat) = (world.daemon.sense_host().unwrap(), &CHAT["imessage:".len()..]);
+            let line = "They have closed for good.";
+            let key = "tool:send_message:cli:desk:call:digest";
+            let recorder = world.daemon.outbound_recorder("send_message");
+            recorder
+                .send(&host, "imessage", chat, line, key, Some("cli:desk"))
+                .unwrap();
+        } else {
+            world.ari_says("Only if it's under 80 a head.");
+        }
         let shown = world.ari_says("approve 101");
         for part in ["more was said here since", "Run `book`", "`still_goes`"] {
             assert!(shown.contains(part), "{part} in {shown}");
