@@ -527,12 +527,18 @@ pub(crate) fn green(lines: &[(String, bool)]) -> BTreeSet<String> {
 
 /// Doctor's notes that are there only while something is unusual, so one that is gone means it is
 /// over: texts that came late, a refused turn, a turn nobody waits for, a task that runs as a
-/// guest. None of them is where a release that can't read its own state would show: `work` and the
+/// guest, a machine that couldn't confine a command. None of them is where a release that can't read its own state would show: `work` and the
 /// daemon's own line are.
 ///
 /// `habits`, `copilot` and `sign-ins` aren't here, though the last two can also go when all is
 /// well: each goes too when what it is about can't be read, and no other line has to say so.
-const PASSING_NOTES: &[&str] = &["imessage arrivals", "refusals", "turns", "saved tasks"];
+const PASSING_NOTES: &[&str] = &[
+    "imessage arrivals",
+    "refusals",
+    "turns",
+    "saved tasks",
+    "shell",
+];
 
 /// The areas that were green `before` and are now red or gone, other than a passing note that is
 /// gone. All of them when doctor gave no answer.

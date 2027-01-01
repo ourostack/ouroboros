@@ -342,6 +342,10 @@ On a Mac, `ouro-v2 doctor --json` warns when the agent's LaunchAgent isn't loade
 
 When a turn is cancelled or a command runs out of time on macOS or Linux, the command's process group and its identifiable descendants get a quarter of a second to clean up before they are killed. Workers that still hold the command's output open after it ends get the same. A worker that joined another group is stopped individually, leaving unrelated commands alone. What they start in that time is stopped too. A worker that left the group and lost its parent before it was found may no longer be identifiable. If the system refuses to stop any of them or they can't be listed, `shell` answers `sandbox_cleanup_failed`. A command in a container is stopped at once.
 
+### A machine that can't confine a command
+
+A turn below Family trust gets a shell only where the system can confine it. On Linux that takes a kernel with Landlock turned on. Without it, `shell` refuses every such turn with `sandbox_unavailable`, and Family turns keep theirs. `ouro-v2 doctor` then has a `shell` line that names what is missing. The line isn't red, because no command on that machine puts it right. A turn that doctor wakes there is told it has no shell and to leave a fix that takes a command with `family_request`. The Family turn that starts for it checks the fix and runs it.
+
 ### Windows shell below Family trust
 
 In the account that runs this copy, run `ouro-v2 doctor --bundle <path> --windows-shell install` once. It creates one AppContainer profile and adds one access entry on the bundle folder itself. `ouro-v2 doctor --bundle <path>` checks both and tests network denial against a local listener with Windows' `curl.exe`. The shell refuses if either is missing or isolation cannot be confirmed. Before removing this copy, run `ouro-v2 doctor --bundle <path> --windows-shell uninstall` in the same account to remove both.

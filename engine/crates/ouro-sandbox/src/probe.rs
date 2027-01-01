@@ -396,6 +396,21 @@ impl Capabilities {
         }
     }
 
+    /// Why a turn below Family trust has no shell on this machine, or `None` when it has one. It asks
+    /// what starting a command asks ([`Self::select`]), so it can't say anything else.
+    /// Always `None` on a Mac, where Seatbelt is part of the system: a check that fails there was
+    /// itself run in a sandbox, which can't hold another.
+    pub fn no_own_shell(&self) -> Option<String> {
+        if self.os == HostOs::Macos {
+            return None;
+        }
+        match self.select(&SandboxSpec::locked_down("workspace")) {
+            Ok(_) => None,
+            Err(SandboxError::Unavailable { missing }) => Some(missing.join("; ")),
+            Err(other) => Some(other.to_string()),
+        }
+    }
+
     /// The `ouro doctor` view of these capabilities.
     pub fn to_json(&self) -> serde_json::Value {
         let one = |r: &BackendReport| {
@@ -408,6 +423,7 @@ impl Capabilities {
         };
         serde_json::json!({
             "os": self.os,
+            "no_own_shell": self.no_own_shell(),
             "native": self.native.as_ref().map(one),
             "containers": self.containers.iter().map(|(c, r)| {
                 let mut v = one(r);

@@ -108,6 +108,38 @@ fn caps(os: HostOs, native: Option<BackendReport>) -> Capabilities {
     }
 }
 
+#[test]
+fn a_kernel_without_landlock_says_why_only_family_has_a_shell() {
+    let linux = |abi| {
+        let report = landlock_report(&MockLandlock {
+            abi,
+            seccomp: true,
+            canary: good_canary(),
+        });
+        caps(HostOs::Linux, Some(report))
+    };
+    let without = linux(Err("not supported".into()));
+    let why = without.no_own_shell().unwrap();
+    assert_eq!(
+        why,
+        "landlock: the kernel reports no usable ABI (not supported)"
+    );
+    assert_eq!(without.to_json()["no_own_shell"], why);
+    // Family's commands are not confined, so they still run.
+    let family = SandboxSpec::unsandboxed("owner");
+    let sandbox = Sandbox::with_capabilities(without);
+    let echo = CommandSpec::new("/bin/echo", &["ran"], "/");
+    let run = |spec: &SandboxSpec| sandbox.run(spec, &echo, &CancelToken::new(), None);
+    #[cfg(unix)]
+    assert_eq!(run(&family).unwrap().stdout.trim(), "ran");
+    assert!(matches!(
+        run(&net_deny()),
+        Err(SandboxError::Unavailable { .. })
+    ));
+
+    assert_eq!(linux(Ok(4)).no_own_shell(), None);
+}
+
 fn net_deny() -> SandboxSpec {
     SandboxSpec::locked_down("t").network(NetworkScope::Deny)
 }

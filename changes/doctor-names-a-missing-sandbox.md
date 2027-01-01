@@ -1,0 +1,1 @@
+On a Linux machine whose kernel has no Landlock, `ouro-v2 doctor` now says that only Family turns have a shell there and why. When doctor wakes the agent about a red line on such a machine, it says the turn has no shell and where a fix that takes a command can run: left with `family_request`, a Family turn of the agent's checks it and runs it. What each turn may do is unchanged.
