@@ -39,6 +39,8 @@ use super::unanswered::{self, Book, New, Overtaken, Reader, Unanswered};
 use crate::ENGINE_VERSION;
 use crate::credentials::CredentialManager;
 use crate::hands::desk::is_browser;
+use crate::heart::asks::made_in;
+use ouro_arc::ArcStore;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
@@ -50,7 +52,7 @@ use ouro_mcp::{
     McpError, StdioTransport, Tool, ToolResult, Transport,
 };
 use semver::Version;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -523,6 +525,8 @@ struct ToolContract {
     needs_approval: bool,
     /// The tool's [`NEEDS_FAMILY`] field, null when it has none.
     needs_family: Value,
+    /// The tool's [`WANTS_TURN`] field is `true`.
+    wants_turn: bool,
     /// It buys, books or orders.
     buys: bool,
     /// The argument that takes a number for one order.
@@ -531,6 +535,41 @@ struct ToolContract {
     look_up: Option<String>,
     /// Doing it twice would do harm: a try that never answered is looked up before the next.
     once: bool,
+}
+
+/// The `_meta` field a server sets to `true` on a tool that has to know whose turn calls it. Each
+/// call then carries [`TURN`].
+const WANTS_TURN: &str = "ouro.bot/wants-turn";
+
+/// The `_meta` field of a call that says whose turn it is: the chat's `session_id`, a sub-agent's
+/// being the one it was started from, the call's `trust`: the turn's, or that of whoever approved
+/// it, and for a job or a timer `made_in`, the chat that made it. A call the daemon makes by itself has no turn, and no such field.
+const TURN: &str = "bot.ouroboros/turn";
+
+/// What a call by `ctx`'s turn carries in `_meta`. A session's id can hold a phone number, so only
+/// a program Ouro starts on this computer is told it, and only when it asks: one that passes calls
+/// on to a service elsewhere would pass that on too, whether or not anyone there wanted it.
+fn call_meta(
+    ctx: &ToolContext,
+    tool: &ToolContract,
+    server: Option<&McpEntryTransport>,
+    store: Option<&ArcStore>,
+    key: Option<&str>,
+) -> Map<String, Value> {
+    let mut meta = Map::new();
+    if let Some(key) = key {
+        meta.insert("bot.ouroboros/idempotency-key".into(), json!(key));
+    }
+    let session = ctx.starting_session();
+    let starts_here = matches!(server, Some(McpEntryTransport::Stdio { .. }));
+    if tool.wants_turn && starts_here && !session.is_empty() {
+        let mut turn = json!({"session_id": session, "trust": ctx.trust.as_str()});
+        if let Some(chat) = store.and_then(|store| made_in(store, session)) {
+            turn["made_in"] = json!(chat);
+        }
+        meta.insert(TURN.into(), turn);
+    }
+    meta
 }
 
 /// The `_meta` field a server sets on a tool that only a turn with Family trust may call: `true`
@@ -577,6 +616,7 @@ impl ToolContract {
                     .cloned()
                     .unwrap_or_default()
             },
+            wants_turn: (tool.meta.as_ref()).is_some_and(|meta| meta[WANTS_TURN] == true),
         }
     }
 
@@ -662,6 +702,8 @@ pub struct McpClientTools {
     /// Where [`updates`] asks about releases at a start, in place of public npm.
     registry: OnceLock<String>,
     inner: Mutex<InnerState>,
+    /// Knows which chat made a job, for a tool that asks whose turn calls it.
+    store: OnceLock<ArcStore>,
     /// Answers `sampling/createMessage` for servers configured with `"sampling": true`.
     sampler: Option<Arc<dyn ClientHandler>>,
     before_start: Option<BeforeStart>,
@@ -2343,6 +2385,7 @@ impl McpClientTools {
             restart_locks,
             update_lock: Mutex::new(()),
             registry: OnceLock::new(),
+            store: OnceLock::new(),
             inner: Mutex::new(InnerState {
                 attempted: false,
                 closed: false,
@@ -2374,6 +2417,11 @@ impl McpClientTools {
     pub fn with_sampler(mut self, sampler: Arc<dyn ClientHandler>) -> Self {
         self.sampler = Some(sampler);
         self
+    }
+
+    /// Gives it the agent's store, once that is open.
+    pub(crate) fn set_store(&self, store: &ArcStore) {
+        let _ = self.store.set(store.clone());
     }
 
     /// Runs `ready` each time a server is about to start; its error is why that start failed.
@@ -3685,6 +3733,14 @@ impl McpClientTools {
         }
     }
 
+    /// What a checked call carries in `_meta`.
+    fn meta_for(&self, sending: &Sending<'_>, contract: &ToolContract) -> Map<String, Value> {
+        let server = (self.lock_inner().slots.get(sending.server_idx))
+            .map(|slot| slot.entry.transport.clone());
+        let (ctx, key) = (sending.ctx, sending.key.as_deref());
+        call_meta(ctx, contract, server.as_ref(), self.store.get(), key)
+    }
+
     /// Sends a checked call. True when nobody knows whether it took effect.
     fn send(
         &self,
@@ -3701,15 +3757,15 @@ impl McpClientTools {
             server_idx,
             revival,
             args,
-            key,
+            key: _,
         } = sending;
-        let (limit, revival, key) = (*limit, *revival, key.as_deref());
+        let (limit, revival) = (*limit, *revival);
         let known = |out| (out, false);
         let unknown = |why: &str| (self.failure(why), true);
-        let lost = match first.client.call_tool_keyed(
+        let lost = match first.client.call_tool_with(
             &contract.name,
             args.clone(),
-            key,
+            self.meta_for(sending, &contract),
             Some(cancel),
             limit,
         ) {
@@ -3807,10 +3863,13 @@ impl McpClientTools {
         if let Some(why) = again.below_family(&call.name, args, ctx.trust) {
             return unknown(&format!("{head} {why}"));
         }
-        match second
-            .client
-            .call_tool_keyed(&again.name, args.clone(), key, Some(cancel), limit)
-        {
+        match second.client.call_tool_with(
+            &again.name,
+            args.clone(),
+            self.meta_for(sending, &again),
+            Some(cancel),
+            limit,
+        ) {
             Ok(result) => {
                 let mut out = self.outcome(
                     &result,
@@ -3839,6 +3898,99 @@ impl McpClientTools {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_program_started_here_that_asks_hears_whose_turn_it_is() {
+        let ctx = ToolContext {
+            bundle_id: "mock".into(),
+            session_id: "telegram:42/sub-1".into(),
+            trust: Trust::Family,
+            approved: false,
+            subagent_depth: 1,
+            action_key: Some("k1".into()),
+        };
+        let asks = |wants: Value| {
+            let tool = json!({"name": "restart", "_meta": {"ouro.bot/wants-turn": wants}});
+            ToolContract::of(&serde_json::from_value(tool).unwrap(), false)
+        };
+        let here = McpEntryTransport::Stdio {
+            command: "x".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+        };
+        let there = McpEntryTransport::Http {
+            url: "https://mcp.example.test".into(),
+            headers: Vec::new(),
+        };
+        let sent = |tool: &ToolContract, server| {
+            Value::Object(call_meta(&ctx, tool, Some(server), None, Some("k1")))
+        };
+        let no_turn = ToolContext {
+            session_id: String::new(),
+            subagent_depth: 0,
+            action_key: None,
+            ..ctx.clone()
+        };
+        assert!(call_meta(&no_turn, &asks(json!(true)), Some(&here), None, None).is_empty());
+        assert_eq!(
+            sent(&asks(json!(true)), &here),
+            json!({
+                "bot.ouroboros/idempotency-key": "k1",
+                "bot.ouroboros/turn": {"session_id": "telegram:42", "trust": "family"},
+            })
+        );
+        let only_key = json!({"bot.ouroboros/idempotency-key": "k1"});
+        assert_eq!(sent(&asks(json!(true)), &there), only_key);
+        assert_eq!(sent(&asks(json!("yes")), &here), only_key);
+        let plain = ToolContract::of(
+            &serde_json::from_value(json!({"name": "restart"})).unwrap(),
+            false,
+        );
+        assert_eq!(sent(&plain, &here), only_key);
+    }
+
+    #[test]
+    fn a_job_says_which_chat_made_it_also_through_another_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for (id, made_by) in [
+            ("handoff-1", Some("a2a:did:key:zPeer#thread#side")),
+            ("timer-2", Some("scheduled:handoff-1")),
+            ("timer-3", None),
+        ] {
+            let mut task = store.wake_task(id.into(), "x".into(), "x".into(), "family", 1);
+            task.created_by_session = made_by.map(Into::into);
+            store.create_scheduled_task(&task).unwrap();
+        }
+        let tool = json!({"name": "restart", "_meta": {"ouro.bot/wants-turn": true}});
+        let tool = ToolContract::of(&serde_json::from_value(tool).unwrap(), false);
+        let here = McpEntryTransport::Stdio {
+            command: "x".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+        };
+        let made_in = |session: &str| {
+            let ctx = ToolContext {
+                bundle_id: "mock".into(),
+                session_id: session.into(),
+                trust: Trust::Family,
+                approved: false,
+                subagent_depth: 0,
+                action_key: None,
+            };
+            call_meta(&ctx, &tool, Some(&here), Some(&store), None)[TURN]
+                .get("made_in")
+                .cloned()
+        };
+        let peer = Some(json!("a2a:did:key:zPeer#thread"));
+        assert_eq!(made_in("scheduled:handoff-1"), peer);
+        assert_eq!(made_in("scheduled:timer-2"), peer);
+        for session in ["scheduled:timer-3", "scheduled:gone", "telegram:42"] {
+            assert_eq!(made_in(session), None, "{session}");
+        }
+    }
 
     #[test]
     fn an_answer_a_broken_server_or_gateway_gave_leaves_a_call_open() {
@@ -4066,6 +4218,7 @@ mod tests {
                 repeatable: true,
                 needs_approval: false,
                 needs_family: Value::Null,
+                wants_turn: false,
                 buys: false,
                 number_field: None,
                 look_up: None,
@@ -4710,6 +4863,7 @@ mod tests {
             repeatable: true,
             needs_approval: false,
             needs_family: Value::Null,
+            wants_turn: false,
             buys: false,
             number_field: None,
             look_up: None,

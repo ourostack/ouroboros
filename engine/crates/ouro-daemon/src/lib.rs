@@ -3191,6 +3191,7 @@ impl Daemon {
         }
         // Before any sense connects and asks what may be sent again.
         arc.restore_given_up()?;
+        self.mcp_tools.set_store(&arc);
         self.sink
             .attach(surface_usage::UsageLedger::new(Arc::clone(&arc)));
         // Refresh `bundle-meta.json` `runtimeVersion` non-destructively.

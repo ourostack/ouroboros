@@ -87,6 +87,28 @@ fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The session that made `session`, if that is a scheduled task's: of a job made by a job, the one
+/// the first was made in.
+pub(crate) fn made_in(arc: &ArcStore, session: &str) -> Option<String> {
+    let id = session.strip_prefix(JOB)?;
+    let made_by = arc.get_scheduled_task(id).ok()??.body.created_by_session?;
+    made_first(arc, made_by)
+}
+
+/// The session that `made_by`, a chat or a job made from one, goes back to.
+fn made_first(arc: &ArcStore, mut made_by: String) -> Option<String> {
+    let mut seen = HashSet::new();
+    while let Some(id) = made_by.strip_prefix(JOB) {
+        if !seen.insert(id.to_string()) {
+            return None;
+        }
+        made_by = arc.get_scheduled_task(id).ok()??.body.created_by_session?;
+    }
+    // A side turn speaks in the chat it runs beside.
+    let chat = made_by.strip_suffix(ouro_core::waiting::BESIDE);
+    Some(chat.unwrap_or(&made_by).to_string())
+}
+
 /// Where a job's question goes: the sense and chat that made it, or that made the job that did.
 /// Never the chat it only writes to, whose person may not be the one who asked for it. A thread
 /// with a session of its own gives `None`: only a turn there can write in it.
@@ -102,16 +124,8 @@ fn chat_behind(arc: &ArcStore, made_by: String) -> Option<(String, String)> {
 }
 
 /// [`chat_behind`], with a thread's own session as it is.
-pub(super) fn session_behind(arc: &ArcStore, mut made_by: String) -> Option<(String, String)> {
-    let mut seen = HashSet::new();
-    while let Some(id) = made_by.strip_prefix(JOB) {
-        if !seen.insert(id.to_string()) {
-            return None;
-        }
-        made_by = arc.get_scheduled_task(id).ok()??.body.created_by_session?;
-    }
-    // A side turn speaks in the chat it runs beside.
-    let made_by = (made_by.strip_suffix(ouro_core::waiting::BESIDE)).unwrap_or(&made_by);
+pub(super) fn session_behind(arc: &ArcStore, made_by: String) -> Option<(String, String)> {
+    let made_by = made_first(arc, made_by)?;
     let (sense, chat) = made_by.split_once(':')?;
     (!matches!(sense, "cli" | "mcp" | "habit") && !chat.is_empty())
         .then(|| (sense.to_string(), chat.to_string()))
