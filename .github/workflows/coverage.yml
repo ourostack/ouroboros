@@ -38,7 +38,8 @@ env:
 # Merge queue builds and pushes to main ask for ubuntu-26.04, the image ubuntu-latest is, by its own name. Runners are handed
 # out in a separate line for each name, so these don't wait behind pull requests: on 29 Dec, in the same 25 minutes, queue jobs
 # waited a median of 4 minutes and pushes, still in the pull requests' line, 15 (#3074). Keep pull requests off that name.
-# integration-eval-sandbox and changes are the exceptions: they use ubuntu-24.04, and pull requests use that too.
+# The exceptions, whose machines pull requests use too: integration-eval-sandbox and changes, on ubuntu-24.04, and the jobs that only
+# report a failure, on ubuntu-24.04-arm. On 1 January 2027 those waited a median of 6 minutes in the queue's own line (#6224).
 jobs:
   # Most changes touch only engine/, and the machines the integration and package tests ask for then hold up everybody who waits
   # for one. So they're asked for only when something a TypeScript check reads has changed since main, which passed them.
@@ -308,11 +309,12 @@ jobs:
     # GitHub counts a skipped required check as a pass, and that needs no machine. So this is skipped only when everything it
     # needs passed, all four shards included, and a shard said that the gate passed or that no test was needed. Anything else runs
     # it, to run the gate or to report the failure. After a rerun it runs the gate again, whatever the attempt before said.
+    # To report a failure it asks for the machine that comes soonest, and to run the gate for one in the queue's own line.
     if: >-
       !cancelled() && github.event_name != 'schedule' &&
       !(needs.prepass.result == 'success' && needs.static-checks.result == 'success' && needs.coverage-shard.result == 'success' &&
       (needs.coverage-shard.outputs.verdict == 'not-needed' || (needs.coverage-shard.outputs.verdict == 'passed' && github.run_attempt == '1')))
-    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(needs.*.result, 'failure') && 'ubuntu-24.04-arm' || contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - name: Stop when the pre-pass or a shard failed
@@ -361,6 +363,50 @@ jobs:
           path: ${{ env.COVERAGE_ARTIFACT_ROOT }}
           if-no-files-found: ignore
           overwrite: true
+
+  # A job that needs others waits until the last has ended, so `coverage` waited about 3 minutes for the shards to say that one of
+  # these had failed. In the merge queue these say so at once, under the same name, and `coverage` fails too when the shards are
+  # done. Their token can write any check, so they run nothing from the repository and can only say "failure". A job that was
+  # cancelled doesn't count here: recover-cancelled-checks.yml may run it again.
+  early-prepass:
+    name: prepass failed early
+    needs: prepass
+    if: "!cancelled() && github.event_name == 'merge_group' && needs.prepass.result == 'failure'"
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 3
+    permissions:
+      checks: write
+    env:
+      CHECK: coverage
+      FAILED: prepass
+    steps:
+      - &say-failed
+        name: Say that the required check failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.event.merge_group.head_sha }}
+        run: |
+          for pause in 2 5 0; do
+            timeout 30 gh api "repos/$GITHUB_REPOSITORY/check-runs" -f name="$CHECK" -f head_sha="$COMMIT" -f status=completed -f conclusion=failure \
+              -f "details_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              -f "output[title]=$FAILED failed" -f "output[summary]=Said before the other jobs of this build ended." --jq .html_url && exit 0
+            sleep "$pause"
+          done
+          exit 1
+
+  early-static-checks:
+    name: static-checks failed early
+    needs: static-checks
+    if: "!cancelled() && github.event_name == 'merge_group' && needs.static-checks.result == 'failure'"
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 3
+    permissions:
+      checks: write
+    env:
+      CHECK: coverage
+      FAILED: static-checks
+    steps:
+      - *say-failed
 
   integration-hermetic:
     needs: changes
@@ -475,7 +521,7 @@ jobs:
       !cancelled() && github.event_name != 'schedule' &&
       !(needs.changes.result == 'success' && needs.changes.outputs.typescript == 'false') &&
       !(needs.integration-hermetic.result == 'success' && needs.integration-windows-friends.result == 'success' && needs.integration-eval-sandbox.result == 'success')
-    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
       - name: Require all integration lanes
@@ -483,6 +529,49 @@ jobs:
           test "${{ needs.integration-hermetic.result }}" = success
           test "${{ needs.integration-windows-friends.result }}" = success
           test "${{ needs.integration-eval-sandbox.result }}" = success
+
+  # As for `coverage`. Which lane ends last differs, so there's one for each.
+  early-integration-hermetic:
+    name: integration-hermetic failed early
+    needs: integration-hermetic
+    if: "!cancelled() && github.event_name == 'merge_group' && needs.integration-hermetic.result == 'failure'"
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 3
+    permissions:
+      checks: write
+    env:
+      CHECK: integration
+      FAILED: integration-hermetic
+    steps:
+      - *say-failed
+
+  early-integration-windows-friends:
+    name: integration-windows-friends failed early
+    needs: integration-windows-friends
+    if: "!cancelled() && github.event_name == 'merge_group' && needs.integration-windows-friends.result == 'failure'"
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 3
+    permissions:
+      checks: write
+    env:
+      CHECK: integration
+      FAILED: integration-windows-friends
+    steps:
+      - *say-failed
+
+  early-integration-eval-sandbox:
+    name: integration-eval-sandbox failed early
+    needs: integration-eval-sandbox
+    if: "!cancelled() && github.event_name == 'merge_group' && needs.integration-eval-sandbox.result == 'failure'"
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 3
+    permissions:
+      checks: write
+    env:
+      CHECK: integration
+      FAILED: integration-eval-sandbox
+    steps:
+      - *say-failed
 
   # The package end-to-end lane is two jobs that run side by side, because one job
   # took 5 to 7 minutes and a pull request waits for it. `package-e2e` below is the
@@ -526,7 +615,7 @@ jobs:
       !cancelled() && github.event_name != 'schedule' &&
       !(needs.changes.result == 'success' && needs.changes.outputs.typescript == 'false') &&
       needs.package-e2e-npm.result != 'success'
-    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
       - name: Require the package end-to-end lane
