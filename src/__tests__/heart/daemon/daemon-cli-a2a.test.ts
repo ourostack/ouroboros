@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { buildA2AAgentCard } from "../../../a2a/card"
@@ -90,25 +90,29 @@ describe("ouro A2A CLI parsing", () => {
 })
 
 describe("ouro A2A CLI execution", () => {
-  it("prints an A2A card", async () => {
-    const stdout: string[] = []
-    const result = await runOuroCli(["a2a", "card", "--agent", "slugger", "--base-url", "https://agent.example", "--json"], createMockDeps({
-      writeStdout: (value) => { stdout.push(value) },
-    }))
-    const card = JSON.parse(result)
-    expect(card.supportedInterfaces[0].url).toBe("https://agent.example/a2a")
-    expect(stdout[0]).toBe(result)
-  })
-
-  it("prints a human-readable A2A card with default base URL", async () => {
-    const stdout: string[] = []
-    const result = await runOuroCli(["a2a", "card", "--agent", "slugger"], createMockDeps({
-      writeStdout: (value) => { stdout.push(value) },
-    }))
-    expect(result).toContain("A2A agent card for slugger")
-    expect(result).toContain("card URL: http://127.0.0.1:")
-    expect(result).toContain("endpoint: http://127.0.0.1:")
-    expect(stdout[0]).toBe(result)
+  it.each([false, true])("prints a real v1 agent's A2A card (JSON: %s)", async (json) => {
+    const bundlesRoot = mkdtempSync(join(tmpdir(), "ouro-a2a-card-"))
+    try {
+      const agentRoot = join(bundlesRoot, "slugger.ouro")
+      mkdirSync(agentRoot)
+      writeFileSync(join(agentRoot, "agent.json"), JSON.stringify({ version: 1, enabled: true }))
+      const stdout: string[] = []
+      const flags = json ? ["--base-url", "https://agent.example", "--json"] : []
+      const result = await runOuroCli(["a2a", "card", "--agent", "slugger", ...flags], createMockDeps({
+        bundlesRoot,
+        writeStdout: (value) => { stdout.push(value) },
+      }))
+      if (json) {
+        expect(JSON.parse(result).supportedInterfaces[0].url).toBe("https://agent.example/a2a")
+      } else {
+        expect(result).toContain("A2A agent card for slugger")
+        expect(result).toContain("card URL: http://127.0.0.1:")
+        expect(result).toContain("endpoint: http://127.0.0.1:")
+      }
+      expect(stdout[0]).toBe(result)
+    } finally {
+      rmSync(bundlesRoot, { recursive: true, force: true })
+    }
   })
 
     it("connects A2A onboarding and enables the sense in agent.json", async () => {

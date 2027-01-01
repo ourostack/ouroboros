@@ -8648,8 +8648,11 @@ async function a2aRelay(command: Extract<A2ACliCommand, { kind: "a2a.relay" }> &
 
 async function executeA2ACommand(command: A2ACliCommand & { agent: string }, deps: OuroCliDeps): Promise<string> {
   if (command.kind === "a2a.relay") return a2aRelay({ ...command, agent: command.agent }, deps)
-  if (command.kind === "a2a.card" && runsOnV2(command.agent, deps)) return a2aCardOnV2(command, deps)
   if (command.kind === "a2a.card") {
+    if (!fs.existsSync(path.join(agentBundleRoot(command.agent, deps), "agent.json"))) {
+      throw noSuchAgent(command.agent, await listCliAgents(deps))
+    }
+    if (runsOnV2(command.agent, deps)) return a2aCardOnV2(command, deps)
     const { buildA2AAgentCard } = await import("../../a2a/card")
     const { defaultA2APort } = await import("../../a2a/config")
     const { endpointForCard } = await import("../../a2a/client")

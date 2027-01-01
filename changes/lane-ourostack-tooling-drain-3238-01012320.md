@@ -1,0 +1,1 @@
+`ouro a2a card --agent <name>` now rejects a name that has no agent configuration here and names the available agents instead of generating a fictitious v1 card. Existing v1 cards and the cards served by v2 agents keep their output and options.
