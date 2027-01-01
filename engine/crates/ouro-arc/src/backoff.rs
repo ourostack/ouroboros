@@ -140,6 +140,18 @@ impl ArcStore {
         })
     }
 
+    /// The names of the flags that are set and begin with `prefix`.
+    pub fn flags_with(&self, prefix: &str) -> Result<Vec<String>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT name FROM control_flags WHERE value = 1 \
+                 AND substr(name, 1, length(?1)) = ?1 ORDER BY name",
+            )?;
+            let names = stmt.query_map(params![prefix], |r| r.get(0))?;
+            Ok(names.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn flag(&self, name: &str) -> Result<bool> {
         let saved: Option<(bool, i64)> = self.read_transaction(|tx| {
             Ok(tx

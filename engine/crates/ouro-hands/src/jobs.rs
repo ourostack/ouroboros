@@ -3,6 +3,7 @@
 //! its process leads its own group, so a restarted daemon re-attaches to live jobs, finalizes
 //! the ones that finished while it was down and marks only genuinely vanished ones `dead`.
 
+use crate::fs::chat_folder;
 use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
 use ouro_core::{Clock, OsRng, SystemClock, ToolContext, Trust, random_hex};
 #[cfg(windows)]
@@ -526,6 +527,24 @@ impl JobManager {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    /// Stops every running job that guests in `chat` started, since one keeps what it could read when
+    /// it started. Returns the ids of those it stopped, and why it couldn't stop the others.
+    pub fn stop_guests(&self, chat: &str) -> Result<(Vec<String>, Vec<JobError>), JobError> {
+        let chat = chat_folder(chat);
+        let (mut stopped, mut left) = (Vec::new(), Vec::new());
+        for job in self.store.list_jobs(Some(JobStatus::Running))? {
+            if job.sandbox_profile.split(':').nth(1) != Some(&chat) {
+                continue;
+            }
+            match self.kill(&job.job_id) {
+                Ok(job) if job.status == JobStatus::Killed => stopped.push(job.job_id),
+                Ok(_) => {}
+                Err(e) => left.push(e),
+            }
+        }
+        Ok((stopped, left))
     }
 
     /// The last `max_bytes` of the job's log without loading the full file into memory.

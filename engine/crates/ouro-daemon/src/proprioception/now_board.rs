@@ -1050,6 +1050,12 @@ fn flat(s: &str) -> String {
     words.join(" ").to_lowercase()
 }
 
+fn goes_by(named: &Named, asked: &str) -> bool {
+    [named.label(), &named.id, &named.to_string()]
+        .iter()
+        .any(|s| flat(s) == flat(asked))
+}
+
 /// Whether `asked` is only part of `id`: `doctor` of `mcp:local:doctor`.
 pub(crate) fn is_part(asked: &str, id: &str) -> bool {
     let part = |id: &str| format!(":{}:", flat(id).replace(['#', '/', ';'], ":"));
@@ -1199,6 +1205,11 @@ impl<'a> Labels<'a> {
         }
     }
 
+    /// Whether `asked` is the whole id or name of the session `id`, as the board writes them.
+    pub(crate) fn is_called(&self, id: &str, asked: &str) -> bool {
+        goes_by(&self.session(id), asked)
+    }
+
     /// The session `asked` names to `asker`: by its id, its name, both as the board writes them, or
     /// the one id with that part (`doctor` for `mcp:local:doctor`). A name several share is the
     /// one `asker`'s board shows newest, returned with the others; one that fits none is refused
@@ -1241,14 +1252,7 @@ impl<'a> Labels<'a> {
         }
         let wanted = flat(asked);
         let mut all: Vec<Named> = ids.iter().map(|id| self.session(id)).collect();
-        let mut fit: Vec<&Named> = all
-            .iter()
-            .filter(|n| {
-                [n.label(), &n.id, &n.to_string()]
-                    .iter()
-                    .any(|s| flat(s) == wanted)
-            })
-            .collect();
+        let mut fit: Vec<&Named> = all.iter().filter(|n| goes_by(n, asked)).collect();
         // A history from before the store kept them.
         if fit.is_empty() && crate::session_history_path(self.bundle_root, asked).is_file() {
             return Ok((asked.to_string(), Vec::new()));

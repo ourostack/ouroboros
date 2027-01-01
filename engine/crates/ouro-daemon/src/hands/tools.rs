@@ -131,6 +131,7 @@ pub struct DaemonTools {
     builtins: Vec<String>,
     steering: Option<Arc<Steering>>,
     copies: CopiesSlot,
+    jobs: Option<Arc<JobManager>>,
     /// By session and message, the copy it was told had already gone: its next call sends, unless
     /// another copy went since.
     told_sent: Mutex<HashMap<(String, String), String>>,
@@ -322,6 +323,7 @@ impl DaemonTools {
             builtins: Vec::new(),
             steering: None,
             copies: Arc::default(),
+            jobs: None,
             told_sent: Mutex::default(),
             phone_questions: Mutex::default(),
         }
@@ -356,6 +358,12 @@ impl DaemonTools {
 
     pub fn with_copies(mut self, copies: CopiesSlot) -> Self {
         self.copies = copies;
+        self
+    }
+
+    /// Lets closing a folder stop the background jobs that can still read it.
+    pub fn with_jobs(mut self, jobs: Arc<JobManager>) -> Self {
+        self.jobs = Some(jobs);
         self
     }
 
@@ -1052,6 +1060,89 @@ impl DaemonTools {
             self.clock.now_ms(),
         )?;
         Ok(out.to_string())
+    }
+
+    /// `open_folder`: opens a folder of the bundle to one chat's guests, closes it, or says which
+    /// are open.
+    fn open_folder(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        if ctx.trust < Trust::Family {
+            return Err(format!(
+                "`open_folder` decides what a chat may see, which needs Family trust; effective trust is {:?}. Fix: have the owner ask in their own chat.",
+                ctx.trust
+            ));
+        }
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| harness_gap("the store is not open"))?;
+        let labels = Labels::new(store, &self.bundle_root);
+        let bundle = self.bundle_root.as_path();
+        let place = ouro_hands::Place::new(bundle, bundle, Some(Arc::clone(store)));
+        let chat = match &input["chat"] {
+            Value::Null => ouro_hands::chat_of(Some(store), ctx),
+            _ => {
+                let asked = required_str(input, "chat")?;
+                let (id, same_name) = labels.resolve(asked, &ctx.session_id, &self.running())?;
+                // `resolve` also takes part of an id, which is too little to open a folder on.
+                if !labels.is_called(&id, asked) {
+                    return Err(format!(
+                        "no chat is called just `{asked}`, so nothing changed. Fix: if you mean {}, give its whole id.",
+                        labels.session(&id)
+                    ));
+                }
+                if !same_name.is_empty() {
+                    return Err(format!(
+                        "several chats are called `{asked}`, so nothing changed. Fix: give the id of the one you mean: {}.",
+                        ouro_hands::listed(&[vec![id], same_name].concat())
+                    ));
+                }
+                id
+            }
+        };
+        if input["folder"].is_null() && input["close"].is_null() {
+            let open = place.all_open()?.into_iter();
+            let open = open.filter(|(_, to)| input["chat"].is_null() || *to == chat);
+            let open = open.map(|(folder, to)| format!("`{folder}` to {}", labels.session(&to)));
+            let open = open.collect::<Vec<_>>().join("; ");
+            let open = if open.is_empty() { "none" } else { &open };
+            return Ok(format!(
+                "Folders open to {} now: {open}. Every chat can also read `skills`.",
+                if input["chat"].is_null() {
+                    "a chat"
+                } else {
+                    "that chat"
+                },
+            ));
+        }
+        let folder = required_str(input, "folder")?;
+        let open = match &input["close"] {
+            Value::Null => true,
+            Value::Bool(close) => !close,
+            other => return Err(format!("`close` is true or false, not `{other}`")),
+        };
+        let (folder, now) = place.open(folder, &chat, open, self.clock.now_ms())?;
+        let mut ended = String::new();
+        if let Some(jobs) = self.jobs.as_ref().filter(|_| !open) {
+            let (stopped, left) = jobs.stop_guests(&chat).map_err(|e| {
+                format!("`{folder}` is closed, but the background jobs guests started there couldn't be looked up, so one may still read it: {e}")
+            })?;
+            if !stopped.is_empty() {
+                let stopped = ouro_hands::listed(&stopped);
+                ended = format!(" Stopped the background jobs guests started there: {stopped}.");
+            }
+            for why in left {
+                ended.push_str(&format!(
+                    " One wasn't stopped, and may still read it: {why}."
+                ));
+            }
+            ended.push_str(" Any command still running there can read it until it ends.");
+        }
+        Ok(format!(
+            "`{folder}` is {} {}.{ended} Everyone there, and whoever joins later, can now read {} in your bundle, and change none of it. Tell the person who asked which folder and which chat.",
+            if open { "open to" } else { "closed to" },
+            labels.session(&chat),
+            ouro_hands::listed(&now),
+        ))
     }
 
     /// `peek_session`: what a session, or every session, was sent, received and rested on, over
@@ -2740,6 +2831,19 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false)
             .in_chat(),
             ToolDescriptor::new(
+                "open_folder",
+                "Open one folder at the top of your bundle to one chat, so that turns there begun by someone below Family can read it, except what is in a `.git`; they can't change it. Without it they see only `skills`, the files sent in their chat and its temporary folder. Do it when family asks for something that chat needs (Nora wants a page for the shop chat: open `site`), after checking that nothing in it, old copies included, is about anyone else. It stays open until you `close` it, which also stops jobs guests left running there. With no arguments, lists what is open to whom. Family trust.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "description": "The folder's name, like `site`. It opens whole."},
+                        "chat": {"type": "string", "description": "The chat, by its name or its id on the now board (`imessage group \"Shop\"`), whole; by default this one. A thread is a chat of its own."},
+                        "close": {"type": "boolean", "description": "true closes it again."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
                 "peek_session",
                 "Read a session newest first; shows running turns. `on`, `also_on`: machines. `kind`: `sent` is yours (`by`: session); `handed` is yours for its turn to say; `unconfirmed` may have arrived. Name a chat to check iMessage/A2A sends up to 10m old without resending; A2A reads saved peer acks, absent stays unconfirmed. `not_sent` reached nobody; `received` is inbound (`by`: sender); `rested`: why silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit`: unbounded; `older` pages back. Verbatim: `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
@@ -2809,6 +2913,7 @@ impl ToolExecutor for DaemonTools {
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
+            "open_folder" => self.open_folder(&call.input, ctx),
             "peek_session" => self.peek_session(&call.input, &call.id, ctx, cancel),
             "whereabouts" => self.whereabouts(call, ctx, cancel),
             "mail_sender" => self.mail_sender(&call.input, ctx),
@@ -3565,6 +3670,7 @@ pub fn build_base_tools_with_credentials(
             .with_sense_host(Arc::clone(&spec.sense_host))
             .with_session_locks(spec.session_locks)
             .with_steering(spec.steering.clone())
+            .with_jobs(Arc::clone(&jobs))
             .with_copies(Arc::clone(&spec.copies))
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
             .with_runtime_info(spec.runtime_info);

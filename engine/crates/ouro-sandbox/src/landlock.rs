@@ -76,7 +76,8 @@ pub struct RulesetPlan {
 }
 
 /// The ruleset for a spec: system directories readable and executable, declared read paths
-/// readable and executable, declared write paths fully usable, `/dev/null` writable.
+/// readable and executable, declared list paths listable (their subfolders too, as every rule here
+/// covers what is below it), declared write paths fully usable, `/dev/null` writable.
 pub fn plan(abi: u32, resolved: &ResolvedPaths, system: &[PathBuf]) -> RulesetPlan {
     let mut rules: Vec<(PathBuf, u64)> = Vec::new();
     let read = read_rights(abi);
@@ -85,6 +86,9 @@ pub fn plan(abi: u32, resolved: &ResolvedPaths, system: &[PathBuf]) -> RulesetPl
             let device = path.starts_with("/dev");
             rules.push((path.clone(), if device { file_only(read) } else { read }));
         }
+    }
+    for path in &resolved.list {
+        rules.push((path.clone(), READ_DIR));
     }
     for path in &resolved.write {
         rules.push((path.clone(), write_rights(abi)));
@@ -243,7 +247,7 @@ mod sys {
         let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
         for (path, rights) in &plan.rules {
             let parent = open_path(path)?;
-            if granted.read.contains(path) {
+            if granted.read.contains(path) || granted.list.contains(path) {
                 // The folder opened must be the one that was checked.
                 let opened = std::fs::read_link(format!(
                     "/proc/self/fd/{}",
@@ -436,6 +440,7 @@ mod tests {
         let resolved = ResolvedPaths {
             read: vec![PathBuf::from("/work"), PathBuf::from("/scratch")],
             write: vec![PathBuf::from("/scratch")],
+            list: vec![PathBuf::from("/part")],
         };
         let p = plan(3, &resolved, &[PathBuf::from("/usr")]);
         let find = |name: &str| {
@@ -447,6 +452,7 @@ mod tests {
         assert_eq!(find("/usr"), Some(read_rights(3)));
         assert_eq!(find("/work"), Some(read_rights(3)));
         assert_eq!(find("/scratch"), Some(write_rights(3)));
+        assert_eq!(find("/part"), Some(READ_DIR));
         assert_eq!(
             p.rules
                 .iter()
