@@ -33,7 +33,9 @@
 //! each peer's own doctor is read too, on its machine over ssh, by the agent and machine its card
 //! names ([`READ_EVERY`]). A line that turned red wakes the agent, with its fix, and what is still
 //! red after [`SAY_AGAIN`] is said again unless it needs a person or this machine's fleet file says
-//! it is in hand ([`doctor_owners`]). When that time passes, the next read says it again. Copies
+//! it is in hand ([`doctor_owners`]). When that time passes, the next read says it again. A line
+//! that clears and is red again for the same problem is the same news until it has stayed green for
+//! [`STAYS_GREEN`], except for messages, deliveries and sends, which are news each time. Copies
 //! share the time each warning was given only after its turn finishes. A machine this one can't ssh
 //! into is only not read, which doctor's `peers` line says.
 //!
@@ -82,6 +84,10 @@ pub const RESTART_TAKES: Duration = Duration::from_secs(15 * 60);
 /// on 2026-12-24 from Slugger's "a few hours": a turn that did nothing about it isn't the last
 /// word, and four wakes a day for one fault is still little. A guess, not measured.
 pub const SAY_AGAIN: Duration = Duration::from_secs(6 * 60 * 60);
+/// How long a peer's line must stay green before its problem counts as over. The agent fixing
+/// ourostack/ouroboros#4566 chose 3 hours on 2026-12-29, a guess from one line that came back
+/// between 25 minutes and 2 hours after it cleared. One seen on 2027-01-01 was back within 1.5.
+pub const STAYS_GREEN: Duration = Duration::from_secs(3 * 60 * 60);
 /// Checks in a row that must find the agent's own doctor due before the daemon runs it. Lane
 /// harness-small-fixes chose ten, so ten minutes, on 2026-12-24: after a boot, a wake from sleep
 /// or an update, senses have connected and a scheduled `doctor --tell`, which runs at those
@@ -380,6 +386,10 @@ pub struct Doctor {
     error: Option<String>,
     /// The red lines the agent was woken for ([`problem`]); the last gap survives its display.
     red: BTreeSet<String>,
+    /// Those that cleared less than [`STAYS_GREEN`] ago, and since when they have been green. Time
+    /// in which the area or the whole doctor couldn't be read doesn't count, so it starts again.
+    #[serde(default)]
+    green: BTreeMap<String, u64>,
     /// Older watches kept one reminder time for the whole peer.
     #[serde(default)]
     said_ms: Option<u64>,
@@ -404,7 +414,7 @@ struct Notice {
     /// While this task is pending, do not queue it a second time.
     #[serde(default)]
     pending: Option<String>,
-    /// A notice from before the last green read belongs to a different streak.
+    /// A notice from before this belongs to a different streak.
     after_ms: Option<u64>,
 }
 
@@ -932,6 +942,24 @@ pub fn say_again(at: u64, now_ms: u64) -> bool {
     now_ms.saturating_sub(at) >= SAY_AGAIN.as_millis() as u64
 }
 
+/// Whether each red of the problem `key` is news, however soon it returns, because it can be
+/// another person's message or send. A sense's line may carry only its words.
+fn each_is_new(key: &str) -> bool {
+    use crate::nerves::{imessage_health, sense_checks};
+    [
+        sense_checks::codes::SENSE_MESSAGE_UNANSWERED,
+        sense_checks::codes::SENSE_SENDS_UNCONFIRMED,
+        imessage_health::codes::IMESSAGE_SEND_FAILING,
+        "has no reply",
+        "with no delivery receipt",
+        "consecutive outbound send failure",
+        "delivery from another agent was refused",
+    ]
+    .iter()
+    .any(|what| key.contains(what))
+        || (key.contains(" sends ") && key.contains("failed in a row"))
+}
+
 /// The lines in `lines` that turned red since `seen`, which then holds those red now. Once
 /// [`SAY_AGAIN`] has passed, those that neither need a person nor are in hand by `owners`, this
 /// machine's own [`doctor_owners`]. When one stops being in hand, the next read says it once, even
@@ -961,6 +989,9 @@ fn red_notices(
                 .unwrap_or(0),
         );
     }
+    let stays_green = STAYS_GREEN.as_millis() as u64;
+    seen.green
+        .retain(|_, at| now_ms.saturating_sub(*at) < stays_green);
     let mut fresh = Vec::new();
     let mut red = BTreeSet::new();
     let mut sent: BTreeMap<String, (usize, bool)> = BTreeMap::new();
@@ -989,7 +1020,8 @@ fn red_notices(
         let gap = crate::senses::events::is_gap(area, text("problem"));
         let id = warning_id(agent, &key);
         let previous = seen.notices.get(&key);
-        let was = seen.red.contains(&key) && previous.is_none_or(|n| n.id == id);
+        let back = seen.green.contains_key(&key);
+        let was = (seen.red.contains(&key) || back) && previous.is_none_or(|n| n.id == id);
         let in_hand = !gap && owner.as_ref().is_some_and(Owner::open);
         if in_hand {
             held.insert(key.clone(), now_ms);
@@ -1007,7 +1039,13 @@ fn red_notices(
         } else if was {
             previous.and_then(|n| n.after_ms)
         } else {
-            seen.unread.get(area).copied().unwrap_or(seen.read_ms)
+            let read_ms = seen.unread.get(area).copied().unwrap_or(seen.read_ms);
+            if gap || each_is_new(&key) {
+                read_ms
+            } else {
+                // Another copy may have told of this problem just before it was green here.
+                read_ms.min(Some(now_ms.saturating_sub(stays_green)))
+            }
         };
         let local = if was {
             previous.map_or_else(|| Some(seen.said_ms.unwrap_or(now_ms)), |n| n.local_ms)
@@ -1030,10 +1068,10 @@ fn red_notices(
                 let actor = text("actor").map_or_else(String::new, |a| format!(" ({a})"));
                 format!(" Fix{actor}: {fix}")
             });
-            let still = if at.is_some() || lapsed {
-                "still red, "
-            } else {
-                ""
+            let still = match at.is_some() || lapsed {
+                true if back => "red again, ",
+                true => "still red, ",
+                false => "",
             };
             let notice = PeerWarning {
                 id: id.clone(),
@@ -1097,9 +1135,27 @@ fn red_notices(
                 held.entry(key.clone()).or_insert(*at);
             }
         }
+        let green = seen.green.iter_mut();
+        for (_, at) in green.filter(|(k, _)| k.starts_with(&prefix)) {
+            *at = now_ms;
+        }
     }
     seen.unread = unread;
-    seen.notices.retain(|k, _| red.contains(k));
+    seen.green.retain(|key, _| !red.contains(key));
+    for key in seen.red.difference(&red) {
+        let gap = crate::senses::events::is_gap("events", key.strip_prefix("events: "));
+        if !gap && !each_is_new(key) {
+            seen.green.insert(key.clone(), now_ms);
+        }
+    }
+    // Its day can come while the line is green, and it is still to be said when it is back.
+    for (key, at) in &seen.in_hand {
+        if seen.green.contains_key(key) {
+            held.entry(key.clone()).or_insert(*at);
+        }
+    }
+    let green = &seen.green;
+    (seen.notices).retain(|k, _| red.contains(k) || green.contains_key(k));
     for key in sent.keys() {
         if let Some(notice) = seen.notices.get_mut(key) {
             notice.local_ms = Some(now_ms);
@@ -1607,6 +1663,11 @@ pub fn check(
                     seen.doctor.tried_ms = Some(now_ms);
                     let read = doctor(&host, agent);
                     seen.doctor.error = read.as_ref().err().map(|e| daemon.redactor().redact(e));
+                    if read.is_err() {
+                        for at in seen.doctor.green.values_mut() {
+                            *at = now_ms;
+                        }
+                    }
                     if let Ok(lines) = read {
                         if seen
                             .doctor
@@ -1758,7 +1819,9 @@ fn red_prompt(wake: &PeerDoctorWake) -> String {
     format!(
         "{name}'s own doctor on {host} has {} line(s) that turned red:\n{}\n{name} may not have \
          noticed. Ask it whether it is on this, and help where you can. Reminders after {} \
-         hours skip fixes that need a person. Now: \
+         hours skip fixes that need a person. A line that clears and is red again for the same \
+         problem within {} hours doesn't wake you again, except for a message without a reply, \
+         a refused delivery and a failed send. Now: \
          `ssh {host} {}`. If it is in hand and has to wait for a day, stop the reminders until \
          then: `ouro-v2 doctor --agent {} --on {host} --in-hand <area> \
          --owner <track/task or org/repo#123> --until <YYYY-MM-DDTHH:MMZ>`. This quiets only \
@@ -1770,6 +1833,7 @@ fn red_prompt(wake: &PeerDoctorWake) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         SAY_AGAIN.as_secs() / 3600,
+        STAYS_GREEN.as_secs() / 3600,
         ouro_core::ouro_cli::shell_word(&look),
         ouro_core::ouro_cli::shell_word(agent),
     )
@@ -2117,8 +2181,9 @@ mod tests {
         let again = turned_red(&mut seen, &[required.clone(), twin], &Value::Null, due * 2);
         assert_eq!(again, ["- custody: still red, retry login."]);
         assert!(turned_red(&mut seen, &[], &Value::Null, due * 2).is_empty());
+        let stayed_green = due * 2 + STAYS_GREEN.as_millis() as u64;
         assert_eq!(
-            turned_red(&mut seen, &[required], &Value::Null, due * 2),
+            turned_red(&mut seen, &[required], &Value::Null, stayed_green),
             [first[0].clone()]
         );
         Ok(())
@@ -2178,10 +2243,12 @@ mod tests {
             "it never cleared"
         );
         assert!(turned_red(&mut seen, &[sense(false)], &Value::Null, 0).is_empty());
+        let other = json!({"area": "imessage", "ok": false, "says": "off", "problem": "off"});
+        assert_eq!(turned_red(&mut seen, &[other], &Value::Null, 0).len(), 1);
         assert_eq!(
             turned_red(&mut seen, &[failing], &Value::Null, 0).len(),
             1,
-            "it had cleared"
+            "each failed send is news once it had cleared"
         );
     }
 
@@ -2721,5 +2788,252 @@ mod tests {
         assert!(!say(&red, 2) && !say(&unread, 3) && !say(&red, 4));
         assert!(!say(&unread, 10_001), "nothing red was read");
         assert!(say(&red, 10_002));
+    }
+
+    /// The quarter hours at which the watch, reading `at(quarter)`, wakes the agent. What it
+    /// remembers is saved and read back in between, as the daemon does.
+    fn wakes(quarters: u64, at: impl Fn(u64) -> Vec<Value>) -> Vec<u64> {
+        wakes_after(Doctor::default(), 0, quarters, at)
+    }
+
+    fn wakes_after(
+        mut seen: Doctor,
+        from: u64,
+        to: u64,
+        at: impl Fn(u64) -> Vec<Value>,
+    ) -> Vec<u64> {
+        (from..=to)
+            .filter(|q| {
+                let now_ms = q * 15 * 60_000;
+                let woke = !turned_red(&mut seen, &at(*q), &Value::Null, now_ms).is_empty();
+                seen.read_ms = Some(now_ms);
+                let saved = serde_json::to_string(&seen).unwrap();
+                seen = serde_json::from_str(&saved).unwrap();
+                woke
+            })
+            .collect()
+    }
+
+    fn red(problem: &str) -> Value {
+        json!({"area": "memory", "ok": false, "says": "pressure critical", "problem": problem,
+            "actor": "agent-runnable"})
+    }
+
+    #[test]
+    fn a_peers_line_that_comes_and_goes_for_one_problem_wakes_once() {
+        let comes_and_goes = |q: u64| match q {
+            0 | 4 | 14 | 20 => vec![red("memory_pressure")],
+            _ => vec![],
+        };
+        assert_eq!(wakes(20, comes_and_goes), [0]);
+        let another = |q: u64| match q {
+            0 | 4 => vec![red("memory_pressure")],
+            5 => vec![red("memory_swap")],
+            _ => vec![],
+        };
+        assert_eq!(wakes(6, another), [0, 5]);
+    }
+
+    /// Seen on 2027-01-01: red at 12:08Z, green minutes later, red at 13:40Z and green again.
+    #[test]
+    fn work_waiting_for_another_machine_that_comes_and_goes_wakes_once() {
+        use crate::heart::copies::{COPY_UNREADABLE, NOTES_OUT_OF_REACH};
+        let waiting = |task: &str, machine: &str, problem: &str| {
+            json!({"area": "waiting", "ok": false, "actor": "agent-runnable", "problem": problem,
+                "says": format!("task `{task}` of {machine} waiting: this copy can't reach the \
+                    bundle's git remote for the notes of the agent's other copies")})
+        };
+        let first = waiting("Bins", "machine_0a1b", NOTES_OUT_OF_REACH);
+        // The next task that is due, of another machine, waits for the same reason.
+        let second = waiting("Post", "old-mac", NOTES_OUT_OF_REACH);
+        let key = |l: &Value| {
+            let text = |k: &str| l[k].as_str().unwrap();
+            problem(text("area"), l["problem"].as_str(), text("says"))
+        };
+        assert_eq!(key(&first), key(&second));
+        let line = |q: u64| match q {
+            0 => vec![first.clone()],
+            6 => vec![second.clone()],
+            _ => vec![],
+        };
+        assert_eq!(wakes(7, line), [0]);
+        let other = |q: u64| match q {
+            0 => vec![first.clone()],
+            6 => vec![waiting("Bins", "machine_0a1b", COPY_UNREADABLE)],
+            _ => vec![],
+        };
+        assert_eq!(wakes(7, other), [0, 6]);
+    }
+
+    #[test]
+    fn a_peers_line_that_stayed_green_is_news_when_it_turns_red_again() {
+        let returns = |back: u64| {
+            move |q: u64| match q {
+                0 => vec![red("memory_pressure")],
+                q if q == back => vec![red("memory_pressure")],
+                _ => vec![],
+            }
+        };
+        // Green from the first quarter, so three hours end at the thirteenth.
+        assert_eq!(wakes(12, returns(12)), [0]);
+        assert_eq!(wakes(13, returns(13)), [0, 13]);
+    }
+
+    #[test]
+    fn a_peers_line_that_keeps_coming_back_still_gets_its_reminder() {
+        // Green when the six hours end, at quarter 24, and red at the next read.
+        let odd = |q: u64| match q == 0 || q % 2 == 1 {
+            true => vec![red("memory_pressure")],
+            false => vec![],
+        };
+        assert_eq!(wakes(49, odd), [0, 25, 49]);
+        let mut seen = Doctor::default();
+        let due = SAY_AGAIN.as_millis() as u64;
+        turned_red(&mut seen, &odd(0), &Value::Null, 0);
+        turned_red(&mut seen, &[], &Value::Null, due - 1);
+        let again = turned_red(&mut seen, &odd(1), &Value::Null, due);
+        assert_eq!(again, ["- memory: red again, pressure critical."]);
+    }
+
+    #[test]
+    fn a_new_problem_is_reminded_of_by_its_own_time() {
+        // The first cleared at quarter 1, and the second came at quarter 10.
+        let line = |q: u64| match q {
+            0 => vec![red("memory_pressure")],
+            10.. => vec![red("memory_swap")],
+            _ => vec![],
+        };
+        assert_eq!(wakes(34, line), [0, 10, 34]);
+    }
+
+    #[test]
+    fn an_area_that_could_not_be_read_does_not_start_a_lines_three_green_hours() {
+        let line = |q: u64| match q {
+            0 | 14 => vec![red("memory_pressure")],
+            1..=12 => vec![json!({"area": "memory", "ok": true, "unread": true})],
+            _ => vec![],
+        };
+        assert_eq!(wakes(14, line), [0]);
+        // It cleared first, and then its area couldn't be read.
+        let cleared = |q: u64| match q {
+            0 | 15 => vec![red("memory_pressure")],
+            2..=14 => vec![json!({"area": "memory", "ok": true, "unread": true})],
+            _ => vec![],
+        };
+        assert_eq!(wakes(15, cleared), [0]);
+    }
+
+    #[test]
+    fn each_message_and_send_a_peer_left_undone_is_news() {
+        for (problem, says) in [
+            (Some("sense_message_unanswered"), "nothing went back"),
+            (Some("sense_sends_unconfirmed"), "it may not have arrived"),
+            (Some("imessage_send_failing"), "sends fail"),
+            (
+                None,
+                "the latest message came in 16 min ago and has no reply; its turn is still running",
+            ),
+            (
+                None,
+                "1 reply was sent with no delivery receipt, so people may not have them",
+            ),
+            (
+                None,
+                "sense-imessage has 3 consecutive outbound send failure(s)",
+            ),
+            (
+                None,
+                "3 sends to Teams failed in a row, so people on Teams aren't hearing back",
+            ),
+            (
+                None,
+                "3 mail sends failed in a row, so people aren't getting replies",
+            ),
+            (
+                None,
+                "3 sends to other agents failed in a row, so they aren't hearing from you",
+            ),
+            (
+                None,
+                "the latest delivery from another agent was refused (bad signature), so they \
+                 can't reach you",
+            ),
+        ] {
+            let line = |q: u64| match q % 2 {
+                0 => vec![json!({"area": "chat", "ok": false, "says": says, "problem": problem})],
+                _ => vec![],
+            };
+            assert_eq!(wakes(4, line), [0, 2, 4], "{says}");
+        }
+    }
+
+    #[test]
+    fn what_the_version_before_this_saved_is_not_told_again_or_lost() {
+        let hour = 60 * 60_000;
+        let id = warning_id("", "memory: memory_pressure");
+        for notices in [
+            json!({"memory: memory_pressure":
+                {"id": id, "local_ms": hour, "pending": null, "after_ms": null}}),
+            // From before each line had its own time.
+            json!({}),
+        ] {
+            let saved = json!({"tried_ms": hour, "read_ms": hour, "error": null,
+                "red": ["memory: memory_pressure"], "said_ms": hour, "legacy_gap_said_ms": null,
+                "notices": notices, "unread": {}});
+            let old = || serde_json::from_value::<Doctor>(saved.clone()).unwrap();
+            let stays = |_| vec![red("memory_pressure")];
+            assert_eq!(wakes_after(old(), 5, 29, stays), [28]);
+            let back = |q: u64| match q {
+                5 | 6 => vec![],
+                _ => vec![red("memory_pressure")],
+            };
+            assert_eq!(wakes_after(old(), 5, 29, back), [28]);
+        }
+    }
+
+    #[test]
+    fn a_line_another_copy_told_of_while_it_was_green_here_is_not_news_when_it_is_back() {
+        let minute = 60_000;
+        let told = 60 * minute;
+        let green_read = told + 30 * minute;
+        let say = |line: Value, key: &str, now_ms: u64| {
+            let heard = BTreeMap::from([(warning_id("other", key), told)]);
+            let mut seen = Doctor::default();
+            assert!(
+                red_notices(&mut seen, &[], &Value::Null, green_read, "other", &heard).is_empty()
+            );
+            seen.read_ms = Some(green_read);
+            !red_notices(&mut seen, &[line], &Value::Null, now_ms, "other", &heard).is_empty()
+        };
+        let quiet = told + STAYS_GREEN.as_millis() as u64;
+        let pressure = "memory: memory_pressure";
+        assert!(!say(red("memory_pressure"), pressure, quiet - 1));
+        assert!(say(red("memory_pressure"), pressure, quiet));
+        assert!(say(red("memory_swap"), pressure, quiet - 1));
+        let unanswered = json!({"area": "chat", "ok": false, "says": "nothing went back",
+            "problem": "sense_message_unanswered"});
+        assert!(say(unanswered, "chat: sense_message_unanswered", quiet - 1));
+    }
+
+    #[test]
+    fn a_line_in_hand_that_clears_and_returns_is_quiet_until_its_day_and_then_said_once() {
+        let hour = 60 * 60_000;
+        let owners = json!([{"area": "memory", "problem": "memory_pressure", "ref": "ops/memory",
+            "status": "open", "until": ouro_arc::format_iso8601_utc(10 * hour)}]);
+        for actor in ["agent-runnable", "human-required"] {
+            let mut line = red("memory_pressure");
+            line["actor"] = json!(actor);
+            let mut seen = Doctor::default();
+            let mut say = |is_red: bool, at: u64| {
+                let lines = if is_red { vec![line.clone()] } else { vec![] };
+                turned_red(&mut seen, &lines, &owners, at * hour)
+            };
+            assert_eq!(say(true, 1).len(), 1);
+            assert!(say(false, 7).is_empty() && say(true, 8).is_empty());
+            // Its day comes while it is green.
+            assert!(say(false, 9).is_empty() && say(false, 10).is_empty());
+            assert!(say(true, 11)[0].starts_with("- memory: red again, "));
+            assert!(say(false, 12).is_empty() && say(true, 13).is_empty());
+        }
     }
 }

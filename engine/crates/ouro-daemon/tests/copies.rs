@@ -857,6 +857,10 @@ fn check_peer_in(copy: &Copy, areas: &[&str], fleet: &Path) {
 }
 
 fn check_peer_lines(copy: &Copy, lines: Vec<Value>, fleet: &Path) {
+    check_peer_read(copy, Ok(lines), fleet);
+}
+
+fn check_peer_read(copy: &Copy, read: Result<Vec<Value>, String>, fleet: &Path) {
     let dir = copy.daemon.bundle().root().join("state/senses/a2a");
     std::fs::create_dir_all(&dir).unwrap();
     let peer = json!({"name":"A Friendly Alias", "did":"did:example:other", "url":"http://box"});
@@ -868,7 +872,7 @@ fn check_peer_lines(copy: &Copy, lines: Vec<Value>, fleet: &Path) {
         &|_, _| None,
         &|_| Some(String::new()),
         &|_| false,
-        &|_, _| Ok(lines.clone()),
+        &|_, _| read.clone(),
         &|| Err("local status unavailable in this test".into()),
         fleet,
     )
@@ -2066,7 +2070,7 @@ fn peer_warnings_share_one_reminder_per_line_and_a_green_read_ends_the_streak() 
 
     w.clock.advance(30 * MINUTE);
     check_peer(&a, &[]);
-    w.clock.advance(30 * MINUTE);
+    w.clock.advance(peers::STAYS_GREEN.as_millis() as u64);
     b.copies.beat();
     a.copies.beat();
     check_peer(&a, &["mail"]);
@@ -2107,6 +2111,50 @@ fn a_peers_line_in_hand_for_an_hour_reaches_the_agent_again_when_the_hour_is_ove
     a.store.cancel_scheduled_task(&waiting.id).unwrap();
     w.clock.advance(30 * MINUTE);
     assert_eq!([read(), read()], [3, 3]);
+}
+
+#[test]
+fn a_peers_line_that_comes_and_goes_starts_one_turn_across_the_copies() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let look = |copy: &Copy, areas: &[&str]| {
+        w.clock.advance(30 * MINUTE);
+        a.copies.beat();
+        b.copies.beat();
+        check_peer(copy, areas);
+        w.pass(3 * MINUTE, &[&a, &b]);
+    };
+    look(&b, &[]);
+    look(&a, &["mail"]);
+    assert_eq!(total(&[&a, &b], "mail: down"), 1);
+    look(&a, &[]);
+    look(&b, &[]);
+    look(&a, &["mail"]);
+    look(&b, &["mail"]);
+    assert_eq!(total(&[&a, &b], "mail: down"), 1);
+    look(&b, &["mail", "sync"]);
+    assert_eq!(total(&[&a, &b], "sync: down"), 1);
+    assert_eq!(total(&[&a, &b], "mail: down"), 1);
+}
+
+#[test]
+fn time_in_which_a_peers_doctor_could_not_be_read_is_not_green() {
+    let w = World::new();
+    let a = w.start("mini");
+    let look = |read: Result<Vec<Value>, String>| {
+        w.clock.advance(30 * MINUTE);
+        check_peer_read(&a, read, Path::new("no-fleet-here.json"));
+        w.pass(3 * MINUTE, &[&a]);
+    };
+    let down = json!({"area":"mail", "ok":false, "says":"down for 3 h", "problem":"offline"});
+    look(Ok(vec![down.clone()]));
+    look(Ok(vec![]));
+    for _ in 0..7 {
+        look(Err("synthetic ssh failure".into()));
+    }
+    look(Ok(vec![down]));
+    assert_eq!(a.asked("mail: down"), 1);
 }
 
 #[test]
