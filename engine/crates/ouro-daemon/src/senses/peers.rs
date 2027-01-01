@@ -1986,8 +1986,7 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
     let _ = std::thread::Builder::new()
         .name("ouro-peer-watch".into())
         .spawn(move || {
-            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-            let fleet = doctor_owners::fleet_path(Path::new(&home.unwrap_or_default()));
+            let fleet = doctor_owners::fleet_path(&ouro_mind::user_home_dir().unwrap_or_default());
             while !crate::senses::events::wait_stopped(&stop, CHECK_EVERY) {
                 if let Err(error) = check(
                     &daemon,
