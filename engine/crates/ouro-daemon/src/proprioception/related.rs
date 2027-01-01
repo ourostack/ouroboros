@@ -298,6 +298,8 @@ struct Excerpt {
     lines: Vec<Line>,
     /// The files of what people said past the first [`RULINGS`].
     past: Vec<Option<String>>,
+    /// The card, when its next step quotes a person.
+    step: Option<String>,
 }
 
 struct Line {
@@ -1132,6 +1134,12 @@ impl Desk {
         order.extend(turn(&excerpt, Rank::Rest));
         let quotes: Vec<bool> = (excerpt.iter().flat_map(|e| &e.lines))
             .map(|l| l.quotes)
+            .chain(changed.iter().map(|c| {
+                // The open card's step, when the chat names it too.
+                let step = excerpt.as_ref().and_then(|e| e.step.as_deref());
+                let rest = step.and_then(|id| c.start.strip_prefix(id));
+                rest.is_some_and(|rest| rest.starts_with([',', ':']))
+            }))
             .collect();
         let own = changed.iter().position(|c| c.own);
         let mut show = |at: usize, shown: bool| {
@@ -1150,7 +1158,7 @@ impl Desk {
         // Older words don't show without the newer ones that may have changed them.
         let mut left_out = false;
         for at in order {
-            if left_out && quotes.get(at) == Some(&true) {
+            if left_out && quotes[at] {
                 continue;
             }
             if show(at, true) > CARD_TOKENS && !always.contains(&at) {
@@ -1165,12 +1173,13 @@ impl Desk {
         }
         // Nobody here can open a peer's card, so each turn shows one even over the budget.
         if !changed.iter().any(|c| !c.own && c.shown)
-            && let Some(peers) = changed.iter_mut().find(|c| !c.own)
+            && let Some(peers) =
+                (0..changed.len()).find(|at| !changed[*at].own && !(left_out && quotes[lines + at]))
         {
-            peers.shown = true;
+            changed[peers].shown = true;
         }
         if crowded
-            && let Some(own) = own
+            && let Some(own) = own.filter(|own| !(left_out && quotes[lines + own]))
             && !changed.iter().any(|c| c.own && c.shown)
         {
             changed[own].shown = true;
@@ -1299,6 +1308,7 @@ impl Desk {
             ),
             lines,
             past,
+            step: (card.passages.iter().any(|p| p.next && p.quotes)).then(|| card.id.clone()),
         })
     }
 
