@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest]
-        tag: [v2-2.0.591, v2-2.0.720]
+        tag: [v2-2.0.694]
     steps:
       - uses: actions/checkout@v6
         with:
