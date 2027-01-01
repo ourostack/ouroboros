@@ -1765,6 +1765,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                 Err(r) => return r,
             };
             if action == "shutdown" {
+                if body["replaced"] == true {
+                    state.daemon.is_replaced();
+                }
                 let s = Arc::clone(state);
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(25));
@@ -1934,8 +1937,10 @@ const LEFT_OVER_AFTER: Duration = Duration::from_secs(30);
 /// answer ends by itself ([`ControlServer::is_left_over`]).
 fn let_go(state: &ServerState, within: Duration, ends_in: Duration) -> Value {
     let asked = Instant::now();
-    let running = || state.daemon.turns_unsettled(state.sense_host.as_ref());
-    let before = running();
+    let unsettled = || state.daemon.turns_unsettled(state.sense_host.as_ref());
+    // A command that runs apart goes on, and the next daemon waits for it.
+    let running = || unsettled().saturating_sub(state.daemon.turns_waiting_apart());
+    let before = unsettled();
     // Before anything is let go, so that whatever happens below this daemon ends. A restart that
     // asks again gets its whole time.
     let ends_after = |time: Duration| *lock(&state.ends_at) = Instant::now().checked_add(time);
@@ -3231,6 +3236,12 @@ impl ControlClient {
 
     pub fn shutdown(&self) -> std::result::Result<Value, String> {
         expect_200(self.post("/v1/actions/shutdown", &json!({})))
+    }
+
+    /// [`Self::shutdown`] for a daemon that another one replaces at once: it leaves the commands of
+    /// its turns running, and the next one waits for them.
+    pub fn shutdown_for_another(&self) -> std::result::Result<Value, String> {
+        expect_200(self.post("/v1/actions/shutdown", &json!({"replaced": true})))
     }
 
     /// Has the daemon's turns finish the step they are in, for at most `within`, before the caller

@@ -17,8 +17,11 @@ use ouro_sandbox::{
     Apart, Asked, Ended, GUEST_PROGRAMS, Limits, RunOutput, Sandbox, SandboxSpec, Stands,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The most `timeout_ms` can ask for in a sandbox that otherwise stops a command at `default_ms`.
@@ -134,6 +137,87 @@ pub(crate) fn watch_failure(
     format!("Could not watch job `{id}`: {why}; {outcome}")
 }
 
+/// How the foreground commands of a turn run apart from the daemon ([`Apart`]).
+pub struct RunsApart {
+    /// What starts one: this program, given `run-command` and the command's folder.
+    pub program: PathBuf,
+    /// Where the folders are.
+    pub dir: PathBuf,
+    /// The turn's key.
+    pub turn: String,
+    pub asks: Arc<AsksApart>,
+}
+
+/// What a process keeps of the commands it has running apart from it.
+pub struct AsksApart {
+    leaves: Box<dyn Fn() -> bool + Send + Sync>,
+    waits: AtomicUsize,
+    /// Whether it has ended them all. Held while one is asked for, so none is missed.
+    over: Mutex<bool>,
+}
+
+impl AsksApart {
+    /// `leaves` says whether this process is to end soon and another one goes on with its turns.
+    pub fn new(leaves: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            leaves: Box::new(leaves),
+            waits: AtomicUsize::new(0),
+            over: Mutex::new(false),
+        }
+    }
+
+    /// How many turns only wait for a command. This process can end meanwhile and cut nothing off.
+    pub fn waiting(&self) -> usize {
+        self.waits.load(Ordering::SeqCst)
+    }
+
+    /// Answers with what came of the command `wait` waits for. When this process is about to end,
+    /// that is for the next one to read, so the turn stays where it is: a call it made now would be
+    /// cut off. Only `cancel`, which stops the turn, has it go on.
+    pub fn hears<T>(&self, cancel: &CancelToken, wait: impl FnOnce() -> T) -> T {
+        struct Waits<'a>(&'a AtomicUsize);
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let waits = || {
+            self.waits.fetch_add(1, Ordering::SeqCst);
+            Waits(&self.waits)
+        };
+        let waiting = waits();
+        let out = wait();
+        // Counted out before it looks: a turn that goes on is never taken for one that waits.
+        drop(waiting);
+        let since = Instant::now();
+        // Bounded once they are all ended, in case something waits for this turn before the process
+        // ends. None starts apart any more then.
+        let over = || since.elapsed() < ENDED_WITHIN && *self.over();
+        let stays = || !cancel.is_cancelled() && ((self.leaves)() || over());
+        if stays() {
+            let _waiting = waits();
+            while stays() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        out
+    }
+
+    /// Ends every command whose folder is in `dir`. From now on this process has none run apart, and
+    /// no turn hears what came of one: nobody goes on with them.
+    pub fn end_all(&self, dir: &Path) {
+        *self.over() = true;
+        Apart::discard_all(dir);
+    }
+
+    fn over(&self) -> MutexGuard<'_, bool> {
+        self.over.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Whether, and how, a turn's commands run apart.
+pub type ApartFor = Arc<dyn Fn(&ToolContext) -> Option<RunsApart> + Send + Sync>;
+
 pub struct ShellTools {
     place: Place,
     spec: SandboxSpec,
@@ -141,6 +225,7 @@ pub struct ShellTools {
     jobs: Arc<JobManager>,
     redactor: Arc<SecretRedactor>,
     overflow_dir: Option<PathBuf>,
+    apart: Option<ApartFor>,
     cancel: CancelToken,
     clock: Arc<dyn Clock>,
     is_card: Arc<dyn Fn(&str) -> bool + Send + Sync>,
@@ -163,6 +248,7 @@ impl ShellTools {
             jobs,
             redactor: Arc::new(SecretRedactor::new()),
             overflow_dir: None,
+            apart: None,
             cancel: CancelToken::new(),
             clock: Arc::new(SystemClock),
             is_card: Arc::new(|_| false),
@@ -180,6 +266,12 @@ impl ShellTools {
     /// Where oversized output is saved in full.
     pub fn with_overflow_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.overflow_dir = Some(dir.into());
+        self
+    }
+
+    /// Says which turns' commands run apart from the daemon. Without it none do.
+    pub fn with_apart(mut self, apart: Option<ApartFor>) -> Self {
+        self.apart = apart;
         self
     }
 
@@ -234,10 +326,11 @@ impl ShellTools {
     /// `cancel` is an error result that still carries every field of the structured body.
     fn run(
         &self,
-        a: &Value,
+        call: &ToolCall,
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> Result<ToolOutcome, String> {
+        let a = &call.input;
         let monitor = crate::monitor::Request::parse(a)?;
         let command = a
             .get("command")
@@ -312,6 +405,26 @@ impl ShellTools {
         // A guest can't open what is saved for the agent, so none of theirs is.
         let saved = self.overflow_dir.as_deref();
         let saved = saved.filter(|_| !ctx.trust.is_guest());
+        let apart = self.apart.as_ref().and_then(|apart| apart(ctx));
+        if let Some(apart) = apart {
+            let asked = Asked {
+                turn: apart.turn.clone(),
+                session: ctx.session_id.clone(),
+                call: call.id.clone(),
+                spec: spec.clone(),
+                command: cmd.clone(),
+                capabilities: self.sandbox.capabilities().clone(),
+                overflow_dir: saved.map(Path::to_path_buf),
+            };
+            if let Some(command) = start_apart(&apart, &asked, cancel) {
+                let guest = ctx.trust.is_guest();
+                let (place, redactor) = (&self.place, &self.redactor);
+                let asks = &apart.asks;
+                return Ok(wait_for(
+                    &command, &asked, asks, guest, cancel, place, redactor,
+                ));
+            }
+        }
         let out = self
             .sandbox
             .run(&spec, &cmd, cancel, saved)
@@ -361,18 +474,20 @@ impl ShellTools {
 /// What the agent reads when nobody can say how far a command came.
 const UNKNOWN: &str = "interrupted: what ran this command was ended, so it may or may not have finished. If it changes anything, check whether it did before you call it again.";
 
-/// Waits for `command`, which a daemon that is gone started for a call of this turn, and answers
-/// with what came of it. It never starts one. Cancelling the turn stops it. One whose end nobody
-/// can read is discarded, so that what it printed doesn't stay unscrubbed.
+/// Waits for `command`, which this daemon or one that is gone started for a call of this turn, and
+/// answers with what came of it. It never starts one. Cancelling the turn stops it. One whose end
+/// nobody can read is discarded, so that what it printed doesn't stay unscrubbed.
 pub fn wait_for(
     command: &Apart,
     asked: &Asked,
+    asks: &AsksApart,
     guest: bool,
     cancel: &CancelToken,
     place: &Place,
     redactor: &SecretRedactor,
 ) -> ToolOutcome {
-    match end_of(command, asked, cancel) {
+    // Its full output is scrubbed and measured only after that, by the process that tells the turn.
+    match asks.hears(cancel, || end_of(command, asked, cancel)) {
         // One that was stopped for being late was not stopped by the turn.
         Ok(Ok(out)) if !out.cancelled || cancel.is_cancelled() => {
             told(out, &asked.spec, guest, place, redactor)
@@ -421,6 +536,54 @@ fn end_of(command: &Apart, asked: &Asked, cancel: &CancelToken) -> Result<Ended,
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Starts what was `asked` in a process of its own. `None` when that can't be done and nothing was
+/// started, so it can run in this one.
+fn start_apart(apart: &RunsApart, asked: &Asked, cancel: &CancelToken) -> Option<Apart> {
+    let named = Sha256::digest(format!("{}\0{}", asked.turn, asked.call));
+    let named: String = named[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let folder = apart.dir.join(named);
+    let over = apart.asks.over();
+    if *over {
+        // Its folder is never there, and no turn hears that.
+        return Some(Apart::at(folder));
+    }
+    if folder.exists() {
+        // Of an earlier call with this id, whose step could not be saved.
+        Apart::at(&folder).discard().ok()?;
+    }
+    let command = Apart::ask(&folder, asked).ok()?;
+    let mut run = Command::new(&apart.program);
+    run.arg("run-command")
+        .arg(&folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    ouro_core::hooks::own_process_group(&mut run);
+    // Whoever moved the folder away ended the command, which may have begun.
+    let never_began = |command: Apart| match command.discard() {
+        Ok(()) => None,
+        Err(_) => Some(command),
+    };
+    let Ok(mut process) = run.spawn() else {
+        return never_began(command);
+    };
+    drop(over);
+    let since = Instant::now();
+    while command.stands() == Stands::Waits
+        && since.elapsed() < TAKEN_UP_WITHIN
+        && !cancel.is_cancelled()
+    {
+        // An update can have put another version at this path, which may not know `run-command`.
+        if !matches!(process.try_wait(), Ok(None)) && command.stands() == Stands::Waits {
+            return never_began(command);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Only so that it doesn't stay a zombie. The folder says how the command ended.
+    std::thread::spawn(move || process.wait());
+    Some(command)
 }
 
 /// What the agent reads of a command that ran under `spec`.
@@ -620,7 +783,7 @@ impl ToolExecutor for ShellTools {
         let result = match call.name.as_str() {
             "shell" => {
                 let allowed = ctx.needs_friend("shell");
-                allowed.and_then(|()| self.run(&call.input, ctx, cancel))
+                allowed.and_then(|()| self.run(call, ctx, cancel))
             }
             "job_status" => {
                 let job = self.job(&call.input, ctx);

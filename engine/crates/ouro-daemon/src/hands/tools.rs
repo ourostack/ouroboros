@@ -3874,6 +3874,8 @@ pub struct BaseToolsSpec<'a> {
     /// Whether this process runs the scheduler, so a session can be woken from here.
     pub wakes: Arc<std::sync::atomic::AtomicBool>,
     pub extra: Vec<Arc<dyn ToolExecutor>>,
+    /// Which turns' commands run apart from the daemon.
+    pub apart: Option<ouro_hands::ApartFor>,
 }
 
 struct DaemonSearchKeyProvider {
@@ -4063,6 +4065,7 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&jobs),
     )
     .with_overflow_dir(overflow_dir)
+    .with_apart(spec.apart)
     .with_redactor(Arc::clone(&spec.redactor))
     .with_clock(Arc::clone(&spec.clock))
     .with_cards(cards)

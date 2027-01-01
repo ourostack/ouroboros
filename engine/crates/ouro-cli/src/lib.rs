@@ -3217,8 +3217,13 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 }
             }
         }
-        // Before any turn runs, so a stop leaves none of their commands behind.
+        // Before any turn runs, so a stop leaves none of their commands behind, except those the next
+        // daemon waits for.
         ouro_daemon::watch_for_stop();
+        #[cfg(unix)]
+        if let Ok(program) = std::env::current_exe() {
+            daemon.start_commands_with(program);
+        }
         let bind_addr = flag(p, "addr").unwrap_or("127.0.0.1:0").to_string();
         let server = match ControlServer::start(
             Arc::clone(&daemon),
@@ -3292,6 +3297,9 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 ouro_daemon::stop_self();
             }
             ouro_daemon::stop_if_told(|| {
+                if ouro_daemon::told_by_hand() {
+                    daemon.end_commands();
+                }
                 daemon.finish_run();
                 drop(daemon.flush_snapshots_now());
             });
@@ -3302,6 +3310,8 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             phase_error = starting.set_phase(DaemonPhase::Stopping).err();
         }
         daemon.finish_run();
+        // Before what may take a while, so that no turn goes on meanwhile.
+        daemon.end_commands();
         if let Some(mut srv) = sense_socket_server {
             srv.stop();
         }

@@ -444,6 +444,14 @@ pub fn told_to_stop() -> bool {
     TOLD.load(Ordering::SeqCst) != 0
 }
 
+/// Whether it was SIGINT: somebody pressed Ctrl+C, so nothing comes after this process.
+pub fn told_by_hand() -> bool {
+    #[cfg(unix)]
+    return TOLD.load(Ordering::SeqCst) == libc::SIGINT;
+    #[cfg(not(unix))]
+    false
+}
+
 /// Once SIGTERM or SIGINT came: stops the foreground commands, does `last`, then ends the process
 /// by that signal, so whoever sent it sees what it asked for.
 pub fn stop_if_told(last: impl FnOnce()) {
