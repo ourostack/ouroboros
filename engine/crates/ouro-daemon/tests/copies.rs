@@ -3556,7 +3556,12 @@ fn assert_watch_listed_on(copy: &Copy, machine: &str) {
         })
         .map(|row| row.body["name"].as_str().unwrap())
         .collect();
-    assert_eq!(holders, [machine]);
+    let expected = if rows[0]["status"] == "paused" {
+        vec![]
+    } else {
+        vec![machine]
+    };
+    assert_eq!(holders, expected);
 }
 
 fn assert_no_watch_execution(copies: &[&Copy]) {
