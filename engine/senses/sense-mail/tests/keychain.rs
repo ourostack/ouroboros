@@ -13,7 +13,21 @@ fn run(dir: &Path, items: &[(&str, &str)], args: &[&str]) -> Output {
     for (program, not_there) in [("security", 44), ("secret-tool", 1)] {
         let file = dir.join(program);
         let script = format!("#!/bin/sh\ncase \" $* \" in\n{cases}  *) exit {not_there};;\nesac\n");
-        std::fs::write(&file, script).unwrap();
+        // A parallel fork can inherit this process's writer until exec. Only the child
+        // opens the executable for writing, and it exits before the sense starts.
+        let written = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
+            .arg(script)
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            written.status.success(),
+            "writing {} failed ({}): {}",
+            file.display(),
+            written.status,
+            String::from_utf8_lossy(&written.stderr)
+        );
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let token = dir.join("mail.token");

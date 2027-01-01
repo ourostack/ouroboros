@@ -1,0 +1,1 @@
+The disposable mail keychain tests now write their executable stand-ins in a short-lived child, so parallel Linux execution cannot inherit a writable script descriptor from the test process. The missing API-token and private-key checks, concurrent execution and isolation from a real keychain are unchanged; shipped mail behavior does not change.
