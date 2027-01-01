@@ -935,6 +935,7 @@ fn from_sam(session: &str, friend_id: Option<&str>, text: &str) -> SenseTurnRequ
         reply_to: None,
         clean_context: false,
         answers: None,
+        owed: Vec::new(),
         inbound_key: None,
     }
 }

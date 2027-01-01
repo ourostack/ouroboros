@@ -83,6 +83,7 @@ impl Remote {
             input: json!({"sense":"teams","conversation_id":"synthetic","text":"synthetic"}),
             key: format!("key-{n}"),
             reminder: None,
+            answers: None,
             at_ms: 20,
             left_ms: 20,
         }
@@ -226,6 +227,7 @@ fn answer_reads_are_isolated_and_replace_changed_or_deleted_refs() {
     let failure = NoReceipt {
         why: "synthetic refusal".into(),
         never_sent: true,
+        answered: Vec::new(),
     };
     remote.reply(&call, call.left_ms - 1, Err(failure.clone()));
     assert_eq!(remote.copy.answer_to(&call), None);

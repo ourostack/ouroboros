@@ -65,7 +65,7 @@ use std::time::{Duration, Instant};
 // The host's own store of approvals and the decisions turns made on them.
 #[path = "copies.rs"]
 mod copies;
-pub use copies::{Copies, Say};
+pub use copies::{Answering, Copies, Say};
 
 #[path = "asks.rs"]
 mod asks;
@@ -312,6 +312,11 @@ impl Job {
     fn link_to_ring(&self) -> Option<Arc<SenseLink>> {
         self.rings()
             .map(|_| Arc::new(SenseLink::gone(&self.sense_id)))
+    }
+
+    /// Whether it runs again after it was cut off or failed.
+    fn is_cut_off(&self) -> bool {
+        self.burst.as_ref().is_some_and(|turn| !turn.is_empty())
     }
 
     /// Whether it only brings what is in a file sent before (see [`Host::later`]).
@@ -631,6 +636,10 @@ struct Turn {
     /// It answers owed messages and a pause holds that answer, so a message that comes now gets a
     /// turn of its own, whose answer goes out.
     held: bool,
+    /// Another copy of the agent answered it ([`Host::answered_meanwhile`]).
+    answered_elsewhere: bool,
+    /// The owed messages it was shown, when it is the one that answers those.
+    owed: Vec<String>,
 }
 
 /// One message a turn was given or wrote, in its sender's own words.
@@ -728,6 +737,8 @@ impl Turn {
             waits: false,
             stopped: false,
             held: false,
+            answered_elsewhere: false,
+            owed: Vec::new(),
             notes: Default::default(),
             overheard: HashSet::new(),
             mixed: false,
@@ -757,6 +768,13 @@ impl Turn {
             mailbox.steers.iter_mut().take(read).flatten()
         });
         self.absorbed.iter_mut().chain(steers)
+    }
+
+    /// Every message it answers by now. What it hasn't read yet gets a turn of its own.
+    fn keys(&mut self) -> Vec<String> {
+        let mut keys = vec![self.key.clone()];
+        keys.extend(self.read().map(|job| job.key.clone()));
+        keys
     }
 
     /// Tells whoever listens each message it has read and not told of yet.
@@ -3989,9 +4007,13 @@ impl Host {
             let Some((ck, mut job)) = self.take_up(ck, first) else {
                 return;
             };
-            self.gather(&mut job, &ck);
+            // Asked of each message by itself: the next one may not have been answered.
+            let answered = self.answered_while_away(&job);
+            if !answered {
+                self.gather(&mut job, &ck);
+            }
             let key = job.key.clone();
-            let outcome = ouro_core::panics::catch(|| self.process(&job, &ck));
+            let outcome = ouro_core::panics::catch(|| answered || self.process(&job, &ck));
             let settled = outcome.unwrap_or_else(|said| {
                 let why = format!("turn worker panicked: {said}");
                 let store = &self.inner.store;
@@ -4019,6 +4041,9 @@ impl Host {
             if !absorbed.is_empty() {
                 self.settle_absorbed(&key, settled, &absorbed);
             }
+            if settled && !answered {
+                self.tell_answered(&job, &absorbed);
+            }
             let (goes_on, stopped, following) = self.finish_turn(&ck, &unseen);
             if stopped && self.stop_waiting(&key) {
                 self.settle_absorbed(&key, false, &absorbed);
@@ -4045,6 +4070,11 @@ impl Host {
             // key, still at work.
             if !job.is_handed() && !goes_on {
                 self.release(&key);
+            }
+            // What the chat owed from before was left to that turn, and it answered nothing. A
+            // turn that waits in the chat has it now.
+            if !goes_on && !owed::is_owed_replay(&key) && self.settled_elsewhere(&key) {
+                self.replay_owed(&job.sense_id);
             }
             next = following;
         }
@@ -4751,7 +4781,7 @@ impl Host {
         let ck = conv_key(&p.transport, &p.conversation_id);
         if owed::is_owed_replay(&ctx.job.key) {
             // The turn that answers the chat's owed messages: nothing of its own to classify.
-            let owed = match self.owed_to_answer(p, &ctx.job.key) {
+            let owed = match self.owed_to_answer(ctx.job) {
                 Ok(owed) => owed,
                 Err(e) => {
                     // Unread isn't answered: `process` books it again.
@@ -4763,7 +4793,15 @@ impl Host {
                 // Answered since it was queued.
                 return true;
             }
-            if ctx.afresh {
+            let shown_again = || {
+                let keys: Vec<String> = owed::quoted(&owed)
+                    .iter()
+                    .map(|m| m.inbound_key.clone())
+                    .collect();
+                let (runner, session) = (&self.inner.runner, session_of(&ck, p));
+                runner.shows_owed_again(&session, &ctx.job.key, &keys)
+            };
+            if ctx.afresh || shown_again().unwrap_or(false) {
                 self.note_shown(&ctx.job.key, owed::quoted(&owed));
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
@@ -4771,7 +4809,12 @@ impl Host {
                 + &self.owed_replay_brief(&owed, self.tried_here(&ctx.job.key));
             let session_id = ctx.session_id.clone();
             let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
-            if finished && !ctx.recovering && (ctx.rested || ctx.unsure) {
+            let keys: Vec<String> = owed::quoted(&owed)
+                .iter()
+                .map(|m| m.inbound_key.clone())
+                .collect();
+            let chosen = self.chose_silence(ctx.job, &keys);
+            if finished && chosen && !ctx.recovering && (ctx.rested || ctx.unsure) {
                 // Shown them, it chose silence, or its answer may not have arrived: another try on
                 // this build could say it twice. One that goes on from saved steps may have been
                 // shown only its own.
@@ -4876,7 +4919,7 @@ impl Host {
                     }
                     drop(approvals);
                     self.settle_cards(&[pending.id], "expired");
-                    return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_EXPIRED, None);
+                    return self.say_aside(ctx, APPROVAL_EXPIRED);
                 }
                 // The message matches a typed approval reply for the active card, but either
                 // the card was never confirmed delivered, the journal entry lacked an
@@ -4905,14 +4948,14 @@ impl Host {
                 } else {
                     APPROVAL_NEWER
                 };
-                return self.deliver(ctx, OutboundKind::Message, None, refusal, None);
+                return self.say_aside(ctx, refusal);
             }
             if active_approval.is_none()
                 && ctx.job.ask.is_none()
                 && matches!(ctx.job.bound_approval, IngressApprovalContext::Open(_))
                 && is_typed_approval_reply(&text)
             {
-                return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
+                return self.say_aside(ctx, APPROVAL_NOT_CURRENT);
             }
         }
         if !has_words && media_notes.is_empty() {
@@ -5004,6 +5047,11 @@ impl Host {
             clean_context: ctx.recovering,
             answers: Some(ctx.origin.key.clone()),
             inbound_key: Some(job.key.clone()),
+            owed: if owed::is_owed_replay(&job.key) {
+                self.shown_owed(job)
+            } else {
+                Vec::new()
+            },
         };
         let mut stream = StreamState::default();
         let link = ctx.link;
@@ -5179,6 +5227,13 @@ impl Host {
         {
             return;
         }
+        if stream.held || self.answered_meanwhile(ctx.job, stream.id.is_some()) {
+            return;
+        }
+        if stream.id.is_none() && self.answered_in_parallel(ctx.job) {
+            stream.held = true;
+            return;
+        }
         let kind = if stream.id.is_none() {
             if let Some(typing) = group_typing {
                 self.typing(ctx.link, &ctx.job.params, TypingState::Start);
@@ -5190,7 +5245,10 @@ impl Host {
             OutboundKind::StreamUpdate
         };
         // Streamed pieces are display only: the journaled final carries the whole text.
-        let _ = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
+        let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
+        if sent.is_ok() {
+            stream.shown.clone_from(&stream.buffer);
+        }
     }
 
     /// What the agent wrote before calling tools is a finished message in a chat: it is closed
@@ -5204,6 +5262,12 @@ impl Host {
     ) {
         let shows = &ctx.link.capabilities;
         if !shows.typing || !shows.streaming_edits {
+            return;
+        }
+        if !stream.buffer.trim().is_empty()
+            && !ouro_core::is_silent_reply(&stream.buffer)
+            && self.answered_meanwhile(ctx.job, false)
+        {
             return;
         }
         let said = std::mem::take(stream);
@@ -5239,6 +5303,36 @@ impl Host {
         stream: Option<StreamState>,
     ) -> bool {
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
+        let answers = matches!(
+            reply,
+            TurnReply::Text(_) | TurnReply::NeedsApproval(_) | TurnReply::Failed { .. }
+        );
+        let stopped = matches!(reply, TurnReply::Silent | TurnReply::Sent)
+            && self.was_answered(ck, &ctx.job.key);
+        // A refusal is this machine's only word on what no other one answered.
+        let on_owed = owed::is_owed_replay(&ctx.job.key);
+        let refused = on_owed
+            && matches!(
+                reply,
+                TurnReply::Refused {
+                    already_sent: false,
+                    ..
+                }
+            )
+            && self.answered_meanwhile(ctx.job, false)
+            && self.settled_elsewhere(ouro_arc::answers(&ctx.job.key));
+        if stopped || refused || answers && self.answered_meanwhile(ctx.job, false) {
+            if let (Some(id), Some(started)) = (stream_id, stream) {
+                // What the person already saw of this answer stays, finished.
+                let _ = self.send_outbound_unjournaled(
+                    ctx,
+                    OutboundKind::StreamFinal,
+                    Some(id),
+                    &started.shown,
+                );
+            }
+            return self.settle_stopped(ctx.job);
+        }
         // A tool error does not count as a successful reply. It must not make
         // the same turn's final text a second copy of an uncertain caption.
         let mut echoed = false;
@@ -5323,7 +5417,8 @@ impl Host {
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
                     && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if crate::runner::is_refusal_reply(text));
-                let notice = (!receipt && !split)
+                let elsewhere = !on_owed && self.answered_meanwhile(ctx.job, false);
+                let notice = (!receipt && !split && !elsewhere)
                     .then(|| {
                         crate::runner::refusal_notice(
                             store,
@@ -5367,6 +5462,7 @@ impl Host {
                 // A send already confirmed in this chat must not acquire a second answer.
                 if already_sent
                     || split
+                    || elsewhere
                     || receipt
                     || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true)
                 {
@@ -5653,7 +5749,9 @@ impl Host {
         self.note_unshown(p, &ctx.job.key, true);
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
-        let (asked, earlier, check_first) = self.recovery_owed(ctx);
+        let Some((asked, earlier, check_first)) = self.recovery_owed(ctx) else {
+            return;
+        };
         let shown = owed::quoted(&earlier).iter();
         let mut shown: Vec<String> = shown.map(|m| m.inbound_key.clone()).collect();
         // What it read later settles with it, so this turn has to know of it (ouroboros#5463).
@@ -5701,13 +5799,15 @@ impl Host {
         let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
         let answered = !ctx.recovery_failed
             && ctx.sent > 0
-            && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent));
+            && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent))
+            && !self.settled_elsewhere(&ctx.job.key);
+        let by_choice = self.chose_silence(ctx.job, &shown);
         // It was told of all the failed turn had read and of what it sent, so what it decided holds
         // for all of it. What the failed turn wrote may have been only a promise, so on its own it
         // settles nothing (ouroboros#5475).
         let decided = !ctx.recovery_failed
             && !ctx.cut_off
-            && (answered || ctx.sent == 0 && (ctx.wrote || ctx.rested));
+            && (answered || ctx.sent == 0 && by_choice && (ctx.wrote || ctx.rested));
         // An answer of its own that isn't known to have arrived leaves the message owed.
         let after = if ctx.wrote {
             self.written(ctx)
@@ -5723,7 +5823,7 @@ impl Host {
         let silence = quiet && wrote_before && arrived && !self.owes_older(ctx);
         if finished && decided && (answered || wrote_now || silence) {
             self.settle_read(&ck, &ctx.job.key);
-        } else if finished && !ctx.recovery_failed && ctx.sent == 0 && ctx.rested {
+        } else if finished && !ctx.recovery_failed && ctx.sent == 0 && ctx.rested && by_choice {
             shown.push(ctx.job.key.clone());
             // And what the turn read after it opened, before it failed or since.
             shown.extend(self.read_by_turn(&ck));
@@ -6388,13 +6488,14 @@ impl Host {
             l.tell_pause(paused);
         }
         self.emit("control", Level::Info, &[("paused", json!(paused))]);
-        self.deliver(
-            ctx,
-            OutboundKind::Message,
-            None,
-            control::acknowledgement(intent),
-            None,
-        )
+        self.say_aside(ctx, control::acknowledgement(intent))
+    }
+
+    /// Answers with a fixed line of the host's own, which no model wrote: a question asked before
+    /// it still waits for its answer.
+    fn say_aside(&self, ctx: &mut Ctx<'_>, line: &str) -> bool {
+        let _ = self.inner.store.mark_aside(&ctx.job.key, self.now());
+        self.deliver(ctx, OutboundKind::Message, None, line, None)
     }
 
     fn handle_answer(
@@ -6407,19 +6508,19 @@ impl Host {
     ) -> bool {
         let pending = lock(&self.inner.approvals).get(ck).cloned();
         let Some(pending) = pending else {
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
+            return self.say_aside(ctx, APPROVAL_NOT_CURRENT);
         };
         if pending.prompt.expires_at_ms <= self.now() {
             lock(&self.inner.approvals).remove(ck);
             self.settle_cards(&[pending.id], "expired");
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_EXPIRED, None);
+            return self.say_aside(ctx, APPROVAL_EXPIRED);
         }
         let id_matches = request_id == pending.prompt.checkpoint_id
             || pending.ui.actions.iter().any(|a| a.id == request_id)
             || request_id == format!("approval-{}", pending.out_key);
         let digest_matches = ct_eq_bytes(pending.prompt.digest.as_bytes(), digest.as_bytes());
         if !id_matches || !digest_matches {
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
+            return self.say_aside(ctx, APPROVAL_NOT_CURRENT);
         }
         // As `validate_answer_against_checkpoint` has it: a "no" needs only the asker's trust.
         let needed = match (&pending.origin, decision) {
@@ -6429,7 +6530,7 @@ impl Host {
             _ => pending.prompt.min_trust,
         };
         if ctx.sender.effective < needed {
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_ABOVE_THEM, None);
+            return self.say_aside(ctx, APPROVAL_ABOVE_THEM);
         }
         // Someone else trusted may read a group too.
         let p = &ctx.job.params;
@@ -10329,6 +10430,10 @@ struct Ctx<'a> {
 struct StreamState {
     id: Option<String>,
     buffer: String,
+    /// What of it the person can see.
+    shown: String,
+    /// It is shown only once it is whole ([`Host::answered_in_parallel`]).
+    held: bool,
 }
 
 /// The stream a turn's next message is written in. Each one closed before the turn's last took a

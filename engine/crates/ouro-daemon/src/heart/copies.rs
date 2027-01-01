@@ -35,8 +35,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ouro_arc::{
-    ArcStore, HEARD_BY_EVERY_COPY, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask,
-    answers, format_iso8601_utc,
+    ArcStore, HEARD_BY_EVERY_COPY, HabitReceipt, KIND_SCHEDULED_TASKS, OWED_REPLAY_PREFIX,
+    RecentTurn, ScheduledTask, UNKNOWN_MACHINE, answered_in, answers, format_iso8601_utc,
+    message_of, settled_in,
 };
 use ouro_core::exec::{Clock, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
@@ -92,6 +93,14 @@ const NOTE_TURNS: u32 = 300;
 /// The cut-off runs this copy gave up ([`Copies::give_up_old_runs`]).
 const KIND_GIVEN_UP: &str = "given_up_runs";
 const GIT_LIMIT: Duration = Duration::from_secs(20);
+/// How long looks at the other notes may hold up answers, all told, in each [`BEAT`]. When it runs
+/// out the answer goes by the notes last read, so there can be a second one: with a dead remote, or
+/// when a turn both machines are on writes several messages within a beat.
+// 5 s: lane harness-small-fixes 12-29, #3831's follow-up; a fetch takes a second or two; a guess.
+const LOOK_LIMIT: Duration = Duration::from_secs(5);
+/// Without a look for this long, this copy is out of touch: another one that started just after
+/// the last look is done settling and may have answered. Looks are at most a [`LONE_LOOK`] apart.
+const OUT_OF_TOUCH: u64 = SETTLE;
 /// How long the vault may take, first sign-in included. Shorter than [`SILENT`], since no note
 /// goes out meanwhile.
 const VAULT_LIMIT: Duration = Duration::from_secs(120);
@@ -555,6 +564,14 @@ impl Peer {
     }
 }
 
+/// Whether the machine whose note has `t` gave that answer itself: `own`, which reads the note, did
+/// not give it, nor did the other only hear that some machine had. An older build doesn't say, and
+/// is believed.
+fn gave_it(t: &RecentTurn, own: &str) -> bool {
+    let by = t.machine.as_deref();
+    !t.elsewhere && by.is_none_or(|by| by != own && by != UNKNOWN_MACHINE)
+}
+
 impl State {
     /// The claims at `stage`, each as it was made: one given up and made again is another.
     fn claims_at(&self, stage: Stage) -> Vec<(String, u64)> {
@@ -609,6 +626,49 @@ impl State {
         self.peers.values().any(|p| {
             let mut turns = p.note.turns.iter();
             turns.any(|t| answers(&t.key) == answers(key) && what(t))
+        })
+    }
+
+    /// Whether another copy's note settles the message `key` of `sense`, by `what` of its turns.
+    /// Of a message that reaches every copy, each says so for itself.
+    fn any_settled(&self, key: &str, sense: &str, what: impl Fn(&RecentTurn) -> bool) -> bool {
+        if HEARD_BY_EVERY_COPY.contains(&sense) {
+            return self.any_says(key, what);
+        }
+        let mut peers = self.peers.values();
+        peers.any(|p| settled_in(&p.note.turns, key, &what))
+    }
+
+    /// Whether another copy settled the message `key` of `sense`. Where only one copy hears a
+    /// message, an answer that never left that one is still to give.
+    fn any_answered(&self, key: &str, sense: &str) -> bool {
+        let every = HEARD_BY_EVERY_COPY.contains(&sense);
+        self.any_settled(key, sense, |t| {
+            t.state == "done" && (every || t.went_out != Some(false))
+        })
+    }
+
+    /// Whether another copy itself answered the message `key` of `sense`, which the machine `own`
+    /// owes ([`gave_it`]).
+    fn any_gave(&self, key: &str, sense: &str, own: &str) -> bool {
+        let every = HEARD_BY_EVERY_COPY.contains(&sense);
+        self.any_settled(key, sense, |t| {
+            t.state == "done" && (every || t.went_out != Some(false)) && gave_it(t, own)
+        })
+    }
+
+    /// Whether another copy has had any of the messages `keys`.
+    fn any_has(&self, keys: &[String]) -> bool {
+        let mut turns = self.peers.values().flat_map(|p| &p.note.turns);
+        turns.any(|t| (keys.iter()).any(|key| message_of(&t.key) == message_of(key)))
+    }
+
+    /// Whether another copy with `sense` missed its beats and is still company. Its machine may have gone to
+    /// sleep with a message its last note doesn't tell of, and be awake again.
+    fn any_fell_silent(&self, sense: &str, now: u64) -> bool {
+        self.peers.values().any(|p| {
+            let silent = now.saturating_sub(p.moved_ms);
+            !p.note.stopped && p.has_sense(sense) && (FRESH_ABSENCE..GONE).contains(&silent)
         })
     }
 
@@ -721,8 +781,14 @@ struct State {
     peers: BTreeMap<String, Peer>,
     /// When the other notes were last read.
     read_ms: u64,
+    /// When the last look that an answer waited for, and that reached the notes, began.
+    looked_ms: Option<u64>,
+    /// How long looks held up answers, and since when that is counted.
+    held_up: (Duration, u64),
     /// When this copy's own note last reached the remote.
     noted_ms: u64,
+    /// Its last note, which says goodbye, is on its way or out.
+    leaving: bool,
     notes: u32,
     /// When each thing last worked here, for [`Note::worked`].
     worked: BTreeMap<String, u64>,
@@ -1338,6 +1404,8 @@ impl Copies {
             call: 0,
             limit_ms: 0,
             went_out: None,
+            machine: None,
+            elsewhere: false,
         }));
         let here = (self.here)();
         let worked = self.see_working(&here, now);
@@ -1542,16 +1610,36 @@ impl Copies {
 
     /// Publishes this copy's note.
     fn publish(&self, stopped: bool) -> Result<(), String> {
+        self.publish_as(stopped, true)
+    }
+
+    /// Publishes it between beats. Before the first beat's own note this one doesn't count as
+    /// the first, so that beat still does all it does at a start.
+    fn publish_early(&self) -> Result<(), String> {
+        self.publish_as(false, false)
+    }
+
+    fn publish_as(&self, stopped: bool, counts: bool) -> Result<(), String> {
         let _git = lock(&self.git);
+        if !stopped && (self.stop.load(Ordering::SeqCst) || lock(&self.state).leaving) {
+            // It would take back the note that says this copy stopped.
+            return Ok(());
+        }
         let now = self.clock.now_ms();
         let claims = lock(&self.state).claims_at(Stage::Untold);
         let note = self.note(now, stopped)?;
-        self.push(note, now, claims)
+        self.push(note, now, claims, counts)
     }
 
     /// Puts `note`, written at `now`, on the remote, and marks the `claims` it has as told. The
     /// caller holds the repository.
-    fn push(&self, note: Note, now: u64, claims: Vec<(String, u64)>) -> Result<(), String> {
+    fn push(
+        &self,
+        note: Note,
+        now: u64,
+        claims: Vec<(String, u64)>,
+        counts: bool,
+    ) -> Result<(), String> {
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
         let (senses, teams) = (note.senses, note.teams);
@@ -1575,8 +1663,10 @@ impl Copies {
         }
         let tidy = {
             let mut state = lock(&self.state);
-            state.noted_ms = now;
             state.move_claims(claims, Stage::Told);
+            if counts || state.noted_ms > 0 {
+                state.noted_ms = now;
+            }
             state.told_teams = teams;
             state.told_worked = worked.into_keys().collect();
             let told = self.clock.now_ms();
@@ -1984,7 +2074,7 @@ impl Copies {
 
     /// Whether another copy finished the run `key` ([`task_run`]).
     pub fn ran(&self, key: &str) -> bool {
-        self.done(key)
+        lock(&self.state).any_says(key, |t| t.state == "done")
     }
 
     /// Whether another copy finished the run `key`, or took it up after this one began it at
@@ -2068,6 +2158,42 @@ impl Copies {
         }
     }
 
+    /// Which of the messages `keys` of `sense`, owed here, another copy itself answered, by the
+    /// notes last read.
+    fn given_of(&self, keys: &[String], sense: &str) -> Vec<String> {
+        let state = lock(&self.state);
+        let given = (keys.iter()).filter(|key| state.any_gave(key, sense, &self.place.machine));
+        given.cloned().collect()
+    }
+
+    /// Reads the other copies' notes now, for as long as [`LOOK_LIMIT`] allows. Not left to the
+    /// beat, which may be waiting for the vault.
+    fn look_now(self: &Arc<Self>) {
+        let now = self.clock.now_ms();
+        let left = {
+            let mut state = lock(&self.state);
+            if now.saturating_sub(state.held_up.1) >= BEAT {
+                state.held_up = (Duration::ZERO, now);
+            }
+            LOOK_LIMIT.saturating_sub(state.held_up.0)
+        };
+        if left.is_zero() || self.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let began = Instant::now();
+        let (done, read) = std::sync::mpsc::channel();
+        let copies = Arc::clone(self);
+        std::thread::spawn(move || {
+            let _ = done.send(copies.open().and_then(|()| copies.read(&[])));
+        });
+        let looked = matches!(read.recv_timeout(left), Ok(Ok(())));
+        let mut state = lock(&self.state);
+        state.held_up.0 += began.elapsed();
+        if looked {
+            state.looked_ms = Some(now);
+        }
+    }
+
     /// Has the note go out now.
     pub(crate) fn kick(&self) {
         *lock(&self.kicked.0) = true;
@@ -2148,11 +2274,17 @@ impl Copies {
         home: Option<&str>,
         asks: Asks,
     ) -> Option<Say> {
-        // An answer that never left its home machine can still be given here, and one that may
-        // have left can't.
-        let over = |t: &RecentTurn| match t.went_out.filter(|_| home.is_some()) {
-            Some(went_out) => went_out,
-            None => t.state == "done",
+        let one_hears = sense.is_some_and(|s| !HEARD_BY_EVERY_COPY.contains(&s));
+        let owed = key.starts_with(OWED_REPLAY_PREFIX);
+        // An answer that never left its machine can still be given here, and one that may have
+        // left its home machine can't.
+        let over = |t: &RecentTurn| {
+            let done = match t.went_out {
+                Some(went_out) if home.is_some() => went_out,
+                Some(false) if one_hears => false,
+                _ => t.state == "done",
+            };
+            done && (!owed || gave_it(t, &self.place.machine))
         };
         let asking = sense.is_some() && {
             let here = (self.here)().asking;
@@ -2170,7 +2302,10 @@ impl Copies {
             self.unclaim(&mut state, key);
             return Some(Say::Wait);
         }
-        if state.any_says(key, over) {
+        if sense.map_or_else(
+            || state.any_says(key, over),
+            |sense| state.any_settled(key, sense, over),
+        ) {
             self.unclaim(&mut state, key);
             return Some(Say::Done);
         }
@@ -2441,6 +2576,7 @@ impl Copies {
         }
         let reached = lock(&self.state).blind_since.is_none();
         if reached {
+            lock(&self.state).leaving = true;
             self.stop.store(false, Ordering::SeqCst);
             let _ = self.publish(true);
         }
@@ -2651,7 +2787,7 @@ pub fn say_stopped_from(
     if !gone() {
         return Ok(false);
     }
-    copies.push(note, now, Vec::new())?;
+    copies.push(note, now, Vec::new(), true)?;
     Ok(true)
 }
 
@@ -2698,13 +2834,21 @@ impl OtherCopies for Copies {
         state.alone(now) && !state.absences.contains_key(sense)
     }
 
-    fn done(&self, key: &str) -> bool {
-        lock(&self.state).any_says(key, |t| t.state == "done")
+    fn done(&self, key: &str, sense: &str) -> bool {
+        lock(&self.state).any_answered(key, sense)
+    }
+
+    fn answered_there(&self, key: &str, sense: &str) -> bool {
+        lock(&self.state).any_gave(key, sense, &self.place.machine)
     }
 
     fn given(&self, key: &str) -> Say {
         let state = lock(&self.state);
-        if state.any_says(key, |t| t.went_out == Some(true)) {
+        // A database copied from here has this machine's own answer.
+        let own = Some(self.place.machine.as_str());
+        if state.any_says(key, |t| {
+            t.went_out == Some(true) && t.machine.as_deref() != own
+        }) {
             Say::Done
         } else if state.unsure(self.clock.now_ms()) {
             Say::Wait
@@ -2743,6 +2887,70 @@ impl OtherCopies for Copies {
         others.all(|p| {
             p.moved_ms >= since_ms + BEAT && !p.trails.keys().any(|on| answers(on) == answers(key))
         })
+    }
+
+    fn answering(&self, keys: &[String], sense: &str) -> bool {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        let mut up = state.peers.values().filter(|p| p.alive(now));
+        // One without the sense only has the message from the database it was copied with.
+        up.any(|p| {
+            let mut running = p.note.turns.iter().filter(|t| t.state == "running");
+            p.has_sense(sense)
+                && running.any(|t| keys.iter().any(|key| message_of(&t.key) == message_of(key)))
+        })
+    }
+
+    fn answered(self: Arc<Self>, keys: &[String], sense: &str, cut_off: bool, more: bool) -> bool {
+        let answered = |state: &State| {
+            let mut keys = keys.iter();
+            keys.all(|key| (state.peers.values()).any(|p| answered_in(&p.note.turns, key)))
+        };
+        {
+            let state = lock(&self.state);
+            if answered(&state) {
+                return true;
+            }
+            let now = self.clock.now_ms();
+            let away = now.saturating_sub(state.read_ms) >= OUT_OF_TOUCH;
+            // One answer asks this several times, so a silent copy alone is looked at once for them.
+            let looked = (state.looked_ms)
+                .is_some_and(|at| now.saturating_sub(at) < LOOK_LIMIT.as_millis() as u64);
+            let shared =
+                cut_off || state.any_has(keys) || !looked && state.any_fell_silent(sense, now);
+            if !away && (more || !shared) {
+                return false;
+            }
+        }
+        self.look_now();
+        answered(&lock(&self.state))
+    }
+
+    fn answered_of(self: Arc<Self>, keys: &[String], sense: &str) -> Vec<String> {
+        if self.given_of(keys, sense).len() < keys.len() {
+            self.look_now();
+        }
+        self.given_of(keys, sense)
+    }
+
+    fn answered_of_shown(self: Arc<Self>, keys: &[String], sense: &str, more: bool) -> Vec<String> {
+        let given = self.given_of(keys, sense);
+        if more || !given.is_empty() {
+            return given;
+        }
+        self.look_now();
+        self.given_of(keys, sense)
+    }
+
+    fn tell(self: Arc<Self>, keys: &[String], cut_off: bool) {
+        let shared = {
+            let state = lock(&self.state);
+            state.any_has(keys) || cut_off && state.noted_ms > 0
+        };
+        if shared {
+            // Not left to the beat, which may be waiting for the vault.
+            std::thread::spawn(move || self.open().and_then(|()| self.publish_early()));
+        }
     }
 }
 
