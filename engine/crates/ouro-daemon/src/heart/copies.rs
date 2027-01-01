@@ -103,7 +103,7 @@ const ADDRESS_AGAIN: u64 = 60 * MINUTE;
 const NOTE_WINDOW: u64 = 24 * 60 * MINUTE;
 const NOTE_TURNS: u32 = 300;
 /// How many refusals a note tells of, however old: a refused message stays owed until it's answered.
-// 100: Claude 01-01, #6429, a guess: months of refusals, in some 15 kB of a note.
+// 100: Claude 01-01, #6429, a guess: months of refusals, in some 20 kB of a note.
 // unseen: another machine learned the older ones when they were new, unless it was away since.
 const NOTE_REFUSALS: u32 = 100;
 /// The cut-off runs this copy gave up ([`Copies::give_up_old_runs`]).
