@@ -108,6 +108,9 @@ pub struct SandboxSpec {
     /// These and `write_paths` are real paths: a launch refuses one that is, or is under, a link.
     pub read_paths: Vec<PathBuf>,
     pub write_paths: Vec<PathBuf>,
+    /// Folders a command may list but not read whole, for one that is read only in part.
+    #[serde(default)]
+    pub list_paths: Vec<PathBuf>,
     pub network: NetworkScope,
     pub limits: Limits,
     pub container: ContainerPolicy,
@@ -133,6 +136,7 @@ impl SandboxSpec {
         Self {
             profile: profile.into(),
             read_paths: Vec::new(),
+            list_paths: Vec::new(),
             write_paths: Vec::new(),
             network: NetworkScope::Deny,
             limits: Limits::default(),

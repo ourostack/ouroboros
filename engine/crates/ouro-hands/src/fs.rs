@@ -70,6 +70,9 @@ const OWNERS: [&str; 14] = [
 /// what is shared, never what is private.
 const SHARED: &str = "skills";
 
+/// How the name of the flag that opens a folder begins.
+const OPEN: &str = "open-folder:";
+
 /// Where a tool set works: `root`, the workspace, and the agent's `bundle`. They are one folder,
 /// except in an editor's session, whose workspace is the repository it has open. `store` says
 /// which files were sent in which chat; without one, a guest opens none of them.
@@ -189,10 +192,15 @@ impl Place {
         self.real != self.bundle()
     }
 
+    /// Where in the bundle `path`, an absolute one, is.
+    fn within(&self, path: &Path) -> Option<PathBuf> {
+        let real = path.canonicalize().unwrap_or_else(|_| path.into());
+        Some(real.strip_prefix(self.bundle()).ok()?.into())
+    }
+
     /// What in the bundle's top folder `path`, an absolute one, is or is inside.
     fn top(&self, path: &Path) -> Option<String> {
-        let real = path.canonicalize().unwrap_or_else(|_| path.into());
-        let rel = real.strip_prefix(self.bundle()).ok()?;
+        let rel = self.within(path)?;
         Some(rel.iter().next()?.to_string_lossy().into())
     }
 
@@ -203,9 +211,104 @@ impl Place {
         top.is_some_and(|t| OWNERS.contains(&t.as_str()))
     }
 
-    /// Whether `path` is in the bundle and isn't [`SHARED`] with guests.
-    fn is_private(&self, path: &Path) -> bool {
-        self.top(path).is_some_and(|t| t != SHARED)
+    /// Whether `ctx`'s turn, one below Family, must leave `path` as it is. For a guest's that is
+    /// the whole bundle, open folders too.
+    fn is_fixed(&self, ctx: &ToolContext, path: &Path) -> bool {
+        self.is_owners(path) || ctx.trust.is_guest() && self.top(path).is_some()
+    }
+
+    /// Whether a guest's turn must not know of `path`: it is in the bundle, and neither [`SHARED`]
+    /// with guests nor open to the chat of `ctx`'s turn, or it is a repository's `.git`.
+    fn is_private(&self, ctx: &ToolContext, path: &Path) -> bool {
+        let Some(rel) = self.within(path) else {
+            return false;
+        };
+        let top = rel.iter().next().map(|t| t.to_string_lossy());
+        top.is_some_and(|t| t != SHARED && !self.is_open(&t, &self.chat(ctx)))
+            || rel.iter().any(is_git)
+    }
+
+    /// The flag that says `folder` is open to `chat`. It holds when the folder was made and, but on
+    /// Windows, its number on the disk, so a new one of the same name isn't open; `None` when there
+    /// is no such folder, or nothing says when. An archive can restore the time, not the number.
+    fn opened(&self, folder: &str, chat: &str) -> Option<String> {
+        let found = self.bundle().join(folder).symlink_metadata().ok()?;
+        let made = found.created().ok()?;
+        let made = made.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        #[cfg(unix)]
+        let made = format!("{made}-{}", std::os::unix::fs::MetadataExt::ino(&found));
+        let made = made.to_string();
+        Some(format!("{OPEN}{}", json!([folder, chat, made])))
+    }
+
+    fn is_open(&self, folder: &str, chat: &str) -> bool {
+        let flag = self.opened(folder, chat).zip(self.store.as_ref());
+        flag.is_some_and(|(flag, store)| store.flag(&flag).is_ok_and(|open| open))
+    }
+
+    /// Every folder of the bundle that is open, and the chat it is open to.
+    pub fn all_open(&self) -> Result<Vec<(String, String)>, String> {
+        let flags = self.store.as_ref().map(|s| s.flags_with(OPEN)).transpose();
+        let mut open = Vec::new();
+        for flag in flags.map_err(|e| e.to_string())?.unwrap_or_default() {
+            let named = serde_json::from_str::<(String, String, String)>(&flag[OPEN.len()..]);
+            if let Ok((folder, chat, _)) = named
+                && self.opened(&folder, &chat) == Some(flag)
+            {
+                open.push((folder, chat));
+            }
+        }
+        Ok(open)
+    }
+
+    /// The bundle's folders that guests in `chat` can read.
+    fn open_to(&self, chat: &str) -> Vec<String> {
+        let open = self.all_open().unwrap_or_default().into_iter();
+        let open = open.filter(|(_, to)| to == chat);
+        let mut open: Vec<_> = open.map(|(folder, _)| folder).collect();
+        open.push(SHARED.into());
+        open.sort();
+        open
+    }
+
+    /// Opens the bundle's `folder` to guests in `chat`, or closes it. Returns its real name, and
+    /// what they can read then. Nothing of the owner's opens, nor `desk`, the agent's own notes.
+    pub fn open(
+        &self,
+        folder: &str,
+        chat: &str,
+        open: bool,
+        now_ms: u64,
+    ) -> Result<(String, Vec<String>), String> {
+        let folder = folder.trim().trim_start_matches("./").trim_end_matches('/');
+        let path = self.bundle().join(folder);
+        // The folder's real name: `Site` is `site` on most Macs. A link has the name of what it
+        // leads to.
+        let is_folder = path.symlink_metadata().is_ok_and(|m| m.is_dir());
+        let is_top = !folder.is_empty() && Path::new(folder).components().count() == 1;
+        let name = self.top(&path).filter(|_| is_top && is_folder);
+        let name = name.ok_or_else(|| {
+            format!(
+                "`{folder}` is not a folder at the top of your bundle, so it is open to no one. Fix: name one there, like `site`; it opens whole."
+            )
+        })?;
+        if name == SHARED {
+            return Err(format!("`{SHARED}` is open to every chat, always."));
+        }
+        if self.is_owners(&path) || name.eq_ignore_ascii_case("desk") {
+            return Err(format!(
+                "`{name}` opens to no one: it holds what only the owner may see or change, or your own notes. Fix: put what this chat needs in a folder of its own and open that."
+            ));
+        }
+        let store = self.store.as_ref().ok_or("the store is not open")?;
+        let flag = self.opened(&name, chat).ok_or_else(|| {
+            format!("this disk doesn't say when `{name}` was made, so it can't be opened")
+        })?;
+        store
+            .set_flag(&flag, open, now_ms)
+            .map_err(|e| e.to_string())?;
+        let now = self.open_to(chat);
+        Ok((name, now))
     }
 
     /// Whether a new file at `path` gets a checkout's usual modes, as one a shell command makes
@@ -307,16 +410,18 @@ impl Place {
         if !ctx.trust.is_guest() {
             return temp;
         }
-        let chat = Sha256::digest(self.chat(ctx));
-        temp.join(chat.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        temp.join(chat_folder(&self.chat(ctx)))
     }
 
-    /// What a walk leaves out of a turn at `trust`: for a guest, the bundle's private files.
-    fn hidden(&self, trust: Trust) -> Vec<PathBuf> {
-        let entries = trust.is_guest().then(|| std::fs::read_dir(self.bundle()));
+    /// What a walk leaves out of `ctx`'s turn: for a guest, the bundle's private files.
+    fn hidden(&self, ctx: &ToolContext) -> Vec<PathBuf> {
+        let entries = ctx
+            .trust
+            .is_guest()
+            .then(|| std::fs::read_dir(self.bundle()));
         let entries = entries.into_iter().flatten().flatten().flatten();
         let paths = entries.map(|e| e.path());
-        paths.filter(|p| self.is_private(p)).collect()
+        paths.filter(|p| self.is_private(ctx, p)).collect()
     }
 
     /// The files people sent in the chat of `ctx`'s turn.
@@ -331,45 +436,62 @@ impl Place {
     }
 
     /// What a sandboxed command in `ctx`'s turn may read. A guest's command reads the workspace
-    /// less the bundle's private files, and the files sent in its chat.
-    pub(crate) fn readable(&self, ctx: &ToolContext) -> Vec<PathBuf> {
+    /// less the bundle's private files, and the files sent in its chat. The second list is of the
+    /// open folders with a `.git` somewhere in them, which it may only list.
+    pub(crate) fn readable(&self, ctx: &ToolContext) -> (Vec<PathBuf>, Vec<PathBuf>) {
         if !ctx.trust.is_guest() {
-            return vec![self.real.clone()];
+            return (vec![self.real.clone()], Vec::new());
         }
-        let mut found = self.less(|p| self.is_private(p));
+        let bundle = self.bundle();
+        let mut git = Vec::new();
+        for folder in self.open_to(&self.chat(ctx)) {
+            git_folders(&bundle.join(folder), &mut git);
+        }
+        let mut found = self.less(|p| self.is_private(ctx, p), &git);
         found.extend(self.sent_here(ctx));
-        found
+        let above = git.iter().flat_map(|g| g.ancestors().skip(1));
+        let above = above.filter(|a| *a != bundle && a.starts_with(&bundle));
+        (found, above.map(Path::to_path_buf).collect())
     }
 
-    /// What a sandboxed command in a turn at `trust` may write: the workspace, less the bundle's
-    /// [`OWNERS`]. What it may write it may also read, so a guest's is less its private files too.
+    /// What a sandboxed command in `ctx`'s turn may write: the workspace, less the bundle's
+    /// [`OWNERS`], and for a guest less the whole bundle.
     /// In an editor's session the workspace is the owner's, and a sandbox can't tell a repository's
     /// own files from the rest, so a command writes nothing there: the file tools do.
-    pub(crate) fn writable(&self, trust: Trust) -> Vec<PathBuf> {
+    pub(crate) fn writable(&self, ctx: &ToolContext) -> Vec<PathBuf> {
         if self.is_editors() {
             return Vec::new();
         }
-        self.less(|p| self.is_owners(p) || trust.is_guest() && self.is_private(p))
+        self.less(|p| self.is_fixed(ctx, p), &[])
     }
 
     /// The workspace less what in the bundle is `held` out. A sandbox only ever allows, so a folder
-    /// that holds any of it is granted entry by entry.
-    fn less(&self, held: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    /// that holds any of it, the bundle or one of `inside`, is granted entry by entry.
+    fn less(&self, held: impl Fn(&Path) -> bool, inside: &[PathBuf]) -> Vec<PathBuf> {
         let bundle = self.bundle();
         let mut found = Vec::new();
         let mut open = vec![self.real.clone()];
         while let Some(path) = open.pop() {
-            if bundle.starts_with(&path) {
+            if held(&path) {
+                continue;
+            }
+            if bundle.starts_with(&path) || inside.iter().any(|p| p.starts_with(&path)) {
                 let entries = std::fs::read_dir(&path).into_iter().flatten().flatten();
                 // A link could lead back to what is held out.
                 let real = entries.filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()));
                 open.extend(real.map(|e| e.path()));
-            } else if !held(&path) {
+            } else {
                 found.push(path);
             }
         }
         found
     }
+}
+
+/// The name of `chat`'s temporary folder, which its guests' background jobs carry too.
+pub(crate) fn chat_folder(chat: &str) -> String {
+    let digest = Sha256::digest(chat);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The chat `ctx`'s turn is in: the one that started it, or that scheduled its task.
@@ -401,12 +523,7 @@ fn is_head(path: &Path) -> bool {
 /// Whether `path`, an absolute one, is a repository's own: a `HEAD`, or in a `.git` or a folder with
 /// Git's `HEAD`, but for a checkout kept in there.
 fn is_repositorys(path: &Path) -> bool {
-    // Windows drops a name's last dots and spaces, and what follows a colon.
-    let is = |path: &Path, name: &str| {
-        let own = path.file_name().unwrap_or_default().to_string_lossy();
-        let own = own.split(':').next().unwrap_or_default();
-        own.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(name)
-    };
+    let is = |path: &Path, name| is_named(path.file_name().unwrap_or_default(), name);
     if is(path, "HEAD") {
         return true;
     }
@@ -463,12 +580,13 @@ pub(crate) fn reach(
             }
         )),
         _ if trust.is_guest()
-            && place.is_private(&at)
+            && place.is_private(ctx, &at)
             && !own_temp
             && (access == Access::Write || !is_sent_here(place, ctx, &at)) =>
         {
             Err(format!(
-                "`{requested}` is private: this turn began with a guest ({trust:?} trust), who can open only `{SHARED}` and the files sent in this chat, by the path they came with. Fix: write in this chat's own folder, `{}`. Otherwise, {}.",
+                "`{requested}` is private: this turn began with a guest ({trust:?} trust), who can open only {} and the files sent in this chat, by the path they came with. Fix: write in this chat's own folder, `{}`; the owner can open a folder to this chat with `open_folder`. Otherwise, {}.",
+                listed(&place.open_to(&place.chat(ctx))),
                 place.temp(ctx).display(),
                 ctx.private_fix()
             ))
@@ -477,10 +595,10 @@ pub(crate) fn reach(
             if trust < Trust::Family
                 && access == Access::Write
                 && !own_temp
-                && place.is_owners(&path) =>
+                && place.is_fixed(ctx, &path) =>
         {
             Err(format!(
-                "`{requested}` can't be changed in a {trust:?}-trust turn: it decides trust, runs as code or instructs the agent in the owner's turns. Fix: write in `{}`, use `schedule_task` for work that repeats, or have the owner ask in their own chat.",
+                "`{requested}` can't be changed in a {trust:?}-trust turn: it can decide trust, run as code or instruct the agent in the owner's turns. Fix: write in `{}`, use `schedule_task` for work that repeats, or have the owner ask in their own chat.",
                 place.temp(ctx).display()
             ))
         }
@@ -498,6 +616,36 @@ pub(crate) fn reach(
     }?;
     not_live_db(&found).map_err(|e| e.to_string())?;
     Ok(found)
+}
+
+/// Whether `own` leads to `name`. Windows drops a name's last dots and spaces, and what follows a
+/// colon.
+fn is_named(own: &std::ffi::OsStr, name: &str) -> bool {
+    let own = own.to_string_lossy();
+    let own = own.split(':').next().unwrap_or_default();
+    own.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(name)
+}
+
+/// Whether `name` is a repository's own folder, or the file that says where that is.
+fn is_git(name: &std::ffi::OsStr) -> bool {
+    is_named(name, ".git")
+}
+
+/// Every [`is_git`] in `dir`.
+fn git_folders(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if is_git(&entry.file_name()) {
+            out.push(entry.path());
+        } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            git_folders(&entry.path(), out);
+        }
+    }
+}
+
+/// "`a`, `b`".
+pub fn listed(names: &[String]) -> String {
+    let names: Vec<_> = names.iter().map(|n| format!("`{n}`")).collect();
+    names.join(", ")
 }
 
 fn is_sent_here(place: &Place, ctx: &ToolContext, path: &Path) -> bool {
@@ -620,12 +768,12 @@ pub(crate) fn glob_regex(pattern: &str) -> Result<Regex, String> {
 
 fn walk(dir: &Path, trust: Trust, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
     for (path, is_dir) in plain::list(dir, trust).unwrap_or_default() {
-        if skip.contains(&path) {
+        if skip.contains(&path) || path.file_name().is_some_and(is_git) {
             continue;
         }
         if !is_dir {
             out.push(path);
-        } else if !path.ends_with(".git") {
+        } else {
             walk(&path, trust, skip, out);
         }
         if out.len() > MAX_WALK_FILES {
@@ -635,17 +783,17 @@ fn walk(dir: &Path, trust: Trust, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
 }
 
 /// Regular files under `dir` in sorted order, skipping `.git`, the privacy-guarded folders of the
-/// owner's home and what `place` hides from a turn at `trust`, and whether the walk stopped at its file limit before seeing them all.
-pub(crate) fn files_under(place: &Place, trust: Trust, dir: &Path) -> (Vec<PathBuf>, bool) {
+/// owner's home and what `place` hides from `ctx`'s turn, and whether the walk stopped at its file limit before seeing them all.
+pub(crate) fn files_under(place: &Place, ctx: &ToolContext, dir: &Path) -> (Vec<PathBuf>, bool) {
     // The workspace itself can be inside the bundle. A chat's own folder was let through by `reach`.
     let temp = place.bundle().join("state/tmp");
-    if trust.is_guest() && place.is_private(dir) && !dir.starts_with(temp) {
+    if ctx.trust.is_guest() && place.is_private(ctx, dir) && !dir.starts_with(temp) {
         return (Vec::new(), false);
     }
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
     let mut skip = home.map_or_else(Vec::new, |h| ouro_sandbox::protected_folders(Path::new(&h)));
-    skip.extend(place.hidden(trust));
-    files_under_skipping(dir, trust, &skip)
+    skip.extend(place.hidden(ctx));
+    files_under_skipping(dir, ctx.trust, &skip)
 }
 
 /// [`files_under`] with the folders to leave out given. A workspace that is itself inside one
@@ -668,23 +816,23 @@ pub(crate) fn rel(root: &Path, p: &Path) -> String {
 
 /// Says `requested` does not exist and names files with the same name elsewhere in the
 /// workspace, the usual cause being a wrong directory.
-pub(crate) fn not_found(place: &Place, trust: Trust, requested: &str) -> String {
+pub(crate) fn not_found(place: &Place, ctx: &ToolContext, requested: &str) -> String {
     format!(
         "`{requested}` does not exist{}",
-        same_name_hint(place, trust, requested)
+        same_name_hint(place, ctx, requested)
     )
 }
 
 /// The end of a "does not exist" sentence: the workspace files that have the requested file
 /// name (`". Files with that name: `a/x.rs`."`), or that none does.
-pub(crate) fn same_name_hint(place: &Place, trust: Trust, requested: &str) -> String {
+pub(crate) fn same_name_hint(place: &Place, ctx: &ToolContext, requested: &str) -> String {
     let name = Path::new(requested.trim())
         .file_name()
         .map(|n| n.to_string_lossy().into_owned());
-    let (Some(name), Ok(canonical)) = (name, place.root(trust)) else {
+    let (Some(name), Ok(canonical)) = (name, place.root(ctx.trust)) else {
         return ".".into();
     };
-    let (files, _) = files_under(place, trust, &canonical);
+    let (files, _) = files_under(place, ctx, &canonical);
     let same: Vec<String> = files
         .iter()
         .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy() == name))
@@ -710,15 +858,20 @@ pub(crate) fn same_name_hint(place: &Place, trust: Trust, requested: &str) -> St
 }
 
 /// The file's text for an edit, or why it cannot be edited.
-fn text_of(place: &Place, trust: Trust, requested: &str, path: &Path) -> Result<String, String> {
+fn text_of(
+    place: &Place,
+    ctx: &ToolContext,
+    requested: &str,
+    path: &Path,
+) -> Result<String, String> {
     let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => not_found(place, trust, requested),
+        std::io::ErrorKind::NotFound => not_found(place, ctx, requested),
         _ => e.to_string(),
     })?;
     if meta.is_dir() {
         return Err(format!("`{requested}` is a directory, not a file"));
     }
-    let bytes = plain::read(path, trust).map_err(|e| e.to_string())?;
+    let bytes = plain::read(path, ctx.trust).map_err(|e| e.to_string())?;
     String::from_utf8(bytes).map_err(|_| "file is not UTF-8 text".to_string())
 }
 
@@ -820,7 +973,7 @@ impl FsTools {
         let requested = str_arg(a, "path")?;
         let path = reach(&self.place, requested, ctx, Access::Read)?;
         let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => not_found(&self.place, ctx.trust, requested),
+            std::io::ErrorKind::NotFound => not_found(&self.place, ctx, requested),
             _ => e.to_string(),
         })?;
         if meta.is_dir() {
@@ -992,7 +1145,7 @@ impl FsTools {
         if old.is_empty() {
             return Err("`old` must not be empty".into());
         }
-        let text = text_of(&self.place, ctx.trust, requested, &path)?;
+        let text = text_of(&self.place, ctx, requested, &path)?;
         let display = rel(&self.place.root(ctx.trust)?, &path);
 
         // `read_file` shows lines without their `\r`, so a multi-line `old` copied from it
@@ -1054,10 +1207,10 @@ impl FsTools {
         }
     }
 
-    fn glob(&self, a: &Value, trust: Trust) -> Result<String, String> {
+    fn glob(&self, a: &Value, ctx: &ToolContext) -> Result<String, String> {
         let re = glob_regex(str_arg(a, "pattern")?)?;
-        let root = self.place.root(trust)?;
-        let found: Vec<String> = files_under(&self.place, trust, &root)
+        let root = self.place.root(ctx.trust)?;
+        let found: Vec<String> = files_under(&self.place, ctx, &root)
             .0
             .iter()
             .map(|p| rel(&root, p))
@@ -1186,7 +1339,7 @@ impl ToolExecutor for FsTools {
             "write_file" => self.write_file(&call.input, ctx, false),
             "append_file" => self.write_file(&call.input, ctx, true),
             "edit_file" => self.edit_file(&call.input, ctx),
-            "glob" => self.glob(&call.input, ctx.trust),
+            "glob" => self.glob(&call.input, ctx),
             "grep" => grep::grep(&self.place, &call.input, ctx),
             other => Err(format!("unknown tool `{other}`")),
         };

@@ -67,7 +67,7 @@ fn if_blocked(guest: bool, editors: bool) -> Value {
     }
     let mut told = json!({
         "by": "the shell sandbox",
-        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, of the agent's bundle only `skills` and the files sent in that chat), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), can't remove or rename a folder it was given, only change what is in it, and has no network or keychain; a guest's makes no symbolic links or named pipes",
+        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, of the agent's bundle only `skills`, the files sent in that chat and what the owner opened to it), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), can't remove or rename a folder it was given, only change what is in it, and has no network or keychain; a guest's makes no symbolic links or named pipes",
         "fix": "write to $TMPDIR (in the agent's bundle, a guest's only place to write) or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
     });
     if editors {
@@ -201,8 +201,10 @@ impl ShellTools {
                 let chat = temp.file_name().unwrap_or_default();
                 spec.profile = chat.to_string_lossy().into();
             }
-            spec.read_paths.extend(self.place.readable(ctx));
-            spec.write_paths.extend(self.place.writable(ctx.trust));
+            let (reads, lists) = self.place.readable(ctx);
+            spec.read_paths.extend(reads);
+            spec.list_paths.extend(lists);
+            spec.write_paths.extend(self.place.writable(ctx));
             spec
         }
     }

@@ -92,6 +92,9 @@ pub fn profile(
     let mut read = system.to_vec();
     read.extend(resolved.read.iter().cloned());
     p.push_str(&format!("(allow file-read* {})\n", filters(&read)));
+    for dir in &resolved.list {
+        p.push_str(&format!("(allow file-read* (literal {}))\n", quoted(dir)));
+    }
     if !resolved.write.is_empty() {
         p.push_str(&format!(
             "(allow file-write* {})\n",
