@@ -1,0 +1,2 @@
+- On a phone call the voice holds by itself, a caller no longer waits ten seconds in silence while the agent looks something up. After about four quiet seconds they hear that it's still checking, and again after twelve more if there's still no answer.
+- What a caller said that was written down too late for the agent's first question now reaches the agent with the next one, marked "(earlier)". Before, the agent saw "(couldn't be made out)" and could ask for a name the caller had already given.
