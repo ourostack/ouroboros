@@ -5315,6 +5315,7 @@ impl Host {
                         )
                     })
                     .transpose();
+                let text = crate::runner::refusal_reply(&reason);
                 let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
                 let (mut joined, notes): (Vec<String>, _) = lock(&self.inner.convs)
                     .running
@@ -5357,7 +5358,7 @@ impl Host {
                     } else {
                         OutboundKind::Message
                     };
-                    if !self.deliver(ctx, kind, stream_id, crate::runner::REFUSAL_REPLY, None) {
+                    if !self.deliver(ctx, kind, stream_id, &text, None) {
                         self.alert(
                             "refusal_reply_undelivered",
                             &key,
@@ -6746,7 +6747,7 @@ impl Host {
             ctx,
             ck,
             TurnReply::Refused {
-                reason,
+                reason: reason.into(),
                 already_sent,
             },
             None,

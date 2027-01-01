@@ -523,6 +523,8 @@ impl TurnRequest {
 pub struct TurnReport {
     /// Private bridge metadata; never part of the public reply or JSON.
     pub(crate) refusal_code: Option<String>,
+    /// For a refused turn, every model its provider asked and what each answered.
+    pub(crate) models_tried: Vec<ouro_core::TriedModel>,
     /// `completed`, `awaiting_approval`, `loop_broken`, `cancelled`,
     /// `budget_exceeded`, `timed_out`, `duplicate`, `in_progress`, `refused` or `abandoned`.
     pub status: String,
@@ -2788,9 +2790,27 @@ impl ModelExecutor for TrimmingExecutor<'_> {
     }
 }
 
+/// Every model a refused turn asked, or its own alone when nobody kept a list.
+fn models_tried(
+    cancel: &ouro_core::CancelToken,
+    model: &str,
+    why: &ouro_core::Refusal,
+) -> Vec<ouro_core::TriedModel> {
+    let mut tried = cancel.models_tried();
+    if tried.is_empty() {
+        tried.push(ouro_core::TriedModel {
+            model: model.to_string(),
+            outcome: why.to_string(),
+            said: why.said().map(str::to_owned),
+        });
+    }
+    tried
+}
+
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
     TurnReport {
         refusal_code: None,
+        models_tried: Vec::new(),
         status: status.into(),
         text: text.into(),
         steps: 0,
@@ -7347,14 +7367,14 @@ impl Daemon {
         &self,
         req: &TurnRequest,
         key: &str,
-        reason: &str,
+        reason: &ouro_core::Refusal,
         history: &[Message],
         listing: Option<&mut OwnTurnListing<'_>>,
         settled_at_retirement: bool,
     ) -> Result<TurnReport> {
         let Some(listing) = listing else {
             // The host settles a sense turn, its mailbox and absorbed messages together.
-            return Err(TurnError::Model(ModelError::Refused(reason.into())).into());
+            return Err(TurnError::Model(ModelError::Refused(reason.clone())).into());
         };
         let (missed, notes) = listing.close();
         let arc = self.arc_store()?;
@@ -7377,7 +7397,12 @@ impl Daemon {
             arc.refuse_turn(key, reason, notice.as_ref(), &[], &notes, now)?;
             self.mark_snapshots_dirty();
         }
-        let mut result = report(key, "refused", REFUSAL_REPLY);
+        // A scheduled turn's text is kept in its receipt, and its news has the reasons already.
+        let text = match matches!(turn_sense(req), "scheduler" | "habit") {
+            true => REFUSAL_REPLY.to_string(),
+            false => (self.redactor).redact(&ouro_sense_host::runner::refusal_reply(reason)),
+        };
+        let mut result = report(key, "refused", &text);
         result.refusal_code = ModelError::refusal_category(reason).map(str::to_owned);
         result.delivered = resume::delivered(history, key);
         result.undelivered_guidance = missed;
@@ -8199,12 +8224,24 @@ impl Daemon {
         }
         let refused = match &outcome {
             Err(TurnError::Model(ModelError::Refused(reason))) => {
-                Some(self.settle_refusal(req, key, reason, &history, listing.as_mut(), false))
+                let tried = models_tried(&cancel, &cfg.model, reason);
+                let reason = reason.clone().of_all(&tried);
+                let settled =
+                    self.settle_refusal(req, key, &reason, &history, listing.as_mut(), false);
+                Some(settled.map(|mut report| {
+                    report.models_tried = tried;
+                    report
+                }))
             }
             _ => None,
         };
         own_jobs.end(&history);
-        handed_off.end(&history, outcome.as_ref(), &cfg.model, self.clock.now_ms());
+        handed_off.end(
+            &history,
+            outcome.as_ref(),
+            (&cfg.model, &cancel),
+            self.clock.now_ms(),
+        );
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         if let Some(result) = refused {
             return result.map(|r| self.finish(&cfg, r));
@@ -8992,12 +9029,16 @@ impl Daemon {
             (Err(TurnError::Model(ModelError::Refused(reason))), Some(key))
                 if resume.checkpoint_retired =>
             {
+                let tried = models_tried(deps.cancel, &cfg.model, reason);
+                let reason = &reason.clone().of_all(&tried);
                 let result = if listing.is_some() {
                     self.settle_refusal(req, key, reason, &history, listing.as_mut(), true)
                 } else {
                     // The host closes the original and the approval reply in one transaction.
-                    let mut result = report(key, "refused", REFUSAL_REPLY);
+                    let text = ouro_sense_host::runner::refusal_reply(reason);
+                    let mut result = report(key, "refused", &self.redactor.redact(&text));
                     result.refusal_code = ModelError::refusal_category(reason).map(str::to_owned);
+                    result.models_tried = tried;
                     result.delivered = resume::delivered(&history, key);
                     Ok(result)
                 };
@@ -9012,7 +9053,7 @@ impl Daemon {
         handed_off.end(
             &history,
             resume.result.as_ref(),
-            &cfg.model,
+            (&cfg.model, deps.cancel),
             self.clock.now_ms(),
         );
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);

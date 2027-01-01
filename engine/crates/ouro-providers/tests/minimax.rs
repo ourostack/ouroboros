@@ -399,3 +399,21 @@ fn a_listed_example_of_a_call_is_kept_and_a_call_cut_at_its_start_is_not_shown()
     let response = reply(&pieces("It holds for a <", 2), "stop");
     assert_eq!(response.text(), "It holds for a <");
 }
+
+#[test]
+fn a_refusal_that_breaks_off_is_still_a_refusal() {
+    let t = Arc::new(FakeTransport::new());
+    let piece = json!({ "choices": [{ "delta": { "refusal": "I can't do that." } }] });
+    // A model that had begun to answer before it refused did some work on the request.
+    let begun = json!({ "choices": [{ "delta": { "role": "assistant" } }] });
+    for (before, worked) in [(String::new(), 0), (format!("data: {begun}\n\n"), 1)] {
+        t.push(FakeResponse::sse(&format!("{before}data: {piece}\n\n")));
+        let cancel = CancelToken::new();
+        let sent = minimax(&t).complete(&req("MiniMax-M3"), &cancel);
+        let Err(ModelError::Refused(why)) = collect_response(sent.unwrap()) else {
+            panic!("not a refusal");
+        };
+        assert_eq!(why.said(), Some("I can't do that."));
+        assert_eq!(cancel.model_work().len(), worked);
+    }
+}

@@ -127,7 +127,8 @@ impl LaneSampler {
                 let model = (request.fallback.as_ref()).map_or(&request.model, |f| &f.to);
                 tried.push(TriedModel {
                     model: model.clone(),
-                    outcome: category.clone(),
+                    outcome: category.to_string(),
+                    said: category.said().map(str::to_owned),
                 });
             }
         }
@@ -414,6 +415,7 @@ mod tests {
                             tried: vec![TriedModel {
                                 model: "inner-model".into(),
                                 outcome: "cyber".into(),
+                                said: None,
                             }],
                             then: vec!["older-model".into()],
                             ..Default::default()

@@ -2089,7 +2089,7 @@ impl BackgroundScheduler {
         let mut wrote = None;
         let mut failed = None;
         let mut no_result = false;
-        let mut category = None;
+        let (mut category, mut tried) = (None, Vec::new());
         let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
             .daemon
             .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
@@ -2098,6 +2098,7 @@ impl BackgroundScheduler {
                 let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
                 let paid = report_is_paid_turn(&r);
                 category.clone_from(&r.refusal_code);
+                tried = hand_off::redacted(r.models_tried.clone(), &self.daemon.redactor());
                 if job.is_some() && r.status != "duplicate" {
                     wrote = Some(self.daemon.redactor().redact(&r.text));
                 }
@@ -2479,6 +2480,7 @@ impl BackgroundScheduler {
                             .clone()
                             .unwrap_or_default(),
                         category,
+                        tried,
                     };
                     let went = Went {
                         key: &key,
@@ -3319,7 +3321,12 @@ impl HabitRunner for LiveHabitRunner {
             observer,
         );
         own_jobs.end(&history);
-        handed_off.end(&history, outcome.as_ref(), &cfg.model, self.clock.now_ms());
+        handed_off.end(
+            &history,
+            outcome.as_ref(),
+            (&cfg.model, deps.cancel),
+            self.clock.now_ms(),
+        );
         let outcome = outcome.map_err(|e| e.to_string())?;
         let new_gen = persist_session_history_cas(
             &self.store,

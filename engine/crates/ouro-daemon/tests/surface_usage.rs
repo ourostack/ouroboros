@@ -290,6 +290,7 @@ fn each_block_is_kept_after_the_ring_forgets_it_and_without_what_was_said() {
     let asked = |model: &str, outcome: &str| ouro_core::TriedModel {
         model: model.into(),
         outcome: outcome.into(),
+        said: Some("private words of the model".into()),
     };
     let blocked = |at, tried: &[_], by| {
         sink.emit(
