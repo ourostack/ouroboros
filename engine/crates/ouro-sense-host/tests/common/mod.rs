@@ -390,6 +390,9 @@ pub type LeftOut = (String, Vec<String>, bool);
 /// Their address, saved name and record.
 pub type UnplacedSender = (String, Option<String>, Option<String>);
 
+/// What a second look at the message with this key reads.
+pub type Look = fn(&str) -> Option<String>;
+
 pub struct FnRunner {
     pub run: Box<RunFn>,
     pub resume: Box<ResumeFn>,
@@ -417,7 +420,7 @@ pub struct FnRunner {
     /// Whether its model's provider refuses the sign-in.
     pub refused: std::sync::atomic::AtomicBool,
     /// What its second look reads, given the message the look follows.
-    pub look: Mutex<Option<fn(&str) -> Option<String>>>,
+    pub look: Mutex<Option<Look>>,
 }
 
 impl FnRunner {
