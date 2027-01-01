@@ -1,0 +1,63 @@
+name: independent-3632-reporting
+
+on:
+  push:
+    branches: [probe/synthetic-report-comparison-3632]
+    paths:
+      - .github/workflows/probe-3632-reporting.yml
+      - scripts/probes/3632-reporting/**
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: ${{ matrix.tag }} in-memory reporting
+    runs-on: ubuntu-latest
+    # Evaluator, 2027-01-01: cold Rust compilation gets 30 minutes; a deadline,
+    # not a product limit or a claim about expected compilation time.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [v2-2.0.591, v2-2.0.683]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: probe
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.tag }}
+          path: release
+          persist-credentials: false
+      - name: Prepare append-only evaluator on the exact release source
+        run: python3 probe/scripts/probes/3632-reporting/run.py prepare release "${{ matrix.tag }}" evidence
+      - name: Use the release's pinned Rust toolchain
+        working-directory: release/engine
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            release/engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('release/engine/Cargo.lock', 'release/engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Walk real credential, model-probe, custody, auth and rendering code with memory-only doubles
+        working-directory: release/engine
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p ouro-cli --lib \
+            --config 'build.rustflags=["-C","debuginfo=0"]' \
+            independent_3632 -- --nocapture --test-threads=1 2>&1 | tee ../../evidence/cargo.log
+      - name: Collect actual observations, not the workflow color
+        if: always()
+        run: python3 probe/scripts/probes/3632-reporting/run.py collect release "${{ matrix.tag }}" evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reporting-${{ matrix.tag }}
+          path: evidence
+          if-no-files-found: error
