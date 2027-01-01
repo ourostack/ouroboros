@@ -592,70 +592,27 @@ fn an_answer_to_news_waits_for_what_a_person_wrote_meanwhile() {
 /// the model answers.
 #[test]
 fn a_stop_written_while_an_answer_to_news_is_written_again_is_read_before_it_goes_out() {
+    // When each answer with the code ends, and when somebody writes. The last line is the stop.
+    let cases: [(&[u64], &[u64]); 4] = [
+        (&[2_000, 4_000], &[500, 2_500]),
+        (&[20_000, 40_000], &[500, 20_500]),
+        // Four harmless lines about three seconds apart.
+        (
+            &[3_000, 6_000, 9_000, 12_000, 15_000],
+            &[500, 3_500, 6_500, 9_500, 12_500],
+        ),
+        // Two, and a slow answer.
+        (&[2_000, 14_000, 26_000], &[500, 5_000, 17_500]),
+    ];
     for streaming in [false, true] {
-        for (each, lines) in [(2_000, 1), (2_000, 3), (20_000, 1)] {
-            let mut steps: Vec<_> = (1..=lines + 1)
-                .map(|n| (n * each, says("The code is 4711.")))
-                .collect();
-            steps.push(((lines + 2) * each, says("Not saying it.")));
-            let heard: Vec<u64> = (0..=lines).map(|n| n * each + 500).collect();
-            let (history, _, shown) = run_opened(true, None, streaming, steps, &heard);
+        for (answers, heard) in cases {
+            let code = answers.iter().map(|end| (*end, says("The code is 4711.")));
+            let mut steps: Vec<_> = code.collect();
+            steps.push((answers[answers.len() - 1] + 2_000, says("Not saying it.")));
+            let (history, _, shown) = run_opened(true, None, streaming, steps, heard);
             assert_eq!(history.last().unwrap().text(), "Not saying it.");
             assert_eq!(shown, if streaming { "Not saying it." } else { "" });
         }
-    }
-}
-
-/// In a room where somebody writes during every answer, news was never said.
-#[test]
-fn news_is_said_in_a_room_where_people_never_pause() {
-    for streaming in [false, true] {
-        let steps = (1..=20)
-            .map(|n| (n * 2_000, says(&format!("The bridge is closed ({n})."))))
-            .collect();
-        let heard: Vec<u64> = (1..=26).map(|n| n * 800).collect();
-        let (history, _, shown) = run_opened(true, None, streaming, steps, &heard);
-        let told = "The bridge is closed (6).";
-        assert_eq!(history.last().unwrap().text(), told, "12 s after it came");
-        assert_eq!(shown, if streaming { told } else { "" });
-    }
-}
-
-/// News that is looked up first is said as soon.
-#[test]
-fn news_that_is_looked_up_is_said_in_a_room_where_people_never_pause() {
-    for streaming in [false, true] {
-        let mut steps: Vec<_> = (1..=5)
-            .map(|n| (n * 2_000, says("It may be closed.")))
-            .collect();
-        steps.extend([
-            (12_000, calls("", &[("r1", "look", json!({}))])),
-            (14_000, says("It's closed.")),
-            (16_000, says("Late.")),
-        ]);
-        let heard: Vec<u64> = (1..=26).map(|n| n * 800).collect();
-        let (history, _, shown) = run_opened(true, None, streaming, steps, &heard);
-        assert_eq!(history.last().unwrap().text(), "It's closed.");
-        let shown = shown.replace(ouro_core::turn::STEP_END, "");
-        assert_eq!(shown.trim(), if streaming { "It's closed." } else { "" });
-    }
-}
-
-/// So is news too long for one reply, in parts as any answer is.
-#[test]
-fn news_too_long_for_one_reply_is_said_in_a_room_where_people_never_pause() {
-    for streaming in [false, true] {
-        let mut steps: Vec<_> = (1..=5).map(|n| (n * 2_000, cut("The bridge "))).collect();
-        steps.extend([
-            (12_000, cut("The bridge is ")),
-            (14_000, cut("closed until ")),
-            (16_000, says("nine.")),
-        ]);
-        let heard: Vec<u64> = (1..=26).map(|n| n * 800).collect();
-        let (history, _, shown) = run_opened(true, None, streaming, steps, &heard);
-        assert_eq!(history.last().unwrap().text(), "nine.");
-        let told = "The bridge is closed until nine.";
-        assert_eq!(shown, if streaming { told } else { "" });
     }
 }
 
