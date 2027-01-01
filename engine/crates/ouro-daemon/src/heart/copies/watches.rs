@@ -1,17 +1,17 @@
 //! Command watches travel in encrypted copy notes. A copy epoch is evidence of work taken, not
 //! a lease. Explicit controls travel independently, so a returning owner's unpublished pause wins.
 
-use super::{Copies, cancels, lock, place_in_line};
+use super::{Copies, Note, cancels, lock, place_in_line};
 use crate::Daemon;
 use crate::heart::monitors;
 use ouro_arc::{
-    ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd, ScheduledTask,
-    TASK_PAUSED, TASK_WATCHING, WakeOn,
+    JobMonitor, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd, ScheduledTask, TASK_PAUSED,
+    TASK_WATCHING, WakeOn,
 };
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,32 +21,21 @@ pub(super) struct CommandWatch {
     source: Option<Value>,
 }
 
-pub(super) fn notes(store: &ArcStore) -> ouro_arc::Result<Vec<CommandWatch>> {
-    let mut watches = Vec::new();
-    for rec in store.list(KIND_JOB_MONITORS)? {
-        let monitor: JobMonitor = serde_json::from_value(rec.body)?;
-        if monitor.wake_on == WakeOn::Event
-            || crate::hands::carry_on::behind(&monitor.job_id, "").is_some()
-        {
-            continue;
-        }
-        let Some(task) = store.get_scheduled_task(&rec.id)? else {
-            continue;
-        };
-        if store.elsewhere()(task.body.machine_id.as_deref())
-            && monitor.control_epoch == 0
-            && monitor.paused_from.is_none()
-        {
-            continue;
-        }
-        let sources = store.task_sources(std::slice::from_ref(&task.body))?;
-        watches.push(CommandWatch {
-            source: sources.get(&task.id).cloned(),
-            task: task.body,
-            monitor,
-        });
+impl CommandWatch {
+    /// It never looks, wakes or moves again. One that has only completed or failed may still have
+    /// a wake to give.
+    fn over(&self) -> bool {
+        self.monitor.done || self.task.status == "cancelled"
     }
-    Ok(watches)
+}
+
+impl Note {
+    /// The command watches this note has going, whichever machine's they are.
+    fn going(&self) -> impl Iterator<Item = &str> {
+        let told = self.command_watches.iter().filter(|w| !w.over());
+        let kept = self.watches.iter().flatten().map(String::as_str);
+        told.map(|w| w.task.id.as_str()).chain(kept)
+    }
 }
 
 fn owner_rank(watch: &CommandWatch) -> (u64, std::cmp::Reverse<[u8; 32]>) {
@@ -85,6 +74,59 @@ fn apply_control(watch: &mut CommandWatch, control: &CommandWatch) {
 }
 
 impl Copies {
+    /// The command watches this copy's note tells: those that are going, and one that is over only
+    /// while another machine's last note still has it going, or that machine would run it again.
+    pub(super) fn watches_to_tell(&self) -> ouro_arc::Result<Vec<CommandWatch>> {
+        let (going, hears_all) = {
+            let state = lock(&self.state);
+            let going = state.peers.iter().map(|(machine, peer)| {
+                let ids = peer.note.going().map(String::from);
+                (machine.clone(), ids.collect::<HashSet<_>>())
+            });
+            let going = going.collect::<BTreeMap<_, _>>();
+            (going, state.hears_all(self.clock.now_ms()))
+        };
+        let elsewhere = self.store.elsewhere();
+        let mut watches = Vec::new();
+        for rec in self.store.list(KIND_JOB_MONITORS)? {
+            let monitor: JobMonitor = serde_json::from_value(rec.body)?;
+            if monitor.wake_on == WakeOn::Event
+                || crate::hands::carry_on::behind(&monitor.job_id, "").is_some()
+            {
+                continue;
+            }
+            let Some(task) = self.store.get_scheduled_task(&rec.id)? else {
+                continue;
+            };
+            let mut watch = CommandWatch {
+                task: task.body,
+                monitor,
+                source: None,
+            };
+            let changed = watch.monitor.copy_epoch > 0
+                || watch.monitor.control_epoch > 0
+                || watch.monitor.paused_from.is_some();
+            let owner = watch.task.machine_id.as_deref();
+            let theirs = elsewhere(owner);
+            let needed = if watch.over() {
+                // Unheard, a machine may still have one going that moved or was paused.
+                going.values().any(|ids| ids.contains(&rec.id)) || (changed && !hears_all)
+            } else {
+                // Told back to its owner, so that the owner goes on telling its end until it is
+                // known here.
+                let ended = owner.and_then(|owner| going.get(owner));
+                !theirs || ended.is_none_or(|ids| ids.contains(&rec.id))
+            };
+            if !needed || (theirs && !changed) {
+                continue;
+            }
+            let sources = self.store.task_sources(std::slice::from_ref(&watch.task))?;
+            watch.source = sources.get(&watch.task.id).cloned();
+            watches.push(watch);
+        }
+        Ok(watches)
+    }
+
     pub(crate) fn take_in_watches(&self, daemon: &Daemon, ready: bool) -> crate::Result<()> {
         self.watch_ready.store(ready, Ordering::SeqCst);
         let now = self.clock.now_ms();

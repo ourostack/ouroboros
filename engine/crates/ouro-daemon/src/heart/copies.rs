@@ -1486,7 +1486,7 @@ impl Copies {
             &tasks,
             store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
         );
-        let command_watches = watches::notes(store).map_err(err)?;
+        let command_watches = self.watches_to_tell().map_err(err)?;
         // A watch or a handed-off job is told of only by its own machine.
         let owned = crate::heart::hand_off::owned(store, &tasks).map_err(err)?;
         tasks.retain(|t| {
