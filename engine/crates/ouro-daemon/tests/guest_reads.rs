@@ -1890,15 +1890,34 @@ fn in_the_group(
 
 #[test]
 fn an_approval_in_a_restricted_group_keeps_its_call_but_not_earlier_family_steps() {
-    check_group_approval(false);
+    check_group_approval(false, Since::Nothing);
 }
 
 #[test]
 fn a_family_groups_approval_keeps_its_original_audience_after_a_restart() {
-    check_group_approval(true);
+    check_group_approval(true, Since::Nothing);
 }
 
-fn check_group_approval(family_only: bool) {
+#[test]
+fn a_groups_approval_answered_after_another_message_keeps_its_original_audience() {
+    check_group_approval(false, Since::Message);
+    check_group_approval(true, Since::Message);
+}
+
+#[test]
+fn a_family_groups_approval_answered_after_a_guest_joined_is_kept_from_the_guest() {
+    check_group_approval(true, Since::GuestJoined);
+}
+
+/// What came between a request for approval and its answer.
+#[derive(Clone, Copy, PartialEq)]
+enum Since {
+    Nothing,
+    Message,
+    GuestJoined,
+}
+
+fn check_group_approval(family_only: bool, since: Since) {
     use ouro_sense_host::identity::{GroupChat, Participant};
     use ouro_sense_host::runner::ReplyTo;
     let w = world();
@@ -1934,6 +1953,30 @@ fn check_group_approval(family_only: bool) {
         approved: true,
         actor_trust: Trust::Family,
     };
+    match since {
+        Since::Nothing => {}
+        Since::Message => {
+            in_the_group(&w, Trust::Family, "Is it raining?", None, "It is dry.");
+        }
+        Since::GuestJoined => {
+            let robin = json!({"id":"robin","name":"Robin","trustLevel":"friend"});
+            write(&w.root, "friends/robin.json", &robin.to_string());
+            let mut later = turn.clone();
+            later.message = "Is it raining?".into();
+            later
+                .group
+                .as_mut()
+                .unwrap()
+                .participants
+                .push(Participant {
+                    saved: None,
+                    handle: "robin".into(),
+                    friend: Some(("Robin".into(), "robin".into())),
+                });
+            w.clock.advance(10);
+            w.daemon.run_turn(&later, &SyntheticModel).unwrap();
+        }
+    }
     let model = ScriptedModel::new(Box::new(|_, _| {
         Ok(vec![
             ModelEvent::Block(ContentBlock::text("Done.")),
@@ -1958,7 +2001,10 @@ fn check_group_approval(family_only: bool) {
     let sent = serde_json::to_string(messages).unwrap();
     assert!(messages.iter().all(|m| m.group_all_family.is_none()));
     assert!(sent.contains("It is in."), "{sent}");
-    assert_eq!(sent.contains(PRIVATE), family_only, "{sent}");
+    let private = family_only && since != Since::GuestJoined;
+    assert_eq!(sent.contains(PRIVATE), private, "{sent}");
+    let later = since != Since::Nothing;
+    assert_eq!(sent.contains("Is it raining?"), later, "{sent}");
     for field in [
         "reply_to:",
         "message_id: thread-17",
