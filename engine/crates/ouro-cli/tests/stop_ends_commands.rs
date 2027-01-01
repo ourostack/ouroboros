@@ -1142,6 +1142,12 @@ fn a_command_goes_on_while_its_daemon_is_replaced() {
         wait_for("the next daemon takes up the turn", || {
             (turn().attempts == 2).then_some(())
         });
+        wait_for("the turn waits for its command", || {
+            let payload = store.find_payload(sql, &["k"]).unwrap().unwrap();
+            (payload["stepped"] == 2).then_some(())
+        });
+        let held = Duration::from_millis(300);
+        std::thread::sleep(held);
         std::fs::write(root.join("go"), "").unwrap();
         wait_for("the next daemon ends the turn", || {
             (turn().status == ouro_arc::TurnStatus::Completed).then_some(())
@@ -1152,6 +1158,14 @@ fn a_command_goes_on_while_its_daemon_is_replaced() {
         assert!(told.contains("made it\\\\n"), "{stop}: {told}");
         assert!(told.contains("cut nothing off"), "{stop}: {told}");
         assert!(!told.contains("You were cut off"), "{stop}: {told}");
+        // The row says what the turn waited for, not that its history was slow to read.
+        let row = wait_for("the turn's preparation is kept", || {
+            let sql = "SELECT preparation FROM daemon_events WHERE kind = 'turn_preparation' \
+                ORDER BY seq DESC LIMIT 1";
+            store.find_payload(sql, &[]).unwrap()
+        });
+        let waited = row["phases_ms"]["command"].as_u64().unwrap_or_default();
+        assert!(u128::from(waited) >= held.as_millis(), "{stop}: {row}");
     }
 }
 

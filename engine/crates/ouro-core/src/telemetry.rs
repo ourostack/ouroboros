@@ -44,8 +44,8 @@ pub enum PreparationPhase {
     /// What the sense host does first: waiting for a model, checking the sender and reading
     /// attachments. On Windows it also waits for a foreground command to leave the session.
     Host,
-    /// Telling the `friends` server what the turn opens with, and waiting for the MCP servers to
-    /// start when they aren't running.
+    /// Telling the `friends` server what the turn opens with and what an earlier attempt wrote, and
+    /// waiting for the MCP servers to start when they aren't running.
     Friends,
     Refresh,
     Ready,
@@ -57,6 +57,9 @@ pub enum PreparationPhase {
     History,
     /// Waiting for word of what became of a text an earlier attempt sent.
     EarlierSend,
+    /// Waiting for a command of the turn that went on while the daemon was replaced, and ending
+    /// those of turns that are over.
+    Command,
     /// What was left to wait for the other copies' notes, which are read beside the steps before
     /// it ([`NotesRead`]), and what they say of this chat.
     Notes,
@@ -79,7 +82,7 @@ pub enum PreparationPhase {
 }
 
 impl PreparationPhase {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Host,
         Self::Friends,
         Self::Refresh,
@@ -90,6 +93,7 @@ impl PreparationPhase {
         Self::SessionAdmission,
         Self::History,
         Self::EarlierSend,
+        Self::Command,
         Self::Notes,
         Self::UnconfirmedSends,
         Self::Evidence,
@@ -117,6 +121,7 @@ impl PreparationPhase {
             Self::SessionAdmission => "session_admission",
             Self::History => "history",
             Self::EarlierSend => "earlier_send",
+            Self::Command => "command",
             Self::Notes => "notes",
             Self::UnconfirmedSends => "unconfirmed_sends",
             Self::Evidence => "evidence",

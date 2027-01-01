@@ -8803,6 +8803,7 @@ impl Daemon {
                 preparation.next(Phase::History);
             }
         }
+        preparation.next(Phase::Command);
         // A turn can end before it gets here, and what it left shouldn't run beside this one.
         self.end_unwanted_commands(&shared.arc);
         let (mut mailbox, mut listed) = (mailbox, None);
@@ -8817,6 +8818,7 @@ impl Daemon {
             mailbox = TurnMailbox::Caller(cancel.clone());
             listed = Some((cancel, listing));
         }
+        preparation.next(Phase::History);
         let _apart = self.commands_apart.of_turn(&req.session, key);
         // The results a restart just added are in no saved history yet.
         let mut unsaved = None;
@@ -8887,6 +8889,7 @@ impl Daemon {
             && let Some(told) =
                 self.tell_wrote(req, key, &sent_in(&history[*start..]), &wrote, true)
         {
+            preparation.next(Phase::Friends);
             let _ = told.recv();
             notes = self.read_notes(req);
         }
