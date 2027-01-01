@@ -3,7 +3,7 @@
 use crate::common::*;
 use crate::patience::until;
 use ouro_sense_sdk::telemetry::NullSink;
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, Limits, RpcError, code};
 use sense_teams::jwt::{JwtValidator, StaticKeySet};
 use sense_teams::{
@@ -186,7 +186,7 @@ fn post_to(url: &str, act: &Value) -> u16 {
     }
 }
 
-fn next_inbound(host: &MockHost, timeout: Duration) -> Option<InboundParams> {
+fn inbound_within(host: &MockHost, timeout: Duration) -> Option<InboundParams> {
     match host.recv_method("sense.inbound", timeout)? {
         ouro_sense_sdk::Frame::Request { params, .. } => {
             Some(serde_json::from_value(params).unwrap())
@@ -230,9 +230,10 @@ fn survives_a_kill(act: impl Fn(&Fake) -> Value, text: &str) {
             Arc::new(NullSink),
         )
         .unwrap();
-        assert!(sense.client().wait_connected(T));
+        assert!(sense.client().wait_connected(PATIENCE));
         if let Some(text) = expected {
-            let inbound = next_inbound(&host, T).expect("a message Teams got a 200 for is gone");
+            let inbound =
+                inbound_within(&host, PATIENCE).expect("a message Teams got a 200 for is gone");
             assert_eq!(said(&inbound), text);
             assert_eq!(inbound.attachments.is_empty(), act["attachments"].is_null());
             for file in &inbound.attachments {
@@ -240,7 +241,7 @@ fn survives_a_kill(act: impl Fn(&Fake) -> Value, text: &str) {
                 assert_eq!(read.unwrap(), b"synthetic plan");
             }
         }
-        assert_eq!(next_inbound(&host, QUIET), None, "handed over twice");
+        assert_eq!(inbound_within(&host, QUIET), None, "handed over twice");
         assert!(kept(&dir.path().join("staging")).is_empty());
         sense.stop();
     }

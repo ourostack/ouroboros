@@ -86,7 +86,7 @@ impl World {
             Arc::clone(&mail) as Arc<dyn SenseHandler>,
             Arc::new(NullSink),
         );
-        assert!(plugin.wait_connected(Duration::from_secs(20)));
+        assert!(plugin.wait_connected(crate::patience::PATIENCE));
         World {
             _dir: dir,
             root,

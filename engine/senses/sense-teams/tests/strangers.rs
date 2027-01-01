@@ -121,7 +121,7 @@ fn send_through(
         Arc::new(ouro_sense_sdk::NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(T));
+    assert!(sense.client().wait_connected(crate::patience::PATIENCE));
 
     let mut act = message(&fake.url, "m1", "hello there");
     act["conversation"]["conversationType"] = json!(kind);

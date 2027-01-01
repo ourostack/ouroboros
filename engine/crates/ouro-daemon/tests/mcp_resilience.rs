@@ -892,10 +892,16 @@ fn a_server_that_crashes_on_every_start_stops_at_the_restart_cap() {
     );
     // It says when Ouro tries again and where what the server printed is, without quoting it.
     let stderr_file = dir.path().join("state").join("mcp").join("crashy.stderr");
+    // The 60 s wait counts down from the last failed start, so a busy machine reads less of it.
+    let (_, rest) = line
+        .split_once(". Ouro restarted it 3 times and every start failed. The first turn after ")
+        .unwrap_or_else(|| panic!("{line}"));
+    let (left, rest) = rest
+        .split_once("s tries it again, ")
+        .unwrap_or_else(|| panic!("{line}"));
+    assert!((1..=60).contains(&left.parse::<u64>().unwrap()), "{line}");
     assert!(
-        line.contains(
-            ". Ouro restarted it 3 times and every start failed. The first turn after 60s tries it again, waiting longer after each failure, up to 1800s"
-        ),
+        rest.starts_with("waiting longer after each failure, up to 1800s"),
         "{line}"
     );
     assert!(
@@ -906,7 +912,8 @@ fn a_server_that_crashes_on_every_start_stops_at_the_restart_cap() {
         "{line}"
     );
     assert!(!line.contains("cannot open its database"), "{line}");
-    assert_eq!(crashy["retry_after_secs"], 60, "{crashy}");
+    let left = crashy["retry_after_secs"].as_u64().unwrap();
+    assert!((1..=60).contains(&left), "{crashy}");
     assert_eq!(
         crashy["stderr_file"],
         json!(stderr_file.display().to_string())

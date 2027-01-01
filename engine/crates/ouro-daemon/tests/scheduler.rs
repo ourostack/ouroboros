@@ -364,7 +364,7 @@ fn one_shot_reminder_fires_once_disables_and_delivers_proactively_via_send_messa
         Arc::clone(&handler) as Arc<dyn SenseHandler>,
         Arc::new(NullSink),
     );
-    assert!(sense_client.wait_connected(Duration::from_secs(3)));
+    assert!(sense_client.wait_connected(crate::patience::PATIENCE));
     daemon.attach_sense_host(sense_host.clone());
 
     // Schedule the one-shot reminder via the `schedule_task` tool as Family.
@@ -2714,7 +2714,7 @@ fn sams_chat(daemon: &Arc<Daemon>, clock: Arc<ManualClock>) -> SamsChat {
         Arc::new(Deaf),
         Arc::new(NullSink),
     );
-    assert!(sense.wait_connected(Duration::from_secs(30)));
+    assert!(sense.wait_connected(crate::patience::PATIENCE));
     SamsChat {
         host,
         sense,

@@ -306,7 +306,7 @@ impl TeamsSense {
             Arc::clone(&handler) as Arc<dyn SenseHandler>,
             Arc::new(NullSink),
         );
-        assert!(client.wait_connected(Duration::from_secs(3)));
+        assert!(client.wait_connected(crate::patience::PATIENCE));
         daemon.attach_sense_host(host.clone());
         Self {
             host,

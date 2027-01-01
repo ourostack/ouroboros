@@ -2,7 +2,7 @@
 //! and reply threads survive a restart.
 
 use ouro_sense_sdk::telemetry::Level;
-use ouro_sense_sdk::testing::{MockConnector, MockHost};
+use ouro_sense_sdk::testing::{MockConnector, MockHost, PATIENCE};
 use ouro_sense_sdk::{
     ActionName, ActionRequest, ActionResult, ActionStatus, Frame, Limits, MemorySink, OutboundKind,
     OutboundParams, RpcError, code, method, now_ms,
@@ -255,7 +255,7 @@ impl Rig {
             telemetry.clone(),
         )
         .unwrap();
-        assert!(sense.client().wait_connected(Duration::from_secs(3)));
+        assert!(sense.client().wait_connected(PATIENCE));
         Rig {
             host,
             sense,
@@ -278,10 +278,7 @@ impl Rig {
         if let Some(turn) = self.turns.lock().unwrap().pop_front() {
             return turn;
         }
-        let Some(Frame::Request { params, .. }) = self
-            .host
-            .recv_method(method::INBOUND, Duration::from_secs(3))
-        else {
+        let Some(Frame::Request { params, .. }) = self.host.next_method(method::INBOUND) else {
             panic!("the host got no inbound turn");
         };
         params
@@ -294,7 +291,8 @@ impl Rig {
             request_id: id.into(),
             action,
             args,
-            deadline: now_ms() + 60_000,
+            // Much later than the wait for the result, which an expired request would also end.
+            deadline: now_ms() + 600_000,
         };
         self.send(&request)
     }
@@ -302,7 +300,7 @@ impl Rig {
     fn send(&self, request: &ActionRequest) -> ActionResult {
         assert!(self.host.push(method::ACTION_REQUEST, request, None));
         loop {
-            match self.host.recv(Duration::from_secs(3)) {
+            match self.host.next() {
                 Some(
                     Frame::Request { method, params, .. } | Frame::Notification { method, params },
                 ) => {
@@ -334,17 +332,8 @@ impl Rig {
             attachments: vec![],
         };
         assert!(self.host.push(method::OUTBOUND, &params, Some(id)));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let left = deadline
-                .checked_duration_since(Instant::now())
-                .expect("no response to the outbound");
-            match self.host.recv(left) {
-                Some(Frame::Response { id: got, outcome }) if got == id => return outcome,
-                Some(_) => {}
-                None => panic!("no response to the outbound"),
-            }
-        }
+        let response = self.host.next_response(id);
+        response.expect("no response to the outbound")
     }
 
     fn events(&self, name: &str) -> Vec<ouro_sense_sdk::telemetry::TelemetryEvent> {

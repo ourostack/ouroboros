@@ -1,4 +1,4 @@
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{
     Frame, Limits, NullSink, RpcError, SenseHandler, code, current_did, method, now_ms, past_dids,
 };
@@ -275,7 +275,7 @@ fn the_first_message_from_a_changed_key_arrives_as_the_known_peer() {
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(5)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let sealed = seal_envelope(
         &json!({"fromAgentId": new.did, "text": "same me", "issuedAtMs": now_ms(),
             "keyHandoffs": [KeyHandoff::sign(&old, &new, &at(0))]}),
@@ -295,9 +295,7 @@ fn the_first_message_from_a_changed_key_arrives_as_the_known_peer() {
             .status(),
         200
     );
-    let Some(Frame::Request { params, .. }) =
-        host.recv_method(method::INBOUND, Duration::from_secs(5))
-    else {
+    let Some(Frame::Request { params, .. }) = host.next_method(method::INBOUND) else {
         panic!("the message should reach the host");
     };
     assert_eq!(params["sender_external_id"], new.did);
@@ -343,7 +341,7 @@ fn start(cfg: A2AConfig, id: &A2AIdentity, seen: &Arc<MemorySeenLedger>) -> (Moc
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(5)));
+    assert!(sense.client().wait_connected(PATIENCE));
     (host, sense)
 }
 
@@ -382,13 +380,13 @@ fn send(from: &A2ASense, did: &str, key: &str) -> Result<(), RpcError> {
 
 /// The senders of the messages that reached the daemon, `count` of them and no more.
 fn arrived(host: &MockHost, count: usize) -> Vec<String> {
-    let next = |wait| host.recv_method(method::INBOUND, wait);
-    let senders = (0..count).map(|_| match next(Duration::from_secs(5)) {
+    let senders = (0..count).map(|_| match host.next_method(method::INBOUND) {
         Some(Frame::Request { params, .. }) => params["sender_external_id"].to_string(),
         other => panic!("the message should reach the host, not {other:?}"),
     });
     let senders = senders.collect();
-    assert!(next(Duration::from_millis(300)).is_none(), "one too many");
+    let more = host.recv_method(method::INBOUND, Duration::from_millis(300));
+    assert!(more.is_none(), "one too many");
     senders
 }
 
@@ -729,9 +727,7 @@ fn a_stolen_old_key_moves_nothing_after_the_real_change_was_followed() {
     let to_me = knowing(&Bundle::new(&me.did, "family"), &me.did, &url_of(&mine));
     let (_thiefs_host, stolen) = start(to_me, &old, &Arc::default());
     send(&stolen, &me.did, "k1").unwrap();
-    let Some(Frame::Request { params, .. }) =
-        host.recv_method(method::INBOUND, Duration::from_secs(5))
-    else {
+    let Some(Frame::Request { params, .. }) = host.next_method(method::INBOUND) else {
         panic!("the daemon judges it");
     };
     assert_eq!(params["sender_external_id"], old.did);

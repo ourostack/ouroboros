@@ -1,6 +1,6 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{Frame, Limits, MemorySink, NullSink, method};
 use rsa::pkcs8::DecodePublicKey;
 use sense_mail::adapters::{
@@ -405,13 +405,13 @@ fn mail_sense_work_substrate_encrypted_roundtrip_to_mock_host() {
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     assert_eq!(sense.poll_now().unwrap(), 1);
     // The mail worker's read door (ouro-work-substrate apps/mail-worker/src/control.ts).
     assert_eq!(path_rx.recv().unwrap(), "/v1/mail/assistant/messages");
 
     let frame = host
-        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .next_method(method::INBOUND)
         .expect("decrypted Imbox mail should reach host");
     let Frame::Request { params, .. } = frame else {
         panic!("expected request");
@@ -561,7 +561,7 @@ fn mail_sense_rejects_embedded_smtp_config_and_enforces_outbound_autonomy_gate()
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
 
     let blocked = OutboundParams {
         meta: host.meta(),
@@ -578,7 +578,7 @@ fn mail_sense_rejects_embedded_smtp_config_and_enforces_outbound_autonomy_gate()
     };
     assert!(host.push(method::OUTBOUND, &blocked, Some(90)));
     assert!(matches!(
-        host.recv(Duration::from_secs(2)),
+        host.next(),
         Some(Frame::Response {
             id: 90,
             outcome: Err(_)
@@ -600,7 +600,7 @@ fn mail_sense_rejects_embedded_smtp_config_and_enforces_outbound_autonomy_gate()
     };
     assert!(host.push(method::OUTBOUND, &allowed, Some(91)));
     assert!(matches!(
-        host.recv(Duration::from_secs(2)),
+        host.next(),
         Some(Frame::Response {
             id: 91,
             outcome: Ok(_)
@@ -997,7 +997,7 @@ fn mail_sense_outbound_end_to_end_matches_mail_worker_contract() {
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
 
     let outbound = OutboundParams {
         meta: host.meta(),
@@ -1013,7 +1013,7 @@ fn mail_sense_outbound_end_to_end_matches_mail_worker_contract() {
         attachments: vec![],
     };
     assert!(host.push(method::OUTBOUND, &outbound, Some(77)));
-    match host.recv(Duration::from_secs(3)) {
+    match host.next() {
         Some(Frame::Response {
             id: 77,
             outcome: Ok(val),
