@@ -271,6 +271,8 @@ struct Repo<'a> {
     index: Option<PathBuf>,
     /// The scripts that the last commit here left for later, or the last pass before one.
     unfinished: &'a RefCell<Unfinished>,
+    /// Whether each deleted file looked at starts as a script, by the id of what it held.
+    scripts: RefCell<BTreeMap<String, bool>>,
 }
 
 impl Repo<'_> {
@@ -293,6 +295,10 @@ impl Repo<'_> {
         limit: Duration,
         stop: &AtomicBool,
     ) -> Result<Vec<u8>, String> {
+        bytes_until(self.command(env, args)?, stdin, limit, stop)
+    }
+
+    fn command(&self, env: &[(&str, &str)], args: &[&str]) -> Result<Command, String> {
         if self.stopped.load(Ordering::SeqCst) {
             return Err("the daemon stopped before this was done".into());
         }
@@ -317,7 +323,7 @@ impl Repo<'_> {
             c.env("GIT_INDEX_FILE", index);
         }
         c.envs(env.iter().copied());
-        bytes_until(c, stdin, limit, stop)
+        Ok(c)
     }
 
     /// Runs `step`, which changes the index, again until no other git command holds it. That
@@ -708,7 +714,7 @@ impl Repo<'_> {
         let changed = self.list(&["ls-files", "-z", "-m", "-o", "--exclude-standard"])?;
         let mut maybe = self.list(&["diff", "--cached", "--name-only", "-z", "--no-renames"])?;
         maybe.extend(changed.iter().cloned());
-        let waiting = self.find_unfinished(&maybe);
+        let waiting = self.find_unfinished(&maybe)?;
         // Only added to until the commit is made: one tried again, now or in a later pass, still
         // has to know when a deletion was first seen.
         self.unfinished.borrow_mut().extend(waiting.clone());
@@ -799,7 +805,7 @@ impl Repo<'_> {
         )?;
         // Asked again: one could have been saved since.
         maybe.extend(staged.iter().map(|(_, _, path)| path.to_string()));
-        let unfinished = self.find_unfinished(&maybe);
+        let unfinished = self.find_unfinished(&maybe)?;
         let mut unstage = vec!["--literal-pathspecs", "reset", "--quiet", &base, "--"];
         let paths = unstage.len();
         for ((mode, _, path), size) in staged.iter().zip(sizes.lines()) {
@@ -1960,6 +1966,7 @@ fn cycle(
         email: None,
         index: None,
         unfinished,
+        scripts: RefCell::default(),
     };
     let theirs = repo.tracking_ref();
     repo.email = Some(address(|args| repo.git(args), &to.agent, &theirs));
