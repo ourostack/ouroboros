@@ -4,7 +4,7 @@
 use crate::delivery::{endpoint, message};
 use crate::handoff::Bundle;
 pub(crate) use crate::patience::until;
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{
     AttachmentRef, Frame, HealthStatus, Limits, NullSink, SenseHandler, code, method, now_ms,
 };
@@ -205,7 +205,7 @@ fn agent_with(
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     Agent { host, sense }
 }
 
@@ -218,10 +218,7 @@ impl Agent {
     }
 
     fn heard(&self) -> Value {
-        match self
-            .host
-            .recv_method(method::INBOUND, Duration::from_secs(5))
-        {
+        match self.host.next_method(method::INBOUND) {
             Some(Frame::Request { params, .. }) => params,
             other => panic!("expected an inbound message, got {other:?}"),
         }

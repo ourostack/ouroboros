@@ -1,5 +1,5 @@
 use crate::support::RecordingCallControl;
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, Decision, Frame, Limits, NullSink, OutboundKind,
     OutboundParams, method, now_ms,
@@ -96,7 +96,7 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
 
     // 1. Authenticated /audio/ route serves valid audio, rejects unauth and .json files.
@@ -183,10 +183,7 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         ),
         MediaFrameOutcome::Admitted { .. }
     ));
-    assert!(
-        host.recv_method(method::INBOUND, Duration::from_secs(2))
-            .is_some()
-    );
+    assert!(host.next_method(method::INBOUND).is_some());
     let mut replay_call = None;
     assert_eq!(
         handle_media_stream_frame(
@@ -217,7 +214,7 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
     };
     assert!(host.push(method::OUTBOUND, &out, Some(70)));
     assert!(matches!(
-        host.recv(Duration::from_secs(2)),
+        host.next(),
         Some(Frame::Response {
             id: 70,
             outcome: Ok(_)
@@ -236,7 +233,7 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
     };
     assert_eq!(cancel["type"], "response.cancel");
     let barge_frame = host
-        .recv_method(method::BARGE_IN, Duration::from_secs(2))
+        .next_method(method::BARGE_IN)
         .expect("host should receive sense.barge_in");
     assert!(matches!(barge_frame, Frame::Notification { .. }));
 
@@ -249,9 +246,7 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         deadline: now_ms() + 60_000,
     };
     assert!(host.push(method::ACTION_REQUEST, &dtmf_req, None));
-    let dtmf_res = host
-        .recv_method(method::ACTION_RESULT, Duration::from_secs(2))
-        .unwrap();
+    let dtmf_res = host.next_method(method::ACTION_RESULT).unwrap();
     let Frame::Notification { params, .. } = dtmf_res else {
         panic!("expected action result");
     };
@@ -275,9 +270,7 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         expires_at: now_ms() + 60_000,
     };
     assert!(host.push(method::ACTION_AUTHORIZE, &auth, None));
-    let pass_res = host
-        .recv_method(method::ACTION_RESULT, Duration::from_secs(2))
-        .unwrap();
+    let pass_res = host.next_method(method::ACTION_RESULT).unwrap();
     let Frame::Notification { params, .. } = pass_res else {
         panic!("expected pass result");
     };
@@ -327,9 +320,7 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         None,
     ));
     sense.handler().on_assistant_speech_done("CA777", "nothing");
-    let end_res = host
-        .recv_method(method::ACTION_RESULT, Duration::from_secs(2))
-        .unwrap();
+    let end_res = host.next_method(method::ACTION_RESULT).unwrap();
     let Frame::Notification { params, .. } = end_res else {
         panic!("expected end result");
     };
@@ -348,7 +339,8 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         request_id: "act-pass-bad".into(),
         action: ActionName::VoicePass,
         args: json!({"call_id": "CA777", "target": "+15550155"}),
-        deadline: now_ms() + 60_000,
+        // Much later than the wait for the refusal, which an expired request would also end.
+        deadline: now_ms() + 600_000,
     };
     assert!(host.push(method::ACTION_REQUEST, &tampered_req, None));
     assert!(host.push(
@@ -358,13 +350,11 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
             request_id: "act-pass-bad".into(),
             decision: Decision::Granted,
             approval_digest: Some("tampered-wrong-digest".into()),
-            expires_at: now_ms() + 60_000,
+            expires_at: now_ms() + 600_000,
         },
         None,
     ));
-    let denied = host
-        .recv_method(method::ACTION_RESULT, Duration::from_secs(2))
-        .unwrap();
+    let denied = host.next_method(method::ACTION_RESULT).unwrap();
     let Frame::Notification { params, .. } = denied else {
         panic!("expected refusal result");
     };

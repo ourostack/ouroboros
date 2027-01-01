@@ -2,7 +2,7 @@
 //! this machine only, reports the link to the daemon, sends and mailbox reads failing in a
 //! row and when mail last arrived, and never a token, an address or an error's text.
 
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{
     Frame, Limits, NullSink, OutboundKind, OutboundParams, RpcError, code, method, now_ms,
 };
@@ -170,7 +170,7 @@ fn start(connects: bool) -> Rig {
     )
     .unwrap();
     if connects {
-        assert!(sense.client().wait_connected(Duration::from_secs(3)));
+        assert!(sense.client().wait_connected(PATIENCE));
     }
     let server = sense.serve_health("127.0.0.1:0").unwrap();
     Rig {
@@ -215,17 +215,8 @@ impl Rig {
             attachments: vec![],
         };
         assert!(self.host.push(method::OUTBOUND, &out, Some(id)));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let left = deadline
-                .checked_duration_since(Instant::now())
-                .expect("no response to the outbound");
-            match self.host.recv(left) {
-                Some(Frame::Response { id: got, outcome }) if got == id => return outcome.is_ok(),
-                Some(_) => {}
-                None => panic!("no response to the outbound"),
-            }
-        }
+        let response = self.host.next_response(id);
+        response.expect("no response to the outbound").is_ok()
     }
 
     fn stop(self) {
@@ -464,11 +455,7 @@ fn a_local_health_check_reports_the_link_reads_and_arrivals_and_no_secrets() {
     let before = now_ms();
     rig.mail.inbox.lock().unwrap().push(mail_from_friend("m1"));
     assert_eq!(rig.sense.poll_now().unwrap(), 1);
-    assert!(
-        rig.host
-            .recv_method(method::INBOUND, Duration::from_secs(3))
-            .is_some()
-    );
+    assert!(rig.host.next_method(method::INBOUND).is_some());
     let answer = rig.health();
     let report = answer.json();
     assert!(report["last_poll_ms"].as_u64().unwrap() >= before);

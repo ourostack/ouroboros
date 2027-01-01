@@ -1,4 +1,4 @@
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{
     Frame, Limits, NullSink, OutboundKind, OutboundParams, ReactionParams, code, method,
 };
@@ -200,10 +200,10 @@ struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
-    fn missing(self, wait: Duration) -> String {
+    fn missing(self) -> String {
         let (dispatch, posts) = send_progress(&self.events, self.before, || dispatched(self.sense));
         format!(
-            "no response read for request {} after {:?} (timeout {wait:?} or channel closed); \
+            "no response read for request {} after {:?} (timeout {PATIENCE:?} or channel closed); \
              host connected at submission, push OK, connected now={}; SDK dispatch: {dispatch}; stand-in POSTs: {posts}",
             self.id,
             self.started.elapsed(),
@@ -211,10 +211,10 @@ impl Attempt<'_> {
         )
     }
 
-    fn next(self, wait: Duration) -> Frame {
+    fn next(self) -> Frame {
         self.host
-            .recv(wait)
-            .unwrap_or_else(|| panic!("{}", self.missing(wait)))
+            .next()
+            .unwrap_or_else(|| panic!("{}", self.missing()))
     }
 }
 
@@ -472,14 +472,13 @@ fn malformed_target_envelopes_do_not_break_the_next_call_on_the_same_sense() {
     );
     let sense =
         IMessageSense::start(cfg, "bad-page", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    let wait = Duration::from_secs(3);
-    assert!(sense.client().wait_connected(wait));
+    assert!(sense.client().wait_connected(PATIENCE));
     for id in 1..=5 {
         let mut p = garden_reply(&format!("page-{id}"), None);
         p.meta = host.meta();
         assert!(host.push(method::OUTBOUND, &p, Some(id)));
         let result = host
-            .recv_response(id, wait)
+            .next_response(id)
             .expect("the same connection must answer");
         if id < 5 {
             let error = result.unwrap_err();
@@ -814,8 +813,7 @@ fn reply_targets_are_checked_before_the_first_file_text_or_tapback() {
     );
     let sense =
         IMessageSense::start(cfg, "reply-test", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    let wait = Duration::from_secs(3);
-    assert!(sense.client().wait_connected(wait));
+    assert!(sense.client().wait_connected(PATIENCE));
     let send = |id, chat: &str, target: &str, with_file| {
         let mut out = stream_frame(OutboundKind::Message, &format!("send-{id}"), "See the note");
         out.meta = host.meta();
@@ -832,7 +830,7 @@ fn reply_targets_are_checked_before_the_first_file_text_or_tapback() {
             });
         }
         assert!(host.push(method::OUTBOUND, &out, Some(id)));
-        host.recv_response(id, wait).expect("send response")
+        host.next_response(id).expect("send response")
     };
     let react = |id, target: &str| {
         let p = ReactionParams {
@@ -844,7 +842,7 @@ fn reply_targets_are_checked_before_the_first_file_text_or_tapback() {
             name: "heart".into(),
         };
         assert!(host.push(method::REACTION, &p, Some(id)));
-        host.recv_response(id, wait).expect("reaction response")
+        host.next_response(id).expect("reaction response")
     };
     let sent = || {
         calls
@@ -997,7 +995,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
     cfg.allow_loopback_http = true;
     let sense =
         IMessageSense::start(cfg, "tok-bb", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
 
     // Unauthenticated webhook rejected with 401.
@@ -1025,7 +1023,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
     assert_eq!(ok.status(), 200);
 
     let frame = host
-        .recv_method(method::INBOUND, Duration::from_secs(10))
+        .next_method(method::INBOUND)
         .expect("inbound frame should reach host");
     let Frame::Request { params, .. } = frame else {
         panic!("expected request frame");
@@ -1062,7 +1060,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
     let outbound = |id, out: &OutboundParams| {
         posts
             .push(&host, &sense, id, method::OUTBOUND, out, None)
-            .next(Duration::from_secs(10))
+            .next()
     };
     let resp = outbound(50, &out);
     assert!(matches!(
@@ -1083,7 +1081,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
     };
     let rresp = posts
         .push(&host, &sense, 51, method::REACTION, &react, None)
-        .next(Duration::from_secs(10));
+        .next();
     assert!(matches!(
         rresp,
         Frame::Response {
@@ -1268,7 +1266,7 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
 
     let sense =
         IMessageSense::start(cfg, "tok-bb-pro", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
 
     // Proactive outbound send (no prior inbound webhook) to an existing chatGuid works cleanly.
     let chat_guid = "iMessage;-;+15550100001";
@@ -1287,11 +1285,7 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
     };
     let submitted = ouro_sense_sdk::now_ms();
     let attempt = posts.push(&host, &sense, 77, method::OUTBOUND, &out, None);
-    // Tooling drain, 2026-12-27 (#3977): opening a log alone peaked at 4.231 s in
-    // Windows job 161078020419, round 6. Use the round trip's 10 s guard above,
-    // matching SendTo's one-text budget. This test checks the receipt, not disk speed.
-    let wait = Duration::from_secs(10);
-    let resp = host.recv(wait);
+    let resp = host.next();
     let elapsed = ouro_sense_sdk::now_ms().saturating_sub(submitted);
     let observation = observed.try_recv();
     let receipt = match resp {
@@ -1301,7 +1295,7 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
         }) => v,
         other => {
             let failure = match other {
-                None => attempt.missing(wait),
+                None => attempt.missing(),
                 Some(Frame::Request { id, .. }) => format!("got request {id}"),
                 Some(Frame::Notification { .. }) => "got a notification".into(),
                 Some(Frame::Response { id, outcome }) => match outcome {
@@ -1468,9 +1462,7 @@ fn send_outbound(
     };
     let attempt = posts.push(host, sense, id, method::OUTBOUND, &out, Some(key));
     // Other frames the sense sends meanwhile, such as a `sense.health` beat, are kept for later.
-    let wait = Duration::from_secs(3);
-    host.recv_response(id, wait)
-        .ok_or_else(|| attempt.missing(wait))
+    host.next_response(id).ok_or_else(|| attempt.missing())
 }
 
 #[test]
@@ -1523,7 +1515,7 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
 
     // 1. Starts 200 OK with ok: true and 0 consecutive failures.
@@ -1647,7 +1639,7 @@ fn send_text_timeouts_leave_delivery_unknown_without_counting_as_failures_or_lea
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
 
     let err1 = send_outbound(&host, &sense, &posts, 201, "to-1", "first timeout")
@@ -1954,7 +1946,7 @@ fn a_text_messages_fails_after_bluebubbles_accepted_it_is_not_delivered() {
     );
     let sense =
         IMessageSense::start(cfg, "tok-late", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
     let health = || get_health(listen).unwrap().1;
     assert!(
@@ -2238,7 +2230,7 @@ fn a_send_failure_outlives_a_restart_until_a_receipt_or_a_later_message_disprove
         );
         let sense =
             IMessageSense::start(cfg, token, Arc::new(connector), Arc::new(NullSink)).unwrap();
-        assert!(sense.client().wait_connected(Duration::from_secs(3)));
+        assert!(sense.client().wait_connected(PATIENCE));
         let listen = sense.local_addr().unwrap();
         (host, sense, listen)
     };
@@ -2400,7 +2392,7 @@ fn send_health_never_leaks_passwords_or_tokens_in_last_error() {
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
 
     let e1 = send_outbound(&host, &sense, &posts, 301, "red-1", "hi")
@@ -2551,7 +2543,7 @@ fn imessage_typing_keepalive_cleans_up_on_reply_stream_expiry_and_disconnect() {
     cfg.outbound.typing_refresh_ms = 500;
     let sense =
         IMessageSense::start(cfg, "tok-bb-dc", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
 
     let deletes_before = count_typing("DELETE");
     let posts_before = count_typing("POST");
@@ -2685,7 +2677,7 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
     cfg.outbound.verdict_wait = Duration::ZERO;
     let sense =
         IMessageSense::start(cfg, "tok-bb-att", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
 
     // 1. Inbound photo with Apple's `\u{fffc}` text and generic `application/octet-stream` MIME
@@ -2710,7 +2702,7 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let Frame::Request { params, .. } = host
-        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .next_method(method::INBOUND)
         .expect("inbound attachment event")
     else {
         panic!("expected request");
@@ -2762,10 +2754,8 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
         ],
     };
     let attempt = posts.push(&host, &sense, 401, method::OUTBOUND, &out, None);
-    // #3660 (2026-12-25): a 2.25 s delay in the stub upload exceeded the old 2 s wait.
-    // Use the roundtrip test's 10 s bound, still requiring the very next frame to be the receipt.
-    let wait = Duration::from_secs(10);
-    match host.recv(wait) {
+    // The very next frame has to be the receipt.
+    match host.next() {
         Some(Frame::Response {
             id: 401,
             outcome: Ok(_),
@@ -2789,7 +2779,7 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
         Some(Frame::Notification { .. }) => {
             panic!("expected attachment success 401, got a notification")
         }
-        None => panic!("attachment: {}", attempt.missing(wait)),
+        None => panic!("attachment: {}", attempt.missing()),
     }
     let recorded = seen.lock().unwrap();
     assert!(
@@ -2830,7 +2820,7 @@ fn legacy_bluebubbles_webhook_path_and_ourowebhook_query_dispatches_inbound() {
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
 
     let (status, body) = get_health(listen).unwrap();
@@ -2858,7 +2848,7 @@ fn legacy_bluebubbles_webhook_path_and_ourowebhook_query_dispatches_inbound() {
     assert_eq!(resp.status(), 200);
 
     let frame = host
-        .recv_method(method::INBOUND, Duration::from_secs(10))
+        .next_method(method::INBOUND)
         .expect("legacy webhook inbound frame should reach host");
     let Frame::Request { params, .. } = frame else {
         panic!("expected request frame");
@@ -2897,7 +2887,7 @@ fn rejected_webhooks_increment_health_counter_and_redact_secrets() {
     );
     let sense =
         IMessageSense::start(cfg, "tok-bb-rej", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
 
     // 1. 404 on unknown path with query secrets increments rejected_webhooks and leaks nothing.
@@ -3500,7 +3490,7 @@ fn voice_notes_stage_as_audio_with_one_true_extension() {
     );
     let sense =
         IMessageSense::start(cfg, "tok-bb-voice", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
     let payload = json!({
         "type": "new-message",
@@ -3523,7 +3513,7 @@ fn voice_notes_stage_as_audio_with_one_true_extension() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let Frame::Request { params, .. } = host
-        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .next_method(method::INBOUND)
         .expect("inbound voice note")
     else {
         panic!("expected request");
@@ -3712,7 +3702,7 @@ fn text_after_a_slow_or_failed_photo_reaches_the_host_while_it_downloads() {
     cfg.request_timeout = Duration::from_secs(60);
     let sense =
         IMessageSense::start(cfg, "tok-slow", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
     let post = move |guid: &str, text: &str, photo: Option<&str>| {
         let files: Vec<Value> = (photo.iter())
@@ -3729,7 +3719,7 @@ fn text_after_a_slow_or_failed_photo_reaches_the_host_while_it_downloads() {
         reply.into_string().unwrap()
     };
     let next = || {
-        let frame = host.recv_method(method::INBOUND, Duration::from_secs(10));
+        let frame = host.next_method(method::INBOUND);
         let Some(Frame::Request { params, .. }) = frame else {
             panic!("expected an inbound message");
         };
