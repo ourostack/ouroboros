@@ -95,6 +95,8 @@ struct Passage {
     text: String,
     /// The heading and first line of the log entry it is in, its date and condition among them.
     entry: Option<Arc<str>>,
+    /// The heading alone, where `entry` quotes a person.
+    date: Option<Arc<str>>,
     /// The card's file it is from. A peer's card has none here.
     file: &'static str,
     /// It is part of the card's current next step.
@@ -303,6 +305,8 @@ struct Line {
     under: Option<String>,
     /// It quotes a person.
     quotes: bool,
+    /// What `start` is without the person's words that are in it beside this line's own.
+    date: Option<String>,
     /// The file it is from, unless a peer has it.
     file: Option<String>,
     shown: bool,
@@ -884,9 +888,13 @@ impl Card {
                 Some(first) => format!("{heading}: {}", first.trim_start_matches("- ")).into(),
                 None => heading.into(),
             });
+            let quotes = entry.as_ref().filter(|e| quote(e, people, 1).is_some());
+            let date = quotes.and(heading).and_then(|h| h.split(QUOTES).next());
+            let date: Option<Arc<str>> = date.map(|date| date.trim().into());
             lines.iter().rev().map(move |line| Passage {
                 text: line.trim_start_matches("## ").to_string(),
                 entry: entry.clone(),
+                date: date.clone(),
                 file: "log.md",
                 dated: true,
                 ..Passage::default()
@@ -925,7 +933,7 @@ impl Card {
             let recent = p.dated && left > 0;
             p.said = quote(&p.text, people, if recent { 1 } else { 3 });
             if let Some(said) = p.said.as_ref().filter(|_| recent)
-                && !heard.iter().any(|h| h.contains(said))
+                && !heard.contains(said)
             {
                 p.newest = true;
                 left -= usize::from(said.split_whitespace().count() > 2);
@@ -1144,6 +1152,11 @@ impl Desk {
                 left_out |= newest.contains(&at);
             }
         }
+        if let Some(excerpt) = excerpt.as_mut().filter(|_| left_out) {
+            for line in &mut excerpt.lines {
+                line.start = line.date.take().unwrap_or(std::mem::take(&mut line.start));
+            }
+        }
         // Nobody here can open a peer's card, so each turn shows one even over the budget.
         if !changed.iter().any(|c| !c.own && c.shown)
             && let Some(peers) = changed.iter_mut().find(|c| !c.own)
@@ -1255,6 +1268,7 @@ impl Desk {
         let lines = shown.into_iter().filter(|p| !seen(p)).map(|p| {
             let (start, under) = show(p);
             Line {
+                date: p.date.as_deref().filter(|_| under.is_some()).map(&clean),
                 rank: match p {
                     p if p.newest => Rank::Newest,
                     p if p.said.is_some() && self.fits(p, topic) > 0.0 => Rank::Said,
