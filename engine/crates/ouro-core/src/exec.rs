@@ -485,8 +485,8 @@ struct TurnSignals {
     steering: Mutex<Steering>,
     /// Whether what its next model request needs has been gathered.
     ready: AtomicBool,
-    /// Whether somebody waits on the turn and it hasn't written to them yet.
-    unheard: AtomicBool,
+    /// No word due (0), the first word (1), or a word after another message was read (2).
+    unheard: AtomicU8,
     /// [`CancelToken::is_look`]
     look: bool,
     beats: AtomicU64,
@@ -852,13 +852,18 @@ impl CancelToken {
     }
 
     /// Says whether somebody waits on the turn and has had no word since they wrote.
-    pub(crate) fn set_unheard(&self, unheard: bool) {
-        self.0.root().unheard.store(unheard, Ordering::SeqCst);
+    pub(crate) fn set_unheard(&self, unheard: bool, joined: bool) {
+        let word = match (unheard, joined) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        };
+        self.0.root().unheard.store(word, Ordering::SeqCst);
     }
 
     /// Whether somebody waits on the turn and has had no word since they wrote.
     pub fn is_unheard(&self) -> bool {
-        self.0.root().unheard.load(Ordering::SeqCst)
+        self.0.root().unheard.load(Ordering::SeqCst) != 0
     }
 
     /// Marks progress: the turn beats as each step of getting ready ends, the turn loop as each
@@ -1199,6 +1204,13 @@ impl CancelToken {
     /// a person's words, or an urgent note.
     pub fn has_steering(&self) -> bool {
         self.steering().queued.iter().any(|piece| piece.urgent)
+    }
+
+    /// The person this turn answers has another message queued, or read but not yet answered.
+    /// Notes and messages that get a turn of their own do not count.
+    pub fn has_waiting_message(&self) -> bool {
+        self.0.root().unheard.load(Ordering::SeqCst) == 2
+            || self.steering().queued.iter().any(|piece| piece.sent_ms.is_some())
     }
 
     /// True while a [`Self::steer_warning`] is not yet delivered.

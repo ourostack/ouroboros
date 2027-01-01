@@ -4,6 +4,7 @@
 use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
+use crate::patience::{until, until_some};
 use ouro_core::{
     CancelToken, ContentBlock, Effect, ManualClock, ModelError, ModelExecutor, ModelRequest, Role,
     ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
@@ -27,6 +28,7 @@ struct Tide {
     /// Whether its last call was one that may only look.
     look: AtomicBool,
     ahead: AtomicBool,
+    cancelled: AtomicBool,
 }
 
 impl Tide {
@@ -66,6 +68,7 @@ impl ToolExecutor for Tide {
         let mut open = self.open.lock().unwrap();
         while !*open && began.elapsed() < Duration::from_secs(90) {
             if cancel.is_cancelled() {
+                self.cancelled.store(true, Ordering::SeqCst);
                 return ToolOutcome::error("stopped before the tide turned");
             }
             let check = Duration::from_millis(20);
@@ -96,6 +99,14 @@ struct World {
 fn world(script: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "tidal", json!({}));
+    std::fs::create_dir_all(root.join("friends")).unwrap();
+    std::fs::write(
+        root.join("friends/nora.json"),
+        json!({"id": "nora", "name": "Nora", "kind": "human", "trustLevel": "friend",
+            "externalIds": [{"provider": "teams", "externalId": "nora-ext"}]})
+        .to_string(),
+    )
+    .unwrap();
     let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
     // Told of a look that came back later, it sends all it was told.
     let model = ScriptedModel::new(move |_, request| {
@@ -129,7 +140,7 @@ fn open(
         SchedulerConfig::default(),
     );
     World {
-        teams: Some(TeamsSense::connect(&daemon, &root)),
+        teams: Some(TeamsSense::connect_with(&daemon, &root, model.clone())),
         scheduler,
         daemon,
         clock,
@@ -339,6 +350,162 @@ fn a_slow_look_after_the_agent_has_written_is_waited_for() {
     });
     assert_eq!(w.sent(), ["Looking!"]);
     assert!(w.looks().is_empty());
+}
+
+#[test]
+fn a_look_after_the_first_word_is_let_go_when_they_write_again() {
+    for (before_read, delivered) in [(false, false), (true, false), (true, true)] {
+        let ready = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new((Mutex::new(!before_read), Condvar::new()));
+        let (model_ready, model_gate) = (Arc::clone(&ready), Arc::clone(&gate));
+        let w = world(move |request| match &results(request)[..] {
+            [] => Ok(call(
+                "word",
+                "send_message",
+                json!({"sense": "teams", "conversation_id": "conv-nora", "text": "On it."}),
+            )),
+            [_] => {
+                model_ready.store(true, Ordering::SeqCst);
+                let (lock, cv) = &*model_gate;
+                let open = lock.lock().unwrap();
+                let (_open, waited) = cv
+                    .wait_timeout_while(open, crate::patience::PATIENCE, |open| !*open)
+                    .unwrap();
+                assert!(!waited.timed_out(), "the model was not released");
+                if delivered {
+                    Ok(call("list", "list_scheduled_tasks", json!({})))
+                } else {
+                    tide_on("Sunday")
+                }
+            }
+            [_, _] if delivered => {
+                let words = request.messages.iter().map(|m| m.text()).collect::<Vec<_>>();
+                assert!(words.join("\n").contains("what time is the van?"));
+                tide_on("Sunday")
+            }
+            [_, tide] | [_, _, tide] => {
+                assert!(tide.starts_with("Still looking."), "{tide}");
+                let words = request.messages.iter().map(|m| m.text()).collect::<Vec<_>>();
+                assert!(words.join("\n").contains("what time is the van?"));
+                Ok(call(
+                    "answer",
+                    "send_message",
+                    json!({"sense": "teams", "conversation_id": "conv-nora",
+                        "text": "The van is at eight."}),
+                ))
+            }
+            _ => Ok(call("done", "rest", json!({"reason": "answered"}))),
+        });
+        let teams = w.teams.as_ref().unwrap();
+        teams.nora_sends("first", "what's the tide on Sunday?");
+        until("the model ready to look", || ready.load(Ordering::SeqCst));
+        if !before_read {
+            until("the pending read", || w.tide.calls() == 1);
+        }
+        let wrote_again = Instant::now();
+        teams.nora_sends("second", "what time is the van?");
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        until("the read let go", || w.looks().len() == 1);
+        assert!(
+            wrote_again.elapsed() < Duration::from_secs(5),
+            "the pending read was not freed within five seconds: {before_read}"
+        );
+        until("the follow-up answer", || w.sent().len() == 2);
+        assert!(wrote_again.elapsed() < Duration::from_secs(15));
+        eprintln!(
+            "synthetic Nora: before_read={before_read}, already_read={delivered}, answer={:?}, sent={:?}",
+            wrote_again.elapsed(), w.sent()
+        );
+        assert_eq!(w.sent(), ["On it.", "The van is at eight."]);
+        assert_eq!(w.tide.calls(), 1);
+        assert!(!*w.tide.open.lock().unwrap(), "the read ended before the answer");
+        teams.idle();
+        w.tide.open();
+        until_some("the delayed result", || {
+            w.looks().first().filter(|l| !l["found"].is_null()).cloned()
+        });
+        w.settle();
+        let sent = w.sent();
+        assert_eq!(sent.len(), 3, "{sent:#?}");
+        assert_eq!(sent[2].matches("High at nine on Sunday.").count(), 1);
+        assert!(w.looks().is_empty());
+        w.settle();
+        assert_eq!(w.sent().len(), 3);
+        eprintln!("synthetic delayed delivery exactly once: {:?}", w.sent());
+    }
+}
+
+#[test]
+fn a_note_from_another_session_lets_no_look_go() {
+    for warning in [false, true] {
+        let w = world(|request| match results(request).len() {
+            0 => Ok(call(
+                "word",
+                "send_message",
+                json!({"sense": "teams", "conversation_id": "conv-nora", "text": "On it."}),
+            )),
+            1 => tide_on("Sunday"),
+            _ => Ok(call("done", "rest", json!({"reason": "done"}))),
+        });
+        let cancel = CancelToken::new();
+        std::thread::scope(|s| {
+            let turn = s.spawn(|| {
+                w.daemon.run_turn_unjournaled_arc(
+                    &World::asks(Trust::Friend, "what's the tide on Sunday?"),
+                    w.model.clone(),
+                    cancel.clone(),
+                )
+            });
+            until("the pending read", || w.tide.calls() == 1);
+            if warning {
+                cancel.steer_warning("another session already acted", "warning");
+            } else {
+                cancel.steer_note("another session's urgent note", Some("note"), true);
+                cancel.steer_news("another session's news", vec![]);
+                cancel.steer_overheard("someone in a different thread");
+            }
+            std::thread::sleep(Duration::from_secs(6));
+            assert!(!turn.is_finished(), "machine guidance let the read go");
+            assert!(w.looks().is_empty());
+            w.tide.open();
+            turn.join().unwrap().unwrap();
+        });
+        assert_eq!(w.tide.calls(), 1);
+        assert!(w.looks().is_empty());
+        w.settle();
+        assert_eq!(w.sent(), ["On it."]);
+    }
+}
+
+#[test]
+fn stopping_a_read_not_let_go_stops_its_tool_and_delivers_nothing_later() {
+    let w = world(|request| match results(request).len() {
+        0 => Ok(call(
+            "word",
+            "send_message",
+            json!({"sense": "teams", "conversation_id": "conv-nora", "text": "On it."}),
+        )),
+        1 => tide_on("Sunday"),
+        _ => panic!("the cancelled turn continued"),
+    });
+    let cancel = CancelToken::new();
+    std::thread::scope(|s| {
+        let turn = s.spawn(|| {
+            w.daemon.run_turn_unjournaled_arc(
+                &World::asks(Trust::Friend, "what's the tide on Sunday?"),
+                w.model.clone(),
+                cancel.clone(),
+            )
+        });
+        until("the pending read", || w.tide.calls() == 1);
+        cancel.cancel();
+        turn.join().unwrap().unwrap();
+        until("the tool stopped", || w.tide.cancelled.load(Ordering::SeqCst));
+    });
+    assert!(w.looks().is_empty());
+    w.settle();
+    assert_eq!(w.sent(), ["On it."]);
 }
 
 /// The turn starts with a tool that only looks. Its server then starts again before the call, and
