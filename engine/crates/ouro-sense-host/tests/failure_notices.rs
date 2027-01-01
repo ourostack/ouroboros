@@ -642,22 +642,55 @@ fn when_telling_is_refused_too_one_fixed_line_gives_the_first_reasons() {
     client.shutdown();
 }
 
+/// They wrote and wait, and that turn doesn't have their words, so its rest decides nothing.
 #[test]
-fn when_the_telling_turn_says_nothing_the_fixed_line_does() {
-    let runner = FnRunner::new(|req, _| match req.text.contains("PRIVATE_REQUEST") {
-        true => TurnReply::Refused {
-            reason: ouro_core::Refusal::from("cyber"),
-            already_sent: false,
-        },
-        false => TurnReply::Silent,
-    });
-    let rig = rig_with(runner, |_| {});
-    let (client, rec) = connected(&rig);
-    let message = inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "PRIVATE_REQUEST");
-    client.send_inbound(&message).unwrap();
-    assert!(rig.host.wait_idle(T));
-    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
-    client.shutdown();
+fn when_the_telling_turn_says_nothing_or_rests_the_fixed_line_does() {
+    for ending in [TurnReply::Silent, TurnReply::Rested] {
+        let kept = ending.clone();
+        let runner = FnRunner::new(move |req, _| match req.text.contains("PRIVATE_REQUEST") {
+            true => TurnReply::Refused {
+                reason: ouro_core::Refusal::from("cyber"),
+                already_sent: false,
+            },
+            false => kept.clone(),
+        });
+        let rig = rig_with(runner, |_| {});
+        let (client, rec) = connected(&rig);
+        let message = inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "PRIVATE_REQUEST");
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let line = ouro_sense_host::runner::REFUSAL_REPLY;
+        assert_eq!(rec.texts(), [line], "{ending:?}");
+        client.shutdown();
+    }
+}
+
+#[test]
+fn when_the_telling_turn_fails_for_good_the_fixed_line_goes_out() {
+    for outage in [false, true] {
+        let runner = FnRunner::new(move |req, _| {
+            match req.text.contains("PRIVATE_REQUEST") && !req.text.contains("something your") {
+                true => TurnReply::Refused {
+                    reason: ouro_core::Refusal::from("cyber"),
+                    already_sent: false,
+                },
+                false => TurnReply::Failed {
+                    retryable: false,
+                    outage,
+                    detail: "broken".into(),
+                },
+            }
+        });
+        let rig = rig_with(runner, |_| {});
+        let (client, rec) = connected(&rig);
+        let message = inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "PRIVATE_REQUEST");
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let line = ouro_sense_host::runner::REFUSAL_REPLY;
+        let said = rec.texts().into_iter().filter(|text| text == line).count();
+        assert_eq!(said, 1, "outage {outage}: {:?}", rec.texts());
+        client.shutdown();
+    }
 }
 
 /// What they wrote meanwhile is answered first, so the facts name the refused one by its time. They

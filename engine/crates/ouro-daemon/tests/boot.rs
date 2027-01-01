@@ -1965,7 +1965,7 @@ fn a_no_reply_answer_is_silence_the_agent_was_told_about() {
         inbound_key: None,
     };
 
-    assert_eq!(runner.run(&turn("👍"), &mut |_| {}), TurnReply::Silent);
+    assert_eq!(runner.run(&turn("👍"), &mut |_| {}), TurnReply::Rested);
     assert_eq!(
         runner.run(&turn("what does NO_REPLY mean?"), &mut |_| {}),
         TurnReply::Text("It's NO_REPLY, my word for silence.".into())

@@ -105,8 +105,11 @@ pub use ouro_core::{SILENT_REPLY, is_silent_reply, may_become_silent};
 pub enum TurnReply {
     Text(String),
     NeedsApproval(ApprovalPrompt),
-    /// Nothing to say (tool-only turn, empty, [`SILENT_REPLY`] or cancelled): never send filler.
+    /// The turn ended with no words (empty, or cancelled): never send filler. It doesn't say that
+    /// the agent chose that.
     Silent,
+    /// The agent chose to say nothing: it called `rest` or answered [`SILENT_REPLY`].
+    Rested,
     /// The turn answered with `send_message` to its own chat, so its final text is not sent.
     Sent,
     /// Shutdown interrupted a wait for an earlier send. The saved step is still pending.
@@ -250,10 +253,13 @@ pub fn refusal_notice(
 }
 
 impl TurnReply {
-    /// A finished turn's text as a reply: [`TurnReply::Silent`] when it says nothing.
+    /// A finished turn's text as a reply: [`TurnReply::Silent`] when it is empty, and
+    /// [`TurnReply::Rested`] when it is [`SILENT_REPLY`].
     pub fn from_text(text: String) -> Self {
-        if is_silent_reply(&text) {
+        if text.trim().is_empty() {
             Self::Silent
+        } else if is_silent_reply(&text) {
+            Self::Rested
         } else {
             Self::Text(text)
         }
@@ -757,9 +763,10 @@ mod tests {
 
     #[test]
     fn silence_is_empty_text_or_the_sentinel_in_any_case() {
+        for text in ["", "  \n"] {
+            assert_eq!(TurnReply::from_text(text.into()), TurnReply::Silent);
+        }
         for text in [
-            "",
-            "  \n",
             "NO_REPLY",
             " no_reply\n",
             "No_Reply",
@@ -771,7 +778,7 @@ mod tests {
         ] {
             assert_eq!(
                 TurnReply::from_text(text.into()),
-                TurnReply::Silent,
+                TurnReply::Rested,
                 "{text:?}"
             );
         }
