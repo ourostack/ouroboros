@@ -242,12 +242,16 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     output = args.output.resolve()
-    bins = output / "release"
+    candidates = list((output / "release").rglob("ouro-v2"))
+    if len(candidates) != 1:
+        raise RuntimeError(f"Expected one official executable, found {len(candidates)}")
+    bins = candidates[0].parent
     identities = {}
     for name in ("ouro-v2", "sense-teams"):
         result = subprocess.run([str(bins / name), "--version"], capture_output=True,
                                 text=True, timeout=30, check=True)
         identities[name] = result.stdout.strip()
+        save(output / "identities.json", identities)
         if f"2.0.{args.version}" not in result.stdout or COMMITS[args.version][:8] not in result.stdout:
             raise RuntimeError(f"Wrong official program identity: {identities[name]}")
     save(output / "identities.json", identities)
