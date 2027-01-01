@@ -4587,6 +4587,37 @@ fn a_moved_watch_that_is_over_is_told_while_a_machine_cannot_be_read() {
     assert!(told_watches(&w, "mini").is_empty());
 }
 
+/// A machine can take a watch over and be cut off before it says so.
+#[test]
+fn a_moved_watch_that_is_over_is_told_until_a_machine_that_went_quiet_is_back() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    // Its rank is above what the other machine has, whichever is first in line for it.
+    let over = json!({"copy_epoch": 2, "done": true});
+    let before = w.clock.now_ms();
+    keep_watch(&first, "before", before, "completed", over.clone());
+    w.pass(MINUTE, &[&first, &second]);
+    assert!(told_watches(&w, "mini").is_empty());
+
+    // Already before the other machine counts as gone, since it may only be restarting.
+    w.pass(2 * MINUTE, &[&first]);
+    assert_eq!(told_watches(&w, "mini"), ["before"]);
+    w.pass(20 * MINUTE, &[&first]);
+    keep_watch(&first, "after", w.clock.now_ms(), "completed", over);
+    w.pass(MINUTE, &[&first]);
+    assert_eq!(told_watches(&w, "mini"), ["before"]);
+
+    // It is back with what it had not said, and hears the end before it would run the command.
+    let taken = json!({"copy_epoch": 1, "portable": true, "resume_job": true});
+    keep_watch(&second, "before", before, ouro_arc::TASK_WATCHING, taken);
+    w.pass(2 * MINUTE, &[&second]);
+    assert!(second.store.list_jobs(None).unwrap().is_empty());
+    w.pass(2 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    assert!(told_watches(&w, "mini").is_empty());
+}
+
 #[test]
 fn a_note_of_the_build_before_with_watches_that_are_over_keeps_none_in_this_ones() {
     let w = World::new();
@@ -4615,9 +4646,10 @@ fn a_note_of_the_build_before_with_watches_that_are_over_keeps_none_in_this_ones
     say_as(&w, "mini", &note);
     let ended = json!({"copy_epoch": 1, "control_epoch": 2, "done": true});
     keep_watch(&second, "moved", now, "completed", ended);
-    // It stays quiet from here on, so its watch would be taken if it still went.
-    w.pass(6 * MINUTE, &[&second]);
+    w.pass(MINUTE, &[&second]);
     assert!(told_watches(&w, "studio").is_empty());
+    // It stays quiet from here on, so its watch would be taken if it still went.
+    w.pass(5 * MINUTE, &[&second]);
     assert_eq!(total(&[&second], "remember fictional delivery"), 0);
     let taken = second
         .store
