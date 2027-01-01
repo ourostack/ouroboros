@@ -475,6 +475,72 @@ fn outbound_request_reaches_handler_and_replies_with_receipt() {
 }
 
 #[test]
+fn ordered_outbound_frees_other_conversations_without_reordering_its_own() {
+    struct Lanes {
+        started: Sender<String>,
+        release: Mutex<Receiver<()>>,
+    }
+    impl SenseHandler for Lanes {
+        fn outbound_beside(&self) -> bool {
+            true
+        }
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.started.send(p.text.clone()).unwrap();
+            if p.text == "first" {
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(60))
+                    .unwrap();
+            }
+            Ok(DeliveryReceipt {
+                external_message_id: p.text,
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let (host, connector) = MockHost::new("secret", Limits::default(), true);
+    let (started, calls) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let client = SenseClient::start(
+        ClientConfig::new("voice", "secret", caps()),
+        Arc::new(connector),
+        Arc::new(Lanes {
+            started,
+            release: Mutex::new(gate),
+        }),
+        Arc::new(MemorySink::default()),
+    );
+    assert!(client.wait_connected(T));
+    let send = |call: &str, text: &str, id| {
+        assert!(host.push(
+            method::OUTBOUND,
+            &json!({
+                "idempotency_key": text, "transport": "voice", "conversation_id": call,
+                "kind": "message", "text": text
+            }),
+            Some(id)
+        ));
+    };
+    send("one", "first", 1);
+    assert_eq!(calls.recv_timeout(T).unwrap(), "first");
+    send("one", "second", 2);
+    send("two", "other", 3);
+    let next = calls.recv_timeout(T);
+    let other = host.recv_response(3, T);
+    release.send(()).unwrap();
+    let first = host.recv_response(1, T);
+    let second = host.recv_response(2, T);
+    client.stop();
+    assert_eq!(next.unwrap(), "other");
+    assert_eq!(calls.recv_timeout(T).unwrap(), "second");
+    for (reply, text) in [(first, "first"), (second, "second"), (other, "other")] {
+        assert_eq!(reply.unwrap().unwrap()["external_message_id"], text);
+    }
+}
+
+#[test]
 fn a_sense_without_a_round_trip_or_a_repair_answers_unsupported() {
     let (host, _c, _h, client, _s) = start("secret", Limits::default(), true);
     assert!(client.wait_connected(T));

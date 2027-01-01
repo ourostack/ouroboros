@@ -603,6 +603,16 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
         "item_id": "item-2",
         "transcript": "Are you open on Sunday?"
     });
+    let stopped = || {
+        handle_realtime_event(
+            "CA900",
+            &json!({"type": "input_audio_buffer.speech_stopped", "item_id": "item-2"}),
+            handler,
+            client,
+            now_ms(),
+        );
+    };
+    stopped();
     assert!(matches!(
         handle_realtime_event("CA900", &follow_up, handler, client, now_ms()),
         RealtimeEventOutcome::TranscriptForwarded(_)
@@ -688,6 +698,7 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
     assert!(!hung_up() && handler.active_calls() == 1);
 
     // The model breaks off before the end of them, so they weren't heard.
+    stopped();
     handle_realtime_event("CA900", &follow_up, handler, client, now_ms());
     hang_up("end-cut", bye.clone());
     assert!(wait_until(WAIT, || leg.playback().len() == said + 1));
@@ -708,6 +719,7 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
     let said = leg.playback().len();
 
     // Heard in full, but the line doesn't drop: the call stays as it was, to try again.
+    stopped();
     handle_realtime_event("CA900", &follow_up, handler, client, now_ms());
     leg.fail_next_hangup(RpcError::new(code::RETRYABLE, "Twilio is down"));
     hang_up("end-3", bye);

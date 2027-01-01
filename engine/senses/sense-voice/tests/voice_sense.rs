@@ -305,6 +305,14 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
     assert!(text.contains("couldn't be written down"));
     assert!(!text.contains("transfer") && !text.contains("repeat"));
 
+    handle_realtime_event(
+        "CA777",
+        &json!({"type": "input_audio_buffer.speech_stopped"}),
+        sense.handler(),
+        Some(sense.client()),
+        now_ms(),
+    );
+
     // Authorized voice_end_call hangs up.
     let end_req = ActionRequest {
         meta: host.meta(),
