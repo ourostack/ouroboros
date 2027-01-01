@@ -336,6 +336,69 @@ fn a_turn_knows_the_version_it_last_acted_on() {
 }
 
 #[test]
+fn a_kept_call_result_lasts_until_its_step_is_saved() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.record_inbound(&inbound("k", &json!({"k": "k"})), 1)
+        .unwrap();
+    s.begin_turn("k", 2, 10).unwrap();
+    assert!(s.kept_call_results("k").unwrap().is_empty());
+    let (first, second) = (json!({"id": "a"}), json!({"id": "b"}));
+    s.keep_call_result("k", 1, &first).unwrap();
+    s.keep_call_result("k", 1, &second).unwrap();
+    let kept = s.kept_call_results("k").unwrap();
+    assert_eq!(kept, [first.clone(), second]);
+    assert!(s.kept_call_results("other").unwrap().is_empty());
+    s.note_turn_step("k", "v2-0.0.1").unwrap();
+    assert!(s.kept_call_results("k").unwrap().is_empty());
+    // One that no later step is saved for goes with the turn, and none comes after its end.
+    s.keep_call_result("k", 1, &first).unwrap();
+    s.complete_turn("k").unwrap();
+    assert!(s.kept_call_results("k").unwrap().is_empty());
+    s.keep_call_result("k", 1, &first).unwrap();
+    assert!(s.kept_call_results("k").unwrap().is_empty());
+}
+
+#[test]
+fn kept_call_results_block_no_turn_and_outlive_none() {
+    let b = bundle();
+    let s = store_in(b.path());
+    for key in ["running", "over"] {
+        s.record_inbound(&inbound(key, &json!({})), 1).unwrap();
+        s.begin_turn(key, 9, 10).unwrap();
+        s.keep_call_result(key, 1, &json!({"id": "a"})).unwrap();
+    }
+    let db = rusqlite::Connection::open(bundle_db_path(b.path())).unwrap();
+    // As an older version ends a turn: it doesn't know of the kept results.
+    db.execute(
+        "UPDATE turn_attempts SET status = 'completed' WHERE inbound_key = 'over'",
+        [],
+    )
+    .unwrap();
+    s.recover_incomplete(9).unwrap();
+    assert_eq!(s.kept_call_results("running").unwrap().len(), 1);
+    assert!(s.kept_call_results("over").unwrap().is_empty());
+
+    // A given-up turn can be taken up again. What its dead attempt still says isn't kept then.
+    s.note_outage("running", true, 20).unwrap();
+    s.fail_turn("running", "offline", 0).unwrap();
+    s.recover_incomplete(9).unwrap();
+    s.reopen_after_outage("running", 30).unwrap();
+    s.begin_turn("running", 9, 40).unwrap();
+    s.keep_call_result("running", 1, &json!({"id": "late"}))
+        .unwrap();
+    let kept = s.kept_call_results("running").unwrap();
+    assert_eq!(kept, [json!({"id": "a"})]);
+
+    db.execute(
+        "UPDATE runtime_blobs SET body = '{}' WHERE key = 'call_results:running'",
+        [],
+    )
+    .unwrap();
+    assert!(s.kept_call_results("running").unwrap().is_empty());
+}
+
+#[test]
 fn only_starts_since_the_last_finished_step_count_toward_the_bound() {
     let b = bundle();
     let s = store_in(b.path());

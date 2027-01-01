@@ -551,8 +551,19 @@ pub(crate) fn find(
         if let Some(checkpoint) = waiting {
             return Ok(Found::Approval(Box::new(checkpoint)));
         }
+        let mut kept: Vec<ContentBlock> = store
+            .kept_call_results(key)?
+            .into_iter()
+            .filter_map(|result| serde_json::from_value(result).ok())
+            .collect();
+        let of = |b: &ContentBlock, call: &str| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == call);
         let mut results = Vec::new();
         for (id, name, input) in calls {
+            // It had ended, and only a later call of its step was cut off.
+            if let Some(at) = kept.iter().position(|b| of(b, id)) {
+                results.push(kept.remove(at));
+                continue;
+            }
             let receipt = match name {
                 "send_message" => tools::sent_receipt(
                     store,
@@ -794,6 +805,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open_bundle(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn a_call_that_had_ended_keeps_its_result_when_a_later_one_is_cut_off() {
+        let (_dir, store) = store();
+        let event = ouro_arc::InboundEvent {
+            transport: "cli",
+            idempotency_key: "k",
+            payload: &json!({}),
+        };
+        store.record_inbound(&event, 1).unwrap();
+        store.begin_turn("k", 9, 1).unwrap();
+        let ended = ContentBlock::tool_result("t1", "sent it", false);
+        store
+            .keep_call_result("k", 1, &serde_json::to_value(&ended).unwrap())
+            .unwrap();
+        // Some models give two calls of a step the same id.
+        let mut twice = vec![
+            opening("book it", "k"),
+            Message::assistant(vec![ContentBlock::tool_use("t1", "shell", json!({})); 2]),
+        ];
+        found(&store, &mut twice);
+        let lost = ContentBlock::tool_result("t1", OUTCOME_UNKNOWN, true);
+        assert_eq!(twice[2].content, [ended.clone(), lost]);
+        let both = ["t1", "t2"].map(|id| ContentBlock::tool_use(id, "shell", json!({})));
+        let mut history = vec![opening("book it", "k"), Message::assistant(both.into())];
+        let Found::Steps { ask, .. } = found(&store, &mut history) else {
+            panic!("the turn goes on from its steps")
+        };
+        let unknown = ContentBlock::tool_result("t2", OUTCOME_UNKNOWN, true);
+        assert_eq!(history[2].content, [ended, unknown]);
+        assert!(ask.contains(GO_ON));
     }
 
     #[test]

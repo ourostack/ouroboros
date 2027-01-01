@@ -1538,10 +1538,49 @@ impl ArcStore {
         })
     }
 
+    /// Keeps `result`, of a call that ended while its step goes on, for the next attempt of turn
+    /// `inbound_key` should `attempt` be cut off in that step. An attempt that was given up keeps
+    /// nothing. They go once the step or a later start from the message is saved, or the turn
+    /// completes. An abandoned turn can be taken up again, so it keeps them.
+    pub fn keep_call_result(&self, inbound_key: &str, attempt: u32, result: &Value) -> Result<()> {
+        self.transaction(|tx| {
+            if !owns_attempt(tx, inbound_key, attempt)? {
+                return Ok(());
+            }
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs (key, body) \
+                 VALUES ('call_results:' || ?1, json_array(json(?2))) \
+                 ON CONFLICT(key) DO UPDATE SET body = json_insert(body, '$[#]', json(?2))",
+                params![inbound_key, serde_json::to_string(result)?],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The results of [`Self::keep_call_result`] for the step turn `inbound_key` is in.
+    pub fn kept_call_results(&self, inbound_key: &str) -> Result<Vec<Value>> {
+        self.read_transaction(|tx| {
+            let kept: Option<String> = tx
+                .conn()
+                .query_row(
+                    "SELECT body FROM runtime_blobs WHERE key = 'call_results:' || ?1",
+                    [inbound_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            // Unreadable, they cost what they said and not the turn: its calls then read as unknown.
+            Ok(kept
+                .and_then(|kept| serde_json::from_str(&kept).ok())
+                .unwrap_or_default())
+        })
+    }
+
     /// Notes that a turn's running attempt finished a step, as `stepped` in its inbound payload,
-    /// and that it did so on `version` ([`Self::turn_ran_on`]).
+    /// and that it did so on `version` ([`Self::turn_ran_on`]). The step's results are saved, so
+    /// those kept one by one go.
     pub fn note_turn_step(&self, inbound_key: &str, version: &str) -> Result<()> {
         self.transaction(|tx| {
+            drop_call_results(tx, inbound_key)?;
             tx.conn().execute(
                 "UPDATE inbound_journal SET payload = \
                  json_set(json_remove(payload, '$.spared', '$.unstepped'), '$.stepped', t.attempts, \
@@ -1606,9 +1645,11 @@ impl ArcStore {
 
     /// Notes that the running attempt of turn `inbound_key` runs on `version`, without counting a
     /// step: when it starts from its message, and once what it was told or asked for is saved. A
-    /// call cut off after that ran on this version.
+    /// call cut off after that ran on this version, and what was kept of an earlier step's calls
+    /// is saved.
     pub fn note_turn_runs(&self, inbound_key: &str, version: &str) -> Result<()> {
         self.transaction(|tx| {
+            drop_call_results(tx, inbound_key)?;
             tx.conn().execute(
                 "UPDATE inbound_journal SET payload = json_set(payload, \
                  '$.ran_on', json_object('version', ?2, 'attempt', t.attempts)) \
@@ -1757,6 +1798,13 @@ impl ArcStore {
                     out.replay.push(turn);
                 }
             }
+            // A version that doesn't know kept results leaves them behind when it completes the turn.
+            tx.conn().execute(
+                "DELETE FROM runtime_blobs WHERE key GLOB 'call_results:*' \
+                 AND substr(key, length('call_results:') + 1) NOT IN \
+                 (SELECT inbound_key FROM turn_attempts WHERE status != 'completed')",
+                [],
+            )?;
             Ok(out)
         })
     }
@@ -2996,6 +3044,15 @@ fn waited(tx: &Tx<'_>, key: &str) -> Result<Waited> {
     Ok(Waited { messages, context })
 }
 
+/// Drops what [`ArcStore::keep_call_result`] kept for turn `key`.
+fn drop_call_results(tx: &Tx<'_>, key: &str) -> Result<()> {
+    tx.conn().execute(
+        "DELETE FROM runtime_blobs WHERE key = 'call_results:' || ?1",
+        [key],
+    )?;
+    Ok(())
+}
+
 /// `last_error` says why the latest attempt failed, so starting an attempt (`started_ms`) clears
 /// it and an `error` replaces it; any other move keeps it.
 fn set_turn(
@@ -3021,6 +3078,9 @@ fn set_turn(
             remembered(tx)?
         ],
     )?;
+    if status == TurnStatus::Completed {
+        drop_call_results(tx, key)?;
+    }
     Ok(())
 }
 

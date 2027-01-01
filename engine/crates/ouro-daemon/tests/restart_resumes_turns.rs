@@ -668,6 +668,100 @@ fn a_chat_turn_that_was_let_go_is_answered_once_by_the_next_daemon() {
     host.shutdown();
 }
 
+#[cfg(unix)]
+/// Asks for two notes in one step, then replies.
+struct TwoNotes(NoteModel);
+
+#[cfg(unix)]
+impl ModelExecutor for TwoNotes {
+    fn complete(&self, req: &ModelRequest, on: &CancelToken) -> Result<ModelStream, ModelError> {
+        if req.messages.iter().any(Message::has_tool_use) {
+            return self.0.complete(req, on);
+        }
+        let note = |id| ModelEvent::Block(ContentBlock::tool_use(id, "note", json!({})));
+        let stop = ModelEvent::Stop(StopReason::ToolUse);
+        let events = [note("call_0"), note("call_1"), stop];
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+#[cfg(unix)]
+/// Notes what it is told, answers the first call with an image, and never returns from the second.
+struct HangsSecond(NoteTool, Arc<Stuck>);
+
+#[cfg(unix)]
+impl ToolExecutor for HangsSecond {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.0.descriptors()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        let mut done = self.0.execute(call, ctx);
+        if call.id == "call_1" {
+            self.1.stay();
+        }
+        done.media = vec![ContentBlock::media(
+            "data:image/png;base64,iVBORw0KGgo=",
+            "image/png",
+            None,
+        )];
+        done
+    }
+}
+
+#[cfg(unix)]
+/// Re-entered by the test below: a daemon that ends in the second call of a turn's step.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_in_a_second_call() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let stuck = Arc::new(Stuck(Some(Default::default())));
+    let free = || Arc::new(Stuck(None));
+    let tool = HangsSecond(NoteTool(root.join("notes.txt"), free()), Arc::clone(&stuck));
+    let daemon = Arc::new(Daemon::open(root).unwrap().with_tools(Box::new(tool)));
+    let model = Arc::new(TwoNotes(NoteModel(free(), Mutex::default())));
+    let server = ControlServer::start(daemon, model, None, ControlConfig::default()).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| ask(&server, AFTER_CALL));
+        stuck.wait_for(1);
+        println!("{LET_GO_SAID}null");
+        std::process::exit(0);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_call_that_ended_keeps_its_result_when_the_daemon_dies_in_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let_go_by(
+        "restart_resumes_turns::daemon_that_dies_in_a_second_call",
+        &root,
+    );
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let kept = store.kept_call_results(AFTER_CALL).unwrap();
+    assert_eq!(kept.len(), 1);
+    // By name, as saved history has it: the bytes are in a file.
+    let image = kept[0].to_string();
+    assert!(image.contains("\"session-media:"), "{image}");
+
+    let (_daemon, model, _server) = start(&root, Arc::new(Stuck(None)));
+    started_until(&store, &[AFTER_CALL], TurnStatus::Completed);
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    assert_eq!(notes.lines().count(), 2, "each call ran once");
+    assert_eq!(model.1.lock().unwrap().len(), 1);
+    let saved = store.session_history_blob("desk").unwrap().unwrap();
+    assert!(saved.contains("noted by call_0"), "{saved}");
+    let unknown = "it may or may not have finished";
+    assert_eq!(saved.matches(unknown).count(), 1, "{saved}");
+    assert!(store.kept_call_results(AFTER_CALL).unwrap().is_empty());
+}
+
 /// When the message below comes in.
 const NOON: u64 = 1_798_113_600_000;
 const MIN: u64 = 60_000;
