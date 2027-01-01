@@ -262,6 +262,27 @@ fn habit_without_last_run(text: &str) -> Option<(Value, Option<u64>)> {
     Some((body, last))
 }
 
+/// What a first-due record says besides when its copy first saw the habit, and that time.
+fn first_due_without_time(text: &str) -> Option<(Value, u64)> {
+    let mut body: Value = serde_json::from_str(text).ok()?;
+    let at_ms = body.as_object_mut()?.remove("at_ms")?.as_u64()?;
+    Some((body, at_ms))
+}
+
+/// Whether ours is the one to keep of two habit records that differ only in a time each copy
+/// wrote for itself: the later last run, or the earlier first sight. None when anything else does.
+fn keeps_ours(path: &str, ours: &str, theirs: &str) -> Option<bool> {
+    if path.starts_with("arc/habit_first_due/") {
+        let (ours, our_time) = first_due_without_time(ours)?;
+        let (theirs, their_time) = first_due_without_time(theirs)?;
+        return (ours == theirs).then_some(our_time <= their_time);
+    }
+    let (ours, our_time) = habit_without_last_run(ours)?;
+    let (theirs, their_time) = habit_without_last_run(theirs)?;
+    (ours == theirs && (our_time.is_some() || their_time.is_some()))
+        .then_some(our_time >= their_time)
+}
+
 struct Repo<'a> {
     root: &'a Path,
     to: &'a Settings,
@@ -1149,7 +1170,7 @@ impl Repo<'_> {
         )))
     }
 
-    /// Resolve only snapshots whose entire difference is a valid last-run time.
+    /// Resolve only records whose entire difference is a time each copy wrote for itself.
     fn habit_entries(
         &self,
         ours: &str,
@@ -1158,10 +1179,10 @@ impl Repo<'_> {
     ) -> Result<Vec<(String, String)>, String> {
         let mut entries = Vec::new();
         for (path, what) in clashes {
-            let Some(name) = path.strip_prefix("arc/habits/") else {
-                continue;
-            };
-            if *what != CHANGED_BOTH || !name.ends_with(".json") {
+            let habit = ["arc/habits/", "arc/habit_first_due/"]
+                .iter()
+                .any(|folder| path.starts_with(folder));
+            if !habit || *what != CHANGED_BOTH || !path.ends_with(".json") {
                 continue;
             }
             let (Some(here), Some(there)) = (self.entry(ours, path)?, self.entry(theirs, path)?)
@@ -1178,17 +1199,8 @@ impl Repo<'_> {
             }
             let left = self.git(&["cat-file", "blob", left])?;
             let right = self.git(&["cat-file", "blob", right])?;
-            let (Some((left, left_time)), Some((right, right_time))) = (
-                habit_without_last_run(&left),
-                habit_without_last_run(&right),
-            ) else {
-                continue;
-            };
-            if left == right && (left_time.is_some() || right_time.is_some()) {
-                entries.push((
-                    path.clone(),
-                    if left_time >= right_time { here } else { there },
-                ));
+            if let Some(ours) = keeps_ours(path, &left, &right) {
+                entries.push((path.clone(), if ours { here } else { there }));
             }
         }
         Ok(entries)
@@ -4186,6 +4198,51 @@ esac"#
         let remote = w.sh("git -C remote.git show main:arc/habits/heartbeat.json");
         let record: Value = serde_json::from_str(&remote).unwrap();
         assert_eq!(record["lastRun"], "2026-01-01T00:00:05Z");
+    }
+
+    fn first_due(w: &World, copy: &str, at_ms: u64, cadence: &str) {
+        let dir = w.dir.path().join(copy).join("arc/habit_first_due");
+        fs::create_dir_all(&dir).unwrap();
+        let body = json!({"at_ms": at_ms, "cadence": cadence});
+        fs::write(
+            dir.join("heartbeat.json"),
+            format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn two_copies_that_each_noted_when_they_first_saw_a_habit_keep_the_earlier_time() {
+        // Whether or not they shared one before, and whichever copy syncs last.
+        for (shared, twin, other) in [(None, 5, 4), (None, 4, 5), (Some(1), 5, 4), (Some(1), 4, 5)]
+        {
+            let w = World::new();
+            if let Some(at_ms) = shared {
+                first_due(&w, "twin.ouro", at_ms, "30m");
+                assert!(w.sync());
+                assert!(sync_other(&w));
+            }
+            first_due(&w, "twin.ouro", twin, "30m");
+            first_due(&w, "other", other, "30m");
+            assert!(w.sync());
+            assert!(
+                sync_other(&w),
+                "{:?}",
+                report(&w.dir.path().join("other"), SystemClock.now_ms())
+            );
+            assert!(w.sync(), "{:?}", w.line());
+            let kept = w.sh("cat twin.ouro/arc/habit_first_due/heartbeat.json");
+            assert_eq!(serde_json::from_str::<Value>(&kept).unwrap()["at_ms"], 4);
+        }
+    }
+
+    #[test]
+    fn a_first_due_time_for_another_cadence_still_waits_for_somebody() {
+        let w = World::new();
+        first_due(&w, "twin.ouro", 5, "30m");
+        first_due(&w, "other", 4, "weekly");
+        assert!(w.sync());
+        assert!(!sync_other(&w));
     }
 
     #[test]

@@ -1,0 +1,1 @@
+An agent that lives on two machines no longer stops syncing because each copy noted its own time for when it first saw a habit that has never run. The earlier time is kept. If the two copies have different cadences for the habit, sync still asks somebody to settle it.
