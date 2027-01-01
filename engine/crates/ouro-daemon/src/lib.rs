@@ -43,8 +43,10 @@ use nerves::{experiments, imessage_health, surface_usage};
 use crate::composed_ui::{ViewSnapshot, build_view};
 use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::hands::outbound_record::OutboundRecorder;
+use crate::hands::tools::child_registry::{ChildRegistry, Left};
+use crate::hands::tools::child_steps::Steps;
 use crate::hands::tools::{
-    BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner,
+    AskedBy, BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner,
     build_base_tools_with_credentials,
 };
 use crate::heart::refused_sign_in::{SignIns, Waiter, WaitsForSignIn};
@@ -75,9 +77,10 @@ use ouro_core::turn::{
 };
 use ouro_core::{
     Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent,
-    ModelExecutor, ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock,
-    ToolContext, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint, estimate_tokens,
-    offered_tools, random_hex, sort_tool_descriptors,
+    ModelExecutor, ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SubagentState,
+    SystemBlock, SystemClock, ToolContext, ToolExecutor, Trust, Usage,
+    apply_conversation_cache_checkpoint, estimate_tokens, offered_tools, random_hex,
+    sort_tool_descriptors,
 };
 use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
@@ -5251,10 +5254,13 @@ impl Daemon {
     }
 
     /// Has every turn leave at the end of the step it is in, for the daemon that replaces this one
-    /// to go on with, and starts no other. It can't be taken back. Sub-agents and approved calls
-    /// run on, since nothing could go on with those.
+    /// to go on with, and starts no other. It can't be taken back. Sub-agents leave in the same
+    /// way. Approved calls run on, since nothing could go on with those.
     pub(crate) fn let_turns_go(&self) {
         self.leaving.cancel();
+        if let Ok(arc) = self.arc_store() {
+            ChildRegistry::for_store(&arc).let_go();
+        }
     }
 
     /// Has the foreground commands of turns run apart from this process, started by `program`, so
@@ -6035,6 +6041,62 @@ impl Daemon {
         self.delegate_scoped(parent_session, task, lane, trust, model, None)
     }
 
+    /// Goes on with the sub-agents a stopped daemon left in the middle, each from its last saved
+    /// step and under its own id, also when the turn that started it is over. One that can't go on
+    /// is over, and its parent is told what it did.
+    pub(crate) fn resume_subagents(&self) -> Result<()> {
+        let shared = self.ensure_state()?;
+        let children = ChildRegistry::for_store(&shared.arc);
+        for left in children.take_over(u64::from(MAX_TURN_ATTEMPTS)) {
+            let id = left.id.clone();
+            if let Err(error) = self.resume_subagent(shared, left) {
+                let now = self.clock.now_ms();
+                self.sink.emit(
+                    TelemetryEvent::new("subagents", "subagent_not_resumed", Level::Warn, now)
+                        .attr("subagent_id", id.as_str())
+                        .attr("error", error.to_string()),
+                );
+                children.finish(&id, children.cannot_go_on(&id), now);
+            }
+        }
+        Ok(())
+    }
+
+    fn resume_subagent(&self, shared: &Arc<SharedState>, mut left: Left) -> Result<()> {
+        let steps: Steps = serde_json::from_value(left.steps.take()).map_err(ArcError::from)?;
+        let mut req = TurnRequest::new(&left.session, &steps.spec.task);
+        let mut lanes = [LaneName::Outward, LaneName::Inner].into_iter();
+        let lane = lanes.find(|lane| lane.as_str() == steps.lane);
+        req.lane = lane.ok_or_else(|| DaemonError::LaneIncomplete(steps.lane.clone()))?;
+        let (model_name, pinned) = self.pin_lane(req.lane)?;
+        let model = match pinned {
+            Some(model) => model,
+            None => {
+                let lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+                let lanes = lanes.as_ref();
+                let lanes = lanes.ok_or_else(|| DaemonError::LaneIncomplete(steps.lane.clone()))?;
+                lanes.executor(req.lane)
+            }
+        };
+        let model = self.child_waits(Some(model), &model_name, req.lane);
+        let hooks = Arc::new(self.hooks()?);
+        let base = self.lane_turn_config(&req, &model_name);
+        let AskedBy { habit, friend } = steps.asked.clone();
+        let tools = self.tools_with_subagents(habit, friend, shared, &hooks, base.clone(), None);
+        if let Some(model) = model {
+            let asked = steps.asked.clone();
+            let spawner = self.spawner(shared, hooks, base, model, tools, asked);
+            spawner.go_on(left, steps);
+        }
+        Ok(())
+    }
+
+    /// Whether sub-agents a daemon left may still go on, once it is gone for certain.
+    pub(crate) fn has_subagents_left(&self) -> bool {
+        let arc = self.arc_store();
+        arc.is_ok_and(|arc| ChildRegistry::for_store(&arc).any_left())
+    }
+
     fn delegate_scoped(
         &self,
         parent_session: &str,
@@ -6068,23 +6130,9 @@ impl Daemon {
             })
             .map(|d| d.name)
             .collect();
-        let spawner = DaemonSubagentSpawner::new(DaemonSubagentRuntime {
-            #[cfg(windows)]
-            foreground: self.foreground_scope(parent_session),
-            model,
-            tools: self.live_tools(shared),
-            policy: self.policy.clone(),
-            hooks,
-            redactor: Arc::clone(&self.redactor),
-            clock: Arc::clone(&self.clock),
-            rng: Arc::new(OsRng),
-            telemetry: self.telemetry_sink(),
-            store: Arc::clone(&shared.arc),
-            bundle_root: self.bundle().root().to_path_buf(),
-            context_budget: self.budget(&cfg),
-            base: cfg,
-            max_depth: 2,
-        });
+        let asked = AskedBy::default();
+        let tools = self.live_tools(shared);
+        let spawner = self.spawner(shared, hooks, cfg, model, tools, asked);
         let parent_ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
             session_id: parent_session.into(),
@@ -6104,7 +6152,20 @@ impl Daemon {
         };
         let handle = ouro_core::SubagentSpawner::spawn(&spawner, spec, &parent_ctx)
             .map_err(|e| DaemonError::ControlApi(e.to_string()))?;
-        let result = spawner.wait(&handle);
+        let result = loop {
+            let slice = std::time::Duration::from_secs(1);
+            match ouro_core::SubagentSpawner::wait_timeout(&spawner, &handle, slice) {
+                SubagentState::Finished(result) => break Some(result),
+                SubagentState::Unknown => break None,
+                SubagentState::Running if self.leaving.is_cancelled() => {
+                    let id = &handle.id;
+                    return Err(DaemonError::ControlApi(format!(
+                        "the daemon is about to restart; sub-agent {id} goes on after that"
+                    )));
+                }
+                SubagentState::Running => {}
+            }
+        };
         Ok(json!({
             "id": handle.id,
             "result": result,
@@ -9371,6 +9432,10 @@ impl Daemon {
         if self.custom_tools.is_some() {
             return Arc::clone(&shared.base_tools);
         }
+        let asked = AskedBy {
+            habit: origin.clone(),
+            friend: friend.clone(),
+        };
         let base = self.live_tools(shared);
         let base = heart::hand_off::asked_by(origin.clone(), friend, &shared.arc, base);
         let base = heart::scheduler::writing_for(origin, &shared.files, base);
@@ -9390,24 +9455,40 @@ impl Daemon {
         let Some(model) = child_model else {
             return base;
         };
-        let spawner = Arc::new(DaemonSubagentSpawner::new(DaemonSubagentRuntime {
+        let hooks = Arc::clone(hooks);
+        let spawner = self.spawner(shared, hooks, cfg_preview, model, Arc::clone(&base), asked);
+        with_subagents(base, Arc::new(spawner))
+    }
+
+    /// What starts sub-agents for a turn with `cfg`, which run on `model` with `tools`.
+    fn spawner(
+        &self,
+        shared: &SharedState,
+        hooks: Arc<Hooks>,
+        cfg: TurnConfig,
+        model: Arc<dyn ModelExecutor>,
+        tools: Arc<dyn ToolExecutor>,
+        asked: AskedBy,
+    ) -> DaemonSubagentSpawner {
+        DaemonSubagentSpawner::new(DaemonSubagentRuntime {
             #[cfg(windows)]
-            foreground: self.foreground_scope(&cfg_preview.session_id),
+            foreground: self.foreground_scope(&cfg.session_id),
             model,
-            tools: Arc::clone(&base),
+            tools,
             policy: self.policy.clone(),
-            hooks: Arc::clone(hooks),
+            hooks,
             redactor: Arc::clone(&self.redactor),
             clock: Arc::clone(&self.clock),
             rng: Arc::new(OsRng),
             telemetry: self.telemetry_sink(),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
-            context_budget: self.budget(&cfg_preview),
-            base: cfg_preview,
+            context_budget: self.budget(&cfg),
+            base: cfg,
             max_depth: 2,
-        }));
-        with_subagents(base, spawner)
+            asked,
+            leaving: self.leaving.clone(),
+        })
     }
 
     /// Search only the tools left after narrowing and applying this session's experiments.

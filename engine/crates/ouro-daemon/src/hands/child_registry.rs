@@ -19,9 +19,12 @@
 //! names its process is left running rather than guessed dead. A record from before owners were
 //! named is judged by `boot` alone: interrupted on reconcile, running on lookup. No child looks
 //! like it is running forever, and no live one looks interrupted.
+//!
+//! A child that saved its steps ([`ChildRegistry::save_steps`]) is never marked so: the next daemon
+//! takes it over as it starts and goes on with it under the same id.
 
 use super::{SUBAGENT_ARC_KIND, child_calls};
-use ouro_arc::{ArcStore, Record};
+use ouro_arc::{ArcStore, Record, Tx};
 use ouro_core::{
     CancelToken, OsRng, SubagentResult, SubagentState, SubagentStatus, Usage, random_hex,
 };
@@ -175,6 +178,62 @@ struct Child {
     saved: bool,
 }
 
+impl Child {
+    fn new(session: &str, cancel: CancelToken, record: Value) -> Self {
+        Self {
+            session: session.into(),
+            cancel,
+            idle: None,
+            record,
+            result: None,
+            saved: false,
+        }
+    }
+}
+
+/// A child that a process which is gone left in the middle, held by this one now.
+pub(crate) struct Left {
+    pub id: String,
+    /// The conversation that started it.
+    pub session: String,
+    pub cancel: CancelToken,
+    /// What [`ChildRegistry::save_steps`] saved last.
+    pub steps: Value,
+    /// The results of the calls that had ended in the step it was cut off in.
+    pub kept: Vec<Value>,
+}
+
+/// The record kinds of a running child's steps, and of the results of the step it is in. Each has
+/// the child's id, and goes once the child has ended.
+const STEPS: &str = "subagent_steps";
+const ENDED_CALLS: &str = "subagent_ended_calls";
+
+/// Whether child `id` runs, and in this process.
+fn owned(tx: &Tx<'_>, id: &str) -> ouro_arc::Result<bool> {
+    let record = tx.get_record(SUBAGENT_ARC_KIND, id)?;
+    Ok(record.is_some_and(|r| r.body["state"] == "running" && r.body["boot"] == boot_id()))
+}
+
+fn put(tx: &Tx<'_>, kind: &str, id: &str, body: &Value) -> ouro_arc::Result<()> {
+    match tx.get_record(kind, id)? {
+        Some(before) => tx.cas_update(kind, id, before.generation, body),
+        None => tx.put_record(kind, id, body),
+    }
+    .map(drop)
+}
+
+fn drop_record(tx: &Tx<'_>, kind: &str, id: &str) -> ouro_arc::Result<()> {
+    match tx.get_record(kind, id)? {
+        Some(before) => tx.delete_record(kind, id, before.generation),
+        None => Ok(()),
+    }
+}
+
+fn forget(tx: &Tx<'_>, id: &str) -> ouro_arc::Result<()> {
+    drop_record(tx, STEPS, id)?;
+    drop_record(tx, ENDED_CALLS, id)
+}
+
 /// One bundle's sub-agents: the ones this process runs, and the records of all of them.
 pub(crate) struct ChildRegistry {
     store: ArcStore,
@@ -228,20 +287,178 @@ impl ChildRegistry {
             let mut children = self.lock();
             // A child whose result is saved is answered from the store from now on.
             children.retain(|_, child| !(child.saved && child.result.is_some()));
-            children.insert(
-                id.to_string(),
-                Child {
-                    session: session.to_string(),
-                    cancel,
-                    idle: None,
-                    record: record.clone(),
-                    result: None,
-                    saved: false,
-                },
-            );
+            children.insert(id.into(), Child::new(session, cancel, record.clone()));
         }
         // Saved only once it is held, so no lookup finds it running here and not held.
         self.save(id, &record);
+    }
+
+    /// Saves how far child `id` got, for the next daemon ([`Self::take_over`]), with all that
+    /// [`Self::keep_result`] kept for it until now. `whole` says that it ends in a whole step, and
+    /// not in calls it is about to make: one of those may be what stops the daemon, so they are no
+    /// step further. False when it could not be saved, or the child isn't this process's to save
+    /// any more.
+    pub(crate) fn save_steps(&self, id: &str, steps: Value, whole: bool) -> bool {
+        let mut body = json!({ "steps": steps });
+        let saved = self.store.transaction(|tx| {
+            if !owned(tx, id)? {
+                return Ok(false);
+            }
+            if !whole && let Some(before) = tx.get_record(STEPS, id)? {
+                body["tries"] = before.body["tries"].clone();
+            }
+            put(tx, STEPS, id, &body)?;
+            // Some providers use an id again in the next step, which must not find these.
+            drop_record(tx, ENDED_CALLS, id)?;
+            Ok(true)
+        });
+        saved.unwrap_or(false)
+    }
+
+    /// Keeps the result of a call of child `id` that ended while its step goes on.
+    pub(crate) fn keep_result(&self, id: &str, result: Value) -> bool {
+        let saved = self.store.transaction(|tx| {
+            if !owned(tx, id)? {
+                return Ok(false);
+            }
+            let kept = tx.get_record(ENDED_CALLS, id)?;
+            let mut body = kept.map_or_else(|| json!({"results": []}), |kept| kept.body);
+            if let Some(results) = body["results"].as_array_mut() {
+                results.push(result);
+            }
+            put(tx, ENDED_CALLS, id, &body)?;
+            Ok(true)
+        });
+        saved.unwrap_or(false)
+    }
+
+    /// This process ends on purpose, for a restart. That says nothing against the children it runs,
+    /// so none of them counts it ([`Self::take_over`]).
+    pub(crate) fn let_go(&self) {
+        let held: Vec<String> = self.lock().keys().cloned().collect();
+        for id in held {
+            let _ = self.store.transaction(|tx| {
+                let Some(mut steps) = tx
+                    .get_record(STEPS, &id)?
+                    .filter(|_| owned(tx, &id).unwrap_or(false))
+                else {
+                    return Ok(());
+                };
+                steps.body["tries"] = json!(0);
+                put(tx, STEPS, &id, &steps.body)
+            });
+        }
+    }
+
+    /// Whether a daemon that is gone left children that can go on and none has taken over yet.
+    pub(crate) fn any_left(&self) -> bool {
+        let running = self.running();
+        let held = self.lock();
+        let left = |r: &Record| !held.contains_key(&r.id) && self.has_steps(&r.id);
+        running.iter().any(left)
+    }
+
+    /// Whether the process that ran child `id` is gone for certain, with steps to go on from.
+    pub(crate) fn is_left(&self, id: &str) -> bool {
+        let record = self.store.get_record(SUBAGENT_ARC_KIND, id).ok().flatten();
+        let gone = |r: Record| r.body["state"] == "running" && owner_gone(&r.body, false);
+        !self.lock().contains_key(id) && record.is_some_and(gone) && self.has_steps(id)
+    }
+
+    fn running(&self) -> Vec<Record> {
+        let mut records = self.store.list(SUBAGENT_ARC_KIND).unwrap_or_default();
+        records.retain(|r| r.body["state"] == "running" && saved_result(&r.body).is_none());
+        records
+    }
+
+    fn has_steps(&self, id: &str) -> bool {
+        // One that can't be looked at now may have them.
+        !matches!(self.store.get_record(STEPS, id), Ok(None))
+    }
+
+    /// Takes over each child that a process which is gone left in the middle, with what it saved.
+    /// Of two processes that try, one gets it. One that was taken over `most` times in a row
+    /// without getting a step further may be what stops the daemon, so it is given up.
+    pub(crate) fn take_over(&self, most: u64) -> Vec<Left> {
+        let mut left = Vec::new();
+        for record in self.running() {
+            let Some(session) = record.body["parent_session"].as_str() else {
+                continue;
+            };
+            if !owner_gone(&record.body, true) || self.lock().contains_key(&record.id) {
+                continue;
+            }
+            if record.body["cancelled"] == true {
+                self.end_unheld(&record, ended(SubagentStatus::Cancelled, "cancelled"));
+                continue;
+            }
+            let (id, cancel) = (record.id.clone(), CancelToken::new());
+            let mut body = record.body.clone();
+            if let Some(fields) = body.as_object_mut() {
+                fields.extend(owner().as_object().cloned().unwrap_or_default());
+            }
+            let mut children = self.lock();
+            let taken = self.store.transaction(|tx| {
+                let Some(steps) = tx.get_record(STEPS, &id)? else {
+                    return Ok(None);
+                };
+                let mut steps = steps.body;
+                let tries = steps["tries"].as_u64().unwrap_or(0) + 1;
+                if tries > most {
+                    return Ok(None);
+                }
+                steps["tries"] = json!(tries);
+                put(tx, STEPS, &id, &steps)?;
+                tx.cas_update(SUBAGENT_ARC_KIND, &id, record.generation, &body)?;
+                let kept = tx.get_record(ENDED_CALLS, &id)?;
+                let kept = kept.and_then(|kept| kept.body["results"].as_array().cloned());
+                Ok(Some((steps["steps"].take(), kept.unwrap_or_default())))
+            });
+            match taken {
+                Ok(Some((steps, kept))) => {
+                    let child = Child::new(session, cancel.clone(), body);
+                    children.insert(id.clone(), child);
+                    let session = session.to_string();
+                    left.push(Left {
+                        id,
+                        session,
+                        cancel,
+                        steps,
+                        kept,
+                    });
+                }
+                Ok(None) => {
+                    drop(children);
+                    self.interrupt_unheld(&record);
+                }
+                // Another process was quicker, or it can't be read now: the next look finds it.
+                Err(_) => {}
+            }
+        }
+        self.forget_strays();
+        left
+    }
+
+    /// Drops what an older version left when it ended a child, since that knows of no steps.
+    fn forget_strays(&self) {
+        for kind in [STEPS, ENDED_CALLS] {
+            for left in self.store.list(kind).unwrap_or_default() {
+                let _ = self.store.transaction(|tx| {
+                    let child = tx.get_record(SUBAGENT_ARC_KIND, &left.id)?;
+                    if child.is_none_or(|child| child.body["state"] != "running") {
+                        drop_record(tx, kind, &left.id)?;
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    /// What the parent of child `id` is told when it can't go on.
+    pub(crate) fn cannot_go_on(&self, id: &str) -> SubagentResult {
+        let record = self.store.get_record(SUBAGENT_ARC_KIND, id).ok().flatten();
+        let body = record.map(|record| record.body).unwrap_or_default();
+        ended(SubagentStatus::Interrupted, child_calls::told(id, &body))
     }
 
     /// Saves what child `id` has done so far (see [`child_calls`]), unless it has reported. False
@@ -378,6 +595,14 @@ impl ChildRegistry {
                 }
                 if child.result.is_none() {
                     child.cancel.cancel();
+                    // It can take a while to end, and the next daemon mustn't go on with it.
+                    let _ = self.store.transaction(|tx| {
+                        let Some(mut record) = tx.get_record(SUBAGENT_ARC_KIND, id)? else {
+                            return Ok(());
+                        };
+                        record.body["cancelled"] = json!(true);
+                        put(tx, SUBAGENT_ARC_KIND, id, &record.body)
+                    });
                 }
                 return true;
             }
@@ -388,8 +613,8 @@ impl ChildRegistry {
         )
     }
 
-    /// Marks `interrupted` every saved child still `running` whose process is gone: it stopped
-    /// before the child reported. A child this process or another live one runs is left as it
+    /// Marks `interrupted` every saved child still `running` whose process is gone and that left no
+    /// steps to go on from: it stopped before the child reported. A child this process or another live one runs is left as it
     /// is, and so is one whose process this platform cannot judge. Returns the ids it marked.
     pub(crate) fn reconcile(&self) -> Vec<String> {
         let Ok(records) = self.store.list(SUBAGENT_ARC_KIND) else {
@@ -398,7 +623,7 @@ impl ChildRegistry {
         records
             .iter()
             .filter(|record| record.body["state"].as_str() == Some("running"))
-            .filter(|record| owner_gone(&record.body, true))
+            .filter(|record| owner_gone(&record.body, true) && !self.has_steps(&record.id))
             .filter(|record| self.interrupt_unheld(record))
             .map(|record| record.id.clone())
             .collect()
@@ -426,7 +651,8 @@ impl ChildRegistry {
         } else {
             record.body["boot"].as_str() == Some(boot_id())
         };
-        if gone && self.interrupt_unheld(&record) {
+        // One with steps goes on in the next daemon ([`Self::take_over`]).
+        if gone && !self.has_steps(id) && self.interrupt_unheld(&record) {
             // No process holds it any more: it ended without its result reaching the store.
             return SubagentState::Finished(cut_off(&record));
         }
@@ -437,25 +663,38 @@ impl ChildRegistry {
     /// Marks a saved `running` child `interrupted`, unless this process holds it or its record
     /// changed since it was read. True when it marked it.
     fn interrupt_unheld(&self, record: &Record) -> bool {
+        self.end_unheld(record, cut_off(record))
+    }
+
+    fn end_unheld(&self, record: &Record, result: SubagentResult) -> bool {
         if self.lock().contains_key(&record.id) {
             return false;
         }
         let mut marked = record.body.clone();
         if let Some(fields) = marked.as_object_mut() {
-            fields.insert("state".into(), json!("interrupted"));
-            fields.insert("result".into(), json!(cut_off(record)));
+            let state = match result.status {
+                SubagentStatus::Interrupted => "interrupted",
+                _ => "finished",
+            };
+            fields.insert("state".into(), json!(state));
+            fields.insert("result".into(), json!(result));
         }
-        self.store
-            .cas_update(SUBAGENT_ARC_KIND, &record.id, record.generation, &marked)
-            .is_ok()
+        let marked = self.store.transaction(|tx| {
+            tx.cas_update(SUBAGENT_ARC_KIND, &record.id, record.generation, &marked)?;
+            forget(tx, &record.id)
+        });
+        marked.is_ok()
     }
 
     /// Writes `body` as child `id`'s record, over whatever it held. True when it is saved.
     fn save(&self, id: &str, body: &Value) -> bool {
         self.store
-            .transaction(|tx| match tx.get_record(SUBAGENT_ARC_KIND, id)? {
-                Some(existing) => tx.cas_update(SUBAGENT_ARC_KIND, id, existing.generation, body),
-                None => tx.put_record(SUBAGENT_ARC_KIND, id, body),
+            .transaction(|tx| {
+                put(tx, SUBAGENT_ARC_KIND, id, body)?;
+                if body["state"] != "running" {
+                    forget(tx, id)?;
+                }
+                Ok(())
             })
             .is_ok()
     }
@@ -504,6 +743,59 @@ mod tests {
 
     fn put(store: &ArcStore, id: &str, body: Value) {
         store.put_record(SUBAGENT_ARC_KIND, id, &body).unwrap();
+    }
+
+    /// A child of `registry` whose owner is gone once more.
+    fn orphan(store: &ArcStore, id: &str) {
+        let mut record = store.get_record(SUBAGENT_ARC_KIND, id).unwrap().unwrap();
+        record.body["boot"] = json!("gone");
+        record.body["owner_pid"] = json!(999_999_999);
+        let (generation, body) = (record.generation, &record.body);
+        store
+            .cas_update(SUBAGENT_ARC_KIND, id, generation, body)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_child_is_taken_over_with_its_last_results_and_not_for_ever() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        // Each daemon has a registry of its own.
+        let daemon = || ChildRegistry {
+            store: store.clone(),
+            children: Mutex::default(),
+            reported: Condvar::new(),
+        };
+        let first = daemon();
+        first.start("sub-1", "s", CancelToken::new(), json!({}));
+        assert!(first.save_steps("sub-1", json!({"at": 1}), false));
+        assert!(first.keep_result("sub-1", json!("of step 1")));
+        orphan(&store, "sub-1");
+        assert!(
+            !first.keep_result("sub-1", json!("late")),
+            "it isn't its any more"
+        );
+
+        let second = daemon();
+        let left = second.take_over(3);
+        assert_eq!((left.len(), &left[0].kept), (1, &vec![json!("of step 1")]));
+        // The next step's calls may have the same ids.
+        assert!(second.save_steps("sub-1", json!({"at": 2}), false));
+        orphan(&store, "sub-1");
+        let third = daemon();
+        let left = third.take_over(3);
+        assert_eq!((&left[0].steps["at"], left[0].kept.len()), (&json!(2), 0));
+        // Restarts on purpose don't count, and neither do those before a whole step.
+        third.let_go();
+        orphan(&store, "sub-1");
+        for tried in 1..=3 {
+            let next = daemon();
+            assert_eq!(next.take_over(3).len(), 1, "{tried}");
+            next.save_steps("sub-1", json!({"at": 2}), false);
+            orphan(&store, "sub-1");
+        }
+        assert!(daemon().take_over(3).is_empty());
+        assert_eq!(saved_state_of(&store, "sub-1"), "interrupted");
     }
 
     #[test]

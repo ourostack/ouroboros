@@ -614,6 +614,17 @@ pub(crate) fn find(
     key: &str,
     history: &mut Vec<Message>,
 ) -> ouro_arc::Result<Found> {
+    find_with(store, req, key, history, || store.kept_call_results(key))
+}
+
+/// [`find`], with the results of the calls that had ended in the step it was cut off in from `kept`.
+pub(crate) fn find_with(
+    store: &ArcStore,
+    req: &TurnRequest,
+    key: &str,
+    history: &mut Vec<Message>,
+    kept: impl FnOnce() -> ouro_arc::Result<Vec<serde_json::Value>>,
+) -> ouro_arc::Result<Found> {
     // Read by every attempt, so that none finds what was noted before an earlier one. It only
     // chooses the words, so a turn goes on without it.
     let let_go = store.take_let_go(key).unwrap_or(false);
@@ -634,8 +645,7 @@ pub(crate) fn find(
         if let Some(checkpoint) = waiting {
             return Ok(Found::Approval(Box::new(checkpoint)));
         }
-        let mut kept: Vec<ContentBlock> = store
-            .kept_call_results(key)?
+        let mut kept: Vec<ContentBlock> = kept()?
             .into_iter()
             .filter_map(|result| serde_json::from_value(result).ok())
             .collect();

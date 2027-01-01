@@ -1,19 +1,22 @@
 //! A sub-agent outlives the turn that started it. A later turn of the same conversation checks
 //! on, waits for or cancels it by id, `subagent_wait` hands back its result in one call the
-//! moment it reports, and a child a stopped daemon left `running` reads `interrupted` after the
-//! next daemon starts.
+//! moment it reports. The daemon after one that stopped goes on with a child from its last saved
+//! step, and one that saved none reads `interrupted`.
 //!
 //! Every turn here makes exactly one tool call through the real daemon tool stack, and the test
 //! model replies with that tool's whole result, so each check reads what the tool returned.
 
 use ouro_core::{
     CancelToken, ContentBlock, Effect, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, Role, StopReason, Trust, Usage,
+    ModelStream, Role, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust, Usage,
 };
 use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
-use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use ouro_daemon::{ControlConfig, ControlServer, Daemon, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -677,4 +680,191 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
         "{waited}"
     );
     assert_eq!(waited["evidence_refs"], json!([]), "{waited}");
+}
+
+/// `act` notes what it did. `hang` notes that it began, and never ends.
+struct Acts(PathBuf);
+
+impl ToolExecutor for Acts {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let tool = |name: &str| {
+            ToolDescriptor::new(name, "Acts.", json!({"type": "object"}))
+                .with_effect(Effect::Consequential, false)
+        };
+        vec![tool("act"), tool("hang")]
+    }
+
+    fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        let did = format!("{} {}", call.name, call.input["n"]);
+        let mut file = std::fs::File::options();
+        let file = file.create(true).append(true).open(&self.0);
+        writeln!(file.unwrap(), "{did}").unwrap();
+        if call.name == "hang" {
+            loop {
+                std::thread::park();
+            }
+        }
+        ToolOutcome::ok(format!("did {did}"))
+    }
+}
+
+/// A child told to `WORK` acts once, then acts again and hangs in one step. Once it has the results
+/// of that step, its report is all it was told.
+struct Works;
+
+impl ModelExecutor for Works {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let task = serde_json::to_string(&request.messages[0].content).unwrap();
+        if !task.contains("WORK") || task.contains("/tool") {
+            return GatedModel(Arc::default()).complete(request, cancel);
+        }
+        let steps = request.messages.iter().filter(|m| m.has_tool_use()).count();
+        let uses = |calls: &[(&str, u8)]| {
+            let blocks = calls.iter().map(|(name, n)| {
+                let use_ = ContentBlock::tool_use(format!("c{n}"), *name, json!({"n": n}));
+                Ok(ModelEvent::Block(use_))
+            });
+            let mut events: Vec<_> = blocks.collect();
+            events.push(Ok(ModelEvent::Stop(StopReason::ToolUse)));
+            Ok(Box::new(events.into_iter()) as ModelStream)
+        };
+        match steps {
+            0 => uses(&[("act", 1)]),
+            1 => uses(&[("act", 2), ("hang", 3)]),
+            _ => Ok(reply(serde_json::to_string(&request.messages).unwrap())),
+        }
+    }
+}
+
+fn worker(root: &Path) -> Daemon {
+    let acts = Arc::new(Acts(root.join("did.txt")));
+    Daemon::open(root).unwrap().with_extra_tools(acts)
+}
+
+const STEPS: &str = "subagent_steps";
+
+/// Re-entered by the test below: a daemon whose child acts, for the test to kill. The bundle
+/// arrives on stdin.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_while_its_child_acts() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = PathBuf::from(line.trim());
+    let daemon = worker(&root);
+    let model: Arc<dyn ModelExecutor> = Arc::new(Works);
+    let input = json!({"task": "WORK", "allowed_tools": ["act", "hang"], "max_steps": 3});
+    let spawned = call(&daemon, &model, "job", "subagent_spawn", input);
+    std::fs::write(root.join("id.tmp"), spawned["id"].as_str().unwrap()).unwrap();
+    std::fs::rename(root.join("id.tmp"), root.join("id.txt")).unwrap();
+    std::thread::sleep(Duration::from_secs(600));
+}
+
+#[test]
+fn a_child_goes_on_after_its_daemon_died_and_does_nothing_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let helper = "child_registry::daemon_that_dies_while_its_child_acts";
+    let mut dying = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", helper])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    writeln!(dying.stdin.take().unwrap(), "{}", root.display()).unwrap();
+    let did = || std::fs::read_to_string(root.join("did.txt")).unwrap_or_default();
+    let give_up = Instant::now() + PATIENCE;
+    while !did().contains("hang") || !root.join("id.txt").exists() {
+        assert!(Instant::now() < give_up, "the child never hung: {}", did());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    dying.kill().unwrap();
+    dying.wait().unwrap();
+    let id = std::fs::read_to_string(root.join("id.txt")).unwrap();
+
+    let daemon = Arc::new(worker(&root));
+    assert_eq!(record(&daemon, &id)["state"], "running", "it can go on");
+    let model: Arc<dyn ModelExecutor> = Arc::new(Works);
+    let config = ControlConfig::default();
+    let _server = ControlServer::start(daemon.clone(), model.clone(), None, config).unwrap();
+    let wait = json!({"id": id, "timeout_ms": WAIT.as_millis() as u64});
+    let result = call(&daemon, &model, "job", "subagent_wait", wait);
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(did(), "act 1\nact 2\nhang 3\n", "nothing was done twice");
+    let told = result["summary"].as_str().unwrap();
+    for part in [
+        "did act 1",
+        "did act 2",
+        "may or may not have finished",
+        "You were cut off",
+    ] {
+        assert!(told.contains(part), "no {part:?} in {told}");
+    }
+    let usage = &result["usage"];
+    assert_eq!(
+        usage["input_tokens"], 1,
+        "only its report says what it used"
+    );
+    let store = daemon.arc_store().unwrap();
+    assert!(store.list(STEPS).unwrap().is_empty(), "they go with it");
+    assert!(store.list("subagent_ended_calls").unwrap().is_empty());
+}
+
+/// Leaves child `id` of `job` as a daemon that is gone would, with `steps` if it had saved any.
+fn leave(daemon: &Daemon, id: &str, steps: Option<Value>) {
+    let store = daemon.arc_store().unwrap();
+    let left = json!({
+        "parent_session": "job", "state": "running", "boot": "gone", "owner_pid": 999_999_999,
+        "calls": {"total": 1, "latest": [{"tool": "send", "input": "{}", "outcome": "finished"}]},
+    });
+    store.put_record(SUBAGENT_ARC_KIND, id, &left).unwrap();
+    if let Some(steps) = steps {
+        store.put_record(STEPS, id, &steps).unwrap();
+    }
+}
+
+#[test]
+fn a_child_that_cannot_go_on_is_over_and_its_parent_hears_what_it_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Arc::new(Daemon::open(synthetic_bundle(dir.path())).unwrap());
+    daemon.arc_store().unwrap();
+    // One that this version can't read, one that stops the daemon each time, and one that an older
+    // version ended.
+    leave(&daemon, "sub-odd", Some(json!({"steps": {"spec": "odd"}})));
+    leave(&daemon, "sub-bad", Some(json!({"steps": {}, "tries": 3})));
+    // Cancelled while it was still in a call.
+    leave(&daemon, "sub-stopped", Some(json!({"steps": {}})));
+    let store = daemon.arc_store().unwrap();
+    let mut stopped = store
+        .get_record(SUBAGENT_ARC_KIND, "sub-stopped")
+        .unwrap()
+        .unwrap();
+    stopped.body["cancelled"] = json!(true);
+    let (id, body) = ("sub-stopped", &stopped.body);
+    store
+        .cas_update(SUBAGENT_ARC_KIND, id, stopped.generation, body)
+        .unwrap();
+    store.put_record(STEPS, "sub-over", &json!({})).unwrap();
+    let (_gate, model) = gated_model();
+    let config = ControlConfig::default();
+    let _server = ControlServer::start(daemon.clone(), model.clone(), None, config).unwrap();
+    for id in ["sub-odd", "sub-bad"] {
+        let wait = json!({"id": id, "timeout_ms": WAIT.as_millis() as u64});
+        let result = call(&daemon, &model, "job", "subagent_wait", wait);
+        assert_eq!(result["status"], "interrupted", "{result}");
+        let told = result["summary"].as_str().unwrap();
+        assert!(told.contains("`send` (finished)"), "{told}");
+    }
+    assert_eq!(
+        record(&daemon, "sub-stopped")["result"]["status"],
+        "cancelled"
+    );
+    assert!(store.list(STEPS).unwrap().is_empty());
 }
