@@ -1,7 +1,7 @@
 //! Command watches travel in encrypted copy notes. A copy epoch is evidence of work taken, not
 //! a lease. Explicit controls travel independently, so a returning owner's unpublished pause wins.
 
-use super::{Copies, Note, cancels, lock, place_in_line};
+use super::{BEAT, Copies, Note, SILENT, cancels, lock, place_in_line};
 use crate::Daemon;
 use crate::heart::monitors;
 use ouro_arc::{
@@ -74,17 +74,27 @@ fn apply_control(watch: &mut CommandWatch, control: &CommandWatch) {
 }
 
 impl Copies {
-    /// The command watches this copy's note tells: those that are going, and one that is over only
-    /// while another machine's last note still has it going, or that machine would run it again.
+    /// The command watches this copy's note tells: those that are going, and its own that are over
+    /// only while another machine may still have them going, since that machine would run them again.
     pub(super) fn watches_to_tell(&self) -> ouro_arc::Result<Vec<CommandWatch>> {
-        let (going, hears_all) = {
+        let now = self.clock.now_ms();
+        let (going, quiet, hears_all) = {
             let state = lock(&self.state);
-            let going = state.peers.iter().map(|(machine, peer)| {
+            let peers = state.peers.iter();
+            let going = peers.map(|(machine, peer)| {
                 let ids = peer.note.going().map(String::from);
                 (machine.clone(), ids.collect::<HashSet<_>>())
             });
-            let going = going.collect::<BTreeMap<_, _>>();
-            (going, state.hears_all(self.clock.now_ms()))
+            // One that missed a beat may be restarting, so this is sooner than `alive`. Two beats
+            // is the oldest a note gets in ordinary running: each copy tells before it reads.
+            // (3 chosen by the agent on #6400, 2027-01-01, from a test with both copies well.)
+            let peers = state.peers.values().filter(|p| !p.note.stopped);
+            let quiet = peers.filter(|p| now.saturating_sub(p.moved_ms) >= 3 * BEAT);
+            (
+                going.collect::<BTreeMap<_, _>>(),
+                quiet.map(|p| p.moved_ms).max(),
+                state.hears_all(now),
+            )
         };
         let elsewhere = self.store.elsewhere();
         let mut watches = Vec::new();
@@ -108,16 +118,23 @@ impl Copies {
                 || watch.monitor.paused_from.is_some();
             let owner = watch.task.machine_id.as_deref();
             let theirs = elsewhere(owner);
-            let needed = if watch.over() {
-                // Unheard, a machine may still have one going that moved or was paused.
-                going.values().any(|ids| ids.contains(&rec.id)) || (changed && !hears_all)
-            } else {
+            let needed = if theirs {
                 // Told back to its owner, so that the owner goes on telling its end until it is
                 // known here.
-                let ended = owner.and_then(|owner| going.get(owner));
-                !theirs || ended.is_none_or(|ids| ids.contains(&rec.id))
+                let told = owner.and_then(|owner| going.get(owner));
+                changed && !watch.over() && told.is_none_or(|ids| ids.contains(&rec.id))
+            } else {
+                // A machine may have taken one over and gone quiet before it could say so. It took
+                // none that was made after it was last heard.
+                let unheard = || {
+                    let made = watch.task.created_at_ms.unwrap_or_default();
+                    !hears_all || quiet.is_some_and(|heard| made <= heard.saturating_add(SILENT))
+                };
+                !watch.over()
+                    || going.values().any(|ids| ids.contains(&rec.id))
+                    || (changed && unheard())
             };
-            if !needed || (theirs && !changed) {
+            if !needed {
                 continue;
             }
             let sources = self.store.task_sources(std::slice::from_ref(&watch.task))?;
