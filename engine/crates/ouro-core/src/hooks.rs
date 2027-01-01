@@ -1095,6 +1095,11 @@ fn run_command(
     let mut child = cmd
         .spawn()
         .map_err(|e| Failure::failed(format!("cannot start `{command}`: {e}")))?;
+    let identity = child_identity(&child).map_err(|error| {
+        let _ = child.kill();
+        let _ = child.wait();
+        Failure::failed(format!("cannot identify `{command}`: {error}"))
+    })?;
     if let Some(mut stdin) = child.stdin.take() {
         let mut payload = envelope.to_string();
         if cfg!(windows) {
@@ -1116,7 +1121,7 @@ fn run_command(
             && let Ok(read) = stdout.try_recv()
         {
             if let Err(why) = read {
-                stop_process_group(&mut child);
+                stop_process_group(&mut child, &identity);
                 return Err(Failure::failed(why));
             }
             early = Some(read);
@@ -1125,13 +1130,13 @@ fn run_command(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
-                stop_process_group(&mut child);
+                stop_process_group(&mut child, &identity);
                 return Err(Failure::failed(format!("cannot wait for `{command}`: {e}")));
             }
         }
         let now = Instant::now();
         if now >= deadline {
-            stop_process_group(&mut child);
+            stop_process_group(&mut child, &identity);
             return Err(Failure::timed_out(format!(
                 "timed out after {timeout_ms} ms"
             )));
@@ -1144,8 +1149,7 @@ fn run_command(
         None => match stdout.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(read) => read,
             Err(_) => {
-                kill_group(child.id());
-                let _ = child.wait();
+                stop_process_group(&mut child, &identity);
                 return Err(Failure::timed_out(format!(
                     "timed out after {timeout_ms} ms: the hook exited, but a process it started kept its output open"
                 )));
@@ -1211,11 +1215,29 @@ fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>, cap: usize, strict: bool
     rx
 }
 
+pub struct ChildIdentity {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    inner: crate::process_tree::ChildIdentity,
+}
+
+pub fn child_identity(child: &Child) -> std::io::Result<ChildIdentity> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return crate::process_tree::child_identity(child).map(|inner| ChildIdentity { inner });
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = child;
+        Ok(ChildIdentity {})
+    }
+}
+
 /// Stops a child launched with [`own_process_group`] and everything it started, then reaps it.
-pub fn stop_process_group(child: &mut Child) {
+pub fn stop_process_group(child: &mut Child, _identity: &ChildIdentity) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        if !matches!(crate::process_tree::stop_child(child), Ok(false)) {
+        if !matches!(
+            crate::process_tree::stop_child(child, &_identity.inner),
+            Ok(false)
+        ) {
             let _ = child.kill();
         }
         let _ = child.wait();

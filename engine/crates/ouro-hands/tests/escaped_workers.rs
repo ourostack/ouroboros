@@ -1,7 +1,7 @@
 use ouro_arc::{ArcStore, JobStatus};
 use ouro_core::{ToolContext, Trust};
 use ouro_hands::JobManager;
-use ouro_sandbox::{Sandbox, SandboxSpec, inspect_process, is_alive};
+use ouro_sandbox::{Sandbox, SandboxSpec, inspect_process};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,19 +48,24 @@ fn escaped_workers_job_kill() {
         .map(|&pid| (pid, inspect_process(pid).unwrap().unwrap().start_token))
         .collect();
     let (record, killed) = jobs.kill_if_running(&id).unwrap();
+    let remaining = || {
+        identities
+            .iter()
+            .filter_map(|&(pid, start)| {
+                inspect_process(pid)
+                    .unwrap()
+                    .is_some_and(|info| info.start_token == start)
+                    .then_some(pid)
+            })
+            .collect::<Vec<_>>()
+    };
     let deadline = Instant::now() + Duration::from_secs(3);
-    while pids.iter().copied().any(is_alive) && Instant::now() < deadline {
+    while !remaining().is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let survivors: Vec<_> = pids.iter().copied().filter(|&pid| is_alive(pid)).collect();
+    let survivors = remaining();
     let deadline = Instant::now() + Duration::from_secs(65);
-    let remains = || {
-        identities.iter().any(|&(pid, start)| {
-            inspect_process(pid)
-                .unwrap()
-                .is_some_and(|info| info.start_token == start)
-        })
-    };
+    let remains = || !remaining().is_empty();
     while remains() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

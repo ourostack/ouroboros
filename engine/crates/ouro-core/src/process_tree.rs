@@ -18,17 +18,21 @@ pub fn wait(child: &std::process::Child) -> io::Result<()> {
     .map_err(Into::into)
 }
 
-/// A cached `Child` exit status is not authority to signal the old numeric PID again.
-pub fn stop_child(child: &std::process::Child) -> io::Result<bool> {
-    use rustix::process::{WaitId, WaitIdOptions, waitid};
-    match waitid(
-        WaitId::Pid(valid_pid(child.id())?),
-        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-    ) {
-        Ok(_) => Workers::stop(child.id()).finish_tree(),
-        Err(rustix::io::Errno::CHILD) => Ok(false),
-        Err(error) => Err(error.into()),
+pub struct ChildIdentity(Option<Worker>);
+
+/// Capture immediately after spawn, before any caller can reap the launcher.
+pub fn child_identity(child: &std::process::Child) -> io::Result<ChildIdentity> {
+    Worker::open(child.id()).map(ChildIdentity)
+}
+
+pub fn stop_child(child: &std::process::Child, original: &ChildIdentity) -> io::Result<bool> {
+    let Some(root) = &original.0 else {
+        return Ok(false);
+    };
+    if root.pid() != child.id() || !root.current()? {
+        return Ok(false);
     }
+    Workers::stop_if(child.id(), || root.current()).finish_tree()
 }
 
 /// Observes an exit without releasing the leader's PID before its group is stopped.
@@ -471,18 +475,18 @@ mod tests {
     fn prove(dir: &Path) {
         let pid = ready(dir);
         let deadline = Instant::now() + Duration::from_secs(2);
-        while inspect(pid).unwrap().is_some_and(|info| !info.zombie) && Instant::now() < deadline {
+        while inspect(pid).unwrap().is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let survivor = inspect(pid).unwrap().is_some_and(|info| !info.zombie);
+        let survivor = inspect(pid).unwrap().is_some();
         // On a failed proof, wait for the finite fixture; never reopen a PID to retire it.
         let deadline = Instant::now() + Duration::from_secs(14);
-        while inspect(pid).unwrap().is_some_and(|info| !info.zombie) && Instant::now() < deadline {
+        while inspect(pid).unwrap().is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         eprintln!(
             "test-owned worker={pid}, survivor_before_fixture_retirement={survivor}, still_running={}",
-            inspect(pid).unwrap().is_some_and(|info| !info.zombie)
+            inspect(pid).unwrap().is_some()
         );
         assert!(!survivor, "worker escaped the stop");
     }
@@ -496,8 +500,9 @@ mod tests {
             .stderr(Stdio::null());
         crate::hooks::own_process_group(&mut cmd);
         let mut child = cmd.spawn().unwrap();
+        let identity = crate::hooks::child_identity(&child).unwrap();
         ready(dir.path());
-        crate::hooks::stop_process_group(&mut child);
+        crate::hooks::stop_process_group(&mut child, &identity);
         prove(dir.path());
     }
 
@@ -530,11 +535,23 @@ mod tests {
         cmd.args(["-c", "exit 7"]);
         crate::hooks::own_process_group(&mut cmd);
         let mut child = cmd.spawn().unwrap();
+        let mut original = child_identity(&child).unwrap();
         super::wait(&child).unwrap();
         let retained = super::inspect(child.id()).unwrap().is_some();
         assert_eq!(child.wait().unwrap().code(), Some(7));
         assert!(retained);
-        assert!(!super::stop_child(&child).unwrap());
+        assert!(!super::stop_child(&child, &original).unwrap());
+        let mut replacement_cmd = Command::new("/bin/sleep");
+        replacement_cmd.arg("12");
+        crate::hooks::own_process_group(&mut replacement_cmd);
+        let mut replacement = replacement_cmd.spawn().unwrap();
+        // Model numeric reuse with an old pinned generation, without changing the OS allocator.
+        original.0.as_mut().unwrap().pid = replacement.id();
+        let refused = super::stop_child(&replacement, &original).unwrap();
+        let untouched = replacement.try_wait().unwrap().is_none();
+        replacement.kill().unwrap();
+        replacement.wait().unwrap();
+        assert!(!refused && untouched);
     }
 
     #[test]
