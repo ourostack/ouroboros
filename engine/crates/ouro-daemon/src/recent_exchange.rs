@@ -10,6 +10,7 @@
 use crate::outbound_record::{TakenSends, hide_sessions};
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
+use ouro_core::cut::cut;
 use ouro_core::turn::{
     CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT, WROTE_CALL_PROMPT,
 };

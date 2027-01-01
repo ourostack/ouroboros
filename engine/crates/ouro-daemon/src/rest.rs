@@ -87,10 +87,7 @@ impl Owed {
     fn excerpt(&self, redactor: &SecretRedactor) -> String {
         let text = redactor.redact(&self.text);
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        cut(
-            &redactor.redact(&neutralize_turn_context_tags(&flat)),
-            EXCERPT_CHARS,
-        )
+        cut(&redactor.redact(&neutralize_turn_context_tags(&flat)), 180)
     }
 }
 
