@@ -777,6 +777,25 @@ mod tests {
     }
 
     #[test]
+    fn a_file_in_place_of_a_folder_with_a_script_stops_nothing() {
+        for new in ["#!/bin/sh", "plain"] {
+            let w = World::new();
+            w.sh(&format!(
+                "cd twin.ouro && mkdir deploy && echo 1 > deploy/main.py && echo 1 > deploy/readme.md
+                  git add -A && git -c user.name=o -c user.email=o@x commit -qm old
+                  git push -q origin main && rm -r deploy && echo '{new}' > deploy
+                  git add -A && echo 1 > note.md"
+            ));
+            assert!(w.sync(), "{new}: {:?}", w.line());
+            let main = on_main(&w);
+            for path in ["deploy/main.py", "deploy/readme.md", "note.md"] {
+                assert!(main.contains(path), "{new}: {main}");
+            }
+            assert_eq!(w.sh("cat twin.ouro/deploy"), new);
+        }
+    }
+
+    #[test]
     fn a_staged_file_deleted_before_the_first_commit_stops_nothing() {
         let w = World::new();
         w.sh(

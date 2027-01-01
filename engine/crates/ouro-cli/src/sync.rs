@@ -851,6 +851,17 @@ impl Repo<'_> {
                 }
             }
         }
+        // A file and a folder of the same name can't both be staged, so they go back together.
+        let above = |path: &str| -> Vec<String> {
+            let above = Path::new(path).ancestors().skip(1);
+            above.map(|p| p.to_string_lossy().into_owned()).collect()
+        };
+        let folders: BTreeSet<String> = unstage.iter().flat_map(|path| above(path)).collect();
+        let paths = || staged.iter().map(|(_, _, path)| *path);
+        unstage.extend(paths().filter(|path| folders.contains(*path)));
+        let beneath = |path: &&str| above(path).iter().any(|p| unstage.contains(p.as_str()));
+        let beneath: Vec<&str> = paths().filter(beneath).collect();
+        unstage.extend(beneath);
         if self.staged_tree()? != tree {
             return self.start_over(&before, again, RESTAGED.into());
         }
