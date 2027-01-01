@@ -51,6 +51,8 @@ struct MockHostInner {
     accepts: Arc<AtomicBool>,
     /// The messages it has had, across connections, so an ack says when one came before.
     keys: Mutex<HashSet<String>>,
+    /// How many connections have shaken hands.
+    served: AtomicU64,
 }
 
 impl Connector for MockConnector {
@@ -101,7 +103,11 @@ fn serve(inner: &MockHostInner, conn: Connection) {
         paused: false,
         outbound_recovery: true,
     };
-    *lock(&inner.to_plugin) = Some(writer);
+    let mine = {
+        let mut to_plugin = lock(&inner.to_plugin);
+        *to_plugin = Some(writer);
+        inner.served.fetch_add(1, Ordering::SeqCst) + 1
+    };
     if let Some(w) = lock(&inner.to_plugin).as_mut() {
         let _ = w.send(&Frame::ok(id, &result));
     }
@@ -122,7 +128,11 @@ fn serve(inner: &MockHostInner, conn: Connection) {
         }
         let _ = inner.frames.send(frame);
     }
-    *lock(&inner.to_plugin) = None;
+    // A dropped connection can end after the one that replaced it began.
+    let mut to_plugin = lock(&inner.to_plugin);
+    if inner.served.load(Ordering::SeqCst) == mine {
+        *to_plugin = None;
+    }
 }
 
 impl MockHost {
@@ -142,6 +152,7 @@ impl MockHost {
             auto_ack,
             accepts: Arc::clone(&accepts),
             keys: Mutex::default(),
+            served: AtomicU64::new(0),
         });
         let host = MockHost {
             to_plugin,

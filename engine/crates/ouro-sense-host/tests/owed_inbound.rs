@@ -591,8 +591,13 @@ fn held_by_a_pause() -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
     held_by_a_pause_on(fixed_build())
 }
 
-fn held_by_a_pause_on(
+fn held_by_a_pause_on(build: (Arc<FnRunner>, Seen)) -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
+    held_by_a_pause_shown(build, text_caps())
+}
+
+fn held_by_a_pause_shown(
     (next_build, seen): (Arc<FnRunner>, Seen),
+    caps: Capabilities,
 ) -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
     let (runner, _) = poisoned_build();
     let d = start(None, "v1", runner, T15);
@@ -604,7 +609,8 @@ fn held_by_a_pause_on(
     let d = start_with(Some(dir), "v2", next_build, T15 + HOUR, |cfg| {
         cfg.outbound_retry_ms = vec![0, 0];
     });
-    let (client, rec) = connected(&d);
+    let (client, rec) = connect(&d.rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
     assert!(d.rig.host.wait_idle(T));
     assert!(owed_turns(&seen).is_empty(), "held while paused");
     (d, client, rec, seen)
@@ -629,9 +635,14 @@ fn resume(d: &Daemon, rec: &Recorder, flag: &str) {
 
 #[test]
 fn a_reply_held_by_a_second_pause_goes_out_once_at_the_next_resume() {
-    for flag in ["paused", "paused:chat"] {
+    // The last waited too long behind another message, so the sense never began it.
+    for (flag, error) in [
+        ("paused", RpcError::paused("sense is paused")),
+        ("paused:chat", RpcError::paused("sense is paused")),
+        ("paused", RpcError::too_late()),
+    ] {
         let (d, client, rec, _) = held_by_a_pause();
-        paused_during_the_next_send(&d, &rec, flag, RpcError::paused("sense is paused"));
+        paused_during_the_next_send(&d, &rec, flag, error);
         resume(&d, &rec, "paused");
         assert_eq!(sent_to(&rec, GROUP).len(), 1, "{flag}: tried once");
         assert_eq!(owed(&d).len(), 1, "{flag}: still owed");
@@ -645,6 +656,30 @@ fn a_reply_held_by_a_second_pause_goes_out_once_at_the_next_resume() {
         assert_eq!(sent_to(&rec, GROUP).len(), 1, "{flag}: answered once");
         stop(d, client);
     }
+}
+
+/// Its first words are in the chat already, so writing it again would show it twice.
+#[test]
+fn a_streamed_reply_whose_end_came_too_late_is_not_written_again() {
+    let seen: Seen = Arc::default();
+    let kept = seen.clone();
+    let streams = FnRunner::new(move |req, on_delta| {
+        kept.lock().unwrap().push(req.clone());
+        on_delta("Sorry Juno, ");
+        TurnReply::Text("Sorry Juno, I'm here.".into())
+    });
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..text_caps()
+    };
+    let (d, client, rec, seen) = held_by_a_pause_shown((streams, seen), caps);
+    paused_during_the_next_send(&d, &rec, "paused", RpcError::too_late());
+    resume(&d, &rec, "paused");
+    let ended = |o: &OutboundParams| o.kind == OutboundKind::StreamFinal;
+    assert!(rec.outbound.lock().unwrap().iter().any(ended));
+    resume(&d, &rec, "paused");
+    assert_eq!(owed_turns(&seen).len(), 1, "written once");
+    stop(d, client);
 }
 
 #[test]

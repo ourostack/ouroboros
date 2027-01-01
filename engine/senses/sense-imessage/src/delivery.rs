@@ -3,6 +3,7 @@
 
 use crate::api::{BlueBubblesApi, ReplyTarget};
 use crate::format::Bubble;
+use crate::outbound::lock;
 use crate::sent_row::{Content, Sought};
 use ouro_sense_sdk::{DeliveryReceipt, OutboundParams, RpcError, code, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -14,6 +15,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub(super) fn uncertain(why: &str) -> RpcError {
@@ -114,8 +116,9 @@ impl Part {
 const NOT_STARTED: &str = "";
 
 pub(super) struct Book {
-    db: Connection,
-    // The SDK serializes requests. A replacement process must not race its predecessor.
+    // Held for one step at a time, never across a post, so chats don't wait for each other. The
+    // SDK keeps one chat's requests in order. A replacement process must not race its predecessor.
+    db: Mutex<Connection>,
     _owner: Option<Owner>,
 }
 
@@ -172,17 +175,17 @@ impl Book {
              CREATE INDEX IF NOT EXISTS pending ON parts(content) WHERE since IS NOT NULL AND guid IS NULL;
              COMMIT;"
         )?;
-        Ok(Self { db, _owner: owner })
+        Ok(Self {
+            db: Mutex::new(db),
+            _owner: owner,
+        })
     }
 
     #[cfg(test)]
     pub fn durability(&self) -> (String, i64) {
-        let journal = self
-            .db
-            .pragma_query_value(None, "journal_mode", |r| r.get(0));
-        let synchronous = self
-            .db
-            .pragma_query_value(None, "synchronous", |r| r.get(0));
+        let db = lock(&self.db);
+        let journal = db.pragma_query_value(None, "journal_mode", |r| r.get(0));
+        let synchronous = db.pragma_query_value(None, "synchronous", |r| r.get(0));
         (journal.unwrap(), synchronous.unwrap())
     }
 
@@ -200,8 +203,7 @@ impl Book {
             map.remove("seq");
         }
         let request = fingerprint((api.server(), payload))?;
-        let saved = self
-            .db
+        let saved = lock(&self.db)
             .query_row(
                 "SELECT request, plan, receipt FROM sends WHERE key=?1",
                 [&key],
@@ -255,7 +257,7 @@ impl Book {
 }
 
 pub(super) struct Delivery<'a> {
-    db: &'a Connection,
+    db: &'a Mutex<Connection>,
     api: &'a BlueBubblesApi,
     p: &'a OutboundParams,
     key: String,
@@ -274,8 +276,8 @@ impl Delivery<'_> {
     // file for a file-only send. Do not need the original files after completion.
     fn validate(&self, receipt: &DeliveryReceipt) -> Result<String, RpcError> {
         let invalid = || uncertain("the saved receipt and its parts disagree");
-        let mut stmt = self
-            .db
+        let db = lock(self.db);
+        let mut stmt = db
             .prepare(
                 "SELECT slot,guid,since,until_ms,content FROM parts WHERE key=?1 ORDER BY slot",
             )
@@ -316,8 +318,7 @@ impl Delivery<'_> {
         if ids.remove(primary) != receipt.external_message_id || ids != receipt.other_message_ids {
             return Err(invalid());
         }
-        let plan: String = self
-            .db
+        let plan: String = db
             .query_row("SELECT plan FROM sends WHERE key=?1", [&self.key], |r| {
                 r.get(0)
             })
@@ -358,7 +359,8 @@ impl Delivery<'_> {
                 ))
             };
         }
-        let tx = self.db.unchecked_transaction().map_err(storage)?;
+        let db = lock(self.db);
+        let tx = db.unchecked_transaction().map_err(storage)?;
         let saved = tx
             .execute(
                 "INSERT INTO sends(key,request,plan) VALUES(?1,?2,?3)
@@ -389,7 +391,7 @@ impl Delivery<'_> {
     /// After a restart the host asks with a recovery request, which sends only what the book
     /// knows. A real plan is saved before the first post, so this record proves there was none.
     fn save_not_started(&self) -> Result<(), RpcError> {
-        self.db
+        lock(self.db)
             .execute(
                 "INSERT INTO sends(key,request,plan) VALUES(?1,?2,?3) ON CONFLICT(key) DO NOTHING",
                 params![self.key, self.request, NOT_STARTED],
@@ -405,8 +407,7 @@ impl Delivery<'_> {
         deadline: Instant,
         post: Option<impl FnOnce(&str) -> Result<String, RpcError>>,
     ) -> Result<String, RpcError> {
-        let (since, until, guid, identity) = self
-            .db
+        let (since, until, guid, identity) = lock(self.db)
             .query_row(
                 "SELECT since,until_ms,guid,content FROM parts WHERE key=?1 AND slot=?2",
                 params![self.key, slot],
@@ -429,8 +430,7 @@ impl Delivery<'_> {
         let guid = if let Some(since) = since {
             let until = until.ok_or_else(|| uncertain("the send window is missing"))?;
             let guid = part.matching_guid(self, since, until, deadline)?;
-            let ambiguous: bool = self
-                .db
+            let ambiguous: bool = lock(self.db)
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM parts WHERE guid=?1)
                     OR EXISTS(SELECT 1 FROM parts WHERE content=?2 AND key<>?3 AND since IS NOT NULL
@@ -450,7 +450,7 @@ impl Delivery<'_> {
             // A later identical message on another device is not evidence for this request.
             let since = now_ms();
             let until = since.saturating_add(self.api.timeout().as_millis() as u64);
-            let reserved = self.db
+            let reserved = lock(self.db)
                 .execute(
                     "UPDATE parts SET since=?3,until_ms=?4 WHERE key=?1 AND slot=?2 AND since IS NULL AND guid IS NULL",
                     params![self.key, slot, since, until],
@@ -471,7 +471,7 @@ impl Delivery<'_> {
                 }
             }
         };
-        self.db
+        lock(self.db)
             .execute(
                 "UPDATE parts SET guid=?3 WHERE key=?1 AND slot=?2",
                 params![self.key, slot, guid],
@@ -483,8 +483,8 @@ impl Delivery<'_> {
     /// The parts that went out, and whether any other may have. An earlier try can have sent a
     /// later part, so the part being sent now says nothing about the rest.
     pub fn progress(&self) -> Result<(Vec<usize>, bool), RpcError> {
-        let mut stmt = self
-            .db
+        let db = lock(self.db);
+        let mut stmt = db
             .prepare(
                 "SELECT slot, guid IS NOT NULL FROM parts WHERE key=?1 AND since IS NOT NULL ORDER BY slot",
             )
@@ -502,7 +502,7 @@ impl Delivery<'_> {
     }
 
     pub fn failed(&self, slot: usize) -> Result<(), RpcError> {
-        self.db
+        lock(self.db)
             .execute(
                 "UPDATE parts SET since=NULL,until_ms=NULL,guid=NULL WHERE key=?1 AND slot=?2",
                 params![self.key, slot],
@@ -519,8 +519,7 @@ impl Delivery<'_> {
             proof: self.validate(&receipt)?,
             receipt,
         };
-        let updated = self
-            .db
+        let updated = lock(self.db)
             .execute(
                 "UPDATE sends SET receipt=?2 WHERE key=?1 AND receipt IS NULL",
                 params![self.key, serde_json::to_string(&saved).map_err(storage)?],

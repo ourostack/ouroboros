@@ -5,7 +5,7 @@
 use ouro_sense_sdk::transport::FrameWriter;
 use ouro_sense_sdk::{
     Capabilities, DeliveryReceipt, Frame, HostMeta, Limits, OutboundParams, PauseParams, RpcError,
-    code, method,
+    START_WITHIN, code, method,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -107,6 +107,31 @@ fn checked_receipt(params: &OutboundParams, value: Value) -> Result<Value, LinkE
 struct PendingRequest {
     tx: Sender<Reply>,
     on_ok: Option<OnOkHook>,
+    /// The chat whose line in the sense it waits in.
+    chat: Option<String>,
+    until: Instant,
+}
+
+/// How far into a send's own wait it may still be started. #5629, 2026-12-31: what is left of the
+/// host's 15 s after the 10 s an iMessage may take (`VERDICT_BY`).
+const LATEST_START: Duration = Duration::from_secs(5);
+
+/// The chat whose messages `method` keeps its place among. The sense handles those in order.
+fn chat_of(method: &str, params: &Value) -> Option<String> {
+    let waits = matches!(
+        method,
+        method::OUTBOUND
+            | method::RECOVER_OUTBOUND
+            | method::OUTBOUND_RECEIPT
+            | method::REACTION
+            | method::ANSWERED
+    );
+    let chat = params["conversation_id"].as_str().filter(|_| waits);
+    chat.map(str::to_string)
+}
+
+fn left(until: Instant) -> Duration {
+    until.saturating_duration_since(Instant::now())
 }
 
 pub struct SenseLink {
@@ -289,19 +314,19 @@ impl SenseLink {
     }
 
     /// Keep the original response address live while checking the receipt. The
-    /// SDK processes frames in order, so even an older sense can answer late.
+    /// SDK processes a chat's frames in order, so even an older sense can answer late.
     pub(crate) fn send_imessage(
         &self,
         params: &OutboundParams,
         timeout: Duration,
     ) -> Result<Value, LinkError> {
-        let (id, rx) = self.begin_request(method::OUTBOUND, params, None, None)?;
+        let (id, rx, until) = self.begin_request(method::OUTBOUND, params, timeout, None, None)?;
         let receipt = |reply: Reply| {
             reply
                 .map_err(LinkError::Rejected)
                 .and_then(|v| checked_receipt(params, v))
         };
-        let mut original = match rx.recv_timeout(timeout) {
+        let mut original = match rx.recv_timeout(left(until)) {
             Ok(reply) => receipt(reply),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(LinkError::Disconnected),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(LinkError::Timeout),
@@ -365,8 +390,8 @@ impl SenseLink {
         on_ok: Option<OnOkHook>,
         original: Option<u64>,
     ) -> Result<Value, LinkError> {
-        let (id, rx) = self.begin_request(method, params, on_ok, original)?;
-        match rx.recv_timeout(timeout) {
+        let (id, rx, until) = self.begin_request(method, params, timeout, on_ok, original)?;
+        match rx.recv_timeout(left(until)) {
             Ok(reply) => reply.map_err(LinkError::Rejected),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 lock(&self.pending).remove(&id);
@@ -376,16 +401,21 @@ impl SenseLink {
         }
     }
 
+    /// Also returns when to give up on the answer: `timeout` after its turn, which comes no later
+    /// than the host gives up on what it already asked for in the same chat.
     fn begin_request(
         &self,
         method: &str,
         params: &impl Serialize,
+        timeout: Duration,
         on_ok: Option<OnOkHook>,
         original: Option<u64>,
-    ) -> Result<(u64, mpsc::Receiver<Reply>), LinkError> {
+    ) -> Result<(u64, mpsc::Receiver<Reply>, Instant), LinkError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         let value = serde_json::to_value(params).unwrap_or(Value::Null);
+        let chat = chat_of(method, &value);
+        let mut until = Instant::now() + timeout;
         self.send_stamped(
             |p| {
                 // Admit under the writer lock so another request can't jump the
@@ -395,14 +425,36 @@ impl SenseLink {
                     return Err(LinkError::BeforeWrite);
                 }
                 if method == method::OUTBOUND_RECEIPT
-                    && pending.keys().any(|id| Some(*id) != original)
+                    && pending
+                        .iter()
+                        .any(|(id, ahead)| Some(*id) != original && ahead.chat == chat)
                 {
                     return Err(LinkError::Rejected(RpcError::new(
                         code::UNCONFIRMED,
                         format!("the {} sense is busy", self.sense_id),
                     )));
                 }
-                pending.insert(id, PendingRequest { tx, on_ok });
+                let ahead = pending
+                    .values()
+                    .filter(|p| chat.is_some() && p.chat == chat);
+                let now = Instant::now();
+                let turn = ahead.map(|p| p.until).fold(now, Instant::max);
+                until = turn + timeout;
+                // Only what starts something new: a lookup or a recovery is of use however late.
+                if matches!(method, method::OUTBOUND | method::REACTION)
+                    && let Value::Object(map) = &mut *p
+                {
+                    let start_within = turn - now + LATEST_START.min(timeout / 3);
+                    let ms = u64::try_from(start_within.as_millis()).unwrap_or(u64::MAX);
+                    map.insert(START_WITHIN.into(), Value::from(ms));
+                }
+                let waiting = PendingRequest {
+                    tx,
+                    on_ok,
+                    chat,
+                    until,
+                };
+                pending.insert(id, waiting);
                 Ok(Frame::Request {
                     id,
                     method: method.into(),
@@ -411,7 +463,7 @@ impl SenseLink {
             },
             value,
         )?;
-        Ok((id, rx))
+        Ok((id, rx, until))
     }
 
     /// Replies to a plugin request (responses carry no host metadata).
@@ -527,12 +579,19 @@ mod tests {
                 link.begin_request(
                     method::OUTBOUND_RECEIPT,
                     &Delayed(started, wait),
+                    Duration::from_secs(5),
                     None,
                     None,
                 )
             });
             preparing.recv_timeout(Duration::from_secs(5))?;
-            let (upload, _waiter) = link.begin_request(method::OUTBOUND, &json!({}), None, None)?;
+            let (upload, _waiter, _) = link.begin_request(
+                method::OUTBOUND,
+                &json!({}),
+                Duration::from_secs(5),
+                None,
+                None,
+            )?;
             release.send(())?;
             assert!(matches!(lookup.join(), Ok(Err(LinkError::Rejected(_)))));
             link.complete(upload, Ok(json!({})));
@@ -540,6 +599,40 @@ mod tests {
             assert_eq!(lock(&link.writer).seq, 1);
             Ok(())
         })
+    }
+
+    #[test]
+    fn a_send_says_how_soon_it_must_start_and_a_recovery_does_not()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct Wire(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Wire {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                lock(&self.0).extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let link = SenseLink::new(
+            "telegram",
+            Capabilities::default(),
+            Limits::default(),
+            "test".into(),
+            FrameWriter::new(Box::new(Wire(Arc::clone(&wire)))),
+            Arc::new(|| {}),
+            false,
+        );
+        let asked = |method: &str| {
+            lock(&wire).clear();
+            let send = json!({"conversation_id": "c1"});
+            link.begin_request(method, &send, Duration::from_secs(60), None, None)?;
+            Ok::<_, LinkError>(String::from_utf8_lossy(&lock(&wire)).contains(START_WITHIN))
+        };
+        assert!(asked(method::OUTBOUND)?);
+        assert!(!asked(method::RECOVER_OUTBOUND)?);
+        Ok(())
     }
 
     #[test]
@@ -554,12 +647,21 @@ mod tests {
             Arc::new(|| {}),
             false,
         );
-        let send = serde_json::from_value(json!({
+        let send: OutboundParams = serde_json::from_value(json!({
             "nonce":"test","seq":1,"idempotency_key":"text","transport":"imessage",
             "conversation_id":"test","kind":"message","text":"Where?"
         }))?;
-        let (upload, _waiter) = link.begin_request(method::OUTBOUND, &send, None, None)?;
         let wait = Duration::from_millis(500);
+        let (upload, _waiter, first) =
+            link.begin_request(method::OUTBOUND, &send, wait, None, None)?;
+        // What waits behind it has that much longer. Another chat has nothing ahead of it.
+        let (behind, _, second) = link.begin_request(method::OUTBOUND, &send, wait, None, None)?;
+        assert_eq!(second, first + wait);
+        link.complete(behind, Ok(json!({})));
+        let mut elsewhere = send.clone();
+        elsewhere.conversation_id = "another chat".into();
+        let looked = link.imessage_receipt(&elsewhere, Duration::ZERO);
+        assert!(matches!(looked, Err(LinkError::Timeout)));
         assert!(matches!(
             link.imessage_receipt(&send, wait),
             Err(LinkError::Rejected(_))
@@ -568,7 +670,7 @@ mod tests {
         std::thread::scope(|scope| {
             let sending = scope.spawn(|| link.send_imessage(&send, wait));
             // Wait until the original wait elapsed and the fallback was admitted or deferred.
-            let end = Instant::now() + wait * 2;
+            let end = Instant::now() + wait * 4;
             while link.next_id.load(Ordering::SeqCst) < text + 2 && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(1));
             }

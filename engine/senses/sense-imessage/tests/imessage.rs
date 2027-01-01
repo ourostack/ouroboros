@@ -180,7 +180,7 @@ impl Posts {
 }
 
 // The SDK bumps this counter just before calling the handler, releasing the counter lock
-// first. Never inspect the handler's delivery book: the send holds it across HTTP.
+// first.
 fn dispatched(sense: &IMessageSense) -> u64 {
     sense
         .client()
@@ -3771,4 +3771,63 @@ fn a_streamed_message_that_ends_in_parts_names_each() {
     let texts = count_calls(&calls, "/message/text");
     assert!(texts > 1);
     assert_eq!(receipt.other_message_ids.len(), texts - 1);
+}
+
+/// BlueBubbles takes one chat's file slowly. A text to another chat goes out meanwhile.
+#[test]
+fn a_file_going_up_holds_up_no_other_chat() {
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let addr = server.server_addr().to_ip().unwrap();
+    let (going, is_going) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(released));
+    std::thread::spawn(move || {
+        for mut req in server.incoming_requests() {
+            let (going, released) = (going.clone(), Arc::clone(&released));
+            std::thread::spawn(move || {
+                let _ = std::io::copy(req.as_reader(), &mut std::io::sink());
+                let guid = if req.url().starts_with("/api/v1/message/attachment") {
+                    let _ = going.send(());
+                    let _ = released.lock().unwrap().recv();
+                    "file-1"
+                } else {
+                    "text-1"
+                };
+                let body = json!({"status": 200, "data": {"guid": guid}}).to_string();
+                let _ = req.respond(tiny_http::Response::from_string(body));
+            });
+        }
+    });
+    let staging = tempfile::tempdir().unwrap();
+    let file = staging.path().join("note.txt");
+    std::fs::write(&file, b"note").unwrap();
+    let mut cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{addr}"),
+        "password",
+        "secret",
+        staging.path().to_path_buf(),
+    );
+    cfg.outbound.verdict_wait = Duration::ZERO;
+    let (host, connector) = MockHost::new("beside", Limits::default(), true);
+    let sense =
+        IMessageSense::start(cfg, "beside", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    let wait = Duration::from_secs(10);
+    assert!(sense.client().wait_connected(wait));
+
+    let mut upload = garden_reply("upload", Some(&file));
+    upload.in_reply_to = None;
+    upload.text.clear();
+    assert!(host.push(method::OUTBOUND, &upload, Some(1)));
+    is_going.recv_timeout(wait).unwrap();
+    let mut text = garden_reply("text", None);
+    text.in_reply_to = None;
+    text.conversation_id = "meadow".into();
+    assert!(host.push(method::OUTBOUND, &text, Some(2)));
+    let meanwhile = host.recv_response(2, wait);
+    release.send(()).unwrap();
+    assert!(matches!(meanwhile, Some(Ok(_))), "{meanwhile:?}");
+    let uploaded = host.recv_response(1, wait);
+    assert!(matches!(uploaded, Some(Ok(_))), "{uploaded:?}");
+    sense.stop();
 }
