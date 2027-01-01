@@ -1233,10 +1233,15 @@ fn a_call_to_somebody_with_a_chat_goes_in_it_and_its_turn_rings() {
     for part in ["session owner", NORA, "Is Friday fine?", "to settle dinner"] {
         assert!(brought[0].contains(part), "{part} in {brought:?}");
     }
+    assert!(
+        !brought[0].contains("share this number"),
+        "only she has it: {brought:?}"
+    );
     // Only the chat's own turn rang, in its own words.
     let rung = k.w.asked();
     assert_eq!(rung.len(), 1, "{rung:?}");
     assert_eq!(rung[0]["opening"], "Hi Nora, it's me.");
+    assert_eq!(rung[0]["purpose"], "to settle dinner");
     assert_eq!(k.texts.0.lock().unwrap().len(), 2);
 }
 
@@ -1493,7 +1498,19 @@ fn a_call_to_a_number_two_people_share_says_who_it_is_for() {
     // He has no chat yet, so there is none to ask in.
     let (error, rang) = k.w.call(Trust::Family, ring(json!("Omar")));
     assert!(!error && rang.contains("answered"), "{rang}");
-    assert_eq!(k.w.asked().len(), 1);
+    let asked = k.w.asked();
+    assert_eq!(asked.len(), 1);
+    let told = |call: &Value, whose: &str| {
+        let purpose = call["purpose"].as_str().unwrap();
+        for part in [
+            "Nora and Omar",
+            whose,
+            "who it is before you say anything private",
+        ] {
+            assert!(purpose.contains(part), "{part} in {purpose}");
+        }
+    };
+    told(&asked[0], "for Omar");
 
     k.sends_as(
         "omar@example.com",
@@ -1509,6 +1526,14 @@ fn a_call_to_a_number_two_people_share_says_who_it_is_for() {
         k.idle();
     }
     assert_eq!((k.brought().len(), k.w.asked().len()), (2, 3));
+    // The chat's turn hears it before it picks the first words, and so does the voice on the call.
+    for brought in k.brought() {
+        for part in ["Nora and Omar", "anything private"] {
+            assert!(brought.contains(part), "{part} in {brought}");
+        }
+    }
+    told(&k.w.asked()[1], "for Omar");
+    told(&k.w.asked()[2], "for Nora");
 }
 
 #[test]

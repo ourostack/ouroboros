@@ -1826,9 +1826,18 @@ impl DaemonTools {
             false => input["opening"].as_str().unwrap_or_default().trim(),
         };
         let copies = self.copies.get().filter(|_| made_here);
-        let input = json!({
+        // Whom the call is for, which matters only on a number several people have.
+        let named = match &put {
+            Some((_, call)) => call["for"].as_str(),
+            None => named,
+        };
+        let shared = (self.host()).and_then(|h| h.shared_line(to, named));
+        let mut input = json!({
             "sense": VOICE_SENSE, "to": to, "purpose": call["purpose"], "opening": opening
         });
+        if let Some(named) = named.filter(|_| shared.is_some()) {
+            input["for"] = json!(named);
+        }
         // Somebody with a chat is rung only from it, so that no two of the agent's sessions talk to
         // them at once. A call that already began goes on as it did.
         let begun = |host: &Host| -> ouro_arc::Result<bool> {
@@ -1848,10 +1857,11 @@ impl DaemonTools {
                 "" => String::new(),
                 why => format!("\nWhy: {why}"),
             };
-            let call = json!({"to": to_dial(to), "purpose": purpose});
+            let call = json!({"to": to_dial(to), "purpose": purpose, "for": named});
+            let shared = shared.map_or(String::new(), |shared| format!("{shared}\n"));
             let text = format!(
                 "It wants to ring the person here, at {}. Nobody was rung. This was so at {}.\n\
-                 First words: {opening}{why}\n\nWhether they're rung is decided here: ring them with \
+                 {shared}First words: {opening}{why}\n\nWhether they're rung is decided here: ring them with \
                  `voice_call` in first words of your own, write to them instead, or leave it. If that session needs to know \
                  what came of it, tell it.",
                 to_dial(to),
@@ -1928,7 +1938,12 @@ impl DaemonTools {
             receipt["replayed"] = json!(true);
             return Ok(receipt.to_string());
         }
-        let mut args = json!({"to": to, "purpose": purpose, "opening": opening, "key": key});
+        // The voice knows nothing of who else may pick up unless it's told.
+        let told = match shared {
+            Some(shared) => format!("{purpose}\n{shared}"),
+            None => purpose.to_string(),
+        };
+        let mut args = json!({"to": to, "purpose": told.trim(), "opening": opening, "key": key});
         if follows {
             args["follow"] = json!(true);
         }
@@ -2835,7 +2850,7 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "properties": {
                         "to": {"type": "string", "description": "To call someone (with `opening`): the number, in E.164 form, for example `+15551234567`."},
-                        "for": {"type": "string", "description": "Who it's for, by name or friend id, when several people have the number."},
+                        "for": {"type": "string", "description": "Who it's for, by name or friend id, when several people have the number. Any of them may pick up, so keep anything private out of `opening`."},
                         "opening": {"type": "string", "description": "Your first words, exactly as they'll hear them: who you are and what you'd like, in one or two short sentences. Whoever picks up hangs up on silence, so it's said for you, with no turn first."},
                         "purpose": {"type": "string", "description": "Why you're calling: what to find out or settle, every fact they may ask for, and what may be agreed to without asking you. Your voice knows nothing else about it. Below Family, a call put here keeps its own."},
                         "call_id": {"type": "string", "description": "Instead of `to`: the call to answer a question on, or to stay with."},

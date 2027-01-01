@@ -10085,6 +10085,33 @@ mod phone {
         assert_eq!(calls_left(&w), "");
     }
 
+    #[test]
+    fn a_phone_call_by_another_copy_says_who_shares_the_number() {
+        let (w, first, second, phone) = phone_on_the_first();
+        for machine in ["mini", "studio"] {
+            for (id, name) in [("nora", "Nora"), ("omar", "Omar")] {
+                let who = json!({
+                    "id": id,
+                    "name": name,
+                    "trustLevel": "family",
+                    "externalIds": [{"provider": "voice", "externalId": "+15550142"}],
+                });
+                let file = w.root(machine).join(format!("friends/{id}.json"));
+                std::fs::write(file, who.to_string()).unwrap();
+            }
+        }
+        let daemon = Arc::clone(&second.daemon);
+        let input = json!({"to": "+15550142", "for": "Omar", "opening": "Hi!"});
+        let rings = std::thread::spawn(move || tool_by(&daemon, "voice_call", &input));
+        let receipt = until_sent(&w, &[&first, &second], rings).unwrap();
+        assert_eq!(receipt["via"], "mini");
+        let rung = phone.rung.lock().unwrap().clone();
+        let purpose = rung[0]["purpose"].as_str().unwrap();
+        for part in ["Nora and Omar share this number", "this call is for Omar"] {
+            assert!(purpose.contains(part), "{part} in {purpose}");
+        }
+    }
+
     /// The turn that asked for it is on the other machine, so nobody could answer the voice there.
     #[test]
     fn a_phone_call_for_another_copy_is_not_the_voices_to_hold() {

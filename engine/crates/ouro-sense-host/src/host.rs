@@ -108,6 +108,11 @@ const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
 // 3 s: agent ouroboros 2026-12-30, a look that asks answers within 5 (ouroboros#5551); guess
 const CHECK_SOON: Duration = Duration::from_secs(3);
 
+/// Whether `who`, a name or an id, is `friend`.
+fn is_called(friend: &FriendRecord, who: &str) -> bool {
+    friend.id == who || friend.name.eq_ignore_ascii_case(who)
+}
+
 /// How long to wait for a message's receipt. A sense may send its text in several messages, and
 /// upload its files one at a time.
 fn receipt_timeout(transport: &str, attachments: &[AttachmentRef]) -> Duration {
@@ -2423,6 +2428,37 @@ impl Host {
         hears.then(|| relay::asked(&person))
     }
 
+    fn who_has(&self, number: &str) -> Vec<FriendRecord> {
+        let calls =
+            |id: &friends::ExternalId| friends::CALLER.iter().any(|t| id.matches(t, number, None));
+        let mut have_it = self.inner.friends.records();
+        have_it.retain(|f| f.external_ids.iter().any(calls));
+        have_it
+    }
+
+    /// What a call to `number` for `named` has to allow for, when several people have that number.
+    pub fn shared_line(&self, number: &str, named: Option<&str>) -> Option<String> {
+        let have_it = self.who_has(number);
+        let [first @ .., last] = &have_it[..] else {
+            return None;
+        };
+        let first: Vec<_> = first.iter().map(|f| f.name.as_str()).collect();
+        let meant = named.and_then(|who| have_it.iter().find(|f| is_called(f, who)));
+        let whose = meant.map_or(String::new(), |f| {
+            format!(", and this call is for {}", f.name)
+        });
+        (!first.is_empty()).then(|| {
+            format!(
+                "{} and {} share this number{whose}. Any of them may pick up and hear the first \
+                 words, so find out who it is before you say anything private. If any of it is \
+                 private, a voicemail says only who you are, who it's for and to ring back, not what \
+                 it's about.",
+                first.join(", "),
+                last.name
+            )
+        })
+    }
+
     /// The one-to-one chat that whoever has the phone `number` wrote in last, when `session` isn't
     /// one of theirs. `None` for somebody with no such chat. A number several people have doesn't say
     /// whose chat may hear what the call is about, so `named` has to: a friend's name or id.
@@ -2432,14 +2468,9 @@ impl Host {
         named: Option<&str>,
         session: &str,
     ) -> Result<Option<(String, InboundParams)>, String> {
-        let friends = &self.inner.friends;
-        let calls =
-            |id: &friends::ExternalId| friends::CALLER.iter().any(|t| id.matches(t, number, None));
-        let mut have_it = friends.records();
-        have_it.retain(|f| f.external_ids.iter().any(calls));
-        let is = |f: &&FriendRecord, who: &str| f.id == who || f.name.eq_ignore_ascii_case(who);
+        let have_it = self.who_has(number);
         let meant: Vec<_> = match named {
-            Some(who) => have_it.iter().filter(|f| is(f, who)).collect(),
+            Some(who) => have_it.iter().filter(|f| is_called(f, who)).collect(),
             None => have_it.iter().collect(),
         };
         let friend = match meant[..] {
@@ -2449,7 +2480,9 @@ impl Host {
                 let all = have_it.iter().map(|f| format!("{} (`{}`)", f.name, f.id));
                 return Err(format!(
                     "Nobody was rung: who this is for doesn't match one person who has {number}. It's \
-                     saved for {}. Make the call again with that person in `for`.",
+                     saved for {}. Any of them may pick up and hear your first words, so keep \
+                     anything private out of them. Make the call again with the person it's for in \
+                     `for`.",
                     all.collect::<Vec<_>>().join(", ")
                 ));
             }
