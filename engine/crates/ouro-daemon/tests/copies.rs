@@ -3452,6 +3452,21 @@ fn three_watch_copies_on_clock(clock: Option<Arc<ManualClock>>) -> (World, Copy,
     observer.store.set_flag("paused", true, T0).unwrap();
     w.pass(2 * MINUTE, &[&mini, &studio, &observer]);
     orphaned_command_watch(&mini, w.clock.now_ms(), false);
+    let task = mini
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap();
+    let mut body = task.body;
+    body.prompt.push_str("\nPromise-Step: fictional#1");
+    mini.store
+        .cas_update(
+            ouro_arc::KIND_SCHEDULED_TASKS,
+            &task.id,
+            task.generation,
+            &serde_json::to_value(body).unwrap(),
+        )
+        .unwrap();
     let mut monitor = mini
         .store
         .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
@@ -3525,6 +3540,23 @@ fn assert_watch_listed_on(copy: &Copy, machine: &str) {
     let rows = list["scheduled_tasks"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{list}");
     assert_eq!(rows[0]["machine"], machine, "{list}");
+    let parts = copy.store.list("copies_parts").unwrap();
+    eprintln!(
+        "real parts records: {}",
+        serde_json::to_string(&parts.iter().map(|row| &row.body).collect::<Vec<_>>()).unwrap()
+    );
+    let holders: Vec<_> = parts
+        .iter()
+        .filter(|row| {
+            row.body["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|part| part["step"] == "fictional#1")
+        })
+        .map(|row| row.body["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(holders, [machine]);
 }
 
 fn assert_no_watch_execution(copies: &[&Copy]) {
