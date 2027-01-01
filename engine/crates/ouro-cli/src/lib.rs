@@ -84,7 +84,7 @@ use ouro_daemon::nerves::surface_usage::{
 };
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
-    SenseSocketServer, SyntheticModel, TrustSource, TurnRequest, build_sense_host,
+    SenseSocketServer, SyntheticModel, TrustSource, TurnRequest, build_sense_host_once_free,
     default_sense_socket_path, nerves::imessage_health, read_descriptor,
 };
 use ouro_mind::LaneName;
@@ -3152,70 +3152,83 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         if kept || (cfg!(target_os = "macos") && !uses_synthetic && from_launchd()) {
             ouro_daemon::hands::messages::keep_current(&daemon);
         }
-        let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
-            .ok()
-            .map(Arc::new);
-        if let Some(host) = &sense_host
-            && !has(p, "synthetic")
-        {
-            host.get_ready_for_files();
+        let not_started = |error: &DaemonError| {
+            daemon.finish_run();
+            refused(Box::new(daemon_error_outcome(
+                "up",
+                error,
+                "agent-runnable",
+                &start_fix::fix(&root, flag(p, "addr"), error),
+            )))
+        };
+        let sense_host = match build_sense_host_once_free(&daemon, &model, lane) {
+            Ok(host) => Arc::new(host),
+            Err(e) => return not_started(&e),
+        };
+        if !has(p, "synthetic") {
+            sense_host.get_ready_for_files();
         }
         // Before anything can arrive or fall due, so the first turn sees what is still to do. The
         // scheduler's first look sees to the rest.
         daemon.put_old_asks_on_cards();
         ouro_arc::close_state(&root);
-        let beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
+        let beating = ouro_daemon::heart::copies::meet(&daemon, Some(&sense_host));
         let custom_sock = flag(p, "sense-socket");
         let sock_path = custom_sock
             .map(PathBuf::from)
             .unwrap_or_else(|| default_sense_socket_path(&root));
         let mut sense_socket_server: Option<SenseSocketServer> = None;
         let mut sense_socket_str: Option<String> = None;
-        if let Some(ref host) = sense_host {
-            ouro_daemon::clear_dead_sense_socket(&daemon, &sock_path);
-            // The senses launchd runs for this bundle connect to its own socket, so none of them
-            // is missing from another one.
-            if sock_path == default_sense_socket_path(&root) {
-                let senses = daemon.bundle().agent.senses.iter();
-                host.expect(senses.filter(|(_, s)| s.enabled).map(|(id, _)| id.clone()));
+        ouro_daemon::clear_dead_sense_socket(&daemon, &sock_path);
+        // The senses launchd runs for this bundle connect to its own socket, so none of them
+        // is missing from another one.
+        if sock_path == default_sense_socket_path(&root) {
+            let senses = daemon.bundle().agent.senses.iter();
+            sense_host.expect(senses.filter(|(_, s)| s.enabled).map(|(id, _)| id.clone()));
+        }
+        match SenseSocketServer::bind_within(
+            &sock_path,
+            Arc::clone(&sense_host),
+            SOCKET_CLOSES_WITHIN,
+        ) {
+            Ok(srv) => {
+                sense_socket_str = Some(srv.path().to_string_lossy().into_owned());
+                sense_socket_server = Some(srv);
             }
-            match SenseSocketServer::bind_within(&sock_path, Arc::clone(host), SOCKET_CLOSES_WITHIN)
-            {
-                Ok(srv) => {
-                    sense_socket_str = Some(srv.path().to_string_lossy().into_owned());
-                    sense_socket_server = Some(srv);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Unsupported && custom_sock.is_none() => {}
-                Err(e) => {
-                    let o = OutcomeBuilder::failed(
-                        "up",
-                        AxErrorShape {
-                            code: "control_api_error".into(),
-                            exit: EXIT_ERROR,
-                            thing: "--sense-socket".into(),
-                            problem: format!(
-                                "cannot bind sense socket `{}`: {e}",
-                                sock_path.display()
-                            ),
-                            fix: Some(
-                                "leave what is at that path and pass `--sense-socket <path>` naming a writable path where nothing exists"
-                                    .into(),
-                            ),
-                            actor: Some("agent-runnable".into()),
-                            valid: None,
-                            detail: None,
-                        },
-                    );
-                    let text = o
-                        .error
-                        .as_ref()
-                        .map(|s| error_line(TOOL_NAME, s))
-                        .unwrap_or_default();
-                    return ExecResult::Outcome {
-                        outcome: Box::new(o),
-                        text,
-                    };
-                }
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported && custom_sock.is_none() => {
+                crate::printing::say_err!(
+                    "{TOOL_NAME}: no sense can connect, since this computer has no sockets of that kind: {e}"
+                );
+            }
+            Err(e) => {
+                let o = OutcomeBuilder::failed(
+                    "up",
+                    AxErrorShape {
+                        code: "control_api_error".into(),
+                        exit: EXIT_ERROR,
+                        thing: "--sense-socket".into(),
+                        problem: format!(
+                            "cannot bind sense socket `{}`: {e}",
+                            sock_path.display()
+                        ),
+                        fix: Some(
+                            "leave what is at that path and pass `--sense-socket <path>` naming a writable path where nothing exists"
+                                .into(),
+                        ),
+                        actor: Some("agent-runnable".into()),
+                        valid: None,
+                        detail: None,
+                    },
+                );
+                let text = o
+                    .error
+                    .as_ref()
+                    .map(|s| error_line(TOOL_NAME, s))
+                    .unwrap_or_default();
+                return ExecResult::Outcome {
+                    outcome: Box::new(o),
+                    text,
+                };
             }
         }
         // Before any turn runs, so a stop leaves none of their commands behind, except those the next
@@ -3229,7 +3242,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         let server = match ControlServer::start(
             Arc::clone(&daemon),
             model,
-            sense_host.as_ref().map(|h| (**h).clone()),
+            Some((*sense_host).clone()),
             ControlConfig {
                 bind_addr,
                 bearer_token: None,
@@ -3243,25 +3256,10 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         ) {
             Ok(s) => s,
             Err(e) => {
-                daemon.finish_run();
                 if let Some(mut srv) = sense_socket_server {
                     srv.stop();
                 }
-                let o = daemon_error_outcome(
-                    "up",
-                    &e,
-                    "agent-runnable",
-                    &start_fix::fix(&root, flag(p, "addr"), &e),
-                );
-                let text = o
-                    .error
-                    .as_ref()
-                    .map(|s| error_line(TOOL_NAME, s))
-                    .unwrap_or_default();
-                return ExecResult::Outcome {
-                    outcome: Box::new(o),
-                    text,
-                };
+                return not_started(&e);
             }
         };
         early_end::clear(&root);
@@ -3897,6 +3895,37 @@ fn lets_go(root: &Path, pid: u32) -> bool {
     !holds()
 }
 
+/// Ends a daemon that is still starting and has no record yet: one that waits for its database would
+/// come up long after it was told to stop. One with a record answers, so it is asked. Answers its process id, or with
+/// an error that and why it still runs.
+fn end_starting(root: &Path) -> Result<Option<u32>, (u32, String)> {
+    let Some(starter) = Startup::starter(root) else {
+        return Ok(None);
+    };
+    let pid = starter.pid;
+    if read_descriptor(root).is_some_and(|desc| desc.pid == pid) {
+        return Ok(None);
+    }
+    let id = pid.to_string();
+    let told = if cfg!(windows) {
+        launchd::system("taskkill", &["/PID", &id, "/F"])
+    } else {
+        launchd::system("kill", &["-TERM", &id])
+    };
+    // It may have come up just before, and then it is stopped like any other.
+    let came_up = || matches!(Startup::active(root), Some((now, phase)) if now == pid && phase != DaemonPhase::Starting);
+    if restart_cli::wait(ENDS_WITHIN, Duration::from_millis(25), || {
+        came_up() || starter.is_gone(root)
+    }) {
+        return Ok((!came_up() && read_descriptor(root).is_none()).then_some(pid));
+    }
+    let why = told.err();
+    Err((
+        pid,
+        why.unwrap_or_else(|| "it was asked to stop and hasn't".into()),
+    ))
+}
+
 fn run_down(daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
     undo::stays_down(root);
@@ -3950,33 +3979,38 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     } else {
         String::new()
     };
+    let ended = match end_starting(root) {
+        Ok(ended) => ended,
+        Err((pid, why)) => {
+            let problem =
+                format!("the daemon for `{agent}` is still starting (pid {pid}): {why}.{stays}");
+            let fix = format!("end process {pid}");
+            return refused(Box::new(failure("down", "still_running", problem, fix)));
+        }
+    };
     let Some(desc) = read_descriptor(root) else {
-        match Startup::active(root) {
-            Some((pid, DaemonPhase::Starting)) => {
-                let name = shortest_name(root);
-                let problem = format!(
-                    "the daemon for `{agent}` is still starting (pid {pid}), so it wasn't asked to stop.{stays}"
-                );
-                let fix = format!(
-                    "run `{TOOL_NAME} down {name}` again once `{TOOL_NAME} status {name} --json` shows `data.ready` is true"
-                );
-                return refused(Box::new(failure("down", "still_running", problem, fix)));
-            }
-            Some((pid, _)) if !lets_go(root, pid) => {
-                return still_running_outcome(agent, root, pid, &stays);
-            }
-            _ => {}
+        if let Some((pid, _)) = Startup::active(root)
+            && !lets_go(root, pid)
+        {
+            return still_running_outcome(agent, root, pid, &stays);
         }
         let (heard, other_machines) = tell_other_machines(daemon, None);
         let stays = stays + &heard;
         // A daemon that is gone may have left these, and none comes to wait for them.
         ouro_daemon::end_commands(root);
-        let mut out = OutcomeBuilder::done(
-            "down",
-            format!("Daemon for `{agent}` is not running.{stays}"),
-        );
+        let (summary, text) = match ended {
+            Some(pid) => (
+                format!("Stopped daemon for `{agent}` (pid {pid}) while it was starting.{stays}"),
+                "stopped while it was starting",
+            ),
+            None => (
+                format!("Daemon for `{agent}` is not running.{stays}"),
+                "not running",
+            ),
+        };
+        let mut out = OutcomeBuilder::done("down", summary);
         out.data = Some(
-            json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "systemd_unit": systemd_unit, "other_machines": other_machines}),
+            json!({"agent": agent, "was_running": answered || ended.is_some(), "launch_agent": launch_agent, "systemd_unit": systemd_unit, "other_machines": other_machines}),
         );
         out.next = vec![next_step(
             format!(
@@ -3986,7 +4020,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             "start the daemon",
         )];
         return ExecResult::Outcome {
-            text: format!("daemon {agent}: not running{}", after(&stays)),
+            text: format!("daemon {agent}: {text}{}", after(&stays)),
             outcome: Box::new(out),
         };
     };

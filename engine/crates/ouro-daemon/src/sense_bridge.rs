@@ -1563,6 +1563,59 @@ pub fn build_sense_host(
     Ok(host)
 }
 
+/// How long a starting daemon leaves the database alone between tries.
+// 1 s: worker for #6344 2027-01-01, each try waits up to 5 s for the lock itself; a guess.
+const HOST_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// [`build_sense_host`] for a daemon that is starting, [`once_free`], since a daemon without a
+/// host can't be reached.
+pub fn build_sense_host_once_free(
+    daemon: &Arc<Daemon>,
+    model: &Arc<dyn ModelExecutor>,
+    lane: LaneName,
+) -> crate::Result<Host> {
+    once_free(daemon, || {
+        build_sense_host(Arc::clone(daemon), Arc::clone(model), lane, vec![])
+    })
+}
+
+/// Does `step` of starting `daemon`. While something else holds the database it says so and tries
+/// again until it is free, or until the daemon is told to stop. Any other error is the caller's to
+/// end on.
+pub(crate) fn once_free<T>(
+    daemon: &Daemon,
+    mut step: impl FnMut() -> crate::Result<T>,
+) -> crate::Result<T> {
+    let log = EchoSink::stderr(daemon.telemetry_sink(), Level::Warn);
+    let event = |name| TelemetryEvent::new("daemon", name, Level::Warn, daemon.clock().now_ms());
+    let mut told = String::new();
+    loop {
+        match step() {
+            Err(crate::DaemonError::Arc(e)) if e.is_busy() => {
+                let why = e.to_string();
+                // Each new reason once, not at every try.
+                if why != told {
+                    log.emit(event("senses_wait_for_database").attr("error", why.as_str()));
+                    told = why;
+                }
+                std::thread::sleep(HOST_RETRY);
+                ouro_sandbox::stop_if_told(|| {
+                    if ouro_sandbox::told_by_hand() {
+                        daemon.end_commands();
+                    }
+                    daemon.finish_run();
+                });
+            }
+            done => {
+                if done.is_ok() && !told.is_empty() {
+                    log.emit(event("senses_got_database"));
+                }
+                return done;
+            }
+        }
+    }
+}
+
 /// Renders the unified senses status payload combining `agent.json` declarations, live
 /// `ouro-sense-host` connections/health, and the durable non-LLM pause switch.
 pub fn senses_snapshot(daemon: &Daemon, host: Option<&Host>) -> Value {
