@@ -106,13 +106,15 @@ it("says why when an error ends it after it started", async () => {
 
 it.each([["is gone", { connected: false, send: vi.fn() }], ["never started it", { connected: true, send: undefined }]])("still exits when the daemon %s", async (_what, daemon) => {
   boot.start.mockRejectedValue(new Error("no owner on record"))
-  vi.spyOn(console, "error").mockImplementation(() => undefined)
-  const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never)
   const { send, connected } = process
+  // Vitest reports over the same channel, and its worker dies if it finds it closed. So it's only closed from the error
+  // being printed to the exit, with no pause between them.
+  vi.spyOn(console, "error").mockImplementation(() => { Object.assign(process, daemon) })
+  const exit = vi.spyOn(process, "exit").mockImplementation((() => { Object.assign(process, { send, connected }) }) as never)
   try {
-    Object.assign(process, daemon)
     await import("../../senses/telegram-entry")
     await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1))
+    expect(console.error).toHaveBeenCalledWith("no owner on record")
     if (daemon.send) expect(daemon.send).not.toHaveBeenCalled()
   } finally {
     Object.assign(process, { send, connected })
