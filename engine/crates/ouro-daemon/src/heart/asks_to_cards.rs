@@ -1,8 +1,8 @@
 //! Older versions kept what people asked for, and what the agent promised, as `obligations`
 //! records that every turn showed. Those live on desk cards now. This puts each old one on a card,
-//! once per store. What is left to do goes before the first turn, so that turn sees it. What is over,
+//! once, and again only if an older version has changed it since. What is left to do goes before the first turn, so that turn sees it. What is over,
 //! and the commit, can take minutes on a busy machine, so they go once the engine is open. The
-//! receipt says which records are on a card and when it is all done. The records stay as they are,
+//! receipt says which records are on a card, as of which change, and when it is all done. The records stay as they are,
 //! for `look_up` and `ouro-v2 obligations`.
 
 use super::cards::{Card, card_field, card_files, find_card};
@@ -36,11 +36,11 @@ const NOT_HERE: &str = "do it there, not here";
 const HEADER: &str = "| Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n";
 /// Desk's row names go up to this.
 const NAME_CHARS: usize = 40;
-// 60 s: the old-asks import, asked for by Slugger 2027-01-01, for a Git step the agent's start waits
-// for; a few of them took about 20 s on a Mac with a load of 80, so a guess at room enough
+// 60 s: Slugger 2027-01-01, for a Git step the agent's start waits for; guess, above the 20 s that a
+// few of them took on a Mac with a load of 80
 const START_LIMIT: Duration = Duration::from_secs(60);
-// 10 min: the old-asks import, asked for by Slugger 2027-01-01, for a Git step nothing waits for; a
-// whole commit took about 2 min on a busy Mac, and one that never fits leaves its cards uncommitted
+// 10 min: Slugger 2027-01-01, for a Git step nothing waits for, since one that never fits leaves its
+// cards uncommitted; guess, above the 2 min that a whole commit took on a busy Mac
 const COMMIT_LIMIT: Duration = Duration::from_secs(600);
 
 /// The files an unfinished try was writing: each one's desk, its path there, the text's hash and the
@@ -138,12 +138,15 @@ impl Drop for OneAtATime {
     }
 }
 
+/// A record by its table and id, and which change of it.
+type Asked = (String, u64);
+
 /// How far earlier tries got, as the receipt keeps it.
 struct SoFar {
     files: Written,
-    /// The records that are on a card, each with its table. A card is in use from then on, so its
-    /// ask is never put anywhere again, whatever became of the card.
-    on: BTreeSet<String>,
+    /// The records that are on a card, each as it was then. A card is in use from then on, so its
+    /// ask is put nowhere again, whatever became of the card, unless the record changes.
+    on: BTreeMap<String, u64>,
     /// How many asks the cards took.
     asks: usize,
     /// How many kept ones don't say whether anyone was told.
@@ -173,7 +176,7 @@ struct Page {
     /// It is a card of an ask's own, or their track, so its folder may have to be made.
     own: bool,
     /// The records it takes.
-    asks: Vec<String>,
+    asks: Vec<Asked>,
     /// Where an archived card with something left to do goes back to.
     live: Option<PathBuf>,
 }
@@ -241,31 +244,63 @@ impl Import<'_> {
         placed?;
         commits.into_iter().collect::<Result<(), _>>()?;
         let done = json!({
-            "done": true, "at": format_iso8601_utc(self.now_ms), "asks": so_far.asks,
+            "done": true, "at": format_iso8601_utc(self.now_ms), "on": so_far.on, "asks": so_far.asks,
             "told_unknown": so_far.told_unknown,
         });
         keep(self.arc, done)?;
         Ok(Some(so_far.asks))
     }
 
-    /// None when it is all done, or there is no desk to put them on.
+    /// None when every record is done as it is now, or there is no desk to put them on.
     fn so_far(&self) -> Result<Option<SoFar>, String> {
         let receipt = self.arc.migration_receipt(RECEIPT);
         let receipt = receipt.map_err(|e| e.to_string())?.unwrap_or_default();
-        if receipt["done"] == true || !self.bundle.join("desk").is_dir() {
+        if !self.bundle.join("desk").is_dir() {
             return Ok(None);
         }
+        let done = receipt["done"] == true;
         let placed = receipt["placed"].as_u64();
         let asks = placed.or_else(|| receipt["asks"].as_u64());
-        let on = serde_json::from_value(receipt["on"].clone());
+        let on: Option<BTreeMap<String, u64>> = serde_json::from_value(receipt["on"].clone()).ok();
+        let records = self.records()?;
+        let on = match on {
+            Some(on) => on,
+            // 2.0.775 kept no such list: it had put on cards what was there by then.
+            None if done || placed.is_some() => {
+                let at = created_ms(&json!({"createdAt": receipt["at"]}));
+                let since = |body: &Value| {
+                    let times = [closed_ms(body), record_time_ms(body), created_ms(body)];
+                    at.is_some() && times.into_iter().max().flatten() > at
+                };
+                let had = records.iter().filter(|(_, _, r)| !since(&r.body));
+                had.map(|(asked, ..)| asked.clone()).collect()
+            }
+            None => BTreeMap::new(),
+        };
+        let had = |(asked, ..): &(Asked, _, _)| on.get(&asked.0) == Some(&asked.1);
+        if done && records.iter().all(had) {
+            return Ok(None);
+        }
         let files = serde_json::from_value(receipt["files"].clone());
         Ok(Some(SoFar {
             files: files.unwrap_or_default(),
-            on: on.unwrap_or_default(),
+            on,
             asks: asks.unwrap_or_default() as usize,
             told_unknown: receipt["told_unknown"].clone(),
             placed: placed.is_some(),
         }))
+    }
+
+    /// Every old record, with its table.
+    fn records(&self) -> Result<Vec<(Asked, &'static str, Record)>, String> {
+        let mut records = Vec::new();
+        for kind in [KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER] {
+            for record in self.arc.list(kind).map_err(|e| e.to_string())? {
+                let asked = (format!("{kind}/{}", record.id), record.generation);
+                records.push((asked, kind, record));
+            }
+        }
+        Ok(records)
     }
 }
 
@@ -348,19 +383,14 @@ impl Import<'_> {
     /// keeps in the receipt what it is about to write and then what it wrote. A card that can't be
     /// written costs only its own asks, which the next try takes.
     fn place(&self, left: bool, so_far: &mut SoFar) -> Result<(), String> {
-        let mut records = Vec::new();
-        let mut unknown = 0;
-        for kind in [KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER] {
-            for record in self.arc.list(kind).map_err(|e| e.to_string())? {
-                let body = &record.body;
-                unknown += usize::from(body["status"] == "kept" && body.get("told").is_none());
-                let key = format!("{kind}/{}", record.id);
-                if to_do(kind, body) == left && !so_far.on.contains(&key) {
-                    records.push((key, kind, record));
-                }
-            }
-        }
-        so_far.told_unknown = unknown.into();
+        let mut records = self.records()?;
+        let unknown = records.iter().filter(|(_, _, Record { body, .. })| {
+            body["status"] == "kept" && body.get("told").is_none()
+        });
+        so_far.told_unknown = unknown.count().into();
+        records.retain(|((key, change), kind, record)| {
+            to_do(kind, &record.body) == left && so_far.on.get(key) != Some(change)
+        });
         if records.is_empty() {
             return Ok(());
         }
@@ -374,7 +404,7 @@ impl Import<'_> {
         let friends = FriendRoster::load(self.bundle);
         let own = self.bundle.join("desk");
         let mut pages: BTreeMap<PathBuf, Page> = BTreeMap::new();
-        for (key, kind, record) in &records {
+        for (asked, kind, record) in &records {
             let mut ask = Ask::read(kind, record, &friends, &self.redactor, self.now_ms);
             let named = naming.get(record.id.as_str()).into_iter().flatten();
             let named = named.map(|n| &cards[*n]);
@@ -385,7 +415,7 @@ impl Import<'_> {
                     .any(|t| ended(t, &ask.id))
             };
             if ask.open && named.clone().any(over) {
-                so_far.on.insert(key.clone());
+                so_far.on.extend([asked.clone()]);
                 continue;
             }
             // A card can name a record in passing, so its id alone doesn't say that its ask is there.
@@ -400,7 +430,7 @@ impl Import<'_> {
                     let page = pages.entry(card.file.clone());
                     let page = page.or_insert_with(|| Page::new(&card.desk, card.text.clone()));
                     page.after = settled;
-                    page.asks.push(key.clone());
+                    page.asks.push(asked.clone());
                 }
             }
             let on = named.iter().filter(|seen| ask.is_on(&seen.said(&ask)));
@@ -413,7 +443,7 @@ impl Import<'_> {
                     ask.only_to_tell(&on[0].text);
                 }
                 if !unseen || named.iter().any(|seen| !ask.to_tell(&seen.card.text)) {
-                    so_far.on.insert(key.clone());
+                    so_far.on.extend([asked.clone()]);
                     continue;
                 }
             }
@@ -446,9 +476,9 @@ impl Import<'_> {
                 ask.look_elsewhere(&card.file, now(&pages), self.bundle);
                 let page = pages.entry(file);
                 let page = page.or_insert_with(|| Page::new(&card.desk, text));
-                page.asks.push(key.clone());
+                page.asks.push(asked.clone());
                 if !ask.to_do() {
-                    page.after = ask.in_log(&page.after, card, key);
+                    page.after = ask.in_log(&page.after, card, &asked.0);
                     continue;
                 }
                 page.after = ask.onto(&page.after);
@@ -469,11 +499,11 @@ impl Import<'_> {
             };
             let file = folder.join(&ask.slug).join("task.md");
             if file.exists() {
-                so_far.on.insert(key.clone());
+                so_far.on.extend([asked.clone()]);
                 continue;
             }
             ask.look_elsewhere(&file, now(&pages), self.bundle);
-            let fresh = |after: String, asks: Vec<String>| Page {
+            let fresh = |after: String, asks: Vec<Asked>| Page {
                 after,
                 own: true,
                 asks,
@@ -484,7 +514,7 @@ impl Import<'_> {
                 let page = || fresh(track_page(&ask.created), Vec::new());
                 pages.entry(about).or_insert_with(page);
             }
-            pages.insert(file, fresh(ask.page(), vec![key.clone()]));
+            pages.insert(file, fresh(ask.page(), vec![asked.clone()]));
         }
         self.write_down(pages, so_far)
     }
@@ -549,9 +579,9 @@ impl Import<'_> {
                 }
             }
         }
-        let took = took.difference(&missed).cloned();
-        let took: Vec<String> = took.filter(|ask| !so_far.on.contains(ask)).collect();
-        so_far.asks += took.len();
+        let took: Vec<Asked> = took.difference(&missed).cloned().collect();
+        let new = took.iter().filter(|(key, _)| !so_far.on.contains_key(key));
+        so_far.asks += new.count();
         so_far.on.extend(took);
         so_far.keep(self.arc)?;
         all
@@ -1541,11 +1571,9 @@ mod tests {
         assert!(committed.contains("earlier-asks/track.md"), "{committed}");
         assert_eq!(agent.git(&["status", "--porcelain"]), "A  mine.txt\n");
 
-        // An older version on another machine can still write one. It was done once, and stays so.
-        agent.ask("1764579600999-ee33ff", open_ask());
         assert_eq!(agent.run(), Ok(None));
         assert_eq!(agent.git(&["status", "--porcelain"]), "A  mine.txt\n");
-        assert_eq!(agent.arc.list(KIND_OBLIGATIONS).unwrap().len(), 3);
+        assert_eq!(agent.arc.list(KIND_OBLIGATIONS).unwrap().len(), 2);
     }
 
     #[test]
@@ -2563,5 +2591,70 @@ mod tests {
             cells(&card, "cake"),
             ("delivered".into(), "Ordered from Ana".into())
         );
+    }
+
+    /// An agent that went back to an older version keeps new asks in the old list again.
+    #[test]
+    fn what_an_older_version_wrote_since_goes_on_cards_at_the_next_start() {
+        let agent = Agent::with_desk(true);
+        agent.ask("1764579600001-aa", open_ask());
+        agent.ask("1764579600002-bb", finished_ask());
+        agent.run().unwrap();
+        let (at, _) = agent.card("1764579600001-aa");
+        // A card in use is its owner's, whatever became of what was put on it.
+        std::fs::remove_dir_all(agent.desk().join(at).parent().unwrap()).unwrap();
+        agent.git(&["add", "-A"]);
+        agent.git(&["commit", "-q", "-m", "Not needed"]);
+        assert_eq!(agent.run().unwrap(), None);
+
+        let mut new = open_ask();
+        new["words"] = "Can you find the tent?".into();
+        agent.ask("1767225600003-cc", new.clone());
+        assert_eq!(agent.import(NOW).start(), Ok(1));
+        assert_eq!(agent.run().unwrap(), Some(3));
+        let (_, card) = agent.card("1767225600003-cc");
+        assert!(card.contains("> Can you find the tent?"), "{card}");
+        let cards = card_files(&agent.desk()).len();
+        assert_eq!(cards, 3, "the boat's, the plumber's and the tent's");
+        assert_eq!(agent.git(&["status", "--porcelain"]), "");
+        assert_eq!(agent.run().unwrap(), None);
+
+        // The older version finished it.
+        new["status"] = "kept".into();
+        new["told"] = "3EB0".into();
+        new["updatedAt"] = "2027-01-02T09:00:00.000Z".into();
+        new["steps"][1]["done"] = "Lunch is at one".into();
+        agent.ask("1767225600003-cc", new);
+        agent.run().unwrap();
+        let (at, card) = agent.card("1767225600003-cc");
+        assert_eq!(cells(&card, "sort-lunch").1, "Lunch is at one");
+        let log = at.replace("task.md", LOG);
+        assert!(agent.read(&log).contains("How it ended: kept"));
+        assert_eq!(agent.run().unwrap(), None);
+    }
+
+    /// 2.0.775 kept no list of what it had put on cards, only when it was done.
+    #[test]
+    fn a_receipt_with_no_list_goes_by_its_date() {
+        let agent = Agent::with_desk(true);
+        let mut new = open_ask();
+        agent.ask("1764579600001-aa", open_ask());
+        new["createdAt"] = "2027-01-03T09:00:00.000Z".into();
+        new["words"] = "Can you find the tent?".into();
+        agent.ask("1767225600003-cc", new);
+        let done = json!({"done": true, "at": "2027-01-02T09:00:00.000Z", "asks": 1});
+        keep(&agent.arc, done).unwrap();
+        agent.run().unwrap();
+        agent.card("1767225600003-cc");
+        assert_eq!(card_files(&agent.desk()).len(), 2);
+
+        // One that had only the commit left had put every record on a card.
+        let agent = Agent::with_desk(true);
+        agent.ask("1764579600001-aa", open_ask());
+        let placed = json!({"done": false, "files": [], "placed": 1});
+        keep(&agent.arc, placed).unwrap();
+        assert_eq!(agent.run().unwrap(), Some(1));
+        assert_eq!(agent.run().unwrap(), None);
+        assert_eq!(card_files(&agent.desk()).len(), 1);
     }
 }
