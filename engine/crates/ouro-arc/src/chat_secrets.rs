@@ -39,15 +39,16 @@ fn hide(input: &str, values: &[(String, String)]) -> Result<String> {
     fn text(input: &str, values: &[(String, String)]) -> Result<String> {
         let mut out = input.to_owned();
         for (secret, marker) in values {
-            let protected: Vec<_> = values
+            let protected: Vec<_> = std::iter::once("[REDACTED]")
+                .chain(values
                 .iter()
                 .flat_map(|(_, marker)| {
                     let item = marker
                         .strip_prefix("[REDACTED:")
                         .and_then(|s| s.strip_suffix(']'))
-                        .unwrap_or(marker);
-                    [marker.as_str(), item]
-                })
+                        .filter(|item| item.starts_with("chat-secrets/"));
+                    std::iter::once(marker.as_str()).chain(item)
+                }))
                 .flat_map(|word| out.match_indices(word).map(|(at, _)| (at, at + word.len())))
                 .collect();
             let mut next = String::new();
@@ -516,6 +517,27 @@ impl ArcStore {
             .values
             .read()
             .unwrap_or_else(PoisonError::into_inner);
+        hide(text, &values)
+    }
+
+    /// Hide known shapes in derived text without claiming custody or changing the original.
+    pub fn hide_chat_projection(
+        &self,
+        text: &str,
+        redactor: &ouro_core::redact::SecretRedactor,
+    ) -> Result<String> {
+        let registered = self
+            .chat_secrets
+            .values
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut values = registered.clone();
+        for secret in redactor.shaped_secrets(text) {
+            if !values.iter().any(|(value, _)| value == &secret) {
+                values.push((secret, "[REDACTED]".into()));
+            }
+        }
+        values.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
         hide(text, &values)
     }
 

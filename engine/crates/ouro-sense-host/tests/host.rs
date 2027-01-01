@@ -531,10 +531,12 @@ fn chat_custody_hides_literal_json_passwords_and_preserves_other_documents() {
 
 #[test]
 fn chat_custody_hides_quotes_before_cutting_actual_requests_into_history() {
+    for vault_unavailable in [false, true] {
     let secret = format!("ghp_{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
     let observed = Arc::new(Mutex::new(None));
     let output = observed.clone();
     let vault = Arc::new(ChatVault::default());
+    vault.unavailable.store(vault_unavailable, Ordering::SeqCst);
     let fake = vault.clone();
     let expected = secret.clone();
     let rig = rig_with(
@@ -565,6 +567,14 @@ fn chat_custody_hides_quotes_before_cutting_actual_requests_into_history() {
     rig.store
         .put_session_history_blob_cas("synthetic", &json!({"text":actual}).to_string(), 0)
         .unwrap();
+    if vault_unavailable {
+        assert!(
+            rig.store.session_history_blob("synthetic").unwrap().unwrap().contains(&secret),
+            "a failed save lost the original usable copy"
+        );
+        vault.unavailable.store(false, Ordering::SeqCst);
+        assert_eq!(capture_chat(&rig.store, vault.as_ref(), &secret)["hidden"], true);
+    }
     rig.store.online_backup_at(2, 2_000).unwrap();
     let reopened = ouro_arc::ArcStore::open_bundle(rig.dir.path()).unwrap();
     assert!(
@@ -577,6 +587,7 @@ fn chat_custody_hides_quotes_before_cutting_actual_requests_into_history() {
     );
     nowhere(&rig.dir.path().join("state"), prefix);
     client.shutdown();
+    }
 }
 
 #[test]
