@@ -1521,9 +1521,14 @@ mod sends {
             assert_eq!(returned.verdict, Verdict::Here);
             let returned_context = context(&a, "imessage:requester", "asker", Trust::Family, false);
             for n in 1..=12 {
+                let receipt = if n < first_remaining {
+                    format!("fictional-receipt-guest-{n:02}")
+                } else {
+                    format!("teams guest-{n:02}: sent, with a receipt")
+                };
                 assert!(
-                    returned_context.contains(&format!("teams guest-{n:02}: sent, with a receipt")),
-                    "{returned_context}"
+                    returned_context.contains(&receipt),
+                    "{mode}: returned copy cannot see guest-{n:02}'s receipt"
                 );
             }
             let rows = heard.rows.lock().unwrap();
