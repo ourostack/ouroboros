@@ -29,7 +29,7 @@ jobs:
     name: own psyche, ${{ matrix.version }}
     runs-on: ubuntu-latest
     # Chosen 2026-12-30 by Ouroboros: six moments took about 20 minutes a version, and the five in
-    # a chat run up to four turns each. A guess, not measured.
+    # a chat run a job and its answer too. A guess, not measured.
     timeout-minutes: 150
     strategy:
       fail-fast: false
