@@ -2653,7 +2653,8 @@ mod tests {
             assert_eq!(agent.run(), Ok(Some(5)));
         }
         second.git(&["pull", "-q", "--rebase"]);
-        let log = second.read("trips/boat/log.md");
+        // Git on Windows checks it out with the line ends of Windows.
+        let log = second.read("trips/boat/log.md").replace("\r\n", "\n");
         for n in 1..6 {
             let own = format!("- Old record: `176457960000{n}-aa`\n");
             assert_eq!(log.matches(&own).count(), 1, "{log}");
