@@ -1,3 +1,4 @@
 - A turn in a busy family chat starts with much less to read. An open card that comes up gives each line's first two sentences and everything quoted there, then says it was cut and which of the card's files has the rest. It used to bring whole paragraphs.
 - A card's next step ends where a list, a heading or a table starts, so a progress list written right under it no longer comes along; the line says when there is more under it and where. A next step that is itself a list, or leads into one with a colon, still gives every item not ticked off.
 - The "now" board gives each piece of advice once instead of repeating it on several lines.
+- The list of tools an agent can look up is shorter. A server with 50 tools or more is listed by how many it has and the words in their names, and `find_tools` finds each one by what it does. Smaller servers still show every name.
