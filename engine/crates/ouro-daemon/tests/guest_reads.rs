@@ -1586,7 +1586,6 @@ fn some_folders_open_to_no_chat() {
         "psyche",
         "habits",
         // Not a folder at the top of the bundle, by a name that would lead there or out.
-        "",
         ".",
         "..",
         "site/..",
