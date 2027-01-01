@@ -2024,15 +2024,135 @@ fn a_message_the_older_model_sends_is_labelled_and_silence_stays_silent() {
         .map(|(_, _, input)| input["text"].as_str().unwrap().to_string())
         .collect();
     let labelled = |text: &str| format!("{text}\n\n{LABEL}");
-    // One that didn't go out hasn't told them yet.
+    // Each is read by itself, so the second to one chat has it too.
     let expect = [
         labelled("Fail."),
         labelled("One."),
-        "Two.".into(),
+        labelled("Two."),
         " ".into(),
         labelled("Three."),
     ];
     assert_eq!(sent, expect);
+}
+
+/// A model that stands in copies the line from earlier answers in the chat, whoever they name.
+#[test]
+fn a_line_the_older_model_copied_is_not_there_twice() {
+    let old = LABEL.replacen("Claude Opus 5,", "Gpt 6.3 Astra,", 1);
+    let why = LABEL.replace(']', &format!(" It said, in its own words: “{REASON}”.]"));
+    let mention = format!("It ended with {LABEL}");
+    let quoted = format!("You got this:\n{LABEL}\nTwice.");
+    let send = |id: &str, chat: &str, text: &str| {
+        let to = json!({"sense": "teams", "conversation_id": chat, "text": text});
+        Ok(calls(&[(id, "send_message", to)]))
+    };
+    let rig = Rig::new(Scripted::with_replies(vec![
+        blocked(),
+        send("s1", "chat-1", &format!("One.\n\n{LABEL}")),
+        send("s2", "chat-1", &format!("Two.\n\n{LABEL}\n")),
+        send(
+            "s3",
+            "chat-2",
+            &format!("Three.\n\n{old}\n\n{why}\n\n{LABEL}"),
+        ),
+        send("s4", "chat-3", &mention),
+        send("s5", "chat-4", &quoted),
+        send("s6", "chat-4", &format!("Run this:\n\n{LABEL}")),
+        send("s7", "chat-5", LABEL),
+        Ok(say(ouro_core::SILENT_REPLY)),
+    ]));
+    let deps = TurnDeps {
+        tools: &Post,
+        ..rig.deps()
+    };
+    let mut history = Vec::new();
+    run_turn(&deps, &cfg(), &mut history, Message::user_text("go")).unwrap();
+    let sent: Vec<_> = (history.iter())
+        .flat_map(Message::tool_uses)
+        .filter(|(_, name, _)| *name == "send_message")
+        .map(|(_, _, input)| input["text"].as_str().unwrap().to_string())
+        .collect();
+    let labelled = |text: &str| format!("{text}\n\n{LABEL}");
+    let expect = [
+        labelled("One."),
+        labelled("Two."),
+        labelled("Three."),
+        labelled(&mention),
+        labelled(&quoted),
+        labelled("Run this:"),
+        // It says nothing of its own, so it is turned away like any empty one.
+        String::new(),
+    ];
+    assert_eq!(sent, expect);
+
+    // Words before a tool call are a message of their own in some chats.
+    let mut step = calls(&[("t1", "read", json!({"tag": "a"}))]);
+    step.insert(0, ModelEvent::TextDelta(format!("Looking.\n\n{old}")));
+    let rig = Rig::new(Scripted::with_replies(vec![
+        blocked(),
+        Ok(step),
+        // One that says nothing of its own is a blank reply, and is asked again.
+        Ok(say(LABEL)),
+        Ok(say(&format!("Fine.\n\n{old}\n\n{LABEL}"))),
+    ]));
+    let mut streamed = String::new();
+    let mut on_delta = |d: &str| streamed.push_str(d);
+    let observer = TurnObserver {
+        on_delta: Some(&mut on_delta),
+        ..TurnObserver::default()
+    };
+    let mut cfg = cfg();
+    cfg.rest_enabled = true;
+    cfg.chat = Some(json!({"sense": "teams", "conversation_id": "chat-1"}));
+    let mut history = Vec::new();
+    let user = Message::user_text("go");
+    let out = run_turn_observed(&rig.deps(), &cfg, &mut history, user, observer).unwrap();
+    let whole = labelled("Fine.");
+    assert!(
+        matches!(&out, TurnOutcome::Completed { text, .. } if *text == whole),
+        "{out:?}"
+    );
+    assert_eq!(history.last().unwrap().text(), whole);
+    assert_eq!(
+        streamed.replace(STEP_END, ""),
+        format!("{}\n\n{whole}", labelled("Looking."))
+    );
+}
+
+/// Where each step is a message of its own, each says who wrote it. A reply shown as one says so at
+/// its first step and its end, and the usual model's own words never do.
+#[test]
+fn each_message_a_stand_in_shows_has_the_line_and_one_reply_is_not_full_of_it() {
+    let step = |id: &str, text: &str| {
+        let mut step = calls(&[(id, "read", json!({"tag": id}))]);
+        step.insert(0, ModelEvent::TextDelta(text.into()));
+        Ok(step)
+    };
+    for (steps_are_messages, lines) in [(true, 4), (false, 2)] {
+        let rig = Rig::new(Scripted::with_replies(vec![
+            step("t0", &format!("First.\n\n{LABEL}")),
+            blocked(),
+            step("t1", "One."),
+            step("t2", "Two."),
+            step("t3", "Three."),
+            Ok(say("Done.")),
+        ]));
+        let mut cfg = cfg();
+        cfg.steps_are_messages = steps_are_messages;
+        let mut streamed = String::new();
+        let mut on_delta = |d: &str| streamed.push_str(d);
+        let observer = TurnObserver {
+            on_delta: Some(&mut on_delta),
+            ..TurnObserver::default()
+        };
+        let user = Message::user_text("go");
+        run_turn_observed(&rig.deps(), &cfg, &mut Vec::new(), user, observer).unwrap();
+        assert!(
+            streamed.starts_with(&format!("First.{STEP_END}")),
+            "{streamed}"
+        );
+        assert_eq!(streamed.matches(LABEL).count(), lines, "{streamed}");
+    }
 }
 
 #[test]

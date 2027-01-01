@@ -1390,6 +1390,36 @@ fn a_model_that_blocks_either_request_hands_the_turn_on() {
     }
 }
 
+/// A short first word and the answer it promised are two messages, and each says who wrote it, once,
+/// though the model standing in copied the line into both.
+#[test]
+fn a_stand_ins_word_and_its_promised_answer_each_say_who_wrote_them() {
+    let line = "[Answered by Older Model, because a safety check stopped Test Model.]";
+    for streams in [false, true] {
+        let blocked = Fails(ModelError::RefusedForNow {
+            category: "cyber".into(),
+            fallback: Box::new(ModelFallback {
+                from: "test-model".into(),
+                to: "older-model".into(),
+                ..ModelFallback::default()
+            }),
+        });
+        let word = Says(says(&format!("MORE: Checking.\n\n{line}")));
+        let answer = Says(says(&format!("At 4.\n\n{line}")));
+        let steps = vec![blocked, OnceWordBegan(Box::new(answer))];
+        let ran = speak(ari(streams), SOON * 5, vec![word], steps);
+        assert_eq!(ran.answered, [WORD, STEP]);
+        let sent: Vec<_> = match streams {
+            true => ran.shown.split(STEP_END).map(str::trim).collect(),
+            false => (ran.calls.iter())
+                .filter_map(|(_, input)| input["text"].as_str())
+                .collect(),
+        };
+        let with_line = |text: &str| format!("{text}\n\n{line}");
+        assert_eq!(sent, [with_line("Checking."), with_line("At 4.")]);
+    }
+}
+
 #[test]
 fn an_answer_is_still_taken_when_its_word_fails() {
     for streams in [false, true] {
