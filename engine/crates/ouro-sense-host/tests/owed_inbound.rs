@@ -653,7 +653,10 @@ fn a_question_that_joined_an_owed_turn_is_answered_when_a_pause_holds_that_answe
         TurnReply::Text("Yes, and at the library.".into())
     }));
     let (store, sense) = (d.rig.store.clone(), Arc::downgrade(&rec));
+    let joined = Arc::new(Mutex::new(false));
+    let saw = joined.clone();
     *rec.during.lock().unwrap() = Some(Box::new(move || {
+        *saw.lock().unwrap() = store.joined_turn("chat:chat-dm:e2").unwrap().is_some();
         store.set_flag("paused", true, T15 + HOUR + 2).unwrap();
         *sense.upgrade().unwrap().holding.lock().unwrap() = true;
     }));
@@ -673,6 +676,9 @@ fn a_question_that_joined_an_owed_turn_is_answered_when_a_pause_holds_that_answe
         sent_to(&rec, GROUP) == ["At the library."]
     });
     assert!(d.rig.host.wait_idle(T));
+    assert!(*joined.lock().unwrap(), "it had joined the owed turn");
+    let now = d.rig.store.joined_turn("chat:chat-dm:e2").unwrap();
+    assert_eq!(now, None, "the owed turn's answer no longer counts as its");
     assert_eq!(seen.lock().unwrap().len(), 2, "a turn of its own");
     stop(d, client);
 }

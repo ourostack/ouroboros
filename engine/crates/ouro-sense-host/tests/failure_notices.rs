@@ -93,6 +93,40 @@ fn a_failed_group_turn_tells_the_owner_in_their_chat_and_says_nothing_in_the_gro
 }
 
 #[test]
+fn word_to_the_owner_left_in_doubt_waits_out_its_senses_pause_over_a_reconnect() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    let (store, sense) = (rig.store.clone(), Arc::downgrade(&rec));
+    *rec.during.lock().unwrap() = Some(Box::new(move || {
+        store.set_flag("paused:chat", true, 1).unwrap();
+        *sense.upgrade().unwrap().refusal.lock().unwrap() =
+            Some(RpcError::new(code::UNCONFIRMED, "may have landed"));
+    }));
+    client
+        .send_inbound(&group_message("g1", "please fail", None))
+        .unwrap();
+    wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+
+    let (client, rec) = connected(&rig);
+    wait_for("recovery to end", || rig.host.idle_counts() == (0, 0));
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+    assert!(sent_to(&rec, OWNER_CHAT).is_empty(), "held");
+
+    rig.store.set_flag("paused:chat", false, 2).unwrap();
+    let (client, rec) = connected(&rig);
+    wait_for("sent after the resume", || {
+        let sent = rec.outbound.lock().unwrap();
+        sent.iter()
+            .any(|o| o.idempotency_key == "owner-notice:chat:chat-dm:g1:1:1")
+    });
+    client.shutdown();
+}
+
+#[test]
 fn an_unmarked_reaction_in_a_group_does_not_make_it_the_owners_own_chat() {
     let rig = rig_with(failing_on_fail(), |_| {});
     let (client, rec) = connected(&rig);
