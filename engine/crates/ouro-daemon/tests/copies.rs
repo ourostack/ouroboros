@@ -7215,12 +7215,15 @@ fn asked_after_an_unsure_send(
         // Both copies can hear an iMessage, so one lets the other go first for a while.
         let question = format!("question {id}");
         caught_up(&[&a, &b]);
-        for _ in 0..20 {
+        for _ in 0..7 {
             if copy.asked(&question) > 0 {
                 break;
             }
-            w.clock.advance(15 * SECOND);
-            publish();
+            // As long as one lets the other go first, with their notes going on meanwhile.
+            for _ in 0..3 {
+                w.clock.advance(15 * SECOND);
+                publish();
+            }
             caught_up(&[&a, &b]);
         }
         assert!(copy.asked(&question) > 0, "{question} was never answered");
