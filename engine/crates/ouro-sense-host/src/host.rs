@@ -1094,6 +1094,8 @@ struct PendingApproval {
     id: u64,
     session_id: String,
     out_key: String,
+    /// The messages with its arguments that go before it, when they are too long for it.
+    before: Vec<String>,
     prompt: ApprovalPrompt,
     ui: ComposedUi,
     /// True only once outbound delivery of the card has been confirmed (receipt recorded).
@@ -3568,11 +3570,21 @@ impl Host {
     fn capture_approval_binding(&self, ck: &str) -> Option<InboundApprovalBinding> {
         lock(&self.inner.approvals)
             .get(ck)
-            .filter(|pending| pending.delivered)
+            .filter(|pending| self.shown_whole(pending))
             .map(|pending| InboundApprovalBinding {
                 checkpoint_id: pending.prompt.checkpoint_id.clone(),
                 digest: pending.prompt.digest.clone(),
             })
+    }
+
+    /// Whether the card and all that goes before it is out.
+    fn shown_whole(&self, pending: &PendingApproval) -> bool {
+        pending.delivered && self.before_is_out(pending)
+    }
+
+    fn before_is_out(&self, pending: &PendingApproval) -> bool {
+        let store = &self.inner.store;
+        (pending.before.iter()).all(|key| asks::is_out(store, key).unwrap_or(false))
     }
 
     /// Admits a job to its conversation, unless the same job is already in flight.
@@ -4584,7 +4596,7 @@ impl Host {
                         ),
                     ],
                 );
-                let refusal = if !pending.delivered {
+                let refusal = if !self.shown_whole(&pending) {
                     APPROVAL_NOT_SHOWN
                 } else if matches!(ctx.job.bound_approval, IngressApprovalContext::Unrecorded) {
                     APPROVAL_UNCLEAR
@@ -5125,8 +5137,14 @@ impl Host {
                 if ctx.sent == 0 && self.answered_elsewhere(ctx.job) {
                     return true;
                 }
-                let ui = approval_card(&prompt, &self.asked_arguments(&prompt));
-                let out_key = answer_key(&ctx.job.key, ctx.sent + 1);
+                let (before, arguments) = self.asked_arguments(&prompt);
+                let p = &ctx.job.params;
+                let in_a_group = identity::is_group(&p.transport, &p.transport_meta);
+                let ui = approval_card(&prompt, &arguments, in_a_group);
+                let last = ctx.sent + 1 + before.len() as u32;
+                let before_keys = (ctx.sent + 1..last).map(|n| answer_key(&ctx.job.key, n));
+                let before_keys = before_keys.collect();
+                let out_key = answer_key(&ctx.job.key, last);
                 let identity = ApprovalIdentity {
                     checkpoint_id: prompt.checkpoint_id.clone(),
                     digest: prompt.digest.clone(),
@@ -5136,6 +5154,7 @@ impl Host {
                     id: 0,
                     session_id: ctx.session_id.clone(),
                     out_key,
+                    before: before_keys,
                     prompt,
                     ui: ui.clone(),
                     delivered: false,
@@ -5156,6 +5175,11 @@ impl Host {
                 } else {
                     OutboundKind::Message
                 };
+                // One that fails is tried again like any message, and no yes counts until it's out.
+                let mut all_settled = true;
+                for part in &before {
+                    all_settled &= self.deliver(ctx, OutboundKind::Message, None, part, None);
+                }
                 let delivered = self.deliver_approval(
                     ctx,
                     kind,
@@ -5167,7 +5191,7 @@ impl Host {
                 if delivered {
                     self.confirm_approval_delivered(&identity.checkpoint_id, &identity.digest);
                 }
-                delivered
+                delivered && all_settled
             }
             TurnReply::Failed {
                 retryable,
@@ -6076,6 +6100,17 @@ impl Host {
         };
         if ctx.sender.effective < needed {
             return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_ABOVE_THEM, None);
+        }
+        // Someone else trusted may read a group too.
+        let p = &ctx.job.params;
+        if identity::is_group(&p.transport, &p.transport_meta) {
+            let asker = pending.origin.as_ref().and_then(|o| o.friend_id.as_ref());
+            if asker.is_none() || asker != ctx.sender.friend_id.as_ref() {
+                return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_THEIRS, None);
+            }
+        }
+        if decision == Decision::Granted && !self.before_is_out(&pending) {
+            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_SHOWN, None);
         }
         let approved = Approved {
             origin: pending.origin.or_else(|| {
@@ -7174,13 +7209,18 @@ impl Host {
             .then(|| self.inner.config.redactor.redact_json(&a.tool_call.input))
     }
 
-    fn asked_arguments(&self, p: &ApprovalPrompt) -> String {
+    /// What [`whole_arguments`] says of `p`'s call.
+    fn asked_arguments(&self, p: &ApprovalPrompt) -> (Vec<String>, String) {
         match self.stored_arguments(p) {
-            Some(json) => arguments_block(&json, &p.checkpoint_id),
-            None => format!(
-                "Its arguments couldn't be read here. {}",
-                where_to_read(&p.checkpoint_id)
-            ),
+            Some(json) => whole_arguments(&json),
+            None => {
+                let said = format!(
+                    "Its arguments couldn't be read here. Before you approve, read it with \
+                     `ouro-v2 approvals --bundle <this agent's bundle>`, under {}.",
+                    p.checkpoint_id
+                );
+                (Vec::new(), said)
+            }
         }
     }
 
@@ -9906,6 +9946,8 @@ const APPROVAL_EXPIRED: &str = "That approval expired, so I did nothing.";
 const APPROVAL_NOT_CURRENT: &str = "That approval isn't current, so I did nothing.";
 const APPROVAL_ABOVE_THEM: &str =
     "That needs someone with higher trust to approve it; I left it waiting.";
+const APPROVAL_NOT_THEIRS: &str = "Only the person who asked can answer that here, or \
+    `ouro-v2 approvals` on my computer; I left it waiting.";
 const APPROVAL_NOT_SHOWN: &str =
     "That approval card hasn't been delivered yet, so I left the request waiting.";
 const APPROVAL_UNCLEAR: &str = "I couldn't verify which approval card your message was replying \
@@ -10145,7 +10187,7 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// The most characters of a call's arguments a card shows before it leaves out the middle.
+/// The most characters of a call's arguments one message shows.
 const MAX_CARD_ARGUMENTS: usize = 1500;
 
 /// What is said above arguments from `redact_json` that hide a secret.
@@ -10156,7 +10198,8 @@ fn hidden_note(json: &str) -> &'static str {
     }
 }
 
-/// Arguments from `redact_json`, all of them, as a job's request shows them. When they are too
+/// Arguments from `redact_json`, all of them, in code blocks so no channel reads a command as
+/// formatting: what goes in the request for a yes, and what goes before it. When they are too
 /// long for it they go in messages before it, each short enough that no sense splits it, and it
 /// says so.
 fn whole_arguments(json: &str) -> (Vec<String>, String) {
@@ -10170,7 +10213,7 @@ fn whole_arguments(json: &str) -> (Vec<String>, String) {
     let messages = (parts.enumerate())
         .map(|(nth, part)| {
             format!(
-                "Part {} of {count} of what a job waits for a yes to run:\n\n```\n{}\n```",
+                "Part {} of {count} of what waits for a yes to run:\n\n```\n{}\n```",
                 nth + 1,
                 part.iter().collect::<String>()
             )
@@ -10184,34 +10227,7 @@ fn whole_arguments(json: &str) -> (Vec<String>, String) {
     (messages, said)
 }
 
-/// Arguments from `redact_json`, in a code block so no channel reads a command as formatting.
-fn arguments_block(json: &str, checkpoint_id: &str) -> String {
-    let mut shown = json.to_owned();
-    let mut notes = hidden_note(json).to_owned();
-    let count = shown.chars().count();
-    if count > MAX_CARD_ARGUMENTS {
-        let part = MAX_CARD_ARGUMENTS / 2;
-        let start: String = shown.chars().take(part).collect();
-        let end: String = shown.chars().skip(count - part).collect();
-        let left_out = count - 2 * part;
-        notes.push_str(&format!(
-            "Too long to show whole: {left_out} characters are left out of the middle. {}\n\n",
-            where_to_read(checkpoint_id)
-        ));
-        shown = format!("{start} [... {left_out} left out ...] {end}");
-    }
-    format!("{notes}```\n{shown}\n```")
-}
-
-/// Where a person reads a call's arguments when its card can't show them.
-fn where_to_read(checkpoint_id: &str) -> String {
-    format!(
-        "Before you approve, read it with `ouro-v2 approvals --bundle <this agent's bundle>`, \
-         under {checkpoint_id}."
-    )
-}
-
-fn approval_card(p: &ApprovalPrompt, arguments: &str) -> ComposedUi {
+fn approval_card(p: &ApprovalPrompt, arguments: &str, in_a_group: bool) -> ComposedUi {
     // No person has `Own` trust, so in a chat only Family can answer.
     let needs = match p.min_trust {
         Trust::Own => Trust::Family,
@@ -10222,7 +10238,10 @@ fn approval_card(p: &ApprovalPrompt, arguments: &str) -> ComposedUi {
         body: format!("{}\n\n{arguments}", p.summary),
         facts: vec![UiFact {
             label: "Approval needs".into(),
-            value: format!("{needs:?} trust or higher"),
+            value: match in_a_group {
+                true => format!("{needs:?} trust or higher, from the person who asked"),
+                false => format!("{needs:?} trust or higher"),
+            },
         }],
         actions: vec![
             UiAction {
@@ -10410,14 +10429,14 @@ mod card_tests {
             min_trust: Trust::Own,
             expires_at_ms: u64::MAX,
         };
-        let card = approval_card(&prompt, "");
+        let card = approval_card(&prompt, "", false);
         assert_eq!(card.facts[0].value, "Family trust or higher");
     }
 
     #[test]
     fn a_card_shows_the_arguments_as_they_are() {
         let json = r#"{"command":"rm -rf *_old* && echo `date`"}"#;
-        assert_eq!(arguments_block(json, "c1"), format!("```\n{json}\n```"));
+        assert_eq!(whole_arguments(json), (vec![], format!("```\n{json}\n```")));
     }
 
     #[test]
@@ -10427,7 +10446,7 @@ mod card_tests {
         let call = serde_json::json!({"command":
             "curl https://x.test/?token=abcdef\nrm -rf ~/a; echo 'pass\"word\nline two' | wc"});
         assert_eq!(
-            arguments_block(&redactor.redact_json(&call), "c1"),
+            whole_arguments(&redactor.redact_json(&call)).1,
             "Parts that look like secrets are hidden.\n\n```\n{\"command\":\"curl \
              https://x.test/?token=[REDACTED:url-token]\\nrm -rf ~/a; echo \
              '[REDACTED:vault]' | wc\"}\n```"
@@ -10444,20 +10463,8 @@ mod card_tests {
             .map(|m| m.split("```").nth(1).unwrap().trim_matches('\n'))
             .collect();
         assert_eq!(shown, json);
-        assert!(messages[1].starts_with("Part 2 of 4 of what a job"));
+        assert!(messages[1].starts_with("Part 2 of 4 of what waits"));
         assert!(messages.iter().all(|m| m.chars().count() < 2000));
         assert!(said.starts_with("Parts that look like secrets are hidden."));
-    }
-
-    #[test]
-    fn long_arguments_keep_both_ends_and_say_what_is_left_out() {
-        let json = format!("{{\"command\":\"{}; rm -rf /\"}}", "x".repeat(5000));
-        let shown = arguments_block(&json, "c1");
-        let left_out = json.len() - MAX_CARD_ARGUMENTS;
-        assert!(shown.starts_with(&format!("Too long to show whole: {left_out} characters")));
-        assert!(shown.contains(&format!("[... {left_out} left out ...]")));
-        assert!(shown.contains("{\"command\":\"xxx") && shown.contains("; rm -rf /\"}"));
-        assert!(shown.contains("ouro-v2 approvals") && shown.contains("under c1."));
-        assert!(shown.chars().count() < MAX_CARD_ARGUMENTS + 300);
     }
 }

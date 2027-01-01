@@ -1,0 +1,1 @@
+An approval card for something the agent wants to do in a chat now shows all of what would run. A long call is shown over several messages, with the card last, and a yes counts only once all of them have gone out. In a group, only the person who asked can approve or deny it.
