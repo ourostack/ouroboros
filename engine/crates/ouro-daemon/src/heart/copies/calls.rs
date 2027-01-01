@@ -783,12 +783,17 @@ impl Copies {
         self.place.machine == on || self.place.name.eq_ignore_ascii_case(on)
     }
 
+    /// Whether the call made under `key` was already left for another machine, or may have been.
+    pub fn left_already(&self, session: &str, key: &str, input: &Value) -> bool {
+        !matches!(self.unanswered(&abroad(session), key, input), Ok(None))
+    }
+
     /// Whether to consult [`Self::send_through_another`]: the sense isn't connected here,
     /// or a previous call must be accounted for before either machine can send.
     pub fn carries(&self, connected: bool, session: &str, key: &str, input: &Value) -> bool {
         // Keep a pending call on its original path. send_through_another checks both keys
         // before leaving anything, and reports a call record it cannot read.
-        if !matches!(self.unanswered(&abroad(session), key, input), Ok(None)) {
+        if self.left_already(session, key, input) {
             return true;
         }
         let others = {

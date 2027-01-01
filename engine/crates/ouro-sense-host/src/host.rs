@@ -20,7 +20,7 @@ use crate::compose;
 use crate::config::HostConfig;
 use crate::contacts::{Contacts, SavedContacts};
 use crate::control::{self, CONTROL_MIN_TRUST, ControlIntent};
-use crate::friends::{FriendDirectory, FriendRecord};
+use crate::friends::{self, FriendDirectory, FriendRecord};
 use crate::identity::{self, BoundSender};
 use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, StagedMedia};
@@ -298,6 +298,18 @@ impl Job {
     /// Whether another of the agent's sessions put it in this chat ([`Host::put_in_chat`]).
     fn is_news(&self) -> bool {
         relay::is_relay(&self.params.transport_meta) && !self.is_handed()
+    }
+
+    /// The call it was put in this chat to make ([`Host::put_call_in_chat`]).
+    fn rings(&self) -> Option<&Value> {
+        let call = &self.params.transport_meta[relay::RELAY_META]["rings"];
+        call.is_object().then_some(call)
+    }
+
+    /// What a turn that can ring somebody runs with while its sense is away.
+    fn link_to_ring(&self) -> Option<Arc<SenseLink>> {
+        self.rings()
+            .map(|_| Arc::new(SenseLink::gone(&self.sense_id)))
     }
 
     /// Whether it only brings what is in a file sent before (see [`Host::later`]).
@@ -2142,6 +2154,75 @@ impl Host {
         hears.then(|| relay::asked(&person))
     }
 
+    /// The one-to-one chat that whoever has the phone `number` wrote in last, when `session` isn't
+    /// one of theirs. `None` for somebody with no such chat.
+    pub fn chat_of(&self, number: &str, session: &str) -> Option<(String, InboundParams)> {
+        let friends = &self.inner.friends;
+        let friend = friends::CALLER
+            .iter()
+            .find_map(|t| friends.lookup(t, number))?;
+        let chats = self.inner.config.senses.iter().filter_map(|binding| {
+            let sense = &binding.sense_id;
+            let transport = self.unprompted_transport(sense);
+            let (_, chat) = self.chat_with(sense, &transport, &friend.id)?;
+            let person = self.last_in(sense, &chat)?;
+            (self.may_hear(sense, &person, Trust::Acquaintance))
+                .then(|| (sense.clone(), relay::asked(&person)))
+        });
+        let chats: Vec<_> = chats.collect();
+        // A side turn, or a thread's, is in the chat it belongs to.
+        let theirs = |(_, p): &(String, InboundParams)| {
+            session
+                .strip_prefix(&format!("{}:{}", p.transport, p.conversation_id))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('#'))
+        };
+        if chats.iter().any(theirs) {
+            return None;
+        }
+        chats.into_iter().max_by_key(|(_, person)| person.sent_at)
+    }
+
+    /// The call to `number` that was put in the chat whose turn has the mailbox `token`, once that
+    /// turn has read it, and its key. With no `number`, any such call.
+    pub fn call_put_to(
+        &self,
+        token: &CancelToken,
+        number: Option<&str>,
+    ) -> Option<(String, Value)> {
+        let asks = |job: &Job| {
+            let call = job.rings()?;
+            let to = call["to"].as_str()?;
+            number
+                .is_none_or(|n| friends::same_address(n, to))
+                .then(|| (ouro_arc::answers(&job.key).to_owned(), call.clone()))
+        };
+        lock(&self.inner.convs)
+            .running
+            .values_mut()
+            .find_map(|conv| {
+                let mailbox = conv.turn.mailbox.as_ref()?;
+                if !mailbox.token.shares_mailbox(token) {
+                    return None;
+                }
+                asks(&conv.turn.opening).or_else(|| conv.turn.read().find_map(|job| asks(job)))
+            })
+    }
+
+    /// The sense and chat that [`Self::put_in_chat`] already put something in under `key`.
+    pub fn put_before(&self, key: &str) -> ouro_arc::Result<Option<(String, String)>> {
+        const ROW: &str = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        for sense in self.inner.config.senses.iter().map(|b| &b.sense_id) {
+            let row = format!("{sense}:{}:{key}", self.unprompted_transport(sense));
+            if let Some(put) = self.inner.store.find_payload(ROW, &[&row])? {
+                let chat = put["params"]["conversation_id"]
+                    .as_str()
+                    .unwrap_or_default();
+                return Ok(Some((sense.clone(), chat.to_string())));
+            }
+        }
+        Ok(None)
+    }
+
     /// Puts what another of the agent's sessions has for a chat into it, as a message to whoever
     /// `asked` there and where they asked. It is journaled, joins the turn running there or gets
     /// one of its own, waits for its sense and is owed like anything a person writes; only that
@@ -2156,6 +2237,35 @@ impl Host {
         key: &str,
         text: &str,
     ) -> Result<(), String> {
+        self.put(sense_id, asked, (from, trust), key, text, None)
+    }
+
+    /// [`Self::put_in_chat`] for `call`, the number `to` of the person there and its `purpose`. Its
+    /// turn may make that one call whatever they are trusted ([`Self::call_put_to`]), and runs
+    /// though its sense is away, since it can ring without it. `Err(why)` inside says that a pause
+    /// holds it.
+    pub fn put_call_in_chat(
+        &self,
+        sense_id: &str,
+        asked: &InboundParams,
+        from: (&str, Trust),
+        key: &str,
+        text: &str,
+        call: Value,
+    ) -> Result<Result<(), String>, String> {
+        self.put(sense_id, asked, from, key, text, Some(call))?;
+        Ok(self.check_unprompted(sense_id))
+    }
+
+    fn put(
+        &self,
+        sense_id: &str,
+        asked: &InboundParams,
+        (from, trust): (&str, Trust),
+        key: &str,
+        text: &str,
+        rings: Option<Value>,
+    ) -> Result<(), String> {
         if !self.has_sense(sense_id) {
             return Err(format!("no sense `{sense_id}` is set up here"));
         }
@@ -2163,7 +2273,8 @@ impl Host {
         params.idempotency_key = key.into();
         params.conversation_id = self.address_now(&params.transport, &params.conversation_id);
         params.sent_at = self.now();
-        params.transport_meta[relay::RELAY_META] = json!({"from": from, "trust": trust.as_str()});
+        params.transport_meta[relay::RELAY_META] =
+            json!({"from": from, "trust": trust.as_str(), "rings": rings});
         params.content_blocks = vec![ContentBlock::Text {
             text: relay::brought(from, text),
         }];
@@ -2204,6 +2315,16 @@ impl Host {
             });
         }
         Ok(())
+    }
+
+    fn puts_a_call(&self, key: &str) -> bool {
+        const ROW: &str = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let row = self.inner.store.find_payload(ROW, &[key]);
+        row.is_ok_and(|row| {
+            row.is_some_and(|put| {
+                put["params"]["transport_meta"][relay::RELAY_META]["rings"].is_object()
+            })
+        })
     }
 
     /// Hands a message to the turn running in a chat instead of sending it past that turn (see
@@ -3392,8 +3513,12 @@ impl Host {
     // ---- inbound -------------------------------------------------------------------------
 
     fn handle_inbound(&self, link: &Arc<SenseLink>, params: Value) -> Result<InboundAck, RpcError> {
-        let p: InboundParams = serde_json::from_value(params)
+        let mut p: InboundParams = serde_json::from_value(params)
             .map_err(|e| RpcError::new(code::INVALID_PARAMS, e.to_string()))?;
+        // Only the host says a message was brought by another session, and what that allows.
+        if let Some(meta) = p.transport_meta.as_object_mut() {
+            meta.remove(relay::RELAY_META);
+        }
         self.take_in(&link.sense_id, p)
     }
 
@@ -4002,6 +4127,7 @@ impl Host {
                 .get(&job.sense_id)
                 .filter(|l| l.is_open())
                 .cloned()
+                .or_else(|| job.link_to_ring())
             else {
                 return false;
             };
@@ -4054,7 +4180,9 @@ impl Host {
         let afresh = attempt == 1 || !goes_on().unwrap_or(true);
         let owed = self.note_unshown(&job.params, &job.key, afresh);
         #[cfg(not(windows))]
-        let Some(link) = lock(&self.inner.links).get(&job.sense_id).cloned() else {
+        let link = lock(&self.inner.links).get(&job.sense_id).cloned();
+        #[cfg(not(windows))]
+        let Some(link) = link.or_else(|| job.link_to_ring()) else {
             // The plugin is gone; the turn stays incomplete and replays when it returns.
             self.note_outage(&job.key, true);
             let _ = self.inner.store.fail_turn(&job.key, SENSE_GONE, max + 1);
@@ -5658,7 +5786,7 @@ impl Host {
     ) {
         let p = &ctx.job.params;
         let owner_conversation =
-            owner.and_then(|o| self.owner_chat(&ctx.job.sense_id, &p.transport, &o.id));
+            owner.and_then(|o| self.chat_with(&ctx.job.sense_id, &p.transport, &o.id));
         let owner_conversation = owner_conversation.map(|(_, conversation)| conversation);
         let Some(owner_conversation) = owner_conversation else {
             self.emit(
@@ -5772,17 +5900,17 @@ impl Host {
         let chats = senses.flat_map(|s| s.transports.iter().map(move |t| (s, &t.transport)));
         chats
             .filter_map(|(sense, transport)| {
-                let (last, chat) = self.owner_chat(&sense.sense_id, transport, &owner.id)?;
+                let (last, chat) = self.chat_with(&sense.sense_id, transport, &owner.id)?;
                 Some((last, sense.sense_id.clone(), chat))
             })
             .max()
             .map(|(_, sense, chat)| (sense, chat))
     }
 
-    /// The owner's 1:1 on `transport`, after its last message's place in the journal: the latest
+    /// A friend's 1:1 on `transport`, after its last message's place in the journal: the latest
     /// chat that is one-to-one by every message kept from it, and not a relay, whose sender binds
-    /// to the owner's friend record (`owner_id`).
-    fn owner_chat(&self, sense_id: &str, transport: &str, owner_id: &str) -> Option<(i64, String)> {
+    /// to their friend record (`friend_id`).
+    fn chat_with(&self, sense_id: &str, transport: &str, friend_id: &str) -> Option<(i64, String)> {
         if transport.contains('\0') {
             return None;
         }
@@ -5841,7 +5969,7 @@ impl Host {
             let bound =
                 identity::bind_in_tenant(binding, &self.inner.friends, transport, sender, tenant)
                     .ok()?;
-            (bound.friend_id.as_deref() == Some(owner_id)).then_some((last, conversation))
+            (bound.friend_id.as_deref() == Some(friend_id)).then_some((last, conversation))
         })
     }
 
@@ -9409,7 +9537,8 @@ impl Host {
     ///
     /// A turn waits on while the agent is paused, or while its sense is (the `paused:<sense>`
     /// flag): a replay is the agent coming back unprompted. A turn whose sense is away stops
-    /// waiting, since the sense's reconnect replays it at once. A turn already running or
+    /// waiting, since the sense's reconnect replays it at once; one that was put there to ring runs
+    /// without it. A turn already running or
     /// queued is left to its worker, and one whose answer already landed is completed rather
     /// than run again.
     pub fn poll_outage_replays(&self) -> usize {
@@ -9424,7 +9553,7 @@ impl Host {
         }
         let mut ready = HashSet::new();
         for (key, booking) in &due {
-            if !self.is_connected(&booking.sense_id) {
+            if !self.is_connected(&booking.sense_id) && !self.puts_a_call(key) {
                 self.inner.replays.remove_if_unchanged(key, booking);
             } else if !self
                 .inner
