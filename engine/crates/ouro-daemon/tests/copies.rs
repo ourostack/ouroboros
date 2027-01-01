@@ -3000,6 +3000,72 @@ impl Drop for FictionalCondition {
 }
 
 #[test]
+fn a_watch_taken_over_has_its_part_only_on_the_machine_that_took_it() {
+    let w = World::new();
+    let condition = FictionalCondition::new();
+    w.bundle("laptop");
+    let (first, second, third) = (w.start("mini"), w.start("studio"), w.start("laptop"));
+    w.pass(2 * MINUTE, &[&first, &second, &third]);
+    let (id, _) = condition.watch(&first);
+    let known = first.store.get_scheduled_task(&id).unwrap().unwrap();
+    let mut task = serde_json::to_value(&known.body).unwrap();
+    task["prompt"] = json!("remember fictional delivery\nPromise-Step: fair#1");
+    first
+        .store
+        .cas_update("scheduled_tasks", &id, known.generation, &task)
+        .unwrap();
+    // The machines that `copy` heard have the part.
+    let have = |copy: &Copy| {
+        let rows = copy.store.list("copies_parts").unwrap();
+        let rows = rows.into_iter().filter(|r| r.body["parts"] != json!([]));
+        rows.map(|r| r.body["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    w.clock.advance(30 * SECOND);
+    for copy in [&first, &second, &third] {
+        copy.copies.beat();
+    }
+    w.pass(MINUTE, &[&second, &third]);
+    assert_eq!(
+        (have(&second), have(&third)),
+        (vec!["mini".to_owned()], vec!["mini".to_owned()])
+    );
+
+    w.pass(8 * MINUTE, &[&second, &third]);
+    let owner = |copy: &Copy| {
+        let task = copy.store.get_scheduled_task(&id).unwrap().unwrap();
+        (task.body.status, task.body.machine_id.unwrap())
+    };
+    let (status, now_on) = owner(&second);
+    assert_eq!(status, "watching");
+    assert_ne!(now_on, "mini");
+    let (taker, other) = if now_on == "studio" {
+        (&second, &third)
+    } else {
+        (&third, &second)
+    };
+    assert_eq!(have(taker), Vec::<String>::new());
+    assert_eq!(have(other), std::slice::from_ref(&now_on));
+
+    // Its first machine is back and takes it again, while the one that reads can't take it and its
+    // own row of the watch is stuck: it came from a note written during a wake.
+    w.pass(2 * MINUTE, &[&first, &second, &third]);
+    (other.store)
+        .set_flag("paused", true, w.clock.now_ms())
+        .unwrap();
+    let known = other.store.get_scheduled_task(&id).unwrap().unwrap();
+    let mut stuck = serde_json::to_value(&known.body).unwrap();
+    stuck["status"] = json!("running");
+    (other.store)
+        .cas_update("scheduled_tasks", &id, known.generation, &stuck)
+        .unwrap();
+    w.pass(8 * MINUTE, &[&first, other]);
+    assert_eq!(owner(&first), ("watching".into(), "mini".into()));
+    assert_eq!(owner(other).1, now_on);
+    assert_eq!(have(other), ["mini"]);
+}
+
+#[test]
 fn a_command_event_in_the_missed_interval_is_found_on_the_other_copy() {
     let w = World::new();
     let condition = FictionalCondition::new();
@@ -4656,6 +4722,46 @@ mod machine_loss {
             .unwrap();
         assert_eq!(monitor.body["done"], true);
         assert_eq!(back.asked("report gone"), 0);
+    }
+
+    #[test]
+    fn a_returning_machine_has_the_parts_of_its_tasks_but_not_of_its_ended_watches() {
+        let w = World::new();
+        let (here, lost) = (w.start("mini"), w.start("studio"));
+        watch(&lost, "held", T0);
+        for (id, step) in [("held", 1), ("bunting", 2)] {
+            let task = json!({
+                "id":id, "title":id, "prompt":format!("report {id}\nPromise-Step: fair#{step}"),
+                "schedule":"once", "one_shot":true, "enabled":true, "created_at_ms":T0,
+                "status":if step == 1 { "watching" } else { "active" },
+                "next_run_ms":(step == 2).then_some(T0 + 600 * MINUTE), "machine_id":"studio",
+            });
+            match lost.store.get_scheduled_task(id).unwrap() {
+                Some(known) => {
+                    let store = &lost.store;
+                    store
+                        .cas_update("scheduled_tasks", id, known.generation, &task)
+                        .unwrap();
+                }
+                None => {
+                    lost.store.put_record("scheduled_tasks", id, &task).unwrap();
+                }
+            }
+        }
+        let steps = || {
+            let rows = here.store.list("copies_parts").unwrap();
+            let parts = rows[0].body["parts"].as_array().unwrap().clone();
+            parts
+                .into_iter()
+                .map(|p| p["step"].clone())
+                .collect::<Vec<_>>()
+        };
+        w.pass(MINUTE, &[&here, &lost]);
+        assert_eq!(steps(), ["fair#1", "fair#2"]);
+        w.pass(4 * MINUTE, &[&here]);
+        declare(&here, "studio", Trust::Family).unwrap();
+        w.pass(MINUTE, &[&here, &lost]);
+        assert_eq!(steps(), ["fair#2"]);
     }
 
     #[cfg(unix)]
@@ -10114,4 +10220,109 @@ mod only_one_has {
             "{neither}"
         );
     }
+}
+
+/// Each machine keeps which parts the others have, whatever kind of work has them.
+#[test]
+fn a_copy_keeps_which_parts_the_others_have_and_when_it_last_heard_them() {
+    let w = World::new();
+    let (mut mini, studio) = (w.start("mini"), w.start("studio"));
+    let kept = |mini: &Copy| {
+        let rows = mini.store.list("copies_parts").unwrap();
+        assert!(rows.len() < 2);
+        rows.into_iter().next().map(|r| r.body)
+    };
+    let work = |id: &str, step: u8, more: Value| {
+        let mut task = json!({"id":id, "title":id, "prompt":format!("Do it\nPromise-Step: fair#{step}"),
+            "schedule":"once", "enabled":true, "one_shot":true, "status":"watching",
+            "created_at_ms":w.clock.now_ms()});
+        for (key, value) in more.as_object().unwrap() {
+            task[key] = value.clone();
+        }
+        studio
+            .store
+            .put_record("scheduled_tasks", id, &task)
+            .unwrap();
+    };
+    work("handoff-tents", 1, json!({}));
+    studio
+        .store
+        .put_record(
+            "hand_offs",
+            "handoff-tents",
+            &json!({"began_ms":1, "question":"Which?"}),
+        )
+        .unwrap();
+    let later = w.clock.now_ms() + 60 * MINUTE;
+    work(
+        "bunting",
+        2,
+        json!({"status":"active", "next_run_ms":later}),
+    );
+    work("over", 3, json!({"status":"completed", "enabled":false}));
+    work(
+        "someone-elses",
+        4,
+        json!({"status":"active", "next_run_ms":later, "machine_id":"laptop"}),
+    );
+    w.pass(2 * MINUTE, &[&mini, &studio]);
+    let body = kept(&mini).unwrap();
+    assert_eq!(body["name"], "studio");
+    assert_eq!(
+        body["parts"],
+        json!([
+            {"step":"fair#1", "now":false, "next_ms":null},
+            {"step":"fair#2", "now":false, "next_ms":later},
+        ])
+    );
+    assert!(!body.to_string().contains("Do it"));
+
+    // It goes quiet: what it had stays, with when it was last heard. Its last note may take one
+    // more beat to be read.
+    w.pass(MINUTE, &[&mini]);
+    let last = kept(&mini).unwrap();
+    assert_eq!(last["parts"], body["parts"]);
+    let heard = last["heard_ms"].as_u64().unwrap();
+    w.pass(10 * MINUTE, &[&mini]);
+    assert_eq!(kept(&mini).unwrap(), last);
+
+    // A restart reads the same old note, which is no newer word.
+    let [row] = &mini.store.list("copies_parts").unwrap()[..] else {
+        panic!("one machine")
+    };
+    let mut earlier = row.body.clone();
+    earlier["heard_ms"] = json!(heard - 1);
+    mini.store
+        .cas_update("copies_parts", &row.id, row.generation, &earlier)
+        .unwrap();
+    drop(mini);
+    mini = w.start("mini");
+    w.pass(MINUTE, &[&mini]);
+    assert_eq!(kept(&mini).unwrap(), earlier);
+
+    // Switched off here, a task may still be going there. Finished here for it, it's over.
+    for (status, left) in [("active", 2), ("completed", 1)] {
+        let known = mini.store.get_scheduled_task("bunting").unwrap().unwrap();
+        let mut off = serde_json::to_value(&known.body).unwrap();
+        off["status"] = json!(status);
+        off["enabled"] = json!(false);
+        mini.store
+            .cas_update("scheduled_tasks", "bunting", known.generation, &off)
+            .unwrap();
+        w.pass(MINUTE, &[&mini]);
+        let parts = kept(&mini).unwrap()["parts"].clone();
+        assert_eq!(
+            parts.as_array().unwrap()[..],
+            body["parts"].as_array().unwrap()[..left]
+        );
+    }
+
+    // Back, with nothing left to do. Its newer word is kept, not only the lack of one.
+    for id in ["handoff-tents", "bunting"] {
+        studio.store.cancel_scheduled_task(id).unwrap();
+    }
+    w.pass(2 * MINUTE, &[&mini, &studio]);
+    let back = kept(&mini).unwrap();
+    assert_eq!(back["parts"], json!([]));
+    assert!(back["heard_ms"].as_u64().unwrap() > heard + 10 * MINUTE);
 }

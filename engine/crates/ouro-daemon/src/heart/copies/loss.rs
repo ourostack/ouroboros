@@ -293,6 +293,10 @@ impl Note {
             .retain(|w| w.task.created_at_ms.unwrap_or(self.at_ms) >= before);
         self.watching
             .retain(|w| w.created_at_ms.unwrap_or(self.at_ms) >= before);
+        if let Some(parts) = &mut self.parts {
+            // Its tasks and handed-off jobs carry on, so a note made since still counts.
+            parts.retain(|p| p.watch_ms.unwrap_or(self.at_ms) >= before);
+        }
         if let Some(ids) = &mut self.watches {
             // An older build says what its watches are for without their ids.
             ids.retain(|id| {

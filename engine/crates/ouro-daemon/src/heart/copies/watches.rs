@@ -59,6 +59,47 @@ fn owner_rank(watch: &CommandWatch) -> (u64, std::cmp::Reverse<[u8; 32]>) {
     )
 }
 
+/// Of each watch that changed machines, the machine that has it, by the newest word of `notes` and
+/// of this copy's own row, which can lag behind them.
+pub(super) fn taken<'a>(
+    store: &ArcStore,
+    notes: impl Iterator<Item = &'a super::Note>,
+) -> ouro_arc::Result<BTreeMap<String, String>> {
+    let mut newest = BTreeMap::<String, CommandWatch>::new();
+    let mut hear = |watch: CommandWatch| {
+        let id = watch.task.id.clone();
+        if newest
+            .get(&id)
+            .is_none_or(|known| owner_rank(&watch) > owner_rank(known))
+        {
+            newest.insert(id, watch);
+        }
+    };
+    for note in notes {
+        let own = |w: &&CommandWatch| w.task.machine_id.as_ref() == Some(&note.machine);
+        note.command_watches
+            .iter()
+            .filter(own)
+            .cloned()
+            .for_each(&mut hear);
+    }
+    for (id, monitor) in monitors::all(store) {
+        if monitor.copy_epoch > 0
+            && let Some(task) = store.get_scheduled_task(&id)?
+        {
+            hear(CommandWatch {
+                task: task.body,
+                monitor,
+                source: None,
+            });
+        }
+    }
+    let moved = newest.into_iter().filter(|(_, w)| w.monitor.copy_epoch > 0);
+    Ok(moved
+        .filter_map(|(id, w)| Some((id, w.task.machine_id?)))
+        .collect())
+}
+
 fn control_rank(watch: &CommandWatch) -> (u64, bool) {
     (
         watch.monitor.control_epoch,

@@ -56,6 +56,7 @@ pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) use calls::{FOR_ANOTHER, abroad};
 pub(crate) mod cancels;
 pub(crate) mod loss;
+mod parts;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 mod takeover;
@@ -191,6 +192,9 @@ struct Note {
     command_watches: Vec<watches::CommandWatch>,
     #[serde(default)]
     takes_command_watches: bool,
+    /// Which parts of a promise it has. A build that doesn't say leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parts: Option<Vec<parts::Part>>,
     /// Latest explicit declaration for each machine, including ones that have returned.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     losses: BTreeMap<String, u64>,
@@ -1431,12 +1435,10 @@ impl Copies {
             relay_answers.insert(send, outcome);
         }
         let watches = monitors::kept_here(store, &tasks);
-        let watching = monitors::watched(
-            store,
-            &self.place.bundle,
-            &tasks,
-            store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
-        );
+        let paused = store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?;
+        let watching = monitors::watched(store, &self.place.bundle, &tasks, paused);
+        let who = (&*self.place.machine, &*self.place.name);
+        let parts = Some(parts::here(store, &tasks, who, paused, now));
         let command_watches = watches::notes(store).map_err(err)?;
         // A watch or a handed-off job is told of only by its own machine.
         let owned = crate::heart::hand_off::owned(store, &tasks).map_err(err)?;
@@ -1510,9 +1512,8 @@ impl Copies {
             watches: self.calls.made_here().then_some(watches),
             watching,
             command_watches,
-            takes_command_watches: !stopped
-                && !store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?
-                && self.watch_ready.load(Ordering::SeqCst),
+            takes_command_watches: !stopped && !paused && self.watch_ready.load(Ordering::SeqCst),
+            parts,
             // Two unrelated backups can both say "machine unknown". That
             // placeholder is local evidence, not a shared machine identity.
             losses: {
@@ -1799,6 +1800,12 @@ impl Copies {
         }
         if fetched.is_ok() {
             self.tell_takeovers();
+        }
+        if let Err(error) = self.keep_parts() {
+            self.log.emit(
+                TelemetryEvent::new("copies", "parts_not_kept", Level::Warn, now)
+                    .attr("error", error.to_string()),
+            );
         }
         for (machine, send, status) in relay_answers {
             self.store
