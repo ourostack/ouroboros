@@ -88,6 +88,8 @@ pub(crate) struct HandOff {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     said: Vec<Said>,
     said_n: u32,
+    /// The last of [`Self::said_n`] that its chat said, and not what it waited for.
+    chat_n: u32,
     /// What it wrote that the asker is shown with a link's key hidden, whole: `without_keys` says
     /// it can be looked up, also once the job has written more.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1031,6 +1033,7 @@ fn say(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Resul
         let overtaken = job.news.take_if(|n| n.kind != Kind::Waits);
         let result = overtaken.filter(|n| n.kind == Kind::Ended);
         job.said_n += 1;
+        job.chat_n = job.said_n;
         job.said.push(Said {
             n: job.said_n,
             text: words.into(),
@@ -2214,15 +2217,22 @@ impl<'a> InTurn<'a> {
             {
                 turn.heeds = Some(Arc::clone(&self.read));
             }
-            heeds(self.arc, id, Arc::clone(&self.read), cancel);
+            let read = Arc::clone(&self.read);
+            heeds(self.arc, id, cancel, move |job, task| {
+                told(job, task) != read.load(Ordering::SeqCst)
+            });
         }
     }
 
     /// [`Self::heeds_its_chat`] for a job that goes on from `history` after a yes. What it was told
     /// while it waited is read before the calls that came with the one the yes allowed.
     pub(crate) fn heeds_its_chat_again(&self, history: &[Message], cancel: &CancelToken) {
-        if self.key.1.starts_with("scheduled:") && !self.news(history).is_empty() {
-            self.read.store(u64::MAX, Ordering::SeqCst);
+        if let Some(id) = self.key.1.strip_prefix("scheduled:")
+            && !self.news(history).is_empty()
+        {
+            let read = self.read.load(Ordering::SeqCst);
+            let read = of(self.arc, id).map_or(u64::MAX, |job| unread(&job, id, read, history));
+            self.read.store(read, Ordering::SeqCst);
         }
         self.heeds_its_chat(cancel);
     }
@@ -2308,8 +2318,38 @@ fn told(job: &HandOff, task: &ScheduledTask) -> u64 {
     u64::from(job.said_n) << 1 | u64::from(task.status == "cancelled")
 }
 
+/// Set in what a turn has read ([`told`]) while it has news to read that isn't its chat's.
+const NEWS_WAITS: u64 = 1 << 63;
+
+/// What the turn of `job` has read when something waits to be read and `read` is all it was told.
+/// It is never equal to `read`, so the turn stops before a change. Its sub-agents stop too only when
+/// its chat spoke or cancelled it, which is `u64::MAX`.
+fn unread(job: &HandOff, id: &str, read: u64, history: &[Message]) -> u64 {
+    let mut said = job.said.iter().filter(|s| !s.woke);
+    if read & 1 == 1 || said.any(|s| heard(history, id, s.n).is_none()) {
+        u64::MAX
+    } else {
+        read | NEWS_WAITS
+    }
+}
+
+/// Whether the chat of `job` said something, or cancelled it, after the job had read as far as
+/// `read` ([`told`]). What it waited for can wake it meanwhile, which says nothing against the work
+/// of its sub-agents.
+fn chat_spoke(job: &HandOff, task: &ScheduledTask, read: u64) -> bool {
+    if read == u64::MAX {
+        return true;
+    }
+    let read = read & !NEWS_WAITS;
+    let later = |n: u32| u64::from(n) > read >> 1;
+    // An older version doesn't note `chat_n`, but keeps what was said until the job has answered.
+    later(job.chat_n)
+        || job.said.iter().any(|s| !s.woke && later(s.n))
+        || told(job, task) & 1 != read & 1
+}
+
 /// Has a sub-agent started from `session` heed the job's chat as the job's own turn does. It never
-/// sees what the job is told from then on, so after that it changes nothing more. Answers with how
+/// sees what the chat says from then on, so after that it changes nothing more. Answers with how
 /// much the job had read, for [`sub_agent_heeds_again`].
 pub(crate) fn sub_agent_heeds(arc: &ArcStore, session: &str, cancel: &CancelToken) -> Option<u64> {
     let id = job_in(session)?;
@@ -2331,17 +2371,25 @@ pub(crate) fn sub_agent_heeds_again(
     cancel: &CancelToken,
 ) {
     if let Some(id) = job_in(session) {
-        heeds(arc, id, Arc::new(AtomicU64::new(read)), cancel);
+        heeds(arc, id, cancel, move |job, task| {
+            chat_spoke(job, task, read)
+        });
     }
 }
 
-fn heeds(arc: &ArcStore, id: &str, read: Arc<AtomicU64>, cancel: &CancelToken) {
+/// Has the turn of `cancel` stop before a change while `unread` says so of job `id`.
+fn heeds(
+    arc: &ArcStore,
+    id: &str,
+    cancel: &CancelToken,
+    unread: impl Fn(&HandOff, &ScheduledTask) -> bool + Send + Sync + 'static,
+) {
     if !is_job(id) {
         return;
     }
     let (arc, id) = (arc.clone(), id.to_owned());
     cancel.before_changes(move || match (of(&arc, &id), arc.get_scheduled_task(&id)) {
-        (Some(job), Ok(Some(task))) => told(&job, &task.body) != read.load(Ordering::SeqCst),
+        (Some(job), Ok(Some(task))) => unread(&job, &task.body),
         _ => false,
     });
 }
@@ -2626,8 +2674,11 @@ mod turn_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArcStore, KIND_HAND_OFFS, finished, is_of_one};
-    use ouro_core::Message;
+    use super::{
+        ArcStore, KIND_HAND_OFFS, finished, is_of_one, of, say, sub_agent_heeds_again, unread,
+        update, woke,
+    };
+    use ouro_core::{CancelToken, Message, ToolContext, Trust};
     use serde_json::json;
 
     #[test]
@@ -2672,5 +2723,61 @@ mod tests {
                 .unwrap();
             assert_eq!(finished(&arc, id), over, "{keys:?}");
         }
+    }
+
+    #[test]
+    fn a_sub_agent_works_on_when_its_jobs_own_watch_wakes_the_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let (id, session) = ("handoff-1", "scheduled:handoff-1");
+        let task = |id: &str, by: &str| {
+            let task = json!({
+                "id": id, "title": "t", "prompt": "p", "schedule": "in 1h", "enabled": true,
+                "one_shot": true, "status": "running", "created_by_session": by, "trust": "family",
+            });
+            serde_json::from_value::<ouro_arc::ScheduledTask>(task).unwrap()
+        };
+        arc.create_scheduled_task(&task(id, "teams:club")).unwrap();
+        // It had been told two things when it started the sub-agent, and had read both.
+        let job = json!({"began_ms": 5, "said_n": 2, "chat_n": 2});
+        arc.put_record(KIND_HAND_OFFS, id, &job).unwrap();
+        let sub_agent = |read| {
+            let cancel = CancelToken::new();
+            sub_agent_heeds_again(&arc, session, read, &cancel);
+            cancel
+        };
+        let works = sub_agent(2 << 1);
+        assert!(!works.has_unread_words());
+        let watch = task("watch-1", session);
+        assert!(woke(&arc, &watch, "the build ended").unwrap().is_some());
+        assert!(!works.has_unread_words(), "its chat said nothing");
+
+        // The same when the job goes on after a yes and hasn't read yet why it was woken.
+        let (read, job) = (3 << 1, of(&arc, id).unwrap());
+        let after_a_yes = unread(&job, id, read, &[]);
+        assert_ne!(after_a_yes, read, "the job itself reads it first");
+        let started_then = sub_agent(after_a_yes);
+        assert!(!started_then.has_unread_words());
+
+        let chat = ToolContext {
+            bundle_id: "b".into(),
+            session_id: "teams:club".into(),
+            trust: Trust::Family,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
+        say(&arc, 9, &json!({"id": id, "say": "leave the file"}), &chat).unwrap();
+        assert!(works.has_unread_words() && started_then.has_unread_words());
+        let job = of(&arc, id).unwrap();
+        assert_eq!(unread(&job, id, 4 << 1, &[]), u64::MAX);
+
+        // As an older version leaves it, which the sub-agent goes on after.
+        let old = update(&arc, id, |job, _| {
+            job.chat_n = 0;
+            Ok(())
+        });
+        old.unwrap();
+        assert!(sub_agent(2 << 1).has_unread_words());
     }
 }

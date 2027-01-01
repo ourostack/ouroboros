@@ -743,7 +743,9 @@ impl CancelToken {
         let _ = self.0.root().unread.set(Unread(Box::new(unread)));
     }
 
-    pub(crate) fn has_unread_words(&self) -> bool {
+    /// Whether something came that the turn must read before it changes anything
+    /// ([`Self::before_changes`]).
+    pub fn has_unread_words(&self) -> bool {
         let unread = self.0.root().unread.get();
         unread.is_some_and(|Unread(unread)| unread())
     }

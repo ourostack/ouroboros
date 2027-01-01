@@ -1,0 +1,1 @@
+A sub-agent of a handed-off job works on when something the job waited for, such as its own watch, wakes the job. It used to stop there with its work half done, because it was told that the conversation had said something new. What the conversation does say still stops it.
