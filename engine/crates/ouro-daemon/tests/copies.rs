@@ -8701,13 +8701,10 @@ mod reading {
         assert!(said.contains("`site` is open to"), "{said}");
         // Neither the other machine's list nor its close passes for this one's.
         let said = ask(&second, json!({}));
-        assert!(
-            said.contains("now: none") && said.contains("open on `mini`"),
-            "{said}"
-        );
+        assert!(said.contains("on this machine now: none"), "{said}");
         let said = ask(&second, json!({"folder": "site", "close": true}));
         assert!(
-            said.contains("on this machine.") && said.contains("`mini` keeps its own list"),
+            said.contains("on this machine. Any other machine"),
             "{said}"
         );
         let said = ask(&first, json!({"chat": ""}));

@@ -179,6 +179,9 @@ pub(super) fn harness_gap(text: impl std::fmt::Display) -> String {
 /// How many entries `peek_session` returns when the call doesn't say.
 const PEEK_DEFAULT: u64 = 20;
 
+/// Ends what `open_folder` says, for a chat can move between an agent's machines.
+const EACH_ITS_OWN: &str = "Any other machine you run on keeps its own list.";
+
 fn blank_field(value: &Value) -> bool {
     value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty())
 }
@@ -1100,22 +1103,14 @@ impl DaemonTools {
                 id
             }
         };
-        // Each machine keeps its own list.
-        let copies = self.copies.get();
-        let others = copies.map_or_else(Vec::new, |c| c.session_machines());
-        let others: Vec<String> = others.into_iter().map(|o| o.name).collect();
-        let others = (!others.is_empty()).then(|| ouro_hands::listed(&others));
         if blank_field(&input["folder"]) && input["close"].is_null() {
-            let only_here = others.map_or_else(String::new, |on| {
-                format!(" That is on this machine; what is open on {on} is listed there.")
-            });
             let open = place.all_open()?.into_iter();
             let open = open.filter(|(_, to)| any_chat || *to == chat);
             let open = open.map(|(folder, to)| format!("`{folder}` to {}", labels.session(&to)));
             let open = open.collect::<Vec<_>>().join("; ");
             let open = if open.is_empty() { "none" } else { &open };
             return Ok(format!(
-                "Folders open to {} now: {open}. Every chat can also read `skills`.{only_here}",
+                "Folders open to {} on this machine now: {open}. Every chat can also read `skills`. {EACH_ITS_OWN}",
                 if any_chat { "a chat" } else { "that chat" },
             ));
         }
@@ -1126,18 +1121,27 @@ impl DaemonTools {
             other => return Err(format!("`close` is true or false, not `{other}`")),
         };
         let sense = chat.split(':').next().unwrap_or_default();
-        if let Some(copies) = copies
+        let host = self.host();
+        let is_here = host.as_ref().is_some_and(|h| h.is_connected(sense));
+        if let Some(copies) = self.copies.get()
             && open
+            && !is_here
             && self.runtime_info.configured_senses.contains_key(sense)
-            && copies.is_elsewhere(self.host().as_ref(), sense)
         {
-            let on = copies.senses_elsewhere().remove(sense);
-            let on = on.map_or("another of your machines".into(), |on| {
-                ouro_hands::listed(&on)
-            });
-            return Err(format!(
-                "that chat's turns run on {on}, and a folder opens only on the machine it's asked on, so nothing changed. Fix: have the owner ask in a chat that {on} answers."
-            ));
+            if copies.is_elsewhere(host.as_ref(), sense) {
+                let on = copies.senses_elsewhere().remove(sense);
+                let on = on.map_or("another of your machines".into(), |on| {
+                    ouro_hands::listed(&on)
+                });
+                return Err(format!(
+                    "that chat's turns run on {on}, and a folder opens only on the machine it's asked on, so nothing changed. Fix: have the owner ask in a chat that {on} answers."
+                ));
+            }
+            if copies.misses_a_note() {
+                return Err(format!(
+                    "`{sense}` isn't connected on this machine, and what another of your machines says can't be read here, so that chat may run there; nothing changed. Fix: have the owner ask in a chat that the machine with `{sense}` answers."
+                ));
+            }
         }
         let (folder, now) = place.open(folder, &chat, open, self.clock.now_ms())?;
         let mut ended = String::new();
@@ -1156,23 +1160,10 @@ impl DaemonTools {
             }
             ended.push_str(" Any command still running there can read it until it ends.");
         }
-        let only_here = others.map_or_else(String::new, |on| {
-            let too = if open {
-                "this opens it nowhere else"
-            } else {
-                "if it was opened there, it still is until the owner has it closed there"
-            };
-            format!(" This is for this machine; {on} keeps its own list, so {too}.")
-        });
         Ok(format!(
-            "`{folder}` is {} {}{}.{only_here}{ended} Everyone there, and whoever joins later, can now read {} in your bundle, and change none of it. Tell the person who asked which folder and which chat.",
+            "`{folder}` is {} {} on this machine. {EACH_ITS_OWN}{ended} Everyone there, and whoever joins later, can now read {} in your bundle here, and change none of it. Tell the person who asked which folder and which chat.",
             if open { "open to" } else { "closed to" },
             labels.session(&chat),
-            if only_here.is_empty() {
-                ""
-            } else {
-                " on this machine"
-            },
             ouro_hands::listed(&now),
         ))
     }
