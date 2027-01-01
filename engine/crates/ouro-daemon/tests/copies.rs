@@ -564,6 +564,15 @@ impl World {
         sense
     }
 
+    /// How far the clock is past the last look of the copy that waits for another's answer, and is
+    /// furthest behind. `None` when none waits.
+    fn behind(&self) -> Option<u64> {
+        let started = self.started.lock().unwrap();
+        let copies = started.iter().filter_map(std::sync::Weak::upgrade);
+        let looked = copies.filter_map(|copy| copy.looked_for_answers()).min()?;
+        Some(self.clock.now_ms().saturating_sub(looked))
+    }
+
     /// Lets time pass for the copies that are up, each on a thread of its own as on its own
     /// machine.
     fn pass(&self, ms: u64, up: &[&Copy]) {
@@ -8854,12 +8863,7 @@ fn until_sent<T>(w: &World, up: &[&Copy], send: JoinHandle<T>) -> T {
     // 40 steps, 10 made-up minutes: Claude 2027-01-01, #6089, over twice the 3.5 minutes that a
     // copy waits; derived.
     for _ in 0..40 {
-        let keeps_up = || {
-            let started = w.started.lock().unwrap();
-            let copies = started.iter().filter_map(std::sync::Weak::upgrade);
-            let looked = copies.filter_map(|copy| copy.looked_for_answers()).min();
-            looked.is_some_and(|at| w.clock.now_ms() < at + MINUTE)
-        };
+        let keeps_up = || w.behind().is_some_and(|by| by < MINUTE);
         assert!(
             crate::patience::eventually(|| send.is_finished() || keeps_up()),
             "it has no end, and doesn't look for an answer, with the clock standing still"
@@ -12665,15 +12669,15 @@ mod only_one_has {
         // A stranger until the turn has read the card.
         let ack = second.sense.send_inbound(&from("+15550100001", "from-kit"));
         assert!(!ack.unwrap().accepted);
-        let until = std::time::Instant::now() + Duration::from_secs(120);
-        while total(&up, "question from-kit") == 0 {
-            assert!(std::time::Instant::now() < until, "Kit was never answered");
-            w.pass(15 * SECOND, &up);
+        crate::patience::until("Kit is answered", || {
+            if w.behind().is_none_or(|by| by < MINUTE) {
+                w.pass(15 * SECOND, &up);
+            }
             for copy in up {
                 copy.copies.make_calls();
             }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+            total(&up, "question from-kit") > 0
+        });
         assert_eq!(total(&up, "question from-kit"), 1);
     }
 
