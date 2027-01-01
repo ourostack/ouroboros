@@ -990,6 +990,7 @@ fn a_running_turn_keeps_its_thinking_when_the_harness_adds_text() {
                 thread: None,
                 streams: false,
                 wrote: false,
+                word_within: None,
             });
         }
         let mut news = |_: &[Message]| match added {
@@ -1513,6 +1514,32 @@ fn a_blocked_turn_goes_whole_to_the_next_model_which_is_told_what_happened() {
     assert!(matches!(next, TurnOutcome::Completed { text, .. } if text == "Next one."));
     let last = &rig.model.requests()[5];
     assert!(last.fallback.is_none() && !told(last).contains("standing in"));
+}
+
+#[test]
+fn an_older_model_whose_first_word_was_the_answer_still_says_so() {
+    let rig = Rig::new(Scripted::with_replies(vec![
+        blocked(),
+        Ok(say("At 4.")),
+        Ok(calls(&[("r", "rest", json!({"reason": "answered"}))])),
+    ]));
+    let mut cfg = cfg();
+    cfg.rest_enabled = true;
+    cfg.waiting = Some(Waiting {
+        who: Some("Sam".into()),
+        streams: true,
+        word_within: Some(std::time::Duration::ZERO),
+        ..Waiting::default()
+    });
+    let mut streamed = String::new();
+    let mut on_delta = |d: &str| streamed.push_str(d);
+    let observer = TurnObserver {
+        on_delta: Some(&mut on_delta),
+        ..TurnObserver::default()
+    };
+    let user = Message::user_text("When is my train?");
+    run_turn_observed(&rig.deps(), &cfg, &mut Vec::new(), user, observer).unwrap();
+    assert_eq!(streamed, format!("At 4.\n\n{LABEL}{STEP_END}"));
 }
 
 #[test]
@@ -2096,6 +2123,7 @@ fn words_beside_a_rest_that_waited_for_an_approval_are_handed_back() {
             thread: None,
             streams: true,
             wrote: false,
+            word_within: None,
         });
         let mut history = Vec::new();
         let mut on_delta = |_: &str| {};

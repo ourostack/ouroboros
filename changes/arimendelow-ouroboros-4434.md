@@ -1,0 +1,1 @@
+When you write to your agent in a one-to-one chat and the answer takes more than a few seconds, it now sends a short line of its own about your question first, then carries on with the work. Until now it could think for minutes before you heard anything. A quick answer still comes alone, and phone calls and group chats stay as they were.

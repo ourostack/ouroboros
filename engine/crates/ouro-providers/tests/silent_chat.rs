@@ -287,6 +287,23 @@ fn an_answerless_second_response_cannot_displace_the_firsts_answer() {
     }
 }
 
+#[test]
+fn what_a_request_let_go_for_a_first_word_used_is_recorded() {
+    let mut rig = Rig::new(None);
+    // Already there when the request goes out, so a slow machine reads it in time too.
+    rig.usage(1);
+    rig.cancel = CancelToken::new().child_until(std::time::Instant::now() + WATCHDOG / 5);
+    let stream = rig.stream(true);
+    rig.start();
+    assert_eq!(collect_response(stream).unwrap_err(), ModelError::Cancelled);
+    rig.events[0]
+        .send(Some(Err(ModelError::Cancelled)))
+        .unwrap();
+    let discarded = rig.discarded.recv_timeout(WATCHDOG).unwrap();
+    assert_eq!(discarded.attrs["output_tokens"], 7);
+    assert_eq!(discarded.attrs["usage_complete"], false);
+}
+
 /// The same request, told that it goes out beside another.
 fn beside(request: &ModelRequest) -> ModelRequest {
     let mut request = request.clone();
