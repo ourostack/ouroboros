@@ -1,4 +1,5 @@
 use crate::common::{bundle, store_in};
+use crate::patience::PATIENCE;
 use ouro_arc::*;
 use ouro_core::exec::{Clock, ManualClock, SeqRng, ToolCall, Trust};
 use ouro_core::policy::{
@@ -1636,7 +1637,6 @@ fn live_executing_owner_blocks_competing_sqlite_recovery_and_preserves_real_resu
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
-    use std::time::Duration;
 
     struct ResultModel;
     impl ModelExecutor for ResultModel {
@@ -1693,7 +1693,7 @@ fn live_executing_owner_blocks_competing_sqlite_recovery_and_preserves_real_resu
                 let _ = tx.send(());
             }
             if let Some(rx) = self.release.lock().unwrap().take() {
-                let _ = rx.recv_timeout(Duration::from_secs(5));
+                let _ = rx.recv_timeout(PATIENCE);
             }
             let n = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
             ToolOutcome::ok(format!("real-run-{n}"))
@@ -1788,7 +1788,7 @@ fn live_executing_owner_blocks_competing_sqlite_recovery_and_preserves_real_resu
     });
 
     entered_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PATIENCE)
         .expect("Process 1 entered tool execution");
 
     let mid_flight = store_b
@@ -1878,7 +1878,6 @@ fn expired_lease_with_active_in_process_claim_blocks_sqlite_recovery_and_preserv
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
-    use std::time::Duration;
 
     struct ResultModel;
     impl ModelExecutor for ResultModel {
@@ -1935,7 +1934,7 @@ fn expired_lease_with_active_in_process_claim_blocks_sqlite_recovery_and_preserv
                 let _ = tx.send(());
             }
             if let Some(rx) = self.release.lock().unwrap().take() {
-                let _ = rx.recv_timeout(Duration::from_secs(5));
+                let _ = rx.recv_timeout(PATIENCE);
             }
             let n = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
             ToolOutcome::ok(format!("real-expired-lease-run-{n}"))
@@ -2029,7 +2028,7 @@ fn expired_lease_with_active_in_process_claim_blocks_sqlite_recovery_and_preserv
     });
 
     entered_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PATIENCE)
         .expect("Process 1 entered tool execution");
 
     let mid_flight = store_b

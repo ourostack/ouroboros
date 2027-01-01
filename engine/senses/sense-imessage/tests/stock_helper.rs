@@ -1,5 +1,6 @@
 //! Synthetic stock-helper reads, including indistinguishable dropped and slow accepted sends.
 
+use crate::patience::PATIENCE;
 use ouro_sense_sdk::{
     HostMeta, NullSink, OutboundKind, OutboundParams, SenseHandler, TypingParams, TypingState,
     code, now_ms,
@@ -309,7 +310,7 @@ fn a_transport_timeout_does_not_release_a_dropped_or_accepted_send() {
         let bb = Transport::new(accepted, Duration::from_millis(100));
         bb.state.lock().unwrap().response_delay = Duration::from_millis(250);
         bb.send_behind_typing();
-        bb.answered.recv_timeout(Duration::from_secs(2)).unwrap();
+        bb.answered.recv_timeout(PATIENCE).unwrap();
         assert_eq!(
             bb.handler
                 .recover_outbound(message("reply"))

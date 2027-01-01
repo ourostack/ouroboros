@@ -1,3 +1,4 @@
+use crate::patience::PATIENCE;
 use ouro_cli::{
     AgentResolveError, EXIT_DONE, EXIT_FINDINGS, EXIT_REFUSED, EXIT_USAGE, Output, cli_version,
     resolve_agent_bundle, run,
@@ -955,7 +956,6 @@ fn late_resume_cannot_undo_a_pause() {
 fn late_sense_action(first: &str, last: &str) {
     use ouro_daemon::{Daemon, SyntheticModel};
     use ouro_mind::LaneName;
-    use std::time::Duration;
     use tiny_http::{Response, Server};
 
     let dir = tempfile::tempdir().unwrap();
@@ -979,12 +979,7 @@ fn late_sense_action(first: &str, last: &str) {
     // Answer the health check, take the request, then lose the reply and go silent.
     let input: Value = std::thread::scope(|scope| {
         scope.spawn(|| ask(first));
-        let next = || {
-            server
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap()
-                .unwrap()
-        };
+        let next = || server.recv_timeout(PATIENCE).unwrap().unwrap();
         let health = next();
         assert_eq!(health.url(), "/v1/health");
         health

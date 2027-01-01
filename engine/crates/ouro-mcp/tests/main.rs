@@ -5,4 +5,6 @@ mod client_server;
 mod common;
 mod http;
 mod oauth;
+#[path = "../../../test-support/patience.rs"]
+mod patience;
 mod stdio;
