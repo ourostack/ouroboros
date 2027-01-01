@@ -9,28 +9,35 @@ export RUSTFLAGS="-C debuginfo=0"
 # Whether it's on main isn't known yet. Left unknown, it's written in once it is, and the gate's doctor doesn't call it red.
 git update-ref -d refs/remotes/origin/main
 read -ra BINS < engine/crates/ouro-core/release-binaries.txt
-(
-  cd engine
-  # Here already, unless this commit changes the toolchain.
-  rustup show active-toolchain || rustup toolchain install
-  rustup target add "$ARM" "$INTEL"
-  cargo build --release --locked --target "$ARM" --target "$INTEL" "${BINS[@]/#/--bin=}" || exit 4
-)
+compile() {
+  (cd engine && "${@:2}" cargo build --release --locked --target "$1" "${BINS[@]/#/--bin=}") || exit 4
+}
+verify() {
+  python3 engine/tools/package-release.py verify-binaries \
+    --bin-dir "$1" --version "$OURO_V2_VERSION" --commit "$(git rev-parse HEAD)"
+}
+# Here already, unless this commit changes the toolchain.
+(cd engine && { rustup show active-toolchain || rustup toolchain install; } && rustup target add "$ARM" "$INTEL")
+compile "$ARM"
 # Signed for real only once it's merged. Until then it's under the same rules with nobody's name on it, so the gate meets
 # what macOS refuses a hardened program.
+OUT="engine/target/$ARM/release"
 for b in "${BINS[@]}"; do
   ENTITLEMENTS=()
   if [ "$b" = ouro-v2 ]; then ENTITLEMENTS=(--entitlements engine/crates/ouro-cli/ouro-v2.entitlements); fi
-  codesign --force --options runtime ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} --identifier "bot.ouro.$b" --sign - "engine/target/$ARM/release/$b"
+  codesign --force --options runtime ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} --identifier "bot.ouro.$b" --sign - "$OUT/$b"
 done
-for b in "${BINS[@]}"; do grep x86_64 <<< "$(file -b "engine/target/$INTEL/release/$b")"; done
-for OUT in "engine/target/$INTEL/release" "engine/target/$ARM/release"; do
-  python3 engine/tools/package-release.py verify-binaries \
-    --bin-dir "$OUT" --version "$OURO_V2_VERSION" --commit "$(git rev-parse HEAD)"
-done
-OUT="engine/target/$ARM/release"
+verify "$OUT"
 "$OUT/ouro-v2" help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
-python3 engine/tools/lived-in/run_lived_in.py --mode strict --bin-dir "$OUT" --summary "$HOME/gate.md" || exit 3
+# The gate waits on clocks for much of its time, so the Intel programs are compiled meanwhile. `nice`: the gate comes first.
+(
+  python3 engine/tools/lived-in/run_lived_in.py --mode strict --bin-dir "$OUT" --summary "$HOME/gate.md" || exit 3
+) &
+GATE=$!
+compile "$INTEL" nice -n 15
+for b in "${BINS[@]}"; do grep x86_64 <<< "$(file -b "engine/target/$INTEL/release/$b")"; done
+verify "engine/target/$INTEL/release"
+wait "$GATE"
 for t in "$ARM" "$INTEL"; do
   mkdir -p "$TO/$t"
   cp "${BINS[@]/#/engine/target/$t/release/}" "$TO/$t/"
