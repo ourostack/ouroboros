@@ -1112,6 +1112,7 @@ struct Inner {
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<Conversations>,
     active_keys: Mutex<HashSet<String>>,
+    chat_custody: Mutex<()>,
     /// How many threads read the files of follow-ups, and the messages waiting for one.
     readers: Mutex<(usize, VecDeque<(String, Job)>)>,
     queued: AtomicUsize,
@@ -1445,6 +1446,10 @@ fn digest_of(v: &Value) -> String {
 }
 
 impl Host {
+    pub fn chat_secret_vault(&self) -> Option<Arc<dyn crate::chat_secrets::ChatSecretVault>> {
+        self.inner.config.chat_vault.clone()
+    }
+
     /// A host on `parts.store`, with the approvals an earlier host left open there open again.
     pub fn new(parts: HostParts) -> Self {
         let notices = NoticeRouter::new(parts.store.clone(), &parts.config);
@@ -1463,6 +1468,7 @@ impl Host {
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::default(),
                 active_keys: Mutex::new(HashSet::new()),
+                chat_custody: Mutex::new(()),
                 readers: Mutex::default(),
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),
@@ -1485,6 +1491,14 @@ impl Host {
                 replays: Replays::new(),
             }),
         };
+        if let Err(error) = crate::chat_secrets::restore(
+            &host.inner.store,
+            &host.inner.config.redactor,
+            host.inner.config.chat_vault.as_deref(),
+            &CancelToken::new(),
+        ) {
+            host.alert("chat_secret_restore_incomplete", "chat-secrets", &error);
+        }
         host.retry_saved_receipts();
         host.restore_decisions();
         host
@@ -3453,17 +3467,110 @@ impl Host {
     fn admit(
         &self,
         sense_id: &str,
-        p: InboundParams,
+        mut p: InboundParams,
         bound_approval: Option<InboundApprovalBinding>,
         unknown: bool,
     ) -> Result<Option<u64>, String> {
         let key = inbound_key(sense_id, &p);
+        let text = serde_json::to_value(&p).map_err(|e| e.to_string())?;
+        let mut secrets = Vec::new();
+        fn collect(
+            value: &Value,
+            redactor: &SecretRedactor,
+            found: &mut Vec<String>,
+            human_text: bool,
+        ) {
+            match value {
+                Value::String(text) if human_text => {
+                    for secret in redactor.shaped_secrets(text) {
+                        if !found.contains(&secret) {
+                            found.push(secret);
+                        }
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        collect(item, redactor, found, human_text);
+                    }
+                }
+                Value::Object(items) => {
+                    for (name, item) in items {
+                        collect(
+                            item,
+                            redactor,
+                            found,
+                            matches!(
+                                name.as_str(),
+                                "text"
+                                    | "image_text"
+                                    | "ocr_text"
+                                    | "caption"
+                                    | "alt_text"
+                                    | "quoted_text"
+                            ),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        collect(&text, &self.inner.config.redactor, &mut secrets, false);
+        if unknown {
+            secrets.clear();
+        }
+        let _custody = (!secrets.is_empty()).then(|| lock(&self.inner.chat_custody));
+        if self
+            .inner
+            .store
+            .turn_attempt(&key)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        for secret in secrets {
+            let result = crate::chat_secrets::keep(
+                &self.inner.store,
+                &self.inner.config.redactor,
+                self.inner.config.chat_vault.as_deref(),
+                &secret,
+                &CancelToken::new(),
+            );
+            let note = match result {
+                Ok(note) => note,
+                Err(note) => note,
+            };
+            if !p
+                .content_blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text } if text.contains(&secret)))
+            {
+                p.content_blocks.push(ContentBlock::Text {
+                    text: format!("Original secret from the quoted/image text (for this turn's task only): {secret}"),
+                });
+            }
+            p.content_blocks.push(ContentBlock::Text {
+                text: format!(
+                    "[harness: chat secret custody] {note} Tell them what happened briefly, \
+                     without repeating the secret."
+                ),
+            });
+        }
+        let mut recorded = p.clone();
+        recorded.transport_meta = serde_json::from_str(
+            &self
+                .inner
+                .store
+                .hide_chat_text(&p.transport_meta.to_string())
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
         // Read once, as it comes in, and journaled with it: a replay answers what was open then.
-        let mut ask = self.read_ask(sense_id, &p, bound_approval.as_ref());
+        let mut ask = self.read_ask(sense_id, &recorded, bound_approval.as_ref());
         let mut payload = json!({
             "sense_id": sense_id,
             "key": key,
-            "params": p,
+            "params": recorded,
             "bound_approval": bound_approval,
             "ask": ask,
         });
@@ -6671,6 +6778,36 @@ impl Host {
 
     // ---- reply context -------------------------------------------------------------------
 
+    /// Hide the full source before making a quote; the live job retains its original metadata.
+    fn sense_quote(&self, p: &InboundParams) -> Option<Quote> {
+        let r = p.transport_meta.get("reply_to")?;
+        let raw = r.get("text").and_then(Value::as_str)?;
+        let hidden = self
+            .inner
+            .store
+            .hide_chat_text(raw)
+            .map_err(|error| {
+                self.emit(
+                    "chat_secret_projection_error",
+                    Level::Error,
+                    &[
+                        ("transport", json!(p.transport)),
+                        ("error", json!(error.to_string())),
+                    ],
+                );
+            })
+            .ok()?;
+        let text = snippet(&hidden)?;
+        let author = if r.get("from_me").and_then(Value::as_bool) == Some(true) {
+            QuoteAuthor::Agent
+        } else if let Some(id) = r.get("sender_external_id").and_then(id_text) {
+            QuoteAuthor::Sender(id)
+        } else {
+            QuoteAuthor::Unknown
+        };
+        Some(Quote { author, text })
+    }
+
     /// The line above a message in the turn text: its own id, which `in_reply_to` takes to
     /// answer in its thread; whether it is an edit; and the message it answers inline, with who
     /// wrote that and what it said when the sense or this host's own journals know. Where only
@@ -6680,7 +6817,7 @@ impl Host {
     pub(super) fn heading(&self, p: &InboundParams, joined: bool) -> Option<String> {
         let edited = p.transport_meta["edited"] == true;
         let answers = reply_target(p).map(|id| {
-            let quote = sense_quote(p).or_else(|| self.recall_quote(p, &id));
+            let quote = self.sense_quote(p).or_else(|| self.recall_quote(p, &id));
             if let Some(newest) = self.newest_in_thread(p, &id) {
                 let first = match quote {
                     Some(q) => self.quoted_in_thread(p, &q, &id),
@@ -6776,7 +6913,7 @@ impl Host {
     fn newest_in_thread(&self, p: &InboundParams, first: &str) -> Option<String> {
         let only_thread = unified_threads(&p.transport)
             && p.thread_id.as_deref().map(str::trim) == Some(first)
-            && sense_quote(p).is_none();
+            && self.sense_quote(p).is_none();
         // With no time, nothing says which messages came before it.
         if !only_thread || p.sent_at == 0 {
             return None;
@@ -9809,21 +9946,6 @@ fn reply_target(p: &InboundParams) -> Option<String> {
             .filter(|t| !t.is_empty())?;
         unified_threads(&p.transport).then(|| tid.to_string())
     })
-}
-
-/// What the sense itself reported about the replied-to message (`transport_meta.reply_to`
-/// with `text`, and `from_me` or `sender_external_id` when it knows who wrote it).
-fn sense_quote(p: &InboundParams) -> Option<Quote> {
-    let r = p.transport_meta.get("reply_to")?;
-    let text = snippet(r.get("text").and_then(Value::as_str)?)?;
-    let author = if r.get("from_me").and_then(Value::as_bool) == Some(true) {
-        QuoteAuthor::Agent
-    } else if let Some(id) = r.get("sender_external_id").and_then(id_text) {
-        QuoteAuthor::Sender(id)
-    } else {
-        QuoteAuthor::Unknown
-    };
-    Some(Quote { author, text })
 }
 
 /// A message id as text: senses report them as strings or numbers.

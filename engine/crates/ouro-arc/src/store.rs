@@ -472,6 +472,7 @@ pub struct ArcStore {
     snapshot_read_failures: Arc<AtomicUsize>,
     pub(crate) receipt_gate: Arc<Mutex<crate::receipts::ReceiptState>>,
     pub(crate) direct_approval: Option<Arc<crate::runtime::DirectApproval>>,
+    pub(crate) chat_secrets: Arc<crate::chat_secrets::ChatSecrets>,
 }
 
 impl Clone for ArcStore {
@@ -483,6 +484,7 @@ impl Clone for ArcStore {
             snapshot_read_failures: Arc::clone(&self.snapshot_read_failures),
             receipt_gate: Arc::clone(&self.receipt_gate),
             direct_approval: self.direct_approval.clone(),
+            chat_secrets: self.chat_secrets.clone(),
         }
     }
 }
@@ -744,7 +746,7 @@ impl ArcStore {
             })
         })?;
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-        Ok(Self::connected(path, conn))
+        Self::connected(path, conn)
     }
 
     /// A separate `status` process must never set up the store or queue behind a writer.
@@ -761,18 +763,21 @@ impl ArcStore {
                 supported: schema::SCHEMA_VERSION,
             });
         }
-        Ok(Some(Self::connected(path, conn)))
+        Ok(Some(Self::connected(path, conn)?))
     }
 
-    fn connected(path: &Path, conn: Connection) -> Self {
-        Self {
+    fn connected(path: &Path, conn: Connection) -> Result<Self> {
+        let chat_secrets = crate::chat_secrets::shared(path);
+        crate::chat_secrets::install(&conn, &chat_secrets)?;
+        Ok(Self {
             readers: Arc::default(),
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
             snapshot_read_failures: Arc::new(AtomicUsize::new(0)),
             receipt_gate: crate::receipts::shared_receipts(path),
             direct_approval: None,
-        }
+            chat_secrets,
+        })
     }
 
     #[doc(hidden)]

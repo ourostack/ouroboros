@@ -200,7 +200,7 @@ impl ArcStore {
     }
 }
 
-fn lock_backups() -> MutexGuard<'static, ()> {
+pub(crate) fn lock_backups() -> MutexGuard<'static, ()> {
     BACKUP_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
