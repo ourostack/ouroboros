@@ -563,9 +563,10 @@ impl NowBoard {
             };
             let id = clean(&u.id);
             let look = match u.refused {
-                true => {
-                    "A model refused it: don't read its brief or its session, or retry it.".into()
-                }
+                true => format!(
+                    "A model refused it, and nobody is on it now: its session `scheduled:{id}` shows \
+                     what is left. See to that another way, and don't send the same request again."
+                ),
                 false => {
                     format!(
                         "Its news is in list_scheduled_tasks {{\"id\": \"{}\"}}.",
@@ -584,7 +585,7 @@ impl NowBoard {
                         0 => String::new(),
                         n => format!(
                             " A model refused {n} of them, whose title doesn't say what the job \
-                             was: don't read or retry those."
+                             was: see to those another way, and don't send the same request again."
                         ),
                     }
                 ),
@@ -1390,7 +1391,7 @@ mod tests {
         board.unheard[2].refused = true;
         let text = board.render().unwrap();
         assert!(text.contains(" A model refused 1 of them"), "{text}");
-        assert!(text.contains("don't read or retry"), "{text}");
+        assert!(text.contains("see to those another way"), "{text}");
     }
 
     #[test]

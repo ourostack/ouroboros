@@ -2911,6 +2911,11 @@ impl ModelExecutor for Booker {
             true => json!({"for": "nine", "note": party_note()}),
             false => json!({"for": "two"}),
         };
+        let refused = (request.messages.iter()).any(|m| m.text().contains("Book the refused"));
+        if came_of_it && refused {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            return Err(ModelError::Refused("cyber".into()));
+        }
         let left = |n: usize| n.checked_sub(1);
         if came_of_it
             && self
@@ -3956,6 +3961,25 @@ fn a_job_that_finished_just_before_a_restart_is_not_started_again() {
     assert_eq!(job.job_said(), before);
     assert_eq!(job.told_of("It finished"), 1, "{before}");
     assert_eq!(job.told_of("is over"), 1);
+}
+
+#[test]
+fn a_job_refused_after_a_yes_is_not_started_again_by_a_restart() {
+    let refused = Arc::new(AtomicUsize::new(0));
+    let job = HandedOff::failing("Book the refused table.", Arc::clone(&refused));
+    job.look(3);
+    let store = job.world.daemon.arc_store().unwrap();
+    let id = store.list_approvals(None).unwrap()[0].id.clone();
+    job.world.ari_says("approve 101");
+    job.look(4);
+    assert_eq!(refused.load(Ordering::SeqCst), 1);
+    store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
+    for _ in 0..3 {
+        job.clock.advance(2 * 60 * 1000);
+        job.look(2);
+    }
+    assert_eq!(refused.load(Ordering::SeqCst), 1, "it started again");
+    assert_eq!(job.told_of("the model refused its turn"), 1);
 }
 
 /// Books for a request left for Family, then records `end`. Without a yes it only ends.
