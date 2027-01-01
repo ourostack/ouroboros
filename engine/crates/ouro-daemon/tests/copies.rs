@@ -2782,7 +2782,9 @@ fn a_watch_whose_machine_died_still_wakes_the_agent_from_the_other() {
     let (w, first, second) = watch_before_loss(true);
     w.pass(2 * MINUTE, &[&second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
-    w.pass(4 * MINUTE, &[&second]);
+    w.pass(3 * MINUTE, &[&second]);
+    until_printed(&[&second], "orphan-watch", "READY fictional delivery");
+    w.pass(MINUTE, &[&second]);
     assert_eq!(first.requests_with(|b| matches!(b, ouro_core::ContentBlock::Text { text, .. } if text.contains("remember fictional delivery"))), 0);
     assert_eq!(total(&[&second], "remember fictional delivery"), 1);
     assert_eq!(second.asked("READY fictional delivery"), 1);
@@ -2804,7 +2806,9 @@ fn a_watch_that_cannot_move_wakes_the_agent_once_and_says_why() {
 #[test]
 fn a_machine_that_comes_back_does_not_wake_the_agent_for_the_same_thing_again() {
     let (w, first, second) = watch_before_loss(true);
-    w.pass(6 * MINUTE, &[&second]);
+    w.pass(5 * MINUTE, &[&second]);
+    until_printed(&[&second], "orphan-watch", "READY fictional delivery");
+    w.pass(MINUTE, &[&second]);
     assert_eq!(total(&[&second], "remember fictional delivery"), 1);
     w.pass(4 * MINUTE, &[&first, &second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
@@ -2844,7 +2848,9 @@ fn a_paused_or_unready_copy_takes_no_orphaned_command_watch() {
             .set_flag("paused", false, w.clock.now_ms())
             .unwrap();
         second.model.unready.store(false, SeqCst);
-        w.pass(3 * MINUTE, &[&second]);
+        w.pass(2 * MINUTE, &[&second]);
+        until_printed(&[&second], "orphan-watch", "READY fictional delivery");
+        w.pass(MINUTE, &[&second]);
         assert_eq!(total(&[&second], "remember fictional delivery"), 1);
     }
 }
@@ -2992,6 +2998,31 @@ impl FictionalCondition {
     }
 }
 
+/// Waits until the command of watch `id` has printed `line` on one of `copies`. It runs in real time,
+/// and a made-up minute takes a moment, so without this the clock can run out before it printed.
+fn until_printed(copies: &[&Copy], id: &str, line: &str) {
+    let printed = |copy: &&Copy| {
+        let monitor = (copy.store)
+            .get_record(ouro_arc::KIND_JOB_MONITORS, id)
+            .unwrap();
+        let Some(job) = monitor.map(|monitor| monitor.body["job_id"].clone()) else {
+            return false;
+        };
+        let job = tool_on(copy, "job_status", json!({"job_id": job}));
+        job.is_ok_and(|job| {
+            job["log_tail"].as_str().is_some_and(|log| {
+                log.split_inclusive('\n')
+                    .any(|printed| printed.ends_with('\n') && printed.contains(line))
+            })
+        })
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !copies.iter().any(printed) {
+        assert!(std::time::Instant::now() < until, "it never printed {line}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 impl Drop for FictionalCondition {
     fn drop(&mut self) {
         self.stop.store(true, SeqCst);
@@ -3013,7 +3044,9 @@ fn a_command_event_in_the_missed_interval_is_found_on_the_other_copy() {
     condition.ready.store(true, SeqCst);
     w.pass(MINUTE, &[&second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
-    w.pass(4 * MINUTE, &[&second]);
+    w.pass(3 * MINUTE, &[&second]);
+    until_printed(&[&second], &id, "READY fictional delivery");
+    w.pass(MINUTE, &[&second]);
     assert_eq!(second.asked("READY fictional delivery"), 1);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
     w.pass(3 * MINUTE, &[&first, &second]);
@@ -3080,6 +3113,7 @@ fn a_returning_copy_stops_only_its_obsolete_command_before_the_event() {
         "running"
     );
     condition.ready.store(true, SeqCst);
+    until_printed(&[&second], &id, "READY fictional delivery");
     w.pass(3 * MINUTE, &[&first, &second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
 }
@@ -3381,7 +3415,9 @@ fn a_pause_not_yet_published_survives_takeover_and_return_until_explicit_resume(
         json!({"id": "orphan-watch", "status": "watching"}),
     )
     .unwrap();
-    w.pass(2 * MINUTE, &[&first, &second]);
+    w.pass(MINUTE, &[&first, &second]);
+    until_printed(&[&first, &second], "orphan-watch", "READY");
+    w.pass(MINUTE, &[&first, &second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
 }
 
@@ -3398,12 +3434,15 @@ fn a_portable_standing_watch_replays_missed_history_without_repeating_an_answere
         "wake_on": "line", "match": "^READY", "portable": true, "max_wakes": 2,
         "prompt": "remember fictional delivery"
     })).unwrap();
-    w.pass(MINUTE, &[&first, &second]);
     let id = result["watch_id"].as_str().unwrap();
+    until_printed(&[&first], id, "READY event A");
+    w.pass(MINUTE, &[&first, &second]);
     assert_eq!(total(&[&first], "remember fictional delivery"), 1);
     w.pass(MINUTE, &[&second]);
     condition.later.as_ref().unwrap().store(true, SeqCst);
-    w.pass(5 * MINUTE, &[&second]);
+    w.pass(4 * MINUTE, &[&second]);
+    until_printed(&[&second], id, "READY event B");
+    w.pass(MINUTE, &[&second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 2);
     assert_eq!(second.asked("Matched lines:\nREADY event A"), 0);
     assert_eq!(second.asked("Matched lines:\nREADY event B"), 1);

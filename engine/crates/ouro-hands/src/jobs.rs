@@ -87,6 +87,13 @@ fn waits_here(id: &str) -> bool {
 // 1s: agent slugger-mini 2026-12-29, ouroboros#4762, the thread only has to save one row; guess
 const RECORD_WAIT: Duration = Duration::from_secs(1);
 
+fn until_recorded(id: &str) {
+    let until = Instant::now() + RECORD_WAIT;
+    while waits_here(id) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn no_longer_waits(id: &str) {
     if let Some(ids) = waited().as_mut() {
         ids.remove(id);
@@ -483,15 +490,12 @@ impl JobManager {
             return Err(JobError::Unidentified(id.into()));
         }
         if seen.as_ref().is_none_or(|process| process.zombie) {
-            let until = Instant::now() + RECORD_WAIT;
-            while waits_here(id) && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            until_recorded(id);
         }
         // Let a natural exit win, but don't let the waiter label the result of our stop
         // as an ordinary exit. No database or global lock is held while signalling.
         let finish = waited().as_ref().and_then(|jobs| jobs.get(id).cloned());
-        let _finishing = finish
+        let finishing = finish
             .as_ref()
             .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
         let job = self.status_with(id, |_| Ok(seen.clone()))?;
@@ -501,6 +505,9 @@ impl JobManager {
         if !stop(job.pid, container_of(&job).as_ref())
             .map_err(|error| JobError::StopFailed(id.into(), error))?
         {
+            // It ended by itself just before, so its own end is what its record gets.
+            drop(finishing);
+            until_recorded(id);
             return Ok((self.status(id)?, false));
         }
         let mut generation = job.generation;
@@ -873,6 +880,28 @@ mod tests {
             (ended.status, ended.exit_code),
             (JobStatus::Exited, Some(3))
         );
+
+        // So does one that ends between the look and the stop.
+        register("job-just-over", 42);
+        let finish = wait_here("job-just-over");
+        let (ended, killed) = std::thread::scope(|threads| {
+            jobs.kill_with(
+                "job-just-over",
+                |_| process(42, false),
+                |_, _| {
+                    threads.spawn(|| {
+                        let _finishing = finish.lock().unwrap();
+                        store
+                            .set_job_status("job-just-over", 1, JobStatus::Exited, Some(0))
+                            .unwrap();
+                        no_longer_waits("job-just-over");
+                    });
+                    Ok(false)
+                },
+            )
+            .unwrap()
+        });
+        assert_eq!((ended.status, killed), (JobStatus::Exited, false));
 
         let looks: [(&str, &dyn Fn(u32) -> Look); 3] = [
             ("job-gone", &|_| Ok(None)),
