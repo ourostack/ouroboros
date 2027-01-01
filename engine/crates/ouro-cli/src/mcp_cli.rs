@@ -204,7 +204,7 @@ pub(crate) fn updates(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         )
     } else {
         format!(
-            "Automatic updates on for `{server}` at {version}; the daemon checks hourly and switches when idle"
+            "Automatic updates on for `{server}` at {version}; the daemon checks hourly and switches between two calls to it"
         )
     };
     let mut out = OutcomeBuilder::done(UPDATES, &summary);

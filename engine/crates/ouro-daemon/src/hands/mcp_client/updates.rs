@@ -10,13 +10,14 @@ use super::{
 use crate::agent_json::{McpEdit, edit_mcp};
 use crate::friends_living::FRIENDS_PACKAGE as FRIENDS;
 use crate::heart::copies::Turn;
+use crate::heart::scheduler::DEFAULT_SCHEDULER_TICK;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{Clock, SystemClock};
 use semver::{Version, VersionReq};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const REGISTRY: &str = "https://registry.npmjs.org";
 
@@ -139,11 +140,11 @@ impl Package {
     }
 
     /// Friends queues writes to its records inside one process, so two that both answer calls could
-    /// lose one. A release waits for the call the old one is answering (#6366).
+    /// lose one. A release waits for the call the old one is working on (#6366).
     fn wait_for_call(&mut self, server: &str, next: &Version) {
         self.pending = true;
         self.held = Some(format!(
-            "{next} goes in once the call `{server}` is answering now has ended"
+            "{next} goes in once the call `{server}` is working on now has ended"
         ));
     }
 
@@ -355,6 +356,11 @@ fn published(
     Ok(Release { version, needs })
 }
 
+/// Whether the server behind `client` is on a call, one that nobody waits for any more among them.
+fn working(client: &Arc<Client>) -> bool {
+    Arc::strong_count(client) != 1 || client.works_on_given_up()
+}
+
 struct Candidate {
     entry: McpServerEntry,
     /// The connection this replaces; none for a server that is down.
@@ -436,6 +442,9 @@ impl ServerSlot {
         let next = if moved && turn != Turn::Alone {
             saved
         } else if turn == Turn::Unsure {
+            package.held = Some(format!(
+                "{newest} goes in once this machine has heard which of the agent's others are up"
+            ));
             return None;
         } else if turn != Turn::Alone && splits_records(&package.launch, newest) {
             package.held = Some(format!(
@@ -457,15 +466,24 @@ impl ServerSlot {
                     package.held = Some("cannot verify the launch version; updates held".into());
                     return None;
                 }
-                if Arc::strong_count(client) != 1 {
+                if working(client) {
                     package.wait_for_call(&self.entry.name, &next);
                     return None;
                 }
                 Some(Arc::downgrade(client))
             }
             // The new release may be the one that starts.
+            ServerState::Connected { .. } => None,
             ServerState::Down if self.previous_start.strong_count() == 0 => None,
-            _ => return None,
+            // Its first use is what starts it, and doctor says so.
+            ServerState::Pending => return None,
+            _ => {
+                package.held = Some(format!(
+                    "{next} goes in once the start of `{}` that is under way has ended",
+                    self.entry.name
+                ));
+                return None;
+            }
         };
         let mut entry = self.entry.clone();
         let McpEntryTransport::Stdio { args, .. } = &mut entry.transport else {
@@ -757,9 +775,12 @@ impl McpClientTools {
     }
 
     fn check_registry(&self, url: Option<&str>, turn: Turn) {
-        let Ok(_checking) = self.update_lock.try_lock() else {
-            return;
+        // The hourly look doesn't come again for an hour, so it waits for a trial under way.
+        let checking = match url {
+            Some(_) => self.update_lock.lock().ok(),
+            None => self.update_lock.try_lock().ok(),
         };
+        let Some(_checking) = checking else { return };
         let latest = url.map(|url| published(url, None, super::DEFAULT_CONNECT_TIMEOUT));
         self.take_updates(latest.as_ref(), turn);
         if let Some(url) = url {
@@ -770,6 +791,20 @@ impl McpClientTools {
         for idx in 0..self.restart_locks.len() {
             self.remember_release(idx);
         }
+    }
+
+    /// Whether the connection a release is to replace is on a call, which its status then says.
+    fn waits_for_call(&self, idx: usize, previous: &Option<Weak<Client>>, next: &Version) -> bool {
+        let mut inner = self.lock_inner();
+        let closed = inner.closed;
+        let slot = &mut inner.slots[idx];
+        let on_a_call = !closed
+            && matches!((&slot.state, previous), (ServerState::Connected { client, .. }, Some(previous))
+                if previous.ptr_eq(&Arc::downgrade(client)) && client.gone().is_none() && working(client));
+        if on_a_call && let Some(package) = &mut slot.package {
+            package.wait_for_call(&slot.entry.name, next);
+        }
+        on_a_call
     }
 
     fn take_updates(&self, latest: Option<&Result<Release, String>>, turn: Turn) {
@@ -786,7 +821,12 @@ impl McpClientTools {
             })
             .collect();
         for idx in indices {
-            let Ok(restarting) = self.restart_locks[idx].try_lock() else {
+            // What the hourly look found is kept nowhere else, so it waits for a restart under way.
+            let restarting = match latest {
+                Some(_) => self.restart_locks[idx].lock().ok(),
+                None => self.restart_locks[idx].try_lock().ok(),
+            };
+            let Some(restarting) = restarting else {
                 continue;
             };
             let config = read_config(&self.bundle_root);
@@ -803,6 +843,14 @@ impl McpClientTools {
             let _restarting = candidate.previous.is_none().then_some(restarting);
             let next = candidate.version;
             let trial = self.try_release(&candidate.entry, &next);
+            // A release that has started is kept for the end of a call, not started over and over.
+            let tried = Instant::now();
+            while trial.is_ok()
+                && tried.elapsed() < DEFAULT_SCHEDULER_TICK
+                && self.waits_for_call(idx, &candidate.previous, &next)
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             let mut inner = self.lock_inner();
             if inner.closed {
                 return;
@@ -814,8 +862,9 @@ impl McpClientTools {
                 (ServerState::Connected { client, .. }, Some(previous))
                     if previous.ptr_eq(&Arc::downgrade(client)) && client.gone().is_none() =>
                 {
-                    Arc::strong_count(client) != 1
+                    working(client)
                 }
+                (ServerState::Connected { client, .. }, None) if client.gone().is_some() => false,
                 (ServerState::Down, None) => false,
                 _ => continue,
             };
@@ -823,6 +872,7 @@ impl McpClientTools {
                 continue;
             };
             package.pending = false;
+            package.held = None;
             let conn = match trial {
                 Err(why) => {
                     package.rollback = Some((next, why));
@@ -859,7 +909,15 @@ impl McpClientTools {
                 McpEdit::Package(&candidate.spec),
                 || conn.client.gone().is_none(),
             ) {
-                package.rollback = Some((next, self.redactor.redact(&e)));
+                let untouched =
+                    read_config(&self.bundle_root).is_ok_and(|(text, _)| text == candidate.config);
+                if untouched || conn.client.gone().is_some() {
+                    package.rollback = Some((next, self.redactor.redact(&e)));
+                } else {
+                    // Someone changed a setting meanwhile, which says nothing of the release. The
+                    // next look goes by what the file says now.
+                    package.pending = true;
+                }
                 drop(inner);
                 continue;
             }

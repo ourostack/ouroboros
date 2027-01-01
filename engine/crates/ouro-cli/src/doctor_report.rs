@@ -2414,7 +2414,7 @@ fn package_line(server: &Value) -> Option<Line> {
             line.says.push_str(if server["status"] == "configured" {
                 "; automatic update waits for its first use"
             } else {
-                "; automatic update under way"
+                "; automatic update is next"
             });
         }
         Some("auto") => {}
@@ -4106,7 +4106,7 @@ for line in sys.stdin:
             let log = std::fs::read_to_string(root.join("starts")).unwrap();
             log.lines().count()
         };
-        let waits = "0.1.0-alpha.58 goes in once the call `friends` is answering now has ended";
+        let waits = "0.1.0-alpha.58 goes in once the call `friends` is working on now has ended";
         // What `sense_status` and doctor each say of it.
         let says_why = || {
             let now = friends_now(&daemon);
@@ -4138,18 +4138,117 @@ for line in sys.stdin:
             let held = Held::new(&root, "call");
             let call = threads.spawn(ask);
             held.reached();
+            let tried = std::time::Instant::now();
             trial.let_go();
-            checking.join().unwrap();
+            until(|| friends_now(&daemon)["package"]["check_error"] == waits);
             assert_eq!(friends_now(&daemon)["pid"], pid);
             says_why();
             held.let_go();
             assert_eq!(call.join().unwrap().unwrap().unwrap(), "0.1.0-alpha.57");
+            checking.join().unwrap();
+            // It goes in as the call ends, without being started over, unless this took too long.
+            if tried.elapsed() < ouro_daemon::DEFAULT_SCHEDULER_TICK {
+                assert_eq!(starts(), 2);
+            }
         });
 
         check(None);
         assert_eq!(ask().unwrap().unwrap(), "0.1.0-alpha.58");
         let package = &friends_now(&daemon)["package"];
         assert!(package["behind"] == false && package["check_error"].is_null());
+    }
+
+    /// Friends goes on with a call nobody waits for any more, and what it does then may write.
+    #[test]
+    #[cfg(unix)]
+    fn a_release_waits_for_a_call_that_timed_out_and_goes_on_all_the_same() {
+        use ouro_core::redact::SecretRedactor;
+        use ouro_daemon::credentials::CredentialManager;
+        use ouro_daemon::{McpClientTools, heart::copies::Turn, load_bundle_mcp_entries};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ada.ouro");
+        let npm = FakeNpm::new("0.1.0-alpha.58");
+        drop(runs_friends(&root, npm.port()));
+        let (entries, _) = load_bundle_mcp_entries(&root);
+        let redactor = Arc::new(SecretRedactor::new());
+        let mut tools = McpClientTools::from_entries(
+            &root,
+            entries,
+            Vec::new(),
+            Arc::new(CredentialManager::new("mock", Arc::clone(&redactor))),
+            redactor,
+        );
+        let hour = std::time::Duration::from_secs(3600);
+        tools.set_timeout(hour);
+        tools.registry_on_loopback(npm.port());
+        tools.ensure_connected();
+        let held = Held::new(&root, "call");
+        tools.set_timeout(std::time::Duration::from_secs(1));
+        assert!(
+            tools
+                .call("friends", "release", json!({}))
+                .unwrap()
+                .is_err()
+        );
+        tools.set_timeout(hour);
+        let package = || tools.status_snapshot()["servers"][0]["package"].clone();
+        tools.check_updates_on_loopback(Some(npm.port()), Turn::Alone);
+        assert_eq!(package()["running"], "0.1.0-alpha.57");
+        let why = package()["check_error"].to_string();
+        assert!(why.contains("working on now"), "{why}");
+        held.let_go();
+        until(|| {
+            tools.check_updates_on_loopback(None, Turn::Alone);
+            package()["running"] == "0.1.0-alpha.58"
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_release_goes_in_for_a_server_that_stopped_without_waiting_for_a_call() {
+        use ouro_daemon::heart::copies::Turn;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ada.ouro");
+        let npm = FakeNpm::new("0.1.0-alpha.58");
+        let daemon = runs_friends(&root, npm.port());
+        let pid = friends_now(&daemon)["pid"].to_string();
+        let killed = std::process::Command::new("kill").arg(&pid).status();
+        assert!(killed.unwrap().success());
+        until(|| friends_now(&daemon)["status"] != "connected");
+        (daemon.mcp_tools()).check_updates_on_loopback(Some(npm.port()), Turn::Alone);
+        assert_eq!(friends_now(&daemon)["status"], "connected");
+        assert_eq!(friends_now(&daemon)["package"]["running"], "0.1.0-alpha.58");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_setting_changed_while_a_release_is_tried_is_kept_and_is_no_failure_of_it() {
+        use ouro_daemon::heart::copies::Turn;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ada.ouro");
+        let npm = FakeNpm::new("0.1.0-alpha.58");
+        let daemon = runs_friends(&root, npm.port());
+        let check = |port| (daemon.mcp_tools()).check_updates_on_loopback(port, Turn::Alone);
+        let file = root.join("agent.json");
+        let trial = Held::new(&root, "0.1.0-alpha.58");
+        std::thread::scope(|threads| {
+            let checking = threads.spawn(|| check(Some(npm.port())));
+            trial.reached();
+            let config = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, config.replacen('{', "{\"note\":\"mine\",", 1)).unwrap();
+            trial.let_go();
+            checking.join().unwrap();
+        });
+        let package = &friends_now(&daemon)["package"];
+        assert!(package["rollback"].is_null() && package["running"] == "0.1.0-alpha.57");
+        check(None);
+        assert_eq!(friends_now(&daemon)["package"]["running"], "0.1.0-alpha.58");
+        let config = std::fs::read_to_string(&file).unwrap();
+        assert!(config.contains("\"note\":\"mine\"") && config.contains("alpha.58"));
     }
 
     #[test]
@@ -4342,7 +4441,7 @@ for line in sys.stdin:
         let before = report();
         assert!(before.contains("2 of 2 servers connected"));
         assert!(before.contains(
-            "`friends`: running 0.1.0-alpha.57, published 0.1.0-alpha.58; automatic update under way"
+            "`friends`: running 0.1.0-alpha.57, published 0.1.0-alpha.58; automatic update is next"
         ));
         assert!(
             before
