@@ -581,6 +581,36 @@ pub fn is_os_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// When a process started, in words that stay the same for as long as it runs, or `None` when this
+/// system doesn't say.
+fn process_start(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let stat = String::from_utf8_lossy(&stat);
+        // The name before the last `)` may hold spaces.
+        let after_name = &stat[stat.rfind(')')? + 1..];
+        after_name.split_whitespace().nth(19).map(str::to_string)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // `ps` prints local time, and another daemon may run in another time zone or language.
+        let out = std::process::Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .envs([("TZ", "UTC"), ("LC_ALL", "C")])
+            .output_once_ended()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let started = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!started.is_empty()).then_some(started)
+    }
+    #[cfg(windows)]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// The claims turns in this process hold: how many times over, and the turn that holds each.
 type ActiveClaims = Mutex<HashMap<String, (usize, CancelToken)>>;
 
@@ -589,10 +619,19 @@ fn active_claims() -> &'static ActiveClaims {
     CLAIMS.get_or_init(Mutex::default)
 }
 
+/// Ends in `@` and when this process started, nothing if that can't be read, so that
+/// [`is_execution_owner_live`] knows a later process with the same number isn't the owner.
 fn next_claim_id(rng: &dyn Rng) -> String {
     static NEXT_CLAIM_SEQ: AtomicU64 = AtomicU64::new(1);
+    static STARTED: OnceLock<String> = OnceLock::new();
     let seq = NEXT_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("claim-{seq}-{}", random_hex(rng, 8))
+    if STARTED.get().is_none()
+        && let Some(started) = process_start(std::process::id())
+    {
+        let _ = STARTED.set(started);
+    }
+    let started = STARTED.get().map_or("", String::as_str);
+    format!("claim-{seq}-{}@{started}", random_hex(rng, 8))
 }
 
 /// A turn left behind for dead may never return to let go of its claim, so it holds none.
@@ -653,6 +692,7 @@ impl Drop for HeartbeatStop<'_> {
 /// a demonstrably live same-host `owner_pid` is never superseded merely because a lease
 /// timestamp passed (e.g. during transient SQLite busy contention). Conversely, a dead
 /// same-host `owner_pid` allows immediate crash recovery without waiting for lease expiry.
+/// A live process that started at another time than `claim_id` names only has the owner's number.
 /// Lease expiry governs only remote-host owners (whose PID cannot be probed locally) and legacy
 /// unowned `Executing`/`Expiring`/`Executed` rows.
 pub fn is_execution_owner_live(
@@ -673,7 +713,10 @@ pub fn is_execution_owner_live(
             // example, the previous worker thread panicked and dropped its guard).
             return false;
         }
-        return pid_alive(owner_pid);
+        let started = claim_id.split_once('@').map_or("", |(_, started)| started);
+        return pid_alive(owner_pid)
+            && (started.is_empty()
+                || process_start(owner_pid).is_none_or(|now_there| now_there == started));
     }
     lease_expires_at_ms > 0 && now_ms < lease_expires_at_ms
 }
@@ -7004,6 +7047,45 @@ impl FirstWord {
         if calls.iter().any(|c| c.name == crate::effort::SET_EFFORT) {
             self.held = None;
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod claim_owner_tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_belongs_to_the_process_that_made_it_and_not_to_a_later_one_with_its_number() {
+        let mut owner = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let started = process_start(owner.id()).unwrap();
+        for (claim, live) in [
+            (format!("claim-1-aa@{started}"), true),
+            ("claim-1-aa@another time".into(), false),
+            // Made where a process's start can't be read.
+            ("claim-1-aa@".into(), true),
+            // Made by a version that didn't save it.
+            ("claim-1-aa".into(), true),
+        ] {
+            let (pid, host) = (owner.id(), local_host_id());
+            for now in [999, 1_000] {
+                let said =
+                    is_execution_owner_live(pid, host, &claim, 1_000, now, host, &is_os_pid_alive);
+                assert_eq!(said, live, "{claim} at {now}");
+            }
+        }
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        assert_eq!(process_start(owner.id()), None);
+    }
+
+    #[test]
+    fn a_claim_names_when_its_process_started() {
+        let started = process_start(std::process::id()).unwrap();
+        let claim = next_claim_id(&crate::OsRng);
+        assert!(claim.ends_with(&format!("@{started}")), "{claim}");
     }
 }
 

@@ -1,0 +1,1 @@
+- On macOS and Linux, a job hears how its approved call ended after a restart even when another program has taken the stopped agent's process number. Before, the job could wait forever. An approval that an older version left this way still waits until that program ends.

@@ -3526,24 +3526,46 @@ fn a_job_whose_last_word_was_never_confirmed_is_let_go() {
     assert!(store.counters_with_prefix("asks_owed:").unwrap().is_empty());
 }
 
-#[test]
-fn a_job_whose_daemon_stopped_during_the_approved_call_goes_on() {
+/// The daemon that claimed the approved call stopped, and left the approval as `stage`.
+fn check_goes_on_after(stage: &Value) {
     let (world, _, scheduler) = waiting_jobs(&["dinner"]);
     world.ari_says("approve 101");
     let store = world.daemon.arc_store().unwrap();
     let id = store.list_approvals(None).unwrap()[0].id.clone();
-    // As the daemon that claimed it left it.
     store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
     let left = rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root))
         .unwrap()
         .execute(
             "UPDATE approvals SET body = json_set(body, '$.stage', json(?1))",
-            [r#"{"stage":"executing","approved":true}"#],
+            [stage.to_string()],
         );
     assert_eq!(left.unwrap(), 1);
     scheduler.tick();
-    assert_eq!(world.waiting(), 0);
-    assert!(world.job_said("dinner").contains("Done with the table."));
+    assert_eq!(world.waiting(), 0, "{stage}");
+    scheduler.tick();
+    let said = world.job_said("dinner");
+    assert_eq!(said.matches("Done with the table.").count(), 1, "{said}");
+}
+
+#[test]
+fn a_job_whose_daemon_stopped_during_the_approved_call_goes_on() {
+    check_goes_on_after(&json!({"stage": "executing", "approved": true}));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_goes_on_when_another_program_has_its_stopped_daemons_number() {
+    let mut other = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    check_goes_on_after(&json!({
+        "stage": "executing", "approved": true, "claim_id": "claim-1-aa@long ago",
+        "owner_pid": other.id(), "owner_host": ouro_core::turn::local_host_id(),
+        "lease_expires_at_ms": 1,
+    }));
+    other.kill().unwrap();
+    other.wait().unwrap();
 }
 
 /// A job's turn went on after the yes, and its daemon stopped: while it ran when `running`, else
