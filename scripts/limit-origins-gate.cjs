@@ -49,7 +49,7 @@ function statementAt(lines, i) {
 
 /** Each limit `source` sets: its name, line and whether its origin is written beside it. */
 function findLimits(file, source) {
-  const lines = source.split("\n")
+  const lines = source.split(/\r?\n/)
   const tests = lines.findIndex((line, i) => /^#\[cfg\(test\)\]/.test(line) && /^(?:#\[.*\]\s*)*(?:pub )?mod \w+ \{/.test(lines.slice(i + 1, i + 4).join("")))
   const limits = []
   let defaults = null
