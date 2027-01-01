@@ -300,7 +300,7 @@ describe.each([
 })
 
 describe("the job that waits for Linux and Windows in the merge queue", () => {
-  // Each answer is the run's other jobs at one look, and the last one repeats.
+  // Each answer is the run's other jobs at one look, and the last one repeats. GitHub lists posted checks with them.
   const wait = (...answers: string[]): { result: string; looks: number } => {
     const bin = join(dir, "bin")
     mkdirSync(bin)
@@ -308,9 +308,10 @@ describe("the job that waits for Linux and Windows in the merge queue", () => {
     answers.forEach((answer, at) => {
       const jobs = answer.split(", ").map((job) => {
         const [name, conclusion] = job.split(": ")
-        return { name, conclusion: conclusion === "going" ? null : conclusion }
+        const link = name!.startsWith("posted ") ? "https://github.com/o/r/runs/2" : "https://github.com/o/r/actions/runs/1/job/2"
+        return { name: name!.replace("posted ", ""), conclusion: conclusion === "going" ? null : conclusion, html_url: link }
       })
-      const own = { name: "rust-v2 on Linux and Windows", conclusion: null }
+      const own = { name: "rust-v2 on Linux and Windows", conclusion: null, html_url: "https://github.com/o/r/actions/runs/1/job/1" }
       writeFileSync(join(dir, `answer-${at + 1}`), answer === "refused" ? "" : JSON.stringify({ jobs: [own, ...jobs] }))
     })
     writeFileSync(
@@ -335,6 +336,8 @@ exec jq -r "$2" "${dir}/answer-$n"
     ["fails at the first failure, while others go on", ["changes: success, slice 1: failure, slice 2: going"], "failure", 1],
     ["fails for one that was cancelled", ["slice 1: cancelled, rust-v2 failed: going"], "failure", 1],
     ["never passes beside a failure", ["slice 1: timed_out, rust-v2 failed: skipped"], "failure", 1],
+    ["isn't failed by a Mac's check, which GitHub lists here too", ["posted rust-v2 on macOS: neutral, slice 1: going", "posted rust-v2 on macOS: failure, slice 1: success, rust-v2 failed: skipped"], "success", 2],
+    ["isn't passed by a check that was posted", ["posted rust-v2 failed: skipped, slice 1: going", "slice 1: failure"], "failure", 2],
     ["looks again when GitHub doesn't answer", ["refused", "rust-v2 failed: going", "rust-v2 failed: skipped"], "success", 3],
   ])("%s", (_, answers, result, looks) => {
     expect(wait(...answers)).toEqual({ result, looks })
