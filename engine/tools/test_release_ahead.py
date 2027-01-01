@@ -3,6 +3,7 @@
 
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -446,6 +447,24 @@ class Asking(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
+    def test_every_python_reads_the_folder_where_the_workflows_put_it(self):
+        """Python 3.12.3 refuses a folder that comes after options, and newer ones don't. So it's the order that is checked, and then
+        what this Python makes of it. It cost the first landing that had everything built ahead its release (1 January 2027)."""
+        calls = []
+        for workflow in r.RELEASE, r.MACS:
+            with open(os.path.join(HERE, "../../.github/workflows", workflow)) as file:
+                calls += re.findall(r"release_ahead\.py\"? ((?:changed|find|stamp|round|ask|first)\b.*)", file.read())
+        calls = [re.sub(r"\$\(git [^)]*\)", "COMMIT", call).split(" | ")[0].rstrip(")") for call in calls]
+        self.assertEqual({call.split()[0] for call in calls}, {"changed", "find", "stamp", "round", "ask", "first"})
+        for call in map(shlex.split, calls):
+            with self.subTest(call):
+                options = call[2:] if call[1:] and not call[1].startswith("--") else call[1:]
+                self.assertEqual([i % 2 == 0 for i in range(len(options))], [word.startswith("--") for word in options])
+        stamp = next(call for call in map(shlex.split, calls) if call[0] == "stamp")
+        with mock.patch.object(r, "stamp_all") as stamp_all, mock.patch.object(r.sys, "argv", ["release_ahead.py", *stamp]):
+            r.main()
+        stamp_all.assert_called_once_with("$RUNNER_TEMP/ahead", "$COMMIT", "COMMIT", "$VERSION")
+
     def test_what_a_release_is_made_of_is_what_starts_one(self):
         with open(os.path.join(HERE, "../../.github/workflows", r.RELEASE)) as file:
             on_push = file.read().split("  push:\n")[1].split("  workflow_dispatch:")[0]

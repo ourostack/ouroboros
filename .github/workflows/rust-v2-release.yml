@@ -998,7 +998,8 @@ jobs:
       - name: Say in each program that its commit is on main
         if: env.COMMIT
         run: |
-          python3 engine/tools/release_ahead.py stamp --commit "$COMMIT" --main "$(git rev-parse refs/remotes/origin/main)" --version "$VERSION" "$RUNNER_TEMP/ahead"
+          # The folder comes first: this machine's Python 3.12.3 refuses it after the options.
+          python3 engine/tools/release_ahead.py stamp "$RUNNER_TEMP/ahead" --commit "$COMMIT" --main "$(git rev-parse refs/remotes/origin/main)" --version "$VERSION"
           # The one this machine can run, which was built by the queue's own run of this very commit.
           BIN="$RUNNER_TEMP/ahead/x86_64-unknown-linux-gnu/ouro-v2"
           chmod +x "$BIN"
