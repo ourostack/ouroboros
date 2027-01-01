@@ -19,7 +19,7 @@ use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
     MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit, MemorySearchOptions, Moment, MomentKind,
-    Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
+    Record, Span, day_from_ms, format_iso8601_utc, hide_secrets, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -405,7 +405,7 @@ impl MemoryTools {
             _ => (None, None),
         };
         let warnings_left_out = read.as_ref().is_some_and(|picked| picked.warnings_left_out);
-        let (hits, chosen, more) = match (read, query) {
+        let (mut hits, chosen, more) = match (read, query) {
             (Some(picked), _) => (picked.hits, Some(picked.chosen), false),
             (None, Some(query)) => {
                 let found = self.store.recall_closest(query, &also, &options, &keep);
@@ -445,6 +445,7 @@ impl MemoryTools {
         if !filters.is_empty() {
             payload.insert("filters".into(), Value::Object(filters));
         }
+        hide_secrets(&mut hits, &self.redactor);
         let order = if chosen == Some(Chosen::ByReading) {
             "what matters most first, picked by reading the closest memories"
         } else if chosen == Some(Chosen::NoneMatters) {
@@ -518,21 +519,15 @@ impl MemoryTools {
         keep: &dyn Fn(&MemoryHit) -> bool,
         cancel: &CancelToken,
     ) -> Result<Result<Picked, String>, String> {
-        let mut found = self
+        let found = self
             .store
             .recall_candidates(query, also, options, keep)
             .map_err(|e| e.to_string())?;
-        for hit in &mut found.hits {
-            hit.title = self.redactor.redact(&hit.title);
-            hit.snippet = self.redactor.redact(&hit.snippet);
-            for said in [&mut hit.status, &mut hit.due].into_iter().flatten() {
-                *said = self.redactor.redact(said);
-            }
-        }
         Ok(reader.pick(
             &self.redactor.redact(query),
             found,
             options,
+            &self.redactor,
             READING,
             cancel,
         ))
@@ -1106,7 +1101,7 @@ impl MemoryTools {
         let id = record.id.clone();
         let note = optional_str(input, "note")?;
         let now_ms = self.clock.now_ms();
-        let current = self
+        let mut current = self
             .store
             .look_up(
                 None,
@@ -1118,6 +1113,7 @@ impl MemoryTools {
                 &|hit: &MemoryHit| hit.id == id,
             )
             .map_err(|e| e.to_string())?;
+        hide_secrets(&mut current, &self.redactor);
         // What a promise already closed was closed as, so a correction shows what it replaced.
         let was = (ouro_arc::lifecycle_open(kind, &record.body) == Some(false)).then(|| {
             record.body["status"]
@@ -1589,6 +1585,7 @@ mod tests {
             people: Vec::new(),
             newer_entry: None,
             found_as: None,
+            source: ouro_arc::HitSource::default(),
         };
         assert!(StatusFilter::parse("open").accepts(&hit(Some("pending"), Some(true))));
         assert!(!StatusFilter::parse("Open").accepts(&hit(Some("fulfilled"), Some(false))));
