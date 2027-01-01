@@ -3633,6 +3633,21 @@ fn a_job_nobody_could_be_asked_about_is_told_so() {
     assert!(job.contains("Done with the table."), "{job}");
 }
 
+/// It stays listed for good, so it must not pass for a later request.
+#[test]
+fn an_old_request_nobody_was_asked_about_leaves_the_next_one_its_turn() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    let store = world.daemon.arc_store().unwrap();
+    let mut old = store.list_approvals(None).unwrap().remove(0);
+    old.id = "from-days-ago".into();
+    old.expires_at_ms -= 3 * 24 * 60 * 60 * 1000;
+    ouro_core::policy::ApprovalStore::put(&store, &old).unwrap();
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    let job = world.job_said("dinner");
+    assert!(job.contains("Nobody answered in time"), "{job}");
+}
+
 #[test]
 fn a_request_that_arrived_only_in_part_was_not_asked() {
     let (world, clock) = World::at_send_time();

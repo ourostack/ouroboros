@@ -3821,7 +3821,9 @@ impl Host {
 
     fn before_is_out(&self, pending: &PendingApproval) -> bool {
         let store = &self.inner.store;
-        (pending.before.iter()).all(|key| asks::is_out(store, key).unwrap_or(false))
+        let out = |key: &str| asks::is_out(store, key).unwrap_or(false);
+        // One that couldn't go under the message it answers went out again whole ([`Self::give_up`]).
+        (pending.before.iter()).all(|key| out(key) || out(&format!("{key}:whole")))
     }
 
     /// Admits a job to its conversation, unless the same job is already in flight.
@@ -7888,7 +7890,8 @@ impl Host {
                         && self.plain_answer(key) =>
                 {
                     let detail = failure_detail(&self.inner.config.redactor, &e.message);
-                    let partial = error.partial().is_some();
+                    // Refused outright, none of it may have arrived: only doubt can count as out.
+                    let partial = error.partial().is_some() || e.code != code::UNCONFIRMED;
                     if let Some(attempt) = recovering_message {
                         return self.park_imessage(key, attempt, &detail, partial);
                     }
@@ -10323,6 +10326,7 @@ fn hosts_words(text: &str) -> bool {
         APPROVAL_EXPIRED,
         APPROVAL_NOT_CURRENT,
         APPROVAL_ABOVE_THEM,
+        APPROVAL_NOT_THEIRS,
         APPROVAL_NOT_SHOWN,
         APPROVAL_UNCLEAR,
         APPROVAL_NEWER,

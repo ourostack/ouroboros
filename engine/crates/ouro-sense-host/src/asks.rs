@@ -37,7 +37,7 @@ pub fn asked_by(store: &ArcStore, checkpoint_id: &str) -> ouro_arc::Result<Optio
 }
 
 /// Whether the message sent under `key` is out: its sense took it, or may have without saying so.
-/// One still on its way isn't, nor one that is known to have arrived only in part.
+/// One still on its way isn't, nor one that is known not to have arrived whole.
 pub fn is_out(store: &ArcStore, key: &str) -> Result<bool, String> {
     let sent = store.get_side_effect(key).map_err(|e| e.to_string())?;
     match sent.map(|r| r.status) {
