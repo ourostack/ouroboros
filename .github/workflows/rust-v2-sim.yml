@@ -311,7 +311,7 @@ jobs:
 
   # Summary gate for required branch/merge-queue status checks. It passes when `changes` reports no
   # watched paths changed, or when `sim-and-eval` and `lived-in` succeed. A pass is a skip, which
-  # needs no machine: rust-v2.yml's gate says why, and why the name is plain text.
+  # needs no machine. The name is plain text, because GitHub doesn't work out a skipped job's name.
   gate:
     name: rust-v2-sim
     needs: [changes, sim-and-eval, lived-in]
