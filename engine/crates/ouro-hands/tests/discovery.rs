@@ -137,6 +137,39 @@ fn the_list_groups_names_by_server_and_each_one_is_found() {
     );
 }
 
+/// A server with many tools is listed by the words in their names, without the verbs most share.
+#[test]
+fn a_big_server_is_listed_by_the_words_in_its_names() {
+    struct Kitchen(usize);
+    impl ToolExecutor for Kitchen {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            let odd = ["get_recipe", "add_recipe_note", "delete_shopping-list"];
+            let rest = (odd.len()..self.0).map(|n| format!("set_menu_{n}"));
+            let names = odd.into_iter().map(str::to_owned).chain(rest);
+            let named = names.map(|n| format!("mcp__kitchen__{n}"));
+            named
+                .map(|n| ToolDescriptor::new(n, "Cooking.", json!({"type":"object"})))
+                .collect()
+        }
+        fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+            panic!("search must not execute a result")
+        }
+    }
+    let list = |n| {
+        let tools = offered_tools(&Hidden::new(Arc::new(Kitchen(n)), None), Trust::Own);
+        tools.last().unwrap().description.clone()
+    };
+    let big = list(30);
+    assert!(
+        big.ends_with(
+            "\nkitchen (30 tools, names not shown; say what you need): about menu recipe note \
+             shopping"
+        ),
+        "{big}"
+    );
+    assert!(list(29).contains("\nkitchen: add_recipe_note delete_shopping-list get_recipe set_"));
+}
+
 #[test]
 fn an_installed_connector_names_its_live_tools() {
     let out = find(json!({"need":"west"}));

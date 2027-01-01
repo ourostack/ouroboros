@@ -327,8 +327,34 @@ impl ToolExecutor for Hidden {
     }
 }
 
-/// The names of the tools that aren't loaded, a line for each server's. Servers with the same tools
-/// share a line.
+// 30 tools: Slugger 2027-01-01, where the trial of this list cut it; guess. With every name, then
+// with words for servers this big, claude-opus-5.6 got 114 and 114 of 120 made-up jobs right, and
+// gpt-6.2-sol, which goes through use_tool, 224 and 223 of 240.
+const BIG_SERVER: usize = 30;
+
+/// What `names` are about: the words in them, the most used first, without the verbs most tools
+/// share.
+fn about(names: &BTreeSet<&str>) -> String {
+    const COMMON: &str = "add and clear create delete export find for fork from get import invite \
+        join leave list make merge off organize plan poll print regenerate remove rename revoke \
+        save search set start the turn update upload";
+    let common = Vec::from_iter(COMMON.split(' '));
+    let mut uses: BTreeMap<&str, usize> = BTreeMap::new();
+    for word in names
+        .iter()
+        .flat_map(|n| n.split(|c: char| !c.is_alphanumeric()))
+    {
+        if word.len() > 2 && !common.contains(&word) {
+            *uses.entry(word).or_default() += 1;
+        }
+    }
+    let mut words = Vec::from_iter(uses);
+    words.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    Vec::from_iter(words.into_iter().map(|(word, _)| word)).join(" ")
+}
+
+/// The tools that aren't loaded, a line for each server: their names, or what they're about when it
+/// has [`BIG_SERVER`] or more. Servers with the same tools share a line.
 fn list(tools: &[ToolDescriptor]) -> String {
     let mut servers: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     for tool in tools.iter().filter(|t| t.defer_loading) {
@@ -350,8 +376,15 @@ fn list(tools: &[ToolDescriptor]) -> String {
         out.push_str("\nFrom MCP servers, each called mcp__<server>__<tool>:");
     }
     for (servers, names) in lines {
-        let names = Vec::from_iter(names).join(" ");
-        out.push_str(&format!("\n{}: {names}", servers.join(", ")));
+        out.push_str(&format!("\n{}", servers.join(", ")));
+        out.push_str(&match names.len() {
+            BIG_SERVER.. => format!(
+                " ({} tools, names not shown; say what you need): about {}",
+                names.len(),
+                about(&names)
+            ),
+            _ => format!(": {}", Vec::from_iter(names).join(" ")),
+        });
     }
     out
 }
