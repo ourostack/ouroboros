@@ -2,6 +2,7 @@
 
 use crate::api::BlueBubblesApi;
 use crate::delivery::{hash, permanent, uncertain};
+use crate::names::names;
 use ouro_sense_sdk::{RpcError, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -112,10 +113,10 @@ impl Sought<'_> {
             {
                 return Err(unknown());
             }
-            if !row["chatGuid"].is_null() && row["chatGuid"] != self.chat
+            if !row["chatGuid"].is_null() && !names(&row["chatGuid"], self.chat)
                 || !row["chats"].is_null()
                     && !row["chats"].as_array().is_some_and(|chats| {
-                        !chats.is_empty() && chats.iter().all(|c| c["guid"] == self.chat)
+                        !chats.is_empty() && chats.iter().all(|c| names(&c["guid"], self.chat))
                     })
             {
                 return Err(uncertain(

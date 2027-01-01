@@ -652,8 +652,6 @@ enum Answer {
     AWhileLater(Box<Answer>),
     /// Begins to say it, then hangs while they write.
     HangsOnceBegun(Vec<ModelEvent>),
-    /// Hangs, and an answer goes out beside the turn meanwhile.
-    HangsAsTheyAreAnswered,
     /// Somebody stops the turn.
     IsStopped,
     /// Panics while the turn reads it, and leaves what it was asked under.
@@ -666,9 +664,9 @@ enum Answer {
     OnceStepsBegan(usize, Box<Answer>),
 }
 use Answer::{
-    AWhileLater, BlockedAsTheyWrite, Fails, HangsAsTheyAreAnswered, HangsOnceBegun, IsStopped,
-    OnceAsked, OnceStepsBegan, OnceTold, OnceWordBegan, Panics, Says, SaysAsTheyWrite, SaysSlowly,
-    Silence, TakenAsTheyWrite, ThinksAsTheyWrite,
+    AWhileLater, BlockedAsTheyWrite, Fails, HangsOnceBegun, IsStopped, OnceAsked, OnceStepsBegan,
+    OnceTold, OnceWordBegan, Panics, Says, SaysAsTheyWrite, SaysSlowly, Silence, TakenAsTheyWrite,
+    ThinksAsTheyWrite,
 };
 
 /// A model on real time, which answers the request for a first word apart from the turn's others.
@@ -756,12 +754,6 @@ impl Thinker {
                     Err(ModelError::Cancelled)
                 });
                 return Ok(Box::new(events.into_iter().map(Ok).chain(hangs)));
-            }
-            HangsAsTheyAreAnswered => {
-                token.steer_note("sent beside you: At 4.", None, false);
-                token.asks_again();
-                assert!(token.is_cancelled(), "it waited for a stuck request");
-                return Err(ModelError::Cancelled);
             }
             IsStopped => {
                 self.turn.cancel();
@@ -2013,18 +2005,6 @@ fn a_silent_request_goes_on_while_there_is_nothing_to_read() {
 }
 
 /// However long it may be silent: what it would say was written without knowing of that answer.
-#[test]
-fn a_request_is_asked_again_at_once_when_they_were_answered_beside_it() {
-    let waiting = Waiting {
-        lets_go_after: Some(LATER),
-        ..ari(false)
-    };
-    let steps = vec![HangsAsTheyAreAnswered, Says(rest())];
-    let ran = speak(waiting, LATER, vec![], steps);
-    assert_eq!(reached(&ran), Vec::<String>::new());
-    assert!(format!("{:?}", ran.history).contains("sent beside you"));
-}
-
 /// What reached them, in order.
 fn reached(ran: &Ran) -> Vec<String> {
     let sent = ran.calls.iter().filter(|(name, _)| name == "send_message");

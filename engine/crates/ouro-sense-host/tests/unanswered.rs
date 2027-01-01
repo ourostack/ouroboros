@@ -360,7 +360,7 @@ fn a_burst_another_copy_answered_is_not_left_here() {
             held.pass();
             TurnReply::Text("Yes.".into())
         });
-        let chat = Shared::new(BURST_MS, runner, Arc::new(crate::relay::AnswersFirst));
+        let chat = Shared::new(BURST_MS, runner, Arc::new(AnswersFirst));
         chat.send("first", "nice photos!", is_group);
         chat.send("more", "testagent, is it done?", is_group);
         gate.wait_reached(1);

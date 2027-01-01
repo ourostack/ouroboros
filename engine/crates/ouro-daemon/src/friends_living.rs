@@ -644,6 +644,7 @@ mod tests {
             text: "on it".into(),
             at_ms: Some(1_798_113_600_123),
             submission: None,
+            handed: false,
         }
     }
 

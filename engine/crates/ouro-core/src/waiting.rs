@@ -15,6 +15,7 @@
 //! isn't, so an answer never goes out twice. A model that is stuck can't write that word either, so
 //! somebody who wrote again is then told [`STUCK`] by the turn itself.
 
+use crate::chat_names::one_chat;
 use crate::exec::{ModelResponse, StopReason, ToolCall};
 use crate::message::{AS_SAID, ContentBlock, SILENT_REPLY};
 use serde::{Deserialize, Serialize};
@@ -369,8 +370,11 @@ impl Waiting {
             && arg("conversation_id").is_some_and(|id| {
                 // `send_message` also takes the session id, `<sense>:<conversation>`.
                 let bare = id.strip_prefix(&self.sense);
-                id == self.conversation_id
-                    || bare.and_then(|b| b.strip_prefix(':')) == Some(&self.conversation_id)
+                let bare = bare.and_then(|b| b.strip_prefix(':'));
+                [Some(id), bare]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| one_chat(id, &self.conversation_id))
             })
     }
 
@@ -638,6 +642,14 @@ mod tests {
         assert!(ari().reaches_them(&send(" teams ", " chat-1 ")));
         assert!(!ari().reaches_them(&send("teams", "chat-2")));
         assert!(!ari().reaches_them(&send("telegram", "chat-1")));
+        let in_messages = Waiting {
+            sense: "imessage".into(),
+            conversation_id: "any;-;+15550100".into(),
+            ..ari()
+        };
+        for chat in ["iMessage;-;+15550100", "imessage:iMessage;-;+15550100"] {
+            assert!(in_messages.reaches_them(&send("imessage", chat)), "{chat}");
+        }
         let mut shell = send("teams", "chat-1");
         shell.name = "shell".into();
         assert!(!ari().reaches_them(&shell));

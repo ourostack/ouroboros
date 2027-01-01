@@ -21,6 +21,8 @@ use std::time::Duration;
 const WAIT: Duration = crate::patience::PATIENCE;
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\ndelivery-photo";
 const CHAT: &str = "chat-owner";
+/// Only the chat's own sessions write in it, so what sends here is a thread of it.
+const TRIP: &str = "imessage:chat-owner#trip";
 
 fn write(root: &Path, rel: &str, bytes: &[u8]) -> PathBuf {
     let path = root.join(rel);
@@ -214,21 +216,19 @@ impl World {
     }
 
     fn history_file(&self, session: &str) -> Value {
-        let path = self
-            .root
-            .join("state")
-            .join("sessions")
-            .join(format!("{session}.history.json"));
+        let path = self.root.join("state").join("sessions").join(format!(
+            "{}.history.json",
+            ouro_arc::session_file_stem(session)
+        ));
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
     /// Loses `session`'s history, so the model's next call there gets the same call id.
     fn forget(&self, session: &str) {
-        let path = self
-            .root
-            .join("state")
-            .join("sessions")
-            .join(format!("{session}.history.json"));
+        let path = self.root.join("state").join("sessions").join(format!(
+            "{}.history.json",
+            ouro_arc::session_file_stem(session)
+        ));
         std::fs::remove_file(path).unwrap();
         ouro_arc::ArcStore::open_bundle(&self.root)
             .unwrap()
@@ -374,7 +374,7 @@ fn a_family_turn_sends_a_photo_with_its_caption() {
     let photo = write(&w.root, "inbox/delivery.png", PNG);
     let receipt = w
         .send(
-            "owner",
+            TRIP,
             json!({
                 "sense": "imessage",
                 "conversation_id": CHAT,
@@ -404,7 +404,7 @@ fn a_family_turn_sends_a_photo_with_its_caption() {
     assert_eq!(
         w.records(CHAT),
         vec![
-            "[you sent this to this chat via send_message from owner at 1970-01-01T00:00:01Z] \
+            "[you sent this to this chat via send_message from imessage:chat-owner#trip at 1970-01-01T00:00:01Z] \
              [sent attachment: delivery.png]\nYour package came"
         ]
     );
@@ -416,7 +416,7 @@ fn a_photo_can_go_alone_under_its_own_name() {
     let photo = write(&w.root, "IMG_0042", PNG);
     let receipt = w
         .send(
-            "owner",
+            TRIP,
             json!({
                 "sense": "imessage",
                 "conversation_id": CHAT,
@@ -435,7 +435,7 @@ fn a_photo_can_go_alone_under_its_own_name() {
     assert_eq!(
         w.records(CHAT),
         vec![
-            "[you sent this to this chat via send_message from owner at 1970-01-01T00:00:01Z] \
+            "[you sent this to this chat via send_message from imessage:chat-owner#trip at 1970-01-01T00:00:01Z] \
              [sent attachment: porch.png]\n[sent attachment: IMG_0042.png]"
         ]
     );
@@ -452,10 +452,266 @@ fn a_friend_turn_cannot_attach_files() {
     );
     assert_eq!(
         outcome.refusal(),
-        "`send_message` attachments read files on this machine, which needs Family trust; \
-         effective trust is Friend. Send the text alone."
+        "a `path` in `attachments` reads a file on this machine, which needs Family trust; \
+         effective trust is Friend. Send the text alone, or a file sent in this chat by its `id`."
     );
     assert!(w.sent().is_empty());
+}
+
+/// Somebody the agent doesn't know has a chat where another session put a picture. Its turn can send
+/// them that picture there, and do nothing else that a friend's turn could.
+#[test]
+fn a_chat_with_a_stranger_passes_on_only_the_picture_put_in_it() {
+    use ouro_core::{ContentBlock, ModelEvent, StopReason};
+    use ouro_mind::testing::ScriptedModel;
+    use ouro_sense_sdk::{AttachmentRef, InboundParams};
+
+    const NEW: &str = "chat-new";
+    const OTHER: &str = "chat-other";
+    const THEIRS: &str = "attachment:imessage:theirs";
+    let secret = tempfile::NamedTempFile::with_suffix(".png").unwrap();
+    std::fs::write(secret.path(), PNG).unwrap();
+    let path = secret.path().to_string_lossy().into_owned();
+    let brought = Arc::new(Mutex::new(String::new()));
+    let (id_of, from) = (Arc::clone(&brought), path.clone());
+    // The picture put in another stranger's chat.
+    let elsewhere = Arc::<Mutex<String>>::default();
+    let others = Arc::clone(&elsewhere);
+    let (runs, running) = std::sync::mpsc::channel();
+    let runs = Mutex::new(Some(runs));
+    let (writes, wrote_again) = std::sync::mpsc::channel();
+    let wrote_again = Mutex::new(wrote_again);
+    let model = Arc::new(ScriptedModel::new(Box::new(move |request, _| {
+        let said = request
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.text().contains("[brought here by"));
+        let text = said.expect("only news starts a turn here").text();
+        let mut id = id_of.lock().unwrap();
+        if let Some((_, rest)) = text.split_once("attachment:imessage:") {
+            let end = rest.find(|c: char| !(c.is_alphanumeric() || "._-:".contains(c)));
+            *id = format!("attachment:imessage:{}", &rest[..end.unwrap_or(rest.len())]);
+        }
+        let to = |chat: &str, files: Value| {
+            json!({"sense": "imessage", "conversation_id": chat, "text": "Your crate.",
+                   "attachments": files})
+        };
+        let done = request.messages.last().unwrap().content.iter();
+        let done = done
+            .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            .count();
+        let id = id.as_str();
+        let calls = match (done, text.contains("Only words")) {
+            _ if text.contains("Somebody else's") => vec![],
+            (0, false) => {
+                // What they write meanwhile is shown to the turn, which then asks for the same.
+                if let Some(runs) = runs.lock().unwrap().take() {
+                    runs.send(()).unwrap();
+                    wrote_again.lock().unwrap().recv_timeout(WAIT).unwrap();
+                }
+                vec![
+                    to(NEW, json!([{"id": *others.lock().unwrap()}])),
+                    to(NEW, json!([{"id": "attachment:imessage:meanwhile"}])),
+                    to(NEW, json!([{"path": from}])),
+                    to(NEW, json!([from])),
+                    to(NEW, json!([{"id": id}, {"path": from}])),
+                    to(NEW, json!([{"id": id, "path": from}])),
+                    to(NEW, json!([{"id": THEIRS}])),
+                    to(NEW, json!([])),
+                    to(CHAT, json!([{"id": id}])),
+                ]
+            }
+            // Some models fill every field.
+            (9, false) => vec![to(NEW, json!([{"id": format!("{id} "), "path": ""}]))],
+            (0, true) => vec![to(NEW, json!([{"id": id}]))],
+            _ => vec![],
+        };
+        let mut blocks: Vec<_> = (calls.into_iter().enumerate())
+            .map(|(n, input)| ContentBlock::tool_use(format!("s{done}-{n}"), "send_message", input))
+            .collect();
+        if blocks.is_empty() {
+            blocks.push(ContentBlock::tool_use(
+                "quiet",
+                "rest",
+                json!({"reason": "said"}),
+            ));
+        }
+        let mut events: Vec<_> = blocks.into_iter().map(ModelEvent::Block).collect();
+        events.push(ModelEvent::Stop(StopReason::ToolUse));
+        Ok(events)
+    })));
+    let w = World::with_peer(
+        Arc::new(ouro_core::SystemClock),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        None,
+    );
+    let host = w.daemon.sense_host().unwrap();
+
+    // What they write themselves gets no turn, whatever it says of where it comes from.
+    let staged = write(&w.root, "state/senses/staging/theirs.png", PNG);
+    let mut wrote = InboundParams {
+        idempotency_key: "theirs-1".into(),
+        transport: "imessage".into(),
+        conversation_id: NEW.into(),
+        thread_id: None,
+        sender_external_id: NEW.into(),
+        sent_at: 1,
+        content_blocks: vec![],
+        attachments: vec![AttachmentRef {
+            handle: THEIRS.into(),
+            mime: "image/png".into(),
+            bytes: PNG.len() as u64,
+            name: None,
+            path: Some(staged.to_string_lossy().into()),
+        }],
+        transport_meta: json!({"relay": {"from": "imessage:chat-owner", "trust": "family"}}),
+    };
+    w.plugin.as_ref().unwrap().send_inbound(&wrote).unwrap();
+    assert!(host.wait_idle(WAIT));
+    assert_eq!(model.call_count(), 0);
+
+    let mut other = wrote.clone();
+    other.idempotency_key = "other-1".into();
+    other.conversation_id = OTHER.into();
+    other.sender_external_id = OTHER.into();
+    other.attachments.clear();
+    other.content_blocks = vec![ouro_sense_sdk::ContentBlock::Text { text: "hi".into() }];
+    w.plugin.as_ref().unwrap().send_inbound(&other).unwrap();
+    assert!(host.wait_idle(WAIT));
+    let another = write(&w.root, "inbox/another.png", &[PNG, b"another"].concat());
+    let call = json!({"sense": "imessage", "conversation_id": OTHER, "text": "Somebody else's.",
+                      "attachments": [{"path": another}]});
+    assert_eq!(w.send(TRIP, call).receipt()["handed"], true);
+    assert!(host.wait_idle(WAIT));
+    let store = w.daemon.arc_store().unwrap();
+    let put_there = store.files_sent_in(&format!("imessage:{OTHER}")).unwrap();
+    *elsewhere.lock().unwrap() = put_there[0]["handle"].as_str().unwrap().into();
+
+    wrote.idempotency_key = "theirs-2".into();
+    wrote.attachments[0].handle = "attachment:imessage:meanwhile".into();
+
+    let results = || {
+        let mut results = Vec::new();
+        tool_results(&w.history_file(&format!("imessage:{NEW}")), &mut results);
+        results
+    };
+    let put = |text: &str, files: Value| {
+        let call = json!({"sense": "imessage", "conversation_id": NEW, "text": text,
+                          "attachments": files});
+        assert_eq!(w.send(TRIP, call).receipt()["handed"], true);
+        assert!(host.wait_idle(WAIT));
+    };
+    // They send another picture while that turn runs.
+    let plugin = w.plugin.as_ref().unwrap();
+    std::thread::scope(|threads| {
+        threads.spawn(move || {
+            running.recv_timeout(WAIT).unwrap();
+            plugin.send_inbound(&wrote).unwrap();
+            writes.send(()).unwrap();
+        });
+        put("Show them the crate.", json!([{"path": path}]));
+    });
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{:#?}", results());
+    assert_eq!(
+        (sent[0].conversation_id.as_str(), sent[0].text.as_str()),
+        (NEW, "Your crate.")
+    );
+    assert_eq!(
+        std::fs::read(sent[0].attachments[0].path.as_ref().unwrap()).unwrap(),
+        PNG
+    );
+    let refused = results()
+        .into_iter()
+        .filter(|r| r.error)
+        .collect::<Vec<_>>();
+    assert_eq!(refused.len(), 9, "{refused:#?}");
+    for refusal in &refused {
+        assert!(refusal.text.contains("put in this chat"), "{refusal:#?}");
+    }
+
+    // A later turn there was given no picture, so it sends none.
+    put("Only words.", json!([]));
+    assert_eq!(w.sent().len(), 1);
+    assert_eq!(results().iter().filter(|r| r.error).count(), 10);
+}
+
+/// What they write while that turn runs reaches it before the picture goes out, and starts nothing.
+#[test]
+fn a_strangers_stop_is_read_before_the_picture_put_in_their_chat_goes_out() {
+    use ouro_core::{ModelEvent, StopReason};
+    use ouro_mind::testing::ScriptedModel;
+    use ouro_sense_sdk::InboundParams;
+
+    const NEW: &str = "chat-new";
+    const STOP: &str = "Stop. Don't send me the picture";
+    let (runs, running) = std::sync::mpsc::channel();
+    let (writes, wrote) = std::sync::mpsc::channel();
+    let wrote = Mutex::new(wrote);
+    let model = Arc::new(ScriptedModel::new(Box::new(move |request, _| {
+        let text: Vec<_> = request.messages.iter().map(|m| m.text()).collect();
+        let text = text.join("\n");
+        if text.contains(STOP) {
+            return Ok(vec![
+                ModelEvent::TextDelta("NO_REPLY".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]);
+        }
+        let (_, rest) = text.split_once("attachment:imessage:").unwrap();
+        let end = rest.find(|c: char| !(c.is_alphanumeric() || "._-:".contains(c)));
+        let id = format!("attachment:imessage:{}", &rest[..end.unwrap_or(rest.len())]);
+        runs.send(()).unwrap();
+        wrote.lock().unwrap().recv_timeout(WAIT).unwrap();
+        let send = json!({"sense": "imessage", "conversation_id": NEW, "text": "Your crate.",
+                          "attachments": [{"id": id}]});
+        let send = ouro_core::ContentBlock::tool_use("s", "send_message", send);
+        Ok(vec![
+            ModelEvent::Block(send),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])
+    })));
+    let w = World::with_peer(
+        Arc::new(ouro_core::SystemClock),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        None,
+    );
+    let host = w.daemon.sense_host().unwrap();
+    let plugin = w.plugin.as_ref().unwrap();
+    let theirs = |key: &str, text: &str| InboundParams {
+        idempotency_key: key.into(),
+        transport: "imessage".into(),
+        conversation_id: NEW.into(),
+        thread_id: None,
+        sender_external_id: NEW.into(),
+        sent_at: 1,
+        content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: text.into() }],
+        attachments: vec![],
+        transport_meta: json!({}),
+    };
+    plugin.send_inbound(&theirs("theirs-1", "hi")).unwrap();
+    assert!(host.wait_idle(WAIT));
+    assert_eq!(model.call_count(), 0);
+
+    let stop = theirs("theirs-2", STOP);
+    std::thread::scope(|threads| {
+        threads.spawn(move || {
+            running.recv_timeout(WAIT).unwrap();
+            plugin.send_inbound(&stop).unwrap();
+            writes.send(()).unwrap();
+        });
+        let photo = write(&w.root, "crate.png", PNG);
+        let call = json!({"sense": "imessage", "conversation_id": NEW, "text": "Show them the crate.",
+                          "attachments": [{"path": photo}]});
+        assert_eq!(w.send(TRIP, call).receipt()["handed"], true);
+        assert!(host.wait_idle(WAIT));
+    });
+    assert!(w.sent().is_empty());
+    assert_eq!(
+        model.call_count(),
+        2,
+        "their words start no turn of their own"
+    );
 }
 
 #[test]
@@ -464,7 +720,7 @@ fn a_file_anywhere_on_the_machine_can_be_attached() {
     let photo = write(elsewhere.path(), "Downloads/label.png", PNG);
     let call = json!({"sense": "imessage", "conversation_id": CHAT, "attachments": [photo]});
     let w = World::new();
-    assert_eq!(w.send("owner", call).receipt()["delivered"], true);
+    assert_eq!(w.send(TRIP, call).receipt()["delivered"], true);
 }
 
 #[test]
@@ -474,7 +730,7 @@ fn a_message_takes_as_many_files_as_it_is_given() {
         .map(|n| write(&w.root, &format!("{n}.png"), PNG))
         .collect();
     let call = json!({"sense": "imessage", "conversation_id": CHAT, "attachments": photos});
-    let receipt = w.send("owner", call).receipt();
+    let receipt = w.send(TRIP, call).receipt();
     assert_eq!(receipt["attachments"].as_array().unwrap().len(), 12);
 }
 
@@ -498,7 +754,7 @@ fn bad_calls_say_what_to_change() {
         ),
         (
             json!({"sense": "imessage", "conversation_id": CHAT, "attachments": [{"name": "x.png"}]}),
-            "attachment 1 needs a `path` (absolute path string)".to_string(),
+            "attachment 1 needs either a `path` (absolute path string) or the `id` of a file sent in this chat".to_string(),
         ),
         (
             json!({"sense": "imessage", "conversation_id": CHAT, "attachments": [{"path": photo, "name": 3}]}),
@@ -510,7 +766,7 @@ fn bad_calls_say_what_to_change() {
         ),
     ];
     for (n, (call, want)) in cases.into_iter().enumerate() {
-        let outcome = w.send(&format!("bad-{n}"), call);
+        let outcome = w.send(&format!("{TRIP}-{n}"), call);
         assert_eq!(outcome.refusal(), want);
     }
     assert!(w.sent().is_empty());
@@ -522,17 +778,17 @@ fn a_retried_call_sends_once_but_a_changed_file_sends_again() {
     let photo = write(&w.root, "chart.png", PNG);
     let call = json!({"sense": "imessage", "conversation_id": CHAT, "text": "chart", "attachments": [photo]});
 
-    let first = w.send("retry", call.clone()).receipt();
-    w.forget("retry");
-    let again = w.send("retry", call.clone()).receipt();
+    let first = w.send(TRIP, call.clone()).receipt();
+    w.forget(TRIP);
+    let again = w.send(TRIP, call.clone()).receipt();
     assert_eq!(again["message_id"], first["message_id"]);
     assert_eq!(again["replayed"], true);
     assert_eq!(w.sent().len(), 1);
 
     // Same call id, same caption, different picture: a different message.
     std::fs::write(&photo, [PNG, b"-redrawn"].concat()).unwrap();
-    w.forget("retry");
-    let changed = w.send("retry", call).receipt();
+    w.forget(TRIP);
+    let changed = w.send(TRIP, call).receipt();
     assert_ne!(changed["message_id"], first["message_id"]);
     assert_ne!(
         changed["attachments"][0]["sha256"],
@@ -547,7 +803,7 @@ fn a_second_identical_file_call_after_resume_cannot_borrow_the_first_receipt() {
     use ouro_mind::testing::ScriptedModel;
     let w = World::new();
     let file = write(&w.root, "map.txt", b"Meet here");
-    let mut req = TurnRequest::new("trip", "Share the map.");
+    let mut req = TurnRequest::new(TRIP, "Share the map.");
     req.trust = Trust::Family;
     req.inbound_key = Some("trip-turn".into());
     let model = |interrupt: bool| {
@@ -602,22 +858,19 @@ fn a_message_answers_one_message_inline_only_when_the_agent_names_it() {
         }
         call
     };
-    w.send("owner", call("On it.", json!({}))).receipt();
+    w.send(TRIP, call("On it.", json!({}))).receipt();
     w.send(
-        "owner",
+        TRIP,
         call("Yes, Friday.", json!({"in_reply_to": " msg-5 "})),
     )
     .receipt();
     // The same words answering another message are another message, not a retry.
-    w.forget("owner");
-    w.send(
-        "owner",
-        call("Yes, Friday.", json!({"in_reply_to": "msg-6"})),
-    )
-    .receipt();
+    w.forget(TRIP);
+    w.send(TRIP, call("Yes, Friday.", json!({"in_reply_to": "msg-6"})))
+        .receipt();
     // Some models fill every field, so a blank one names no message.
-    w.forget("owner");
-    w.send("owner", call("See you there.", json!({"in_reply_to": " "})))
+    w.forget(TRIP);
+    w.send(TRIP, call("See you there.", json!({"in_reply_to": " "})))
         .receipt();
     let targets: Vec<Option<String>> = w.sent().into_iter().map(|p| p.in_reply_to).collect();
     assert_eq!(
@@ -625,7 +878,7 @@ fn a_message_answers_one_message_inline_only_when_the_agent_names_it() {
         [None, Some("msg-5".into()), Some("msg-6".into()), None]
     );
 
-    let refusal = w.send("owner", call("hm", json!({"in_reply_to": 7})));
+    let refusal = w.send(TRIP, call("hm", json!({"in_reply_to": 7})));
     assert!(
         refusal
             .refusal()
@@ -801,9 +1054,15 @@ fn rest_after_a_reused_call_id_keeps_only_the_actual_send_receipt() {
 #[test]
 fn rest_after_a_handoff_or_an_unscoped_replay_has_no_confirmed_answer() {
     use ouro_core::{ContentBlock, Message};
-    for receipt in [
-        json!({"handed":true,"sense":"imessage","conversation_id":CHAT}),
-        json!({"delivered":true,"sense":"imessage","conversation_id":CHAT,"replayed":true}),
+    for (receipt, says) in [
+        (
+            json!({"handed":true,"sense":"imessage","conversation_id":CHAT}),
+            "still owed (1)",
+        ),
+        (
+            json!({"delivered":true,"sense":"imessage","conversation_id":CHAT,"replayed":true}),
+            "unconfirmed",
+        ),
     ] {
         let w = World::new();
         let req = ask("time", "When is dinner?");
@@ -828,10 +1087,7 @@ fn rest_after_a_handoff_or_an_unscoped_replay_has_no_confirmed_answer() {
             .put_session_history_blob_cas_if_no_active_approval(&req.session, &saved.to_string(), 0)
             .unwrap();
         let result = rest_after(&w, "time", &req.message, vec![]);
-        assert!(
-            result.contains("unconfirmed") && result.contains("When"),
-            "{result}"
-        );
+        assert!(result.contains(says) && result.contains("When"), "{result}");
         assert!(
             !result.contains("You sent") && w.sent().is_empty(),
             "{result}"
@@ -1109,8 +1365,12 @@ fn rest_after_an_unrelated_send_or_a_refused_repeat_keeps_the_question() {
         "When is dinner?",
         vec![send("other"), send(CHAT), unrelated],
     );
-    assert_eq!(w.sent().len(), 3);
-    assert_eq!(w.sent()[1].conversation_id, "other");
+    // The other chat's own turn sends there, before or after this one's second message.
+    assert!(w.daemon.sense_host().unwrap().wait_idle(WAIT));
+    let sent = w.sent();
+    assert_eq!(sent.len(), 3);
+    let elsewhere = sent.iter().filter(|sent| sent.conversation_id == "other");
+    assert_eq!(elsewhere.count(), 1);
     assert!(
         result.contains("still owed") && result.contains("When is dinner?"),
         "{result}"

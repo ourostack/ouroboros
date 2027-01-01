@@ -1,0 +1,9 @@
+Only the conversation itself talks in a chat now. When a job, a reminder, a habit, another conversation, the command line or the Control API uses `send_message`, the message goes into that chat and the agent's own turn there tells people, in its own words and with the conversation in front of it. That includes a chat where nobody has written yet. The answer to `send_message` says `handed` instead of `delivered`, and so does what a turn reports it sent. A file can go along, also to a chat where the agent knows nobody: that chat's turn can send on what was put there for it, and nothing else. While the agent is paused, a message sent this way waits in the chat and is answered after resume, where the Control API used to refuse it. Messages to other agents still go out as written.
+
+News that arrives while the agent is answering somebody is shown to it there and then, and gets a turn of its own once nobody in the chat is waiting, so a result the answer left out is still told. In a group where people keep writing, the agent is told it may say at once what can't wait.
+
+An iMessage chat with one person is now one conversation even when Messages calls it by two different names. Before, a "stop" that came in under one name could be missed by an answer going out under the other. What was said under each name before the update is put together in order.
+
+A message for another chat is no longer lost when the agent's process dies just before it is in that chat. After the restart it is put there once, and the turn that sent it is told so. Before, that turn only heard that the message may or may not have gone.
+
+A chat's turn that stands still is no longer spoken past. For a short time, a message from another conversation went straight to the person when that turn had stood still, or when they had waited 30 seconds without a word. Now it waits in the chat for the turn to go on or end, as it did before that, so the person hears one voice.

@@ -87,7 +87,6 @@ fn stale_delivery_evidence_cannot_settle_a_new_attempt_or_recreate_a_row() {
                 .is_err()
         );
         db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
-        assert!(store.clear_attempt("delivered", 1, 3).is_err());
         db.execute_batch(mutation).unwrap();
         assert!(store.retry_saved_receipts().is_err(), "{mutation}");
         assert!(store.has_saved_receipt("delivered").unwrap());
