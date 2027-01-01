@@ -314,7 +314,7 @@ impl View<'_> {
             }
             !w.paused && !w.held && w.expires_at_ms.is_none_or(|at| now_ms < at)
         });
-        if open.updated.is_empty() && !tasks.iter().any(|t| t.status == TASK_PAUSED) {
+        if open.ids.is_empty() && !tasks.iter().any(|t| t.status == TASK_PAUSED) {
             return Ok(());
         }
         // A malformed row must not silently disappear and make a card look idle.
@@ -332,7 +332,7 @@ impl View<'_> {
                 |m: &JobMonitor| !ours(m) || monitors::deadline(m).is_some_and(|at| now_ms >= at);
             monitors::live_on_board(t, watch, paused) && !watch.is_some_and(over)
         });
-        if open.updated.is_empty() {
+        if open.ids.is_empty() {
             return Ok(());
         }
         let live: Vec<(&ScheduledTask, String)> = tasks
@@ -344,7 +344,7 @@ impl View<'_> {
         for (_, watch) in &mut there {
             // Its machine may lack the card, or be on a build that misses some names.
             let named = desks.named(&watch.words(), &open.known);
-            let live = named.iter().filter(|id| open.updated.contains_key(*id));
+            let live = named.iter().filter(|id| open.ids.contains(*id));
             watch.cards.extend(live.cloned());
             if watch.standing && watch.cards.is_empty() {
                 watch.cards.extend(named);
@@ -370,7 +370,7 @@ impl View<'_> {
                 || there.iter().any(|(_, w)| w.cards.contains(id))
                 || on.any(|s| s.running || live.iter().any(|(_, words)| names(words, &s.id)))
         };
-        board.idle = open.updated.iter().filter(|(id, _)| !busy(id)).count();
+        board.idle = open.ids.iter().filter(|id| !busy(id)).count();
         Ok(())
     }
 
@@ -430,16 +430,16 @@ impl View<'_> {
                 let named = asked
                     .chain(told)
                     .map(|brief| {
-                        open.updated
-                            .keys()
+                        open.ids
+                            .iter()
                             .filter(|c| names(&brief, c))
                             .collect::<Vec<_>>()
                     })
                     .find(|cards| !cards.is_empty());
                 Ok(Session {
                     on: named.unwrap_or_else(|| {
-                        let found = about(&history).and_then(|id| open.updated.get_key_value(id));
-                        found.into_iter().map(|(id, _)| id).collect()
+                        let found = about(&history).and_then(|id| open.ids.get(id));
+                        found.into_iter().collect()
                     }),
                     running: is_running,
                     id,
