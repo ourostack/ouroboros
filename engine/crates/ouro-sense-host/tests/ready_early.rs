@@ -6,7 +6,7 @@ use crate::live_steering::{
     BurstClock, burst_rig, connected, counts, dm, host_events, photo, status, typing_caps,
 };
 use ouro_arc::TurnStatus;
-use ouro_core::exec::{CancelToken, Trust};
+use ouro_core::exec::{CancelToken, Clock, Trust};
 use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
 use ouro_sense_sdk::{BargeIn, InboundParams, SenseClient};
 use serde_json::json;
@@ -355,6 +355,13 @@ fn a_reaction_leaves_a_turn_that_gets_ready_alone() {
     assert_eq!(chat.asked()[0], asked("one"));
 }
 
+/// Checks that no try of `key` begins while its sender may still be writing.
+fn waits_first(rig: &Rig, key: &str, tries: u32) {
+    std::thread::sleep(Duration::from_millis(100));
+    let turn = rig.store.turn_attempt(key).unwrap();
+    assert_eq!(turn.map(|turn| turn.attempts), Some(tries), "{key}");
+}
+
 /// Who wrote it, and what an earlier try did, decide what becomes of these, so all of the burst is
 /// gathered first, as it was before turns got ready early.
 #[test]
@@ -369,6 +376,7 @@ fn a_strangers_burst_and_one_tried_before_are_gathered_first() {
     let clock = Arc::new(BurstClock::new());
     let tried = runner();
     let rig = burst_rig(clock.clone(), tried.clone());
+    let now = clock.now_ms();
     // The last run began a turn with both of these, and ended before it asked.
     for (key, text) in [("k1", "one"), ("k2", "two")] {
         let params = dm(key, text);
@@ -380,15 +388,16 @@ fn a_strangers_burst_and_one_tried_before_are_gathered_first() {
             idempotency_key: &key,
             payload: &payload,
         };
-        rig.store.record_inbound(&event, 1).unwrap();
+        rig.store.record_inbound(&event, now).unwrap();
     }
-    rig.store.begin_turn(ONE, 3, 2).unwrap();
-    rig.store.join_turn(ONE, "chat:chat-dm:k2", 2).unwrap();
+    rig.store.begin_turn(ONE, 3, now).unwrap();
+    rig.store.join_turn(ONE, "chat:chat-dm:k2", now).unwrap();
     let (client, rec) = connected(&rig, typing_caps());
     wait_for("both to be back", || {
         let turns = rig.host.active_turns_snapshot();
         turns.first().is_some_and(|turn| turn.queued_count == 1)
     });
+    waits_first(&rig, ONE, 1);
     clock.settle();
     assert!(rig.host.wait_idle(T));
     let all = tried.asked.lock().unwrap().clone();
@@ -409,6 +418,7 @@ fn a_strangers_burst_and_one_tried_before_are_gathered_first() {
         let message = inbound("chat-dm", "z", "zed-ext", key, text);
         client.send_inbound(&message).unwrap();
     }
+    waits_first(&rig, "chat:chat-dm:z1", 0);
     clock.settle();
     assert!(rig.host.wait_idle(T));
     assert_eq!(*asks.readied.lock().unwrap(), Vec::<String>::new());
