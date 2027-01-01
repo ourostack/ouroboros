@@ -1597,6 +1597,7 @@ pub(crate) fn watch_look(
         cwd: String::new(),
         portable: false,
         copy_epoch: 0,
+        owner_lost_at_ms: None,
         control_epoch: 0,
         copy_seen: Vec::new(),
         copy_reason: None,

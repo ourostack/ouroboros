@@ -160,30 +160,40 @@ impl Copies {
             if cancelled.contains(&id) {
                 continue;
             }
-            if task.as_ref().is_some_and(|t| {
-                matches!(
-                    t.body.status.as_str(),
-                    "running" | "interrupted" | "cancelled"
-                )
-            }) {
-                continue;
-            }
             let local = known
                 .as_ref()
                 .map(|r| serde_json::from_value::<JobMonitor>(r.body.clone()))
                 .transpose()
                 .map_err(ouro_arc::ArcError::from)?;
-            let local_watch =
-                local
-                    .as_ref()
-                    .zip(task.as_ref())
-                    .map(|(monitor, task)| CommandWatch {
-                        monitor: monitor.clone(),
-                        task: task.body.clone(),
-                        source: None,
-                    });
             let mine = task.as_ref().and_then(|t| t.body.machine_id.as_deref())
                 == Some(self.place.machine.as_str());
+            let returned_owner = !mine
+                && task.as_ref().is_some_and(|t| t.body.status == "cancelled")
+                && local
+                    .as_ref()
+                    .and_then(|m| m.owner_lost_at_ms)
+                    .is_some_and(|lost| {
+                        lock(&self.state).peers.values().any(|peer| {
+                            watch.task.machine_id.as_ref() == Some(&peer.note.machine)
+                                && peer.alive(now)
+                                && peer.note.at_ms > lost
+                        })
+                    });
+            if task.as_ref().is_some_and(|t| {
+                (mine && matches!(t.body.status.as_str(), "running" | "interrupted"))
+                    || (t.body.status == "cancelled" && !returned_owner)
+            }) {
+                continue;
+            }
+            let local_watch = local
+                .as_ref()
+                .zip(task.as_ref())
+                .filter(|_| !returned_owner)
+                .map(|(monitor, task)| CommandWatch {
+                    monitor: monitor.clone(),
+                    task: task.body.clone(),
+                    source: None,
+                });
             let new_owner = local_watch
                 .as_ref()
                 .is_some_and(|local| owner_rank(&watch) > owner_rank(local));
@@ -208,7 +218,7 @@ impl Copies {
                 && local
                     .as_ref()
                     .is_none_or(|m| m.copy_epoch <= watch.monitor.copy_epoch);
-            if !can_take && watch.monitor.copy_epoch == 0 {
+            if !can_take && watch.monitor.copy_epoch == 0 && !returned_owner {
                 continue;
             }
             if !can_take
