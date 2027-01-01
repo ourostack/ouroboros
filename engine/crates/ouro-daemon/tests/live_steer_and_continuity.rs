@@ -761,6 +761,8 @@ fn a_barge_in_stops_a_sense_turn_and_the_next_message_starts_fresh() {
     assert!(w.host.wait_idle(WAIT));
     // The talked-over turn stopped before its next step: no booking, no second model call and
     // no reply, and the guidance it never saw is reported rather than run.
+    // The turn doesn't wait for a lookup it gave up on, so that may finish after it.
+    wait_for("the lookup it gave up on", || !w.tools.ran().is_empty());
     assert_eq!(w.tools.ran(), vec!["lookup".to_string()]);
     assert_eq!(w.model.call_count(), 1);
     assert!(w.outbox.sent().is_empty(), "{:?}", w.outbox.sent());
