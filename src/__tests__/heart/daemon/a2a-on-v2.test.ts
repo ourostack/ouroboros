@@ -5,6 +5,7 @@ import * as path from "path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { gateCommandArgs } from "../../../heart/daemon/cli-gate"
 import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
+import * as identity from "../../../heart/identity"
 
 vi.mock("../../../a2a/key-store", () => ({
   a2aKeySlot: () => { throw new Error("a v2 agent's key must not be looked for, or made") },
@@ -69,6 +70,24 @@ describe("ouro a2a card for an agent on ouro-v2", () => {
     })
     expect(caller.fetchImpl).not.toHaveBeenCalled()
     expect(caller.deps.writeStdout).not.toHaveBeenCalled()
+  })
+
+  it("uses the default bundle root for missing-agent guidance without reading the real home", async () => {
+    const bundlesRoot = path.join(dir, "AgentBundles")
+    fs.mkdirSync(path.join(bundlesRoot, "notes"))
+    const defaultRoot = vi.spyOn(identity, "getAgentBundlesRoot").mockReturnValue(bundlesRoot)
+    const caller = a2a(served)
+    caller.deps.bundlesRoot = undefined
+    try {
+      await expect(caller.run("card", "--agent", "ad")).rejects.toMatchObject({
+        code: "no-agent",
+        message: "There is no agent named ad here. Agents here: ada.",
+      })
+      expect(caller.fetchImpl).not.toHaveBeenCalled()
+      expect(caller.deps.writeStdout).not.toHaveBeenCalled()
+    } finally {
+      defaultRoot.mockRestore()
+    }
   })
 
   it.each([false, true])("refuses a folder without an agent config, even with a v2 marker: %s", async (marked) => {
