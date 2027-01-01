@@ -3217,6 +3217,7 @@ mod tests {
             );
             job.status = "completed".into();
             w.arc.create_scheduled_task(&job).unwrap();
+            assert_eq!(monitors::assigned_steps(&w.arc, &job), ["proof#1"]);
             w.arc
                 .put_record(
                     ouro_arc::KIND_HAND_OFFS,
@@ -3251,6 +3252,40 @@ mod tests {
         peer.take_from(&w);
         assert_eq!(scan(&peer.daemon).unwrap(), 0);
         assert!(peer.wakes().is_empty());
+    }
+
+    #[test]
+    fn handoff_refusal_on_resuming_stops_the_work_on_both_copies() {
+        let w = World::new();
+        let peer = World::new();
+        let session = "scheduled:handoff-print";
+        let task = w.task("handoff-print", "running", Some(NOW));
+        w.began(session, Trust::Family);
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        peer.take_from(&w);
+        let payload = json!({
+            "session":session, "trust":"family", "message":"The answer is here.",
+            "scheduled_steps":["proof#1"]
+        });
+        w.arc
+            .record_inbound(
+                &InboundEvent {
+                    transport: "scheduler",
+                    idempotency_key: "next-try",
+                    payload: &payload,
+                },
+                NOW,
+            )
+            .unwrap();
+        w.arc.begin_turn("next-try", 3, NOW).unwrap();
+        w.arc
+            .refuse_turn("next-try", "safety", None, &[], &Default::default(), NOW)
+            .unwrap();
+        w.arc.cancel_scheduled_task(&task.id).unwrap();
+        scan(&w.daemon).unwrap();
+        peer.take_from(&w);
+        scan(&peer.daemon).unwrap();
+        assert!(w.wakes().is_empty() && peer.wakes().is_empty());
     }
 
     #[test]
@@ -3354,6 +3389,29 @@ mod tests {
         scan(&w.daemon).unwrap();
         assert!(warning().is_none());
         assert!(hand_off::unheard(&w.arc).is_empty());
+        let mut correction = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        correction.body["told"] = json!(false);
+        correction.body["outcomeRevision"] = json!(1);
+        correction.body["latestNote"] = json!("Corrected fare");
+        w.arc
+            .cas_update(
+                KIND_OBLIGATIONS,
+                "proof",
+                correction.generation,
+                &correction.body,
+            )
+            .unwrap();
+        scan(&w.daemon).unwrap();
+        assert!(warning().is_none());
+        assert!(hand_off::unheard(&w.arc).is_empty());
+        let wakes = w.wakes();
+        let mut active = wakes.iter().filter(|task| task.enabled);
+        assert!(active.next().unwrap().prompt.contains("Corrected fare"));
+        assert!(active.next().is_none());
     }
 
     #[test]
