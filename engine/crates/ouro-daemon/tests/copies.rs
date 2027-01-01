@@ -2664,6 +2664,83 @@ fn a_copied_task_not_yet_due_when_its_machine_dies_runs_once_on_the_other() {
     }
 }
 
+fn orphaned_command_watch(first: &Copy, now: u64, portable: bool) {
+    let mut task: ScheduledTask = serde_json::from_value(json!({
+        "id": "orphan-watch", "title": "Fictional delivery",
+        "prompt": "remember fictional delivery", "schedule": "when a line matches READY",
+        "enabled": true, "one_shot": true, "status": "watching"
+    })).unwrap();
+    task.status = ouro_arc::TASK_WATCHING.into();
+    task.next_run_ms = None;
+    task.created_at_ms = Some(now);
+    task.created_by_session = Some("cli".into());
+    task.trust = Some("Family".into());
+    task.machine_id = Some(first.machine.into());
+    first.store.create_scheduled_task(&task).unwrap();
+    first
+        .store
+        .put_record(
+            ouro_arc::KIND_JOB_MONITORS,
+            &task.id,
+            &json!({
+                "job_id": "fictional-lost-job",
+                "command": if portable { "echo READY fictional delivery" } else { "fictional-command-that-must-not-run" },
+                "cwd": first.daemon.bundle().root().to_str().unwrap(),
+                "wake_on": "line", "pattern": "^READY", "expires_at_ms": now + 60 * MINUTE,
+                "max_wakes": 1, "portable": portable
+            }),
+        )
+        .unwrap();
+}
+
+fn watch_before_loss(portable: bool) -> (World, Copy, Copy) {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    orphaned_command_watch(&first, w.clock.now_ms(), portable);
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    second.copies.beat();
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    (w, first, second)
+}
+
+#[test]
+fn a_watch_whose_machine_died_still_wakes_the_agent_from_the_other() {
+    let (w, first, second) = watch_before_loss(true);
+    w.pass(2 * MINUTE, &[&second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    w.pass(4 * MINUTE, &[&second]);
+    assert_eq!(first.requests_with(|b| matches!(b, ouro_core::ContentBlock::Text { text, .. } if text.contains("remember fictional delivery"))), 0);
+    assert_eq!(total(&[&second], "remember fictional delivery"), 1);
+    assert_eq!(second.asked("READY fictional delivery"), 1);
+}
+
+#[test]
+fn a_watch_that_cannot_move_wakes_the_agent_once_and_says_why() {
+    let (w, first, second) = watch_before_loss(false);
+    w.pass(8 * MINUTE, &[&second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+    assert_eq!(second.asked("not declared portable"), 1);
+    assert_eq!(second.asked("fictional-command-that-must-not-run"), 1);
+    assert!(second.store.list_jobs(None).unwrap().is_empty());
+    w.pass(4 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+    assert!(first.store.list_jobs(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_machine_that_comes_back_does_not_wake_the_agent_for_the_same_thing_again() {
+    let (w, first, second) = watch_before_loss(true);
+    w.pass(6 * MINUTE, &[&second]);
+    assert_eq!(total(&[&second], "remember fictional delivery"), 1);
+    w.pass(4 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
+    assert!(first.store.list_jobs(None).unwrap().is_empty());
+    let task = first.store.get_scheduled_task("orphan-watch").unwrap().unwrap();
+    assert_eq!(task.body.machine_id.as_deref(), Some("studio"));
+}
+
 /// The database was copied while the task ran, so its copy there reads as interrupted; then the
 /// run failed on its own machine, which will try again.
 #[test]

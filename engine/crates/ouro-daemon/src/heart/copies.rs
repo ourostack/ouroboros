@@ -59,6 +59,7 @@ pub(crate) mod loss;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 mod takeover;
+mod watches;
 
 pub(crate) use calls::{NO_ANSWER, NO_FILES, Unanswered};
 
@@ -186,6 +187,10 @@ struct Note {
     /// What those are for.
     #[serde(default)]
     watching: Vec<Watched>,
+    #[serde(default)]
+    command_watches: Vec<watches::CommandWatch>,
+    #[serde(default)]
+    takes_command_watches: bool,
     /// Latest explicit declaration for each machine, including ones that have returned.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     losses: BTreeMap<String, u64>,
@@ -850,6 +855,7 @@ pub struct Copies {
     /// How long one git command may take. Its own, so a test can hold one for longer.
     git_limit: Duration,
     stop: AtomicBool,
+    watch_ready: AtomicBool,
     kicked: (Mutex<bool>, Condvar),
     calls: calls::Calls,
 }
@@ -1075,6 +1081,7 @@ impl Copies {
             git: Mutex::new(()),
             git_limit: GIT_LIMIT,
             stop: AtomicBool::new(false),
+            watch_ready: AtomicBool::new(false),
             kicked: (Mutex::new(false), Condvar::new()),
             calls: calls::Calls::default(),
         }
@@ -1406,12 +1413,14 @@ impl Copies {
             &tasks,
             store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
         );
+        let command_watches = watches::notes(store, now).map_err(err)?;
         // A watch or a handed-off job is told of only by its own machine.
         let owned = crate::heart::hand_off::owned(store, &tasks).map_err(err)?;
         tasks.retain(|t| {
             !paused_here(t)
                 && !owned.contains(&t.id)
                 && !crate::heart::hand_off::keeps_record(store, &t.id)
+                && !monitors::of(store, &t.id).is_some_and(|m| m.wake_on != ouro_arc::WakeOn::Event)
         });
         // Until the task is settled, how its run ended is not the last word on it.
         for t in tasks.iter().filter(|t| t.status == "running") {
@@ -1476,6 +1485,10 @@ impl Copies {
             answers: self.calls.made_here().then_some(here.answers),
             watches: self.calls.made_here().then_some(watches),
             watching,
+            command_watches,
+            takes_command_watches: !stopped
+                && !store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?
+                && self.watch_ready.load(Ordering::SeqCst),
             // Two unrelated backups can both say "machine unknown". That
             // placeholder is local evidence, not a shared machine identity.
             losses: {

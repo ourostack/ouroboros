@@ -1164,6 +1164,13 @@ impl BackgroundScheduler {
         self.went_on();
         let now_ms = self.daemon.clock().now_ms();
         self.start_auto_update(now_ms);
+        let mut recovery_errors = Vec::new();
+        if let Some(copies) = self.daemon.copies() {
+            let ready = !self.daemon.is_paused() && self.held_up(1, now_ms).is_none();
+            if let Err(error) = copies.take_in_watches(&self.daemon, ready) {
+                recovery_errors.push(error.to_string());
+            }
+        }
         let monitors = crate::heart::monitors::scan(&self.daemon, now_ms);
         self.went_on();
         let mut report = TickReport {
@@ -1171,6 +1178,7 @@ impl BackgroundScheduler {
             errors: monitors.errors,
             ..TickReport::default()
         };
+        report.errors.extend(recovery_errors);
         if let Some(arc) = self.ready(now_ms, &mut report) {
             self.run_tasks(&arc, now_ms, start, &mut report);
         } else {
