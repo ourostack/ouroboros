@@ -1,0 +1,39 @@
+name: Imported result delivery
+on:
+  push:
+    branches: [probe/card-reply-4112]
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out the workflow-free test source
+        run: |
+          git checkout --detach HEAD^1
+          git show -s --format='%H %T %s'
+      - name: Pinned Rust
+        working-directory: engine
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Run the importer and observe the synthetic chats
+        working-directory: engine
+        env:
+          RUSTFLAGS: "-C debuginfo=0"
+        run: cargo test -p ouro-daemon --locked --test ouro-daemon -- hand_off::imported_results --test-threads=2
+      - name: Check formatting
+        if: always()
+        working-directory: engine
+        run: cargo fmt --all --check
