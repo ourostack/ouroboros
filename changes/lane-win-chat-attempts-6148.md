@@ -1,0 +1,1 @@
+Chat-attempt checks now start their scripted responses when the daemon makes its first synthetic request, so slow preparation cannot spend their progress deadline. They keep the original five-second deadline, check every request and the saved answer, and verify that only the winning attempt's tool runs and the losing attempt's usage is accounted for.
