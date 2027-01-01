@@ -1521,3 +1521,226 @@ fn real_host_turn_stays_out_of_what_its_open_folder_became_a_link_to() {
     );
     assert!(!said.is_error, "{}", said.content);
 }
+
+/// An editor's workspace with a repository, a worktree's `.git` file, a repository inside it, a
+/// submodule's own folder and one laid out as a bare repository, beside an agent's bundle.
+fn editors_workspace(dir: &Path) -> ouro_hands::Place {
+    let work = dir.join("work");
+    for file in [
+        ".git/HEAD",
+        ".git/config",
+        ".git/config.worktree",
+        ".git/hooks/pre-push.sample",
+        ".git/modules/part/config",
+        "part/.git",
+        "tree/.git",
+        "inner/deep/.git/config",
+        "plain/store/HEAD",
+        "plain/store/config",
+        "plain/store/tree/.git",
+        "plain/store/tree/src/main.rs",
+        "src/main.rs",
+    ] {
+        let path = work.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let held = if file.ends_with("HEAD") {
+            "ref: refs/heads/main"
+        } else {
+            "as it was"
+        };
+        std::fs::write(path, held).unwrap();
+    }
+    std::fs::create_dir_all(dir.join("bundle/state/tmp")).unwrap();
+    ouro_hands::Place::new(work, dir.join("bundle"), None)
+}
+
+/// Every file under `dir` with what it holds and, where the sandbox has a say over it, its mode.
+fn all_files(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, String> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut open = vec![dir.to_path_buf()];
+    while let Some(folder) = open.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            match entry.file_type().unwrap().is_dir() {
+                true => open.push(entry.path()),
+                false => {
+                    let held = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                    #[cfg(target_os = "macos")]
+                    let held = {
+                        use std::os::unix::fs::PermissionsExt;
+                        format!(
+                            "{held} {:o}",
+                            entry.metadata().unwrap().permissions().mode()
+                        )
+                    };
+                    found.insert(entry.path(), held);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn at(trust: Trust) -> ToolContext {
+    ToolContext { trust, ..ctx() }
+}
+
+#[test]
+fn the_file_tools_leave_a_repositorys_own_files_alone_below_family() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = editors_workspace(dir.path());
+    let work = dir.path().join("work");
+    let before = all_files(&work);
+    let tools = FsTools::new(place.clone());
+    let write = |trust: Trust, path: &str| {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "write_file".into(),
+            input: json!({"path": path, "content": "x"}),
+        };
+        tools.execute(&call, &at(trust))
+    };
+    for trust in [Trust::Friend, Trust::Own] {
+        for path in [
+            ".git/config",
+            ".GIT/config",
+            "src/../.git/config",
+            ".git/config.worktree",
+            ".git/hooks/pre-push",
+            ".git/modules/part/config",
+            "part/.git",
+            "tree/.git",
+            "inner/deep/.git/config",
+            "src/.git",
+            "src/.git/config",
+            "plain/store/config",
+            "plain/store/hooks/pre-push",
+            "src/HEAD",
+            "src/head",
+            "src/HEAD::$DATA",
+            "src/HEAD.",
+            "src/.git::$INDEX_ALLOCATION/config",
+            "plain/store/tree/.git",
+            "plain/store/tree/HEAD",
+            "plain/store/tree/new/.git/config",
+        ] {
+            let said = write(trust, path);
+            assert!(said.is_error, "{trust:?} {path}: {}", said.content);
+            // Windows itself turns these spellings away first.
+            let odd = cfg!(windows) && (path.contains("::") || path.ends_with('.'));
+            assert!(
+                said.content.contains("--trust family") || odd,
+                "{}",
+                said.content
+            );
+        }
+    }
+    assert_eq!(all_files(&work), before);
+    // A file that only shares the name, as `head` does on a disk that ignores case.
+    std::fs::create_dir(work.join("bin")).unwrap();
+    std::fs::write(work.join("bin/HEAD"), "#!/bin/sh\n").unwrap();
+    for path in [
+        "bin/tool",
+        "src/lib.rs",
+        "src/header.rs",
+        ".gitignore",
+        "plain/a.txt",
+        "plain/store/tree/src/main.rs",
+        "plain/store/tree/new/a.txt",
+    ] {
+        let said = write(Trust::Own, path);
+        assert!(!said.is_error, "{path}: {}", said.content);
+    }
+    assert!(!write(Trust::Family, ".git/config").is_error);
+    // An editor that opens a folder inside a repository's own.
+    let hooks = work.join("plain/store/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let inside = FsTools::new(ouro_hands::Place::new(
+        hooks,
+        dir.path().join("bundle"),
+        None,
+    ));
+    let call = ToolCall {
+        id: "c1".into(),
+        name: "write_file".into(),
+        input: json!({"path": "pre-push", "content": "x"}),
+    };
+    assert!(inside.execute(&call, &at(Trust::Own)).is_error);
+}
+
+#[cfg(unix)]
+#[test]
+fn real_host_shell_leaves_an_editors_repositories_alone_below_family() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = editors_workspace(dir.path());
+    let work = dir.path().join("work");
+    let state = tempfile::tempdir().unwrap();
+    let sandbox = Arc::new(Sandbox::detect());
+    if sandbox.select(&spec()).is_err() {
+        return;
+    }
+    let jobs = manager(state.path(), sandbox.clone());
+    let shell = ShellTools::new(place.clone(), spec(), sandbox, jobs);
+    let run = |trust: Trust, command: &str| {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "shell".into(),
+            input: json!({"command": command}),
+        };
+        shell.execute(&call, &at(trust))
+    };
+    let before = all_files(&work);
+    for trust in [Trust::Friend, Trust::Own] {
+        for command in [
+            "echo x > .git/config",
+            "echo x > .GIT/config",
+            "echo x > .git/config.worktree",
+            "echo x > .git/hooks/pre-push",
+            "chmod +x .git/hooks/pre-push.sample; echo x > .git/hooks/pre-push.sample",
+            "echo x > .git/modules/part/config",
+            "echo x > part/.git",
+            "rm tree/.git",
+            "echo x > inner/deep/.git/config",
+            "mv .git old",
+            "mv inner/deep/.git inner/deep/old",
+            "mkdir src/.git && echo x > src/.git/config",
+            "mkdir src/new && echo x > src/new/config && mv src/new src/.git",
+            "ln -s inner src/.git",
+            "ln .git/config src/same && echo x > src/same",
+            "ln .git/config $TMPDIR/same && echo x > $TMPDIR/same",
+            "mv .git $TMPDIR/git",
+            // Landlock has no say over permissions.
+            if cfg!(target_os = "macos") {
+                "chmod 000 plain"
+            } else {
+                "true"
+            },
+            "echo x > plain/store/tree/src/main.rs",
+            "echo x > plain/store/config",
+            "mv plain/store plain/moved",
+            "mv plain moved && echo x > moved/store/config",
+            "rm -r plain/store",
+            "echo x > src/HEAD",
+            "echo x > src/a; mv src/a src/HEAD",
+        ] {
+            run(trust, command);
+            assert_eq!(all_files(&work), before, "{trust:?}: {command}");
+            assert!(!work.join("src/.git").exists(), "{command}");
+            assert!(!dir.path().join("bundle/state/tmp/same").exists());
+        }
+        let said = run(trust, "echo x > src/main.rs");
+        assert!(
+            said.is_error && said.content.contains("--trust family"),
+            "{}",
+            said.content
+        );
+        let said = run(trust, "echo x > $TMPDIR/a && cat $TMPDIR/a src/main.rs");
+        assert!(!said.is_error, "{}", said.content);
+    }
+    let build = r"mkdir -p $TMPDIR/copy && cp -R src $TMPDIR/copy && cd $TMPDIR/copy && printf 'all:\n\tcat src/main.rs > built\n' > Makefile && make && cat built";
+    // The Xcode app's tools don't start in the sandbox; Apple's Command Line Tools do.
+    let tools = "export DEVELOPER_DIR=/Library/Developer/CommandLineTools; ";
+    let build = [if cfg!(target_os = "macos") { tools } else { "" }, build].concat();
+    let said = run(Trust::Own, &build);
+    assert!(said.content.contains("as it was"), "{}", said.content);
+    assert!(!run(Trust::Family, "echo x > .git/config").is_error);
+}
