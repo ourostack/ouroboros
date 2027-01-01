@@ -1266,6 +1266,13 @@ impl CancelToken {
         self.steering().queued.iter().any(|piece| piece.urgent)
     }
 
+    /// Whether the person this turn answers wrote something it hasn't read yet. Notes and
+    /// messages that get a turn of their own do not count.
+    pub fn has_waiting_message(&self) -> bool {
+        let steering = self.steering();
+        steering.queued.iter().any(|piece| piece.sent_ms.is_some())
+    }
+
     /// True while a [`Self::steer_warning`] is not yet delivered.
     pub fn holds_changes(&self) -> bool {
         let steering = self.steering();

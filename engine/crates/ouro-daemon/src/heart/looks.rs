@@ -6,7 +6,8 @@
 //! failed or was cut off is tried again, so its looks wait for that one first. Before the
 //! turn goes on, the look is saved as something on its way, so after a restart the chat hears it
 //! was cut off and can make the call again: looking twice is safe. A call that changes something
-//! is never let go, and neither is one made once the person has had a word.
+//! is never let go. After a first word, one person's turn waits for a read unless they write again.
+//! Stopping the turn stops a read it still waits for.
 
 use crate::heart::hand_off::{answered, turn_that_may_hear};
 use crate::heart::monitors::{Scan, turn_key};
@@ -15,7 +16,7 @@ use ouro_core::hooks::{HookEvent, Hooks};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::turn::after_tool;
 use ouro_core::{
-    CancelToken, Clock, Effect, Message, OsRng, ToolCall, ToolContext, ToolDescriptor,
+    Alive, CancelToken, Clock, Effect, Message, OsRng, ToolCall, ToolContext, ToolDescriptor,
     ToolExecutor, ToolOutcome, Trust, random_hex,
 };
 use ouro_mind::now::NEWS_PREFIX;
@@ -29,7 +30,8 @@ use std::time::{Duration, Instant};
 /// How long the looks of one silent stretch keep the person waiting, all together.
 // 5 s: ouroboros#5551 2026-12-30, a first word within 15 s leaves the model ten; judgment
 pub(crate) const SOON: Duration = Duration::from_secs(5);
-/// What each look gets once that is used up, so quick ones still answer at once.
+/// What each look gets once that is used up, or once the person writes again after a word, so
+/// quick ones still answer at once.
 // 500 ms: agent ouroboros 2026-12-30, ten in a row add 5 s, not a minute; guess
 const QUICK: Duration = Duration::from_millis(500);
 /// How often a call that waits for its look checks whether the turn was stopped.
@@ -117,6 +119,19 @@ struct Running {
     call: (String, Value),
     slot: Mutex<Slot>,
     back: Condvar,
+    cancel: CancelToken,
+}
+
+impl Running {
+    /// Whether this is what `call` asks for. One whose turn was stopped may take a while to end, and
+    /// finds nothing.
+    fn is_for(&self, chat: &(PathBuf, String), trust: Trust, call: &ToolCall) -> bool {
+        !self.cancel.is_cancelled()
+            && self.chat == *chat
+            && self.trust == trust
+            && self.call.0 == call.name
+            && self.call.1 == call.input
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -143,9 +158,11 @@ pub(crate) struct Chat {
     pub asked: String,
     /// What hooks are told of the chat.
     pub place: Option<Value>,
+    /// Whether one person waits on the turn, so their next message may let a look go.
+    pub one_waits: bool,
 }
 
-/// `tools`, for a chat's turn: reads are let go when they take long and nobody has had a word.
+/// `tools`, for a chat's turn: reads carry on while the turn answers someone waiting for a word.
 pub(crate) struct Looks {
     tools: Arc<dyn ToolExecutor>,
     /// The tools that only look, as the turn last had them listed: it does so before each step's
@@ -211,8 +228,21 @@ impl Looks {
         }
     }
 
-    /// Starts `call` in a thread of its own, `granted` as the turn's call was; `None` when the computer won't start one.
-    fn start(&self, call: &ToolCall, ctx: &ToolContext, granted: bool) -> Option<Arc<Running>> {
+    fn under_way(&self, call: &ToolCall, ctx: &ToolContext) -> bool {
+        let chat = turn_key(&self.after.store, &self.after.chat.session);
+        locked(&RUNNING)
+            .iter()
+            .any(|r| r.is_for(&chat, ctx.trust, call))
+    }
+
+    /// The look under way that `call` asks for, or else starts it in a thread of its own, `granted`
+    /// as the turn's call was; `None` when the computer won't start one.
+    fn join_or_start(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        granted: bool,
+    ) -> Option<Arc<Running>> {
         let after = Arc::clone(&self.after);
         let began_ms = after.clock.now_ms();
         let running = Arc::new(Running {
@@ -223,8 +253,17 @@ impl Looks {
             call: (call.name.clone(), call.input.clone()),
             slot: Mutex::default(),
             back: Condvar::new(),
+            cancel: CancelToken::for_look(granted),
         });
-        locked(&RUNNING).push(Arc::clone(&running));
+        {
+            // Found and added under one lock, so the same call made twice at once is one look.
+            let mut under_way = locked(&RUNNING);
+            let (chat, trust) = (&running.chat, running.trust);
+            if let Some(joined) = under_way.iter().find(|r| r.is_for(chat, trust, call)) {
+                return Some(Arc::clone(joined));
+            }
+            under_way.push(Arc::clone(&running));
+        }
         let (tools, this) = (Arc::clone(&self.tools), Arc::clone(&running));
         let (call, ctx) = (call.clone(), ctx.clone());
         let first = ouro_sandbox::alike();
@@ -232,9 +271,10 @@ impl Looks {
             .name("ouro-look".into())
             .spawn(move || {
                 first();
-                // A token of its own: the look goes on when its turn ends or is stopped.
-                let own = CancelToken::for_look(granted);
-                let out = ouro_core::panics::catch(|| tools.execute_cancellable(&call, &ctx, &own))
+                // A token of its own: once let go, the look goes on when its turn ends or is
+                // stopped.
+                let own = &this.cancel;
+                let out = ouro_core::panics::catch(|| tools.execute_cancellable(&call, &ctx, own))
                     .unwrap_or_else(|said| {
                         ToolOutcome::error(format!("the tool hit a bug and stopped: {said}"))
                     });
@@ -257,8 +297,15 @@ impl Looks {
     }
 
     /// What `running` found, or that it goes on without the turn.
-    fn wait(&self, running: &Running, mut until: Instant, cancel: &CancelToken) -> ToolOutcome {
+    fn wait(
+        &self,
+        running: &Running,
+        mut until: Option<Instant>,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         let mut slot = locked(&running.slot);
+        let mut beats = 0;
+        let mut _alive = None;
         loop {
             if let Some(out) = slot.out.clone() {
                 // It is told here, so not again.
@@ -268,10 +315,16 @@ impl Looks {
                 return out;
             }
             if cancel.is_cancelled() {
+                if !slot.let_go {
+                    running.cancel.cancel();
+                }
                 return ToolOutcome::error("cancelled");
             }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            // One waited for to its end has a moment left once they write again.
+            if until.is_none() && self.after.chat.one_waits && cancel.has_waiting_message() {
+                until = Some(Instant::now() + QUICK);
+            }
+            if until.is_some_and(|until| Instant::now() >= until) {
                 // Saved before the turn goes on. One that can't be is waited for after all.
                 slot.let_go = slot.let_go || self.after.let_go(running);
                 if slot.let_go {
@@ -287,8 +340,16 @@ impl Looks {
                     }
                     return ToolOutcome::ok(said);
                 }
-                until += self.soon;
+                until = Some(Instant::now() + self.soon);
             }
+            let progress = running.cancel.beats();
+            if progress != beats {
+                cancel.beat();
+                beats = progress;
+            }
+            // Until it is let go, the read's real allowance and progress belong to this turn.
+            let alive = running.cancel.alive_inside();
+            _alive = (alive != Alive::Nothing).then(|| cancel.alive_while(alive));
             slot = running
                 .back
                 .wait_timeout(slot, CHECK)
@@ -381,26 +442,19 @@ impl ToolExecutor for Looks {
             }
             return out;
         }
-        let chat = turn_key(&self.after.store, &self.after.chat.session);
-        let same = |r: &&Arc<Running>| {
-            r.chat == chat
-                && r.trust == ctx.trust
-                && r.call.0 == call.name
-                && r.call.1 == call.input
+        // After a word, only one person's next message lets a look go; a look still under way is
+        // joined all the same.
+        if !unheard && !self.after.chat.one_waits && !self.under_way(call, ctx) {
+            return self.tools.execute_cancellable(call, ctx, cancel);
+        }
+        let Some(running) = self.join_or_start(call, ctx, cancel.is_granted()) else {
+            return self.tools.execute_cancellable(call, ctx, cancel);
         };
-        let running = locked(&RUNNING).iter().find(same).cloned();
-        let running = match running {
-            // Asked for again, it is joined, not made twice.
-            Some(running) => running,
-            None if !unheard => return self.tools.execute_cancellable(call, ctx, cancel),
-            None => match self.start(call, ctx, cancel.is_granted()) {
-                Some(running) => running,
-                None => return self.tools.execute_cancellable(call, ctx, cancel),
-            },
-        };
-        let until = self.waits_until();
+        let until = (unheard || locked(&running.slot).let_go).then(|| self.waits_until());
         let out = self.wait(&running, until, cancel);
-        self.waited();
+        if until.is_some() {
+            self.waited();
+        }
         out
     }
 
