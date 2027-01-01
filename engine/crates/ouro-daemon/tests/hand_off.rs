@@ -6184,3 +6184,86 @@ fn a_question_answered_in_chat_starts_none() {
     assert_eq!(sent.len(), 1, "{sent:#?}");
     assert!(sent[0].contains("named nothing to open"), "{}", sent[0]);
 }
+
+#[test]
+fn a_job_told_to_go_on_during_its_look_gives_what_it_had() {
+    let w = Arc::new(OnceLock::<World>::new());
+    let seen = Arc::clone(&w);
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::clone(&heard);
+    let built = world(looked_at(made_list, move |_, _| {
+        let w = seen.get().unwrap();
+        let id = w.arc().list_scheduled_tasks().unwrap();
+        let id = id.iter().find(|t| t.id.starts_with("handoff-")).unwrap();
+        if told.lock().unwrap().is_empty() {
+            let answer = w.hand_off_as(Trust::Family, &json!({"id": id.id, "say": "Add a tent."}));
+            told.lock().unwrap().push(answer);
+        }
+        Ok(say("LOOKED"))
+    }));
+    let _ = w.set(built);
+    let w = w.get().unwrap();
+    w.hand_off(&packing_list());
+    w.settle();
+    let (text, is_error) = heard.lock().unwrap().remove(0);
+    assert!(!is_error, "{text}");
+    assert!(text.contains("until_now") && text.contains(LIST), "{text}");
+}
+
+#[test]
+fn a_look_cut_off_by_a_restart_gets_its_whole_time_again() {
+    let tries = Arc::new(AtomicUsize::new(0));
+    let mut w = world(looked_at(made_list, move |_, _| {
+        match tries.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(ModelError::Invalid("the tram site is down".into())),
+            _ => Ok(say("All there.")),
+        }
+    }));
+    w.hand_off(&packing_list());
+    w.settle();
+    assert_eq!(w.sent(), Vec::<String>::new());
+
+    w.teams.take().unwrap().close(&w.daemon);
+    w.clock.advance(60 * MINUTE);
+    w.daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
+    w.scheduler = BackgroundScheduler::new(
+        w.daemon.clone(),
+        w.model.clone(),
+        SchedulerConfig::default(),
+    );
+    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("All there."), "{}", sent[0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_coding_tool_made_is_looked_at_each_time_it_finishes() {
+    let kit = Kit::with(looked_at(
+        |_| panic!("the coding tool does the job"),
+        |prompt, _| {
+            Ok(say(match prompt.contains("/second") {
+                true => "LOOKED-TWICE",
+                false => "LOOKED-ONCE",
+            }))
+        },
+    ));
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    let brief = kit.read(&id, "brief");
+    assert!(brief.contains("`Open: <"), "{brief}");
+    let made = |page: &str| json!({"state": "stopped", "text": format!("Made it.\nOpen: {page}")});
+    kit.shows(&id, &made("https://fares.example/first"));
+    let first = kit.sent(1);
+    assert!(first.contains("LOOKED-ONCE"), "{first}");
+
+    kit.w.say(&id, "Add the night tram.");
+    kit.shows(&id, &made("https://fares.example/second"));
+    let second = kit.sent(2);
+    assert!(
+        second.contains("LOOKED-TWICE") && !second.contains("LOOKED-ONCE"),
+        "{second}"
+    );
+    assert_eq!(looks(&kit.w).len(), 2);
+}

@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 const PREFIX: &str = "first-look-";
 
-/// The id of the look at what job `job` made in the stretch of work that began at `began_ms`.
-pub(super) fn id_for(job: &str, began_ms: u64) -> String {
-    format!("{PREFIX}{job}-{began_ms}")
+/// The id of the look at what job `job` had made by `now_ms`.
+pub(super) fn id_for(job: &str, now_ms: u64) -> String {
+    format!("{PREFIX}{job}-{now_ms}")
 }
 
 /// Whether task `id` is such a look.
@@ -61,7 +61,7 @@ pub(crate) fn tools(tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
 
 /// How a job says what there is to open, told in its prompt.
 pub(super) const NAME_IT: &str = "If you made or changed something a person opens, end that text \
-    with a line of its own for each: `Open: <the link, the file, or the app and where in it>`. If \
+    with a line of its own for each: `Open: <the link, the file's full path, or the app and where in it>`. If \
     it replaces something, add `Before: <where the old one can still be opened>`. Someone who \
     knows only what they asked then uses it before they hear it is done, so name the place they \
     would open, not its code. Leave those lines out when you only found something out.";

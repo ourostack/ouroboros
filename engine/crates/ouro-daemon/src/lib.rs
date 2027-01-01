@@ -1532,6 +1532,8 @@ pub struct Daemon {
     habits_after_person: Mutex<BTreeMap<String, u64>>,
     scheduler_tick_ms: AtomicU64,
     version_holder: version_notice::Holder,
+    /// When [`heart::monitors::scan`] first ran.
+    first_scan_ms: OnceLock<u64>,
     /// The turns running now, and how to steer one: [`Daemon::steer_turn`] and the
     /// `steer_session` tool share it.
     steering: Arc<Steering>,
@@ -3248,6 +3250,7 @@ impl Daemon {
             habits_after_person: Mutex::default(),
             scheduler_tick_ms: AtomicU64::new(DEFAULT_SCHEDULER_TICK.as_millis() as u64),
             version_holder: version_notice::Holder::default(),
+            first_scan_ms: OnceLock::new(),
             steering: Arc::new(Steering::new(sense_host, sink)),
             lanes,
             lane_lookup: Mutex::new(None),
@@ -10381,7 +10384,9 @@ impl Daemon {
             }
         };
         cancel.beat();
-        let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
+        let desk = (!first_look)
+            .then(|| Desk::seen_by(&view, self.clock.now_ms(), &self.shelf))
+            .flatten();
         cancel.beat();
         // Before the turn reads what others ask of its job.
         if let Some(message) = &cfg.message {
@@ -10419,6 +10424,9 @@ impl Daemon {
             .map(|tool| tool.name.clone())
             .collect();
         let mut news = |history: &[Message], step: &mut NewsStep| {
+            if first_look {
+                return Ok(Vec::new());
+            }
             let mut news = waiting(history)?;
             let said = view.news(self.clock.now_ms());
             let jobs = handed_off.news(history);
