@@ -135,6 +135,10 @@ fn two_questions_in_a_burst_both_get_answers() {
         "{}",
         looks[0]
     );
+    // The look quotes questions that were answered. It is no question of its own.
+    let requests = w.model.requests();
+    let look = requests.iter().map(newest).find(|t| t.contains(LOOK_AGAIN));
+    assert!(!look.unwrap().contains("still owed"));
     // The next look is at what came after it only.
     w.writes("m2", "great");
     let looks = w.looks();

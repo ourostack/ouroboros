@@ -5318,7 +5318,7 @@ fn a_coding_tools_question_and_result_reach_the_chats_own_turn() {
     kit.w.teams = Some(TeamsSense::connect_with(
         &kit.w.daemon,
         &kit.w.root,
-        kit.w.model.clone(),
+        Arc::new(QuietLooks(kit.w.model.clone())),
     ));
     kit.w.teams().nora_writes("msg-7", "compare the trams");
     assert_eq!(kit.w.texts(), ["On it."]);

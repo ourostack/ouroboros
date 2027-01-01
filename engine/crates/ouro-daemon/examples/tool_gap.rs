@@ -20,7 +20,6 @@ mod moments;
 
 use moments::{Model, Round, Table, cell, flags, stream};
 use ouro_arc::{ScheduledTask, format_iso8601_utc};
-use ouro_core::waiting::LOOK_AGAIN;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, Role, Trust,
@@ -51,6 +50,9 @@ const TURN: Duration = Duration::from_secs(300);
 const NORA: &str = "+15550100011";
 
 const NEVER_ASKED: &str = "it didn't ask that tool";
+
+/// How the second look (#4111) starts, in a version that has one.
+const LOOK_AGAIN: &str = "[Your turn here is over. Read once more what ";
 
 const SERVE: &str = "--serve-shop";
 
