@@ -1,0 +1,1 @@
+Stopping a turn on request no longer briefly lists it as failed in status or doctor. The Control API records the stop before waking the model, keeps the chosen stop reason without overwriting a genuine provider failure, and leaves other running turns visible.

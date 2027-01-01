@@ -7468,7 +7468,13 @@ impl Daemon {
                 // The scheduler tries again as another occurrence, never under this key.
                 let once = heart::scheduler::is_occurrence(&key);
                 let attempts = if once { 0 } else { MAX_TURN_ATTEMPTS };
-                arc.fail_turn(&key, &e.to_string(), attempts)?;
+                let why = match &e {
+                    DaemonError::Turn(TurnError::Model(ModelError::Cancelled)) => {
+                        imessage_health::STOPPED_ON_REQUEST.to_string()
+                    }
+                    _ => e.to_string(),
+                };
+                arc.fail_turn(&key, &why, attempts)?;
                 Err(e)
             }
         }

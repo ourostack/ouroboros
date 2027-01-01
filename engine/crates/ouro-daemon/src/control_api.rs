@@ -2343,11 +2343,21 @@ fn cancel_turn(state: &ServerState, session: &str) -> Value {
     let now = state.daemon.clock().now_ms();
     // The daemon lists the turns it runs on tokens of its own by session; this module, inside
     // the crate, reaches the token directly.
-    let own = state.daemon.steering.own().get(session).map(|turn| {
-        turn.token.cancel();
-        turn.transport.clone()
-    });
-    let (started, waiting) = state.turns.cancel(session, own.as_deref(), now);
+    let own = state
+        .daemon
+        .steering
+        .own()
+        .get(session)
+        .map(|turn| (turn.token.clone(), turn.transport.clone()));
+    // Register the reason before waking a model that can finish on another thread.
+    let (started, waiting) = state.turns.cancel(
+        session,
+        own.as_ref().map(|(_, transport)| transport.as_str()),
+        now,
+    );
+    if let Some((token, _)) = &own {
+        token.cancel();
+    }
     #[cfg(windows)]
     if started || waiting > 0 {
         state.daemon.foreground_exits.wake_cancelled();
@@ -3349,6 +3359,10 @@ impl Iterator for TurnEvents {
 #[cfg(test)]
 #[path = "../tests/common/turn_watchdog.rs"]
 mod turn_watchdog;
+
+#[cfg(test)]
+#[path = "../../../test-support/patience.rs"]
+mod patience;
 
 #[cfg(test)]
 #[allow(
@@ -4738,6 +4752,14 @@ mod tests {
             "HTTP 500: turn failed: cancelled"
         );
         assert!(!server.state.turns.token("desk").unwrap().is_cancelled());
+        let status = api.status().unwrap();
+        assert_eq!(
+            status["active_turns"].as_array().unwrap().len(),
+            1,
+            "{status}"
+        );
+        assert_eq!(status["active_turns"][0]["session_id"], "desk", "{status}");
+        assert_eq!(status["recent_turn_failures"]["count"], 0, "{status}");
         assert_eq!(
             api.cancel_turn("elsewhere").unwrap()["summary"],
             "No turn is running in session `elsewhere`, so there was nothing to stop. Turns are running in `desk`."
@@ -4751,7 +4773,123 @@ mod tests {
             "stopped on request before it finished"
         );
         assert!(failed_turn(&daemon).is_none(), "someone chose that");
+        let status = api.status().unwrap();
+        assert_eq!(status["active_turns"], json!([]), "{status}");
+        assert_eq!(status["recent_turn_failures"]["count"], 0, "{status}");
         assert!(api.health().is_ok(), "the daemon stays up");
+    }
+
+    #[test]
+    fn cancellation_does_not_wake_the_model_before_its_reason_is_registered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, _clock, daemon, server, client) = stalled(dir.path());
+        let token = server.state.turns.token("desk").unwrap();
+        let api = server.client();
+        let mut cancelling = None;
+        server.state.turns.with_listings_locked(|| {
+            cancelling = Some(std::thread::spawn(move || api.cancel_turn("desk")));
+            // A cancellation waiting for the listings must not release the model first.
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!token.is_cancelled(), "{:?}", failed_turn(&daemon));
+            assert!(why_it_ended(daemon.bundle().root()).is_none());
+        });
+        assert_eq!(
+            cancelling.unwrap().join().unwrap().unwrap()["cancelled"],
+            true
+        );
+        assert_eq!(read_cancellation(client).unwrap(), cancellation_body());
+        assert_eq!(
+            why_it_ended(daemon.bundle().root()).as_deref(),
+            Some(crate::imessage_health::STOPPED_ON_REQUEST)
+        );
+        assert!(failed_turn(&daemon).is_none());
+        model.go.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn cancellation_is_not_a_failure_before_the_api_listing_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, _clock, daemon, server) = serve(dir.path());
+        let model = Arc::new(Stalls::default());
+        let turn = server
+            .state
+            .turns
+            .register("desk", Some("k-1".into()), None, None, T0);
+        let executor = turn_model(&turn, model.clone(), None);
+        std::thread::scope(|scope| {
+            let (finished, outcome) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let daemon = &daemon;
+            let running = scope.spawn(move || {
+                let mut req = TurnRequest::new("desk", "tidy up");
+                req.inbound_key = Some("k-1".into());
+                let ran = daemon.run_turn_arc(&req, executor);
+                finished.send(()).unwrap();
+                released.recv().unwrap();
+                turn.ended(daemon, completed(&ran));
+                ran
+            });
+            super::patience::until("the turn's second model step", || {
+                server.state.turns.steps("desk") == Some(2)
+            });
+            assert_eq!(
+                server.client().cancel_turn("desk").unwrap()["cancelled"],
+                true
+            );
+            outcome.recv().unwrap();
+            let status = server.client().status().unwrap();
+            let failed = failed_turn(daemon);
+            let reason = why_it_ended(daemon.bundle().root());
+            release.send(()).unwrap();
+            assert_eq!(
+                running.join().unwrap().unwrap_err().to_string(),
+                "turn failed: cancelled"
+            );
+            assert_eq!(
+                reason.as_deref(),
+                Some(crate::imessage_health::STOPPED_ON_REQUEST)
+            );
+            assert_eq!(status["recent_turn_failures"]["count"], 0, "{status}");
+            assert!(failed.is_none(), "{failed:?}");
+            eprintln!(
+                "HTTP status before API retirement: failures={}, journal reason={reason:?}",
+                status["recent_turn_failures"]["count"]
+            );
+        });
+        model.go.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_provider_failure_is_not_relabelled_by_a_late_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, _clock, daemon, server) = serve(dir.path());
+        let model = Arc::new(Stalls::default());
+        model.limited.store(true, Ordering::SeqCst);
+        let turn = server
+            .state
+            .turns
+            .register("desk", Some("k-1".into()), None, None, T0);
+        let executor = turn_model(&turn, model, None);
+        let mut req = TurnRequest::new("desk", "tidy up");
+        req.inbound_key = Some("k-1".into());
+        let ran = daemon.run_turn_arc(&req, executor);
+        assert_eq!(
+            server.client().cancel_turn("desk").unwrap()["cancelled"],
+            true
+        );
+        turn.ended(&daemon, completed(&ran));
+        assert_eq!(ran.unwrap_err().to_string(), "turn failed: rate limited");
+        assert_eq!(
+            why_it_ended(daemon.bundle().root()).as_deref(),
+            Some("turn failed: rate limited")
+        );
+        assert!(failed_turn(&daemon).unwrap().contains("rate limited"));
+        let status = server.client().status().unwrap();
+        assert_eq!(status["recent_turn_failures"]["count"], 1, "{status}");
+        assert_eq!(
+            status["recent_turn_failures"]["latest"][0]["error"],
+            "turn failed: rate limited"
+        );
     }
 
     #[test]
