@@ -253,7 +253,8 @@ class Copy:
         self.teams.server.stop()
         save(self.output / "cleanup.json", cleanup)
         save(self.output / "model-requests.json", [
-            {"seq": r.seq, "model": r.body.get("model"), "status": r.status, "rule": r.rule}
+            {"seq": r.seq, "model": r.body.get("model"), "status": r.status,
+             "rule": r.rule, "final_text": r.final_text()}
             for r in self.model.requests
         ])
         save(self.output / "stand-in-calls.json", self.teams.calls)
@@ -333,10 +334,21 @@ def main() -> int:
         if not fault.wait_closed(OBSERVE_SECONDS):
             raise RuntimeError("The old control stream did not close after its owned daemon exited.")
         refused.save_turn("refused-fault-before-restart", fault)
+        calls_before_replay = len(refused.model.requests)
         resumed = refused.turn("refused-fault")
         refused.save_turn("refused-fault-recovered", resumed)
         report["original_recovery_answer"] = resumed.text()
         report["recovered_journal"] = refused.journal("refused-fault")
+        report["original_replay"] = {
+            "done_statuses": [e.data.get("status") for e in resumed.named("done")],
+            "model_calls_before": calls_before_replay,
+            "model_calls_after": len(refused.model.requests),
+        }
+        original_successes = [
+            r for r in refused.model.requests
+            if r.status == 200 and li.when_user_ends_with("Fictional request refused-fault.")(r)
+        ]
+        report["original_successful_model_answers"] = len(original_successes)
         recovered = refused.turn("refused-recovered")
         report["recovery_answer"] = recovered.text()
         wait_for("recovered-copy HTTP 200", lambda: refused.health()["http_status"] == 200)
@@ -356,9 +368,15 @@ def main() -> int:
             "neighbor_actual_answer": bool(report["neighbor_answer"]),
             "recovery_actual_answer": bool(report["recovery_answer"]),
             "recovery_once": report["actual_stream_done_counts"]["recovered"] == 1,
-            "original_waiting_recovered_once": (
-                bool(report["original_recovery_answer"])
-                and report["actual_stream_done_counts"]["original_waiting"] == 1
+            "original_journal_completed": (
+                len(report["recovered_journal"]) == 1
+                and report["recovered_journal"][0][0] == "completed"
+                and report["original_successful_model_answers"] == 1
+            ),
+            "original_replay_deduplicated": (
+                report["original_replay"]["done_statuses"] == ["duplicate"]
+                and report["original_replay"]["model_calls_before"]
+                == report["original_replay"]["model_calls_after"]
             ),
             "neighbor_doctor_teams_healthy": observations["neighbor_doctor"]["teams_line"]["ok"] is True,
             "recovered_doctor_teams_healthy": observations["recovered_doctor"]["teams_line"]["ok"] is True,
