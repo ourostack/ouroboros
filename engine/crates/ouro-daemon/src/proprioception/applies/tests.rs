@@ -310,6 +310,31 @@ fn a_name_that_turns_up_in_a_step_is_picked_from_once() {
 }
 
 #[test]
+fn a_word_that_starts_a_line_of_a_call_turns_up() {
+    let pip = Pip::new(r#"{"picks":[]}"#, Vec::new());
+    let scope = json!({"tool":["shell"],"words":["git push"]});
+    pip.said("a1", "kit", "Pushing", "ask me first", scope);
+    let applies = Applies::new(
+        pip.daemon.bundle().root().to_path_buf(),
+        Audience::one("kit").unwrap(),
+        "s",
+        Arc::default(),
+        Arc::new(ManualClock::new(NOON)),
+        pip.daemon.telemetry_sink(),
+    );
+    let before = |command: &str| {
+        let call = ToolCall {
+            id: "1".into(),
+            name: "shell".into(),
+            input: json!({"command": command}),
+        };
+        applies.before(&call, &[])
+    };
+    assert!(before("cd /repo\ngit push").is_some());
+    assert_eq!(before("cd /repo\ngit pushed"), None);
+}
+
+#[test]
 fn a_run_is_shown_only_what_the_chat_it_was_asked_for_in_may_see() {
     let pip = Pip::new(r#"{"picks":[0,1,2]}"#, Vec::new());
     pip.said("f1", "nora", "Lunch", "never order me fish", json!({}));

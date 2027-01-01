@@ -248,7 +248,8 @@ pub(crate) fn waited(history: &[Message], key: &str) -> Option<ouro_core::waitin
 
 /// Counts the calls turn `key` already made whose number matters: its iMessages, and its calls of
 /// MCP tools, so buying the same thing again on purpose is another order after a restart too. An
-/// MCP call that was cut off keeps its number for the next try.
+/// MCP call that was cut off keeps its number for the next try. A call that was skipped or held
+/// never ran, so it had no number.
 pub(crate) fn restore_calls(history: &[Message], key: &str, cfg: &ouro_core::turn::TurnConfig) {
     let Some(cause) = &cfg.cause else { return };
     let mut own = false;
@@ -257,11 +258,16 @@ pub(crate) fn restore_calls(history: &[Message], key: &str, cfg: &ouro_core::tur
             own = turn == key;
         }
         if own && !message.proactive_outbound {
-            let ended = |id: &str| {
-                let results = history.get(at + 1).into_iter().flat_map(|m| &m.content);
-                results.into_iter().any(|b| {
-                    matches!(b, ContentBlock::ToolResult { tool_use_id, content, .. }
-                        if tool_use_id == id && content != OUTCOME_UNKNOWN)
+            let result = |id: &str| {
+                let mut results = history.get(at + 1).into_iter().flat_map(|m| &m.content);
+                results.find_map(|b| match b {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                        ..
+                    } if tool_use_id == id => Some((content.as_str(), *is_error)),
+                    _ => None,
                 })
             };
             for (id, name, input) in message.tool_uses() {
@@ -269,7 +275,12 @@ pub(crate) fn restore_calls(history: &[Message], key: &str, cfg: &ouro_core::tur
                     && input["sense"]
                         .as_str()
                         .is_some_and(|s| s.trim() == "imessage");
-                if imessage || (name.starts_with("mcp__") && ended(id)) {
+                let result = result(id);
+                let ended = result.is_some_and(|(text, _)| text != OUTCOME_UNKNOWN);
+                let never_ran = result.is_some_and(|(text, is_error)| {
+                    is_error && text.starts_with(SKIPPED_TOOL_RESULT_PREFIX)
+                });
+                if !never_ran && (imessage || (name.starts_with("mcp__") && ended)) {
                     cause.remember_call(name, input);
                 }
             }
@@ -1147,6 +1158,8 @@ mod tests {
         let (_dir, store) = store();
         let buy = "mcp__shop__place_order";
         let (lamp, desk) = (json!({"item": "lamp"}), json!({"item": "desk"}));
+        let note = json!({"sense":"imessage","conversation_id":"sam","text":"Ordered"});
+        let held = "skipped: this did not run yet";
         let mut history = vec![
             opening("another lamp", "earlier"),
             call("call_0", buy, lamp.clone()),
@@ -1156,6 +1169,10 @@ mod tests {
             call("call_0", buy, lamp.clone()),
             Message::user(vec![ContentBlock::tool_result("call_0", "ordered", false)]),
             call("call_0", buy, desk.clone()),
+            Message::user(vec![ContentBlock::tool_result("call_0", held, true)]),
+            call("call_0", "send_message", note.clone()),
+            Message::user(vec![ContentBlock::tool_result("call_0", held, true)]),
+            call("call_0", buy, desk.clone()),
         ];
         assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
         let mut cfg = ouro_core::turn::TurnConfig::new("mock", "desk", "outward", "m");
@@ -1164,6 +1181,7 @@ mod tests {
         restore_calls(&history, "k", &cfg);
         assert!(cause.action_key(buy, &lamp).ends_with("-2"));
         assert!(cause.action_key(buy, &desk).ends_with("-1"));
+        assert!(cause.action_key("send_message", &note).ends_with("-1"));
     }
 
     #[test]
