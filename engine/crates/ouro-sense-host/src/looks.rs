@@ -18,6 +18,9 @@ pub(crate) enum Looker {
     Replays,
     /// The turn of this chat.
     Chat(String),
+    /// A worker that settles what the turn with this key leaves, after the chat let go of it. It
+    /// never ends a look: it is behind until it is done.
+    Settles(String),
 }
 
 #[derive(Default)]
@@ -63,7 +66,7 @@ impl Looks {
         let looked = |(who, ended): &(Looker, u64)| {
             let after = match who {
                 Looker::Held => since.max(state.held_during),
-                Looker::Replays | Looker::Chat(_) => since,
+                Looker::Replays | Looker::Chat(_) | Looker::Settles(_) => since,
             };
             (who.clone(), *ended > after)
         };
