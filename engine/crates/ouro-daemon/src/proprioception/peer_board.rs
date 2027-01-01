@@ -144,10 +144,10 @@ fn words(line: &str, people: &[String]) -> Option<String> {
 /// quotations can go with a row depends on whom that particular peer serves.
 fn card(id: String, page: &Page, log: &str, redactor: &SecretRedactor) -> (Row, Vec<String>) {
     let clean = |text: &str| redactor.redact(text.trim());
-    let quoted = page
-        .body
+    let quoted = log
         .lines()
-        .chain(log.lines().rev())
+        .rev()
+        .chain(page.body.lines())
         .filter(|line| line.contains(['"', '\u{201c}', '\u{201d}']))
         .map(str::to_owned)
         .collect();
