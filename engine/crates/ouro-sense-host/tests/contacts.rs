@@ -1066,16 +1066,18 @@ fn someone_shut_out_stays_out_from_a_new_number() {
 #[test]
 fn contacts_that_cannot_be_read_change_nothing() {
     let refused = |_: &[String]| Err("no access".to_string());
-    // Answers long after the turn stopped waiting.
-    let slow = |_: &[String]| {
-        std::thread::sleep(Duration::from_secs(5));
+    let gate = Arc::new(Gate::default());
+    let reading = gate.clone();
+    let slow = move |_: &[String]| {
+        reading.pass();
         Ok(vec![card("Kit", &[PHONE, EMAIL])])
     };
-    let rigs = [
-        rig_reading(vec![kit()], refused, T).0,
-        rig_reading(vec![kit()], slow, Duration::from_millis(50)).0,
-    ];
-    for rig in rigs {
+    let (refused_rig, refused_book) = rig_reading(vec![kit()], refused, T);
+    let (slow_rig, slow_book) = rig_reading(vec![kit()], slow, Duration::from_millis(50));
+    for (rig, book, gate) in [
+        (refused_rig, refused_book, None),
+        (slow_rig, slow_book, Some(gate)),
+    ] {
         let (client, rec) = connected(&rig, text_caps());
         client.send_inbound(&in_group(PHONE, "one")).unwrap();
         let why = held(&rig, "one");
@@ -1088,8 +1090,58 @@ fn contacts_that_cannot_be_read_change_nothing() {
         client.send_inbound(&in_group(EMAIL, "two")).unwrap();
         wait_for("a known friend's answer", || rec.texts().len() == 1);
         assert_eq!(rec.texts()[0], format!("kit Friend: {PHONE}, {OTHER}"));
+        assert!(rig.host.wait_idle(T));
+        assert!(book.linked.lock().unwrap().is_empty());
+        if let Some(gate) = gate {
+            gate.wait_reached(2);
+            gate.release();
+            gate.release();
+            wait_for("the late card to save its number", || {
+                *book.linked.lock().unwrap() == [("kit".to_string(), PHONE.to_string())]
+            });
+            client.send_inbound(&in_group(PHONE, "three")).unwrap();
+            wait_for("the now-known friend's answer", || rec.texts().len() == 2);
+            assert_eq!(
+                rec.texts()[1],
+                format!("kit Friend: kit (friend_id: kit), {OTHER}")
+            );
+        }
         client.shutdown();
     }
+}
+
+#[test]
+fn contacts_that_answer_before_the_second_message_identify_the_friend() {
+    let gate = Arc::new(Gate::default());
+    let reading = gate.clone();
+    let (rig, book) = rig_reading(
+        vec![kit()],
+        move |_| {
+            reading.pass();
+            Ok(vec![card("Kit", &[PHONE, EMAIL])])
+        },
+        Duration::from_millis(50),
+    );
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&in_group(PHONE, "one")).unwrap();
+    held(&rig, "one");
+    assert!(rig.host.wait_idle(T));
+    gate.wait_reached(1);
+    gate.release();
+    gate.release();
+    wait_for("the early card to save its number", || {
+        *book.linked.lock().unwrap() == [("kit".to_string(), PHONE.to_string())]
+    });
+
+    client.send_inbound(&in_group(EMAIL, "two")).unwrap();
+    wait_for("a known friend's answer", || rec.texts().len() == 1);
+    assert_eq!(
+        rec.texts()[0],
+        format!("kit Friend: kit (friend_id: kit), {OTHER}")
+    );
+    assert!(rig.host.wait_idle(T));
+    gate.wait_reached(2);
+    client.shutdown();
 }
 
 #[test]
