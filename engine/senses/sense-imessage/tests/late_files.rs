@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nimg";
 const MINUTE_MS: u64 = 60_000;

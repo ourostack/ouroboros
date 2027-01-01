@@ -4,7 +4,7 @@
 
 use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{
-    Frame, Limits, NullSink, OutboundKind, OutboundParams, RpcError, code, method, now_ms,
+    Limits, NullSink, OutboundKind, OutboundParams, RpcError, code, method, now_ms,
 };
 use sense_mail::adapters::{MailAdapter, MailOutboundRequest, MailPoll, MailPollItem};
 use sense_mail::contract::{
