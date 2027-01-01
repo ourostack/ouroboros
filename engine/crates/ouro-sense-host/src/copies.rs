@@ -393,6 +393,7 @@ impl Host {
             self.flush_left_out(wake);
         }
         if say == Say::Wait {
+            self.forget_finished_direct_answers();
             self.no_longer_queued(keys.len());
         } else {
             keys.iter().for_each(|key| self.release(key));
