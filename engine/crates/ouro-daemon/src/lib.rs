@@ -2914,6 +2914,19 @@ fn ended_with_boot() -> Value {
     json!({"status": "cancelled", "text": ""})
 }
 
+/// Withdraws the question `cp` asks. Whether it did: one that somebody just answered stays.
+fn drop_approval(arc: &ArcStore, cp: &ApprovalCheckpoint) -> Result<bool> {
+    let Some(now) = arc.get_approval_with_generation(&cp.id)? else {
+        return Ok(true);
+    };
+    Ok(now.checkpoint.stage.is_pending()
+        && arc.retire_approval_if_generation_with_disposition(
+            &cp.id,
+            now.generation,
+            ApprovalDisposition::Cancelled,
+        )?)
+}
+
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
     TurnReport {
         refusal_code: None,
@@ -4677,6 +4690,13 @@ impl Daemon {
         self.recover_turns(hands::tools::child_registry::owner_stopped)
     }
 
+    /// Whether turn `key` saved its reply before it was cut off. Running it again only hands that over.
+    fn has_reply(&self, arc: &ArcStore, req: &TurnRequest, key: &str) -> Result<bool> {
+        let mut history = self.load_history(&req.session)?;
+        let found = resume::find(arc, req, key, &mut history)?;
+        Ok(matches!(found, Found::Reply(_)))
+    }
+
     fn recover_turns(&self, owner_stopped: impl Fn(&Value) -> bool) -> Result<Vec<TurnRequest>> {
         self.serves.store(true, Ordering::SeqCst);
         let arc = self.arc_store()?;
@@ -4745,6 +4765,7 @@ impl Daemon {
         // A turn an earlier process left failed is run by nobody: it is over, with why it failed.
         let failed = RefCell::new(BTreeSet::new());
         let untold = RefCell::new(Vec::new());
+        let with_boot = RefCell::new(Vec::new());
         let owner_boot = hands::tools::child_registry::owner()["boot"].clone();
         let wakes = Self::unanswered_wake_waits(&arc)?;
         let owed_jobs = heart::asks::owed(&arc)?;
@@ -4762,6 +4783,11 @@ impl Daemon {
             let known = waiting::sender_sees_to_it(&t.payload, why);
             // Another machine tells of its own.
             let theirs = elsewhere(t.machine_id.as_deref());
+            // The agent, told of this one, might answer it after all.
+            if !theirs && earlier_boot(t.payload["boot_id"].as_str()) {
+                with_boot.borrow_mut().push(t.inbound_key.clone());
+                return false;
+            }
             // The scheduler goes on with that job after its question.
             if !theirs && heart::asks::still_goes_on(&t.inbound_key, &owed_jobs) {
                 return false;
@@ -4789,11 +4815,15 @@ impl Daemon {
         let mut untold = untold.into_inner();
         let mut turns = Vec::new();
         let mut lost: Vec<(String, String)> = Vec::new();
-        let mut with_boot = Vec::new();
+        let mut with_boot = with_boot.into_inner();
         for turn in found.replay {
             let command = turn.payload["command"] == true;
             let theirs = elsewhere(turn.machine_id.as_deref());
-            if !theirs && earlier_boot(turn.payload["boot_id"].as_str()) {
+            if !theirs
+                && earlier_boot(turn.payload["boot_id"].as_str())
+                && let Ok(req) = serde_json::from_value::<TurnRequest>(turn.payload.clone())
+                && !self.has_reply(&arc, &req, &turn.inbound_key)?
+            {
                 with_boot.push(turn.inbound_key);
                 continue;
             }
@@ -7440,15 +7470,27 @@ impl Daemon {
         // sent before it was cut off.
         let ended = |status: &str, text: &str| {
             let mut history = self.load_history(&req.session)?;
-            if let Found::Approval(cp) = resume::find(arc, req, &key, &mut history)? {
-                return Ok(self.render(&key, TurnOutcome::AwaitingApproval(cp), 0));
+            let over = earlier_boot(req.boot_id.as_deref());
+            let mut status = status;
+            let mut text = text;
+            match resume::find(arc, req, &key, &mut history)? {
+                Found::Approval(cp) if !over || !drop_approval(arc, &cp)? => {
+                    return Ok(self.render(&key, TurnOutcome::AwaitingApproval(cp), 0));
+                }
+                // Its question is withdrawn, now or by an earlier look: that leaves its call without a result.
+                Found::Approval(_) | Found::Steps { added: Some(_), .. } if over => {
+                    (status, text) = ("cancelled", "");
+                }
+                _ => {}
             }
             let mut ended = report(&key, status, text);
             ended.delivered = resume::delivered(&history, &key);
             Ok(ended)
         };
         let attempt = match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
-            TurnStart::Started { .. } if earlier_boot(req.boot_id.as_deref()) => {
+            TurnStart::Started { .. }
+                if earlier_boot(req.boot_id.as_deref()) && !self.has_reply(arc, req, &key)? =>
+            {
                 preparation.discard();
                 arc.complete_turn_early(&key, &ended_with_boot())?;
                 return ended("cancelled", "");
