@@ -351,9 +351,9 @@ jobs:
       # Half of the daemon tests' time on Windows went on waiting for the disk to flush SQLite's commits, and in
       # its slow spells one commit took up to 2 seconds, so tests ran out of time (#5850). A flush only keeps saved
       # work through a power cut or a system crash, which no daemon test causes. The flag joins those in
-      # engine/.cargo/config.toml, because a variable set here replaces that file's.
+      # engine/.cargo/config.toml, because a variable set here replaces that file's. Every slice has some of these tests.
       - name: Don't flush the daemon tests' databases to disk
-        if: matrix.os == 'windows-latest' && startsWith(matrix.part, 'daemon')
+        if: matrix.os == 'windows-latest'
         shell: bash
         run: |
           flags=$(sed -n 's/^LIBSQLITE3_FLAGS = "\(.*\)"\r*$/\1/p' .cargo/config.toml)
