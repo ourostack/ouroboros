@@ -81,6 +81,12 @@ impl ApiTurns {
     }
 
     #[cfg(test)]
+    pub(super) fn with_listings_locked(&self, work: impl FnOnce()) {
+        let _held = lock(&self.running);
+        work();
+    }
+
+    #[cfg(test)]
     pub(super) fn steps(&self, session: &str) -> Option<u64> {
         let running = self.running();
         let run = running.iter().find(|r| r.session == session)?;
@@ -367,7 +373,9 @@ impl ApiTurn<'_> {
         let Some(Stopped { why, note, .. }) = state.stopped.as_ref().filter(|_| !completed) else {
             return gone;
         };
-        if let (Some(key), Ok(arc)) = (&self.run.key, daemon.arc_store()) {
+        if why != STOPPED_ON_REQUEST
+            && let (Some(key), Ok(arc)) = (&self.run.key, daemon.arc_store())
+        {
             let _ = arc.note_turn_error(key, why);
         }
         if let Some(note) = note {
