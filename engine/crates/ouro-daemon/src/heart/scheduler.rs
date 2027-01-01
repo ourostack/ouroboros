@@ -3414,10 +3414,9 @@ impl HabitRunner for LiveHabitRunner {
             Ok(news)
         };
         let observer = TurnObserver {
-            on_delta: None,
             on_step_complete: Some(&mut checkpoint),
             news: Some(&mut news),
-            turn_id: None,
+            ..TurnObserver::default()
         };
         let outcome = run_turn_observed(
             &deps,
