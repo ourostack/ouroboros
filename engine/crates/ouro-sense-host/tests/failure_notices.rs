@@ -101,7 +101,7 @@ fn word_to_the_owner_left_in_doubt_waits_out_its_senses_pause_over_a_reconnect()
     *rec.during.lock().unwrap() = Some(Box::new(move || {
         store.set_flag("paused:chat", true, 1).unwrap();
         *sense.upgrade().unwrap().refusal.lock().unwrap() =
-            Some(RpcError::new(code::UNCONFIRMED, "may have landed"));
+            Some(RpcError::new(code::INTERNAL_ERROR, "may have landed"));
     }));
     client
         .send_inbound(&group_message("g1", "please fail", None))
