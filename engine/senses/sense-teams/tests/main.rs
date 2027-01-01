@@ -5,6 +5,8 @@ mod e2e;
 mod inbound;
 mod jwt;
 mod outbound;
+#[path = "../../../test-support/patience.rs"]
+mod patience;
 mod restart;
 mod strangers;
 mod teams_delight;

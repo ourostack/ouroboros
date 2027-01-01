@@ -1,6 +1,7 @@
 //! The agent loop's contracts for concurrent reads, live steering, step checkpoints, cut-off
 //! replies and sub-agents that always reach a terminal state.
 
+use crate::patience::eventually;
 use ouro_core::breaker::*;
 use ouro_core::exec::*;
 use ouro_core::hooks::Hooks;
@@ -2102,7 +2103,8 @@ impl Held {
 impl ModelExecutor for Held {
     fn complete(&self, _: &ModelRequest, cancel: &CancelToken) -> Result<ModelStream, ModelError> {
         self.entered.store(true, Ordering::SeqCst);
-        let end = Instant::now() + Duration::from_secs(10);
+        // Longer than the tests wait, so only a cancel or `release` ends it in time.
+        let end = Instant::now() + Duration::from_secs(300);
         let mut open = self.open.lock().unwrap();
         while !*open && !cancel.is_cancelled() && Instant::now() < end {
             open = self
@@ -2125,17 +2127,6 @@ impl ModelExecutor for Exploding {
     fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         panic!("the model blew up");
     }
-}
-
-fn eventually(mut done: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < end {
-        if done() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    false
 }
 
 #[test]
