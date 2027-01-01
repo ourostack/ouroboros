@@ -5,14 +5,14 @@
 use crate::conn;
 use crate::error::ServerError;
 use crate::hub::Hub;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use ouro_sense_sdk::accept::AcceptLoop;
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread::JoinHandle;
-use std::time::Duration;
 
 const MAX_CONNECTIONS: usize = 64;
+const TOO_MANY: &str = r#"{"ok":false,"problem":"too many connections are open"}"#;
 
 /// PEM paths for `wss://`. Accepted so callers can express intent; not yet implemented.
 #[derive(Debug, Clone)]
@@ -39,71 +39,37 @@ pub fn check_bind(cfg: &ServerConfig) -> Result<(), ServerError> {
 }
 
 pub struct Server {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    accept: AcceptLoop,
 }
 
 impl Server {
     pub fn start(cfg: &ServerConfig, hub: Arc<Hub>) -> Result<Server, ServerError> {
         check_bind(cfg)?;
         let listener = TcpListener::bind(cfg.listen)?;
-        let addr = listener.local_addr()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let active = Arc::new(AtomicUsize::new(0));
-        let thread = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(stream) = stream else { continue };
-                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    drop(stream);
-                    continue;
-                }
-                let hub = Arc::clone(&hub);
-                let active = Arc::clone(&active);
-                std::thread::spawn(move || {
-                    struct ActiveGuard(Arc<AtomicUsize>);
-                    impl Drop for ActiveGuard {
-                        fn drop(&mut self) {
-                            self.0.fetch_sub(1, Ordering::SeqCst);
-                        }
-                    }
-                    let _guard = ActiveGuard(active);
-                    conn::serve(stream, &hub);
-                });
-            }
-        });
-        Ok(Server {
-            addr,
-            stop,
-            thread: Some(thread),
-        })
+        let accept = AcceptLoop::start(
+            listener,
+            Arc::default(),
+            MAX_CONNECTIONS,
+            |stream| {
+                let _ = write!(
+                    &*stream,
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{TOO_MANY}",
+                    TOO_MANY.len()
+                );
+            },
+            move |stream| conn::serve(stream, &hub),
+        )?;
+        Ok(Server { accept })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
-        self.addr
+        self.accept.local_addr()
     }
 
     /// Stops accepting; open connections are closed by the hub's shutdown.
-    pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // Wakes the blocking accept.
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if self.thread.is_some() {
-            self.stop();
-        }
+    pub fn stop(&self) {
+        self.accept.stop();
     }
 }
 

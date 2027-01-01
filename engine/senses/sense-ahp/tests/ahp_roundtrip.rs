@@ -6,6 +6,7 @@ use ouro_sense_sdk::{ContentBlock, Decision, Frame, InboundParams, Limits, NullS
 use sense_ahp::{AhpSense, AhpSenseConfig, PeerToolError};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -742,4 +743,64 @@ fn rejected_origin_does_not_wedge_accept_loop_or_immediate_shutdown() {
         sense.shutdown();
         drop(host);
     }
+}
+
+#[test]
+fn a_refused_caller_that_sends_more_reads_why_and_then_the_end() {
+    let (_host, connector) = MockHost::new("tok", Limits::default(), true);
+    let cfg = AhpSenseConfig::new("tok", "127.0.0.1:0".parse().unwrap());
+    let sense = AhpSense::start(cfg, Arc::new(connector), Arc::new(NullSink)).unwrap();
+    let more = "x".repeat(8 * 1024 * 1024);
+    let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let loopback = "loopback Host and Origin required";
+    for (head, status, why) in [
+        (
+            format!("GET / HTTP/1.1\r\nHost: evil.example\r\n{upgrade}\r\n"),
+            "403",
+            loopback,
+        ),
+        (
+            "GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n".into(),
+            "403",
+            loopback,
+        ),
+        (
+            format!("GET /health HTTP/1.1\r\nX-Long: {}", "x".repeat(8 * 1024)),
+            "431",
+            "the request head is over 8 KiB",
+        ),
+    ] {
+        let mut caller = connect_stream(sense.local_addr());
+        caller.write_all(head.as_bytes()).unwrap();
+        // The refusal has been sent before the caller sends the rest.
+        assert_eq!(caller.peek(&mut [0]).unwrap(), 1, "{status}");
+        caller.write_all(more.as_bytes()).unwrap();
+        let mut reply = String::new();
+        caller.read_to_string(&mut reply).unwrap();
+        let start = format!("HTTP/1.1 {status} ");
+        assert!(reply.starts_with(&start) && reply.contains(why), "{reply}");
+    }
+    sense.shutdown();
+}
+
+#[test]
+fn a_caller_past_the_connection_limit_reads_why_and_then_the_end() {
+    let (_host, connector) = MockHost::new("tok", Limits::default(), true);
+    let cfg = AhpSenseConfig::new("tok", "127.0.0.1:0".parse().unwrap());
+    let sense = AhpSense::start(cfg, Arc::new(connector), Arc::new(NullSink)).unwrap();
+    let addr = sense.local_addr();
+    let served: Vec<_> = (0..64).map(|_| connect_stream(addr)).collect();
+    let mut caller = connect_stream(addr);
+    let request = format!("GET / HTTP/1.1\r\nX-Long: {}", "x".repeat(8 * 1024 * 1024));
+    caller.write_all(request.as_bytes()).unwrap();
+    let mut reply = String::new();
+    caller.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+    assert!(
+        reply.ends_with(r#""problem":"too many connections are open"}"#),
+        "{reply}"
+    );
+    drop(served);
+    sense.shutdown();
 }

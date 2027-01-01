@@ -11,13 +11,13 @@
 
 #![deny(clippy::disallowed_methods)]
 
+use ouro_sense_sdk::accept::{AcceptLoop, finish_refusal};
+use ouro_sense_sdk::polled::PolledStream;
 use ouro_sense_sdk::{HealthPublisher, SenseClient};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Failed sends, or failed mailbox reads, in a row before `GET /health` answers `503`: one
@@ -26,6 +26,7 @@ pub const UNHEALTHY_CONSECUTIVE_FAILURES: u32 = 2;
 
 const HEALTH_PATH: &str = "/health";
 const LOCAL_ONLY: &str = r#"{"ok":false,"problem":"GET /health answers loopback callers only"}"#;
+const TOO_MANY: &str = r#"{"ok":false,"problem":"too many callers at once; ask again"}"#;
 const NOT_FOUND: &str = r#"{"ok":false,"problem":"sense-mail serves GET /health only"}"#;
 /// Headers a reverse proxy or tunnel adds: a request carrying one came from elsewhere, even
 /// when the proxy itself connects over loopback.
@@ -42,9 +43,7 @@ const PROXY_HEADERS: [&str; 7] = [
 const MAX_HEAD_BYTES: u64 = 8 * 1024;
 /// How long one caller may take to send its request or read the answer.
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
-const ACCEPT_POLL: Duration = Duration::from_millis(50);
-/// Callers answered at once; one more is closed unanswered, so a stuck caller cannot pile up
-/// threads.
+/// Callers answered at once; one more gets `503`, so a stuck caller cannot pile up threads.
 const MAX_CONNECTIONS: usize = 16;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -188,9 +187,7 @@ pub type ReportSource = Box<dyn Fn() -> MailHealthReport + Send + Sync>;
 
 /// The loopback listener serving `GET /health`.
 pub struct HealthServer {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    accept: AcceptLoop,
 }
 
 impl HealthServer {
@@ -200,52 +197,28 @@ impl HealthServer {
     pub fn start(listen: &str, report: ReportSource) -> io::Result<Self> {
         let addrs = loopback_addrs(listen)?;
         let listener = TcpListener::bind(&addrs[..])?;
-        listener.set_nonblocking(true)?;
-        let addr = listener.local_addr()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let report = Arc::new(report);
-        let active = Arc::new(AtomicUsize::new(0));
-        let thread = std::thread::spawn(move || {
-            while !flag.load(Ordering::SeqCst) {
-                let Ok((stream, peer)) = listener.accept() else {
-                    std::thread::sleep(ACCEPT_POLL);
-                    continue;
-                };
-                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    continue;
-                }
-                let report = Arc::clone(&report);
-                let active = Arc::clone(&active);
-                std::thread::spawn(move || {
+        let accept = AcceptLoop::start(
+            listener,
+            Arc::default(),
+            MAX_CONNECTIONS,
+            |stream| {
+                let _ = write_response(&mut &*stream, 503, TOO_MANY);
+            },
+            move |stream| {
+                if let Ok(peer) = stream.peer_addr() {
                     serve(stream, peer, &report);
-                    active.fetch_sub(1, Ordering::SeqCst);
-                });
-            }
-        });
-        Ok(Self {
-            addr,
-            stop,
-            thread: Some(thread),
-        })
+                }
+            },
+        )?;
+        Ok(Self { accept })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
-        self.addr
+        self.accept.local_addr()
     }
 
-    pub fn stop(mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-impl Drop for HealthServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+    pub fn stop(self) {
+        self.accept.stop();
     }
 }
 
@@ -278,20 +251,22 @@ pub fn loopback_addrs(listen: &str) -> io::Result<Vec<SocketAddr>> {
 }
 
 /// One request: read its head, answer, close.
-fn serve(stream: TcpStream, peer: SocketAddr, report: &ReportSource) {
-    // An accepted socket can inherit the listener's non-blocking mode.
-    if stream.set_nonblocking(false).is_err()
-        || stream.set_read_timeout(Some(IO_TIMEOUT)).is_err()
+fn serve(stream: Arc<TcpStream>, peer: SocketAddr, report: &ReportSource) {
+    if stream.set_read_timeout(Some(IO_TIMEOUT)).is_err()
         || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
     {
         return;
     }
-    let (status, body) = match read_head(&stream) {
+    let (status, body) = match read_head(PolledStream::new(Arc::clone(&stream))) {
         Some(head) => answer(&head, peer, report),
         None => (400, r#"{"ok":false,"problem":"bad request"}"#.to_string()),
     };
-    let mut stream = stream;
-    let _ = write_response(&mut stream, status, &body);
+    let _ = write_response(&mut &*stream, status, &body);
+    // A refusal can come before the whole request was read. A report answers a `GET`, which has no
+    // body to leave unread.
+    if (400..500).contains(&status) {
+        finish_refusal(&stream);
+    }
 }
 
 /// A request's method, path (query and fragment dropped) and headers (names lowercased).
@@ -310,7 +285,7 @@ impl Head {
     }
 }
 
-fn read_head(stream: &TcpStream) -> Option<Head> {
+fn read_head(stream: PolledStream) -> Option<Head> {
     let mut reader = BufReader::new(stream.take(MAX_HEAD_BYTES));
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
@@ -368,7 +343,7 @@ fn answer(head: &Head, peer: SocketAddr, report: &ReportSource) -> (u16, String)
     (if report.ok { 200 } else { 503 }, body)
 }
 
-fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
+fn write_response(stream: &mut impl Write, status: u16, body: &str) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",

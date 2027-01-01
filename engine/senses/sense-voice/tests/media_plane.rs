@@ -2284,6 +2284,69 @@ fn malformed_requests_get_a_plain_http_error() {
     sense.stop();
 }
 
+/// Sends all of `request`, then reads to the end of the reply. A connection that is reset instead
+/// of ended is an error.
+fn send_then_read(addr: SocketAddr, request: &[u8]) -> std::io::Result<String> {
+    let mut caller = TcpStream::connect(addr)?;
+    caller.set_read_timeout(Some(Duration::from_secs(30)))?;
+    caller.write_all(request)?;
+    let mut reply = String::new();
+    std::io::Read::read_to_string(&mut caller, &mut reply)?;
+    Ok(reply)
+}
+
+#[test]
+fn a_caller_refused_while_still_sending_reads_the_refusal_and_then_the_end() {
+    let (_host, sense, _audio) = start_sense(
+        Arc::new(UnconfiguredCallControl::default()),
+        Arc::new(MemorySink::default()),
+    );
+    let listen = sense.local_addr().unwrap();
+    let sent = "x".repeat(8 * 1024 * 1024);
+    for (head, status, why) in [
+        (
+            format!("Content-Length: {}\r\n\r\n", sent.len()),
+            "413 Payload Too Large",
+            "payload too large",
+        ),
+        (
+            "Content-Length: nope\r\n\r\n".into(),
+            "400 Bad Request",
+            "bad content-length",
+        ),
+        (
+            "X-Long: ".into(),
+            "431 Request Header Fields Too Large",
+            "request head too large",
+        ),
+        (
+            "Transfer-Encoding: chunked\r\n\r\n".into(),
+            "401 Unauthorized",
+            "unauthorized",
+        ),
+        (
+            "Upgrade: websocket\r\nSec-WebSocket-Key: k\r\n\r\n".into(),
+            "404 Not Found",
+            "not found",
+        ),
+    ] {
+        let method = if status.starts_with("404") {
+            "GET"
+        } else {
+            "POST"
+        };
+        let request = format!("{method} /incoming HTTP/1.1\r\n{head}{sent}");
+        let reply =
+            send_then_read(listen, request.as_bytes()).unwrap_or_else(|e| panic!("{status}: {e}"));
+        assert!(
+            reply.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+            "{reply}"
+        );
+        assert!(reply.ends_with(&format!("\r\n\r\n{why}")), "{reply}");
+    }
+    sense.stop();
+}
+
 /// Asks the sense to place a call; its result comes later, once the call is answered or fails.
 fn place_call(host: &MockHost, request_id: &str, args: Value) {
     let req = ActionRequest {
