@@ -132,7 +132,7 @@ pub struct Problems {
 const SHOWN: usize = 4;
 
 impl Problems {
-    fn lines(&self, out: &mut Vec<String>) {
+    fn count(&self) -> Option<String> {
         let kinds: Vec<String> = [
             (self.unclaimed.len(), "nobody has accepted"),
             (self.filed.len(), "filed in a repository"),
@@ -144,26 +144,21 @@ impl Problems {
         .filter(|(n, _)| *n > 0)
         .map(|(n, kind)| format!("{n} {kind}"))
         .collect();
-        if !kinds.is_empty() {
-            let mut offers = self.unclaimed.iter().chain(&self.filed).chain(&self.mine);
-            let check = offers.next().map(|job| {
-                format!(
-                    " In a top-level session `report_friction {}` checks the first, {}, without \
-                     accepting it.",
-                    serde_json::json!({"check": job.id}),
-                    gist(job.label())
-                )
-            });
-            out.push(format!(
-                "- open problem reports: {}. Each has a file in desk/_friction/, with its offer id \
-                 if it has one.{}",
+        let mut offers = self.unclaimed.iter().chain(&self.filed).chain(&self.mine);
+        let first = offers.next().map(|job| {
+            let call = serde_json::json!({"check": job.id});
+            format!(
+                " (`report_friction {call}` reads the first, {})",
+                gist(job.label())
+            )
+        });
+        (!kinds.is_empty()).then(|| {
+            format!(
+                "problem reports in desk/_friction/: {}{}",
                 kinds.join(", "),
-                check.unwrap_or_default()
-            ));
-        }
-        if self.partial {
-            out.push("- Some problem reports in desk/_friction/ could not be read.".into());
-        }
+                first.unwrap_or_default()
+            )
+        })
     }
 }
 
@@ -233,9 +228,8 @@ impl NowBoard {
             out.extend(self.rests());
             self.show_unheard(&mut out);
             self.count_family_requests(&mut out);
-            self.problems.lines(&mut out);
-            self.count_idle(&mut out);
-            self.count_waiting(&mut out);
+            self.show_unknown(&mut out);
+            self.count_backlog(&mut out);
             out.extend(self.people.iter().map(|p| format!("- {}", clean(p))));
         } else {
             out.extend(self.said());
@@ -334,8 +328,8 @@ impl NowBoard {
         }
     }
 
-    /// The open cards with nothing live on them, and what couldn't be read to tell.
-    fn count_idle(&self, out: &mut Vec<String>) {
+    /// What couldn't be read to tell which cards have something live on them, and paused watches.
+    fn show_unknown(&self, out: &mut Vec<String>) {
         if self.cards_unknown {
             out.push("- some cards are unknown: I couldn't read the whole desk".into());
         }
@@ -352,49 +346,63 @@ impl NowBoard {
                 self.paused_watches.len()
             ));
         }
-        if self.idle == 0 {
-            return;
-        }
-        if self.remote_unknown {
+        if self.idle > 0 && self.remote_unknown {
             out.push(
                 "- watches on other machines are unknown: I couldn't confirm their latest notes"
                     .into(),
             );
         }
-        let unnamed = match self.unnamed.len() {
-            0 => String::new(),
-            1 => ", and 1 watch names no card and may cover some: `list_scheduled_tasks {}`".into(),
-            n => format!(
-                ", and {n} watches name no card and may cover some: `list_scheduled_tasks {{}}`"
-            ),
-        };
-        out.push(format!(
-            "- open cards with nothing I can see running on them or set to wake me: {} (a lane \
-             elsewhere shows only once a watch names its card{unnamed}). `desk_ready \
-             {{\"limit\":100}}` lists the ones that aren't blocked, waiting or paused; \
-             your desk folders have every card.",
-            self.idle
-        ));
     }
 
-    fn count_waiting(&self, out: &mut Vec<String>) {
-        let Some(oldest) = self.waiting.iter().max_by_key(|w| w.oldest_ms) else {
-            return;
-        };
-        let notes: usize = self.waiting.iter().map(|w| w.count).sum();
-        let mut call = serde_json::json!({"since": oldest.oldest});
-        // Without `session` it reads every chat together.
-        let chats = if self.waiting.len() == 1 {
-            call["session"] = oldest.chat.id.clone().into();
-            clean(&oldest.chat.to_string())
-        } else {
-            format!("{} chats", self.waiting.len())
-        };
-        out.push(format!(
-            "- notes from your other sessions, not read yet in {chats}: {notes}, the oldest {} old. \
-             A chat's next turn reads its own; `peek_session {call}` shows them.",
-            ago(oldest.oldest_ms)
-        ));
+    /// What waits whatever this turn is about: how much there is, and the call that reads it.
+    fn count_backlog(&self, out: &mut Vec<String>) {
+        if self.problems.partial {
+            out.push("- Some problem reports in desk/_friction/ could not be read.".into());
+        }
+        let idle = (self.idle > 0 && !self.work_unknown).then(|| {
+            let unnamed = match self.unnamed.len() {
+                0 => String::new(),
+                n => format!(
+                    "; {} no card and may cover some: `list_scheduled_tasks {{}}`",
+                    match n {
+                        1 => "1 watch names".to_string(),
+                        n => format!("{n} watches name"),
+                    }
+                ),
+            };
+            format!(
+                "cards with nothing I can see running on them or set to wake me: {} (`desk_ready \
+                 {{\"limit\":100}}` lists those not blocked, waiting or paused{unnamed})",
+                self.idle
+            )
+        });
+        let notes = self
+            .waiting
+            .iter()
+            .max_by_key(|w| w.oldest_ms)
+            .map(|oldest| {
+                let mut call = serde_json::json!({"since": oldest.oldest});
+                // Without `session` it reads every chat together.
+                let chats = if self.waiting.len() == 1 {
+                    call["session"] = oldest.chat.id.clone().into();
+                    "1 other chat".into()
+                } else {
+                    format!("{} other chats", self.waiting.len())
+                };
+                format!(
+                    "notes waiting for a chat's next turn: {} in {chats}, the oldest {} old \
+                 (`peek_session {call}`)",
+                    self.waiting.iter().map(|w| w.count).sum::<usize>(),
+                    ago(oldest.oldest_ms)
+                )
+            });
+        let kinds: Vec<String> = [self.problems.count(), idle, notes]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !kinds.is_empty() {
+            out.push(format!("- backlog: {}.", kinds.join("; ")));
+        }
     }
 
     /// The requests nobody is on come first, then those a person or another machine has, then those
@@ -646,10 +654,10 @@ mod tests {
         };
         let text = board.render().unwrap();
         assert!(
-            text.contains("- open problem reports: 7 nobody has accepted."),
+            text.contains("- backlog: problem reports in desk/_friction/: 7 nobody has accepted ("),
             "{text}"
         );
-        assert!(text.contains(r#"`report_friction {"check":"job-0"}` checks the first, Printer"#));
+        assert!(text.contains(r#"`report_friction {"check":"job-0"}` reads the first, Printer)"#));
         assert!(!text.contains("job-1"));
         assert!(text.contains("could not be read"));
         assert_eq!(board.render_news(), None);
@@ -721,16 +729,14 @@ mod tests {
                 "rested since you last looked: 100",
                 r#"`peek_session {"since":"tool:rest:lane-0:1"}`"#,
             ],
-            &["60 nobody has accepted, 9 without a worker offer"],
             &["paused watches: 100", "`list_scheduled_tasks {}`"],
             &[
+                "60 nobody has accepted, 9 without a worker offer",
                 "set to wake me: 200",
                 "5 watches name no card",
-                r#"`desk_ready {"limit":100}` lists the ones that aren't blocked, waiting or paused"#,
+                r#"`desk_ready {"limit":100}` lists those not blocked, waiting or paused"#,
                 "`list_scheduled_tasks {}`",
-            ],
-            &[
-                "30 chats: 60, the oldest 29h",
+                "60 in 30 other chats, the oldest 29h",
                 r#"`peek_session {"since":"note:29"}`"#,
             ],
         ]) {
@@ -738,7 +744,7 @@ mod tests {
                 assert!(line.contains(part), "{part}: {line}");
             }
         }
-        assert_eq!(text.lines().count(), 11, "{text}");
+        assert_eq!(text.lines().count(), 9, "{text}");
         let length = text.chars().count();
         assert!(length < OPENING_CHARS, "{length} characters");
     }

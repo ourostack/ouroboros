@@ -11497,8 +11497,7 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         let id = made["watch_id"].as_str();
         id.unwrap_or_else(|| panic!("{made}")).to_string()
     };
-    let idle =
-        |n: usize| format!("nothing I can see running on them or set to wake me: {n} (a lane");
+    let idle = |n: usize| format!("nothing I can see running on them or set to wake me: {n} (");
     let board = || {
         w.pass(MINUTE, &up);
         let mut req = TurnRequest::new("cli:board", "what is open?");
@@ -11519,7 +11518,7 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         "max_wakes": 100, "prompt": "A lane needs a move."});
     let ids = [watch(named), watch(lanes)];
     let seen = board();
-    let unsure = "me: 1 (a lane elsewhere shows only once a watch names its card, and 1 watch names no card and may cover some: `list_scheduled_tasks {}`)";
+    let unsure = "me: 1 (`desk_ready {\"limit\":100}` lists those not blocked, waiting or paused; 1 watch names no card and may cover some: `list_scheduled_tasks {}`)";
     assert!(seen.contains(unsure), "{seen}");
 
     // Once they are over, nothing is.

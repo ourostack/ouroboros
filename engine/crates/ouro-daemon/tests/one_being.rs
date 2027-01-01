@@ -928,7 +928,7 @@ fn the_full_board_finds_idle_cards_and_skips_paused_and_live_work() {
         turn.join().unwrap().unwrap();
         // Only the boat's.
         assert!(
-            seen.contains("nothing I can see running on them or set to wake me: 1 (a lane"),
+            seen.contains("nothing I can see running on them or set to wake me: 1 ("),
             "{seen}"
         );
     });
@@ -1885,20 +1885,23 @@ fn the_board_shows_notes_a_persons_chat_has_not_read() {
     let seen = board("mcp:worker", Trust::Family);
     let lines: Vec<&str> = seen
         .lines()
-        .filter(|l| l.contains("not read yet"))
+        .filter(|l| l.contains("notes waiting for a chat's next turn"))
         .collect();
     let call = json!({"since": first, "session": chat});
     assert_eq!(lines.len(), 1, "{seen}");
-    assert!(lines[0].contains(": 2, the oldest 4h"), "{seen}");
+    assert!(
+        lines[0].contains(": 2 in 1 other chat, the oldest 4h"),
+        "{seen}"
+    );
     assert!(
         lines[0].contains(&format!("`peek_session {call}`")),
         "{seen}"
     );
     // Its words can be private, so whoever is below Family doesn't see that it waits.
-    assert!(!board("mcp:guest", Trust::Friend).contains("not read yet"));
+    assert!(!board("mcp:guest", Trust::Friend).contains("notes waiting for a chat's next turn"));
     // Its own turn reads them, and then none waits.
-    assert!(!board(&chat, Trust::Family).contains("not read yet"));
-    assert!(!board("mcp:worker", Trust::Family).contains("not read yet"));
+    assert!(!board(&chat, Trust::Family).contains("notes waiting for a chat's next turn"));
+    assert!(!board("mcp:worker", Trust::Family).contains("notes waiting for a chat's next turn"));
 }
 
 #[test]
@@ -1936,7 +1939,8 @@ fn a_refused_chat_leaves_no_retired_note_waiting_on_the_board() {
     d.run_turn(&req, &board).unwrap();
     let context = turn_context(&board.0.lock().unwrap()[0]);
     assert!(
-        !context.contains("not read yet") && !context.contains("PRIVATE_NOTE"),
+        !context.contains("notes waiting for a chat's next turn")
+            && !context.contains("PRIVATE_NOTE"),
         "{context}"
     );
 }
@@ -3899,7 +3903,13 @@ fn a_busy_chats_context_stays_small() {
     let (d, long) = (&d, &long);
     let seen = std::thread::scope(|s| {
         for (n, model) in models.iter().enumerate() {
-            s.spawn(move || d.run_turn(&TurnRequest::new(&format!("lane-{n}"), long), model));
+            // As the scheduler writes a handed-off job.
+            let job = format!(
+                "[Scheduled Task: Sand the hull of boat {n} before the paint goes on. (id: job-{n}-5f0c1e7a92)]\n\
+                 Triggered at (UTC): 2026-12-31T14:30:00Z\n\n{long}"
+            );
+            let session = format!("scheduled:job-{n}-5f0c1e7a92");
+            s.spawn(move || d.run_turn(&TurnRequest::new(&session, &job), model));
         }
         for (started, _) in &signals {
             started.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -3917,6 +3927,8 @@ fn a_busy_chats_context_stays_small() {
         ran.unwrap();
         turn_context(&model.0.into_inner().unwrap()[0])
     });
+    let tokens = ouro_daemon::nerves::opening::prose_tokens(seen.len());
+    println!("A busy chat's context: {tokens:.0} tokens");
     for part in [
         "in flight for longer: 2 more",
         "- sent ",
@@ -3931,8 +3943,7 @@ fn a_busy_chats_context_stays_small() {
     ] {
         assert!(seen.contains(part), "{part}: {seen}");
     }
-    let tokens = ouro_daemon::nerves::opening::prose_tokens(seen.len());
-    println!("A busy chat's context: {tokens:.0} tokens");
+    assert!(!seen.contains("[Scheduled Task"), "{seen}");
     assert!(
         tokens < CHAT_TOKENS,
         "{tokens:.0} tokens before a person's first word. Say it in fewer words, or say where it \

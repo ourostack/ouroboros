@@ -1103,6 +1103,23 @@ enum ReminderVerdict {
     Undelivered { why: String, diagnostic: String },
 }
 
+/// How a scheduled task's prompt starts, before its title.
+const TASK_TITLE: &str = "[Scheduled Task: ";
+/// What comes between its id and the time.
+const TASK_TIME: &str = ")]\nTriggered at (UTC): ";
+
+/// A scheduled task's prompt from its title on; any other prompt as it is.
+pub(crate) fn from_title(prompt: &str) -> std::borrow::Cow<'_, str> {
+    let title = prompt.strip_prefix(TASK_TITLE).and_then(|task| {
+        let (named, rest) = task.split_once(TASK_TIME)?;
+        Some((named.rsplit_once(" (id: ")?.0, rest))
+    });
+    match title {
+        Some((title, rest)) => format!("{title}\n{rest}").into(),
+        None => prompt.into(),
+    }
+}
+
 /// The prompt a scheduled task runs with. `recent` is the recent exchange in its target chat
 /// ([`crate::recent_exchange::recent_exchange`]), shown so the run sees what was already said
 /// there; the run decides what that means.
@@ -1156,8 +1173,7 @@ fn build_scheduled_task_prompt(
         )
     });
     format!(
-        "[Scheduled Task: {} (id: {})]\n\
-         Triggered at (UTC): {}\n\
+        "{TASK_TITLE}{} (id: {}{TASK_TIME}{}\n\
          {written}{monitor}{target_line}{recent_lines}\n\
          {}",
         task.title,
