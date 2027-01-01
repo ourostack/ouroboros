@@ -2010,9 +2010,13 @@ fn check_group_approval(family_only: bool, since: Since) {
             w.daemon.run_turn(&later, &SyntheticModel).unwrap();
         }
     }
-    let model = ScriptedModel::new(Box::new(|_, _| {
+    let model = ScriptedModel::new(Box::new(|req, _| {
+        let said = match crate::boot::is_still_asked(req) {
+            true => "RUN",
+            false => "Done.",
+        };
         Ok(vec![
-            ModelEvent::Block(ContentBlock::text("Done.")),
+            ModelEvent::Block(ContentBlock::text(said)),
             ModelEvent::Stop(StopReason::EndTurn),
         ])
     }));
@@ -2030,7 +2034,10 @@ fn check_group_approval(family_only: bool, since: Since) {
     daemon
         .decide_approval(&answer, None, turn.lane, &model)
         .unwrap();
-    let messages = &model.requests()[0].messages;
+    let requests = model.requests();
+    let asked = usize::from(since != Since::Nothing);
+    assert_eq!(requests.len(), 1 + asked);
+    let messages = &requests[asked].messages;
     let sent = serde_json::to_string(messages).unwrap();
     assert!(messages.iter().all(|m| m.group_all_family.is_none()));
     assert!(sent.contains("It is in."), "{sent}");

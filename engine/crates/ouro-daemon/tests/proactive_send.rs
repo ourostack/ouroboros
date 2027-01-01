@@ -2884,6 +2884,11 @@ struct Booker(Arc<AtomicUsize>);
 impl ModelExecutor for Booker {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
+        if crate::boot::is_still_asked(request) {
+            let goes = ModelEvent::Block(Block::text("RUN"));
+            let events = [goes, ModelEvent::Stop(StopReason::EndTurn)];
+            return Ok(Box::new(events.into_iter().map(Ok)));
+        }
         let told = |m: &ouro_core::Message| m.text().contains("[Scheduled Task: A job you");
         if request.messages.iter().any(told) {
             let said = ModelEvent::Block(Block::text("Told them."));
@@ -3123,7 +3128,8 @@ fn a_job_refused_after_its_answer_is_told_of_where_it_was_answered() {
             .filter(|text| text.contains("Then a turn of it was refused"))
             .collect();
         assert_eq!(news.len(), 1, "{answer}: {news:?}");
-        for part in ["(request 101)", "its category `cyber`", did] {
+        let request = world.numbered("(request 101)");
+        for part in [&*request, "its category `cyber`", did] {
             assert!(
                 news[0].contains(part),
                 "{answer} {late}, {part}: {}",

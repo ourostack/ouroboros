@@ -11857,7 +11857,9 @@ fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> Strin
         ResumedDisposition::Denied => format!(
             "{}{}. It did not run, and you were cut off before you finished \
              replying: finish now.]",
-            CARRY_ON[1], a.summary
+            // Approved, it may still have been stopped by what was said since.
+            CARRY_ON[usize::from(!a.approved)],
+            a.summary
         ),
         ResumedDisposition::Cancelled => format!(
             "{}{}. It was cancelled before running, so it did not execute, and \

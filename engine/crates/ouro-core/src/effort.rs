@@ -40,9 +40,14 @@ fn same_step(message: &Message) -> bool {
     has_any(message, &prompts)
 }
 
+/// Whether `message` opens a turn again behind what was said after its call was asked about.
+pub(crate) fn answered_later(message: &Message) -> bool {
+    has_any(message, &[ANSWERED_LATER])
+}
+
 /// Whether `message`, which opens a turn, goes on with what that turn did before.
 fn picks_up(message: &Message) -> bool {
-    same_step(message) || has_any(message, &[ANSWERED_LATER])
+    same_step(message) || answered_later(message)
 }
 
 /// Whether `message` holds a tool's results.

@@ -769,7 +769,21 @@ impl ModelExecutor for Stopped {
     }
 }
 
-/// Keeps the messages of the last request.
+/// What an approved turn is asked when the conversation went on before the yes.
+pub(crate) fn is_still_asked(req: &ModelRequest) -> bool {
+    let last = req.messages.last().map(Message::text).unwrap_or_default();
+    last.contains("RUN: ") && last.contains("STOP: ")
+}
+
+fn says(text: &str, stop: StopReason) -> Result<ModelStream, ModelError> {
+    let events = vec![
+        Ok(ModelEvent::TextDelta(text.into())),
+        Ok(ModelEvent::Stop(stop)),
+    ];
+    Ok(Box::new(events.into_iter()))
+}
+
+/// Keeps the messages of the last request, and lets every approved call still go.
 struct Heard(Mutex<String>);
 
 impl ModelExecutor for Heard {
@@ -779,8 +793,183 @@ impl ModelExecutor for Heard {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         *self.0.lock().unwrap() = serde_json::to_string(&req.messages).unwrap();
+        if is_still_asked(req) {
+            return says("RUN", StopReason::EndTurn);
+        }
         SyntheticModel.complete(req, cancel)
     }
+}
+
+/// Answers whether an approved call still goes with `says`, and keeps every request.
+struct Asked {
+    says: &'static str,
+    stop: StopReason,
+    /// Somebody writes this in the chat while it is asked the first time.
+    meanwhile: Mutex<Option<(CancelToken, &'static str)>>,
+    questions: Mutex<Vec<String>>,
+    last: Mutex<String>,
+}
+
+impl Asked {
+    fn with(says: &'static str) -> Self {
+        Self {
+            says,
+            stop: StopReason::EndTurn,
+            meanwhile: Mutex::new(None),
+            questions: Mutex::default(),
+            last: Mutex::default(),
+        }
+    }
+}
+
+impl ModelExecutor for Asked {
+    fn complete(
+        &self,
+        req: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let sent = serde_json::to_string(&req.messages).unwrap();
+        if is_still_asked(req) {
+            self.questions.lock().unwrap().push(sent);
+            if let Some((chat, words)) = self.meanwhile.lock().unwrap().take() {
+                chat.steer(words);
+            }
+            return match self.says {
+                "" => Err(ModelError::Refused("policy".to_string().into())),
+                "outage" => Err(ModelError::Unavailable("the line is down".into())),
+                text => says(text, self.stop.clone()),
+            };
+        }
+        *self.last.lock().unwrap() = sent;
+        SyntheticModel.complete(req, cancel)
+    }
+}
+
+/// An agent asked to wire 5, and then told something else in the same chat.
+fn asked_to_wire(
+    dir: &Path,
+    since: Option<&str>,
+) -> (Daemon, TurnRequest, ApprovalAnswer, Arc<AtomicUsize>) {
+    let root = synthetic_bundle(dir, &agent(json!({})));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_tools(Box::new(Danger(ran.clone())));
+    let mut req = TurnRequest::new("s3", r#"/tool wire_money {"amount":5}"#);
+    req.trust = Trust::Family;
+    let approval = d.run_turn(&req, &SyntheticModel).unwrap().approval.unwrap();
+    if let Some(since) = since {
+        let mut since = TurnRequest::new("s3", since);
+        since.trust = Trust::Family;
+        d.run_turn(&since, &SyntheticModel).unwrap();
+    }
+    (d, req, answer_to(&approval, true), ran)
+}
+
+#[test]
+fn an_approved_call_runs_after_other_talk_only_when_the_turn_says_exactly_that_it_still_goes() {
+    for (says, runs) in [
+        ("RUN", true),
+        ("\nRUN\n", true),
+        ("STOP", false),
+        ("RUN.", false),
+        ("run", false),
+        ("RUN, they only changed the subject", false),
+        // The model refuses the question.
+        ("", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, req, yes, ran) = asked_to_wire(dir.path(), Some("only if it is under 4"));
+        let model = Asked::with(says);
+        let done = d.resume(&req, &yes, &model).unwrap();
+        assert_eq!(done.status, "completed", "{says:?}");
+        assert_eq!(ran.load(Ordering::SeqCst), usize::from(runs), "{says:?}");
+        let questions = model.questions.lock().unwrap();
+        let [question] = &questions[..] else {
+            panic!("asked {} times", questions.len());
+        };
+        for told in ["only if it is under 4", "wire_money", "amount"] {
+            assert!(question.contains(told), "{question}");
+        }
+        // The turn goes on with what became of it, and isn't shown the question again.
+        let last = model.last.lock().unwrap();
+        assert!(!last.contains("STOP: "), "{last}");
+        assert_eq!(last.contains("they approved it"), !runs, "{last}");
+        assert!(!last.contains("denied"), "{last}");
+        drop(last);
+        assert!(d.resume(&req, &yes, &model).is_err(), "single use");
+        assert_eq!(ran.load(Ordering::SeqCst), usize::from(runs));
+    }
+}
+
+#[test]
+fn a_cut_off_answer_never_lets_an_approved_call_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, yes, ran) = asked_to_wire(dir.path(), Some("only if it is under 4"));
+    let model = Asked {
+        stop: StopReason::MaxTokens,
+        ..Asked::with("RUN")
+    };
+    d.resume(&req, &yes, &model).unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_approved_call_runs_at_once_when_nothing_was_said_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, yes, ran) = asked_to_wire(dir.path(), None);
+    let model = Asked::with("STOP");
+    d.resume(&req, &yes, &model).unwrap();
+    assert!(model.questions.lock().unwrap().is_empty());
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_outage_while_it_is_asked_leaves_the_approval_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, yes, ran) = asked_to_wire(dir.path(), Some("nice weather"));
+    assert!(d.resume(&req, &yes, &Asked::with("outage")).is_err());
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    d.resume(&req, &yes, &Asked::with("RUN")).unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn what_is_said_while_it_is_asked_is_read_before_an_approved_call_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, yes, ran) = asked_to_wire(dir.path(), None);
+    let chat = CancelToken::new();
+    chat.steer("how was lunch?");
+    let model = Asked::with("RUN");
+    *model.meanwhile.lock().unwrap() = Some((chat.clone(), "only if it is under 4"));
+    d.resume_with_cancel(&req, &yes, &model, chat).unwrap();
+    let questions = model.questions.lock().unwrap();
+    let [first, second] = &questions[..] else {
+        panic!("asked {} times", questions.len());
+    };
+    assert!(
+        first.contains("lunch") && !first.contains("under 4"),
+        "{first}"
+    );
+    assert!(
+        second.contains("lunch") && second.contains("under 4"),
+        "{second}"
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    // The turn itself still hears both.
+    let last = model.last.lock().unwrap();
+    assert!(last.contains("lunch") && last.contains("under 4"), "{last}");
+}
+
+#[test]
+fn a_no_after_other_talk_is_never_asked_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, mut answer, ran) = asked_to_wire(dir.path(), Some("leave it"));
+    answer.approved = false;
+    let model = Asked::with("RUN");
+    d.resume(&req, &answer, &model).unwrap();
+    assert!(model.questions.lock().unwrap().is_empty());
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
 }
 
 #[test]

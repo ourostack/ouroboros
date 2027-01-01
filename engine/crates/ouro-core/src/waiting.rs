@@ -12,8 +12,8 @@
 //! have gone [`Waiting::word_within`] without one, the turn loop lets go of a request that has
 //! said nothing yet and asks for that word first ([`Waiting::ask`]).
 
-use crate::exec::ToolCall;
-use crate::message::AS_SAID;
+use crate::exec::{ModelResponse, StopReason, ToolCall};
+use crate::message::{AS_SAID, ContentBlock};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -256,6 +256,33 @@ fn span(ms: u64) -> String {
         format!("{} min", s / 60)
     }
 }
+
+/// What a turn is asked about `call` once it is approved, when the conversation went on between its
+/// request and the yes. [`runs`] reads the answer, which nobody else sees.
+pub(crate) fn still_runs(call: &ToolCall) -> String {
+    format!(
+        "[They have now approved this call, which hasn't run yet:\n---\n{} {}\n---\n\
+         Their yes is to exactly that, as it stood when you asked. Read everything said here since \
+         you asked, by them, by others and by you. Then answer with one of these words and nothing \
+         else. RUN: nothing said since changes whether this exact call should run, as when the \
+         talk was about something else or they only asked about it. STOP: it shouldn't run as it \
+         is, because somebody set a condition it doesn't meet or you can't tell that it meets, \
+         wants it otherwise or later, or what it rests on is no longer true. Nobody sees this \
+         answer.]",
+        call.name, call.input
+    )
+}
+
+/// Whether an answer to [`still_runs`] lets the call go: only a whole one that is the word and
+/// nothing else.
+pub(crate) fn runs(answer: &ModelResponse) -> bool {
+    let only_words =
+        (answer.blocks.iter()).all(|b| b.is_thinking() || matches!(b, ContentBlock::Text { .. }));
+    answer.stop == StopReason::EndTurn && only_words && answer.text().trim() == "RUN"
+}
+
+/// What the turn is told in the place of a result, when [`runs`] said no.
+pub(crate) const APPROVED_BUT_NOT_RUN: &str = "this did not run: they approved it, but what was said here after you asked means it shouldn't run as it was. If it is still wanted, ask again with what is true now. Otherwise say that it didn't run, and why";
 
 #[cfg(test)]
 mod tests {
