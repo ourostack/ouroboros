@@ -1,0 +1,1 @@
+Internal: the tests of one agent on two machines wait until each machine has done what it will do before they move their clock on, instead of for a fixed 2.2 seconds, so a busy build machine can't make them fail. Nothing changes for people who use Ouroboros.
