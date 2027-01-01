@@ -61,7 +61,8 @@
 //!   has no record of is an acquaintance once this sense vouches for them (`person.vouch`),
 //!   which it does for a one-on-one chat in an allowed tenant, and in a group chat or channel
 //!   for a sender Teams says is a member from an allowed tenant. Anyone else, and everyone when
-//!   no tenant is set, is a stranger, whose messages start no turn.
+//!   no tenant is set, is a stranger, whose messages start no turn. The host answers them with
+//!   one fixed line, once, when they write to the agent directly or address it in a group.
 //!
 //! # Limitations
 //!
