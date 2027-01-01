@@ -2359,11 +2359,18 @@ fn a_turn_waits_for_the_command_that_outlived_its_daemon() {
     until("the turn never waited", &|| {
         store.find_payload(sql, &[AFTER_CALL]).unwrap().unwrap()["stepped"] == 2
     });
-    assert!(model.1.lock().unwrap().is_empty(), "it waits first");
+    // The turn that tells of the one given up asks the same model, whenever it comes.
+    let asked = || {
+        let id = format!("turn:{AFTER_CALL}");
+        let asked = model.1.lock().unwrap();
+        asked.iter().flatten().any(|m| m.id.as_ref() == Some(&id))
+    };
+    assert!(!asked(), "it waits first");
     std::fs::write(root.join("go"), "").unwrap();
     until("the turn never ended", &|| {
         turn().status == TurnStatus::Completed
     });
+    assert!(asked(), "it went on");
     assert!(runs.wait().unwrap().success());
     let saved = store.session_history_blob("desk").unwrap().unwrap();
     assert!(saved.contains("made it"), "{saved}");
