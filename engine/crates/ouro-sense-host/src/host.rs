@@ -6943,22 +6943,7 @@ impl Host {
     fn sense_quote(&self, p: &InboundParams) -> Option<Quote> {
         let r = p.transport_meta.get("reply_to")?;
         let raw = r.get("text").and_then(Value::as_str)?;
-        let hidden = self
-            .inner
-            .store
-            .hide_chat_text(raw)
-            .map_err(|error| {
-                self.emit(
-                    "chat_secret_projection_error",
-                    Level::Error,
-                    &[
-                        ("transport", json!(p.transport)),
-                        ("error", json!(error.to_string())),
-                    ],
-                );
-            })
-            .ok()?;
-        let text = snippet(&hidden)?;
+        let text = self.quote_snippet(raw, &p.transport)?;
         let author = if r.get("from_me").and_then(Value::as_bool) == Some(true) {
             QuoteAuthor::Agent
         } else if let Some(id) = r.get("sender_external_id").and_then(id_text) {
@@ -6967,6 +6952,40 @@ impl Host {
             QuoteAuthor::Unknown
         };
         Some(Quote { author, text })
+    }
+
+    fn quote_snippet(&self, raw: &str, transport: &str) -> Option<String> {
+        let hidden = self
+            .inner
+            .store
+            .hide_chat_projection(raw, &self.inner.config.redactor)
+            .map_err(|error| {
+                self.emit(
+                    "chat_secret_projection_error",
+                    Level::Error,
+                    &[
+                        ("transport", json!(transport)),
+                        ("error", json!(error.to_string())),
+                    ],
+                );
+            })
+            .ok()?;
+        snippet(&hidden)
+    }
+
+    fn describe_sent(&self, out: &OutboundParams) -> Option<String> {
+        let parts =
+            std::iter::once(out.text.clone()).chain(out.attachments.iter().map(attachment_label));
+        self.quote_snippet(&parts.collect::<Vec<_>>().join(" "), &out.transport)
+    }
+
+    fn describe_heard(&self, p: &InboundParams) -> Option<String> {
+        let words = p.content_blocks.iter().filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.clone()),
+            _ => None,
+        });
+        let parts = words.chain(p.attachments.iter().map(attachment_label));
+        self.quote_snippet(&parts.collect::<Vec<_>>().join(" "), &p.transport)
     }
 
     /// The line above a message in the turn text: its own id, which `in_reply_to` takes to
@@ -7046,7 +7065,7 @@ impl Host {
         let own = self
             .recall_payload(&sent, &bind)
             .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
-            .and_then(|out| describe_sent(&out));
+            .and_then(|out| self.describe_sent(&out));
         if let Some(text) = own {
             return Some(Quote {
                 author: QuoteAuthor::Agent,
@@ -7061,7 +7080,7 @@ impl Host {
              ORDER BY seq DESC LIMIT 1";
         let payload = self.recall_payload(heard, &bind)?;
         let inbound: InboundParams = serde_json::from_value(payload.get("params")?.clone()).ok()?;
-        let text = describe_heard(&inbound)?;
+        let text = self.describe_heard(&inbound)?;
         Some(Quote {
             author: QuoteAuthor::Sender(inbound.sender_external_id),
             text,
@@ -7127,13 +7146,13 @@ impl Host {
         let quote = if let Some(heard) = message.get("params") {
             let heard: InboundParams = serde_json::from_value(heard.clone()).ok()?;
             Quote {
-                text: describe_heard(&heard)?,
+                text: self.describe_heard(&heard)?,
                 author: QuoteAuthor::Sender(heard.sender_external_id),
             }
         } else {
             let sent: OutboundParams = serde_json::from_value(message.clone()).ok()?;
             Quote {
-                text: describe_sent(&sent)?,
+                text: self.describe_sent(&sent)?,
                 author: QuoteAuthor::Agent,
             }
         };
@@ -10203,23 +10222,6 @@ fn id_text(v: &Value) -> Option<String> {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
-}
-
-/// What an agent's send said, attachments named.
-fn describe_sent(out: &OutboundParams) -> Option<String> {
-    let parts =
-        std::iter::once(out.text.clone()).chain(out.attachments.iter().map(attachment_label));
-    snippet(&parts.collect::<Vec<_>>().join(" "))
-}
-
-/// What an inbound message said, attachments named.
-fn describe_heard(p: &InboundParams) -> Option<String> {
-    let words = p.content_blocks.iter().filter_map(|b| match b {
-        ContentBlock::Text { text } => Some(text.clone()),
-        _ => None,
-    });
-    let parts = words.chain(p.attachments.iter().map(attachment_label));
-    snippet(&parts.collect::<Vec<_>>().join(" "))
 }
 
 fn attachment_label(a: &AttachmentRef) -> String {
