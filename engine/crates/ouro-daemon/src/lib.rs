@@ -4489,6 +4489,7 @@ impl Daemon {
         let failed = RefCell::new(BTreeSet::new());
         let untold = RefCell::new(Vec::new());
         let owner_boot = hands::tools::child_registry::owner()["boot"].clone();
+        let owed_jobs = heart::asks::owed(&arc)?;
         arc.recover_incomplete_where(0, |t| {
             let Some(why) = &t.last_error else {
                 return false;
@@ -4507,6 +4508,10 @@ impl Daemon {
                 || why.starts_with(imessage_health::STOOD_STILL);
             // Another machine tells of its own.
             let theirs = elsewhere(t.machine_id.as_deref());
+            // The scheduler goes on with that job after its question.
+            if !theirs && heart::asks::still_goes_on(&t.inbound_key, &owed_jobs) {
+                return false;
+            }
             if theirs || owner_stopped(&t.payload["owner"]) {
                 failed.borrow_mut().insert(t.inbound_key.clone());
                 if !known && !theirs {
@@ -4529,6 +4534,10 @@ impl Daemon {
         for turn in found.replay {
             let command = turn.payload["command"] == true;
             let theirs = elsewhere(turn.machine_id.as_deref());
+            // Run here as well, one that failed would be told of, and run again by the scheduler.
+            if !theirs && heart::asks::still_goes_on(&turn.inbound_key, &owed_jobs) {
+                continue;
+            }
             let scheduled = if turn.payload["owner"].is_null() {
                 None
             } else {

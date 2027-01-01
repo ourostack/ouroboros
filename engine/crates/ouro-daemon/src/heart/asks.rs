@@ -3,7 +3,7 @@
 
 use super::scheduler::scheduler_lane;
 use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnRequest};
-use ouro_arc::{ArcStore, ScheduledTask, SideEffectStatus};
+use ouro_arc::{ArcStore, ScheduledTask, SideEffectStatus, TurnStatus};
 use ouro_core::policy::{ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
@@ -24,6 +24,9 @@ const LONGEST_WAIT_MS: u64 = 3_600_000;
 /// (2026-12-29); it also keeps a turn that takes the daemon down from doing so for ever.
 const TRIES: u64 = 9;
 
+/// The turns those tries are spread over, as a turn is given up on after three failures.
+const ROUNDS: u64 = TRIES / 3;
+
 /// How long after its time ran out a question nobody was ever asked still brings its job back. A
 /// guess (2026-12-29): a night with the Mac off, but nothing left from before jobs could ask.
 const STILL_WANTED_MS: u64 = 24 * 3_600_000;
@@ -34,6 +37,26 @@ const JOB: &str = "scheduled:";
 /// there from before the decision is used until a turn of the job's has ended with it, so neither a
 /// failed model nor a daemon that stops leaves the job halfway.
 const OWED: &str = "asks_owed:";
+
+/// The checkpoints whose jobs this module still has to go on with.
+pub(crate) fn owed(arc: &ArcStore) -> ouro_arc::Result<Vec<String>> {
+    let owed = arc.counters_with_prefix(OWED)?;
+    Ok((owed.into_iter())
+        .filter_map(|(name, _)| Some(name.strip_prefix(OWED)?.to_string()))
+        .collect())
+}
+
+/// The key of the turn that goes on with a job for the `round`th time.
+fn round_key(checkpoint_id: &str, round: u64) -> String {
+    format!("{OWED}{checkpoint_id}:{round}")
+}
+
+/// Whether turn `key` belongs to a job that is among those `owed`.
+pub(crate) fn still_goes_on(key: &str, owed: &[String]) -> bool {
+    key.strip_prefix(OWED)
+        .and_then(|rest| rest.rsplit_once(':'))
+        .is_some_and(|(id, _)| owed.iter().any(|o| o == id))
+}
 
 /// Marks a job cancelled from outside its own session, by task id. Without it the question is still
 /// asked, and nothing runs without a yes.
@@ -167,10 +190,8 @@ impl Asks {
                 return Vec::new();
             }
         };
-        let owed: Vec<_> = match arc.counters_with_prefix(OWED) {
-            Ok(owed) => (owed.into_iter())
-                .filter_map(|(name, _)| Some(name.strip_prefix(OWED)?.to_string()))
-                .collect(),
+        let owed: Vec<_> = match owed(arc) {
+            Ok(owed) => owed,
             Err(e) => {
                 emit(daemon, "asks_unread", "", &e.to_string());
                 return Vec::new();
@@ -337,7 +358,7 @@ fn step(
             arc.retire_approval_if_generation_with_disposition(&cp.id, now.generation, how)
                 .map_err(|e| e.to_string())?;
         }
-        return settled(arc, &cp.id);
+        return dropped(arc, &cp.id);
     }
     if pending && answer.is_none() {
         let (title, sense, chat) = question_chat(arc, &host, cp).ok_or("its job is gone")?;
@@ -412,7 +433,7 @@ fn go_on(
         return settled(arc, checkpoint_id);
     };
     if cancelled(arc, &ask.session) || review_settled(arc, &ask.session)? {
-        return settled(arc, checkpoint_id);
+        return dropped(arc, checkpoint_id);
     }
     let what = format!("request {} ({})", ask.number, ask.summary);
     let message = match host.ask_answer(checkpoint_id)? {
@@ -444,8 +465,8 @@ fn go_on(
     req.trust = ask.asker_trust;
     req.transport = Some("scheduler".into());
     // A key runs one turn however often it is tried, and is given up on after three failures.
-    for round in 0..TRIES / 3 {
-        req.inbound_key = Some(format!("{OWED}{checkpoint_id}:{round}"));
+    for round in 0..ROUNDS {
+        req.inbound_key = Some(round_key(checkpoint_id, round));
         let ran = daemon
             .try_run_scheduled_turn_arc(&req, lanes.executor(req.lane))
             .map_err(|e| Again::Slower(daemon.redactor().redact(&e.to_string())))?
@@ -480,6 +501,22 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
             && !arc.get_side_effect(&key).is_ok_and(|sent| sent.is_some())
         {
             return Err(Again::Slower(why));
+        }
+    }
+    settled(arc, checkpoint_id)
+}
+
+/// The job behind `checkpoint_id` was cancelled, or needs no more turns. A turn of it that a restart
+/// or a failure left to be run again is over first: once nothing is owed, the next start would run
+/// it as any other.
+fn dropped(arc: &ArcStore, checkpoint_id: &str) -> Result<(), Again> {
+    for round in 0..ROUNDS {
+        let key = round_key(checkpoint_id, round);
+        let turn = arc.turn_attempt(&key).map_err(|e| e.to_string())?;
+        match turn.map(|t| t.status) {
+            Some(TurnStatus::Running) => return Err("its turn still runs".into()),
+            Some(TurnStatus::Pending) => arc.complete_turn(&key).map_err(|e| e.to_string())?,
+            _ => {}
         }
     }
     settled(arc, checkpoint_id)
