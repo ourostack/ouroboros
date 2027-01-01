@@ -1,0 +1,1 @@
+An observing copy now follows a watch through a second takeover even if it saved the other copy's running wake. After a takeover owner is declared lost, it also learns the actual returning owner's watch instead of keeping the loss-cancelled row. Local running work, explicit cancellation, pause controls and saved wake history remain protected.

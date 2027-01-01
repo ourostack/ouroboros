@@ -127,6 +127,7 @@ impl ArcStore {
     pub fn apply_machine_losses(
         &self,
         mut incoming: BTreeMap<String, u64>,
+        observed_at_ms: u64,
     ) -> Result<BTreeMap<String, MachineWork>> {
         self.transaction(|tx| {
             let mut known = losses(tx)?;
@@ -143,9 +144,10 @@ impl ArcStore {
                     // if necessary. Elsewhere only the stale record belongs to us.
                     if Some(machine) != here.as_ref() {
                         tx.conn().execute(
-                            "UPDATE arc_records SET body = json_set(body, '$.done', json('true')), \
+                            "UPDATE arc_records SET body = json_set(body, '$.done', json('true'), \
+                             '$.owner_lost_at_ms', ?3), \
                              generation = generation + 1 WHERE kind = ?1 AND id = ?2",
-                            params![KIND_JOB_MONITORS, watch.task.id],
+                            params![KIND_JOB_MONITORS, watch.task.id, observed_at_ms],
                         )?;
                         tx.conn().execute(
                             "UPDATE jobs SET status = 'dead', generation = generation + 1 \
