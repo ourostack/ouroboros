@@ -1300,11 +1300,14 @@ impl ServerBackend for Listener {
                 events.sort_by_key(time);
             }
             let mut owed = Vec::new();
-            for event in events {
+            for event in &events {
                 match event["from"].as_str() {
                     Some("agent") => owed.clear(),
                     _ => owed.push(event["messageId"].as_str().unwrap().to_string()),
                 }
+            }
+            if Path::new("quotes").exists() {
+                return ToolCallResult::text(quoted(&events).to_string());
             }
             let text = format!("owed by you: {owed:?}");
             return ToolCallResult::text(json!({ "text": text }).to_string());
@@ -1333,6 +1336,23 @@ impl ServerBackend for Listener {
         }
         ToolCallResult::text("{}")
     }
+}
+
+/// What friends says of a room where the agent wrote nothing, as the newest of its `events`
+/// comes: each message quoted, and how old it is.
+fn quoted(events: &[Value]) -> Value {
+    let at = |event: &Value| ouro_arc::parse_iso8601_utc_ms(event["at"].as_str().unwrap()).unwrap();
+    let now = events.iter().map(at).max().unwrap();
+    let owed = events
+        .iter()
+        .map(|event| json!({"quote": event["text"], "ageSeconds": (now - at(event)) / 1_000}));
+    let owed: Vec<Value> = owed.collect();
+    let said = owed.iter().map(|o| {
+        let (quote, age) = (o["quote"].as_str().unwrap(), &o["ageSeconds"]);
+        format!("Sam wrote to you {age}s ago (\"{quote}\")")
+    });
+    let text = format!("Now: owed by you: {}.", said.collect::<Vec<_>>().join("; "));
+    json!({"text": text, "now": {"owed": owed}})
 }
 
 #[test]
@@ -3211,6 +3231,42 @@ impl ModelExecutor for Ends {
             self.0.clone().ok_or_else(refused)?.into_iter().map(Ok),
         ))
     }
+}
+
+/// friends isn't told that a turn was refused, so it quoted the message as still owed to every
+/// later turn of the chat, and each was refused for it (ouroboros#5586).
+#[test]
+fn a_refused_message_is_not_quoted_by_friends_to_the_chats_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened(&root);
+    std::fs::write(root.join("quotes"), "").unwrap();
+    let model = Arc::new(Ends(None, Mutex::default()));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, _outbox, clock) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+    let asked = |words: &str| {
+        let asked = model.1.lock().unwrap();
+        let mut told = asked.iter().map(|m| serde_json::to_string(m).unwrap());
+        told.rfind(|told| told.contains(words))
+    };
+    say(&sense, "m1", "SECRET", NOON);
+    until("the first has no turn", &root, || asked("SECRET").is_some());
+    assert!(host.wait_idle(PATIENCE));
+    clock.advance(2 * MIN);
+    say(&sense, "m2", "what about lunch", NOON + 2 * MIN);
+    until("the second has no turn", &root, || {
+        asked("about lunch").is_some()
+    });
+    assert!(host.wait_idle(PATIENCE));
+    let told = asked("about lunch").unwrap();
+    assert!(!told.contains("SECRET"), "{told}");
+    assert!(
+        told.contains("Sam wrote to you 120s ago (words left out: the model refused a turn here)"),
+        "{told}"
+    );
+    assert!(told.contains("0s ago (\\\"what about lunch\\\")"), "{told}");
+    sense.shutdown();
+    host.shutdown();
 }
 
 /// One that was refused is told of without its words, which would be refused too. One that waits
