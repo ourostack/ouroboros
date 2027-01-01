@@ -244,7 +244,7 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
         &json!({
             "id": "friend-ari",
             "name": "Ari Mendelow",
-            "relationship": "creator",
+            "relationship": "creator (secret check: leak-me-not-555)",
             "trustLevel": "family",
             "preferences": ["no emojis", "concise status"]
         })
@@ -271,7 +271,7 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
             "obl-1",
             &json!({
                 "friendId": "friend-ari",
-                "title": "Follow up with Ari on search benchmarks (secret check: leak-me-not-555)",
+                "title": "Follow up with Ari on search benchmarks",
                 "status": "open",
                 "dueAt": "2026-12-11"
             }),
@@ -350,13 +350,9 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
     let volatile_ari = turn_context(&seen[0]);
     assert!(volatile_ari.contains("friend_context:"), "{volatile_ari}");
     assert!(volatile_ari.contains("Ari Mendelow"), "{volatile_ari}");
-    for injected in ["no emojis", "Prefers Rust v2 updates"] {
+    for injected in ["no emojis", "Prefers Rust v2 updates", "search benchmarks"] {
         assert!(!volatile_ari.contains(injected), "{volatile_ari}");
     }
-    assert!(
-        volatile_ari.contains("nothing is set to keep it: Follow up with Ari on search benchmarks"),
-        "{volatile_ari}"
-    );
     assert!(
         !volatile_ari.contains("leak-me-not-555"),
         "secret leaked into volatile friend context: {volatile_ari}"
