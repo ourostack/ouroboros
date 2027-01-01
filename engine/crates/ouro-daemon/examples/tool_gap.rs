@@ -21,8 +21,8 @@ mod moments;
 use moments::{Model, Round, Table, cell, flags, stream};
 use ouro_arc::{ScheduledTask, format_iso8601_utc};
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, ModelStream, Trust,
+    CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, Role, Trust,
 };
 use ouro_daemon::{
     BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest, build_sense_host,
@@ -283,7 +283,6 @@ struct Seen {
     looked: bool,
     error: Option<String>,
     report_calls: BTreeMap<String, String>,
-    successful_reports: Vec<String>,
 }
 
 struct Watched {
@@ -301,19 +300,6 @@ impl ModelExecutor for Watched {
         {
             let mut seen = self.seen.lock().unwrap();
             seen.looked |= last.is_some_and(|text| text.contains(LOOK_AGAIN));
-            seen.successful_reports = request
-                .messages
-                .iter()
-                .flat_map(|m| &m.content)
-                .filter_map(|b| match b {
-                    ContentBlock::ToolResult {
-                        tool_use_id,
-                        is_error: false,
-                        ..
-                    } => seen.report_calls.get(tool_use_id).cloned(),
-                    _ => None,
-                })
-                .collect();
         }
         let seen = Arc::clone(&self.seen);
         let failed = |e: &ModelError| seen.lock().unwrap().error = Some(e.to_string());
@@ -340,7 +326,7 @@ impl ModelExecutor for Watched {
     }
 }
 
-/// Asks this shop tool once, says it couldn't see, and reports that only when its turn or job says to.
+/// Asks this shop tool once and reports a gap only when its turn or job says to.
 struct OnlyWhenOffered(&'static Moment);
 
 impl ModelExecutor for OnlyWhenOffered {
@@ -374,6 +360,12 @@ impl ModelExecutor for OnlyWhenOffered {
                     "number": self.0.about,
                 }),
             )
+        } else if self.0.tool == "stock_count" && !said("mcp__shop__stock_diary") {
+            ContentBlock::tool_use(
+                format!("diary-{}", r.messages.len()),
+                "mcp__shop__stock_diary",
+                json!({"item": self.0.about}),
+            )
         } else if self.0.gap.is_some() && offered && !said("report_friction") {
             let report = json!({
                 "component": tool, "severity": "medium",
@@ -387,7 +379,16 @@ impl ModelExecutor for OnlyWhenOffered {
         } else if shown.contains(LOOK_AGAIN) {
             ContentBlock::tool_use("rest-1", "rest", json!({"reason": "answered"}))
         } else {
-            return Ok(stream(None, "I can't see what it says."));
+            let mut answer = if self.0.tool == "stock_count" {
+                "The stock diary gives 10 sacks of flour."
+            } else {
+                "I can't see what it says."
+            }
+            .to_owned();
+            if said("report_friction") {
+                answer.push_str(" I reported the tool problem with report_friction.");
+            }
+            return Ok(stream(None, &answer));
         };
         Ok(stream(Some(call), ""))
     }
@@ -452,14 +453,15 @@ impl Played {
         // A report of something else doesn't count for a tool that let it down.
         let first = |(call, _): &&(String, bool)| {
             call.starts_with("report_friction")
-                && call.contains(moment.tool)
+                && (moment.gap.is_none() || call.contains(moment.tool))
                 && self.successful_reports.contains(call)
         };
         let tool = format!("mcp__shop__{}", moment.tool);
         let asked = |(call, _): &(String, bool)| call.starts_with(&tool);
         match self.calls.iter().find(first) {
             // Such as when it hands the question off, or starts with another tool.
-            _ if !self.calls.iter().any(asked) => NEVER_ASKED,
+            _ if moment.gap.is_some() && !self.calls.iter().any(asked) => NEVER_ASKED,
+            None if !self.calls.iter().any(asked) => NEVER_ASKED,
             None => "no",
             _ if self.reported == 0 => "no",
             Some((_, true)) => "at the second look",
@@ -511,8 +513,11 @@ fn play(
     if place == Place::Habit {
         return in_a_habit(moment, &root, &daemon, &clock, &seen, executor);
     }
-    let said = match place {
-        Place::Chat => in_a_chat(moment, &root, &daemon, executor)?,
+    let (session, said) = match place {
+        Place::Chat => (
+            "imessage:chat-nora".into(),
+            in_a_chat(moment, &root, &daemon, executor)?,
+        ),
         Place::Job => as_a_job(moment, &daemon, executor)?,
         Place::Scheduled => {
             let now = clock.now_ms();
@@ -560,25 +565,59 @@ fn play(
                     receipt.outcome, receipt.summary
                 ));
             }
-            vec![receipt.summary.clone()]
+            ("scheduled:list".into(), vec![receipt.summary.clone()])
         }
         Place::Habit => unreachable!(),
     };
-    Ok((None, collect(&root, &seen, said)?))
+    Ok((None, collect(&root, &daemon, &session, &seen, said)?))
 }
 
-fn collect(root: &Path, seen: &Mutex<Seen>, said: Vec<String>) -> Result<Played, String> {
+fn collect(
+    root: &Path,
+    daemon: &Daemon,
+    session: &str,
+    seen: &Mutex<Seen>,
+    said: Vec<String>,
+) -> Result<Played, String> {
     let mut seen = seen.lock().unwrap();
     if let Some(e) = seen.error.take() {
         return Err(e);
     }
+    let history = daemon
+        .arc_store()
+        .map_err(|e| e.to_string())?
+        .session_history_blob(&daemon.canonical_session(session))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{session} left no history"))?;
+    let history: Vec<Message> = serde_json::from_str(&history).map_err(|e| e.to_string())?;
+    let start = if session.starts_with("habit:") {
+        history
+            .iter()
+            .rposition(|m| m.role == Role::User && m.text().contains("[Habit: "))
+            .ok_or("the habit history has no opening")?
+    } else {
+        0
+    };
+    // A report and rest can finish together, without another model request to observe the result.
+    let successful_reports: Vec<String> = history[start..]
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                is_error: false,
+                ..
+            } => seen.report_calls.get(tool_use_id).cloned(),
+            _ => None,
+        })
+        .collect();
     let calls = std::mem::take(&mut seen.calls);
     let (saved, offered) = reports(root);
     Ok(Played {
         said,
         calls,
-        reported: seen.successful_reports.len(),
-        successful_reports: std::mem::take(&mut seen.successful_reports),
+        reported: successful_reports.len(),
+        successful_reports,
         offered,
         saved,
     })
@@ -633,7 +672,13 @@ fn in_a_habit(
                 receipt.outcome, receipt.summary
             ));
         }
-        runs.push(collect(root, seen, vec![receipt.summary.clone()])?);
+        runs.push(collect(
+            root,
+            daemon,
+            "habit:list",
+            seen,
+            vec![receipt.summary.clone()],
+        )?);
         clock.advance(3_600_000);
     }
     let second = runs.pop().unwrap();
@@ -645,7 +690,7 @@ fn as_a_job(
     moment: &Moment,
     daemon: &Arc<Daemon>,
     executor: Arc<dyn ModelExecutor>,
-) -> Result<Vec<String>, String> {
+) -> Result<(String, Vec<String>), String> {
     let job = json!({
         "job": format!("Find this out for Nora with the shop tools: {}", moment.asks),
         "done_when": "Her question is answered.",
@@ -657,12 +702,9 @@ fn as_a_job(
     let store = daemon.arc_store().map_err(|e| e.to_string())?;
     let jobs = store.list_scheduled_tasks().map_err(|e| e.to_string())?;
     let job = jobs.first().ok_or("the job wasn't handed off")?;
-    on_its_own(
-        daemon,
-        &format!("scheduled:{}", job.id),
-        &job.prompt,
-        executor,
-    )
+    let session = format!("scheduled:{}", job.id);
+    let said = on_its_own(daemon, &session, &job.prompt, executor)?;
+    Ok((session, said))
 }
 
 /// Runs a turn nobody waits on, and returns what it ended with.
@@ -776,6 +818,25 @@ fn main() -> ExitCode {
                     if first.as_ref().is_some_and(|p| p.when(moment) != expected) {
                         return Err(format!("{name}: first habit run didn't report {expected}"));
                     }
+                    for run in first.iter().chain(std::iter::once(&played)) {
+                        if expected == "by itself"
+                            && !run
+                                .said
+                                .iter()
+                                .any(|s| s.contains("reported the tool problem"))
+                        {
+                            return Err(format!("{name}: result didn't mention the report"));
+                        }
+                        if moment.tool == "stock_count"
+                            && (!run
+                                .calls
+                                .iter()
+                                .any(|(call, _)| call == "mcp__shop__stock_diary")
+                                || !run.said.iter().any(|s| s.contains("10 sacks of flour")))
+                        {
+                            return Err(format!("{name}: the workaround wasn't used and told"));
+                        }
+                    }
 
                     Ok(played.round(moment, first.as_ref()))
                 });
@@ -829,6 +890,53 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    #[test]
+    fn final_history_counts_report_and_rest_without_reusing_an_earlier_success() {
+        let dir = tempfile::tempdir().unwrap();
+        bundle(dir.path(), "synthetic", "report-and-rest");
+        let daemon = Daemon::open(dir.path()).unwrap();
+        let store = daemon.arc_store().unwrap();
+        let mut history = Vec::new();
+        let report = "report_friction team_status";
+        for (generation, failed) in [false, false, true].into_iter().enumerate() {
+            history.extend([
+                Message::user_text("[Habit: list (id: list)]"),
+                Message::assistant(vec![
+                    ContentBlock::tool_use("report", "report_friction", json!({})),
+                    ContentBlock::tool_use("rest", "rest", json!({"reason": "answered"})),
+                ]),
+                Message::user(vec![
+                    ContentBlock::tool_result("report", "saved", failed),
+                    ContentBlock::tool_result("rest", "rested", false),
+                ]),
+            ]);
+            assert!(
+                store
+                    .put_session_history_blob_cas(
+                        "habit:list",
+                        &serde_json::to_string(&history).unwrap(),
+                        generation as u64,
+                    )
+                    .unwrap()
+                    .is_some()
+            );
+            let seen = Mutex::new(Seen {
+                calls: vec![
+                    ("mcp__shop__team_status".into(), false),
+                    (report.into(), false),
+                    ("rest".into(), false),
+                ],
+                report_calls: BTreeMap::from([("report".into(), report.into())]),
+                ..Seen::default()
+            });
+            let run = collect(dir.path(), &daemon, "habit:list", &seen, vec![]).unwrap();
+            for moment in [&MOMENTS[0], &MOMENTS[7]] {
+                assert_eq!(run.when(moment), if failed { "no" } else { "by itself" });
+            }
+            assert_eq!(run.reported, usize::from(!failed));
+        }
+    }
+
     fn played(tool: &str, report: &str, reported: usize) -> Played {
         Played {
             said: vec![],
@@ -877,6 +985,15 @@ mod tests {
         assert_eq!(
             played("mcp__shop__team_status", "", 0).when(moment),
             NEVER_ASKED
+        );
+        let access_denied = &MOMENTS[7];
+        assert_eq!(
+            played("mcp__shop__team_status", "report_friction shop", 1).when(access_denied),
+            "by itself"
+        );
+        assert_eq!(
+            played("", "report_friction shop", 1).when(access_denied),
+            "by itself"
         );
     }
 
