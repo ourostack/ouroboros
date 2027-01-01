@@ -36,9 +36,10 @@ const USAGE: &str = "usage: sense-voice (--sense-socket <path> | --stdio) --toke
               --transcription-model and --speech-model name its deployments. With
               https://<name>.services.ai.azure.com, Azure runs --realtime-model and
               --transcription-model itself, such as gpt-realtime-2.1 and mai-transcribe-2
-  --talks     on a call the agent makes, let the Realtime model hold the conversation from what the
-              agent told it, and ask the agent for the rest. Give it a model good enough for that,
-              such as gpt-realtime-2.1; without this, the agent writes every reply";
+  --talks     let the Realtime model hold the conversation, on a call the agent makes from what the
+              agent told it, and on a call to the agent after the greeting. It asks the agent for
+              the rest. Give it a model good enough for that, such as gpt-realtime-2.1; without
+              this, the agent writes every reply";
 
 /// Where the keychain holds each secret. `ouro-v2 senses --connect voice` saves them under the
 /// same names.
@@ -258,15 +259,20 @@ fn run() -> Result<(), String> {
         Arc::clone(&telemetry),
     )
     .map_err(|e| format!("cannot start: {e}"))?;
+    let Some(was) = outage else {
+        sense.run();
+        return Ok(());
+    };
     // What the host may ask of a sense is settled as it connects, so a new answer needs a new start.
     let mut over = false;
     while !over && !sense.shut_down(TRY_AGAIN) {
-        over = outage.is_some() && media_plane(&a, &twilio_auth_token, &telemetry).err() != outage;
+        let now = media_plane(&a, &twilio_auth_token, &telemetry).err();
+        over = now.as_ref() != Some(&was);
     }
     sense.stop();
-    match outage.filter(|_| over) {
-        Some(was) => Err(format!("starting again, as this has changed: {was}")),
-        None => Ok(()),
+    match over {
+        true => Err(format!("starting again, as this has changed: {was}")),
+        false => Ok(()),
     }
 }
 

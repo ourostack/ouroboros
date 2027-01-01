@@ -34,9 +34,9 @@ use crate::runner::{
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
-    ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, InboundEvent,
-    InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision, ReplayTurn,
-    SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
+    ApprovalStop, ArcStore, CallMade, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS,
+    InboundEvent, InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision,
+    ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
     SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
@@ -69,7 +69,7 @@ pub use copies::{Copies, Say};
 
 #[path = "asks.rs"]
 mod asks;
-pub use asks::{Ask, AskAnswer, ask_send_key};
+pub use asks::{Ask, AskAnswer, ask_send_key, asked_by};
 
 #[path = "decisions.rs"]
 mod decisions;
@@ -124,6 +124,12 @@ const CALL_RETRY_MS: [u64; 60] = [1_000; 60];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long [`Host::sent_already`] looks back for the same text to the same chat.
 pub const REPEAT_WINDOW_MS: u64 = 10 * 60 * 1000;
+/// The transport of a phone call.
+const PHONE: &str = "voice_pstn";
+/// How long someone the agent phoned may ring back without being a stranger. The agent that fixed
+/// ourostack/ouroboros#5622 chose a week on 31 December 2026, so a shop or an office that was shut
+/// over a holiday can still return a call. It is a guess: nobody has measured when people ring back.
+const RINGS_BACK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// What comes between a message to another agent and the tools its turn ran before it wrote. The
 /// agent's harness adds it, so the same words are a repeat whatever ran.
 pub const RAN_MARK: &str = "\n\n[harness: before this, its turn ran ";
@@ -283,9 +289,15 @@ fn unread_files(p: &InboundParams) -> Vec<Arc<OnceLock<FileRead>>> {
 }
 
 impl Job {
-    /// Whether another of the agent's sessions handed it over (see [`relay`]).
+    /// Whether another of the agent's sessions handed it to a turn to say as written (see
+    /// [`relay`]).
     fn is_handed(&self) -> bool {
-        relay::is_relay(&self.params.transport_meta)
+        Handed::of(&self.params).is_some()
+    }
+
+    /// Whether another of the agent's sessions put it in this chat ([`Host::put_in_chat`]).
+    fn is_news(&self) -> bool {
+        relay::is_relay(&self.params.transport_meta) && !self.is_handed()
     }
 
     /// Whether it only brings what is in a file sent before (see [`Host::later`]).
@@ -322,7 +334,7 @@ impl Job {
     /// What its sender said: its words and the lines about its files. `None` when it is no
     /// message of theirs, or says nothing.
     fn said(&self) -> Option<Said> {
-        if self.is_handed() || owed::is_owed_replay(&self.key) {
+        if relay::is_relay(&self.params.transport_meta) || owed::is_owed_replay(&self.key) {
             return None;
         }
         let words = self.params.content_blocks.iter().filter_map(|b| match b {
@@ -559,6 +571,9 @@ struct Turn {
     /// The sender the turn answers, by external id.
     sender: String,
     session_id: String,
+    /// The trust its sender has here, and what it runs at: less when it opened with news from a
+    /// session trusted less. `None` until its sender is looked up.
+    trust: Option<(Trust, Trust)>,
     attempt: Option<u32>,
     started_ms: u64,
     /// Open while the turn's model loop runs.
@@ -670,6 +685,7 @@ impl Turn {
             conversation_id: p.conversation_id.clone(),
             sender: p.sender_external_id.clone(),
             session_id: session_of(ck, p),
+            trust: None,
             attempt: None,
             started_ms: now_ms,
             mailbox: None,
@@ -726,9 +742,12 @@ impl Turn {
     }
 
     /// Whether `job` comes from the person this turn answers, through the same sense, in the
-    /// same session. A handed message the turn may not read is no one's: it holds nothing up.
+    /// same session. A handed message the turn may not read is no one's: it holds nothing up. News
+    /// joins only a turn that runs at the trust it would get in one of its own.
     fn same_voice(&self, job: &Job, ck: &str) -> bool {
-        (job.steer.is_some() || !job.is_handed())
+        let trust = |(bound, effective)| Handed::trust_of(&job.params).min(bound) == effective;
+        (!job.is_news() || self.trust.is_none_or(trust))
+            && (job.steer.is_some() || !job.is_handed())
             && job.sense_id == self.sense_id
             && job.params.sender_external_id == self.sender
             && session_of(ck, &job.params) == self.session_id
@@ -848,7 +867,10 @@ impl Conv {
         let (mut rest, mut more) = (VecDeque::new(), Vec::new());
         let mut over = false;
         for job in &self.queue {
-            let theirs = self.turn.same_voice(job, ck) && !job.is_handed();
+            // News is part of a burst only when a turn that is run again had read it.
+            let theirs = self.turn.same_voice(job, ck)
+                && !job.is_handed()
+                && (!job.is_news() || job.burst == first.burst);
             over |= theirs && job.burst != first.burst;
             if theirs && !over {
                 more.push(Job {
@@ -876,7 +898,13 @@ impl Conv {
     /// when it can join it. Returns how many joined.
     fn admit(&mut self, job: Job, ck: &str) -> usize {
         self.queue.push_back(job);
+        self.people_first();
         self.join(ck)
+    }
+
+    /// What a person wrote never waits behind what another of the agent's sessions brought.
+    fn people_first(&mut self) {
+        self.queue.make_contiguous().sort_by_key(Job::is_news);
     }
 
     /// Puts the person's waiting messages into the running turn as guidance, in order, up to
@@ -947,6 +975,7 @@ impl Conv {
                 None => unseen.dropped += 1,
             }
         }
+        self.people_first();
         unseen
     }
 
@@ -967,6 +996,7 @@ impl Conv {
                 self.queue.push_front(job);
             }
         }
+        self.people_first();
     }
 
     /// Puts the turn, which died, back at the front of the queue with all it took in behind it,
@@ -1376,6 +1406,26 @@ fn inbound_key(sense_id: &str, p: &InboundParams) -> String {
 
 fn conv_key(transport: &str, conversation_id: &str) -> String {
     format!("{transport}:{conversation_id}")
+}
+
+/// Whether a call's caller ID names nobody: empty, a word, or the digits Twilio sends for a caller
+/// who withholds theirs (ANONYMOUS, RESTRICTED, UNAVAILABLE, BLOCKED and UNKNOWN on a phone's keys,
+/// and 464 for "No Caller ID"). Many people share each of them. An internet phone address, with an
+/// `@`, names somebody unless it says anonymous.
+fn hides_number(from: &str) -> bool {
+    const STAND_INS: [&str; 6] = [
+        "266696687",
+        "7378742833",
+        "86282452253",
+        "2562533",
+        "8656696",
+        "464",
+    ];
+    if from.contains('@') {
+        return from.to_ascii_lowercase().contains("anonymous");
+    }
+    let digits = from.trim_start_matches('+');
+    digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || STAND_INS.contains(&digits)
 }
 
 /// The session an inbound message belongs to: its conversation, or the thread it was sent in on
@@ -1900,7 +1950,7 @@ impl Host {
             };
             getting_ready
                 && turn.transport != "a2a"
-                && !turn.opening.is_handed()
+                && !relay::is_relay(&turn.opening.params.transport_meta)
                 && !turn.opening.is_control()
                 && now.saturating_sub(turn.started_ms) < within_ms
         })
@@ -1974,6 +2024,138 @@ impl Host {
         lock(&self.inner.active_keys).contains(&key)
     }
 
+    /// Whose chat `session` is: who its running turn answers, or who last wrote in it, with the
+    /// sense they wrote through and [`relay::asked`]. For a session that is no chat, the last to
+    /// write in the chat `named` by its sense and conversation. `None` when nobody has, when they
+    /// are trusted less than `at` and so may not hear what is trusted at that, and for a call or an
+    /// editor, where a message can't wait.
+    pub fn asked_by(
+        &self,
+        session: &str,
+        named: Option<(&str, &str)>,
+        at: Trust,
+    ) -> Option<(String, InboundParams)> {
+        let running = || {
+            let convs = lock(&self.inner.convs);
+            let turn = &convs
+                .running
+                .values()
+                .find(|c| c.turn.session_id == session)?
+                .turn;
+            Some((turn.sense_id.clone(), turn.opening.params.clone()))
+        };
+        let wrote = || {
+            // A side turn speaks in the chat it runs beside.
+            let beside = session.strip_suffix(ouro_core::waiting::BESIDE);
+            let (transport, chat) = beside.unwrap_or(session).split_once(':')?;
+            let in_thread = || {
+                let (chat, thread) = chat.rsplit_once('#')?;
+                self.last_written(transport, chat, Some(thread))
+            };
+            self.last_written(transport, chat, None).or_else(in_thread)
+        };
+        let there = || {
+            let (sense, chat) = named?;
+            let person = self.last_in(sense, chat)?;
+            Some((sense.to_string(), person))
+        };
+        let (sense, params) = running().or_else(wrote).or_else(there)?;
+        self.may_hear(&sense, &params, at)
+            .then(|| (sense, relay::asked(&params)))
+    }
+
+    /// Whether what is trusted at `at` can wait in a chat of `sense` for `person` to be told.
+    fn may_hear(&self, sense: &str, person: &InboundParams, at: Trust) -> bool {
+        let Some(binding) = self.inner.config.binding(sense) else {
+            return false;
+        };
+        let vouched = || self.sense_vouches(sense, person).unwrap_or(false);
+        !["voice", "ahp", "cli", "mcp"].contains(&sense)
+            && identity::bind_inbound(binding, &self.inner.friends, person, vouched)
+                .is_ok_and(|bound| bound.effective >= at)
+    }
+
+    /// Whether `sense` is set up here, connected or not.
+    pub fn has_sense(&self, sense: &str) -> bool {
+        self.inner.config.binding(sense).is_some()
+    }
+
+    fn last_in(&self, sense: &str, chat: &str) -> Option<InboundParams> {
+        let transport = self.unprompted_transport(sense);
+        self.chat_person(&transport, &self.address_now(&transport, chat))
+    }
+
+    /// The last to write in a chat of `sense`, when the agent knows them, as [`relay::asked`] has
+    /// them.
+    pub fn person_in(&self, sense: &str, chat: &str) -> Option<InboundParams> {
+        let person = self.last_in(sense, chat)?;
+        (self.may_hear(sense, &person, Trust::Acquaintance)).then(|| relay::asked(&person))
+    }
+
+    /// Puts what another of the agent's sessions has for a chat into it, as a message to whoever
+    /// `asked` there and where they asked. It is journaled, joins the turn running there or gets
+    /// one of its own, waits for its sense and is owed like anything a person writes; only that
+    /// turn decides what to say. `from` is the session it comes from, trusted at `trust`. The same
+    /// `key` again brings nothing new.
+    pub fn put_in_chat(
+        &self,
+        sense_id: &str,
+        asked: &InboundParams,
+        from: &str,
+        trust: Trust,
+        key: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        if !self.has_sense(sense_id) {
+            return Err(format!("no sense `{sense_id}` is set up here"));
+        }
+        let mut params = relay::asked(asked);
+        params.idempotency_key = key.into();
+        params.conversation_id = self.address_now(&params.transport, &params.conversation_id);
+        params.sent_at = self.now();
+        params.transport_meta[relay::RELAY_META] = json!({"from": from, "trust": trust.as_str()});
+        params.content_blocks = vec![ContentBlock::Text {
+            text: relay::brought(from, text),
+        }];
+        let key = inbound_key(sense_id, &params);
+        let payload = json!({
+            "sense_id": sense_id,
+            "key": key,
+            "params": params,
+            "bound_approval": Option::<InboundApprovalBinding>::None,
+        });
+        let event = InboundEvent {
+            transport: &params.transport,
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        let recorded = self.inner.store.record_inbound(&event, self.now());
+        let fresh = matches!(
+            recorded.map_err(|e| e.to_string())?,
+            InboundOutcome::Fresh { .. }
+        );
+        if fresh && !self.held_by_pause(&key, sense_id) {
+            self.start(Job {
+                sense_id: sense_id.to_string(),
+                key,
+                steer: self.steer_guidance(sense_id, &params),
+                waited: None,
+                saved: false,
+                told: false,
+                files: unread_files(&params),
+                burst: None,
+                at: Instant::now(),
+                params,
+                bound_approval: IngressApprovalContext::NoneOpen,
+                ask: None,
+                came_from: None,
+                ask_again: false,
+                unknown: false,
+            });
+        }
+        Ok(())
+    }
+
     /// Hands a message to the turn running in a chat instead of sending it past that turn (see
     /// [`relay`]). The session it comes from is trusted at `trust`. With no turn there, or from
     /// the chat's own session, answers [`Relayed::NoRunningTurn`] having
@@ -2035,6 +2217,7 @@ impl Host {
             "peer",
             "admitted",
             "conversation_type",
+            "chat_type",
             "member_id",
         ] {
             if let Some(v) = person.transport_meta.get(field) {
@@ -2450,15 +2633,28 @@ impl Host {
     /// The last message someone wrote in a chat (not one the agent relayed into it): its
     /// sender is who the chat's turns answer.
     fn chat_person(&self, transport: &str, conversation_id: &str) -> Option<InboundParams> {
+        Some(self.last_written(transport, conversation_id, None)?.1)
+    }
+
+    /// The last message someone wrote in a chat, or in one `thread` of it, and its sense.
+    fn last_written(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        thread: Option<&str>,
+    ) -> Option<(String, InboundParams)> {
         let sql = format!(
             "SELECT payload FROM inbound_journal WHERE transport = ?1 \
              AND json_extract(payload, '$.params.conversation_id') = ?2 \
              AND json_extract(payload, '$.params.transport_meta.{meta}') IS NULL \
+             AND (?3 = '' OR json_extract(payload, '$.params.thread_id') = ?3) \
              ORDER BY seq DESC LIMIT 1",
             meta = relay::RELAY_META,
         );
-        let payload = self.recall_payload(&sql, &[transport, conversation_id])?;
-        serde_json::from_value(payload.get("params")?.clone()).ok()
+        let bind = [transport, conversation_id, thread.unwrap_or_default()];
+        let payload = self.recall_payload(&sql, &bind)?;
+        let params = serde_json::from_value(payload.get("params")?.clone()).ok()?;
+        Some((payload["sense_id"].as_str()?.to_string(), params))
     }
 
     /// Stops the host's own replay thread for good and closes every sense connection.
@@ -3160,7 +3356,8 @@ impl Host {
             .ok_or_else(|| RpcError::new(code::FORBIDDEN, "sense is not configured"))?;
         // The transport must be one the host bound to this plugin; nothing else is honoured.
         // A sense that checks its senders is asked once the turn starts, so here it may know them.
-        let may_vouch = || self.offers(sense_id, ActionName::PersonVouch);
+        let may_vouch =
+            || self.phoned_lately(&p).is_some() || self.offers(sense_id, ActionName::PersonVouch);
         let sender = identity::bind_inbound(binding, &self.inner.friends, &p, may_vouch)
             .map_err(|e| RpcError::new(code::FORBIDDEN, e.to_string()))?;
         let unknown = sender.friend_trust == Trust::Stranger || self.unproven(sense_id, &p);
@@ -3347,6 +3544,11 @@ impl Host {
                 (None, conv.admit(job, &ck), true)
             } else if let Some(conv) = waiting.get_mut(&ck) {
                 self.let_go([&mut job]);
+                if conv.turn.opening.is_news() && !job.is_news() && !conv.turn.carries_on {
+                    let turn = Turn::new(&job, &ck, now);
+                    let news = std::mem::replace(&mut conv.turn, turn).opening;
+                    job = news;
+                }
                 (None, conv.admit(job, &ck), true)
             } else {
                 if convs.full(self.inner.config.max_queued_turns) {
@@ -3806,9 +4008,14 @@ impl Host {
             let others = others.unwrap_or_default();
             unread = friends.look_up(&p.sender_external_id, &others, self.now());
         }
-        let Ok(sender) = identity::bind_inbound(binding, friends, p, vouched) else {
+        let Ok(mut sender) = identity::bind_inbound(binding, friends, p, vouched) else {
             return self.inner.store.complete_turn(&job.key).is_ok();
         };
+        let bound = sender.effective;
+        if job.is_news() {
+            sender.effective = bound.min(Handed::trust_of(p));
+        }
+        self.on_conv(ck, |conv| conv.turn.trust = Some((bound, sender.effective)));
         // A message another of the agent's sessions left for this chat is the agent's own words.
         if sender.friend_trust == Trust::Stranger && !job.is_handed() {
             let replay = owed::is_owed_replay(&job.key);
@@ -3842,6 +4049,10 @@ impl Host {
                     }
                 }
                 return false;
+            }
+            if job.is_news() {
+                self.alert("news_for_a_stranger", &job.key, "nobody known asked for it");
+                return self.inner.store.complete_turn(&job.key).is_ok();
             }
             return self.hold_stranger(job, ck, unchecked.map(|e| e.message));
         }
@@ -3933,9 +4144,12 @@ impl Host {
         self.inner.friends.read_from(contacts, patience);
     }
 
-    /// Asks a sense that can check its senders whether it knows this one. `Err` says why it
-    /// couldn't tell.
+    /// Whether someone with no friend record may talk to the agent all the same: it phoned them
+    /// lately, or a sense that can check its senders knows them. `Err` says why it couldn't tell.
     fn sense_vouches(&self, sense_id: &str, p: &InboundParams) -> Result<bool, RpcError> {
+        if self.phoned_lately(p).is_some() {
+            return Ok(true);
+        }
         // Read from one link: another may take its place at any moment.
         let link = lock(&self.inner.links).get(sense_id).cloned();
         let Some(link) = link.filter(|l| l.is_open()) else {
@@ -3960,6 +4174,71 @@ impl Host {
         }
     }
 
+    /// The call the agent made to the number `p` rings or speaks from, if it made one in the week
+    /// before they rang. Judged by when they rang, so nobody is cut off as the week runs out.
+    fn phoned_lately(&self, p: &InboundParams) -> Option<CallMade> {
+        if p.transport != PHONE {
+            return None;
+        }
+        let (from, ring) = (&p.sender_external_id, &p.conversation_id);
+        let store = &self.inner.store;
+        let call = store.call_before(from, ring, self.now(), RINGS_BACK_MS);
+        call.unwrap_or_else(|e| {
+            self.alert("calls_not_read", &p.conversation_id, &e.to_string());
+            None
+        })
+    }
+
+    /// What the turn that answers someone who rang is told of a call the agent lately made to them.
+    fn rang_back(&self, p: &InboundParams) -> Option<String> {
+        if p.transport_meta["direction"] != "inbound" {
+            return None;
+        }
+        let call = self.phoned_lately(p)?;
+        let why = match call.purpose.as_str() {
+            "" => String::new(),
+            purpose => format!(" You called to: {purpose}."),
+        };
+        let went = match (&call.session, call.outcome.as_deref()) {
+            (Some(id), _) => {
+                format!("They or their voicemail picked up; that call is session `{PHONE}:{id}`.")
+            }
+            (None, Some("answered" | "over")) => "They or their voicemail picked up.".into(),
+            (None, Some("hung-up")) => {
+                "They picked up but hung up before anything was said.".into()
+            }
+            (None, Some("no-answer" | "busy" | "failed" | "canceled")) => {
+                "They didn't pick up.".into()
+            }
+            _ => "Nothing says whether they picked up.".into(),
+        };
+        Some(format!(
+            "[You phoned this number {}.{why} {went} Caller ID can be faked, so say nothing \
+             private until you know who it is.]",
+            owed::ago(self.now(), call.at_ms)
+        ))
+    }
+
+    /// The note about a call no turn answers: `who` it is, their number, whether they rang and how
+    /// often, and what becomes of such a call.
+    fn call_held(&self, who: &str, p: &InboundParams) -> String {
+        const TOLD: &str = "They get no turn, so the call is meant to end there; this note \
+                            doesn't say what they heard";
+        let number = &p.sender_external_id;
+        // On a phone call, everything said on one the agent placed is marked `admitted`.
+        if p.transport_meta["admitted"] == true {
+            return format!("{who}, {number}, picked up a call you made. {TOLD}");
+        }
+        if hides_number(number) {
+            return format!("{who} whose number doesn't show rang. {TOLD}");
+        }
+        let often = match self.inner.store.rings_from(number) {
+            Ok(rings @ 2..) => format!(" ({rings} calls from this number so far)"),
+            _ => String::new(),
+        };
+        format!("{who}, {number}, rang{often}. {TOLD}")
+    }
+
     /// Settles a stranger's message without a turn: no model, media, control or approval sees
     /// it. It stays in the journal, and the agent's own turns are told who wrote and where, and
     /// why the check of who they are failed when it did (`unchecked`).
@@ -3971,11 +4250,23 @@ impl Host {
             .inner
             .friends
             .saved_as(&p.transport, &p.sender_external_id);
+        let call = self.offers(&job.sense_id, ActionName::VoiceEndCall);
+        let shut_out = identity::shut_out(&self.inner.friends, p);
+        let kind = match shut_out {
+            true => "someone who was shut out",
+            false => "a stranger",
+        };
         let let_in = match screened {
             Some(who) if who.ends_with("(unverified)") => {
                 "nothing proves that address wrote it, so it can't be let in"
             }
             Some(_) => "`mail_sender` lets them in or turns them away",
+            None if call && hides_number(who) => {
+                "nothing lets in a caller whose number doesn't show"
+            }
+            None if shut_out => {
+                "a friend record of theirs is revoked, and no other record lets them in"
+            }
             None => {
                 "once your owner has said who they are, a friend record of acquaintance or above \
                  lets them in; one made from a group needs `set_access` admissionState `active`"
@@ -3986,7 +4277,8 @@ impl Host {
                 "{who} wrote and got no turn, because checking whether they are a colleague \
                  failed ({why}). They may be one"
             ),
-            None => format!("a stranger, {who}, wrote, and strangers don't start a turn"),
+            None if call => self.call_held(kind, p),
+            None => format!("{kind}, {who}, wrote, and strangers don't start a turn"),
         };
         let friends = &self.inner.friends;
         let record = friends.lookup_in_tenant(&p.transport, &p.sender_external_id, tenant_of(p));
@@ -4009,7 +4301,12 @@ impl Host {
             "session": session_of(ck, p),
             "reason": format!("{told}. peek_session shows what they said; {let_in}."),
         });
-        if let Err(e) = self.inner.store.hold_stranger(&job.key, &note, self.now()) {
+        let under = match call {
+            true => format!("call:{}", p.conversation_id),
+            false => job.key.clone(),
+        };
+        let store = &self.inner.store;
+        if let Err(e) = store.hold_stranger(&job.key, &under, &note, self.now()) {
             self.alert("stranger_not_recorded", &job.key, &e.to_string());
             return false;
         }
@@ -4027,7 +4324,6 @@ impl Host {
         let meta = &p.transport_meta;
         let in_group = identity::is_group(&p.transport, meta);
         let to_the_agent = !in_group || (from_a_group && identity::handles(meta).is_empty());
-        let shut_out = record.as_ref().is_some_and(|f| f.revoked());
         let maybe_known = !shut_out && (saved.is_some() || from_a_group);
         if screened.is_none() && !job.is_bare_reaction() && to_the_agent && maybe_known {
             let session = session_of(ck, p);
@@ -4263,6 +4559,9 @@ impl Host {
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
             ctx.preface = Some(self.owed_preface(&owed));
         }
+        if let Some(back) = self.rang_back(p) {
+            text = format!("{back}\n{text}");
+        }
         let session_id = ctx.session_id.clone();
         let pictures = ctx.job.read().filter_map(|file| file.picture.as_ref());
         let pictures = pictures.map(|(staged, _)| staged.clone()).collect();
@@ -4439,8 +4738,10 @@ impl Host {
             .find_map(|key| p.transport_meta.get(*key).and_then(id_text));
         let threaded = p.transport_meta[APART_META] != true && reply_target(p).is_some();
         // A text another machine brought isn't in this one's Messages, so what it answers is all
-        // its answer can go under.
-        let brought = p.transport_meta.get("brought_by").and(reply_target(p));
+        // its answer can go under. What another session brought has no message of its own.
+        let meta = &p.transport_meta;
+        let brought = meta.get("brought_by").or(meta.get(relay::RELAY_META));
+        let brought = brought.and(reply_target(p));
         let under = message_id.clone().or(brought);
         (session_id == sent_to).then(|| ReplyTo {
             sense: sense.into(),
@@ -5272,6 +5573,7 @@ impl Host {
         let p = &ctx.job.params;
         let owner_conversation =
             owner.and_then(|o| self.owner_chat(&ctx.job.sense_id, &p.transport, &o.id));
+        let owner_conversation = owner_conversation.map(|(_, conversation)| conversation);
         let Some(owner_conversation) = owner_conversation else {
             self.emit(
                 "failure_notice_withheld",
@@ -5371,9 +5673,26 @@ impl Host {
         format!("my chat with {who}")
     }
 
-    /// The owner's 1:1 on `transport`: the latest chat not marked a group, and not a relay,
-    /// whose sender binds to the owner's friend record (`owner_id`).
-    fn owner_chat(&self, sense_id: &str, transport: &str, owner_id: &str) -> Option<String> {
+    /// The sense and conversation of the 1:1 the owner last wrote in, on any sense. A phone call
+    /// is over by the time it would be written in.
+    pub fn owners_own_chat(&self) -> Option<(String, String)> {
+        let owner = self.inner.friends.owner()?;
+        let senses = self.inner.config.senses.iter();
+        let senses = senses.filter(|s| s.sense_id != "voice");
+        let chats = senses.flat_map(|s| s.transports.iter().map(move |t| (s, &t.transport)));
+        chats
+            .filter_map(|(sense, transport)| {
+                let (last, chat) = self.owner_chat(&sense.sense_id, transport, &owner.id)?;
+                Some((last, sense.sense_id.clone(), chat))
+            })
+            .max()
+            .map(|(_, sense, chat)| (sense, chat))
+    }
+
+    /// The owner's 1:1 on `transport`, after its last message's place in the journal: the latest
+    /// chat that is one-to-one by every message kept from it, and not a relay, whose sender binds
+    /// to the owner's friend record (`owner_id`).
+    fn owner_chat(&self, sense_id: &str, transport: &str, owner_id: &str) -> Option<(i64, String)> {
         if transport.contains('\0') {
             return None;
         }
@@ -5419,6 +5738,11 @@ impl Host {
         rows.into_iter().find_map(|row| {
             let conversation = row.get("conversation_id")?.as_str()?.to_string();
             let sender = row.get("sender")?.as_str()?;
+            let alone = self.inner.store.is_one_to_one(transport, &conversation);
+            if !alone.unwrap_or(false) {
+                return None;
+            }
+            let last = row.get("last")?.as_i64()?;
             let tenant = row
                 .get("tenant")
                 .and_then(Value::as_str)
@@ -5427,7 +5751,7 @@ impl Host {
             let bound =
                 identity::bind_in_tenant(binding, &self.inner.friends, transport, sender, tenant)
                     .ok()?;
-            (bound.friend_id.as_deref() == Some(owner_id)).then_some(conversation)
+            (bound.friend_id.as_deref() == Some(owner_id)).then_some((last, conversation))
         })
     }
 
@@ -6195,7 +6519,7 @@ impl Host {
     /// which its own turn reads.
     fn steer_guidance(&self, sense: &str, p: &InboundParams) -> Option<String> {
         let words = steer::guidance(p)?;
-        if relay::is_relay(&p.transport_meta) {
+        if Handed::of(p).is_some() {
             return Some(words);
         }
         let ck = conv_key(&p.transport, &p.conversation_id);
@@ -6241,6 +6565,7 @@ impl Host {
         let heard = !cancel.is_cancelled();
         let answers = heard && matches!(reply, TurnReply::Text(_));
         let asks = matches!(reply, TurnReply::NeedsApproval(_));
+        let refused = matches!(reply, TurnReply::Refused { .. });
         let unconfirmed = matches!(reply, TurnReply::RefusalUnconfirmed | TurnReply::Deferred);
         let closed = lock(&self.inner.convs).running.get_mut(ck).map(|conv| {
             let written = conv.turn.written_through;
@@ -6259,6 +6584,8 @@ impl Host {
             let burst = Some(conv.turn.key.clone());
             conv.give_back(|at, job| match unconfirmed {
                 _ if job.is_handed() => false,
+                // The refusal is of what somebody else said, so the news is still to be told.
+                _ if refused && job.is_news() => at < written,
                 // A replay can have gathered the winner's messages before this
                 // attempt saved any steps. Its original group still belongs to it.
                 true => {
@@ -6387,7 +6714,10 @@ impl Host {
     /// not be: with the `send_message` arguments that answer it, since the turn's own `reply_to`
     /// leads to where the turn opened.
     fn heading_with_address(&self, sense: &str, p: &InboundParams) -> Option<String> {
-        let heading = self.heading(p, true)?;
+        // News for the main chat has no message to name.
+        let unnamed =
+            || relay::is_relay(&p.transport_meta).then(|| "[replying to no message]".to_string());
+        let heading = self.heading(p, true).or_else(unnamed)?;
         let ck = conv_key(&p.transport, &p.conversation_id);
         let Some(to) = self.address(sense, p, &session_of(&ck, p)) else {
             return Some(heading);
@@ -8706,7 +9036,8 @@ impl Host {
         }
         for job in replays {
             let key = job.key.clone();
-            if !owed::is_owed_replay(&key) || !self.held_by_pause(&key, &job.sense_id) {
+            let unasked = owed::is_owed_replay(&key) || job.is_news();
+            if !unasked || !self.held_by_pause(&key, &job.sense_id) {
                 self.replay(job);
             }
             lock(&self.inner.returning).settled(&key);
@@ -8732,12 +9063,12 @@ impl Host {
                 Err(_) => IngressApprovalContext::NoneOpen,
             },
         };
+        let handed = Handed::of(&params).is_some();
         let joins = t.attempts == 0
-            && !relay::is_relay(&params.transport_meta)
+            && !handed
             && matches!(bound_approval, IngressApprovalContext::NoneOpen);
         let (sent, now) = (params.sent_at, self.now());
-        let waited = (sent > 0 && !relay::is_relay(&params.transport_meta))
-            .then(|| format!("[Sent {}]", owed::ago(now, sent)));
+        let waited = (sent > 0 && !handed).then(|| format!("[Sent {}]", owed::ago(now, sent)));
         let back = t.payload["side_turn"].as_str();
         let back = back.map(|side| self.handed_back(&params, side));
         let waited = match (back, waited) {
@@ -9043,17 +9374,26 @@ impl Host {
     /// ([`method::REPAIR`]): `Ok(Some(what it said))`, `Ok(None)` when it has none, isn't
     /// connected (which doctor already says) or repaired nothing, or `Err(why it failed)`.
     pub fn ask(&self, sense_id: &str, method: &str) -> Result<Option<String>, String> {
+        self.ask_if_it_can(sense_id, method).map(|(says, _)| says)
+    }
+
+    /// [`Self::ask`], and whether the sense said that it has no live test.
+    pub fn ask_if_it_can(
+        &self,
+        sense_id: &str,
+        method: &str,
+    ) -> Result<(Option<String>, bool), String> {
         let Ok(link) = self.link_for(sense_id) else {
-            return Ok(None);
+            return Ok((None, false));
         };
         match link.request(method, &serde_json::json!({}), PROBE_TIMEOUT) {
-            Ok(v) => Ok(v["says"].as_str().map(str::to_string)),
-            // A sense built before the method existed doesn't know it.
-            Err(LinkError::Rejected(e))
-                if e.code == code::UNSUPPORTED || e.code == code::METHOD_NOT_FOUND =>
-            {
-                Ok(None)
+            Ok(v) => Ok((v["says"].as_str().map(str::to_string), false)),
+            // One that has a test but can't run it yet says something else.
+            Err(LinkError::Rejected(e)) if e.code == code::UNSUPPORTED => {
+                Ok((None, e.message == ouro_sense_sdk::NO_PROBE))
             }
+            // A sense built before the method existed doesn't know it.
+            Err(LinkError::Rejected(e)) if e.code == code::METHOD_NOT_FOUND => Ok((None, false)),
             Err(LinkError::Rejected(e)) => Err(e.message),
             Err(e) => Err(e.to_string()),
         }

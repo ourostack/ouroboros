@@ -5,7 +5,7 @@
 use crate::error::Result;
 use crate::store::ArcStore;
 use crate::util::to_i64;
-use rusqlite::{Row, ToSql, params};
+use rusqlite::{OptionalExtension, Row, ToSql, params};
 use serde_json::Value;
 
 /// What a wake can say about an unknown send without reading out its contents.
@@ -201,6 +201,19 @@ SELECT json_extract(payload, '$.params.transport_meta.chat_name'),
 FROM inbound_journal
 WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') IN (?2, ?3)
 ORDER BY seq DESC LIMIT 1";
+
+/// Whether each message kept from a chat says it is a group, where it says either way. Mail, A2A
+/// and the like have no groups, so nothing said there is a one-to-one chat.
+const GROUP_SQL: &str = "\
+SELECT max(coalesce(said, 0)), max(said IS NOT NULL OR transport NOT IN ('telegram', 'teams'))
+FROM (SELECT transport, coalesce(json_extract(payload, '$.params.transport_meta.is_group'),
+        CASE transport
+        WHEN 'telegram' THEN json_extract(payload, '$.params.transport_meta.chat_type')
+             <> 'private'
+        WHEN 'teams' THEN json_extract(payload, '$.params.transport_meta.conversation_type')
+             <> 'personal' END) AS said
+      FROM inbound_journal
+      WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2)";
 
 const ANSWER_SQL: &str = "\
 WITH ids AS (
@@ -537,6 +550,42 @@ impl ArcStore {
                 })
             })?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// Whether a chat has one person in it, going by every message kept from it: a reaction may not
+    /// say what kind of chat it came from. `false` when any says it's a group, or when none says.
+    pub fn is_one_to_one(&self, transport: &str, conversation_id: &str) -> Result<bool> {
+        self.read_transaction(|tx| {
+            let row = tx
+                .conn()
+                .query_row(GROUP_SQL, [transport, conversation_id], |r| {
+                    Ok((r.get::<_, Option<bool>>(0)?, r.get::<_, Option<bool>>(1)?))
+                })?;
+            Ok(row == (Some(false), Some(true)))
+        })
+    }
+
+    /// The sense that last brought a message in from the chat a session is named after, and that
+    /// chat's own id, without the thread a session may add. Either may hold a `#`, so the longest
+    /// name a message came from is the chat. `None` when no sense ever brought one.
+    pub fn sense_and_chat(&self, transport: &str, named: &str) -> Result<Option<(String, String)>> {
+        let shorter = named.rmatch_indices('#').map(|(at, _)| &named[..at]);
+        self.read_transaction(|tx| {
+            for chat in std::iter::once(named).chain(shorter) {
+                let sense = tx.conn().query_row(
+                    "SELECT json_extract(payload, '$.sense_id') FROM inbound_journal
+                     WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
+                         AND json_type(payload, '$.sense_id') = 'text'
+                     ORDER BY seq DESC LIMIT 1",
+                    [transport, chat],
+                    |r| r.get(0),
+                );
+                if let Some(sense) = sense.optional()? {
+                    return Ok(Some((sense, chat.to_string())));
+                }
+            }
+            Ok(None)
         })
     }
 

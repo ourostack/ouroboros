@@ -9,7 +9,7 @@ let package = Package(
         .executable(name: "OuroCompanionApp", targets: ["OuroCompanionApp"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/ourostack/ouro-ui-apple.git", exact: "1.26.0"),
+        .package(url: "https://github.com/ourostack/ouro-ui-apple.git", exact: "1.28.0"),
     ],
     targets: [
         .target(

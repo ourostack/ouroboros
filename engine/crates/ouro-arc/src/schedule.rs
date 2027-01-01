@@ -1065,15 +1065,27 @@ impl HabitReceipt {
     }
 }
 
+/// `41m`, `2h 37m`.
+fn span(ms: u64) -> String {
+    let minutes = ms.saturating_add(MS_PER_MINUTE / 2) / MS_PER_MINUTE;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => "under a minute".into(),
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
 fn parse_task_record(rec: Record) -> Option<(ScheduledTask, u64)> {
     serde_json::from_value::<ScheduledTask>(rec.body)
         .ok()
         .map(|task| (task, rec.generation))
 }
 
-/// The index `inbound_activity` answers it.
+/// The index `inbound_activity` answers it. What another session put in a chat is nobody's message.
 const ACTIVITY_SQL: &str = "SELECT max(received_at_ms) FROM inbound_journal \
-     WHERE received_at_ms > ?1 AND json_type(payload, '$.sense_id') IS NOT NULL";
+     WHERE received_at_ms > ?1 AND json_type(payload, '$.sense_id') IS NOT NULL \
+     AND json_type(payload, '$.params.transport_meta.relay') IS NULL";
 
 fn parse_receipt_record(rec: Record) -> Option<HabitReceipt> {
     let mut receipt = serde_json::from_value::<HabitReceipt>(rec.body).ok()?;
@@ -1227,6 +1239,94 @@ impl ArcStore {
         })
     }
 
+    /// Says so when the last day's runs of `session` (`scheduled:<id>` or `habit:<id>`) here took
+    /// too long for its `rhythm`: only one runs at a time. A gap between runs that a person's
+    /// turn, a pause or a sleeping machine made isn't counted. Sleep during a run is part of it.
+    pub fn held_up_by_its_runs(
+        &self,
+        session: &str,
+        rhythm: &str,
+        now_ms: u64,
+    ) -> Result<Option<String>> {
+        let (Ok(schedule), Some((kind, id))) =
+            (ScheduleExpr::parse(rhythm), session.split_once(':'))
+        else {
+            return Ok(None);
+        };
+        let is_habit = kind == "habit";
+        let runs: Vec<(u64, Option<u64>)> = self.read_transaction(|tx| {
+            // The ten first, so that only their receipts are looked for.
+            let mut stmt = tx.conn().prepare(
+                "SELECT t.last_started_ms,
+                   (SELECT min(json_extract(r.body, '$.ran_at_ms')) FROM habit_receipts r
+                    WHERE r.id > ?3 AND r.id < ?4
+                      AND json_extract(r.body, '$.habit_id') = ?5
+                      AND CASE WHEN ?6
+                        THEN ifnull(json_extract(r.body, '$.kind'), 'habit') = 'habit'
+                        ELSE json_extract(r.body, '$.scheduled_key') = t.inbound_key END
+                      AND json_extract(r.body, '$.ran_at_ms') >= t.last_started_ms)
+                 FROM (SELECT inbound_key, last_started_ms FROM turn_attempts
+                       WHERE inbound_key > ?1 AND inbound_key < ?2 AND status = 'completed'
+                         AND last_started_ms BETWEEN ?7 AND ?8
+                       ORDER BY last_started_ms DESC LIMIT 10) t
+                 ORDER BY t.last_started_ms DESC",
+            )?;
+            let keys = rusqlite::params![
+                format!("{session}:"),
+                format!("{session};"),
+                format!("rcpt-{id}-"),
+                format!("rcpt-{id}."),
+                id,
+                is_habit,
+                now_ms.saturating_sub(MS_PER_DAY),
+                now_ms,
+            ];
+            let rows = stmt.query_map(keys, |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })?;
+        let (mut count, mut asked, mut real, mut over, mut longest) = (0, 0u64, 0u64, 0, 0);
+        let mut later = u64::MAX;
+        for (start, ended) in runs {
+            // One whose receipt was lost would be given the next run's.
+            let ended = ended.filter(|at| *at <= later);
+            later = start;
+            let (Some(ended), Some(due)) = (ended, schedule.next_run_after(start)) else {
+                continue;
+            };
+            let next = if is_habit {
+                schedule.next_run_after(ended).unwrap_or(due)
+            } else {
+                due.max(ended)
+            };
+            count += 1;
+            asked = asked.saturating_add(due - start);
+            real = real.saturating_add(next - start);
+            over += u64::from(ended > due);
+            longest = longest.max(ended - start);
+        }
+        let held_up = match schedule {
+            // Half as long again is worth saying: Slugger 12-31, since 5 minutes that come out
+            // at 6 are near enough; a guess.
+            ScheduleExpr::Interval { .. } => real.saturating_mul(2) >= asked.saturating_mul(3),
+            _ => over * 2 >= count,
+        };
+        if count == 0 || !held_up {
+            return Ok(None);
+        }
+        let (longest, runs) = (span(longest), if count == 1 { "run" } else { "runs" });
+        Ok(Some(match schedule {
+            // The average, since that is how many runs somebody gets in an evening.
+            ScheduleExpr::Interval { .. } => format!(
+                "its last {count} {runs} took up to {longest}, which makes it about every {}",
+                span(real / count)
+            ),
+            _ => format!(
+                "{over} of its last {count} {runs} took longer than the wait for its next time, \
+                 up to {longest}"
+            ),
+        }))
+    }
+
     /// Count started occurrences, not retries or matches delivered inside an existing turn.
     /// A plain poll can end in `rest` without its task receipt saying `rested`.
     pub fn scheduled_turns_24h(&self, id: &str, now_ms: u64) -> Result<(u64, u64)> {
@@ -1314,11 +1414,15 @@ impl ArcStore {
         self.transaction(|tx| {
             let here = remembered(tx)?;
             // A monitor's wake is for the machine whose job or events it watches, and a handed-off
-            // job is told of only by the machine it was handed off on.
+            // job is told of only by the machine it was handed off on. A request for Family is on
+            // the machine it was left on and no other.
             let watched_elsewhere = |t: &ScheduledTask| {
                 let elsewhere = t.machine_id.is_some() && here.is_some() && t.machine_id != here;
                 let kept = |kind| matches!(tx.get_record(kind, &t.id), Ok(Some(_)));
-                elsewhere && (kept(KIND_JOB_MONITORS) || kept(crate::jobs::KIND_HAND_OFFS))
+                elsewhere
+                    && (kept(KIND_JOB_MONITORS)
+                        || kept(crate::jobs::KIND_HAND_OFFS)
+                        || crate::family_requests::reviews_request(tx, &t.id).unwrap_or(true))
             };
             let mut candidates: Vec<(ScheduledTask, u64)> = tx
                 .list_records(KIND_SCHEDULED_TASKS)?

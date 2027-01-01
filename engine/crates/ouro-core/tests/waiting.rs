@@ -9,7 +9,7 @@ use ouro_core::policy::*;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::*;
 use ouro_core::turn::*;
-use ouro_core::waiting::{NOT_SENT, Wait, Waiting};
+use ouro_core::waiting::{NOT_SENT, SIZE, Wait, Waiting};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -173,14 +173,18 @@ fn done() -> Vec<ModelEvent> {
     ]
 }
 
-/// The waiting line under each batch of tool results, in order.
+/// The waiting line under each batch of tool results, in order, without the size of the answer,
+/// which each has to say.
 fn lines(history: &[Message]) -> Vec<String> {
     history
         .iter()
         .filter(|m| m.role == Role::User)
         .flat_map(|m| m.content.iter())
         .filter_map(|b| match b {
-            ContentBlock::Text { text, .. } if text.starts_with("[Ari ") => Some(text.clone()),
+            ContentBlock::Text { text, .. } if text.starts_with("[Ari ") => {
+                assert!(text.contains(SIZE), "{text}");
+                Some(text.replace(SIZE, ""))
+            }
             _ => None,
         })
         .collect()

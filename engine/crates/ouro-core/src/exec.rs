@@ -1935,8 +1935,21 @@ impl ToolContext {
         }
         let trust = self.trust;
         Err(format!(
-            "`{tool}` needs Own or Family trust; this turn has {trust:?} trust. Fix: answer from this chat and its files, or have the owner ask in their own chat."
+            "`{tool}` needs Own or Family trust; this turn has {trust:?} trust. Fix: {}.",
+            self.private_fix()
         ))
+    }
+
+    /// What a turn that may not open something private does instead. A Friend's chat can leave it
+    /// for a Family turn that can. A side turn may have no `family_request`, and a sub-agent's is
+    /// refused.
+    pub fn private_fix(&self) -> &'static str {
+        let beside = self.session_id.ends_with(crate::waiting::BESIDE);
+        if self.trust == Trust::Friend && !beside && self.subagent_depth == 0 {
+            "if they want something from there, leave it with `family_request` now: `step` is what to send them, `why` what it's for, `evidence` their exact words. A turn of yours that can open it starts soon and judges it, so leave that to it, and do what the receipt says. For anything else, answer from this chat and its files"
+        } else {
+            "answer from this chat and its files, or have the owner ask in their own chat"
+        }
     }
 }
 

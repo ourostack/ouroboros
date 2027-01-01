@@ -2647,8 +2647,8 @@ fn a_family_request_with_only_a_short_title_never_guesses_the_target() {
     let other = call_as(&d, "a2a:other", Trust::Friend, "family_request", check);
     assert!(other.is_string() && !other.to_string().contains("Orchard"));
     assert_eq!(
-        call(&d, "owner", "family_request", json!({}))["pending"],
-        json!([id])
+        call(&d, "owner", "family_request", json!({}))["pending"][0]["id"],
+        id
     );
 }
 
@@ -3706,6 +3706,8 @@ fn guidance_for_an_idle_session_is_there_when_its_next_turn_starts() {
     assert_eq!(out["steered"], "a2a:peer", "{out}");
     let seen = out["seen"].as_str().unwrap();
     assert!(seen.starts_with("when it next runs"), "{out}");
+    // A note to an idle chat has been taken for a message to the person in it.
+    assert!(seen.contains("sent nothing"), "{out}");
     for _ in 0..2 {
         let model = Recording(Mutex::new(Vec::new()));
         d.run_turn(&TurnRequest::new("a2a:peer", "so?"), &model)

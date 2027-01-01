@@ -1,5 +1,5 @@
-export { BARE_FAILURE, CAUSE_MARKER, checkFailureCopyAllow, FAILURE_KEYS, LEAD_FAILURE, NOT_A_CAUSE, NOT_BARE_LEADS, PRECISE_FAILURE_KEY, preciseFailureProblem, statesCause, VAGUE_CAUSE, VAGUE_FAILURE_PHRASES, vagueFailureIn, vagueFailuresIn };
-export type { FailureCopyAllow, VagueFailureFinding, VagueFailuresOptions };
+export { BARE_FAILURE, CAUSE_MARKER, checkFailureCopyAllow, FAILURE_KEYS, LEAD_FAILURE, NOT_A_CAUSE, NOT_BARE_LEADS, PRECISE_FAILURE_KEY, preciseFailureProblem, statesCause, VAGUE_CAUSE, VAGUE_FAILURE_PHRASES, vagueFailureIn, vagueFailuresIn, wordsForPersonIn, wordsForPersonsIn };
+export type { FailureCopyAllow, VagueFailureFinding, VagueFailuresOptions, WordsForPerson };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
 // first statement, which would take the JSDoc below with it.
@@ -232,4 +232,83 @@ function checkFailureCopyAllow(value: unknown): FailureCopyAllow[] {
   });
   if (problems.length) throw new Error(`the failure copy allow-list has ${problems.length} problem${problems.length === 1 ? "" : "s"}:\n${problems.join("\n")}`);
   return value as FailureCopyAllow[];
+}
+
+/** Ready-made words an agent is handed to say to the person. */
+interface WordsForPerson {
+  /** The part that hands them over. */
+  match: string;
+  /** Where in the value, such as `next[0].why`; "" for a string on its own. */
+  where: string;
+  /** The whole message it is in. */
+  text: string;
+  /** The allow-list entry that lets it through, or null. */
+  allowed: FailureCopyAllow | null;
+}
+
+const PERSON_NOUN = String.raw`(?:(?:the |your |this |an? )?(?:person|people|users?|owner|human|operator|customer|caller|sender)\b)`;
+const PERSON = String.raw`(?:${PERSON_NOUN}|(?:them|him|her)\b)`;
+const QUOTED = String.raw`(?:["“]([^"”\n]+)["”]|'((?:[^'\n]|'(?=\w))+)'(?!\w))`;
+/** Where an order can start: a line, a sentence or a clause, which leaves out "The page will tell the user …" and "You can't tell them …". */
+const ORDER = String.raw`(?:(?<=^\s*|[.!?;:,]\s+)|(?<=\b(?:[Ss]o|[Tt]hen|[Aa]nd|[Oo]r|[Pp]lease)\s))`;
+/** What may stand between the order and the sentence. Anything else names something: "Tell them the note "Dinner on Friday" is gone". */
+const LEAD_IN = String.raw`(?:[\s:,]+(?:exactly|that|this|the following|something like|verbatim|word for word)\b)*(?:[\s:,]+|[^."“”\n]{0,40}\bsuch as:\s*)`;
+/** An order to say something to the person, then a sentence in quotes: `Tell the user: "Your file is ready."`. */
+const HANDED_WORDS = new RegExp(String.raw`${ORDER}(?:(?:[Tt]ell|[Ii]nform|[Nn]otify|[Ww]arn|[Rr]emind|[Aa]sk) ${PERSON}|[Ll]et ${PERSON} know\b|(?:[Ss]ay|[Rr]eply|[Rr]espond|[Aa]nswer|[Rr]elay|[Ww]rite)(?: this)?(?: back)? to ${PERSON}|(?:[Ss]ay|[Rr]espond with|[Rr]eply with|[Aa]nswer with)\b)${LEAD_IN}${QUOTED}`, "gmu");
+const UNCHANGED = String.raw`\b(?:verbatim|word for word|(?:in |with )?(?:exactly )?these (?:exact )?words)\b`;
+/** An order to pass words on to the person unchanged. */
+const UNCHANGED_WORDS = new RegExp(String.raw`${ORDER}(?:(?:tell|give|read) ${PERSON_NOUN}[^.\n]{0,60}${UNCHANGED}|(?:relay|repeat|pass|reply|respond|say|send|read|give|show)\b[^.\n]{0,60}(?:\bto ${PERSON}[^.\n]{0,30}${UNCHANGED}|${UNCHANGED}[^.\n]{0,30}\bto ${PERSON}))`, "gimu");
+/** "To confirm, reply with …" asks for the person's own yes, in the words the tool needs. */
+const CONFIRMS = /\b[Tt]o (?:confirm|approve|agree|cancel|go ahead|continue)\b[^.\n]*$/u;
+
+/**
+ * Where a message hands the agent a ready-made sentence for the person, or null. The agent does its own talking: a tool
+ * gives it what happened, what was tried and what it can do next, and it tells the person in its own words. Asking it to
+ * tell them, with no sentence to repeat, passes, and so do a quoted name or command of up to three words and an order not
+ * to do it.
+ *
+ * @claim "Asking it to tell them, with no sentence to repeat, passes" registry/ouro/ax/precise-copy.test.mts verify:testExists(registry/ouro/ax/precise-copy.test.mts::finds a ready-made sentence for the person, and lets facts, names and commands through)
+ *
+ * @example
+ * wordsForPersonIn('Not sent. Tell the user: "Your note could not be sent right now."'); // 'Tell the user: "Your note could not be sent right now."'
+ * wordsForPersonIn("Not sent: the mail service is offline. Tell them, or try again with notes send n1."); // null
+ */
+function wordsForPersonIn(text: string): string | null {
+  const told = (m: RegExpMatchArray) => !CONFIRMS.test(text.slice(0, m.index));
+  const handed = [...text.matchAll(HANDED_WORDS)].find((m) => told(m) && wordsOf(m[1] ?? m[2]!).length > 3);
+  const unchanged = [...text.matchAll(UNCHANGED_WORDS)].find(told);
+  return (handed ?? unchanged)?.[0] ?? null;
+}
+
+/**
+ * Every ready-made sentence for the person in a value, read as {@link vagueFailuresIn} reads it: with `messagesOnly`, only
+ * the fields that speak to the agent, never the person's data. In an answer with a `status`, its own `message`, `note`,
+ * `hint` and `…_note` speak to the agent too; what happened while it waited (`events`) doesn't. A finding an allow-list
+ * entry lets through carries the entry, for words that have to be exact, such as a consent somebody agrees to.
+ *
+ * @claim "never the person's data" registry/ouro/ax/precise-copy.test.mts verify:testExists(registry/ouro/ax/precise-copy.test.mts::finds a ready-made sentence for the person, and lets facts, names and commands through)
+ *
+ * @example
+ * wordsForPersonsIn({ error: { message: 'Reply to the user "We are looking into it now."' } }, { messagesOnly: true })[0]!.where; // "error.message"
+ */
+function wordsForPersonsIn(value: unknown, options: VagueFailuresOptions = {}): WordsForPerson[] {
+  const out: WordsForPerson[] = [];
+  const visit = (v: unknown, where: string, speaks: boolean, ax: boolean): void => {
+    if (typeof v === "string") {
+      const match = speaks ? wordsForPersonIn(v) : null;
+      if (match) out.push({ match, where, text: v, allowed: allowedBy(v, options.allow ?? []) });
+      return;
+    }
+    if (Array.isArray(v)) return v.forEach((x, i) => visit(x, `${where}[${i}]`, speaks, ax));
+    if (typeof v !== "object" || v === null) return;
+    const record = v as Record<string, unknown>;
+    const inAx = ax || typeof record["ax"] === "string";
+    const answers = !where && typeof record["status"] === "string";
+    for (const [k, x] of Object.entries(record)) {
+      if (options.messagesOnly && inAx && k === "events") continue;
+      visit(x, where ? `${where}.${k}` : k, speaks || FAILURE_KEYS.has(k) || (inAx && AX_KEYS.has(k)) || (answers && /^(?:message|note|hint|.+_note)$/.test(k)), inAx);
+    }
+  };
+  visit(value, "", !options.messagesOnly, false);
+  return out;
 }

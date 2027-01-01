@@ -920,17 +920,22 @@ pub const REPEATABLE: &str = "repeatable";
 /// It is written for the agent's own sake: nobody receives it, and nothing checks it.
 pub const AS_SAID: &str = "as_said";
 
-/// `input` as what the call does: a `send_message` without its [`AS_SAID`], which is worded
-/// afresh each time, so the same message is still the same call.
+/// The same for each file the call sends: what looks different in it, and what they'd ask about it.
+pub const AS_SEEN: &str = "as_seen";
+
+/// `input` as what the call does: a `send_message` without its [`AS_SAID`] and [`AS_SEEN`], which
+/// are worded afresh each time, so the same message is still the same call.
 pub fn deed<'a>(tool: &str, input: &'a Value) -> Cow<'a, Value> {
-    match input.as_object() {
-        Some(args) if tool == "send_message" && args.contains_key(AS_SAID) => {
-            let mut args = args.clone();
-            args.remove(AS_SAID);
-            Cow::Owned(args.into())
-        }
-        _ => Cow::Borrowed(input),
+    if tool != "send_message" || !input.is_object() {
+        return Cow::Borrowed(input);
     }
+    let mut input = input.clone();
+    let files = input.get_mut("attachments").and_then(Value::as_array_mut);
+    for file in files.into_iter().flatten().filter_map(Value::as_object_mut) {
+        file.remove(AS_SEEN);
+    }
+    input.as_object_mut().map(|args| args.remove(AS_SAID));
+    Cow::Owned(input)
 }
 
 /// The argument that says most about a tool call: its path, command, query or URL, else its first

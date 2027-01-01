@@ -1110,6 +1110,17 @@ fn convert<T: DeserializeOwned>(kind: &str, r: Record) -> Result<Record<T>> {
 mod tests {
     use super::*;
 
+    /// Before 3.51.3 (and 3.50.7), two connections that write or checkpoint at the same instant can
+    /// damage a WAL database (<https://www.sqlite.org/wal.html#walresetbug>). Ours has several.
+    #[test]
+    fn the_sqlite_we_ship_has_the_wal_reset_fix() {
+        assert!(
+            rusqlite::version_number() >= 3_051_003,
+            "{}",
+            rusqlite::version()
+        );
+    }
+
     #[test]
     fn slow_uncontended_setup_does_not_spend_the_migration_lock_wait() {
         let dir = tempfile::tempdir().unwrap();

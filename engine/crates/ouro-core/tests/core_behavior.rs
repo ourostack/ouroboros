@@ -66,6 +66,9 @@ fn call(id: &str, name: &str, input: Value) -> Vec<ModelEvent> {
     ]
 }
 
+/// How long reading the file `slow` takes.
+const SLOW_MS: u64 = 40;
+
 struct Tools {
     log: Mutex<Vec<(String, Value, bool)>>,
 }
@@ -97,6 +100,10 @@ impl ToolExecutor for Tools {
             .unwrap()
             .push((call.name.clone(), call.input.clone(), ctx.approved));
         match call.name.as_str() {
+            "read_file" if call.input["path"] == "slow" => {
+                std::thread::sleep(Duration::from_millis(SLOW_MS));
+                ToolOutcome::ok("at last")
+            }
             "read_file" => ToolOutcome::ok(format!("contents of {}", call.input["path"])),
             "poll_status" => ToolOutcome::ok("pending"),
             "send_money" => ToolOutcome::ok(format!("sent {}", call.input["amount"])),
@@ -685,7 +692,8 @@ fn a_hook_reads_and_prints_letters_in_any_console_character_set() {
              [Console]::Error.WriteLine($path); \
              [Console]::Out.WriteLine('{{\"decision\":\"block\",\"reason\":\"no ' + $path + '\"}}')"
         );
-        let config = json!({"hooks": [{"event": "preToolUse", "action": {
+        // PowerShell can take over 5 seconds to start on a busy machine.
+        let config = json!({"hooks": [{"event": "preToolUse", "timeout_ms": 30_000, "action": {
             "command": "powershell",
             "args": ["-NoProfile", "-NonInteractive", "-Command", script],
         }}]});
@@ -973,6 +981,65 @@ fn subagent_runs_isolated_with_typed_result_and_evidence() {
     assert_eq!(seen[0].messages[0].text(), "only this slice");
     let tool_names: Vec<_> = seen[0].tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(tool_names, vec!["read_file"]);
+}
+
+#[test]
+fn every_finished_step_says_how_long_it_took() {
+    let seen = Arc::new(MemorySink::default());
+    let mut rt = subagent_runtime(
+        vec![
+            call("c1", "read_file", json!({"path": "slow"})),
+            say("found it"),
+        ],
+        Arc::new(ManualClock::new(0)),
+    );
+    rt.telemetry = seen.clone();
+    let spawner = LoopSubagentSpawner::new(rt);
+    let handle = spawner
+        .spawn(spec("find x", &["read_file"]), &parent_ctx())
+        .unwrap();
+    spawner.wait(&handle).unwrap();
+    let steps: Vec<_> = seen
+        .events()
+        .into_iter()
+        .filter(|e| e.name == "step_timed")
+        .collect();
+    let calls: Vec<_> = steps.iter().map(|e| e.attrs["calls"].clone()).collect();
+    assert_eq!(calls, [json!(1), json!(0)]);
+    for step in steps {
+        assert_eq!(step.attrs["subagent"], json!(true));
+    }
+    let ms = |step: usize, part: &str| timed(&seen)[step][part].as_u64().unwrap();
+    assert!(ms(0, "calls_ms") >= SLOW_MS);
+    assert_eq!(ms(1, "calls_ms"), 0);
+}
+
+fn timed(sink: &MemorySink) -> Vec<serde_json::Map<String, Value>> {
+    let steps = sink.events().into_iter().filter(|e| e.name == "step_timed");
+    steps.map(|e| e.attrs.into_iter().collect()).collect()
+}
+
+#[test]
+fn an_approved_call_and_a_failed_reply_are_timed_too() {
+    let rig = Rig::new(vec![call("t1", "send_money", json!({"amount": 5}))]);
+    let mut history = Vec::new();
+    let out = run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap();
+    let TurnOutcome::AwaitingApproval(cp) = out else {
+        panic!("expected suspension")
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    // The provider refuses what follows the approved call, and its repaired second try.
+    *rig.model.refuse.lock().unwrap() = 2;
+    assert!(resume_turn(&rig.deps(), &cfg(), &mut history, &answer).is_err());
+    let steps = timed(&rig.sink);
+    let calls: Vec<_> = steps.iter().map(|s| s["calls"].clone()).collect();
+    assert_eq!(calls, [json!(1), json!(1), json!(0)]);
+    assert!(steps.iter().all(|s| s["subagent"] == json!(false)));
 }
 
 #[test]

@@ -15,6 +15,14 @@ use serde::{Deserialize, Serialize};
 /// `send_message`.
 pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_message this turn, so only send_message reaches it. If that text says anything they don't have yet, send that part, then call rest.]";
 
+/// The size of an answer, said under each batch of results as well as in the instructions. With the
+/// instructions alone, answers here came out half as long again.
+///
+/// 45: Ouroboros, 2026-12-31, because asking for 45 gives about 50 and asking for 60 gave 70 to 90.
+/// Measured on one agent and one model, in replays of 35 turns; the numbers are on the pull request. Nothing is
+/// held or cut over it.
+pub const SIZE: &str = " What they get is a text: under 45 words, only what they need and don't have yet, unless they asked for more.";
+
 /// What an older version's side turn, which answered beside a chat's busy one, added to the chat's
 /// session for its own.
 pub const BESIDE: &str = "#side";
@@ -103,8 +111,9 @@ impl Waiting {
     }
 
     /// The line the model sees, e.g. `Ari has waited 47 s for your reply; you last wrote to
-    /// them 30 s ago.` Once the turn `wrote` with `send_message`, it says that is its voice. When
-    /// the one message of theirs the turn read is in a thread, it says the answer goes there.
+    /// them 30 s ago.`, then the [`SIZE`] of the answer. Once the turn `wrote` with `send_message`,
+    /// it says that is its voice. When the one message of theirs the turn read is in a thread, it
+    /// says the answer goes there.
     pub fn line(&self, now_ms: u64, wait: &Wait, wrote: bool) -> Option<String> {
         let who = self.who.as_ref()?;
         let waited = span(now_ms.saturating_sub(wait.since_ms));
@@ -128,8 +137,10 @@ impl Waiting {
                 " The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"{id}\"."
             )
         });
+        // On a call they hear it, so it is no text.
+        let size = if self.sense == "voice" { "" } else { SIZE };
         Some(format!(
-            "[{who} has waited {waited} for your reply; {last}{voice}.{thread}]"
+            "[{who} has waited {waited} for your reply; {last}{voice}.{size}{thread}]"
         ))
     }
 }
@@ -169,16 +180,32 @@ mod tests {
     fn says_how_long_they_have_waited_and_since_the_last_word() {
         assert_eq!(
             ari().line(48_000, &ari().wait, false).unwrap(),
-            "[Ari has waited 47 s for your reply; you have not written to them yet this turn.]"
+            format!(
+                "[Ari has waited 47 s for your reply; you have not written to them yet this turn.{SIZE}]"
+            )
         );
         let mut wrote = ari().wait;
         wrote.wrote(220_000);
         assert_eq!(
             ari().line(400_000, &wrote, true).unwrap(),
-            "[Ari has waited 6 min for your reply; you last wrote to them 3 min ago. Only send_message reaches them now, so send anything more with it, then call rest.]"
+            format!(
+                "[Ari has waited 6 min for your reply; you last wrote to them 3 min ago. Only send_message reaches them now, so send anything more with it, then call rest.{SIZE}]"
+            )
         );
         let group = Waiting { who: None, ..ari() };
         assert_eq!(group.line(48_000, &ari().wait, true), None);
+    }
+
+    #[test]
+    fn a_call_is_not_told_the_size_of_a_text() {
+        let call = Waiting {
+            sense: "voice".into(),
+            ..ari()
+        };
+        assert_eq!(
+            call.line(48_000, &ari().wait, false).unwrap(),
+            "[Ari has waited 47 s for your reply; you have not written to them yet this turn.]"
+        );
     }
 
     #[test]
@@ -190,13 +217,15 @@ mod tests {
         let line = threaded.line(48_000, &ari().wait, false).unwrap();
         assert_eq!(
             line,
-            "[Ari has waited 47 s for your reply; you have not written to them yet this turn. The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"m-7\".]"
+            format!(
+                "[Ari has waited 47 s for your reply; you have not written to them yet this turn.{SIZE} The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"m-7\".]"
+            )
         );
         assert!(is_line(&line));
         let mut wrote = ari().wait;
         wrote.wrote(47_000);
         let line = threaded.line(48_000, &wrote, true).unwrap();
-        assert!(line.ends_with("then call rest. The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"m-7\".]"), "{line}");
+        assert!(line.ends_with(&format!("then call rest.{SIZE} The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"m-7\".]")), "{line}");
     }
 
     #[test]

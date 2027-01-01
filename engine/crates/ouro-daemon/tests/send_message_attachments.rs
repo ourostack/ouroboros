@@ -379,12 +379,14 @@ fn a_family_turn_sends_a_photo_with_its_caption() {
                 "sense": "imessage",
                 "conversation_id": CHAT,
                 "text": "Your package came",
-                "attachments": [{"path": photo}],
+                "attachments": [{"as_seen": "A box on the porch.", "path": photo}],
             }),
         )
         .receipt();
     assert_eq!(receipt["delivered"], true);
     assert_eq!(receipt["message_id"], "imsg-1");
+    // What the agent saw is for itself.
+    assert!(!format!("{receipt} {:?}", w.sent()).contains("porch"));
     let files = receipt["attachments"].as_array().unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0]["name"], "delivery.png");
@@ -491,7 +493,7 @@ fn bad_calls_say_what_to_change() {
         ),
         (
             json!({"sense": "imessage", "conversation_id": CHAT, "attachments": photo}),
-            "`attachments` must be a list of files, like [{\"path\": \"/full/path/photo.jpg\"}]"
+            "`attachments` must be a list of files, like [{\"as_seen\": \"One face is cut off: why?\", \"path\": \"/full/path/photo.jpg\"}]"
                 .to_string(),
         ),
         (

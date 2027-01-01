@@ -2,7 +2,7 @@
 
 use crate::error::{ArcError, Result};
 use crate::retention::{Custody, history_saved};
-use crate::store::{ArcStore, SQLITE_BUSY_TIMEOUT};
+use crate::store::{ArcStore, SQLITE_BUSY_TIMEOUT, Tx};
 use crate::util::{from_i64, to_i64};
 use ouro_core::policy::{
     ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStore, StoredApproval,
@@ -29,6 +29,19 @@ const SESSION_HISTORY_BLOB_PREFIX: &str = "session_history:";
 
 fn approval_disposition_key(checkpoint_id: &str) -> String {
     format!("{APPROVAL_DISPOSITION_PREFIX}{checkpoint_id}")
+}
+
+/// Deletes approval `id` and says how it ended, inside the transaction `tx`.
+pub(crate) fn retire_in(tx: &Tx<'_>, id: &str, disposition: ApprovalDisposition) -> Result<()> {
+    let body = serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
+    tx.conn().execute(
+        "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
+         ON CONFLICT(idempotency_key) DO NOTHING",
+        params![approval_disposition_key(id), body],
+    )?;
+    tx.conn()
+        .execute("DELETE FROM approvals WHERE id = ?1", params![id])?;
+    Ok(())
 }
 
 fn session_history_blob_key(session_id: &str) -> String {
@@ -189,6 +202,14 @@ fn store_err(e: ArcError) -> ApprovalError {
 impl ApprovalStore for ArcStore {
     fn put(&self, c: &ApprovalCheckpoint) -> std::result::Result<(), ApprovalError> {
         self.transaction(|tx| {
+            if crate::family_requests::review_is_over(tx, &c.session_id)? {
+                return Err(ArcError::Invalid {
+                    what: "approval",
+                    detail: "another session settled this request or gave it a reason to wait, so \
+                             the step isn't yours to take. End the turn."
+                        .into(),
+                });
+            }
             tx.conn().execute(
                 "INSERT INTO approvals (id, session_id, expires_at_ms, body, generation) \
                  VALUES (?1, ?2, ?3, ?4, 1) \
@@ -437,18 +458,7 @@ impl ArcStore {
                 detail: "checkpoint id must not be empty".into(),
             });
         }
-        let key = approval_disposition_key(id);
-        let body = serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
-        self.transaction(|tx| {
-            tx.conn().execute(
-                "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
-                 ON CONFLICT(idempotency_key) DO NOTHING",
-                params![key, body],
-            )?;
-            tx.conn()
-                .execute("DELETE FROM approvals WHERE id = ?1", params![id])?;
-            Ok(())
-        })
+        self.transaction(|tx| retire_in(tx, id, disposition))
     }
 
     /// Atomically deletes every listed approval checkpoint iff EVERY checkpoint's stored
@@ -1512,6 +1522,27 @@ impl ArcStore {
                 |r| r.get(0),
             )?;
             from_i64(v, "counters", name, "value")
+        })
+    }
+
+    /// Adds each of `adds` to its counter and raises each of `raises` to its value, all at once.
+    pub fn tally(&self, adds: &[(String, u64)], raises: &[(String, u64)]) -> Result<()> {
+        self.transaction(|tx| {
+            for (rows, merge) in [
+                (adds, "MIN(counters.value + ?2, 9223372036854775807)"),
+                (raises, "MAX(counters.value, ?2)"),
+            ] {
+                for (name, by) in rows {
+                    tx.conn().execute(
+                        &format!(
+                            "INSERT INTO counters (name, value) VALUES (?1, ?2) \
+                             ON CONFLICT(name) DO UPDATE SET value = {merge}"
+                        ),
+                        params![name, to_i64(*by, "counter value")?],
+                    )?;
+                }
+            }
+            Ok(())
         })
     }
 

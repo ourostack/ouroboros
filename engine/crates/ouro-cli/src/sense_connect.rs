@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod carry;
-pub(crate) use carry::{bring, keep};
+pub(crate) use carry::{bring, keep, not_set_up};
 mod mail;
 pub(crate) use mail::{Mail, mail};
 mod voice;

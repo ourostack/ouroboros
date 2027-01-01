@@ -265,7 +265,8 @@ impl App {
 
     fn read(&mut self) -> Value {
         loop {
-            if let Message::Text(t) = self.ws.read().expect("the sense hung up") {
+            if let Message::Text(t) = crate::next_message(&mut self.ws).expect("the sense hung up")
+            {
                 let v: Value = serde_json::from_str(t.as_str()).unwrap();
                 if v["method"] == "action" {
                     self.log.push(v["params"]["action"].clone());

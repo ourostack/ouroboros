@@ -749,6 +749,34 @@ fn end_turn_trace(deps: &TurnDeps, cfg: &TurnConfig, id: i64, failed: bool) {
         .emit(event(deps, cfg, "turn_end", level).attr("turn_id", id));
 }
 
+/// Times one step: the model's reply, then the calls it asked for. It says so when dropped, which
+/// writes to the database, so it is kept until the step is saved. One that failed or was cancelled
+/// counts for as long as it ran. A restart takes the one under way with it.
+struct StepTimer<'a> {
+    deps: &'a TurnDeps<'a>,
+    cfg: &'a TurnConfig,
+    began: Instant,
+    /// Unset while the model replies.
+    model: Option<Duration>,
+    /// How long its calls ran, and how many it asked for.
+    calls: Option<(Duration, usize)>,
+}
+
+impl Drop for StepTimer<'_> {
+    fn drop(&mut self) {
+        let ms = |took: Duration| u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+        let model = self.model.unwrap_or_else(|| self.began.elapsed());
+        let (calls, count) = self.calls.unwrap_or_default();
+        self.deps.telemetry.emit(
+            event(self.deps, self.cfg, "step_timed", Level::Debug)
+                .attr("model_ms", ms(model))
+                .attr("calls_ms", ms(calls))
+                .attr("calls", count)
+                .attr("subagent", self.cfg.subagent_depth > 0),
+        );
+    }
+}
+
 /// Emits a `hook_run` event for each hook in `out`, tagged with the turn's session and lane.
 fn record_hooks(deps: &TurnDeps, cfg: &TurnConfig, out: &HookOutcome) {
     for run in &out.runs {
@@ -1600,6 +1628,8 @@ pub fn resume_turn_durable_with_liveness(
                 lease_ms: cfg.execution_lease_ms,
                 caller_cancel: deps.cancel,
             };
+            // The step that asked ended when it did: what was approved is timed by itself.
+            let mut timer = None;
             let (call_step_res, final_gen, executing_lost) =
                 with_checkpoint_heartbeat(hcfg, |fence| {
                     fence.verify_still_owner()?;
@@ -1636,7 +1666,16 @@ pub fn resume_turn_durable_with_liveness(
                         // Approved from elsewhere, its reply goes there and not to the chat.
                         wrote: cfg.waiting.as_ref().is_none_or(|w| w.wrote),
                     };
+                    let timer = timer.insert(StepTimer {
+                        deps,
+                        cfg,
+                        began: Instant::now(),
+                        model: Some(Duration::ZERO),
+                        calls: None,
+                    });
+                    let left = calls.len().saturating_sub(checkpoint.call_index);
                     let step = process_calls(&fenced_deps, cfg, batch, &mut breaker);
+                    timer.calls = Some((timer.began.elapsed(), left));
                     if fence.is_lost() {
                         return Err(fence.lost_error());
                     }
@@ -5961,6 +6000,13 @@ fn drive(
             return Ok(TurnOutcome::BudgetExceeded { usage: *usage });
         }
         breaker.begin_step();
+        let mut timer = StepTimer {
+            deps,
+            cfg,
+            began: Instant::now(),
+            model: None,
+            calls: None,
+        };
         let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
         deps.cancel.set_ready(false);
         deliver_steering(deps, cfg, history, dctx, &mut wait)?;
@@ -6203,6 +6249,7 @@ fn drive(
             label_sends(&mut message, &history[dctx.turn_start..], &to.label());
         }
         let calls = message_tool_calls(&message).unwrap_or_default();
+        timer.model = Some(timer.began.elapsed());
         if calls.is_empty() {
             // Explicit refusals have already ended the turn in the stream collector.
             let blank =
@@ -6350,7 +6397,10 @@ fn drive(
             unsent,
             wrote,
         };
-        match process_calls(deps, cfg, batch, &mut breaker).step {
+        let calls_began = Instant::now();
+        let ran = process_calls(deps, cfg, batch, &mut breaker).step;
+        timer.calls = Some((calls_began.elapsed(), calls.len()));
+        match ran {
             Step::Rested(results) => {
                 history.push(Message::user(results));
                 commit_step(

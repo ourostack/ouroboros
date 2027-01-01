@@ -322,7 +322,10 @@ impl Rest {
                         .filter_map(|b| b["text"].as_str())
                         .collect::<Vec<_>>()
                         .join(" ");
-                    let who = p["sender_external_id"].as_str().unwrap_or("someone");
+                    let who = match ouro_sense_host::relay::is_relay(&p["transport_meta"]) {
+                        true => "another of your sessions",
+                        false => p["sender_external_id"].as_str().unwrap_or("someone"),
+                    };
                     let text = if text.trim().is_empty() {
                         "[attachment]"
                     } else {

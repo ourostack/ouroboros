@@ -54,7 +54,10 @@ pub use export::{
     DebouncedSnapshotExporter, ExportOptions, ExportReceipt, SUMMARY_FILE, export_snapshots,
     export_snapshots_with_options, rebuild_from_snapshots,
 };
-pub use family_requests::{FamilyDecision, FamilyRequest, FamilyReview, TargetSession};
+pub use family_requests::{
+    FamilyDecision, FamilyRequest, FamilyReview, PendingFamilyRequest, TargetSession,
+    family_review_task,
+};
 pub use fts::{
     Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, KIND_DIARY, KIND_FRIENDS, KIND_NOTES,
     MAX_MEMORY_LIMIT, MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit, MemorySearchOptions,
@@ -73,9 +76,9 @@ pub use jobs::{
     NewJob, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
 };
 pub use journals::{
-    ApprovalStop, AttemptOutcome, ForwardedReminder, InboundEvent, InboundOutcome, RecentTurn,
-    ReconcileResult, RecoveryDecision, ReminderHandoffs, ReminderRelay, ReplayTurn, SENT_ELSEWHERE,
-    SideEffectAttempt, SideEffectRecord, SideEffectRecovery, SideEffectStatus,
+    ApprovalStop, AttemptOutcome, CallMade, ForwardedReminder, InboundEvent, InboundOutcome,
+    RecentTurn, ReconcileResult, RecoveryDecision, ReminderHandoffs, ReminderRelay, ReplayTurn,
+    SENT_ELSEWHERE, SideEffectAttempt, SideEffectRecord, SideEffectRecovery, SideEffectStatus,
     SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart, TurnStatus,
 };
 pub use machine::UNKNOWN_MACHINE;

@@ -5,10 +5,10 @@
 
 use crate::handler::VoiceHandler;
 use crate::numbers::differ_only_in_number_style;
+use crate::twilio::their_words;
 use icu_normalizer::ComposingNormalizerBorrowed;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
-use ouro_sense_sdk::{ContentBlock, InboundParams, SenseClient, now_ms};
-use ouro_voice_sense::trust::PSTN_CALLER_ID_MAX_TRUST;
+use ouro_sense_sdk::{SenseClient, now_ms};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -40,6 +40,18 @@ pub fn session_update(voice: &str, transcription_model: &str) -> Value {
             }
         }
     })
+}
+
+/// Has a session whose model held the call by itself only listen again, and read out what it is
+/// given. Its voice and formats stay: they can't change once it has spoken.
+pub(crate) fn read_out_only() -> Value {
+    let mut session = session_update("", "")["session"].take();
+    json!({"type": "session.update", "session": {
+        "type": "realtime",
+        "instructions": session["instructions"].take(),
+        "tools": [],
+        "audio": {"input": {"turn_detection": session["audio"]["input"]["turn_detection"].take()}},
+    }})
 }
 
 /// Puts what a call's own conversation needs into its [`session_update`], object by object.
@@ -222,26 +234,9 @@ pub fn handle_realtime_event(
             if let Some(c) = client
                 && let Some((transport, caller)) = handler.call_identity(call_id)
             {
-                handler.deliver(
-                    c,
-                    &InboundParams {
-                        idempotency_key: format!("voice:tx:{call_id}:{item_id}"),
-                        transport,
-                        conversation_id: call_id.into(),
-                        thread_id: None,
-                        sender_external_id: caller,
-                        sent_at: now_ms,
-                        content_blocks: vec![ContentBlock::Text {
-                            text: transcript.clone(),
-                        }],
-                        attachments: vec![],
-                        transport_meta: json!({
-                            "call_id": call_id,
-                            "item_id": item_id,
-                            "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
-                        }),
-                    },
-                );
+                let mut said = their_words(call_id, &caller, item_id, transcript.clone(), now_ms);
+                said.transport = transport;
+                handler.deliver(c, &said);
             }
             RealtimeEventOutcome::TranscriptForwarded(transcript)
         }

@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const WAITING: &str = "waiting_for_machine";
+/// Whether work waits for another machine couldn't be found out.
+pub const UNCHECKED: &str = "machine_work_unchecked";
 const UNKNOWN: &str = "machine unknown";
 
 fn label(id: &str) -> &str {
@@ -176,6 +178,13 @@ pub(crate) fn diagnostics(daemon: &Daemon) -> ouro_arc::Result<Vec<Diagnostic>> 
         } else {
             "If a watch is no longer wanted, cancel it: `cancel_scheduled_task` with its id. "
         };
+        // Its name goes in the advice: doctor tells a problem from another by the message, and a
+        // name that is only sometimes known would make it a new one.
+        let named = if group.name.is_empty() {
+            "it"
+        } else {
+            &group.name
+        };
         let mut items = Vec::new();
         for (id, watch) in group.watches {
             let mut what = format!("watch `{id}`");
@@ -189,7 +198,7 @@ pub(crate) fn diagnostics(daemon: &Daemon) -> ouro_arc::Result<Vec<Diagnostic>> 
             Severity::Error, WAITING,
             daemon.redactor().redact(&format!("Waiting for {machine}: {}", items.join("; "))),
             RepairActor::HumanChoice,
-            format!("Reconnect it. {cancel}Only if permanently lost, ask in a Family turn: `declare_machine_lost` with machine `{machine}`. Silence alone does not mean it is lost"),
+            format!("Reconnect {named}. {cancel}Only if permanently lost, ask in a Family turn: `declare_machine_lost` with machine `{machine}`. Silence alone does not mean it is lost"),
         ));
     }
     Ok(out)

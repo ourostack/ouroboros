@@ -28,7 +28,8 @@ use ouro_arc::{
 };
 use ouro_core::{Message, Role, Trust};
 use ouro_mind::now::{
-    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Work, Working,
+    Asked, Due, Earlier, Ended, FamilyAsk, Named, NowBoard, Problems, Rested, Sent, Since, Work,
+    Working,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
@@ -184,8 +185,20 @@ impl View<'_> {
             ..said
         };
         if self.whole {
-            match arc.pending_family_requests() {
-                Ok(ids) => board.family_requests = ids,
+            match crate::heart::family_reviews::pending(arc, now_ms, &active) {
+                Ok(pending) => {
+                    let own = self.session.strip_prefix("scheduled:");
+                    board.family_requests = pending
+                        .into_iter()
+                        .filter(|r| own != Some(ouro_arc::family_review_task(&r.id).as_str()))
+                        .map(|r| FamilyAsk {
+                            ago_ms: now_ms.saturating_sub(r.at_ms),
+                            id: r.id,
+                            waiting: r.waiting,
+                            turn: r.turn,
+                        })
+                        .collect();
+                }
                 Err(_) => board.family_requests_unknown = true,
             }
             board.problems = self.problems();
@@ -199,11 +212,6 @@ impl View<'_> {
                     asks: job.asks,
                     stopped: job.stopped,
                     refused: job.refused,
-                    told: match job.plain {
-                        crate::heart::hand_off::Plain::Owed => Some(false),
-                        crate::heart::hand_off::Plain::Sent => Some(true),
-                        crate::heart::hand_off::Plain::Unsure => None,
-                    },
                 })
                 .collect();
             let cards;
@@ -255,11 +263,14 @@ impl View<'_> {
             let severity = entry["severity"]
                 .as_str()
                 .filter(|s| severity_rank(s).is_some());
+            let refused =
+                entry["offer"]["issue_url"].is_null() && entry["offer"]["filing"].is_object();
             list.push(Named {
                 id: id.into(),
                 name: Some(format!(
-                    "{title} ({})",
-                    severity.unwrap_or("unknown severity")
+                    "{title} ({}{})",
+                    severity.unwrap_or("unknown severity"),
+                    if refused { ", not filed yet" } else { "" }
                 )),
             });
         }

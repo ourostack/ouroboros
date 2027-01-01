@@ -1056,6 +1056,231 @@ fn a_turn_that_fills_the_window_itself_gives_up_its_older_output_and_finishes() 
     }
 }
 
+struct StreamOverflow(Arc<Scripted>);
+
+struct ChildJobModel {
+    task: String,
+    child: Arc<dyn ModelExecutor>,
+}
+
+impl ModelExecutor for ChildJobModel {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        if request
+            .messages
+            .first()
+            .is_some_and(|m| spoken(m) == self.task)
+        {
+            return self.child.complete(request, cancel);
+        }
+        if let Some(last) = request.messages.last()
+            && let Some((_, content)) = tool_results(std::slice::from_ref(last)).last()
+        {
+            return reply(content, Usage::default());
+        }
+        SyntheticModel.complete(request, cancel)
+    }
+}
+
+impl ModelExecutor for StreamOverflow {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        match self.0.complete(request, cancel) {
+            Err(error @ ModelError::ContextOverflow(_)) => stream(vec![Err(error)]),
+            other => other,
+        }
+    }
+}
+
+#[test]
+fn a_child_that_fills_its_window_finishes_without_losing_its_task_or_words() {
+    let asked = "Reconcile every batch, and keep the back door locked.";
+    let mut first_cuts = Vec::new();
+    for margin in [10, 80] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(
+            dir.path(),
+            json!({"context": {"maxTokens": 180_000, "contextMargin": margin}}),
+        );
+        let (d, _) = daemon(&root);
+        let d = d.with_extra_tools(Arc::new(LongJobTools { sends: false }));
+        let model = long_job(true, false);
+        // Both a refusal at the call and one in the stream before any output.
+        let child_model: Arc<dyn ModelExecutor> = if margin == 80 {
+            Arc::new(StreamOverflow(Arc::clone(&model)))
+        } else {
+            Arc::clone(&model) as Arc<dyn ModelExecutor>
+        };
+        let result = if margin == 10 {
+            d.delegate_subagent("parent", asked, LaneName::Inner, Trust::Family, child_model)
+                .unwrap()
+        } else {
+            let parent_model: Arc<dyn ModelExecutor> = Arc::new(ChildJobModel {
+                task: asked.into(),
+                child: child_model,
+            });
+            let call = |tool: &str, input: Value| {
+                let report = d
+                    .run_turn_arc(
+                        &turn("parent", &format!("/tool {tool} {input}"), tool),
+                        Arc::clone(&parent_model),
+                    )
+                    .unwrap();
+                assert_completed(&report);
+                serde_json::from_str::<Value>(&report.text).unwrap()
+            };
+            let child = call(
+                "subagent_spawn",
+                json!({"task": asked, "allowed_tools": ["fetch_report"]}),
+            );
+            let waited = call(
+                "subagent_wait",
+                json!({"id": child["id"], "timeout_ms": 60_000}),
+            );
+            json!({"result": waited})
+        };
+        assert_eq!(result["result"]["status"], "completed", "{result}");
+        assert_eq!(result["result"]["summary"], "All of them agree.");
+        let refs = result["result"]["evidence_refs"].as_array().unwrap();
+        assert_eq!(refs.len(), 2 * LONG_JOB_STEPS);
+        for (batch, reference) in refs.iter().enumerate() {
+            assert_eq!(*reference, format!("b{batch}"));
+        }
+
+        let requests = model.requests(Call::Loop);
+        let taken: Vec<_> = requests
+            .iter()
+            .filter(|r| request_bytes(r) <= WINDOW_BYTES)
+            .collect();
+        assert_eq!(taken.len(), LONG_JOB_STEPS + 1, "no tool step replays");
+        for (n, request) in taken.into_iter().enumerate() {
+            assert_eq!(spoken(&request.messages[0]), asked);
+            let assistants: Vec<_> = request
+                .messages
+                .iter()
+                .filter(|m| m.role == ouro_core::Role::Assistant)
+                .collect();
+            assert_eq!(assistants.len(), n);
+            for (step, assistant) in assistants.into_iter().enumerate() {
+                assert_eq!(spoken(assistant), said_at(step));
+                let calls: Vec<_> = assistant
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::ToolUse {
+                            id, name, input, ..
+                        } => Some((id.clone(), name.clone(), input.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    calls,
+                    [2 * step, 2 * step + 1].map(|batch| (
+                        format!("b{batch}"),
+                        "fetch_report".into(),
+                        json!({"batch": batch}),
+                    ))
+                );
+            }
+            let results = tool_results(&request.messages);
+            assert_eq!(results.len(), 2 * n);
+            let left = results
+                .iter()
+                .take_while(|(_, content)| content == ouro_mind::context::OUTPUT_LEFT)
+                .count();
+            for (batch, (_, content)) in results.iter().enumerate().skip(left) {
+                assert_eq!(*content, long_report(batch as u64));
+            }
+            assert!(
+                left <= (2 * n).saturating_sub(2),
+                "newest output stays whole"
+            );
+        }
+        let cuts = events(&d, "context_overflow_retry");
+        assert!(cuts.len() >= 2, "{cuts:?}");
+        assert!(cuts.iter().all(|e| attr(e, "messages_dropped") == 0));
+        first_cuts.push(attr(&cuts[0], "outputs_dropped").as_u64().unwrap());
+        assert_eq!(model.requests(Call::Flush).len(), 0);
+        assert_eq!(model.requests(Call::Summary).len(), 0);
+    }
+    assert!(
+        first_cuts[1] > first_cuts[0],
+        "bundle context margin reaches children: {first_cuts:?}"
+    );
+}
+
+#[test]
+fn a_child_fails_explicitly_when_its_newest_output_alone_exceeds_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    let d = d.with_extra_tools(Arc::new(LongJobTools { sends: false }));
+    let step = std::sync::atomic::AtomicUsize::new(0);
+    let model = Scripted::new(move |_, request| {
+        if request_bytes(request) > WINDOW_BYTES {
+            return Err(overflow());
+        }
+        let n = step.fetch_add(1, Ordering::SeqCst);
+        let batches = match n {
+            0 => 0..1,
+            1 => 1..19,
+            _ => panic!("the newest output cannot fit"),
+        };
+        let mut events = vec![Ok(ModelEvent::TextDelta(said_at(n)))];
+        events.extend(batches.map(|batch| {
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                format!("b{batch}"),
+                "fetch_report",
+                json!({"batch": batch}),
+            )))
+        }));
+        events.push(Ok(ModelEvent::Stop(StopReason::ToolUse)));
+        stream(events)
+    });
+    let asked = "Reconcile the oversized batch without losing it.";
+    let result = d
+        .delegate_subagent(
+            "parent",
+            asked,
+            LaneName::Inner,
+            Trust::Family,
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+    assert_eq!(result["result"]["status"], "failed", "{result}");
+    assert!(
+        result["result"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("prompt is too long")
+    );
+    let requests = model.requests(Call::Loop);
+    assert_eq!(requests.len(), 4, "one retry after the older output leaves");
+    for request in &requests {
+        assert_eq!(spoken(&request.messages[0]), asked);
+    }
+    let last = requests.last().unwrap();
+    let results = tool_results(&last.messages);
+    assert_eq!(results.len(), 19);
+    assert_eq!(results[0].1, ouro_mind::context::OUTPUT_LEFT);
+    for (batch, (_, content)) in results.iter().enumerate().skip(1) {
+        assert_eq!(*content, long_report(batch as u64));
+    }
+    for n in 0..2 {
+        assert!(unmarked(&last.messages).contains(&said_at(n)));
+    }
+    assert_eq!(
+        result["result"]["evidence_refs"].as_array().unwrap().len(),
+        19
+    );
+}
+
 /// The newest step's output stays even when it is larger than what the cut aims for: the model
 /// hasn't read it yet.
 #[test]

@@ -63,7 +63,26 @@ impl ArcStore {
                     params![made_by.as_deref().unwrap_or(UNKNOWN_MACHINE)],
                 )?;
             }
-            if let Some(made_by) = made_by {
+            // A request left for Family is reviewed only where it was left, so it never waits.
+            let whose = made_by.as_deref().unwrap_or(UNKNOWN_MACHINE);
+            for (table, field, which) in [
+                ("runtime_blobs", "$.machine", "key GLOB 'family_request:*'"),
+                (
+                    "scheduled_tasks",
+                    "$.machine_id",
+                    "id GLOB 'family-request-*'",
+                ),
+            ] {
+                tx.conn().execute(
+                    &format!(
+                        "UPDATE {table} SET body = json_set(body, '{field}', ?1), \
+                         generation = generation + 1 WHERE {which} \
+                         AND json_extract(body, '{field}') IS NULL"
+                    ),
+                    params![whose],
+                )?;
+            }
+            if let Some(made_by) = &made_by {
                 tx.conn().execute(
                     "UPDATE scheduled_tasks SET body = json_set(body, '$.machine_id', ?1), \
                      generation = generation + 1 WHERE json_extract(body, '$.machine_id') IS NULL",
@@ -75,7 +94,7 @@ impl ArcStore {
                  ON CONFLICT(key) DO UPDATE SET body = excluded.body, generation = generation + 1",
                 params![MACHINE, machine],
             )?;
-            Ok(())
+            crate::family_requests::retire_reviews_over(tx, true)
         })
     }
 }
