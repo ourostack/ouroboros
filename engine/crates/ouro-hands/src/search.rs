@@ -20,7 +20,7 @@ use crate::web::{
     PinnedResolver, agent_user_agent, decode_html_entities, parse_and_check_url_syntax,
     read_response_body, remaining_timeout, strip_all_tags, validate_and_resolve,
 };
-use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, given};
+use ouro_core::{ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, given};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -652,7 +652,7 @@ impl ToolExecutor for WebSearchTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false)
+            .for_web_lookup()
             .in_chat(),
         ]
     }
