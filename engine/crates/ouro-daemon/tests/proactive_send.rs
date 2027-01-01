@@ -3391,7 +3391,9 @@ fn a_yes_after_more_talk_waits_for_the_turn_that_reads_it() {
 fn a_yes_after_more_talk_never_joins_a_turn_that_would_miss_an_objection() {
     let (world, _, scheduler) = waiting_jobs(&["dinner"]);
     *world.model.brought.lock().unwrap() = Some(Brought::HoldsBack);
-    assert!(world.deliver_from(FAMILY_PHONE, "ari", &format!("{HOLD} Is it far?")));
+    // A turn with one more step to take, where it reads what came meanwhile.
+    let ask = format!(r#"/tool sense_status {{"note":"{HOLD}"}}"#);
+    assert!(world.deliver_from(FAMILY_PHONE, "ari", &ask));
     world.model.wait_until_held();
     assert!(world.deliver_from(FAMILY_PHONE, "ari", &world.numbered("approve 101")));
     assert!(world.deliver_from(GUEST_PHONE, "ari", "Don't, they have closed."));
