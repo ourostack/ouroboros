@@ -404,21 +404,28 @@ class Pieces(unittest.TestCase):
     def test_together_the_pieces_run_every_test_once(self):
         ran = {}
         with tempfile.TemporaryDirectory() as temp:
-            for tool in "cargo", "rustup":
+            for tool in "cargo", "rustup", "codesign", "python3":
                 with open(os.path.join(temp, tool), "w") as f:
-                    f.write(f'#!/bin/bash\necho "RAN {tool} $*"\n')
+                    f.write(f'#!/bin/bash\necho "RAN {tool} $*"\n[[ -z "${{BREAKS:-}}" || "$*" != *"$BREAKS"* ]]\n')
                 os.chmod(os.path.join(temp, tool), 0o755)
             root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
             env = {k: v for k, v in os.environ.items() if k not in ("RUNNER_ENVIRONMENT", "PIECE")} | {"PATH": f"{temp}:{os.environ['PATH']}"}
             for piece in None, "1/1", *[f"{k + 1}/{q.PIECES}" for k in range(q.PIECES)]:
                 said = subprocess.run(["bash", "engine/tools/queue_macos_tests.sh"], cwd=root, env=env | ({"PIECE": piece} if piece else {}), capture_output=True, text=True, check=True).stdout
-                ran[piece] = [line for line in said.splitlines() if line.startswith("RAN cargo")]
+                ran[piece] = [line for line in said.splitlines() if line.startswith(("RAN cargo", "RAN python3"))]
+            # The gate's failure is the piece's (#6164).
+            failed = subprocess.run(["bash", "engine/tools/queue_macos_tests.sh"], cwd=root, env=env | {"PIECE": f"{q.PIECES}/{q.PIECES}", "BREAKS": "run_lived_in"}, capture_output=True, text=True)
         self.assertEqual(ran["1/1"], ran[None])
         cut = [re.search(r"nextest run --workspace --locked .*--partition hash:(\d+)/(\d+)$", ran[f"{k + 1}/{q.PIECES}"][0]).groups() for k in range(q.PIECES - 1)]
         self.assertEqual(cut, [(str(k + 1), str(q.PIECES - 1)) for k in range(q.PIECES - 1)])
         last = ran[f"{q.PIECES}/{q.PIECES}"]
         self.assertEqual([c for c in ran[None] if c not in last], ["RAN cargo test --locked --workspace"])
         self.assertEqual([c for c in last if c not in ran[None]], ["RAN cargo test --locked --workspace --doc"])
+        self.assertIn("RAN python3 tools/lived-in/run_lived_in.py --mode strict --bin-dir target/debug", last)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        steps = failed.stdout.splitlines()
+        self.assertIn("run_lived_in.py", steps[-1])  # nothing after it ran
+        self.assertTrue(steps[-2].startswith("RAN codesign --force --options runtime"), steps[-2])
 
 
 def here(path):
@@ -613,6 +620,8 @@ class Say(unittest.TestCase):
         self.assertEqual(q.failed_tests(log), ["a::c"])
         log = "        PASS [   0.1s] (1/9) ouro-core a::b\n  TRY 1 FAIL [   0.1s] (2/9) ouro-core a::c\n        \x1b[31mFAIL\x1b[0m [  12.0s] ( 3/99) ouro-daemon::ouro-daemon copies::d\n     SIGABRT [   0.1s] ouro-core a::e\n"
         self.assertEqual(q.failed_tests(log), ["a::c", "copies::d", "a::e"])
+        log = "[lived-in] scenario J: PASS in 3.1s\n[lived-in] scenario K: FAIL in 12.0s (doctor_is_green)\n[lived-in] error: could not download Desk\n"
+        self.assertEqual(q.failed_tests(log), ["scenario K: FAIL in 12.0s (doctor_is_green)", "error: could not download Desk"])
 
 
 if __name__ == "__main__":

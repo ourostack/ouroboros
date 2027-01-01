@@ -360,9 +360,9 @@ def reconcile(builds):
 
 
 def failed_tests(log):
-    """Their names, as `cargo test` and as cargo-nextest say them."""
-    said = re.findall(r"^test (.+?) \.\.\. FAILED$|^ *(?:TRY \d+ )?(?:FAIL|SIGABRT|SIGKILL|SIGSEGV|TIMEOUT|LEAK-FAIL) \[.+?\] (?:\([ \d/]+\) )?\S+ (.+)$", re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", log), re.M)
-    return list(dict.fromkeys(a or b for a, b in said))[:20]
+    """Their names, as `cargo test`, cargo-nextest and the lived-in gate say them."""
+    said = re.findall(r"^\[lived-in\] (error: .+|scenario \w+: FAIL .+)$|^test (.+?) \.\.\. FAILED$|^ *(?:TRY \d+ )?(?:FAIL|SIGABRT|SIGKILL|SIGSEGV|TIMEOUT|LEAK-FAIL) \[.+?\] (?:\([ \d/]+\) )?\S+ (.+)$", re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", log), re.M)
+    return list(dict.fromkeys(next(filter(None, names)) for names in said))[:20]
 
 
 def show(builds):
