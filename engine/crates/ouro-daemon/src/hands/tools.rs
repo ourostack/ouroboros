@@ -273,7 +273,8 @@ fn send_receipt(mut receipt: Value, unannounced: Option<String>) -> String {
     receipt.to_string()
 }
 
-/// Takes out of `sense_status` what tells a guest of the owner's machines, folders and servers.
+/// Takes out of `sense_status` what tells a guest of the owner's machines and folders, or counts
+/// what the agent does for others.
 fn without_private_details(status: &mut Value) {
     let mut drop = |at: &str, keys: &[&str]| {
         if let Some(Value::Object(part)) = status.pointer_mut(at) {
@@ -282,8 +283,7 @@ fn without_private_details(status: &mut Value) {
     };
     drop("/session", &["session_id"]);
     drop("/senses", &["socket_path"]);
-    drop("/mcp_servers", &["servers", "diagnostics"]);
-    drop("/database", &["path"]);
+    drop("", &["lanes", "mcp_servers", "friction", "database"]);
     for entry in status["senses"]["entries"]
         .as_array_mut()
         .into_iter()
@@ -3002,7 +3002,7 @@ impl ToolExecutor for DaemonTools {
             .refusing_guests(),
             ToolDescriptor::new(
                 "sense_status",
-                "Look here before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up. The daemon's live state as JSON: who can start a turn and what each trust may do (`who_can_reach_you`), which companies and copies a chat reaches (`where_it_goes`), senses with who they let in and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, model lanes, friction backlog and `state/ouro.db` size. `not_known` lists what it can't tell: say so. Secrets are redacted; a guest's turn gets no paths or machine names.",
+                "Look here before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up. The daemon's live state as JSON: who can start a turn and what each trust may do (`who_can_reach_you`), which companies and copies a chat reaches (`where_it_goes`), senses with who they let in and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, model lanes, friction backlog and `state/ouro.db` size. `not_known` lists what it can't tell: say so. Secrets are redacted; guests get no paths, machines, lanes or counts.",
                 json!({
                     "type": "object",
                     "properties": {}
@@ -3315,15 +3315,8 @@ impl BundleExtensions {
             .collect()
     }
 
-    /// The plugins and skills, as `sense_status` shows them. A guest gets only how many: their
-    /// problems and notes can name folders on this machine.
-    pub fn report(&self, guest: bool) -> Value {
-        if guest {
-            return json!({
-                "plugins_count": self.plugins.len(),
-                "skills_count": self.skill_names().len(),
-            });
-        }
+    /// The plugins and skills, as `sense_status` shows them to the agent and its owner.
+    pub fn report(&self) -> Value {
         let plugins = self.plugins.iter().map(|p| {
             json!({
                 "name": p.name,

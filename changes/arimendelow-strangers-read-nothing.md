@@ -1,0 +1,1 @@
+A turn that holds a stranger's words, such as one that decides on a call to them, can no longer read anything about the agent: not its status, skills or schedule. When a friend or an acquaintance asks the agent about itself, it no longer sees which model does which work, or how many tool servers, plugins, problems and database rows there are.

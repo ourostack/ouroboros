@@ -199,12 +199,15 @@ fn look_up_tool_indexes_ranks_redacts_secrets_and_enforces_trust() {
     assert_eq!(f_hits[0]["id"], "ari");
 
     // Everyone below that is refused.
-    for trust in [Trust::Stranger, Trust::Friend] {
+    for (trust, why) in [
+        (Trust::Stranger, "from a stranger"),
+        (Trust::Friend, "needs Own or Family trust"),
+    ] {
         clock.advance(10);
         let mut low = own(r#"/tool look_up {"query":"FTS5"}"#);
         low.trust = trust;
         let denied = d.run_turn(&low, &SyntheticModel).unwrap().text;
-        assert!(denied.contains("needs Own or Family trust"), "{denied}");
+        assert!(denied.contains(why), "{denied}");
     }
 }
 

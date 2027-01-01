@@ -154,7 +154,7 @@ fn private_memory_tools_are_offered_and_found_only_for_own_and_family() {
         let deferred = settings.get("frontTools").is_some();
         let dir = tempfile::tempdir().unwrap();
         let d = daemon(&bundle(dir.path(), settings)).0;
-        for trust in Trust::ALL {
+        for trust in Trust::ALL.into_iter().filter(|t| *t > Trust::Stranger) {
             let model = Scripted::new(|n, _| match n {
                 0 => ask(
                     "find",

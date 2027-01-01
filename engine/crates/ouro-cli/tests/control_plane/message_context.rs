@@ -91,13 +91,20 @@ fn check_access(messages: &[Message], level: &str) {
         .find_map(|block| match block {
             ContentBlock::ToolResult {
                 content, is_error, ..
-            } => {
-                assert!(!is_error, "{content}");
-                Some(serde_json::from_str::<Value>(content).unwrap())
-            }
+            } => Some((content, *is_error)),
             _ => None,
         })
         .expect("sense_status ran");
+    // Refused because of the trust the tool was called with.
+    if level == "Stranger" {
+        return assert!(
+            status.1 && status.0.contains("from a stranger"),
+            "{}",
+            status.0
+        );
+    }
+    assert!(!status.1, "{}", status.0);
+    let status: Value = serde_json::from_str(status.0).unwrap();
     assert_eq!(
         status["session"]["effective_trust"],
         level.to_ascii_lowercase()

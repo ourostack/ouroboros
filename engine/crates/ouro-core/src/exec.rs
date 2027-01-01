@@ -2689,6 +2689,7 @@ pub fn offered_tools(tools: &dyn ToolExecutor, trust: Trust) -> Vec<ToolDescript
     let mut offered = tools.descriptors();
     offered.retain(|d| {
         let refused = (d.refuses_guests && trust.is_guest())
+            || d.refuses_strangers(trust)
             || (trust < Trust::Family && d.family_requirement == crate::FamilyRequirement::Always);
         let owner_can_approve =
             trust >= Trust::Friend && d.effect == Effect::Consequential && d.confirm;
