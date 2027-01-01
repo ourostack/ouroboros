@@ -3077,7 +3077,9 @@ def scenario_c(ctx: Context) -> ScenarioResult:
         ok2 = w.wait_reply("li-c-2", a2)
         w.deliver("li-c-3", m3)
         ok3 = w.wait_reply("li-c-3", a3)
-        asked2, asked3 = w.model.asked(m2), w.model.asked(m3)
+        # The turn after an unconfirmed reply names the message it answered, so match the ending.
+        asked2 = w.model.requests_where(when_user_ends_with(m2))
+        asked3 = w.model.requests_where(when_user_ends_with(m3))
         history2 = asked2[-1].prior_texts() if asked2 else []
         continues = all(any(part in t for t in history2) for part in (m1, a1))
         sees = bool(asked3) and all(any(part in t for t in asked3[-1].prior_texts())

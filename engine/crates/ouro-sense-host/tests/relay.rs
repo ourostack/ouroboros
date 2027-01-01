@@ -1398,7 +1398,7 @@ fn a_hand_off_settles_nothing_the_person_is_owed() {
 }
 
 /// Another copy of the agent that answers whatever this one is working on.
-struct AnswersFirst;
+pub struct AnswersFirst;
 
 impl Copies for AnswersFirst {
     fn alone(&self) -> bool {
