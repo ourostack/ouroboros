@@ -2865,3 +2865,27 @@ fn a_send_still_going_is_left_alone_when_another_sense_connects() {
     client.shutdown();
     other.lock().unwrap().take().unwrap().shutdown();
 }
+
+/// iMessage is the only sense that comes back, and nothing else has the host look again.
+#[test]
+fn a_cut_off_send_is_given_up_when_only_imessage_comes_back() {
+    use ouro_core::exec::Trust;
+    use ouro_sense_host::config::{SenseBinding, TransportBinding};
+    let rig = rig_with(streaming_runner(Arc::default()), |c| {
+        c.outage_replay.tick = Some(std::time::Duration::from_millis(20));
+        let transports = vec![TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Friend,
+        }];
+        let imessage = SenseBinding::new("imessage", "tok-imessage", transports, true);
+        c.senses.push(imessage);
+    });
+    let key = "tool:send_message:chat-dm:home:1:d";
+    stuck_on(&rig, "chat-dm", key, now_ms() - 3_600_000);
+    let client = connect_as(&rig, "imessage", Scripted::new(|_, _| Ok(())));
+    wait_for("it to be given up", || {
+        let sent = rig.store.get_side_effect(key).unwrap().unwrap();
+        sent.status == SideEffectStatus::Unknown
+    });
+    client.shutdown();
+}
