@@ -129,8 +129,8 @@ impl A2AHealthReport {
                 HealthStatus::Error,
                 Some(format!(
                     "the relay at {url} doesn't know this agent, so agents with no direct route \
-                     can't reach you. Register with a new invite: sense-a2a join-relay {url} \
-                     --bundle <this agent's bundle>"
+                     can't reach you. Register with a new invite: ouro a2a relay join {url} \
+                     --agent <this agent>"
                 )),
             );
         }

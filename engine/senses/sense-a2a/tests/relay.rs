@@ -640,8 +640,9 @@ fn health_and_the_probe_say_when_the_relay_does_not_know_the_agent() {
     until("health says so", || {
         let (status, detail) = lost.sense.health().protocol_health();
         status == HealthStatus::Error
-            && detail
-                .is_some_and(|d| d.contains("doesn't know this agent") && d.contains("join-relay"))
+            && detail.is_some_and(|d| {
+                d.contains("doesn't know this agent") && d.contains("ouro a2a relay join")
+            })
     });
     let said = lost.sense.handler().probe().unwrap_err().message;
     assert!(said.contains("doesn't work: it answered 401"), "{said}");
