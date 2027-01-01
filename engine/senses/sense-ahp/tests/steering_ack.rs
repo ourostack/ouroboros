@@ -930,3 +930,23 @@ fn after_a_restart_a_steering_message_follows_the_message_it_was_sent_after() {
     assert_eq!(rig.host.next_inbound().1.idempotency_key, pending_key("s1"));
     rig.sense.shutdown();
 }
+
+#[test]
+fn a_steering_message_refused_for_good_is_no_longer_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("ahp.json");
+    let saved = || std::fs::read_to_string(&state).unwrap().contains(STEER);
+    let mut rig = open(T, Some(&state));
+    rig.app.dispatch(prompt("t1", "Write the release notes"));
+    rig.host.next_inbound();
+    rig.host.script(&[Answer::Hold]);
+    rig.app.dispatch(steering("s1", words(STEER)));
+    let (held, _) = rig.host.next_inbound();
+    assert!(saved());
+
+    rig.host.answer(held, Answer::Refuse(code::TERMINAL));
+    rig.app.action("chat/responsePart");
+    rig.app.chat();
+    assert!(!saved(), "a crash now would send it again");
+    rig.sense.shutdown();
+}

@@ -487,6 +487,13 @@ fn a_refused_approval_answer_stays_pending_in_the_app() {
             "toolCallId": ready["toolCallId"], "approved": true, "selectedOptionId": "approve"}),
     );
     assert!(response.get("error").is_none(), "{response}");
+    let first = next_inbound(&host).idempotency_key;
+    let rejected = app.action("chat/toolCallConfirmed");
+    assert_eq!(rejected["origin"]["clientSeq"], 2, "{rejected}");
+    assert!(
+        rejected["rejectionReason"].is_string(),
+        "the app takes back what it showed: {rejected}"
+    );
     let notification = app.action("chat/responsePart")["action"]["part"].clone();
     assert_eq!(notification["kind"], "systemNotification");
     assert!(
@@ -503,6 +510,18 @@ fn a_refused_approval_answer_stays_pending_in_the_app() {
         .find(|part| part["toolCall"]["toolCallId"] == ready["toolCallId"])
         .unwrap();
     assert_eq!(call["toolCall"]["status"], "pending-confirmation");
+
+    // Answered again, it is a new answer to the host, not the refused one come again.
+    host.accepts
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    app.dispatch(
+        3,
+        json!({"type": "chat/toolCallConfirmed", "turnId": ready["turnId"],
+            "toolCallId": ready["toolCallId"], "approved": true, "selectedOptionId": "approve"}),
+    );
+    assert_ne!(next_inbound(&host).idempotency_key, first);
+    let confirmed = app.action("chat/toolCallConfirmed");
+    assert!(confirmed.get("rejectionReason").is_none(), "{confirmed}");
     sense.shutdown();
 }
 

@@ -90,7 +90,7 @@ The status is 200 when `ok` is true and 503 when it is false. A non-loopback `Ho
 
 **Attached files reach Ouroboros.** Files attached inline to a prompt are staged (see `--staging-dir`) and reach the model, up to 10 files of 25 MiB each, and a prompt can be a picture alone. A file's type comes from its bytes where they show it, and a type the daemon does not accept is refused. Attachments sent as links are not fetched; the model reads a line naming each attachment it did not get.
 
-**History survives restarts.** With `--state-file`, the session and chat links the app holds keep working after a restart, and each chat keeps reaching the same Ouroboros conversation. Queued and steering messages the daemon had not taken yet are sent after the restart, in order, each once. A chat shows its latest 50 turns, and the app pages in older ones (`fetchTurns`).
+**History survives restarts.** With `--state-file`, the session and chat links the app holds keep working after a restart, and each chat keeps reaching the same Ouroboros conversation. Queued and steering messages the daemon had not taken yet are sent after the restart, in order, each once. One the daemon cannot take within 15 seconds of its turn shows as failed, and is not sent later. A chat shows its latest 50 turns, and the app pages in older ones (`fetchTurns`).
 
 **A slow app never holds anything up.** Each connection has its own outgoing queue. Streamed text still waiting to be sent merges into one message, so a slow app gets fewer, larger updates. An app that falls more than 4,096 messages or 32 MiB behind is disconnected, and it catches up from a fresh snapshot when it reconnects. Its stop requests, the daemon and other apps are never kept waiting.
 
