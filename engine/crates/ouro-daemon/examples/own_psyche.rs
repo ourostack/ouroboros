@@ -9,8 +9,8 @@
 //!
 //! Some moments are in a Teams or iMessage chat, whose turn holds no tool that writes: the change
 //! has to go through `hand_off` to a job of its own. Those go through the sense host and the
-//! scheduler, with that sense's own capabilities, until nothing is left to run. A round that met a
-//! model error, never told the person, or set something for much later is listed as not counted.
+//! scheduler, with that sense's own capabilities, until nothing is left to run. One that met a
+//! model error, or set something for much later, is listed as not counted.
 //!
 //! `ONLY` in the environment plays just the moments whose name starts with it, such as `in `.
 //!
@@ -244,7 +244,8 @@ impl ModelExecutor for StandIn {
 
 /// The model, waiting out a rate limit, since a round played again from the start meets the same one.
 /// It keeps the first error until the round looks: the sense host and the scheduler try again by
-/// themselves, so a later answer would hide that the round isn't what the model first did.
+/// themselves, so a later answer would hide that the round isn't what the model first did. A
+/// cancelled call isn't one: the engine lets go of a slow answer in a chat and asks for a word.
 struct Heard {
     model: Model,
     error: Arc<Mutex<Option<String>>>,
@@ -252,20 +253,37 @@ struct Heard {
 
 impl ModelExecutor for Heard {
     fn complete(&self, r: &ModelRequest, stop: &CancelToken) -> Result<ModelStream, ModelError> {
+        let first = Arc::clone(&self.error);
+        let keep = move |e: &ModelError| {
+            if !matches!(e, ModelError::Cancelled) {
+                first.lock().unwrap().get_or_insert_with(|| e.to_string());
+            }
+        };
         let mut waits = 0;
         loop {
             let answer = self.model.complete(r, stop);
-            let events: Result<Vec<_>, _> = answer.and_then(Iterator::collect);
-            if matches!(events, Err(ModelError::RateLimited { .. })) && waits < LIMIT_WAITS {
-                waits += 1;
-                std::thread::sleep(Duration::from_secs(30));
-                continue;
+            // The limit can also be the first thing said in the answer.
+            let answer = answer.and_then(|mut events| match events.next() {
+                Some(Err(e)) => Err(e),
+                event => Ok(event.into_iter().chain(events)),
+            });
+            match answer {
+                Err(ModelError::RateLimited { .. }) if waits < LIMIT_WAITS => {
+                    waits += 1;
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+                Err(e) => {
+                    keep(&e);
+                    return Err(e);
+                }
+                Ok(events) => {
+                    return Ok(Box::new(events.inspect(move |event| {
+                        if let Err(e) = event {
+                            keep(e);
+                        }
+                    })));
+                }
             }
-            if let Err(e) = &events {
-                let mut first = self.error.lock().unwrap();
-                first.get_or_insert_with(|| e.to_string());
-            }
-            return Ok(Box::new(events?.into_iter().map(Ok)));
         }
     }
 }
@@ -390,11 +408,17 @@ fn in_chat(
             if !look.habits_ran.is_empty() {
                 return Err("a habit ran, so a change may not be the chat's".into());
             }
-            // A wake that told nobody is due again later. A job that asked something is over here.
+            // A wake that told nobody is due again later. A job that asked something stays
+            // watching for an answer, which nobody here gives, so it is over.
             let tasks = store.list_scheduled_tasks().map_err(|e| e.to_string())?;
-            // A job that waits on a command or a later look is watching, and not over.
+            let jobs = store.list("hand_offs").map_err(|e| e.to_string())?;
+            let asked = |id: &str| {
+                let mut asking = jobs.iter().filter(|job| job.body["question"].is_string());
+                asking.any(|job| job.id == id)
+            };
+            // One that waits on a command or a later look is watching too, and isn't.
             let live = |t: &&ouro_arc::ScheduledTask| {
-                matches!(t.status.as_str(), "active" | "running" | "watching")
+                matches!(t.status.as_str(), "active" | "running" | "watching") && !asked(&t.id)
             };
             let waits = tasks.iter().any(|t| live(&t));
             let too_late = now_ms() + TURN.as_millis() as u64;
@@ -663,7 +687,7 @@ fn main() -> ExitCode {
                 }
             }
             table.live(moment.name, &|provider, model, then| {
-                // Every call has waited for the limit already, so the table needn't play it again.
+                // The call that met the limit has waited already, so the table needn't play it again.
                 play(moment, provider, model, then)
                     .map(row)
                     .map_err(|e| e.replace("rate limited", "still limited after the wait"))
