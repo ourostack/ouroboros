@@ -207,6 +207,8 @@ enum IngressApprovalContext {
 }
 
 struct PlannedRetry {
+    /// The row it has when it was handed over to wait for its chat.
+    handed_row: String,
     key: String,
     expected_digest: String,
     attempt: u32,
@@ -2435,6 +2437,13 @@ impl Host {
         lock(&self.inner.active_keys).contains(&key)
     }
 
+    /// Whether a hand-off still tries to send `params`, now or once it comes up again.
+    fn hand_off_is_open(&self, sense_id: &str, params: &OutboundParams) -> bool {
+        let key = relay::turn_key(sense_id, &params.transport, &params.idempotency_key);
+        let turn = self.inner.store.turn_attempt(&key).ok().flatten();
+        turn.is_some_and(|t| matches!(t.status, TurnStatus::Pending | TurnStatus::Running))
+    }
+
     /// Whose chat `session` is: who its running turn answers, or who last wrote in it, with the
     /// sense they wrote through and [`relay::asked`]. For a session that is no chat, the last to
     /// write in the chat `named` by its sense and conversation. `None` when nobody has, when they
@@ -3222,17 +3231,26 @@ impl Host {
                 self.confirm_reminder(job, Say::Done);
                 return true;
             };
-            if matches!(store.get_side_effect(handed.key), Ok(None)) {
+            let nothing_went = match store.get_side_effect(handed.key) {
+                Ok(None) => true,
+                // One refused for good, as by a call that has ended, never goes under this key:
+                // its writer hears of it now.
+                Ok(Some(sent)) => {
+                    sent.status == SideEffectStatus::Cleared
+                        && matches!(store.refused_for_good(handed.key), Ok(false))
+                }
+                Err(_) => false,
+            };
+            if nothing_went {
                 // It certainly didn't go out, so it can go later. A pause or a sense that left ends
                 // when it ends, however often the sense comes back meanwhile, so it isn't a try.
                 let held = self.check_unprompted(&job.sense_id).is_err();
-                let _ = if held || !self.is_connected(&job.sense_id) {
-                    store.defer_waiting_turn(&job.key, ctx.attempt)
+                if held || !self.is_connected(&job.sense_id) {
+                    let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
+                    self.book_replay(job, ctx.attempt);
                 } else {
-                    let max = self.inner.config.max_turn_attempts;
-                    store.fail_turn(&job.key, &error, max).map(|_| ())
-                };
-                self.book_replay(job, ctx.attempt);
+                    self.fail_handed(job, ctx.attempt, &error);
+                }
                 return false;
             }
             unsure = true;
@@ -3319,11 +3337,86 @@ impl Host {
         }
     }
 
+    /// Has the handed message `job` tried again later, or puts on record that it was the last try.
+    fn fail_handed(&self, job: &Job, attempt: u32, error: &str) {
+        let (key, max) = (&job.key, self.inner.config.max_turn_attempts);
+        if let Ok(TurnStatus::Abandoned) = self.inner.store.fail_turn(key, error, max) {
+            self.report_given_up(key, error);
+        }
+        self.book_replay(job, attempt);
+    }
+
+    /// Puts on record that nothing sends the handed message journaled as `row` any more, when it is
+    /// one that never arrived: its writer was told it goes out. It never says of one that may have
+    /// arrived that it didn't, or the agent would send it twice.
+    fn report_given_up(&self, row: &str, why: &str) {
+        let Some(params) = self.handed_params(row).ok().flatten() else {
+            return;
+        };
+        let Some(handed) = Handed::of(&params) else {
+            return;
+        };
+        let store = &self.inner.store;
+        let symptom = match store.get_side_effect(handed.key) {
+            Ok(Some(sent)) if sent.receipt.is_some() => return,
+            // It may still arrive: whoever settles that send reports it.
+            Ok(Some(sent)) if sent.status == SideEffectStatus::Attempted => {
+                self.inner.replays.request_sweep();
+                self.start_replay_thread();
+                return;
+            }
+            Ok(None) => "A message that waited for a busy chat was never sent on its own",
+            Ok(Some(sent)) if sent.status == SideEffectStatus::Cleared => {
+                "A message that waited for a busy chat never went out"
+            }
+            _ => "A message that waited for a busy chat may not have arrived",
+        };
+        self.inner.runner.report_friction(&FrictionNote {
+            session_id: handed.from.into(),
+            component: "sense_host".into(),
+            symptom: symptom.into(),
+            fingerprint: format!("handed-given-up-{}", handed.id()),
+            evidence: format!(
+                "For `{}`, from session `{}`: {why}\n\n{}",
+                params.conversation_id, handed.from, handed.text
+            ),
+        });
+    }
+
+    /// Puts the handed message journaled as `row` on record if it was given up while its send was
+    /// still to be settled, which it now is, or will be in no other way.
+    fn report_if_given_up(&self, row: &str) {
+        let turn = self.inner.store.turn_attempt(row).ok().flatten();
+        if turn.is_some_and(|turn| turn.status == TurnStatus::Abandoned) {
+            self.report_given_up(row, "too many failed attempts");
+        }
+    }
+
+    /// The same for the message `params` sends, when the sense it was handed to may not be the one
+    /// that is connected.
+    fn report_if_given_up_anywhere(&self, params: &OutboundParams) {
+        for sense in &self.inner.config.senses {
+            self.report_if_given_up(&relay::turn_key(
+                &sense.sense_id,
+                &params.transport,
+                &params.idempotency_key,
+            ));
+        }
+    }
+
+    /// What was journaled as `row`, when anything was.
+    fn handed_params(&self, row: &str) -> Result<Option<InboundParams>, String> {
+        let journaled = "SELECT json_extract(payload, '$.params') FROM inbound_journal \
+                         WHERE idempotency_key = ?1";
+        let found = self.inner.store.find_payload(journaled, &[row]);
+        (found.map_err(|e| e.to_string())?)
+            .map(|p| serde_json::from_value(p).map_err(|e| e.to_string()))
+            .transpose()
+    }
+
     fn record_left_out(&self, job: &Job, attempt: u32, told: &Result<(), String>) {
         if let Err(error) = told {
-            let max = self.inner.config.max_turn_attempts;
-            let _ = self.inner.store.fail_turn(&job.key, error, max);
-            self.book_replay(job, attempt);
+            self.fail_handed(job, attempt, error);
         }
         self.emit(
             "relay_left_out",
@@ -8677,6 +8770,18 @@ impl Host {
                         true,
                     );
                 }
+                // A handed one stays free to go, as in [`Self::send_unprompted`]: its hand-off is
+                // still open here, and tries it again.
+                if self.hand_off_is_open(&link.sense_id, params)
+                    && matches!(
+                        self.inner.store.clear_attempt(key, attempt, self.now()),
+                        Ok(true)
+                    )
+                {
+                    let refused = [("key", json!(key)), ("error", json!(error.to_string()))];
+                    self.emit("outbound_refused", Level::Warn, &refused);
+                    return true;
+                }
                 if let Err(error) =
                     self.inner
                         .store
@@ -9798,6 +9903,28 @@ impl Host {
                     _ => e.to_string(),
                 };
                 let detail = failure_detail(&self.inner.config.redactor, &why);
+                // A hand-off that is still open tries it again, so this attempt is only cleared.
+                // Anyone else hears below that it was refused for good.
+                if e.may_go_later()
+                    && self.hand_off_is_open(sense_id, params)
+                    && matches!(
+                        store.clear_attempt(idempotency_key, attempt, self.now()),
+                        Ok(true)
+                    )
+                {
+                    self.emit(
+                        "outbound_refused",
+                        Level::Warn,
+                        &[
+                            ("sense_id", json!(sense_id)),
+                            ("key", json!(idempotency_key)),
+                            ("error", json!(detail)),
+                        ],
+                    );
+                    return Err(format!(
+                        "nothing was sent through sense `{sense_id}`: {detail}"
+                    ));
+                }
                 if attempt == 1
                     && (e == LinkError::BeforeWrite
                         || (imessage && e.imessage_refused())
@@ -10313,6 +10440,7 @@ impl Host {
             if settled {
                 self.alert("outbound_unknown", key, why);
                 self.tell_agent(params, why);
+                self.report_if_given_up_anywhere(params);
             }
             settled
         }))
@@ -10335,6 +10463,7 @@ impl Host {
         };
         let links: Vec<Arc<SenseLink>> = lock(&self.inner.links).values().cloned().collect();
         let (mut handled, mut waiting) = (0, receipt_waiting);
+        let mut settling = Vec::new();
         for rec in rows.iter().filter(|r| r.action == method::OUTBOUND) {
             let key = rec.idempotency_key.as_str();
             match store.has_saved_receipt(key) {
@@ -10373,7 +10502,9 @@ impl Host {
                 waiting = true;
                 continue;
             }
+            let handed_row = relay::turn_key(&link.sense_id, &params.transport, key);
             if link.sense_id == "imessage" {
+                settling.push((key, handed_row));
                 handled += 1;
                 waiting |= !self.recover_imessage(link, key, rec.attempts, &rec.digest);
                 continue;
@@ -10403,15 +10534,18 @@ impl Host {
                     waiting = true;
                     continue;
                 };
+                settling.push((key, handed_row));
                 let approval = self.outbound_approval_identity(key, &params);
                 waiting |= !self.send_and_settle(link, &params, approval, Some(attempt));
             } else if !matches!(store.expire_attempt(key, rec.attempts, now), Ok(true)) {
                 waiting = true;
                 continue;
             } else if let Some(why) = why {
+                settling.push((key, handed_row));
                 self.alert("outbound_unknown", key, why);
                 self.tell_agent(&params, why);
             } else {
+                settling.push((key, handed_row));
                 self.alert(
                     "outbound_digest_mismatch",
                     key,
@@ -10419,6 +10553,12 @@ impl Host {
                 );
             }
             handled += 1;
+        }
+        for (key, handed_row) in settling {
+            if matches!(store.get_side_effect(key), Ok(Some(rec)) if rec.status != SideEffectStatus::Attempted)
+            {
+                self.report_if_given_up(&handed_row);
+            }
         }
         self.inner.replays.end_sweep(requests, waiting);
         if handled > 0 {
@@ -10488,6 +10628,7 @@ impl Host {
                 if self.handing_off(sense_id, &params) {
                     continue;
                 }
+                let handed_row = relay::turn_key(sense_id, &params.transport, &eff.idempotency_key);
                 if params.transport == "imessage"
                     && !self.owns_transport(sense_id, &params.transport)
                 {
@@ -10507,6 +10648,7 @@ impl Host {
                         && rec.status == SideEffectStatus::Attempted
                     {
                         retries.push(PlannedRetry {
+                            handed_row,
                             key: eff.idempotency_key,
                             expected_digest: eff.digest,
                             attempt: rec.attempts,
@@ -10531,6 +10673,7 @@ impl Host {
                         "a send was in flight at the crash and the sense cannot confirm it; not resending",
                     );
                     self.tell_agent(&params, "the sense cannot confirm it");
+                    self.report_if_given_up_anywhere(&params);
                     continue;
                 }
                 if !self.owns_transport(sense_id, &params.transport) {
@@ -10550,21 +10693,31 @@ impl Host {
                             continue;
                         }
                         if let Some(why) = self.too_late_to_resend(rec, now) {
-                            let _ = store.quarantine_side_effect(&eff.idempotency_key, now);
+                            // A sweep that settled it first has reported it.
+                            let expired =
+                                store.expire_attempt(&eff.idempotency_key, rec.attempts, now);
                             self.alert("outbound_unknown", &eff.idempotency_key, why);
                             self.tell_agent(&params, why);
+                            if matches!(expired, Ok(true)) {
+                                self.report_if_given_up(&handed_row);
+                            }
                             continue;
                         }
                         if !Self::retry_matches(rec, &stored, &eff.digest) {
-                            let _ = store.quarantine_side_effect(&eff.idempotency_key, now);
+                            let expired =
+                                store.expire_attempt(&eff.idempotency_key, rec.attempts, now);
                             self.alert(
                                 "outbound_digest_mismatch",
                                 &eff.idempotency_key,
                                 "journaled outbound digest does not match stored payload; quarantined without resending",
                             );
+                            if matches!(expired, Ok(true)) {
+                                self.report_if_given_up(&handed_row);
+                            }
                             continue;
                         }
                         retries.push(PlannedRetry {
+                            handed_row,
                             key: eff.idempotency_key,
                             expected_digest: eff.digest,
                             attempt: rec.attempts,
@@ -10606,6 +10759,10 @@ impl Host {
         }) {
             for key in turns.abandoned {
                 self.alert("turn_abandoned", &key, "too many failed attempts");
+                // One whose send is tried again waits for what comes of that.
+                if retries.iter().all(|retry| retry.handed_row != key) {
+                    self.report_given_up(&key, "too many failed attempts");
+                }
             }
             let stale_before = self
                 .now()
@@ -10641,68 +10798,71 @@ impl Host {
         (retries, replays)
     }
 
+    fn retry_send(&self, link: &Arc<SenseLink>, retry: &PlannedRetry) {
+        let store = &self.inner.store;
+        let now = self.now();
+        if link.sense_id == "imessage" {
+            if !self.recover_imessage(link, &retry.key, retry.attempt, &retry.expected_digest) {
+                self.inner.replays.request_sweep();
+                self.start_replay_thread();
+            }
+            return;
+        }
+        let Some(stored) = self.verified_side_effect_retry_pair(&retry.key, &retry.expected_digest)
+        else {
+            if let Ok((Some(cur), Some(cur_stored))) = store.get_side_effect_and_payload(&retry.key)
+                && cur.status == SideEffectStatus::Attempted
+                && (cur.digest.is_empty()
+                    || !ct_eq_bytes(
+                        cur.digest.as_bytes(),
+                        digest_of(&cur_stored.payload).as_bytes(),
+                    ))
+            {
+                let _ = store.quarantine_side_effect(&retry.key, now);
+                self.alert(
+                    "outbound_digest_mismatch",
+                    &retry.key,
+                    "journaled outbound digest does not match stored payload; quarantined without resending",
+                );
+            }
+            return;
+        };
+        let Ok(params) = serde_json::from_value::<OutboundParams>(stored.payload.clone()) else {
+            self.alert(
+                "outbound_unknown",
+                &retry.key,
+                "no stored payload to resend",
+            );
+            return;
+        };
+        if let Ok(attempt) = store.retry_with_same_key(&retry.key, now) {
+            let approval = self.outbound_approval_identity(&retry.key, &params);
+            self.send_and_settle(link, &params, approval, Some(attempt));
+        }
+    }
+
     fn execute_recovery(
         &self,
         link: &Arc<SenseLink>,
         retries: Vec<PlannedRetry>,
         replays: Vec<Job>,
     ) {
-        let store = &self.inner.store;
-        let now = self.now();
         for retry in retries {
             if self.holds_unasked(&link.sense_id, &retry.key) {
                 self.inner.replays.request_sweep();
                 self.start_replay_thread();
-                continue;
+            } else {
+                self.retry_send(link, &retry);
             }
-            if link.sense_id == "imessage" {
-                if !self.recover_imessage(link, &retry.key, retry.attempt, &retry.expected_digest) {
-                    self.inner.replays.request_sweep();
-                    self.start_replay_thread();
-                }
-                continue;
-            }
-            let Some(stored) =
-                self.verified_side_effect_retry_pair(&retry.key, &retry.expected_digest)
-            else {
-                if let Ok((Some(cur), Some(cur_stored))) =
-                    store.get_side_effect_and_payload(&retry.key)
-                    && cur.status == SideEffectStatus::Attempted
-                    && (cur.digest.is_empty()
-                        || !ct_eq_bytes(
-                            cur.digest.as_bytes(),
-                            digest_of(&cur_stored.payload).as_bytes(),
-                        ))
-                {
-                    let _ = store.quarantine_side_effect(&retry.key, now);
-                    self.alert(
-                        "outbound_digest_mismatch",
-                        &retry.key,
-                        "journaled outbound digest does not match stored payload; quarantined without resending",
-                    );
-                }
-                continue;
-            };
-            let Ok(params) = serde_json::from_value::<OutboundParams>(stored.payload.clone())
-            else {
-                self.alert(
-                    "outbound_unknown",
-                    &retry.key,
-                    "no stored payload to resend",
-                );
-                continue;
-            };
-            if let Ok(attempt) = store.retry_with_same_key(&retry.key, now) {
-                let approval = self.outbound_approval_identity(&retry.key, &params);
-                self.send_and_settle(link, &params, approval, Some(attempt));
-            }
+            // Only now is it known whether it arrived after all.
+            self.report_if_given_up(&retry.handed_row);
         }
         for job in replays {
             let key = job.key.clone();
             // One that failed is tried again unprompted, as in [`Self::poll_outage_replays`]. One
             // that only the lost connection or a restart cut off is still being answered, and so is
             // one whose sender couldn't be looked up. A handed message holds itself as it comes up.
-            let tried = store.turn_attempt(&key).ok().flatten();
+            let tried = self.inner.store.turn_attempt(&key).ok().flatten();
             let unprompted = owed::is_owed_replay(&key)
                 || job.is_unasked()
                 || (!job.is_handed()
@@ -10975,6 +11135,7 @@ impl Host {
             if let Some(booking) = claimed.get(&key) {
                 self.look_for_owed(&booking.sense_id, now);
             }
+            self.report_given_up(&key, "too many failed attempts");
         }
         for t in turns.replay {
             let Some(booking) = claimed.get(&t.inbound_key) else {

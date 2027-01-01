@@ -24,6 +24,7 @@ use ouro_core::exec::Trust;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 /// The `transport_meta` key marking a relayed item, holding the session it came from.
 pub const RELAY_META: &str = "relay";
@@ -252,6 +253,12 @@ impl<'a> Handed<'a> {
 
     pub fn journal_key(&self) -> String {
         journal_key(self.key)
+    }
+
+    /// Its short name, the same after a restart.
+    pub(crate) fn id(&self) -> String {
+        let hash = Sha256::digest(self.key);
+        hash[..8].iter().map(|b| format!("{b:02x}")).collect()
     }
 
     pub fn meta(&self, trust: Trust) -> Value {

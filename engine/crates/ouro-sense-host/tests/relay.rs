@@ -1737,3 +1737,146 @@ fn the_same_text_goes_again_and_the_host_knows_it_went_before() {
     assert_eq!(rec.texts(), vec!["Thanks, that did it."; 3]);
     client.shutdown();
 }
+
+/// Nothing of it went out, and the sense knows: it is tried again as it is. A failure that says
+/// less has its writer woken instead, since it may have arrived.
+#[test]
+fn a_line_that_certainly_failed_goes_out_later() {
+    for certain in [true, false] {
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let then: Then = Box::new(|_, _| TurnReply::Silent);
+        let chat = Chat::on(clock.clone(), false, then);
+        assert_eq!(relay(&chat.rig, LINK, "h29"), Relayed::Handed);
+        let refused = RpcError::new(code::RETRYABLE, "offline");
+        let refused = if certain {
+            refused.nothing_sent()
+        } else {
+            refused
+        };
+        *chat.rec.refusal.lock().unwrap() = Some(refused);
+        chat.hold.release();
+        assert!(chat.rig.host.wait_idle(T));
+        let tries = || chat.rec.texts().iter().filter(|t| *t == LINK).count();
+        assert_eq!(tries(), 1);
+        *chat.rec.refusal.lock().unwrap() = None;
+        for _ in 0..5 {
+            clock.advance(60_000);
+            chat.rig.host.poll_outage_replays();
+            assert!(chat.rig.host.wait_idle(T));
+        }
+        assert_eq!(tries(), if certain { 2 } else { 1 });
+        let told = chat.runner.left_out.lock().unwrap().len();
+        assert_eq!(told, usize::from(!certain));
+        chat.client.shutdown();
+    }
+}
+
+/// A call that has ended never takes the line, so its writer hears of it at once.
+#[test]
+fn a_line_for_a_call_that_ended_goes_back_to_its_writer() {
+    let hold = Arc::new(Hold::default());
+    let h = hold.clone();
+    let runner = FnRunner::new(move |_, _| {
+        h.arrive_and_wait();
+        TurnReply::Silent
+    });
+    let rig = rig_with(runner.clone(), |_| {});
+    let (client, rec) = connect(&rig.host, "voice", "tok-voice", text_caps());
+    assert!(client.wait_connected(T));
+    let asked = inbound("phone", "c1", "+15550100", "k1", "is it done?");
+    client.send_inbound(&asked).unwrap();
+    hold.wait_arrived();
+    let line = handed(LINK, "tool:send_message:cli:s1:0f");
+    let relayed = rig.host.relay("voice", "c1", &line, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    *rec.refusal.lock().unwrap() = Some(RpcError::call_ended());
+    hold.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), [LINK]);
+    let told = runner.left_out.lock().unwrap().clone();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, LINK);
+    client.shutdown();
+}
+
+/// iMessage refuses a direct send for good, because its caller hears of it. Nobody hears of a line
+/// that waited, so the host tries that one again.
+#[test]
+fn a_line_that_imessage_certainly_refused_goes_out_later() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let hold = Arc::new(Hold::default());
+    let h = hold.clone();
+    let runner = FnRunner::new(move |_, _| {
+        h.arrive_and_wait();
+        TurnReply::Silent
+    });
+    let rig = rig_on(clock.clone(), runner.clone(), |c| {
+        let transports = vec![TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Family,
+        }];
+        c.senses
+            .push(SenseBinding::new("imessage", "tok-im", transports, true));
+    });
+    let (client, rec) = connect(&rig.host, "imessage", "tok-im", text_caps());
+    assert!(client.wait_connected(T));
+    let asked = inbound("imessage", "c1", "dana-ext", "k1", "is it done?");
+    client.send_inbound(&asked).unwrap();
+    hold.wait_arrived();
+    let line = handed(LINK, "tool:send_message:cli:s1:0f");
+    let relayed = rig.host.relay("imessage", "c1", &line, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    let refused = RpcError::new(code::TERMINAL, "not connected").nothing_sent();
+    *rec.refusal.lock().unwrap() = Some(refused);
+    hold.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), [LINK]);
+
+    let direct = "tool:send_message:cli:s2:0f";
+    for _ in 0..2 {
+        let told = rig.host.send_proactive("imessage", "c1", "hello", direct);
+        assert!(told.unwrap_err().contains("refused"));
+    }
+    assert_eq!(rec.texts(), [LINK, "hello"], "a direct one is not retried");
+
+    *rec.refusal.lock().unwrap() = None;
+    for _ in 0..5 {
+        clock.advance(60_000);
+        rig.host.poll_outage_replays();
+        assert!(rig.host.wait_idle(T));
+    }
+    assert_eq!(rec.texts(), [LINK, "hello", LINK]);
+    assert!(runner.left_out.lock().unwrap().is_empty());
+    client.shutdown();
+}
+
+/// The sense refuses it every time. Its writer was told it goes out, so giving it up goes on record.
+#[test]
+fn a_line_that_is_given_up_goes_on_record() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let chat = Chat::on(clock.clone(), false, Box::new(|_, _| TurnReply::Silent));
+    assert_eq!(relay(&chat.rig, LINK, "h31"), Relayed::Handed);
+    let refused = RpcError::new(code::RETRYABLE, "offline").nothing_sent();
+    *chat.rec.refusal.lock().unwrap() = Some(refused);
+    chat.hold.release();
+    let host = &chat.rig.host;
+    assert!(host.wait_idle(T));
+    let given_up = || chat.runner.friction.lock().unwrap().clone();
+    for _ in 0..60 {
+        if !given_up().is_empty() {
+            break;
+        }
+        clock.advance(10 * 60_000);
+        host.poll_outage_replays();
+        assert!(host.wait_idle(T));
+    }
+    let on_record = given_up();
+    assert_eq!(on_record.len(), 1, "{on_record:?}");
+    assert!(on_record[0].symptom.contains("never went out"));
+    assert!(on_record[0].evidence.contains(LINK), "{on_record:?}");
+    assert!(
+        chat.runner.left_out.lock().unwrap().is_empty(),
+        "it is sure"
+    );
+    chat.client.shutdown();
+}

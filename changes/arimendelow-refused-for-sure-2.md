@@ -1,0 +1,1 @@
+When Microsoft Teams, iMessage or Telegram says for certain that nothing of a message was sent, an `ouro-v2` agent now knows it. A message one of its sessions left for a busy chat is tried again later, and a friction report names it if it never gets out. Before, the agent was told that the message may have arrived.
