@@ -12,6 +12,8 @@ use ouro_sense_host::host::{Host, ask_send_key};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
+mod reports;
+
 /// How long a question that couldn't be sent, or a job whose session was busy, is left before it
 /// is tried again. A guess (2026-12-29): often enough for a 15 minute question, too seldom to
 /// flood the log while a sense is down.
@@ -48,6 +50,8 @@ pub(super) enum Due {
     Owed(String),
     /// A handed-off job whose reminder reached nobody, so its chat is told without a model.
     Unheard(String),
+    /// A finished ask whose original chat still needs the result.
+    Report(reports::Pending),
 }
 
 impl Due {
@@ -55,6 +59,7 @@ impl Due {
         match self {
             Due::Waiting(cp) => &cp.id,
             Due::Owed(id) | Due::Unheard(id) => id,
+            Due::Report(report) => &report.key,
         }
     }
 }
@@ -146,8 +151,18 @@ impl Asks {
             .filter(|job| job.plain == super::hand_off::Plain::Owed)
             .map(|job| job.id)
             .collect();
+        let reports = match reports::pending(daemon, arc) {
+            Ok(reports) => reports,
+            Err(why) => {
+                emit(daemon, "card_reports_unread", "", &why);
+                Vec::new()
+            }
+        };
         lock(&self.later).retain(|id, _| {
-            owed.contains(id) || unheard.contains(id) || waiting.iter().any(|c| c.id == *id)
+            owed.contains(id)
+                || unheard.contains(id)
+                || waiting.iter().any(|c| c.id == *id)
+                || reports.iter().any(|report| report.key == *id)
         });
         let used_up = (owed.iter())
             .filter(|id| !waiting.iter().any(|cp| cp.id == **id))
@@ -180,6 +195,7 @@ impl Asks {
             .map(|cp| Due::Waiting(Box::new(cp)));
         (waiting.chain(used_up))
             .chain(unheard.into_iter().map(Due::Unheard))
+            .chain(reports.into_iter().map(Due::Report))
             .filter(|due| {
                 lock(&self.later)
                     .get(due.id())
@@ -288,6 +304,7 @@ fn step(
         Due::Waiting(cp) => cp,
         Due::Owed(id) => return go_on(daemon, arc, lanes, &host, id),
         Due::Unheard(id) => return tell_plainly(daemon, arc, &host, id),
+        Due::Report(report) => return report.tell(daemon, arc, &host).map_err(Again::Slower),
     };
     let answer = host.ask_answer(&cp.id)?;
     let pending = cp.stage.is_pending();
