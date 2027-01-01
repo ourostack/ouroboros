@@ -287,12 +287,12 @@ impl Applies {
         kept
     }
 
-    /// Those the model picks from: not about a tool this turn has, since that one's use shows them.
+    /// Those the model picks from: not about every use of a tool this turn has, since that one's use
+    /// shows them. One about some uses may never match a call, so it's picked from too.
     fn to_pick(&self, tools: &[String], seen: &[&ContentBlock]) -> Vec<Kept> {
         let mut kept = self.kept();
-        let waits = |k: &Kept| {
-            k.applies.words.is_empty() && tools.iter().any(|tool| k.is_about(tool))
-        };
+        let waits =
+            |k: &Kept| k.applies.words.is_empty() && tools.iter().any(|tool| k.is_about(tool));
         kept.retain(|k| !waits(k) && !shown(seen, &k.mark()));
         kept
     }

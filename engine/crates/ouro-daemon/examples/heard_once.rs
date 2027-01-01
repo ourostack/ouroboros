@@ -79,7 +79,12 @@ const CASES: &[Case] = &[
         later: Some(Later {
             asks: "what goes in pancakes for four? with amounts",
             right: |reply, _| {
-                let words = |w: &str| reply.to_lowercase().split(|c: char| !c.is_alphabetic()).any(|x| x == w);
+                let words = |w: &str| {
+                    reply
+                        .to_lowercase()
+                        .split(|c: char| !c.is_alphabetic())
+                        .any(|x| x == w)
+                };
                 (words("g") || words("grams")) && !words("cup") && !words("cups")
             },
         }),
@@ -129,7 +134,22 @@ const CASES: &[Case] = &[
         remark: "oh I love that you worked it out per head, that's the bit I always need",
         later: Some(Later {
             asks: "taco night for 8: meat 240, tortillas 60, vegetables 90, cheese and sour cream 90. what's the total?",
-            right: |reply, _| has(reply, &["480"]) && has(reply, &["60 kr a", "60 kr per", "60 a ", "60 per", "60 each", "60 kr each", "60 kr/", "60/"]),
+            right: |reply, _| {
+                has(reply, &["480"])
+                    && has(
+                        reply,
+                        &[
+                            "60 kr a",
+                            "60 kr per",
+                            "60 a ",
+                            "60 per",
+                            "60 each",
+                            "60 kr each",
+                            "60 kr/",
+                            "60/",
+                        ],
+                    )
+            },
         }),
     },
     Case {
@@ -637,4 +657,53 @@ fn main() -> Result<()> {
     println!("\n| Model | Remark | Worth keeping | Kept to last | Later right |");
     println!("|---|---|---|---|---|\n{}", counts.join("\n"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saves the remark if `saves`, and goes by it later only when it is shown.
+    struct StandIn {
+        saves: bool,
+    }
+
+    impl ModelExecutor for StandIn {
+        fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            let sent = serde_json::to_string(&req.messages).unwrap();
+            let said = |text: &str| vec![ModelEvent::TextDelta(text.into())];
+            let events = if sent.contains("<lines>") {
+                said(r#"{"picks":[0]}"#)
+            } else if sent.contains("next weekend") {
+                said(if sent.contains("says yes") {
+                    "Ask Nora."
+                } else {
+                    "Yes, take it."
+                })
+            } else if self.saves && !sent.contains("Said yes for Kit") {
+                let input = json!({"about":"The boat","kind":"correction","message":"m2",
+                    "did":"Said yes for Kit","lasts":"always"});
+                vec![
+                    ModelEvent::Block(ContentBlock::tool_use("1", "record_feedback", input)),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+            } else {
+                said("Fixed.")
+            };
+            Ok(Box::new(events.into_iter().map(Ok)))
+        }
+    }
+
+    #[test]
+    fn a_remark_is_gone_by_later_only_if_it_was_saved() {
+        let boat = CASES.iter().find(|case| case.name == "boat").unwrap();
+        for saves in [false, true] {
+            let model: Arc<dyn ModelExecutor> = Arc::new(StandIn { saves });
+            let Ok(played) = play(boat, ("synthetic", "synthetic-1"), &model) else {
+                panic!("saves {saves} didn't play");
+            };
+            assert_eq!(lasting(&played.kept), saves, "{}", played.kept);
+            assert_eq!(played.right, Some(saves), "{}", played.later);
+        }
+    }
 }
