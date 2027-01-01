@@ -140,7 +140,7 @@ pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
 pub use ouro_sandbox::{
-    booted_at, holds_lock, stop_foreground, stop_if_told, stop_self, watch_for_stop,
+    booted_at, holds_lock, stop_foreground, stop_if_told, stop_self, told_by_hand, watch_for_stop,
 };
 #[cfg(windows)]
 pub use ouro_sandbox::{install_windows_shell, observe_foreground_exit, uninstall_windows_shell};
@@ -867,8 +867,80 @@ fn said_in(send: &Value, receipt: &Value) -> String {
 /// Where in the bundle the folders of commands that run apart from the daemon are.
 const APART: &str = "state/commands";
 
+/// The turns whose commands run apart from the daemon, and how.
+struct CommandsApart {
+    /// What starts them ([`Daemon::start_commands_with`]).
+    program: OnceLock<PathBuf>,
+    /// The key of the turn that runs in each session.
+    turns: Mutex<HashMap<String, Arc<str>>>,
+    asks: Arc<ouro_hands::AsksApart>,
+    /// Another process goes on with the turns though this one was asked to stop.
+    replaced: CancelToken,
+}
+
+impl CommandsApart {
+    /// A process that is `stopping` ends its commands itself. One that is `leaving`, was told to
+    /// stop by a signal or is replaced leaves them to the next.
+    fn new(leaving: CancelToken, stopping: CancelToken) -> Self {
+        let replaced = CancelToken::new();
+        let another = replaced.clone();
+        let leaves = move || {
+            let leaves = leaving.is_cancelled() || ouro_sandbox::told_to_stop();
+            another.is_cancelled() || leaves && !stopping.is_cancelled()
+        };
+        Self {
+            program: OnceLock::new(),
+            turns: Mutex::default(),
+            asks: Arc::new(ouro_hands::AsksApart::new(leaves)),
+            replaced,
+        }
+    }
+
+    fn for_tools(self: &Arc<Self>, bundle: &Path, arc: Arc<ArcStore>) -> ouro_hands::ApartFor {
+        let (this, dir) = (Arc::clone(self), bundle.join(APART));
+        Arc::new(move |ctx| {
+            let program = this.program.get()?.clone();
+            let turn = this.turns().get(&ctx.session_id)?.to_string();
+            // A restart while it runs isn't an attempt that failed. Unnoted, it only counts as one.
+            let _ = arc.note_turn_waits(&turn);
+            Some(ouro_hands::RunsApart {
+                program,
+                dir: dir.clone(),
+                turn,
+                asks: Arc::clone(&this.asks),
+            })
+        })
+    }
+
+    fn turns(&self) -> MutexGuard<'_, HashMap<String, Arc<str>>> {
+        self.turns.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has the commands of turn `key` in `session` run apart until the answer is dropped.
+    fn of_turn<'a>(&'a self, session: &'a str, key: &str) -> TurnApart<'a> {
+        let key: Arc<str> = key.into();
+        self.turns().insert(session.into(), Arc::clone(&key));
+        TurnApart(self, session, key)
+    }
+}
+
+struct TurnApart<'a>(&'a CommandsApart, &'a str, Arc<str>);
+
+impl Drop for TurnApart<'_> {
+    fn drop(&mut self) {
+        // An attempt that was given up can end after the next one has begun.
+        let mut turns = self.0.turns();
+        if turns
+            .get(self.1)
+            .is_some_and(|key| Arc::ptr_eq(key, &self.2))
+        {
+            turns.remove(self.1);
+        }
+    }
+}
+
 /// Ends every command that runs apart from the daemon of the agent in `bundle`, once that daemon is
-/// gone and none comes to wait for them.
+/// gone and none comes to wait for them. A daemon ends its own with [`Daemon::end_commands`].
 pub fn end_commands(bundle: &Path) {
     Apart::discard_all(&bundle.join(APART));
 }
@@ -1360,6 +1432,7 @@ pub struct Daemon {
     looks_soon: std::time::Duration,
     /// Whether a [`BackgroundScheduler`] of this process wakes its sessions.
     wakes: Arc<AtomicBool>,
+    commands_apart: Arc<CommandsApart>,
     policy: PolicyEngine,
     /// Lazily opened so pure read operations (`inspect`, `status`, `doctor`) never create `state/`.
     state: OnceLock<Arc<SharedState>>,
@@ -3027,6 +3100,7 @@ impl Daemon {
             .with_startup_log(Arc::new(EchoSink::stderr(sink.clone(), Level::Info))),
         );
         let sense_host = Arc::new(Mutex::new(None));
+        let (stopping, leaving) = (CancelToken::new(), CancelToken::new());
         Ok(Self {
             live_lanes,
             watcher: Arc::new(Mutex::new(BundleWatcher::new(bundle.clone()))),
@@ -3045,6 +3119,7 @@ impl Daemon {
             custom_tools: None,
             extra_tools: Vec::new(),
             looks_soon: heart::looks::SOON,
+            commands_apart: Arc::new(CommandsApart::new(leaving.clone(), stopping.clone())),
             messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
             wakes: Arc::default(),
             policy: PolicyEngine::default(),
@@ -3067,8 +3142,8 @@ impl Daemon {
             progress: heart::progress::Progress::default(),
             serves: AtomicBool::new(false),
             foreground: None,
-            stopping: CancelToken::new(),
-            leaving: CancelToken::new(),
+            stopping,
+            leaving,
             unsettled: AtomicUsize::new(0),
             silent_restarts: Mutex::default(),
             logs_providers: AtomicBool::new(false),
@@ -3553,6 +3628,10 @@ impl Daemon {
                 extra: self.extra_tools.clone(),
                 messages_home: self.messages_home.clone(),
                 wakes: Arc::clone(&self.wakes),
+                apart: Some(
+                    self.commands_apart
+                        .for_tools(self.bundle().root(), Arc::clone(&arc)),
+                ),
             },
             Some(Arc::clone(&self.credentials)),
         );
@@ -4764,7 +4843,8 @@ impl Daemon {
         else {
             return Ok(());
         };
-        let mut open = resume::cut_calls(req, key, history);
+        let calls = resume::cut_calls(req, key, history);
+        let mut open: Vec<String> = calls.iter().map(|(id, _)| id.clone()).collect();
         // An earlier attempt may have been cut off between keeping a result and what comes after.
         let mut told = resume::results_of(history, key);
         for kept in shared.arc.kept_call_results(key)? {
@@ -4789,7 +4869,8 @@ impl Daemon {
             }
             let guest = req.trust.is_guest();
             let (place, redactor) = (&shared.files, &self.redactor);
-            let out = ouro_hands::wait_for(command, asked, guest, cancel, place, redactor);
+            let asks = &self.commands_apart.asks;
+            let out = ouro_hands::wait_for(command, asked, asks, guest, cancel, place, redactor);
             if req.clean_context {
                 let _ = command.discard();
                 continue;
@@ -4800,6 +4881,19 @@ impl Daemon {
             }
             let result = ContentBlock::tool_result(&asked.call, out.content, out.is_error);
             let result = serde_json::to_value(&result).map_err(ArcError::from)?;
+            // A step's calls run in order, so those after this one never began. Kept
+            // before its result: until that is kept, the next attempt comes by here again.
+            let after = calls.iter().skip_while(|(id, _)| *id != asked.call).skip(1);
+            // Unless their own folder shows that they did.
+            let began = |id: &String| left.iter().any(|(_, asked)| asked.call == *id);
+            for (id, name) in after.filter(|(id, _)| open.contains(id) && !began(id)) {
+                let why = format!(
+                    "`{name}` did not run: the daemon restarted before its turn came. Call it again if you still want it."
+                );
+                let result = ContentBlock::tool_result(id, why, true);
+                let result = serde_json::to_value(&result).map_err(ArcError::from)?;
+                shared.arc.keep_call_result(key, attempt, &result)?;
+            }
             shared.arc.keep_call_result(key, attempt, &result)?;
             let _ = command.remove();
         }
@@ -5138,6 +5232,33 @@ impl Daemon {
     /// run on, since nothing could go on with those.
     pub(crate) fn let_turns_go(&self) {
         self.leaving.cancel();
+    }
+
+    /// Has the foreground commands of turns run apart from this process, started by `program`, so
+    /// that they go on when this process ends. The next daemon waits for them.
+    pub fn start_commands_with(&self, program: PathBuf) {
+        let _ = self.commands_apart.program.set(program);
+    }
+
+    /// Has this process leave its commands to the one that replaces it, though it is asked to stop.
+    pub(crate) fn is_replaced(&self) {
+        self.commands_apart.replaced.cancel();
+    }
+
+    /// How many turns only wait for a command that goes on without this process.
+    pub(crate) fn turns_waiting_apart(&self) -> usize {
+        self.commands_apart.asks.waiting()
+    }
+
+    /// Ends the commands of turns that run apart from this process, which stops for good. None
+    /// starts after that, and no turn goes on with what came of one. One that is replaced leaves
+    /// them to the next process.
+    pub fn end_commands(&self) {
+        if self.commands_apart.replaced.is_cancelled() {
+            return;
+        }
+        let dir = self.bundle().root().join(APART);
+        self.commands_apart.asks.end_all(&dir);
     }
 
     /// How many turns this process runs or hasn't settled yet, the sense host's among them.
@@ -8170,6 +8291,7 @@ impl Daemon {
             mailbox = TurnMailbox::Caller(cancel.clone());
             listed = Some((cancel, listing));
         }
+        let _apart = self.commands_apart.of_turn(&req.session, key);
         // The results a restart just added are in no saved history yet.
         let mut unsaved = None;
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
@@ -8656,6 +8778,12 @@ impl Daemon {
                 let since = history.get(turn_start..).unwrap_or_default();
                 let stepped = since.iter().any(|m| m.role == Role::Assistant)
                     && !since.last().is_some_and(Message::has_tool_use);
+                if stepped {
+                    // Their results are saved with it.
+                    for (command, _) in self.left_commands(key) {
+                        let _ = command.remove();
+                    }
+                }
                 let noted = if stepped {
                     shared.arc.note_turn_step(key, crate::ENGINE_VERSION)
                 } else {
@@ -8724,6 +8852,10 @@ impl Daemon {
         let running = running.filter(|_| !cancel.is_abandoned());
         let mut keep_result = |result: &ContentBlock| {
             let Some(attempt) = running else { return };
+            let call = match result {
+                ContentBlock::ToolResult { tool_use_id, .. } => tool_use_id.clone(),
+                _ => String::new(),
+            };
             let result = [Message::user(vec![result.clone()])];
             let result = prepare_media_compacted_history(
                 self.bundle().root(),
@@ -8748,6 +8880,12 @@ impl Daemon {
                     .attr("inbound_key", key)
                     .attr("error", error.to_string()),
                 );
+            }
+            // Its end has been read, kept or not. Left there, it would say that no later call began.
+            for (command, asked) in self.left_commands(key) {
+                if asked.call == call {
+                    let _ = command.remove();
+                }
             }
         };
         let observer = TurnObserver {

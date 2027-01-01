@@ -385,14 +385,108 @@ fn what_a_command_of_unknown_end_printed_does_not_stay() {
     let ended = serde_json::to_string(&ended).unwrap();
     std::fs::write(command.folder().join("ended.json"), ended).unwrap();
     let place = Place::new(dir.path(), dir.path(), None);
+    let asks = AsksApart::new(|| false);
     let (turn, redactor) = (CancelToken::new(), SecretRedactor::new());
-    let told = wait_for(&command, &asked, false, &turn, &place, &redactor);
+    let told = wait_for(&command, &asked, &asks, false, &turn, &place, &redactor);
     assert!(told.is_error && told.content.contains("may or may not have finished"));
     assert!(!full.exists() && !command.folder().exists());
     // Its folder is gone, as when somebody ended it, so nobody may call it unstarted.
-    let told = wait_for(&command, &asked, false, &turn, &place, &redactor);
+    let told = wait_for(&command, &asked, &asks, false, &turn, &place, &redactor);
     assert!(
         told.content.contains("may or may not have finished"),
         "{told:?}"
     );
+}
+
+/// The shell of an owner's turn whose commands run apart, started by `program`.
+fn shell_apart(program: &str, dir: &std::path::Path, asks: &Arc<AsksApart>) -> ShellTools {
+    let sandbox = Arc::new(Sandbox::detect());
+    let store = Arc::new(ArcStore::open(&dir.join("state/ouro.db")).unwrap());
+    let jobs = Arc::new(JobManager::new(store, sandbox.clone(), dir.join("jobs")));
+    let (program, folders, asks) = (program.into(), dir.join("commands"), Arc::clone(asks));
+    let owner = SandboxSpec::unsandboxed("owner");
+    ShellTools::new(dir, owner, sandbox, jobs).with_apart(Some(Arc::new(move |_| {
+        Some(RunsApart {
+            program: std::path::PathBuf::clone(&program),
+            dir: folders.clone(),
+            turn: "k".into(),
+            asks: Arc::clone(&asks),
+        })
+    })))
+}
+
+#[test]
+fn a_command_runs_here_when_the_program_that_should_run_it_apart_cannot() {
+    let dir = tempfile::tempdir().unwrap();
+    let asks = Arc::new(AsksApart::new(|| false));
+    let family = ToolContext {
+        trust: Trust::Family,
+        ..ctx()
+    };
+    // A version without `run-command`, and a file that isn't there any more.
+    for program in ["false", "/nowhere/ouro-v2"] {
+        let shell = shell_apart(program, dir.path(), &asks);
+        let began = Instant::now();
+        let out = shell.execute(&shell_call(json!({"command": "echo made it"})), &family);
+        assert!(began.elapsed() < Duration::from_secs(10), "it waited");
+        assert!(!out.is_error && out.content.contains("made it"), "{out:?}");
+    }
+    assert!(ouro_sandbox::Apart::all(&dir.path().join("commands")).is_empty());
+    assert_eq!(asks.waiting(), 0);
+}
+
+#[test]
+fn a_turn_whose_process_leaves_goes_no_further_than_its_command_unless_it_is_stopped() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let leaves = Arc::new(AtomicBool::new(false));
+    let asks = Arc::new(AsksApart::new({
+        let leaves = Arc::clone(&leaves);
+        move || leaves.load(Ordering::SeqCst)
+    }));
+    let cancel = CancelToken::new();
+    assert_eq!(asks.hears(&cancel, || asks.waiting()), 1);
+    assert_eq!(asks.waiting(), 0, "it goes on, so a restart waits for it");
+    leaves.store(true, Ordering::SeqCst);
+    let turn = std::thread::spawn({
+        let (asks, cancel) = (Arc::clone(&asks), cancel.clone());
+        move || asks.hears(&cancel, || "ended")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!turn.is_finished(), "its next call would be cut off");
+    assert_eq!(asks.waiting(), 1);
+    cancel.cancel();
+    assert_eq!(turn.join().unwrap(), "ended");
+}
+
+#[test]
+fn a_process_that_ended_its_commands_starts_no_other_apart_and_tells_no_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let asks = Arc::new(AsksApart::new(|| false));
+    let folders = dir.path().join("commands");
+    let turn = std::thread::spawn({
+        let asks = Arc::clone(&asks);
+        let (began, cancel) = (dir.path().join("began"), CancelToken::new());
+        move || {
+            asks.hears(&cancel, || {
+                std::fs::write(began, "").unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            });
+        }
+    });
+    while !dir.path().join("began").exists() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    asks.end_all(&folders);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!turn.is_finished(), "it heard what came of its command");
+    let shell = shell_apart("false", dir.path(), &asks);
+    let family = ToolContext {
+        trust: Trust::Family,
+        ..ctx()
+    };
+    let ran = dir.path().join("ran");
+    let touch = shell_call(json!({"command": format!("touch {}", ran.display())}));
+    let later = std::thread::spawn(move || shell.execute(&touch, &family));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!later.is_finished() && !ran.exists() && !folders.exists());
 }

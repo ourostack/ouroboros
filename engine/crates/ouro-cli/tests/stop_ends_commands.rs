@@ -1,5 +1,5 @@
-//! A daemon that stops takes the foreground commands of its turns with it, so the turn that goes
-//! on in the next daemon never repeats what one left behind is still doing.
+//! A daemon that stops for good takes the foreground commands of its turns with it. On Unix one that
+//! is replaced leaves them running, and the turn that goes on in the next daemon waits for them.
 
 use crate::patience::until_some as wait_for;
 use ouro_daemon::{ControlClient, read_descriptor};
@@ -719,11 +719,6 @@ fn stopped_by(stop: impl FnOnce(&str, &ControlClient)) -> Option<i32> {
 
     stop(&daemon.0.id().to_string(), &client);
     let ended = daemon.0.wait().unwrap();
-    // Nothing a process does can end its commands when it is killed, so the next daemon does.
-    let _next = (ended.signal() == Some(9)).then(|| {
-        assert!(signal("-0", pid), "it outlived its daemon");
-        start(&root).0
-    });
     wait_for("the command is gone", || (!signal("-0", pid)).then_some(()));
     assert!(!root.join("x").exists());
     assert!(asked.join().unwrap().is_err(), "no result is reported");
@@ -732,10 +727,10 @@ fn stopped_by(stop: impl FnOnce(&str, &ControlClient)) -> Option<i32> {
 
 #[cfg(unix)]
 #[test]
-fn a_daemon_told_to_stop_leaves_no_command_running() {
-    // It ends by the signal it was sent, so launchd sees what it did before.
-    let ended = stopped_by(|daemon, _| assert!(signal("-TERM", daemon)));
-    assert_eq!(ended, Some(15));
+fn a_daemon_that_stops_for_good_leaves_no_command_running() {
+    // As Ctrl+C does. It ends by the signal it was sent.
+    let ended = stopped_by(|daemon, _| assert!(signal("-INT", daemon)));
+    assert_eq!(ended, Some(2));
     let ended = stopped_by(|_, client| drop(client.shutdown().unwrap()));
     assert_eq!(ended, None);
 }
@@ -756,7 +751,7 @@ fn a_daemon_that_let_go_ends_by_itself_and_the_next_one_repeats_no_command() {
     let letting = std::thread::spawn({
         let client = client.clone();
         move || {
-            let body = json!({"within_ms": 60_000, "ends_in_ms": 2_000});
+            let body = json!({"within_ms": 60_000, "ends_in_ms": 15_000});
             client.post("/v1/actions/let_go", &body).unwrap()
         }
     });
@@ -771,7 +766,8 @@ fn a_daemon_that_let_go_ends_by_itself_and_the_next_one_repeats_no_command() {
     let (_, said) = letting.join().unwrap();
     assert!(said["ran"].as_u64() >= Some(1), "{said}");
     assert_eq!(said["still"], 0);
-    assert_eq!(asked.join().unwrap().unwrap()["status"], "in_progress");
+    // The command goes on without this daemon, and what came of it is for the next one.
+    assert!(asked.join().unwrap().is_err(), "no result is reported");
     // Whoever asked never comes to stop it.
     let ended = wait_for("it ends by itself", || daemon.0.try_wait().unwrap());
     assert_eq!(ended.signal(), Some(15), "as if launchd had stopped it");
@@ -783,12 +779,12 @@ fn a_daemon_that_let_go_ends_by_itself_and_the_next_one_repeats_no_command() {
         (turn.status == ouro_arc::TurnStatus::Completed).then_some(())
     });
     let runs = std::fs::read_to_string(root.join("runs")).unwrap();
-    assert_eq!(runs.matches("ran").count(), 1, "{runs}");
+    assert_eq!(runs, "ran\nfinished\n");
 }
 
 #[cfg(unix)]
 #[test]
-fn a_command_the_stop_ends_after_letting_go_is_told_as_cut_off() {
+fn a_command_that_died_with_its_process_is_told_as_cut_off() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let (mut daemon, client) = start(&root);
@@ -798,11 +794,16 @@ fn a_command_the_stop_ends_after_letting_go_is_told_as_cut_off() {
     });
     let body = json!({"within_ms": 100});
     let (_, said) = client.post("/v1/actions/let_go", &body).unwrap();
-    assert_eq!((&said["ran"], &said["still"]), (&json!(1), &json!(1)));
+    // The command goes on without the daemon, so nothing holds the restart up.
+    assert_eq!((&said["ran"], &said["still"]), (&json!(1), &json!(0)));
     assert!(signal("-TERM", &daemon.0.id().to_string()));
     daemon.0.wait().unwrap();
-    // Whether the turn got to save the end of its command depends on how fast the daemon ended.
-    drop(asked.join().unwrap());
+    assert!(asked.join().unwrap().is_err(), "no result is reported");
+    let mut folders = std::fs::read_dir(root.join("state/commands")).unwrap();
+    let started = folders.next().unwrap().unwrap().path().join("started.json");
+    let started: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(started).unwrap()).unwrap();
+    assert!(signal("-KILL", &started["pid"].to_string()));
 
     let (_next, _) = start(&root);
     let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
@@ -838,9 +839,76 @@ fn a_daemon_told_to_stop_writes_its_last_changes_first() {
 
 #[cfg(unix)]
 #[test]
-fn the_daemon_after_one_that_was_killed_ends_the_command_it_left() {
-    let ended = stopped_by(|daemon, _| assert!(signal("-KILL", daemon)));
-    assert_eq!(ended, Some(9));
+fn a_command_goes_on_while_its_daemon_is_replaced() {
+    // How launchd stops one, a crash, and a restart of one that was started by hand.
+    for stop in ["-TERM", "-KILL", "replaced"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let (mut daemon, client) = start(&root);
+        let asked = ask(
+            &root,
+            "echo ran >> runs; until [ -e go ]; do sleep 0.05; done; echo made it",
+        );
+        wait_for("the command runs", || {
+            root.join("runs").exists().then_some(())
+        });
+        // So that restarts while it runs don't count towards giving the turn up.
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+        assert_eq!(
+            store.find_payload(sql, &["k"]).unwrap().unwrap()["stepped"],
+            1
+        );
+        if stop == "replaced" {
+            client.shutdown_for_another().unwrap();
+        } else {
+            assert!(signal(stop, &daemon.0.id().to_string()));
+        }
+        daemon.0.wait().unwrap();
+        assert!(asked.join().unwrap().is_err(), "no result is reported");
+
+        let (_next, _) = start(&root);
+        let turn = || store.poll_turn_attempt("k").unwrap().unwrap();
+        wait_for("the next daemon takes up the turn", || {
+            (turn().attempts == 2).then_some(())
+        });
+        std::fs::write(root.join("go"), "").unwrap();
+        wait_for("the next daemon ends the turn", || {
+            (turn().status == ouro_arc::TurnStatus::Completed).then_some(())
+        });
+        let runs = std::fs::read_to_string(root.join("runs")).unwrap();
+        assert_eq!(runs, "ran\n", "{stop}: it ran once");
+        let told = store.session_history_blob("desk").unwrap().unwrap();
+        assert!(told.contains("made it\\\\n"), "{stop}: {told}");
+        assert!(told.contains("cut nothing off"), "{stop}: {told}");
+        assert!(!told.contains("You were cut off"), "{stop}: {told}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn down_ends_the_command_of_a_daemon_that_was_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (mut daemon, _) = start(&root);
+    let asked = ask(&root, "echo $$ > pid.tmp; mv pid.tmp pid; sleep 300");
+    let pid = wait_for("the command runs", || {
+        std::fs::read_to_string(root.join("pid")).ok()
+    });
+    let pid = pid.trim();
+    daemon.0.kill().unwrap();
+    daemon.0.wait().unwrap();
+    assert!(asked.join().unwrap().is_err());
+    assert!(signal("-0", pid), "it outlived its daemon");
+    let down = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["down", "--bundle"])
+        .arg(&root)
+        .env("HOME", dir.path())
+        .env_remove("OURO_AGENT_HOME")
+        .output()
+        .unwrap();
+    assert!(down.status.success(), "{down:?}");
+    wait_for("the command is gone", || (!signal("-0", pid)).then_some(()));
 }
 
 /// Its other machines wait for one that only went quiet, and launchd's signal ends the daemon
