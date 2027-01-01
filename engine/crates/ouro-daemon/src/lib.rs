@@ -8724,15 +8724,12 @@ impl Daemon {
             None => self.build_user_message(req),
         };
         let topic = Topic::opening(&user_message, &history);
-        let related = desk
-            .as_ref()
-            .and_then(|desk| desk.related(&topic, &history, &self.redactor));
-        push_line(&mut evidence, &related.unwrap_or_default());
-        // The message counts too: a scheduled prompt that names a card gets it as it reads now.
-        let changed = desk
-            .as_ref()
-            .and_then(|desk| desk.changed(history.iter().chain([&user_message]), &self.redactor));
-        push_line(&mut evidence, &changed.unwrap_or_default());
+        // A scheduled prompt that names a card gets it as it reads now.
+        if let Some(desk) = &desk {
+            let cards = desk.cards(&topic, &history, Some(&user_message), &self.redactor);
+            push_line(&mut evidence, &cards.related.unwrap_or_default());
+            push_line(&mut evidence, &cards.changed.unwrap_or_default());
+        }
         cancel.beat();
         let mut user_message = resume::mark(user_message, key);
         user_message.group_all_family = req.group.as_ref().map(|_| view.whole);

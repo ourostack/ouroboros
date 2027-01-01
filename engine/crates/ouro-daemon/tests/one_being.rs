@@ -4165,6 +4165,140 @@ fn a_busy_chats_context_stays_small() {
     );
 }
 
+/// What a turn's context says of cards: the open one and those named in its chat.
+fn of_cards(seen: &str) -> &str {
+    let starts = ["your open card", "cards named in this chat"];
+    let Some(at) = starts.iter().filter_map(|s| seen.find(s)).min() else {
+        return "";
+    };
+    let end = seen[at..].find("\nnow (your other sessions");
+    &seen[at..end.map_or(seen.len(), |end| at + end)]
+}
+
+/// On 2026-12-31 eight changed cards and a long open one took 1,571 tokens of one turn.
+#[test]
+fn a_long_open_card_and_thirty_changed_ones_share_a_budget_and_none_goes_unnamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    let card = |id: &str, next: &str, log: &str| {
+        let task =
+            format!("---\ntitle: '{id}'\nstatus: processing\n---\n\n**Next step:** {next}\n");
+        write(&root, &format!("desk/{id}/task.md"), &task);
+        write(&root, &format!("desk/{id}/log.md"), log);
+    };
+    let tide = "The tide table was copied out again and pinned up beside the door. ".repeat(3);
+    let settled: String = (1..6)
+        .map(|n| {
+            format!("## Day {n}\n\n{tide}Pat: \"paint bench {n} green before spring\". {tide}\n\n")
+        })
+        .collect();
+    let ruling = "never calibrate the telescope while the lamp is lit";
+    let log = format!("{settled}## Day 0\n\nPat: \"{ruling}\". {tide}\n");
+    let step = format!("Calibrate the telescope lens by hand. {tide}");
+    card("home/observatory", &step, &log);
+    let id = |n: usize| format!("errands/job-{n:02}");
+    let next = |n: usize| {
+        format!(
+            "Carry crate {n:02} down to the harbour shed before the ferry crew arrives on its day."
+        )
+    };
+    for n in 0..30 {
+        card(&id(n), &next(n), "");
+    }
+    let d = Daemon::open(&root).unwrap();
+    let context = |text: &str| turn_context(&asked(&d, OWNER_CHAT, Trust::Family, text)[0]);
+    // The one named last was talked about last.
+    let ids: Vec<String> = (0..30).map(id).collect();
+    let seen = context(&format!(
+        "{}. Calibrate the telescope lens now?",
+        ids.join(", ")
+    ));
+    let cards = of_cards(&seen);
+    let tokens = ouro_daemon::nerves::opening::prose_tokens(cards.len());
+    println!("The cards of a turn: {tokens:.0} tokens");
+    assert!(tokens <= 600.0, "{tokens:.0} tokens: {cards}");
+    assert!(cards.contains(ruling), "{cards}");
+    assert!(
+        cards.contains("Calibrate the telescope lens by hand."),
+        "{cards}"
+    );
+    assert!(
+        cards.contains(&next(29)) && !cards.contains(&next(0)),
+        "{cards}"
+    );
+    assert!(cards.contains("desk/home/observatory/log.md"), "{cards}");
+    for id in &ids {
+        assert_eq!(cards.matches(id.as_str()).count(), 1, "{id}: {cards}");
+    }
+
+    // What was only named is still news, until each card was shown once.
+    let mut shown = seen.clone();
+    for _ in 0..8 {
+        let seen = context("ok");
+        let tokens = ouro_daemon::nerves::opening::prose_tokens(of_cards(&seen).len());
+        assert!(tokens <= 600.0, "{tokens:.0} tokens: {seen}");
+        shown.push_str(&seen);
+    }
+    for n in 0..30 {
+        assert_eq!(shown.matches(&next(n)).count(), 1, "{n}: {shown}");
+    }
+    assert_eq!(of_cards(&context("ok")), "");
+}
+
+#[test]
+fn a_persons_words_that_fit_come_before_the_agents_own_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    let long = "the boat trailer and the winch and the long rope and the spare oars ".repeat(35);
+    let quotes: String = (0..5)
+        .map(|n| format!("## Day {n}\n\nPat: \"bench {n} stays green\".\n\n"))
+        .collect();
+    let words = "no launching the boat after dark unless Pat is there";
+    let log = format!("{quotes}## Before\n\nPat: \"{words}\".\n");
+    let task = format!(
+        "---\ntitle: The slipway\nstatus: processing\n---\n\n**Next step:** Launch the boat with {long}.\n"
+    );
+    write(&root, "desk/home/slipway/task.md", &task);
+    write(&root, "desk/home/slipway/log.md", &log);
+    let d = Daemon::open(&root).unwrap();
+    let ask = "launch the boat with the trailer and the winch now?";
+    let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
+    let cards = of_cards(&seen);
+    assert!(cards.contains(words), "{seen}");
+    let tokens = ouro_daemon::nerves::opening::prose_tokens(cards.len());
+    assert!(tokens <= 600.0, "{tokens:.0} tokens: {cards}");
+    assert!(
+        cards.contains("[cut; 1 more on this: read desk/home/slipway/task.md]"),
+        "{cards}"
+    );
+}
+
+/// A person wrote, and none of what waits is about that.
+#[test]
+fn a_chat_with_a_person_has_what_waits_in_one_short_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    for n in 0..3 {
+        let task = "---\nstatus: processing\n---\n\nPaint.\n";
+        write(&root, &format!("desk/home/card-{n}/task.md"), task);
+    }
+    let d = Daemon::open(&root).unwrap();
+    inbound(&d, "A1", OWNER_CHAT, OWNER, None, "yo");
+    let line = |session: &str| {
+        let seen = turn_context(&asked(&d, session, Trust::Family, "hi")[0]);
+        let line = seen.lines().find(|l| l.starts_with("- backlog"));
+        line.unwrap_or_else(|| panic!("{seen}")).to_string()
+    };
+    assert!(line("cli:board").contains("nothing I can see running on them"));
+    let person = line(&format!("imessage:{OWNER_CHAT}"));
+    assert_eq!(
+        person,
+        "- backlog, not about this chat: 3 idle cards (`desk_ready {\"limit\":100}`)."
+    );
+}
+
 /// Drafts [`BRIEF`] with a tool on its first step, whatever it was asked.
 struct DraftsBrief(Mutex<Vec<ModelRequest>>);
 

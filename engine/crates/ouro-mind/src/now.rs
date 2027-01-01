@@ -203,6 +203,8 @@ pub struct NowBoard {
     pub hours: u64,
     /// Only an explicitly verified all-Family audience can see other sessions' words.
     pub all_family: bool,
+    /// A person, or a group, reads the chat this board is for.
+    pub with_people: bool,
     /// The exact session reading this board, never a display name.
     pub session: Option<String>,
 }
@@ -359,6 +361,10 @@ impl NowBoard {
         if self.problems.partial {
             out.push("- Some problem reports in desk/_friction/ could not be read.".into());
         }
+        if self.with_people {
+            out.extend(self.brief_backlog());
+            return;
+        }
         let idle = (self.idle > 0 && !self.work_unknown).then(|| {
             let unnamed = match self.unnamed.len() {
                 0 => String::new(),
@@ -403,6 +409,45 @@ impl NowBoard {
         if !kinds.is_empty() {
             out.push(format!("- backlog: {}.", kinds.join("; ")));
         }
+    }
+
+    /// The same where a person waits for an answer, who wrote about none of it.
+    fn brief_backlog(&self) -> Option<String> {
+        let Problems {
+            mine,
+            unclaimed,
+            filed,
+            ..
+        } = &self.problems;
+        let mut kinds = Vec::new();
+        if self.idle > 0 && !self.work_unknown {
+            kinds.push(format!(
+                "{} idle cards (`desk_ready {{\"limit\":100}}`)",
+                self.idle
+            ));
+        }
+        let offers: Vec<&Named> = mine.iter().chain(unclaimed).chain(filed).collect();
+        let reports = offers.len() + self.problems.local_only + self.problems.elsewhere;
+        if reports > 0 {
+            let read = offers.first().map_or("desk/_friction/".to_string(), |job| {
+                let call = serde_json::json!({"check": job.id});
+                format!("`report_friction {call}` reads the first")
+            });
+            let here = match mine.len() {
+                0 => String::new(),
+                n => format!(", {n} accepted by this session"),
+            };
+            kinds.push(format!("{reports} problem reports{here} ({read})"));
+        }
+        if let Some(oldest) = self.waiting.iter().max_by_key(|w| w.oldest_ms) {
+            let count: usize = self.waiting.iter().map(|w| w.count).sum();
+            let call = serde_json::json!({"since": oldest.oldest});
+            kinds.push(format!(
+                "{count} unread notes in other chats (`peek_session {call}`)"
+            ));
+        }
+        (!kinds.is_empty())
+            .then(|| format!("- backlog, not about this chat: {}.", kinds.join(", ")))
     }
 
     /// The requests nobody is on come first, then those a person or another machine has, then those
@@ -638,6 +683,40 @@ fn clean(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_person_reads_the_backlog_as_counts_and_what_could_not_be_read() {
+        let named = |id: &str| named(id, Some("the crane"));
+        let board = NowBoard {
+            with_people: true,
+            idle: 2,
+            problems: Problems {
+                mine: vec![named("mine")],
+                unclaimed: vec![named("open")],
+                partial: true,
+                ..Problems::default()
+            },
+            waiting: vec![Waiting {
+                chat: named("cli:yard"),
+                count: 3,
+                oldest_ms: 1,
+                oldest: "01N".into(),
+            }],
+            ..NowBoard::default()
+        };
+        let mut out = Vec::new();
+        board.count_backlog(&mut out);
+        assert_eq!(
+            out,
+            [
+                "- Some problem reports in desk/_friction/ could not be read.",
+                "- backlog, not about this chat: 2 idle cards (`desk_ready {\"limit\":100}`), 2 \
+                 problem reports, 1 accepted by this session (`report_friction \
+                 {\"check\":\"mine\"}` reads the first), 3 unread notes in other chats \
+                 (`peek_session {\"since\":\"01N\"}`).",
+            ]
+        );
+    }
 
     #[test]
     fn problem_offers_stay_brief_and_do_not_reach_a_restricted_board_or_news() {
