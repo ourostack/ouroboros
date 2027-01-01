@@ -14,10 +14,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[path = "../../../test-support/patience.rs"]
-#[allow(clippy::panic)] // for tests only
-mod patience;
-pub use patience::PATIENCE;
+/// How long to wait for something that should happen: the same as `engine/test-support/patience.rs`,
+/// which `tests/main.rs` checks. This module is built into the library, and a library can't include
+/// a file from outside `crates`: the Docker image, installs and release builds don't have it.
+pub const PATIENCE: Duration = Duration::from_secs(60);
 
 pub const NONCE: &str = "test-nonce";
 
