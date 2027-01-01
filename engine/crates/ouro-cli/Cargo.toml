@@ -36,6 +36,7 @@ tempfile.workspace = true
 [dev-dependencies]
 ouro-daemon = { workspace = true, features = ["stand-in", "test-telemetry"] }
 ouro-sandbox.workspace = true
+ouro-sense-sdk.workspace = true
 ouro-vault = { workspace = true, features = ["stand-in"] }
 rusqlite.workspace = true
 tiny_http = "0.12"

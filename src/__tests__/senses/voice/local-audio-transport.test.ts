@@ -857,29 +857,29 @@ describe("LocalAudioDeviceTransport utterance ownership and scoped sweeps", () =
       await transport.start()
       const callSid = transport.status().callSid
       const journal = voiceUtterances(dir)
-      await vi.waitFor(() => expect(received.some((event) => event.type === "session.update")).toBe(true), { timeout: 10_000 })
+      await vi.waitFor(() => expect(received.some((event) => event.type === "session.update")).toBe(true))
 
       // 1. Addressed utterance -> audio plays through PacedPlaybackQueue -> mark echoes -> answered.
       sockets[0]!.send(JSON.stringify({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-hi", transcript: "Hey Slugger, hello!" }))
-      await vi.waitFor(() => expect(received.some((event) => event.type === "response.create")).toBe(true), { timeout: 5_000 })
+      await vi.waitFor(() => expect(received.some((event) => event.type === "response.create")).toBe(true))
       sockets[0]!.send(JSON.stringify({ type: "response.created", response: { id: "resp-hi" } }))
       sockets[0]!.send(JSON.stringify({ type: "response.output_audio.delta", response_id: "resp-hi", item_id: "item-resp-hi", content_index: 0, delta: Buffer.alloc(160, 0x20).toString("base64") }))
       sockets[0]!.send(JSON.stringify({ type: "response.done", response: { id: "resp-hi", status: "completed" } }))
-      await vi.waitFor(() => expect(journal.outcome(`local-audio-${callSid}-item-hi`)).toMatchObject({ outcome: "answered", attempts: 1 }), { timeout: 5_000 })
+      await vi.waitFor(() => expect(journal.outcome(`local-audio-${callSid}-item-hi`)).toMatchObject({ outcome: "answered", attempts: 1 }))
 
       // 2. Unaddressed room chatter -> completed silent response -> silent.
       const createsBefore = received.filter((event) => event.type === "response.create").length
       sockets[0]!.send(JSON.stringify({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-bg", transcript: "Did you see the game?" }))
-      await vi.waitFor(() => expect(received.filter((event) => event.type === "response.create")).toHaveLength(createsBefore + 1), { timeout: 5_000 })
+      await vi.waitFor(() => expect(received.filter((event) => event.type === "response.create")).toHaveLength(createsBefore + 1))
       sockets[0]!.send(JSON.stringify({ type: "response.created", response: { id: "resp-bg" } }))
       sockets[0]!.send(JSON.stringify({ type: "response.done", response: { id: "resp-bg", status: "completed", output: [] } }))
       await vi.waitFor(() => expect(journal.outcome(`local-audio-${callSid}-item-bg`)).toMatchObject({
         outcome: "silent", detail: "stayed silent in the local audio room",
-      }), { timeout: 5_000 })
+      }))
 
       // 3. Operator asks transport to leave while a new utterance is waiting -> quiet leave settles silent.
       sockets[0]!.send(JSON.stringify({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-bye", transcript: "Okay wrapping up" }))
-      await vi.waitFor(() => expect(journal.get(`local-audio-${callSid}-item-bye`)).not.toBeNull(), { timeout: 5_000 })
+      await vi.waitFor(() => expect(journal.get(`local-audio-${callSid}-item-bye`)).not.toBeNull())
       await transport.leave("left")
       expect(journal.outcome(`local-audio-${callSid}-item-bye`)).toMatchObject({
         outcome: "silent", detail: "the local audio session left without a spoken reply",

@@ -425,6 +425,28 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 }
 
+/// A turn lets a waiting message go only on a whole `SEND`, so one cut off must never look whole.
+#[test]
+fn a_short_answer_cut_at_the_limit_is_cut_on_every_route() {
+    let cut = "{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}";
+    for r in routes() {
+        let answer = (r.answer.replace("\"ok\"", "\"SEND\""))
+            .replace("\"stop\"", "\"length\"")
+            .replace("end_turn", "max_tokens")
+            .replace("response.completed", "response.incomplete")
+            .replace("\"response\":{}", &format!("\"response\":{cut}"));
+        r.transport.push(FakeResponse::sse(&answer));
+        let ev = events(&*r.provider, &req(r.model));
+        let text = ev.iter().filter_map(|ev| match ev {
+            ModelEvent::TextDelta(text) => Some(text.as_str()),
+            _ => None,
+        });
+        assert_eq!(text.collect::<String>(), "SEND", "{}", r.name);
+        let stop = ModelEvent::Stop(StopReason::MaxTokens);
+        assert_eq!(ev.last(), Some(&stop), "{}", r.name);
+    }
+}
+
 #[test]
 fn a_model_nobody_knows_keeps_the_default() {
     let t = Arc::new(FakeTransport::new());

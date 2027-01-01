@@ -592,6 +592,49 @@ fn a_single_mac_catches_a_text_visible_at_54_seconds_after_the_path_recovers() {
 }
 
 #[test]
+fn a_caught_up_message_says_when_it_was_sent_and_last_missing() {
+    let rows: Rows = Arc::default();
+    rows.lock().unwrap().push(row(1, -5_000, "before"));
+    let bb = bluebubbles(&rows);
+    let host = Arc::new(Host::default());
+    let dir = tempfile::tempdir().unwrap();
+    let caught = |rig: &Rig| -> Vec<(Value, Value)> {
+        let events = rig.log.events();
+        let of_kind = events.iter().filter(|e| e.name == "inbound_caught_up");
+        of_kind
+            .map(|e| (e.attrs["sent_ms"].clone(), e.attrs["absent_ms"].clone()))
+            .collect()
+    };
+
+    let mut rig = sense(bb, &host, dir.path());
+    rig.pass();
+    rig.pass();
+    let last_without = rig.now;
+    // The second is further on than the look that finds the first can read.
+    let (first, far) = (row(2, 1_000, "first"), row(900, 2_000, "far"));
+    rows.lock().unwrap().extend([first.clone(), far.clone()]);
+    for _ in 0..4 {
+        rig.pass();
+    }
+    assert_eq!(host.texts(), ["first", "far"]);
+    assert_eq!(
+        caught(&rig),
+        [
+            (first["dateCreated"].clone(), json!(last_without)),
+            (far["dateCreated"].clone(), Value::Null),
+        ]
+    );
+
+    // One that came while the sense was down was never seen missing.
+    let down = row(901, 3_000, "while down");
+    rows.lock().unwrap().push(down.clone());
+    let mut rig = sense(bb, &host, dir.path());
+    rig.pass();
+    rig.pass();
+    assert_eq!(caught(&rig), [(down["dateCreated"].clone(), Value::Null)]);
+}
+
+#[test]
 fn a_captioned_photo_bluebubbles_never_announced_reaches_the_host_once() {
     let rows: Rows = Arc::default();
     rows.lock().unwrap().push(row(10, -5_000, "before"));

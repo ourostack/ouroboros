@@ -35,12 +35,11 @@ function frames(socket: net.Socket): any[] {
 }
 
 async function waitForFrame(items: any[], predicate: (frame: any) => boolean): Promise<any> {
-  for (let attempt = 0; attempt < 100; attempt++) {
+  return vi.waitFor(() => {
     const found = items.find(predicate)
-    if (found) return found
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-  throw new Error("frontend frame did not arrive")
+    if (!found) throw new Error("frontend frame did not arrive")
+    return found
+  }, { interval: 5 })
 }
 
 function sendLegacy(target: string, command: unknown): Promise<any> {

@@ -13,6 +13,7 @@ use crate::{
 use ouro_core::ouro_cli::{agent_word, path_word, shell_word};
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::Daemon;
+use ouro_daemon::control_api::Startup;
 use ouro_daemon::heart::launchd::{self, Runner, Service};
 use ouro_mind::{Diagnostic, LaneName, RepairActor, Severity};
 use serde_json::{Value, json};
@@ -152,6 +153,9 @@ fn log(bundle: &Path, text: &str) {
         .open(launchd::restart_log(bundle));
     let _ = log.and_then(|mut log| writeln!(log, "{now} {}", text.replace('\n', " ")));
 }
+
+/// The failure of a restart whose daemon is back and none of its senses.
+const NONE_BACK: &str = "senses_not_back";
 
 /// Starts the line of a restart that failed.
 const FAILED: &str = "Failed: ";
@@ -433,6 +437,53 @@ pub(crate) fn start_again(bundle: &Path, busy: bool) -> Result<(), String> {
     up(bundle, &[])
 }
 
+/// `ouro-v2 restart` for `bundle`, whoever runs its daemon, and waits until the new one answers.
+/// Says what it did.
+pub(crate) fn restart_and_wait(bundle: &Path) -> Result<String, String> {
+    let old = last_started(bundle);
+    let program = std::env::current_exe().map_err(|e| format!("can't find this program: {e}"))?;
+    let args = ["restart", "--bundle", &bundle.to_string_lossy()];
+    let told = launchd::system(&program.to_string_lossy(), &args);
+    if let Err(problem) = &told
+        && !may_still_come(problem, Startup::in_progress(bundle))
+    {
+        return told;
+    }
+    // With a turn running, `restart` answers before it has stopped the old one, or got its Desk.
+    // Without one it gives up after `COMES_BACK`, and a daemon that is only slow still comes.
+    let longest = COMES_BACK + STEPS_END + STOPS + COMES_BACK;
+    if wait(longest, Duration::from_millis(500), || {
+        answering_since(bundle) > old
+    }) {
+        Ok("restarted the daemon".into())
+    } else {
+        told.and(Err(
+            "the daemon was told to restart and no new one answers yet".into(),
+        ))
+    }
+}
+
+/// Whether a new daemon can still come after `restart` failed with `problem`: not when it stopped
+/// nothing or couldn't, nor when the new one ended instead of `starting`.
+fn may_still_come(problem: &str, starting: bool) -> bool {
+    let over = [
+        "nothing was stopped",
+        "did not start",
+        "from before still runs",
+    ];
+    starting || !over.iter().any(|end| problem.contains(end))
+}
+
+/// Whether any of `here`, the senses with a job on this computer, is connected, by the daemon's
+/// `senses`. True too when the agent has none of them on, so there is nothing to wait for.
+pub(crate) fn any_back(here: &[String], senses: &Value) -> bool {
+    let all = senses["senses"].as_array().into_iter().flatten();
+    let mut on = all
+        .filter(|s| s["enabled"] == true && here.iter().any(|id| s["id"] == id.as_str()))
+        .peekable();
+    on.peek().is_none() || on.any(|s| s["connected"] == true)
+}
+
 /// Runs this program's `up` for `bundle`, with the flags in `more` too.
 fn up(bundle: &Path, more: &[&str]) -> Result<(), String> {
     let program = std::env::current_exe().map_err(|e| format!("can't find this program: {e}"))?;
@@ -623,6 +674,7 @@ impl Restart<'_> {
     /// Reloads each sense that can't go on running. Those that surely can't don't wait for the rest.
     fn reload_senses(&self) -> ExecResult {
         let all = launchd::senses(self.run, self.agents_dir, self.bundle);
+        let here: Vec<String> = all.iter().map(|(id, _)| id.clone()).collect();
         let (mut may, mut left) = (Vec::new(), Vec::new());
         for (id, service) in all {
             match unchanged(self.run, self.bundle, &id, &service) {
@@ -634,6 +686,23 @@ impl Restart<'_> {
         let kept = self.keep(may, &mut off);
         if !off.is_empty() {
             return self.failed(off.join("; "), load_by_hand());
+        }
+        // A job that loaded says nothing of whether its sense reached the new daemon.
+        let back = || (self.senses)().is_some_and(|now| any_back(&here, &now));
+        if !here.is_empty() && !wait(self.comes_back, self.pause, back) {
+            let out = failure(
+                "restart",
+                NONE_BACK,
+                format!(
+                    "the daemon was restarted, and none of its senses here has connected to it: sense-{}",
+                    here.join(", sense-")
+                ),
+                format!(
+                    "run `{TOOL_NAME} doctor --fix --bundle {}`",
+                    path_word(self.bundle)
+                ),
+            );
+            return reply(out, String::new());
         }
         let summary = if kept.is_empty() {
             format!("Restarted the daemon and senses of `{}`.", self.agent)
@@ -653,7 +722,9 @@ impl Restart<'_> {
         let ExecResult::Outcome { text, outcome } = out else {
             return;
         };
-        let failed = outcome.error.as_ref().map_or("", |_| FAILED);
+        // The daemon itself is back, and doctor says how each sense is by itself.
+        let failure = outcome.error.as_ref().filter(|e| e.code != NONE_BACK);
+        let failed = failure.map_or("", |_| FAILED);
         log(self.bundle, &format!("{failed}{text}"));
     }
 
@@ -877,7 +948,10 @@ mod tests {
                     Ok(())
                 },
                 apart: &|| self.run("apart", &[]).map(drop),
-                senses: &|| None,
+                senses: &|| {
+                    let on = |id| json!({"id": id, "enabled": true, "connected": true});
+                    Some(json!({"senses": [on("mail"), on("voice")]}))
+                },
                 agents_dir: Path::new("/agents"),
                 agent: "slugger",
                 bundle: Path::new(BUNDLE),
@@ -1429,13 +1503,23 @@ mod tests {
             }
             .reload_senses()
         });
+        // Its daemon is back either way, so doctor leaves the restart out and looks at the sense.
+        std::fs::create_dir(dir.path().join("state")).unwrap();
+        mac.with(|here| {
+            let bundle = dir.path();
+            let logged = Restart { bundle, ..*here };
+            logged.log(&result);
+            assert!(last_failure(bundle).is_none());
+            logged.log(&here.failed("it broke".into(), "mend it".into()));
+            assert!(last_failure(bundle).is_some());
+        });
         let reloaded = mac.launchctl().iter().any(|c| c.starts_with("bootstrap"));
         (reloaded, said(&result).1)
     }
 
     #[test]
     fn a_sense_goes_on_running_only_when_its_code_and_settings_are_the_same() {
-        let sense = |connected: bool, health: Value| json!({"id": "mail", "connected": connected, "health": health});
+        let sense = |connected: bool, health: Value| json!({"id": "mail", "enabled": true, "connected": connected, "health": health});
         let same = || sense(true, json!({"status": "ready", "code": "aa"}));
         let (reloaded, says) = beside(same(), "00:00", "");
         assert!(!reloaded, "{says}");
@@ -1488,12 +1572,20 @@ mod tests {
             ),
             ("`ps` says something else", same(), "a while", ""),
         ] {
+            let back = now["connected"] == true;
             let (reloaded, says) = beside(now, age, odd);
             assert!(reloaded, "{why}: {says}");
-            assert_eq!(
-                says, "Restarted the daemon and senses of `slugger`.",
-                "{why}"
-            );
+            if back {
+                assert_eq!(
+                    says, "Restarted the daemon and senses of `slugger`.",
+                    "{why}"
+                );
+            } else {
+                assert!(
+                    says.contains("none of its senses here has connected to it: sense-mail"),
+                    "{why}: {says}"
+                );
+            }
         }
     }
 
@@ -1567,6 +1659,29 @@ mod tests {
         };
         ouro_daemon::write_descriptor(dir.path(), &desc).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_daemon_that_answers_while_it_still_starts_is_asked_to_stop_and_not_ended() {
+        // This process is the one starting, so a signal would end this test.
+        let dir = described("127.0.0.1:1");
+        let _starting = Startup::begin(dir.path()).unwrap();
+        assert!(Startup::in_progress(dir.path()));
+        assert_eq!(crate::end_starting(dir.path()), Ok(None));
+    }
+
+    #[test]
+    fn a_failed_restart_is_waited_for_only_while_a_daemon_can_still_come() {
+        let slow = "the daemon was told to restart and has not answered in 60 seconds";
+        let ended = "it was stopped, and the new one did not start: no such model";
+        assert!(may_still_come(slow, false));
+        assert!(may_still_come(ended, true), "`up` gave up on a slow one");
+        assert!(!may_still_come(ended, false));
+        assert!(!may_still_come("nothing was stopped: no login", false));
+        assert!(!may_still_come(
+            "the daemon from before still runs; the log says why",
+            false
+        ));
     }
 
     #[test]

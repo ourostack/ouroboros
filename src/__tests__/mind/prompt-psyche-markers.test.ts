@@ -86,7 +86,7 @@ describe("psyche conflict markers", () => {
     expect(loadPsycheAt(root).soul).toBe("")
     expect(markerEvents()).toHaveLength(1)
     expect(markerEvents()[0].meta).toMatchObject({ path: soulPath() })
-    await waitUntil(() => notices.length === 1)
+    await vi.waitUntil(() => notices.length === 1)
     expect(notices[0].text).toBe("psyche/SOUL.md has unresolved merge conflict markers.")
     expect(notices[0].text).not.toMatch(/<<<<<<<|>>>>>>>/)
     write(CONFLICTED + "more\n")
@@ -156,7 +156,3 @@ describe("psyche conflict markers", () => {
     expect(voicePsycheExcerpts(root, undefined).soul).toBe("good soul")
   })
 })
-
-async function waitUntil(cond: () => boolean): Promise<void> {
-  for (let i = 0; i < 100 && !cond(); i++) await new Promise((r) => setTimeout(r, 10))
-}

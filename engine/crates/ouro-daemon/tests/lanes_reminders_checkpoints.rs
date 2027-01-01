@@ -298,6 +298,10 @@ impl TeamsSense {
         model: Arc<dyn ModelExecutor>,
     ) -> Self {
         let host = build_sense_host(Arc::clone(daemon), model, LaneName::Outward, vec![]).unwrap();
+        Self::connect_to(daemon, root, host)
+    }
+
+    pub(crate) fn connect_to(daemon: &Arc<Daemon>, root: &Path, host: Host) -> Self {
         let (_path, token) = ensure_sense_token(root, "teams").unwrap();
         let handler = Arc::new(CaptureHandler::default());
         let client = SenseClient::start(

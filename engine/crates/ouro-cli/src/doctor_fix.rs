@@ -880,28 +880,37 @@ fn repair_senses(daemon: &Daemon) -> Vec<Value> {
         &ouro_daemon::nerves::sense_checks::check_senses(daemon, live.as_ref()),
         |id| client.ask_sense(id, "repair"),
         |id| ouro_daemon::heart::launchd::restart_sense(root, id),
-        |id| wait_connected(&client, id),
+        || crate::restart_cli::restart_and_wait(root),
+        |id| wait_connected(root, id),
     )
 }
 
 /// One that has dropped off the daemon has its launchd job restarted (`restart`) and is given
-/// time to reconnect (`back`); each connected one is asked to put right its own wiring (`ask`,
+/// time to reconnect (`back`). When it is the daemon that has no socket for them, the daemon is
+/// restarted once for them all (`anew`), since restarting a sense changes nothing then. Each connected one is asked to put right its own wiring (`ask`,
 /// `sense.repair`: a BlueBubbles webhook for iMessage). One that runs on another machine is left
 /// alone. One receipt per sense that said or did something.
 fn repairs(
     verdicts: &[ouro_daemon::nerves::sense_checks::SenseVerdict],
     ask: impl Fn(&str) -> Result<Value, String>,
     restart: impl Fn(&str) -> Result<String, String>,
+    anew: impl Fn() -> Result<String, String>,
     back: impl Fn(&str) -> bool,
 ) -> Vec<Value> {
     use ouro_daemon::nerves::sense_checks::codes;
     let receipt =
         |sense: &str, ok: bool, did: String| json!({"sense": sense, "ok": ok, "did": did});
     let mut out = Vec::new();
+    let anew = std::cell::LazyCell::new(anew);
     for v in verdicts.iter().filter(|v| v.runs_on.is_none()) {
         let code = v.problem.as_ref().map(|p| p.code);
-        if code == Some(codes::SENSE_DISCONNECTED) {
-            out.push(match restart(&v.sense) {
+        let restarted = match code {
+            Some(codes::SENSE_DISCONNECTED) => Some(restart(&v.sense)),
+            Some(codes::DAEMON_HAS_NO_SENSE_SOCKET) => Some(anew.clone()),
+            _ => None,
+        };
+        if let Some(restarted) = restarted {
+            out.push(match restarted {
                 Ok(did) if back(&v.sense) => {
                     receipt(&v.sense, true, format!("{did}; it reconnected"))
                 }
@@ -932,10 +941,13 @@ fn repairs(
 }
 
 /// Whether `id` connects to the daemon within [`RECONNECT`].
-fn wait_connected(client: &ouro_daemon::control_api::ControlClient, id: &str) -> bool {
+fn wait_connected(root: &Path, id: &str) -> bool {
     let until = std::time::Instant::now() + RECONNECT;
     while std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(500));
+        let Some((_, client)) = crate::live_client_for(root) else {
+            continue;
+        };
         let live = client.senses().unwrap_or_default();
         let up = live["senses"]
             .as_array()
@@ -1286,6 +1298,7 @@ mod tests {
                 "a2a" => Err("no launchd job runs sense-a2a for this bundle".into()),
                 _ => Ok(format!("restarted bot.ouro.sense-{id}")),
             },
+            || panic!("the daemon has its socket"),
             |id| id == "teams",
         );
         assert_eq!(
@@ -1297,6 +1310,51 @@ mod tests {
                 json!({"sense": "a2a", "ok": false, "did": "no launchd job runs sense-a2a for this bundle"}),
                 json!({"sense": "mail", "ok": false, "did": "repair failed: 401"}),
             ]
+        );
+    }
+
+    #[test]
+    fn a_daemon_with_no_sense_socket_is_restarted_once_for_all_its_senses() {
+        use ouro_daemon::nerves::sense_checks::{Problem, SenseVerdict, codes};
+        use serde_json::json;
+        let verdicts = ["teams", "voice"].map(|sense| SenseVerdict {
+            sense: sense.into(),
+            says: String::new(),
+            problem: Some(Problem {
+                code: codes::DAEMON_HAS_NO_SENSE_SOCKET,
+                fix: String::new(),
+                actor: ouro_mind::RepairActor::AgentRunnable,
+            }),
+            activity: Default::default(),
+            runs_on: None,
+        });
+        let restarts = std::cell::Cell::new(0);
+        let fix = |result: Result<&str, &str>| {
+            restarts.set(0);
+            let got = super::repairs(
+                &verdicts,
+                |id| panic!("{id} isn't asked"),
+                |id| panic!("restarting sense-{id} can't help"),
+                || {
+                    restarts.set(restarts.get() + 1);
+                    result.map(String::from).map_err(String::from)
+                },
+                |id| id == "teams",
+            );
+            assert_eq!(restarts.get(), 1);
+            got
+        };
+        assert_eq!(
+            fix(Ok("restarted the daemon")),
+            vec![
+                json!({"sense": "teams", "ok": true, "did": "restarted the daemon; it reconnected"}),
+                json!({"sense": "voice", "ok": false, "did": "restarted the daemon; it hasn't reconnected yet"}),
+            ]
+        );
+        assert!(
+            fix(Err("no"))
+                .iter()
+                .all(|r| r["ok"] == false && r["did"] == "no")
         );
     }
 

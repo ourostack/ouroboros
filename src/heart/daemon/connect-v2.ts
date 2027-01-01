@@ -283,8 +283,8 @@ function channelRow(agent: string, names: string[], { on, checked, unread }: Sen
   if (found.code === "daemon_not_running") return { works: false, status: "needs attention", summary: `On, but ${agent} isn't running here.`, command: `ouro up --agent ${name}` }
   // What only a person can put right, as opening the app the channel stands on. Other fixes are commands, which doctor gives.
   const fix = found.code === "sense_probe_failed" && found.fix && !found.fix.includes("ouro-v2") ? ` To fix it, ${sentence(found.fix).replace(/^[A-Z](?=[a-z])/, (letter) => letter.toLowerCase())}` : ""
-  // Repair restarts the channel's own job where it has one; doctor alone would only name that repair.
-  return { works: false, status: "needs attention", summary: `${sentence(found.says!)}${fix}`, command: found.code === "sense_disconnected" ? `ouro repair --agent ${name}` : doctor, ...(found.runs_on ? { elsewhere: found.runs_on } : {}) }
+  // Repair restarts the channel's own job, or the daemon when that has no socket for its channels; doctor alone would only name that repair.
+  return { works: false, status: "needs attention", summary: `${sentence(found.says!)}${fix}`, command: ["sense_disconnected", "daemon_has_no_sense_socket"].includes(found.code!) ? `ouro repair --agent ${name}` : doctor, ...(found.runs_on ? { elsewhere: found.runs_on } : {}) }
 }
 
 async function readMenu(agent: string, deps: OuroCliDeps): Promise<{ items: TerminalWizardItem[]; others: TerminalWizardItem[] }> {

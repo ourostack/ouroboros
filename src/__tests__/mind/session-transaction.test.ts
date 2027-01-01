@@ -90,7 +90,7 @@ beforeAll(() => {
     require.resolve("typescript/bin/tsc"), "--noCheck", "--lib", "ES2022", "--target", "ES2022", "--module", "commonjs",
     "--esModuleInterop", "--rootDir", src, "--outDir", childBuild,
     path.join(src, "mind/session-transaction.ts"),
-  ], { cwd: childBuild, timeout: 8_000, killSignal: "SIGKILL", encoding: "utf8" })
+  ], { cwd: childBuild, timeout: 60_000, killSignal: "SIGKILL", encoding: "utf8" })
   fs.mkdirSync(path.join(childBuild, "node_modules"))
   fs.symlinkSync(path.dirname(require.resolve("better-sqlite3/package.json")), path.join(childBuild, "node_modules/better-sqlite3"), "junction")
   modulePath = path.join(childBuild, "mind/session-transaction.js")
@@ -161,7 +161,6 @@ const mode = process.argv[3]
 `
 }
 
-const childOptions = { timeout: 4_000, killSignal: "SIGKILL" } as const
 const CHILD_PHASE = /^(start|loaded|acquired|wrote|stale|released)@\d+$/
 
 /** The caller of a lease child its test gave up on; the test-end cleanup already reported it. */
@@ -220,7 +219,6 @@ async function runLeaseChild(
   ...[mode, input]: ["hold", () => Promise<void>] | ["reclaim" | "stale-write", string]
 ) {
   const child = childProcess.spawn(process.execPath, ["-e", childScript(), modulePath, sessionPath, mode, typeof input === "string" ? input : "", "phases"], {
-    ...childOptions,
     stdio: ["pipe", "pipe", "pipe", "pipe"],
   })
   let stdout = ""
@@ -1403,7 +1401,7 @@ describe("cross-process session turn transaction contract", () => {
     }
     const child = childProcess.spawnSync(process.execPath, [
       "--no-global-search-paths", "--unhandled-rejections=warn", "-e", childScript(), modulePath, sessionPath, "hold",
-    ], { ...childOptions, cwd: path.dirname(sessionPath), input: "", encoding: "utf8" })
+    ], { timeout: 60_000, killSignal: "SIGKILL", cwd: path.dirname(sessionPath), input: "", encoding: "utf8" })
     expect(child.error).toBeUndefined()
     expect(child.stdout).toBe("READY\n")
     expect(child.stderr).toContain("release refused")

@@ -46,12 +46,11 @@ function collectFrames(socket: net.Socket) {
 }
 
 async function waitForFrame(frames: any[], predicate: (frame: any) => boolean): Promise<any> {
-  for (let attempt = 0; attempt < 100; attempt++) {
+  return vi.waitFor(() => {
     const found = frames.find(predicate)
-    if (found) return found
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-  throw new Error("frontend frame did not arrive")
+    if (!found) throw new Error("frontend frame did not arrive")
+    return found
+  }, { interval: 5 })
 }
 
 describe("frontend socket", () => {

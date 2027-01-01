@@ -6,7 +6,7 @@ import { spawn } from "child_process"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 
 const PENDING_SOURCE = path.resolve(__dirname, "../../mind/pending.ts")
 let root = ""
@@ -42,11 +42,9 @@ async function runHolding(name: string, extra: string[]): Promise<{ exit: { code
     child.on("exit", (code, signal) => resolve({ code, signal }))
   })
   try {
-    const deadline = Date.now() + 20_000
-    while (!fs.existsSync(ready)) {
-      if (Date.now() > deadline) throw new Error("child never claimed")
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    }
+    await vi.waitFor(() => {
+      if (!fs.existsSync(ready)) throw new Error("child never claimed")
+    })
     expect(fs.readdirSync(dir)).toEqual(["1-a.json.claimed"])
     child.kill("SIGTERM")
     return { exit: await exited, dir }

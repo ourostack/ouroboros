@@ -132,6 +132,8 @@ pub(crate) enum Done {
         checked: Vec<String>,
         /// The rest: stopped, or never back from a restart.
         unchecked: Vec<String>,
+        /// Those of `checked` whose new daemon none of the senses here has connected to.
+        unreached: Vec<String>,
     },
     RolledBack {
         tag: String,
@@ -343,6 +345,10 @@ pub(crate) trait Host {
     fn restarting(&self, agent: &Agent) -> bool;
     /// Whether `agent`'s daemon and its senses all run `commit`.
     fn runs(&self, agent: &Agent, commit: &str) -> bool;
+    /// Whether any sense of `agent` with a job here is connected to its daemon, or none is on.
+    fn senses_back(&self, _agent: &Agent) -> bool {
+        true
+    }
     /// What doctor says of `agent`, from the installed build.
     fn lines(&self, agent: &Agent) -> Option<Doctor>;
     /// Writes `what` in the job's log.
@@ -790,6 +796,27 @@ fn restart_one(
     } else {
         Err(halt(1, why))
     }
+}
+
+/// Those of `agents` seen running (`checked`) that none of their senses is back with, once they
+/// have had as long as a restart gives them, unless someone stopped the agent. A sense that was green before holds the update up
+/// by itself ([`lost`]); one that wasn't must not put a release back, but is no success either.
+fn unreached<'a>(
+    host: &dyn Host,
+    agents: impl Iterator<Item = &'a Agent>,
+    checked: &[String],
+) -> Vec<String> {
+    let mut left: Vec<&Agent> = agents.filter(|a| checked.contains(&a.name)).collect();
+    let mut waited = Duration::ZERO;
+    loop {
+        left.retain(|agent| !host.senses_back(agent) && !host.stopped(agent));
+        if left.is_empty() || waited >= crate::restart_cli::COMES_BACK {
+            break;
+        }
+        host.pause(SETTLE_EVERY);
+        waited += SETTLE_EVERY;
+    }
+    left.iter().map(|agent| agent.name.clone()).collect()
 }
 
 /// Whether `agent` is down, or it or a sense of it says it runs another build than `commit`;
@@ -1362,10 +1389,12 @@ fn finish(
             });
             let mut unchecked = names.clone();
             unchecked.retain(|name| !checked.contains(name));
+            let unreached = unreached(host, running.iter().map(|(a, _)| a).chain(late), &checked);
             return Ok(Done::Installed {
                 tag: tag.clone(),
                 checked,
                 unchecked,
+                unreached,
             });
         }
         Err(Halt {
@@ -2010,6 +2039,15 @@ impl Host for Mac {
             && crate::doctor_build::behind(&status, commit).is_empty()
     }
 
+    fn senses_back(&self, agent: &Agent) -> bool {
+        let here = launchd::senses(&launchd::system, &launchd::agents_dir(), &agent.root);
+        let here: Vec<String> = here.into_iter().map(|(id, _)| id).collect();
+        here.is_empty()
+            || crate::live_client_for(&agent.root)
+                .and_then(|(_, client)| client.senses().ok())
+                .is_some_and(|now| crate::restart_cli::any_back(&here, &now))
+    }
+
     fn lines(&self, agent: &Agent) -> Option<Doctor> {
         let root = agent.root.to_string_lossy();
         let out = std::process::Command::new(self.main_binary())
@@ -2066,6 +2104,7 @@ fn said(done: &Done) -> (String, bool) {
             tag,
             checked,
             unchecked,
+            unreached,
         } => {
             let mut text = format!("installed {tag}");
             if !checked.is_empty() {
@@ -2073,6 +2112,12 @@ fn said(done: &Done) -> (String, bool) {
             }
             if !unchecked.is_empty() {
                 text += &format!("; not seen running it: {}", unchecked.join(", "));
+            }
+            if !unreached.is_empty() {
+                text += &format!(
+                    "; running it with none of their senses connected, so `{TOOL_NAME} doctor` is needed there: {}",
+                    unreached.join(", ")
+                );
             }
             (text, false)
         }
@@ -2418,6 +2463,7 @@ mod tests {
             tag: tag.into(),
             checked: vec!["slugger".into()],
             unchecked: Vec::new(),
+            unreached: Vec::new(),
         }
     }
 
@@ -2516,6 +2562,8 @@ mod tests {
         behind: Cell<Option<&'static str>>,
         /// Whether no build's daemon starts.
         dead: bool,
+        /// Whether no sense connects to any daemon.
+        unheard: bool,
         /// When a second agent's daemon is back, with one there.
         twin_at: Cell<Option<u64>>,
         /// The build that daemon runs.
@@ -2595,6 +2643,7 @@ mod tests {
                 earlier: Cell::new(None),
                 behind: Cell::new(None),
                 dead: false,
+                unheard: false,
                 twin_at: Cell::new(None),
                 twin_on: Cell::new(OLD),
                 state: RefCell::default(),
@@ -2882,6 +2931,9 @@ mod tests {
                 return false;
             }
             commit == self.on(agent)
+        }
+        fn senses_back(&self, _: &Agent) -> bool {
+            !self.unheard
         }
         fn say(&self, what: &str) {
             self.log.borrow_mut().push(what.into());
@@ -3843,7 +3895,33 @@ mod tests {
             tag: NEW.into(),
             checked: Vec::new(),
             unchecked: vec!["slugger".into()],
+            unreached: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_update_says_when_no_sense_came_back_and_keeps_a_release_that_did_not_cause_it() {
+        let mut world = World::new(true);
+        world.unheard = true;
+        let done = run(&world);
+        let Done::Installed {
+            checked, unreached, ..
+        } = &done
+        else {
+            panic!("{done:?}")
+        };
+        assert_eq!(checked, &["slugger"]);
+        assert_eq!(unreached, checked);
+        assert!(said(&done).0.contains("none of their senses connected"));
+
+        let agent = world.agent();
+        let checked = [agent.name.clone()];
+        assert_eq!(
+            super::unreached(&world, [&agent].into_iter(), &checked),
+            checked
+        );
+        world.stopped.set(true);
+        assert!(super::unreached(&world, [&agent].into_iter(), &checked).is_empty());
     }
 
     #[test]

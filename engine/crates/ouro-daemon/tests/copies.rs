@@ -60,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ScopedJoinHandle};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -1200,6 +1200,21 @@ mod sends {
         }
     }
 
+    /// Lets `there` make calls until `send`, which asks it for one, has an end. The clock stands
+    /// still, or a copy that is slow to leave its request would have given up before anyone saw it.
+    fn until_answered<T>(w: &World, there: &Copy, send: ScopedJoinHandle<'_, T>) -> T {
+        let ended = crate::patience::eventually(|| {
+            there.copies.make_calls();
+            send.is_finished()
+        });
+        if !ended {
+            // Past the time a copy waits for an answer, or the test would wait for it in real time.
+            w.clock.advance(4 * MINUTE);
+        }
+        assert!(ended, "the send had no end");
+        send.join().unwrap()
+    }
+
     /// Who heard from the agent, in the order they did.
     #[derive(Default)]
     struct Heard(Mutex<Vec<String>>);
@@ -1510,16 +1525,8 @@ mod sends {
             let send = |c: &Copy| send_from(c, "imessage:requester", "guest-01", "Shuttle at four");
             std::thread::scope(|s| {
                 let sent = s.spawn(|| send(&a));
-                let until = std::time::Instant::now() + Duration::from_secs(60);
-                while !sent.is_finished() {
-                    assert!(std::time::Instant::now() < until, "it still waits");
-                    if through_another {
-                        w.clock.advance(SECOND);
-                        b.copies.make_calls();
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                assert_eq!(sent.join().unwrap().unwrap()["confirmed"], false);
+                let sent = until_answered(&w, &b, sent).unwrap();
+                assert_eq!(sent["confirmed"], false);
             });
             exchange(&w, &a, &c);
             let shown = context(&c, "imessage:requester", "asker", Trust::Family, false);
@@ -1646,14 +1653,7 @@ mod sends {
             both["attachments"] = json!([{"path": path}]);
             std::thread::scope(|s| {
                 let sent = s.spawn(|| send_input(&a, "imessage:requester", &both));
-                let until = std::time::Instant::now() + Duration::from_secs(60);
-                while !sent.is_finished() {
-                    assert!(std::time::Instant::now() < until, "it still waits");
-                    w.clock.advance(SECOND);
-                    b.copies.make_calls();
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                sent.join().unwrap().unwrap();
+                until_answered(&w, &b, sent).unwrap();
             });
             if restarts {
                 drop(a);
@@ -1765,13 +1765,7 @@ mod sends {
                 std::thread::sleep(Duration::from_millis(100));
             }
             assert!(heard.0.lock().unwrap().is_empty());
-            while !first.is_finished() {
-                assert!(std::time::Instant::now() < until, "it still waits");
-                w.clock.advance(SECOND);
-                b.copies.make_calls();
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            first.join().unwrap().unwrap();
+            until_answered(&w, &b, first).unwrap();
         });
         exchange(&w, &a, &c);
         let said = shown();
@@ -1819,14 +1813,7 @@ mod sends {
         let hook = refusing(&w, "copies");
         let sent = std::thread::scope(|s| {
             let send = s.spawn(|| send_from(&second, "imessage:requester", "a:chat", "ready"));
-            let until = std::time::Instant::now() + Duration::from_secs(60);
-            while !send.is_finished() {
-                assert!(std::time::Instant::now() < until, "it still waits");
-                w.clock.advance(SECOND);
-                first.copies.make_calls();
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            send.join().unwrap().unwrap()
+            until_answered(&w, &first, send).unwrap()
         });
         assert!(
             sent["other_copies"]
@@ -4416,6 +4403,299 @@ fn cancelling_a_note_only_orphan_prevents_its_command_and_its_wake() {
     }
 }
 
+/// What `machine` last said to the other copies.
+fn note_of(w: &World, machine: &str) -> Value {
+    let handed = w.handed.as_ref().unwrap().lock().unwrap();
+    let sealed = BASE64.decode(&handed[machine].1).unwrap();
+    let (nonce, text) = sealed.split_at(24);
+    let key = XChaCha20Poly1305::new(&[0; 32].into());
+    let text = key.decrypt(XNonce::from_slice(nonce), text).unwrap();
+    serde_json::from_slice(&text).unwrap()
+}
+
+/// Has `machine` say `note`, as another build of it would.
+fn say_as(w: &World, machine: &str, note: &Value) {
+    let (key, nonce) = (XChaCha20Poly1305::new(&[0; 32].into()), [9; 24]);
+    let text = key.encrypt(XNonce::from_slice(&nonce), note.to_string().as_bytes());
+    let line = BASE64.encode([&nonce[..], &text.unwrap()].concat());
+    let said = (w.clock.now_ms() / 1_000, line);
+    let handed = w.handed.as_ref().unwrap();
+    handed.lock().unwrap().insert(machine.into(), said);
+}
+
+/// The command watches in `machine`'s last note.
+fn told_watches(w: &World, machine: &str) -> Vec<String> {
+    let note = note_of(w, machine);
+    let watches = note["command_watches"].as_array().into_iter().flatten();
+    watches
+        .map(|watch| watch["task"]["id"].as_str().unwrap().into())
+        .collect()
+}
+
+/// A command watch of `copy`'s own, or one it had before, with `monitor` in its record.
+fn keep_watch(copy: &Copy, id: &str, now: u64, status: &str, monitor: Value) {
+    let task = json!({
+        "id": id, "title": id, "prompt": "remember fictional delivery",
+        "schedule": "when a line matches READY", "one_shot": true, "status": status,
+        "enabled": status == ouro_arc::TASK_WATCHING, "created_at_ms": now,
+        "created_by_session": "cli", "trust": "Family", "machine_id": copy.machine
+    });
+    let mut body = json!({
+        "job_id": format!("job-{id}"), "command": "fictional-command-that-must-not-run",
+        "cwd": "/", "wake_on": "line", "pattern": "^READY",
+        "expires_at_ms": now + 600 * MINUTE, "max_wakes": 1
+    });
+    let fields = monitor.as_object().unwrap().clone();
+    body.as_object_mut().unwrap().extend(fields);
+    for (kind, body) in [
+        (ouro_arc::KIND_SCHEDULED_TASKS, task),
+        (ouro_arc::KIND_JOB_MONITORS, body),
+    ] {
+        match copy.store.get_record(kind, id).unwrap() {
+            Some(rec) => copy.store.cas_update(kind, id, rec.generation, &body),
+            None => copy.store.put_record(kind, id, &body),
+        }
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_note_does_not_grow_with_watches_that_are_over() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let now = w.clock.now_ms();
+    let beat = || {
+        w.clock.advance(30 * SECOND);
+        first.copies.beat();
+        second.copies.beat();
+    };
+    keep_watch(&first, "going", now, ouro_arc::TASK_WATCHING, json!({}));
+    // Its command has ended, but its wake is still to be given.
+    let wake = json!({"reason": "exited", "at_ms": now, "last": true});
+    let waiting = json!({"wake": wake, "ended": {"reason": "exited", "exit_code": 0}});
+    keep_watch(&first, "to-wake", now, ouro_arc::TASK_WATCHING, waiting);
+    beat();
+    beat();
+    let before = note_of(&w, "mini")["command_watches"].clone();
+    assert_eq!(told_watches(&w, "mini"), ["going", "to-wake"]);
+    for n in 0..50 {
+        let over = |kind: &str, status: &str, monitor: Value| {
+            keep_watch(&first, &format!("{kind}-{n}"), now, status, monitor);
+        };
+        over("finished", "completed", json!({"done": true}));
+        over(
+            "cancelled",
+            "cancelled",
+            json!({"done": true, "wake": wake}),
+        );
+        over(
+            "resumed",
+            "completed",
+            json!({"done": true, "control_epoch": 2}),
+        );
+        over("moved", "completed", json!({"done": true, "copy_epoch": 1}));
+    }
+    beat();
+    assert_eq!(note_of(&w, "mini")["command_watches"], before);
+    assert!(
+        second
+            .store
+            .list(ouro_arc::KIND_JOB_MONITORS)
+            .unwrap()
+            .is_empty()
+    );
+    // The agent's own record of them stays.
+    assert_eq!(
+        first.store.list(ouro_arc::KIND_JOB_MONITORS).unwrap().len(),
+        202
+    );
+}
+
+#[test]
+fn the_end_of_a_watch_taken_over_is_told_until_the_machine_it_came_from_knows() {
+    let (w, first, second) = watch_before_loss(true);
+    w.pass(5 * MINUTE, &[&second]);
+    until_printed(&[&second], "orphan-watch", "READY fictional delivery");
+    w.pass(MINUTE, &[&second]);
+    assert_eq!(total(&[&second], "remember fictional delivery"), 1);
+    assert_eq!(told_watches(&w, "studio"), ["orphan-watch"]);
+
+    // A third machine hears both only after they went quiet. The first one's last note still has
+    // the watch going.
+    w.bundle("third");
+    let third = w.start("third");
+    w.pass(8 * MINUTE, &[&third]);
+    assert_eq!(total(&[&third], "remember fictional delivery"), 0);
+    assert!(third.store.list_jobs(None).unwrap().is_empty());
+
+    let all = [&first, &second, &third];
+    w.pass(4 * MINUTE, &all);
+    assert_eq!(total(&all, "remember fictional delivery"), 1);
+    for copy in all {
+        assert!(
+            told_watches(&w, copy.machine).is_empty(),
+            "{}",
+            copy.machine
+        );
+        let watch = copy
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch");
+        assert_eq!(
+            watch.unwrap().unwrap().body["done"],
+            true,
+            "{}",
+            copy.machine
+        );
+    }
+}
+
+#[test]
+fn every_machine_that_knew_a_moved_or_paused_watch_learns_that_it_ended() {
+    for before in [
+        json!({"copy_epoch": 1}),
+        json!({"copy_epoch": 1, "control_epoch": 2}),
+    ] {
+        let w = World::new();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        w.pass(2 * MINUTE, &[&first, &second]);
+        let now = w.clock.now_ms();
+        let beat = || {
+            w.clock.advance(15 * SECOND);
+            first.copies.beat();
+            second.copies.beat();
+            assert!(second.scheduler.tick().errors.is_empty());
+        };
+        let end = |id| {
+            let rec = first
+                .store
+                .get_record(ouro_arc::KIND_JOB_MONITORS, id)
+                .unwrap();
+            let mut monitor = rec.unwrap().body;
+            monitor["done"] = true.into();
+            keep_watch(&first, id, now, "completed", monitor);
+        };
+        let known = || {
+            let rec = second
+                .store
+                .get_record(ouro_arc::KIND_JOB_MONITORS, "moved");
+            rec.unwrap().unwrap().body["done"].clone()
+        };
+        keep_watch(
+            &first,
+            "moved",
+            now,
+            ouro_arc::TASK_WATCHING,
+            before.clone(),
+        );
+        (0..3).for_each(|_| beat());
+        assert_eq!(known(), false, "{before}");
+        end("moved");
+        (0..4).for_each(|_| beat());
+        assert_eq!(known(), true, "{before}");
+        for machine in ["mini", "studio"] {
+            assert!(told_watches(&w, machine).is_empty(), "{machine} {before}");
+        }
+    }
+}
+
+#[test]
+fn a_moved_watch_that_is_over_is_told_while_a_machine_cannot_be_read() {
+    let w = World::new();
+    let first = w.start("mini");
+    let now = w.clock.now_ms();
+    let over = |id, mut monitor: Value| {
+        monitor["done"] = true.into();
+        keep_watch(&first, id, now, "completed", monitor);
+    };
+    over("finished", json!({}));
+    over("moved", json!({"copy_epoch": 1}));
+    over("resumed", json!({"control_epoch": 2}));
+    let handed = w.handed.as_ref().unwrap();
+    let unreadable = (now / 1_000, "not a note".to_string());
+    handed.lock().unwrap().insert("studio".into(), unreadable);
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    assert_eq!(told_watches(&w, "mini"), ["moved", "resumed"]);
+
+    // It can be read again, and has none of them going.
+    let second = w.start("studio");
+    for copy in [&second, &first] {
+        w.clock.advance(30 * SECOND);
+        copy.copies.beat();
+    }
+    assert!(told_watches(&w, "mini").is_empty());
+}
+
+/// A machine can take a watch over and be cut off before it says so.
+#[test]
+fn a_moved_watch_that_is_over_is_told_until_a_machine_that_went_quiet_is_back() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    // Its rank is above what the other machine has, whichever is first in line for it.
+    let over = json!({"copy_epoch": 2, "done": true});
+    let before = w.clock.now_ms();
+    keep_watch(&first, "before", before, "completed", over.clone());
+    w.pass(MINUTE, &[&first, &second]);
+    assert!(told_watches(&w, "mini").is_empty());
+
+    // Already before the other machine counts as gone, since it may only be restarting.
+    w.pass(2 * MINUTE, &[&first]);
+    assert_eq!(told_watches(&w, "mini"), ["before"]);
+    w.pass(20 * MINUTE, &[&first]);
+    keep_watch(&first, "after", w.clock.now_ms(), "completed", over);
+    w.pass(MINUTE, &[&first]);
+    assert_eq!(told_watches(&w, "mini"), ["before"]);
+
+    // It is back with what it had not said, and hears the end before it would run the command.
+    let taken = json!({"copy_epoch": 1, "portable": true, "resume_job": true});
+    keep_watch(&second, "before", before, ouro_arc::TASK_WATCHING, taken);
+    w.pass(2 * MINUTE, &[&second]);
+    assert!(second.store.list_jobs(None).unwrap().is_empty());
+    w.pass(2 * MINUTE, &[&first, &second]);
+    assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
+    assert!(told_watches(&w, "mini").is_empty());
+}
+
+#[test]
+fn a_note_of_the_build_before_with_watches_that_are_over_keeps_none_in_this_ones() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    let now = w.clock.now_ms();
+    // That build also tells its own that are over, and the other machine's that it once paused.
+    keep_watch(&first, "finished", now, ouro_arc::TASK_WATCHING, json!({}));
+    let moved = json!({"copy_epoch": 1, "control_epoch": 2});
+    keep_watch(&second, "moved", now, ouro_arc::TASK_WATCHING, moved);
+    w.clock.advance(15 * SECOND);
+    first.copies.beat();
+    second.copies.beat();
+    let mut note = note_of(&w, "mini");
+    let rows = [note.clone(), note_of(&w, "studio")]
+        .map(|note| note["command_watches"][0].clone())
+        .map(|mut row| {
+            row["task"]["status"] = "completed".into();
+            row["task"]["enabled"] = false.into();
+            row["monitor"]["done"] = true.into();
+            row
+        });
+    note["command_watches"] = rows.into_iter().collect();
+    note["watches"] = json!([]);
+    note["at_ms"] = (w.clock.now_ms() + 1).into();
+    say_as(&w, "mini", &note);
+    let ended = json!({"copy_epoch": 1, "control_epoch": 2, "done": true});
+    keep_watch(&second, "moved", now, "completed", ended);
+    w.pass(MINUTE, &[&second]);
+    assert!(told_watches(&w, "studio").is_empty());
+    // It stays quiet from here on, so its watch would be taken if it still went.
+    w.pass(5 * MINUTE, &[&second]);
+    assert_eq!(total(&[&second], "remember fictional delivery"), 0);
+    let taken = second
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, "finished");
+    assert!(taken.unwrap().is_none());
+}
+
 #[test]
 fn a_watch_stays_note_only_while_its_owner_answers() {
     let (w, first, second) = watch_before_loss(false);
@@ -4771,6 +5051,108 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     assert_eq!(turn(Some(&*a.copies), &w.root("mini")), Turn::First);
     assert_eq!(turn(None, &w.root("mini")), Turn::First);
     assert_eq!(turn(None, w.dir.path()), Turn::Alone, "not synced");
+}
+
+/// The commits that the copies have on the remote, each with the address it was made under.
+fn commits_on_remote(w: &World) -> HashMap<String, String> {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.notes_remote())
+        .args(["for-each-ref", "--format=%(objectname) %(authoremail)"])
+        .arg("refs/ouro/")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8(out.stdout).unwrap();
+    let commits = said.lines().filter_map(|line| line.split_once(' '));
+    commits.map(|(id, by)| (id.into(), by.into())).collect()
+}
+
+/// Whether there is a commit that wasn't there `before`, and all of the new ones are by `address`.
+fn new_ones_are_by(
+    w: &World,
+    before: &HashMap<String, String>,
+    address: &str,
+) -> HashMap<String, String> {
+    let now = commits_on_remote(w);
+    let new = now.iter().filter(|(id, _)| !before.contains_key(*id));
+    let by: Vec<_> = new.map(|(_, by)| by.trim_matches(['<', '>'])).collect();
+    assert!(
+        !by.is_empty() && by.iter().all(|by| *by == address),
+        "{by:?}"
+    );
+    now
+}
+
+/// Keeps git from saying anything of the bundle at `root`, whose settings can still be read.
+fn hide_bundle_from_git(root: &Path) {
+    std::fs::rename(root.join(".git/HEAD"), root.join(".git/away")).unwrap();
+}
+
+fn show_bundle_to_git(root: &Path) {
+    std::fs::rename(root.join(".git/away"), root.join(".git/HEAD")).unwrap();
+}
+
+/// A note of a copy on its own is due after this long.
+const NOTE_DUE: u64 = 16 * MINUTE;
+
+#[test]
+fn a_note_waits_until_git_can_say_the_address() {
+    let w = World::with_remote();
+    let root = w.root("mini");
+    git(&root, &["config", "user.email", "twin@work"]);
+    let a = w.start("mini");
+    a.copies.beat();
+    let first = new_ones_are_by(&w, &HashMap::new(), "twin@work");
+
+    git(&root, &["config", "user.email", "twin@new"]);
+    hide_bundle_from_git(&root);
+    w.clock.advance(NOTE_DUE);
+    a.copies.beat();
+    assert_eq!(commits_on_remote(&w), first);
+
+    show_bundle_to_git(&root);
+    w.clock.advance(MINUTE);
+    a.copies.beat();
+    new_ones_are_by(&w, &first, "twin@new");
+}
+
+#[test]
+fn git_is_not_asked_for_the_address_before_every_note() {
+    let w = World::with_remote();
+    let root = w.root("mini");
+    git(&root, &["config", "user.email", "twin@work"]);
+    let a = w.start("mini");
+    a.copies.beat();
+    let first = new_ones_are_by(&w, &HashMap::new(), "twin@work");
+
+    hide_bundle_from_git(&root);
+    w.clock.advance(NOTE_DUE);
+    a.copies.beat();
+    let second = new_ones_are_by(&w, &first, "twin@work");
+
+    // It may have come from a commit, so it isn't kept for good.
+    w.clock.advance(60 * MINUTE);
+    a.copies.beat();
+    assert_eq!(commits_on_remote(&w), second);
+}
+
+#[test]
+fn a_note_has_a_made_up_address_only_until_there_is_one() {
+    let w = World::with_remote();
+    let root = w.root("mini");
+    git(&root, &["config", "--unset", "user.email"]);
+    let a = w.start("mini");
+    a.copies.beat();
+    let first = new_ones_are_by(&w, &HashMap::new(), "twin@ouro.local");
+
+    let who = ["-c", "user.name=twin", "-c", "user.email=twin@work"];
+    let commit = ["commit", "-q", "--allow-empty", "-m", "taken"];
+    git(&root, &[&who[..], &commit].concat());
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    w.clock.advance(NOTE_DUE);
+    a.copies.beat();
+    new_ones_are_by(&w, &first, "twin@work");
 }
 
 /// How many notes `machine`'s own repository of them holds.
@@ -11584,8 +11966,7 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         let id = made["watch_id"].as_str();
         id.unwrap_or_else(|| panic!("{made}")).to_string()
     };
-    let idle =
-        |n: usize| format!("nothing I can see running on them or set to wake me: {n} (a lane");
+    let idle = |n: usize| format!("nothing I can see running on them or set to wake me: {n} (");
     let board = || {
         w.pass(MINUTE, &up);
         let mut req = TurnRequest::new("cli:board", "what is open?");
@@ -11606,7 +11987,7 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         "max_wakes": 100, "prompt": "A lane needs a move."});
     let ids = [watch(named), watch(lanes)];
     let seen = board();
-    let unsure = "me: 1 (a lane elsewhere shows only once a watch names its card, and 1 watch names no card and may cover some: `list_scheduled_tasks {}`)";
+    let unsure = "me: 1 (`desk_ready {\"limit\":100}` lists those not blocked, waiting or paused; 1 watch names no card and may cover some: `list_scheduled_tasks {}`)";
     assert!(seen.contains(unsure), "{seen}");
 
     // Once they are over, nothing is.
