@@ -274,17 +274,18 @@ impl Drop for AllSaid<'_> {
     }
 }
 
-/// Whether the turn wrote to `to`, the chat it answers, with `send_message`.
-fn wrote_to(report: &crate::TurnReport, to: Option<&ReplyTo>) -> bool {
-    to.is_some_and(|to| {
-        let mut sent = report.delivered.iter();
-        sent.any(|d| d.is_to(&to.sense, &to.conversation_id))
+/// An approval can resume without `reply_to`. Count a fallback for its original thread,
+/// but not an unrelated send to the main chat.
+pub(crate) fn wrote_to(sent: &[crate::Delivered], req: &TurnRequest) -> bool {
+    sent.iter().any(|d| match &req.reply_to {
+        Some(to) => d.answers(&to.sense, &to.conversation_id),
+        None => d.thread_session.as_deref() == Some(req.session.as_str()),
     })
 }
 
-/// A turn has one voice in the chat it answers (`to`): what it wrote there with `send_message`,
+/// A turn has one voice in the chat it answers: what it wrote there with `send_message`,
 /// or else its final text.
-fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnReply {
+fn reply_from_report(report: crate::TurnReport, req: &TurnRequest) -> TurnReply {
     if let Some(a) = report.approval {
         let min_trust = a
             .get("min_approver_trust")
@@ -300,7 +301,7 @@ fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnRep
     }
     match report.status.as_str() {
         "in_progress" => TurnReply::Deferred,
-        "completed" if wrote_to(&report, to) => TurnReply::Sent,
+        "completed" if wrote_to(&report.delivered, req) => TurnReply::Sent,
         "completed" => TurnReply::from_text(report.text),
         "refused" => TurnReply::Refused {
             reason: report
@@ -308,7 +309,7 @@ fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnRep
                 .clone()
                 .map_or("refusal".into(), ouro_core::Refusal::from)
                 .of_all(&report.models_tried),
-            already_sent: wrote_to(&report, to),
+            already_sent: wrote_to(&report.delivered, req),
         },
         "cancelled" => TurnReply::Silent,
         other => TurnReply::Failed {
@@ -334,7 +335,7 @@ fn observe_answer(req: &TurnRequest, report: &crate::TurnReport) -> bool {
             .rest
             .as_ref()
             .is_some_and(|r| !r.via_hook && r.react.is_none())
-            || wrote_to(report, req.reply_to.as_ref()))
+            || wrote_to(&report.delivered, req))
 }
 
 fn reply_from_error(err: crate::DaemonError) -> TurnReply {
@@ -438,10 +439,8 @@ impl DaemonTurnRunner {
                 let sent = self.daemon.saved_turn_deliveries(&turn.session, key);
                 self.daemon.observe_sent(turn, &sent, &so_far);
                 let mut reply = reply_from_error(err);
-                if let TurnReply::Refused { already_sent, .. } = &mut reply
-                    && let Some(to) = &turn.reply_to
-                {
-                    *already_sent = (sent.iter()).any(|d| d.is_to(&to.sense, &to.conversation_id));
+                if let TurnReply::Refused { already_sent, .. } = &mut reply {
+                    *already_sent = wrote_to(&sent, turn);
                 }
                 reply
             }
@@ -583,7 +582,7 @@ impl DaemonTurnRunner {
         let ran = to
             .filter(|to| to.sense == receipts::PEERS)
             .and_then(|_| self.daemon.steering.ran(&session, cancel));
-        match (reply_from_report(report, to), ran) {
+        match (reply_from_report(report, req), ran) {
             (TurnReply::Text(text), Some(ran)) => TurnReply::Text(receipts::with(&text, &ran)),
             (reply, _) => reply,
         }
@@ -704,7 +703,7 @@ impl TurnRunner for DaemonTurnRunner {
             .map_err(|e| e.to_string())?;
         Ok(crate::resume::delivered(&history, key)
             .iter()
-            .any(|d| d.is_to(&to.sense, &to.conversation_id)))
+            .any(|d| d.answers(&to.sense, &to.conversation_id)))
     }
 
     fn wrote(&self, session: &str, message: &str, to: &ReplyTo) -> Vec<Wrote> {
@@ -712,7 +711,7 @@ impl TurnRunner for DaemonTurnRunner {
         let history = self.daemon.load_history(session).unwrap_or_default();
         crate::resume::delivered_about(&history, message)
             .into_iter()
-            .filter(|(_, d)| d.is_to(&to.sense, &to.conversation_id))
+            .filter(|(_, d)| d.answers(&to.sense, &to.conversation_id))
             .map(|(by, d)| Wrote {
                 by,
                 confirmed: (d.at_ms).is_some_and(|at| at != ouro_sense_sdk::DELIVERY_UNCONFIRMED),
@@ -880,7 +879,7 @@ impl TurnRunner for DaemonTurnRunner {
         said: &Said,
         read: Option<&[String]>,
     ) {
-        let mut turn = TurnRequest::new(&format!("{}:{}", to.sense, to.conversation_id), "");
+        let mut turn = TurnRequest::new(&to.session(), "");
         turn.reply_to = Some(to.clone());
         turn.group = group.cloned();
         let said = Said {
@@ -1915,6 +1914,7 @@ mod observation_tests {
         report.delivered.push(crate::Delivered {
             sense: "imessage".into(),
             conversation_id: "club".into(),
+            thread_session: None,
             message_id: Some("two".into()),
             text: "hello".into(),
             at_ms: None,

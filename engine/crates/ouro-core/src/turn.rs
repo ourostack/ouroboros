@@ -6306,7 +6306,7 @@ fn drive_on<'scope>(
     // Whether words beside a `rest` were already handed back this turn ([`WORDS_NOT_SENT`]).
     let mut words_handed_back = false;
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
-    let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
+    let mut wrote = cfg.waiting.as_ref().is_some_and(|w| w.wrote) || just_spoke_to(cfg, history);
     // A turn left behind reaches nobody, so it settles nothing for the one in its place.
     let answer_ended = |reached: crate::Reached| {
         if let Some(teller) = &cfg.on_backup
@@ -7230,7 +7230,7 @@ fn drive_on<'scope>(
             Step::Suspended(cp, _) => &cp.completed,
             Step::OwnershipLost(_) => &[],
         };
-        let sent = (cfg.waiting.as_ref()).is_some_and(|w| spoke_to(w, &calls, results));
+        let sent = spoke_to(cfg, &calls, results);
         // With another call beside the word, what comes next builds on its result.
         kept = first.filter(|_| more && calls.len() == 1 && to_them(&calls[0]));
         if sent {
@@ -7260,11 +7260,12 @@ fn drive_on<'scope>(
             Step::Done(mut results) | Step::Steered(mut results) => {
                 ran_tool = true;
                 words_handed_back |= unsent && results.iter().any(says_unsent);
+                let spoke = spoke_to(cfg, &calls, &results);
+                wrote |= spoke;
                 if let (Some(w), Some(wait)) = (&cfg.waiting, &mut wait) {
                     let now = deps.clock.now_ms();
-                    if sent {
+                    if spoke {
                         wait.wrote(now);
-                        wrote = true;
                     }
                     results.extend(w.line(now, wait, wrote).map(ContentBlock::text));
                 }
@@ -7732,17 +7733,40 @@ fn waits_for_word(cfg: &TurnConfig, wait: Option<&Wait>) -> bool {
 }
 
 /// Whether a call in this batch delivered a message to the waiting person.
-fn spoke_to(w: &Waiting, calls: &[ToolCall], results: &[ContentBlock]) -> bool {
-    calls.iter().filter(|c| w.reaches_them(c)).any(|c| {
+fn spoke_to(cfg: &TurnConfig, calls: &[ToolCall], results: &[ContentBlock]) -> bool {
+    calls.iter().filter(|c| c.name == "send_message").any(|c| {
         results.iter().any(|r| {
-            matches!(r, ContentBlock::ToolResult { tool_use_id, is_error, .. }
-                if *tool_use_id == c.id && !is_error)
+            let ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: false,
+                ..
+            } = r
+            else {
+                return false;
+            };
+            if *tool_use_id != c.id {
+                return false;
+            }
+            if let Some(w) = &cfg.waiting {
+                let transport = cfg
+                    .session_id
+                    .split_once(':')
+                    .map_or(w.sense.as_str(), |(t, _)| t);
+                return w.reaches_them_on(c, transport);
+            }
+            // A sense without threading offers no reply address. Its explicit fallback
+            // still answers this thread before the next model step can stream.
+            serde_json::from_str(content)
+                .ok()
+                .and_then(|receipt| crate::session::answered_thread(&c.input, &receipt))
+                .is_some_and(|session| session == cfg.session_id)
         })
     })
 }
 
 /// Whether the last batch in `history`, an approved call's among them, wrote to them.
-fn just_spoke_to(w: &Waiting, history: &[Message]) -> bool {
+fn just_spoke_to(cfg: &TurnConfig, history: &[Message]) -> bool {
     let [.., asked, answered] = history else {
         return false;
     };
@@ -7754,7 +7778,7 @@ fn just_spoke_to(w: &Waiting, history: &[Message]) -> bool {
             input: input.clone(),
         })
         .collect();
-    spoke_to(w, &calls, &answered.content)
+    spoke_to(cfg, &calls, &answered.content)
 }
 
 enum Step {
@@ -8389,8 +8413,7 @@ fn process_calls(
         }
         // A send beside it may be the answer, and then only another send reaches the chat.
         let lost_words = |results: &[ContentBlock]| {
-            let sent = |w: &Waiting| spoke_to(w, calls, results);
-            let wrote = wrote || cfg.waiting.as_ref().is_some_and(sent);
+            let wrote = wrote || spoke_to(cfg, calls, results);
             unsent.then_some(if wrote { NOTE_NOT_SENT } else { WORDS_NOT_SENT })
         };
         let failed =

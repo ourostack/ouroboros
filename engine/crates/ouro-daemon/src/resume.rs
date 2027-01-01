@@ -307,7 +307,7 @@ pub(crate) fn waited(history: &[Message], key: &str) -> Option<ouro_core::waitin
     wait
 }
 
-/// Counts the calls turn `key` already made whose number matters: its iMessages, and its calls of
+/// Counts the calls turn `key` already made whose number matters: its sends, and its calls of
 /// MCP tools, so buying the same thing again on purpose is another order after a restart too. An
 /// MCP call that was cut off keeps its number for the next try. A call that was skipped or held,
 /// or whose turn never came, never ran, so it had no number.
@@ -332,10 +332,7 @@ pub(crate) fn restore_calls(history: &[Message], key: &str, cfg: &ouro_core::tur
                 })
             };
             for (id, name, input) in message.tool_uses() {
-                let imessage = name == "send_message"
-                    && input["sense"]
-                        .as_str()
-                        .is_some_and(|s| s.trim() == "imessage");
+                let send = name == "send_message";
                 let result = result(id);
                 let ended = result.is_some_and(|(text, _)| text != OUTCOME_UNKNOWN);
                 let never_ran = result.is_some_and(|(text, is_error)| {
@@ -343,7 +340,7 @@ pub(crate) fn restore_calls(history: &[Message], key: &str, cfg: &ouro_core::tur
                         && (text.starts_with(SKIPPED_TOOL_RESULT_PREFIX)
                             || text == never_began(name))
                 });
-                if !never_ran && (imessage || (name.starts_with("mcp__") && ended)) {
+                if !never_ran && (send || (name.starts_with("mcp__") && ended)) {
                     cause.remember_call(name, input);
                 }
             }
@@ -444,6 +441,9 @@ pub(crate) fn interrupted_sends(
     let mut pending = Vec::new();
     for (id, name, input) in last.tool_uses() {
         if name == "send_message"
+            && input["sense"]
+                .as_str()
+                .is_some_and(|s| s.trim() == "imessage")
             && let Some(send) =
                 store.bound_send(&tools::send_binding(&req.session, key, step, id, input))?
         {
@@ -1377,6 +1377,43 @@ mod tests {
         assert!(cause.action_key(buy, &lamp).ends_with("-2"));
         assert!(cause.action_key(buy, &desk).ends_with("-1"));
         assert!(cause.action_key("send_message", &note).ends_with("-1"));
+    }
+
+    #[test]
+    fn resuming_a_send_uses_the_journaled_thread_or_main_chat() {
+        let (_dir, store) = store();
+        let send = |topic: &str| json!({"sense":"a2a", "conversation_id":format!("a2a:did:key:p#{topic}"), "text":"Ready."});
+        for (topic, thread, session) in [
+            ("one", Some("one"), "a2a:did:key:p#one"),
+            ("two", None, "a2a:did:key:p"),
+        ] {
+            let input = send(topic);
+            let key = tools::sent_key("desk", "call_0", &input).unwrap();
+            store.begin_side_effect_with_payload(
+                &SideEffectAttempt {
+                    idempotency_key: &key, action: "sense.outbound", digest: "d",
+                    supports_idempotency: true, can_reconcile: false,
+                },
+                &json!({"transport":"a2a","conversation_id":"did:key:p","thread_id":thread,"text":"Ready."}),
+                None, 1,
+            ).unwrap();
+            store
+                .record_receipt(&key, &json!({"external_message_id":topic}), 2)
+                .unwrap();
+            let read = tools::sent_receipt(&store, "desk", "k", None, "call_0", &input)
+                .unwrap()
+                .unwrap();
+            let receipt: Value = serde_json::from_str(&read).unwrap();
+            assert_eq!(receipt["session"], session);
+            assert_eq!(receipt["message_id"], topic);
+            assert_eq!(receipt["thread_id"], json!(thread));
+            assert_eq!(receipt["thread_fallback"].is_string(), thread.is_none());
+        }
+        assert!(
+            tools::sent_receipt(&store, "desk", "k", None, "call_0", &send("three"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -241,6 +241,13 @@ const INBOUND_CHAT: &str = "\
 CREATE INDEX IF NOT EXISTS inbound_chat ON inbound_journal
 (transport, json_extract(payload, '$.params.conversation_id'), seq);";
 
+/// A job's send key survives a change of transport. Only messages from another session
+/// need this lookup, including ones journaled before the index existed.
+const INBOUND_HANDOFF: &str = "\
+CREATE INDEX IF NOT EXISTS inbound_handoff ON inbound_journal
+(json_extract(payload, '$.params.idempotency_key'), json_extract(payload, '$.sense_id'))
+WHERE json_type(payload, '$.params.transport_meta.relay') = 'object';";
+
 /// Finds when someone last messaged the agent without opening every message
 /// ([`crate::ArcStore::last_activity_ms`]). It came without a new schema version too.
 const INBOUND_ACTIVITY: &str = "\
@@ -290,8 +297,8 @@ fn has_unversioned(conn: &Connection) -> Result<bool> {
          WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
          AND 3 = (SELECT count(*) FROM pragma_table_info('daemon_events') \
                   WHERE name IN ('preparation', 'session_id', 'turn_ms')) \
-         AND 6 = (SELECT count(*) FROM sqlite_master \
-                  WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity', 'inbound_received', \
+         AND 7 = (SELECT count(*) FROM sqlite_master \
+                  WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_handoff', 'inbound_activity', 'inbound_received', \
                                                  'inbound_peer_board', 'side_effect_at', 'daemon_event_slot'))",
         [],
         |r| r.get(0),
@@ -430,6 +437,8 @@ fn migrate_locked(
     }
     step(OpenPhase::InboundChatIndex);
     tx.execute_batch(INBOUND_CHAT)?;
+    step(OpenPhase::InboundHandoffIndex);
+    tx.execute_batch(INBOUND_HANDOFF)?;
     step(OpenPhase::InboundActivityIndex);
     tx.execute_batch(INBOUND_ACTIVITY)?;
     step(OpenPhase::InboundReceivedIndex);

@@ -879,13 +879,8 @@ fn session_of(transport: &str, payload: &Value) -> Option<String> {
     }
     let conv = payload["params"]["conversation_id"].as_str()?;
     let transport = payload["params"]["transport"].as_str().unwrap_or(transport);
-    let thread = payload["params"]["thread_id"]
-        .as_str()
-        .filter(|_| !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&transport));
-    Some(match thread {
-        Some(thread) => format!("{transport}:{conv}#{thread}"),
-        None => format!("{transport}:{conv}"),
-    })
+    let thread = payload["params"]["thread_id"].as_str();
+    Some(ouro_arc::chat_session(transport, conv, thread))
 }
 
 /// A received message in full or a preview of a running prompt, its links' keys hidden first, so a
@@ -1063,7 +1058,7 @@ impl<'a> Labels<'a> {
         let ago = |at: u64| now_ms.saturating_sub(at);
         let (transport, conv) = sent.session.split_once(':')?;
         // A thread is its own session, in the chat it is part of.
-        let chat = conv.rsplit_once('#').map_or(conv, |(chat, _)| chat);
+        let (chat, _) = ouro_arc::split_thread(transport, conv);
         let (group, with, tenant) = self.arc.chat_identity(transport, conv).ok()?;
         let friend = |ext: &str| {
             self.friends

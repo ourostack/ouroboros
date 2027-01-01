@@ -370,8 +370,13 @@ impl OutboundRecorder {
     ) -> Result<ProactiveSend, String> {
         let delivered = deliver(host)?;
         let replayed = delivered.replayed;
-        let conversation = delivered_conversation(host, idempotency_key);
-        let session = conversation.as_ref().map(|(_, _, session)| session.clone());
+        let payload = host
+            .store()
+            .side_effect_payload(idempotency_key)
+            .ok()
+            .flatten();
+        let conversation = payload.as_ref().and_then(delivered_conversation);
+        let session = conversation.map(|(t, c, thread)| ouro_arc::chat_session(t, c, thread));
         let mut steered = false;
         let record = match (&conversation, session.as_deref()) {
             (Some((transport, conversation_id, _)), Some(target)) => {
@@ -386,9 +391,10 @@ impl OutboundRecorder {
                     // an approval runs nothing, so the steer finds none.
                     steered = record == SessionRecord::Deferred
                         && host
-                            .steer_active_note(
+                            .steer_note(
                                 transport,
                                 conversation_id,
+                                Some(target),
                                 &guidance,
                                 Some(&send_id(idempotency_key, &guidance)),
                                 false,
@@ -509,9 +515,8 @@ impl OutboundRecorder {
     }
 }
 
-/// The delivered transport, conversation and recipient session, from the saved envelope.
-fn delivered_conversation(host: &Host, key: &str) -> Option<(String, String, String)> {
-    let payload = host.store().side_effect_payload(key).ok().flatten()?;
+/// The transport, chat and thread the host actually sent to, from the journal.
+pub(crate) fn delivered_conversation(payload: &Value) -> Option<(&str, &str, Option<&str>)> {
     let transport = payload.get("transport")?.as_str()?;
     let conversation_id = payload.get("conversation_id")?.as_str()?;
     let thread = match payload.get("thread_id") {
@@ -519,12 +524,7 @@ fn delivered_conversation(host: &Host, key: &str) -> Option<(String, String, Str
         Some(Value::String(thread)) => Some(thread.as_str()),
         _ => return None,
     };
-    let session = ouro_sense_host::host::session_for_thread(
-        &format!("{transport}:{conversation_id}"),
-        transport,
-        thread,
-    );
-    Some((transport.to_string(), conversation_id.to_string(), session))
+    Some((transport, conversation_id, thread))
 }
 
 /// True when a user message in `history` holds `guidance` as one of its text blocks: a running
@@ -615,7 +615,7 @@ fn session_named(text: &str) -> Option<std::ops::Range<usize>> {
 /// Takes the names of the agent's sessions outside `room` out of the lines the harness wrote in
 /// `history`: a chat's session is named after it, so one can be another person's phone number.
 pub(crate) fn hide_sessions(history: &mut Cow<'_, [Message]>, room: Option<&ReplyTo>) {
-    let room = room.map(|room| format!("{}:{}", room.sense, room.conversation_id));
+    let room = room.map(ReplyTo::session);
     // This chat's own turn, or one beside it (`<chat>#side`).
     let here = |name: &str| {
         let rest = room.as_deref().and_then(|room| name.strip_prefix(room));

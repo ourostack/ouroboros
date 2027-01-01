@@ -145,11 +145,14 @@ enum Card {
     },
 }
 
-/// Where in its chat a message was written. Both are none in the main chat.
+/// Where in its chat a message was written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Place {
     /// The message its thread hangs from.
     pub thread: Option<String>,
+    /// The message to react to, even when the answer goes to the main chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
     /// The message its answer goes under.
     pub under: Option<String>,
 }
@@ -161,6 +164,10 @@ pub(super) struct ApprovalOrigin {
     /// Where it was asked. None in a record from before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<Place>,
+    /// A spent approval can start a new turn that asks for another approval.
+    /// Its sends belong to that turn, but the original asker still owns the request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continuations: Vec<String>,
     pub friend_id: Option<String>,
     pub trust: Trust,
 }
@@ -537,6 +544,7 @@ mod tests {
             card.origin = Some(ApprovalOrigin {
                 key: "k".into(),
                 place: None,
+                continuations: Vec::new(),
                 friend_id: None,
                 trust,
             });
