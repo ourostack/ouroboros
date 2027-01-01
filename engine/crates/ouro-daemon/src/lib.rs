@@ -361,6 +361,12 @@ fn seen_as_written(req: &TurnRequest) -> bool {
     waiting(req, 0).is_some_and(|w| w.streams && w.who.is_some())
 }
 
+/// Whether what the agent writes before a tool call is then a finished message there. The Copilot
+/// app shows a whole turn as one reply.
+fn steps_are_messages(sense: &str) -> bool {
+    (MID_TURN_CHATS.iter()).any(|(chat, streams, _)| *chat == sense && *streams)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
     #[error(transparent)]
@@ -7785,6 +7791,7 @@ impl Daemon {
     fn conversation_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
         let mut cfg = self.lane_turn_config(req, model);
         cfg.hedge_silent_model = ASKED_TWICE_IN.contains(&turn_sense(req));
+        cfg.steps_are_messages = steps_are_messages(turn_sense(req));
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
         if req.reply_to.is_some() {
             cfg.waiting = waiting(req, self.asked_at(req));
@@ -10165,6 +10172,7 @@ impl Daemon {
         // The yes can come from anywhere, so the session says which chat goes on.
         let sense = req.session.split(':').next().unwrap_or_default();
         cfg.hedge_silent_model |= ASKED_TWICE_IN.contains(&sense);
+        cfg.steps_are_messages |= steps_are_messages(sense);
         let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
         let mut tools = self.tools_with_subagents(
             AskedBy {

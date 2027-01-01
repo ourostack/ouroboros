@@ -76,6 +76,20 @@ fn daemon() -> (tempfile::TempDir, Daemon) {
     (dir, daemon)
 }
 
+/// Known from the turn's own chat: a Teams thread or a Telegram topic says no `reply_to`.
+#[test]
+fn each_step_is_a_message_of_its_own_only_where_the_host_closes_it() {
+    let (_dir, daemon) = daemon();
+    for sense in ["teams", "telegram", "imessage", "a2a", "mail", "ahp", "cli"] {
+        let mut req = TurnRequest::new("thread-without-reply-to", "hello");
+        req.transport = Some(sense.into());
+        let steps = daemon
+            .conversation_turn_config(&req, "synthetic")
+            .steps_are_messages;
+        assert_eq!(steps, matches!(sense, "teams" | "telegram"), "{sense}");
+    }
+}
+
 #[test]
 fn only_message_sense_conversations_opt_in_not_calls_local_turns_or_jobs() {
     let (_dir, daemon) = daemon();

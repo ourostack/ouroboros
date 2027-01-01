@@ -1,0 +1,1 @@
+- When another model answers because a safety check stopped the usual one, every message it writes ends with the line that says so, once. It could be there two or three times when that model copied it from an earlier answer, and a second message in the same turn had none. A model that copies the line can't make its own answer look like another model's either.
