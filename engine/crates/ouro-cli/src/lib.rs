@@ -2389,6 +2389,7 @@ fn ask_to_pause(client: &ControlClient, pause: bool) -> Result<(), String> {
 
 type Reach = (ouro_daemon::DaemonDescriptor, ControlClient);
 
+/// Reads a daemon record only when it can be used to contact this bundle's daemon.
 fn contact_descriptor(root: &Path) -> Option<ouro_daemon::DaemonDescriptor> {
     let desc = read_descriptor(root)?;
     #[cfg(windows)]
@@ -8683,11 +8684,9 @@ pub(crate) mod tests {
         assert!(root.join("state/daemon.start-failed.json").exists());
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_copied_daemon_record_is_not_used_for_credential_reload() {
-        if !cfg!(windows) {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("original.ouro");
         std::fs::create_dir_all(root.join("psyche")).unwrap();

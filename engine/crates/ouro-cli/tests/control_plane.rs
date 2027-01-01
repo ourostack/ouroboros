@@ -508,11 +508,9 @@ fn mcp_serve_without_a_daemon_runs_no_turn_of_its_own() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn mcp_serve_on_a_copy_does_not_contact_the_original_daemon() {
-    if !cfg!(windows) {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(&dir.path().join("original"));
     let daemon = Arc::new(ouro_daemon::Daemon::open(&root).unwrap());
@@ -574,6 +572,19 @@ fn mcp_serve_on_a_copy_does_not_contact_the_original_daemon() {
                 &["mcp-serve", "--bundle", copy.to_str().unwrap()],
                 &[("status", json!({})), ("ouro_status", json!({}))],
             );
+            let models = call(
+                &[
+                    "models",
+                    "--test",
+                    "--second",
+                    "--bundle",
+                    copy.to_str().unwrap(),
+                    "--json",
+                ],
+                "",
+            );
+            let models: Value = serde_json::from_str(&models.stdout).unwrap();
+            assert_eq!(models["error"]["code"], "credential_required", "{models}");
             call(
                 &[
                     "restart",

@@ -659,11 +659,9 @@ mod tests {
         assert_eq!(second[0].path, "/v1/actions/delegate");
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_foreign_cached_daemon_does_not_block_a_valid_replacement() {
-        if !cfg!(windows) {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(&dir.path().join("current"));
         let other = bundle(&dir.path().join("other"));
