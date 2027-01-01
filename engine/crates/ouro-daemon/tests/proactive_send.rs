@@ -313,6 +313,7 @@ fn connect(host: &Host, sense: &str, token: &str, outbox: Arc<impl SenseHandler>
             token,
             Capabilities {
                 reactions: true,
+                media_upload: sense == "a2a",
                 ..Default::default()
             },
         ),
@@ -322,6 +323,221 @@ fn connect(host: &Host, sense: &str, token: &str, outbox: Arc<impl SenseHandler>
     );
     assert!(plugin.wait_connected(WAIT));
     plugin
+}
+
+#[test]
+fn a_late_a2a_acknowledgment_is_unconfirmed_then_peek_confirms_without_resending() {
+    use ouro_arc::{MomentKind, SideEffectStatus};
+    use sense_a2a::{A2AHandler, A2AIdentity, PeerEndpoint, ShutdownSignal};
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+
+    struct Delayed {
+        handler: A2AHandler,
+        release: Mutex<mpsc::Receiver<()>>,
+        sent: Mutex<Vec<String>>,
+    }
+    impl SenseHandler for Delayed {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.sent.lock().unwrap().push(p.text.clone());
+            let result = self.handler.outbound(p);
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+            result
+        }
+        fn outbound_receipt(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.handler.outbound_receipt(p)
+        }
+    }
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a2a", server.server_addr());
+    let received = Arc::new(AtomicUsize::new(0));
+    let counted = received.clone();
+    let (stop, stopped) = mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let mut request = server.recv_timeout(WAIT).unwrap().unwrap();
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        let request_body: Value = serde_json::from_str(&body).unwrap();
+        counted.fetch_add(1, Ordering::SeqCst);
+        request
+            .respond(tiny_http::Response::from_string(
+                json!({
+                    "jsonrpc":"2.0", "id":request_body["id"],
+                    "result":{"status":{"state":"TASK_STATE_SUBMITTED"}}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        // Keep the address alive to notice an accidental receipt-check resend.
+        while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            if let Some(request) = server.recv_timeout(Duration::from_millis(100)).unwrap() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                request
+                    .respond(tiny_http::Response::from_string("{}"))
+                    .unwrap();
+            }
+        }
+    });
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let did = A2AIdentity::generate().unwrap().did;
+    let handler = A2AHandler::new(
+        A2AIdentity::generate().unwrap(),
+        HashMap::from([(
+            did.clone(),
+            PeerEndpoint {
+                peer_did: did.clone(),
+                name: None,
+                direct_url: Some(url),
+            },
+        )]),
+        None,
+        Arc::new(ShutdownSignal::default()),
+        Arc::new(NullSink),
+    );
+    let (release, wait) = mpsc::channel();
+    let delayed = Arc::new(Delayed {
+        handler,
+        release: Mutex::new(wait),
+        sent: Mutex::new(vec![]),
+    });
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let plugin = connect(&host, "a2a", &token, delayed.clone());
+    let call = |id: &str, name: &str, input: Value| {
+        let model = Arc::new(SeeingModel::default());
+        let mut req = TurnRequest::new("synthetic-sender", &format!("/tool {name} {input}"));
+        req.trust = Trust::Family;
+        req.inbound_key = Some(id.into());
+        world.daemon.run_turn_arc(&req, model.clone()).unwrap();
+        let requests = model.requests.lock().unwrap();
+        requests
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .rev()
+            .flat_map(|m| &m.content)
+            .find_map(|block| match block {
+                ouro_core::ContentBlock::ToolResult {
+                    is_error, content, ..
+                } => Some((*is_error, content.clone())),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let session = format!("a2a:{did}");
+    let (error, result) = call(
+        "late-send",
+        "send_message",
+        json!({
+            "sense":"a2a", "conversation_id":did, "text":"Synthetic dinner update."
+        }),
+    );
+    release.send(()).unwrap();
+    assert!(error && result.contains("delivery unconfirmed"), "{result}");
+    assert!(result.contains("may already have arrived"), "{result}");
+    assert!(result.contains("Do not resend before checking"), "{result}");
+    assert!(!result.contains("failed to deliver"), "{result}");
+    let store = world.daemon.arc_store().unwrap();
+    let first = store.checked_sends(&session).unwrap();
+    let sent = delayed.sent.lock().unwrap()[0].clone();
+    assert!(sent.starts_with("Synthetic dinner update."), "{sent}");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].kind, MomentKind::Unconfirmed);
+    let key = first[0].key.clone();
+    assert_eq!(
+        store.get_side_effect(&key).unwrap().unwrap().status,
+        SideEffectStatus::Unknown
+    );
+    for id in ["confirm", "confirm-again"] {
+        let (error, result) = call(id, "peek_session", json!({"session":session}));
+        assert!(!error, "{result}");
+        let peek: Value = serde_json::from_str(&result).unwrap();
+        let entries = peek["newest_first"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{peek}");
+        assert_eq!(entries[0]["kind"], "sent", "{peek}");
+        assert_eq!(entries[0]["text"].as_str(), Some(sent.as_str()));
+        assert!(entries[0]["id"].as_str().unwrap().starts_with("direct:"));
+        eprintln!("peek_session: {peek}");
+    }
+    let confirmed = store.checked_sends(&session).unwrap();
+    assert_eq!(confirmed[0].at_ms, first[0].at_ms);
+    assert_eq!(confirmed[0].key, key);
+    assert_eq!(
+        store.get_side_effect(&key).unwrap().unwrap().status,
+        SideEffectStatus::Receipt
+    );
+    assert_eq!(received.load(Ordering::SeqCst), 1);
+    assert_eq!(delayed.sent.lock().unwrap().len(), 1);
+    eprintln!("send_message: {result}; synthetic peer received once");
+    plugin.shutdown();
+    stop.send(()).unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_late_text_only_a2a_receipt_does_not_tell_a_guest_that_files_arrived() {
+    struct TextOnly;
+    impl SenseHandler for TextOnly {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Err(RpcError::new(
+                code::UNCONFIRMED,
+                "synthetic late acknowledgment",
+            ))
+        }
+        fn outbound_receipt(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Ok(DeliveryReceipt {
+                external_message_id: format!("a2a-text-only:direct:{}", p.idempotency_key),
+                delivered_at: 1_000,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let plugin = connect(&host, "a2a", &token, Arc::new(TextOnly));
+    let file = world.root.join("private-filename.txt");
+    std::fs::write(&file, "synthetic file").unwrap();
+    let call = json!({
+        "sense":"a2a", "conversation_id":PEER, "text":"Synthetic caption.",
+        "attachments":[file]
+    });
+    let mut req = TurnRequest::new("synthetic-sender", &format!("/tool send_message {call}"));
+    req.trust = Trust::Family;
+    world
+        .daemon
+        .run_turn_arc(&req, world.model.clone())
+        .unwrap();
+    let session = format!("a2a:{PEER}");
+    let before = world
+        .daemon
+        .arc_store()
+        .unwrap()
+        .checked_sends(&session)
+        .unwrap();
+    assert_eq!(before[0].kind, ouro_arc::MomentKind::Unconfirmed);
+    let confirmed = host.check_sends(&session).unwrap();
+    assert_eq!(confirmed[0].kind, ouro_arc::MomentKind::Sent);
+    assert!(
+        confirmed[0].text.contains("files were not delivered"),
+        "{confirmed:?}"
+    );
+    let mut req = TurnRequest::new(&session, "What arrived?");
+    req.trust = Trust::Friend;
+    let model = Arc::new(SeeingModel::default());
+    world.daemon.run_turn_arc(&req, model.clone()).unwrap();
+    let requests = model.requests.lock().unwrap();
+    let shown = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
+    assert!(shown.contains("files were not delivered"), "{shown}");
+    assert!(!shown.contains("[you sent a file here]"), "{shown}");
+    assert!(!shown.contains("private-filename.txt"), "{shown}");
+    assert!(!shown.contains("from synthetic-sender"), "{shown}");
+    plugin.shutdown();
 }
 
 fn keep_off_board(root: &Path, entries: Value) {

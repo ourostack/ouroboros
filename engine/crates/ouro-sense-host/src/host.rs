@@ -8273,8 +8273,19 @@ impl Host {
                     }
                     return Err(format!("iMessage delivery unconfirmed. {CHECK_IMESSAGE}"));
                 }
+                if record.status == SideEffectStatus::Cleared
+                    && store
+                        .flag(&format!("refused:{idempotency_key}"))
+                        .map_err(|e| e.to_string())?
+                {
+                    return Err(format!(
+                        "sense `{sense_id}` failed to deliver: this send was refused; nothing was sent."
+                    ));
+                }
                 return Err(format!(
-                    "outbound `{idempotency_key}` already attempted without receipt; refusing duplicate send"
+                    "sense `{sense_id}` delivery unconfirmed: this send was already attempted \
+                     without a receipt. It may already have arrived. Do not resend before \
+                     checking the chat or with the recipient."
                 ));
             }
             SideEffectWithPayloadOutcome::PayloadConflict { .. } => {
@@ -8369,11 +8380,17 @@ impl Host {
                 };
                 let detail = failure_detail(&self.inner.config.redactor, &why);
                 if attempt == 1
-                    && (e == LinkError::BeforeWrite || (imessage && e.imessage_refused()))
+                    && (e == LinkError::BeforeWrite
+                        || (imessage && e.imessage_refused())
+                        || (!imessage && !e.delivery_unconfirmed()))
                 {
                     match store.record_failed_send(idempotency_key, Some(attempt), &detail, self.now()) {
                         Ok(true) => {
-                            return Err(format!("sense `{sense_id}` refused this send; nothing was sent: {detail}"));
+                            return Err(if imessage || e == LinkError::BeforeWrite {
+                                format!("sense `{sense_id}` refused this send; nothing was sent: {detail}")
+                            } else {
+                                format!("sense `{sense_id}` failed to deliver: this send was refused; nothing was sent: {detail}")
+                            });
                         }
                         Ok(false) => return Err("Another attempt may have sent this message. Check the chat before sending again.".into()),
                         Err(error) => {
@@ -8415,10 +8432,6 @@ impl Host {
                     }
                     return Err(message);
                 }
-                let message = format!(
-                    "Delivery unconfirmed through `{sense_id}`: {}. Check the chat before sending again.",
-                    detail.trim_end_matches('.')
-                );
                 self.emit(
                     "outbound_uncertain",
                     Level::Warn,
@@ -8427,6 +8440,15 @@ impl Host {
                         ("key", json!(idempotency_key)),
                         ("error", json!(detail)),
                     ],
+                );
+                let check = if params.transport == "a2a" {
+                    "Check this chat with peek_session; if still unconfirmed, check with the peer."
+                } else {
+                    "Check the chat or with the recipient."
+                };
+                let message = format!(
+                    "sense `{sense_id}` delivery unconfirmed: {detail}. It may already have \
+                     arrived. Do not resend before checking. {check}"
                 );
                 if let Err(error) = store.unconfirmed_send(
                     idempotency_key,
@@ -8490,15 +8512,24 @@ impl Host {
         self.imessage_repeat(conversation_id, in_reply_to, text, &json!([]), None)
     }
 
+    /// Keep existing iMessage receipt callers compatible with the generalized checker.
+    pub fn check_imessage_sends(&self, session: &str) -> ouro_arc::Result<Vec<Moment>> {
+        self.check_sends(session)
+    }
+
     /// Recheck just this chat's uncertain sends. Never use crash recovery here:
     /// that can finish a partially posted message after the caller was told to stop.
-    pub fn check_imessage_sends(&self, session: &str) -> ouro_arc::Result<Vec<Moment>> {
-        let Some(chat) = session.strip_prefix("imessage:") else {
+    pub fn check_sends(&self, session: &str) -> ouro_arc::Result<Vec<Moment>> {
+        let Some((sense, chat)) = session
+            .split_once(':')
+            .filter(|(sense, _)| matches!(*sense, "imessage" | "a2a"))
+        else {
             return Ok(Vec::new());
         };
+        let imessage = sense == "imessage";
         let store = &self.inner.store;
         let sends = store.checked_sends(session)?;
-        let Ok(link) = self.link_for("imessage") else {
+        let Ok(link) = self.link_for(sense) else {
             return Ok(sends);
         };
         let started = Instant::now();
@@ -8533,19 +8564,24 @@ impl Host {
                 self.alert(
                     "outbound_digest_mismatch",
                     key,
-                    "cannot verify the original iMessage",
+                    "cannot verify the original send",
                 );
                 continue;
             }
             let params: OutboundParams = serde_json::from_value(stored.payload)?;
-            if params.idempotency_key != *key
-                || params.transport != "imessage"
-                || params.conversation_id != chat
-            {
+            let destination = if imessage {
+                params.conversation_id.clone()
+            } else {
+                match &params.thread_id {
+                    Some(thread) => format!("{}#{thread}", params.conversation_id),
+                    None => params.conversation_id.clone(),
+                }
+            };
+            if params.idempotency_key != *key || params.transport != sense || destination != chat {
                 self.alert(
                     "outbound_digest_mismatch",
                     key,
-                    "the iMessage belongs to another chat",
+                    "the send belongs to another chat",
                 );
                 continue;
             }
@@ -8558,7 +8594,12 @@ impl Host {
                 lock(&self.inner.next_check).insert(session.into(), key.clone());
                 break;
             }
-            match link.imessage_receipt(&params, left) {
+            let result = if imessage {
+                link.imessage_receipt(&params, left)
+            } else {
+                link.request(method::OUTBOUND_RECEIPT, &params, left)
+            };
+            match result {
                 // A permanent ID proves acceptance, but the chat still lacks a delivery verdict.
                 Ok(receipt) if receipt["delivered_at"] == ouro_sense_sdk::DELIVERY_UNCONFIRMED => {
                     continue;
@@ -8566,13 +8607,13 @@ impl Host {
                 Ok(receipt) => {
                     let recovered = self.record_returned_receipt_for(&record, &receipt)?;
                     if recovered && params.composed_ui.is_none() {
-                        self.answer_arrived("imessage", &params, &receipt);
+                        self.answer_arrived(sense, &params, &receipt);
                     }
                     changed = true;
                 }
                 // The sense gives this verdict once, then forgets the parts that failed.
                 // A reply stays unconfirmed, so its question is still owed.
-                Err(error) if error.imessage_refused() && !key.starts_with("out:") => {
+                Err(error) if imessage && error.imessage_refused() && !key.starts_with("out:") => {
                     store.refuse_unconfirmed(key, self.now())?;
                     changed = true;
                 }
