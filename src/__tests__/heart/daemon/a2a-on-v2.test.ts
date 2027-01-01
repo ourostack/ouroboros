@@ -45,7 +45,11 @@ function a2a(card?: Record<string, unknown>) {
 const served = { name: "ada", did: "did:key:z1", url: "https://ada.example/", version: "2.0.0" }
 
 describe("ouro a2a card for an agent on ouro-v2", () => {
-  it.each([[], ["--json"], ["--base-url", "https://new.example", "--json"]])("refuses a mistyped agent before making or fetching a card: %j", async (flags) => {
+  it.each([
+    { flags: [] },
+    { flags: ["--json"] },
+    { flags: ["--base-url", "https://new.example", "--json"] },
+  ])("refuses a mistyped agent before making or fetching a card: $flags", async ({ flags }) => {
     const caller = a2a(served)
     await expect(caller.run("card", "--agent", "ad", ...flags)).rejects.toMatchObject({
       code: "no-agent",
@@ -80,11 +84,26 @@ describe("ouro a2a card for an agent on ouro-v2", () => {
     expect(caller.deps.writeStdout).not.toHaveBeenCalled()
   })
 
-  it("still fetches a named disabled agent's card", async () => {
-    listens("127.0.0.1:18999")
+  it("lists configured agents even when none would be offered for startup", async () => {
     const configPath = path.join(root, "agent.json")
     const config = JSON.parse(fs.readFileSync(configPath, "utf-8"))
     fs.writeFileSync(configPath, JSON.stringify({ ...config, enabled: false }))
+    for (const [name, kind] of [["guide", "library"], ["legacy", undefined]]) {
+      const bundle = path.join(dir, "AgentBundles", `${name}.ouro`)
+      fs.mkdirSync(bundle)
+      fs.writeFileSync(path.join(bundle, "agent.json"), JSON.stringify({ version: 1, kind }))
+    }
+    await expect(a2a(served).run("card", "--agent", "ad")).rejects.toMatchObject({
+      code: "no-agent",
+      message: "There is no agent named ad here. Agents here: ada, guide, legacy.",
+    })
+  })
+
+  it.each([{ enabled: false }, { kind: "library" }])("still fetches an explicitly named agent's card: %j", async (overrides) => {
+    listens("127.0.0.1:18999")
+    const configPath = path.join(root, "agent.json")
+    const config = JSON.parse(fs.readFileSync(configPath, "utf-8"))
+    fs.writeFileSync(configPath, JSON.stringify({ ...config, ...overrides }))
     expect(JSON.parse(await a2a(served).run("card", "--agent", "ada", "--json"))).toEqual(served)
   })
 
