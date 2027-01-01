@@ -34,6 +34,9 @@ const NAME_CHARS: usize = 40;
 /// old place and new.
 type Written = BTreeSet<(PathBuf, PathBuf, String, Option<PathBuf>)>;
 
+/// A file to commit, by its path on its desk, and the one it was moved from.
+type Move = (String, Option<String>);
+
 impl Daemon {
     /// Moves what older versions kept as promises to where it is read now, and says how many
     /// records changed tables. The next try goes on from an error.
@@ -97,14 +100,14 @@ fn run(
         Some(asks) => (asks as usize, receipt["told_unknown"].clone()),
         None => place(arc, bundle, redactor, now_ms, &mut written)?,
     };
-    let mut by_desk: BTreeMap<&Path, BTreeSet<&Path>> = BTreeMap::new();
+    let mut by_desk: BTreeMap<&Path, Vec<Move>> = BTreeMap::new();
     for (desk, path, was, from) in &written {
         let file = desk.join(path);
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        if file.exists() && hash(&text) == *was {
-            let paths = by_desk.entry(desk).or_default();
-            paths.insert(path);
-            paths.extend(from.as_deref());
+        let gone = from.as_ref().is_none_or(|from| !desk.join(from).exists());
+        if file.exists() && gone && hash(&text) == *was {
+            let from = from.as_deref().map(slashed);
+            by_desk.entry(desk).or_default().push((slashed(path), from));
         }
     }
     let commits = by_desk.into_iter();
@@ -811,28 +814,29 @@ fn changes(desk: &Path) -> Result<Option<HashSet<String>>, String> {
     Ok(Some(paths.map(String::from).collect()))
 }
 
-/// Commits the files at `paths` and nothing else that is staged or changed there.
-fn commit(desk: &Path, paths: &BTreeSet<&Path>, agent: &str) -> Result<(), String> {
+/// Commits `files` and nothing else that is staged or changed there.
+fn commit(desk: &Path, files: &[Move], agent: &str) -> Result<(), String> {
     let Some(changes) = changes(desk)? else {
         return Ok(());
     };
-    let paths = paths.iter().map(|path| slashed(path));
-    let changed: Vec<_> = paths.filter(|path| changes.contains(path)).collect();
-    if changed.is_empty() {
+    let (mut there, mut changed) = (Vec::new(), Vec::new());
+    for (path, from) in files {
+        let from = from.as_deref().filter(|from| changes.contains(*from));
+        if from.is_some() || changes.contains(path) {
+            there.push(path.as_str());
+            changed.extend(from);
+        }
+    }
+    if there.is_empty() {
         return Ok(());
     }
+    changed.extend(&there);
     // They go in on stdin, since hundreds don't fit on a command line on Windows.
     let listed = ["--pathspec-from-file=-", "--pathspec-file-nul"];
-    // Git refuses to add one that is gone once it has been told so, and commits it all the same.
-    let there = changed.iter().filter(|path| desk.join(path).exists());
-    let there: Vec<&str> = there.map(String::as_str).collect();
-    if !there.is_empty() {
-        git(
-            desk,
-            &[&["add"], &listed[..]].concat(),
-            Some(&there.join("\0")),
-        )?;
-    }
+    // Forced, for a file Git had where it was moved from but ignores. Git refuses to add one that is
+    // gone once it has been told so, and commits it all the same.
+    let add = [&["add", "-f"], &listed[..]].concat();
+    git(desk, &add, Some(&there.join("\0")))?;
     let changed = changed.join("\0");
     let name = format!("user.name={agent}");
     let email = address(|args| git(desk, args, None), agent, "HEAD");
@@ -1476,17 +1480,40 @@ mod tests {
         assert_eq!(agent.git(&["status", "--porcelain"]), "");
 
         // One that changed before its commit is left to who changed it, old place and new.
-        let agent = with_an_archived_card(id);
-        let lock = agent.desk().join(".git/index.lock");
-        std::fs::write(&lock, "").unwrap();
-        assert!(agent.run().is_err());
-        std::fs::remove_file(&lock).unwrap();
-        let (file, card) = agent.card(id);
-        std::fs::write(agent.desk().join(&file), card + "\nTold her.\n").unwrap();
+        for put_back in [false, true] {
+            let agent = with_an_archived_card(id);
+            let lock = agent.desk().join(".git/index.lock");
+            std::fs::write(&lock, "").unwrap();
+            assert!(agent.run().is_err());
+            std::fs::remove_file(&lock).unwrap();
+            let old = "trips/_archive/old/task.md";
+            let (file, card) = agent.card(id);
+            let changed = if put_back { old } else { file.as_str() };
+            let changed = agent.desk().join(changed);
+            std::fs::create_dir_all(changed.parent().unwrap()).unwrap();
+            std::fs::write(changed, card + "\nTold her.\n").unwrap();
+            assert_eq!(agent.run(), Ok(Some(1)));
+            let old = format!("{} {old}", if put_back { " M" } else { " D" });
+            assert_eq!(
+                agent.git(&["status", "--porcelain", "-uall"]),
+                format!("{old}\n?? trips/old/task.md\n")
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_git_has_but_ignores_comes_back_with_its_card() {
+        let agent = with_an_archived_card("1764579600001-aa");
+        std::fs::write(agent.desk().join(".gitignore"), "*.png\n").unwrap();
+        let old = agent.desk().join("trips/_archive/old");
+        std::fs::write(old.join("proof.png"), [0xff, 0xd8]).unwrap();
+        agent.git(&["add", "-f", ".gitignore", "trips/_archive/old/proof.png"]);
+        agent.git(&["commit", "-qm", "picture"]);
+        std::fs::write(old.join("mine.png"), "not in Git").unwrap();
         assert_eq!(agent.run(), Ok(Some(1)));
         assert_eq!(
-            agent.git(&["status", "--porcelain", "-uall"]),
-            " D trips/_archive/old/task.md\n?? trips/old/task.md\n"
+            agent.git(&["ls-tree", "-r", "--name-only", "HEAD", "trips/"]),
+            "trips/boat/task.md\ntrips/old/proof.png\ntrips/old/task.md\n"
         );
     }
 
