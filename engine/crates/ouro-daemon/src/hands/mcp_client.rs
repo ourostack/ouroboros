@@ -606,16 +606,7 @@ impl ToolContract {
             input_schema: normalize_input_schema(&tool.input_schema),
             repeatable: tool.read_only_hint() || tool.idempotent_hint(),
             needs_approval: classify_tool_effect(tool, require_approval).1,
-            needs_family: if tool.name == "browser_run_code_unsafe" {
-                // This runs in the MCP server, outside the Own turn's sandbox (#5043).
-                Value::Bool(true)
-            } else {
-                tool.meta
-                    .as_ref()
-                    .and_then(|meta| meta.get(NEEDS_FAMILY))
-                    .cloned()
-                    .unwrap_or_default()
-            },
+            needs_family: needs_family(tool),
             wants_turn: (tool.meta.as_ref()).is_some_and(|meta| meta[WANTS_TURN] == true),
         }
     }
@@ -2087,12 +2078,34 @@ fn own_description(tool: &Tool) -> String {
     }
 }
 
+/// Tools kept to Family on every server, whatever its own list says. The first runs code in the
+/// MCP server, outside the Own turn's sandbox (#5043). The others are Desk's browser, which opens
+/// what the person is signed in to. Desk has served it from more than one program, so the tools'
+/// names say which they are (#5222).
+const FAMILY_TOOLS: [&str; 3] = [
+    "browser_run_code_unsafe",
+    "browser_context",
+    "browser_command",
+];
+
+/// Which calls of `tool` need Family trust, as [`NEEDS_FAMILY`] says it.
+fn needs_family(tool: &Tool) -> Value {
+    if FAMILY_TOOLS.contains(&tool.name.as_str()) {
+        return Value::Bool(true);
+    }
+    tool.meta
+        .as_ref()
+        .and_then(|meta| meta.get(NEEDS_FAMILY))
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// Who may call the tool, as [`ToolContext::needs_own`] and [`ToolContract::below_family`] decide it.
 fn trust_needed(tool: &Tool, needs_approval: bool) -> String {
     let own = "Needs Own or Family trust";
-    let mut needed = match tool.meta.as_ref().and_then(|meta| meta.get(NEEDS_FAMILY)) {
-        None | Some(Value::Null | Value::Bool(false)) => own.to_string(),
-        Some(Value::Array(names)) if names.iter().all(Value::is_string) => {
+    let mut needed = match needs_family(tool) {
+        Value::Null | Value::Bool(false) => own.to_string(),
+        Value::Array(names) if names.iter().all(Value::is_string) => {
             let names: Vec<_> = (names.iter().filter_map(Value::as_str))
                 .map(|name| format!("`{name}`"))
                 .collect();
@@ -2102,7 +2115,7 @@ fn trust_needed(tool: &Tool, needs_approval: bool) -> String {
                 format!("{own}, and Family trust with {}", names.join(" or "))
             }
         }
-        Some(_) => "Needs Family trust".to_string(),
+        _ => "Needs Family trust".to_string(),
     };
     if needs_approval {
         needed.push_str("; a call that waits for approval runs with its approver's trust");

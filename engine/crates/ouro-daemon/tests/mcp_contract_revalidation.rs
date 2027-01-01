@@ -1191,7 +1191,8 @@ fn a_sign_in_page_points_a_family_turn_to_the_persons_browser_and_nobody_below_g
     let dir = tempfile::tempdir().unwrap();
     let plain = tempfile::tempdir().unwrap();
     let signed_out = mock_entry("browser", plain.path(), "", NEEDS_FAMILY, false);
-    // Desk's browser under a name of the agent's own is still kept to Family.
+    // Desk's browser is kept to Family from whichever program serves it, under any name. Desk moved
+    // it to its main server, and a turn below Family then got in there.
     let mut desk = mock_entry("mine", dir.path(), "", NEEDS_FAMILY, false);
     let McpEntryTransport::Stdio { args, .. } = &mut desk.transport else {
         panic!("the mock runs as a command");
@@ -1208,14 +1209,18 @@ fn a_sign_in_page_points_a_family_turn_to_the_persons_browser_and_nobody_below_g
         Trust::Friend,
         Trust::Own,
     ] {
-        for tool in ["browser_context", "browser_command"] {
-            let tool = format!("mcp__mine__{tool}");
+        for tool in [
+            "mcp__mine__browser_context",
+            "mcp__mine__browser_command",
+            "mcp__browser__browser_context",
+            "mcp__browser__browser_command",
+        ] {
             // An approval alone doesn't stand in for Family trust.
-            let out = call_as(trust, &mcp, &tool, open.clone(), true);
+            let out = call_as(trust, &mcp, tool, open.clone(), true);
             assert!(out.is_error, "{trust:?}: {}", out.content);
         }
     }
-    assert!(calls(dir.path()).is_empty());
+    assert!(calls(dir.path()).is_empty() && calls(plain.path()).is_empty());
     let opened = call_as(
         Trust::Family,
         &mcp,
@@ -1586,6 +1591,8 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
     for (tool, needs) in [
         ("set_trust", "Needs Family trust."),
         ("misspelled", "Needs Family trust."),
+        ("browser_context", "Needs Family trust."),
+        ("browser_command", "Needs Family trust."),
         (
             "onboard",
             "Needs Own or Family trust, and Family trust with `trustLevel`.",
