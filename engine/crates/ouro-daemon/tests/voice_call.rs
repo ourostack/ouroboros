@@ -232,9 +232,13 @@ impl World {
 
     /// The daemon starts again on the same bundle; the voice sense and its calls live on.
     fn restarts(&mut self, actions: &[ActionName]) {
+        self.restarts_with(actions, Arc::new(SyntheticModel));
+    }
+
+    fn restarts_with(&mut self, actions: &[ActionName], model: Arc<dyn ModelExecutor>) {
         self.plugin.take().unwrap().shutdown();
         self.daemon.sense_host().unwrap().shutdown();
-        let (daemon, plugin) = start(&self.root, actions, Arc::new(SyntheticModel), &self.phone);
+        let (daemon, plugin) = start(&self.root, actions, model, &self.phone);
         self.daemon = daemon;
         self.plugin = Some(plugin);
     }
@@ -1380,6 +1384,58 @@ fn a_chat_whose_app_is_down_still_rings() {
             "{trust} {lost}"
         );
     }
+}
+
+/// A restart forgets what was waiting, and her app isn't there to bring it back.
+#[test]
+fn a_call_that_waited_in_a_chat_is_rung_after_a_restart_though_its_app_is_down() {
+    for trust in ["family", "friend"] {
+        let mut k = Known::new(trust);
+        k.writes("nora", false, "hello");
+        let pause = |k: &Known, on, at| {
+            let host = k.w.daemon.sense_host().unwrap();
+            host.notices().set_paused(on, at).unwrap();
+        };
+        pause(&k, true, 1);
+        k.hangs_up();
+        assert_eq!(k.rung_from_elsewhere(NORA)["handed"], true);
+        let model = Arc::clone(&k.model) as Arc<dyn ModelExecutor>;
+        k.w.restarts_with(&[ActionName::VoicePlaceCall], model);
+        k.idle();
+        assert!(k.brought().is_empty() && k.w.asked().is_empty());
+        pause(&k, false, 2);
+        k.w.daemon.sense_host().unwrap().poll_outage_replays();
+        k.idle();
+        assert_eq!((k.brought().len(), k.w.asked().len()), (1, 1), "{trust}");
+        k.line = Known::line(&k.w, &k.texts);
+        k.idle();
+        assert_eq!((k.brought().len(), k.w.asked().len()), (1, 1), "{trust}");
+    }
+}
+
+#[test]
+fn a_number_two_people_share_is_rung_and_neither_chat_hears_why() {
+    let k = Known::new("family");
+    let omar = json!({
+        "id": "friend-omar",
+        "name": "Omar",
+        "trustLevel": "family",
+        "externalIds": [
+            {"provider": "voice", "externalId": NORA},
+            {"provider": "imessage", "externalId": "omar@example.com"},
+        ],
+    });
+    write(&k.w.root, "friends/friend-omar.json", &omar.to_string());
+    k.writes("nora", false, "hello");
+    k.sends_as(
+        "omar@example.com",
+        "omar",
+        "hello",
+        json!({"is_group": false}),
+    );
+    assert_eq!(k.rung_from_elsewhere(NORA)["outcome"], "answered");
+    assert_eq!(k.w.asked().len(), 1);
+    assert!(k.brought().is_empty());
 }
 
 #[test]

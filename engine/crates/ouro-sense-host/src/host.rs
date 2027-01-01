@@ -2151,12 +2151,17 @@ impl Host {
     }
 
     /// The one-to-one chat that whoever has the phone `number` wrote in last, when `session` isn't
-    /// one of theirs. `None` for somebody with no such chat.
+    /// one of theirs. `None` for somebody with no such chat, and for a number several people have: it
+    /// doesn't say whose chat may hear what the call is about.
     pub fn chat_of(&self, number: &str, session: &str) -> Option<(String, InboundParams)> {
         let friends = &self.inner.friends;
-        let friend = friends::CALLER
-            .iter()
-            .find_map(|t| friends.lookup(t, number))?;
+        let calls =
+            |id: &friends::ExternalId| friends::CALLER.iter().any(|t| id.matches(t, number, None));
+        let mut have_it =
+            (friends.records().into_iter()).filter(|f| f.external_ids.iter().any(calls));
+        let (friend, None) = (have_it.next()?, have_it.next()) else {
+            return None;
+        };
         let chats = self.inner.config.senses.iter().filter_map(|binding| {
             let sense = &binding.sense_id;
             let transport = self.unprompted_transport(sense);
@@ -3364,6 +3369,9 @@ impl Host {
             }
             // After the replays, so a chat a replay holds answers its owed messages there.
             host.replay_owed(&recovering.sense_id);
+            if host.offers(&recovering.sense_id, ActionName::VoicePlaceCall) {
+                host.book_calls();
+            }
         });
         self.watch_silence(&link);
         while let Ok(Some(frame)) = frames.next_frame() {
@@ -8779,6 +8787,36 @@ impl Host {
         let (retries, replays) = self.plan_recovery(&link.sense_id, &guard);
         self.execute_recovery(link, retries, replays);
         self.replay_owed(&link.sense_id);
+    }
+
+    /// Books the calls that were put in chats whose sense is away and that no turn has finished,
+    /// since a restart forgets the bookings and only the sense's own connect looks for the rest.
+    fn book_calls(&self) {
+        let sql = format!(
+            "SELECT json_group_array(json_array(i.idempotency_key, \
+                 json_extract(i.payload, '$.sense_id'))) \
+             FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key \
+             WHERE t.status IN ('pending', 'running') \
+             AND json_type(i.payload, '$.params.transport_meta.{}.rings') = 'object'",
+            relay::RELAY_META
+        );
+        let calls = self.inner.store.find_payload(&sql, &[]);
+        let calls = calls.unwrap_or_else(|e| {
+            self.alert("turn_recovery_failed", "voice", &e.to_string());
+            None
+        });
+        for call in calls
+            .iter()
+            .flat_map(|all| all.as_array().into_iter().flatten())
+        {
+            if let (Some(key), Some(sense)) = (call[0].as_str(), call[1].as_str())
+                && !self.is_connected(sense)
+                && self.inner.replays.booking(key).is_none()
+            {
+                self.inner.replays.book(key, sense, self.now());
+                self.start_replay_thread();
+            }
+        }
     }
 
     /// Verifies in a single SQLite read-snapshot that `key` holds an `attempted`
