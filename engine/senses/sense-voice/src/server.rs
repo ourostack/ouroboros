@@ -5,8 +5,8 @@
 use crate::handler::VoiceHandler;
 use crate::http::{HttpListener, HttpRequest, HttpResponse, HttpService};
 use crate::twilio::{
-    admit_incoming_call, is_outbound, parse_form_urlencoded, stream_failure_twiml,
-    verify_twilio_signature,
+    ROUTE_PROBE_FIELD, admit_incoming_call, is_outbound, parse_form_urlencoded,
+    stream_failure_twiml, verify_twilio_signature,
 };
 use crate::{TRANSPORT_PSTN, VoiceConfig};
 use ouro_sense_sdk::accept::finish_refusal;
@@ -15,7 +15,7 @@ use ouro_sense_sdk::{HealthStatus, SenseClient, now_ms, random_token_hex};
 use ouro_voice_sense::auth::PendingCallRegistry;
 use ouro_voice_sense::media::{MediaError, handle_audio};
 use serde_json::{Value, json};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 
 const MAX_BODY_BYTES: usize = 512 * 1024;
@@ -42,7 +42,19 @@ impl VoiceHttpServer {
         client: Arc<SenseClient>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<Self> {
-        let listen = cfg.listen.clone();
+        let listener = TcpListener::bind(&cfg.listen)
+            .map_err(|e| std::io::Error::other(format!("bind {}: {e}", cfg.listen)))?;
+        Self::start_on(listener, cfg, pending, handler, client, telemetry)
+    }
+
+    pub(crate) fn start_on(
+        listener: TcpListener,
+        cfg: VoiceConfig,
+        pending: Arc<PendingCallRegistry>,
+        handler: Arc<VoiceHandler>,
+        client: Arc<SenseClient>,
+        telemetry: Arc<dyn TelemetrySink>,
+    ) -> std::io::Result<Self> {
         let line = Arc::clone(&handler);
         let state = Arc::new(ServerState {
             cfg,
@@ -51,8 +63,9 @@ impl VoiceHttpServer {
             client,
             telemetry,
         });
-        let listener = HttpListener::start(&listen, MAX_BODY_BYTES, state)?;
-        line.serves(listener.local_addr());
+        let token = state.cfg.twilio_auth_token.clone();
+        let listener = HttpListener::start_on(listener, MAX_BODY_BYTES, state)?;
+        line.serves(listener.local_addr(), token);
         Ok(Self { listener })
     }
 
@@ -150,6 +163,16 @@ fn route(req: &HttpRequest, st: &ServerState) -> HttpResponse {
         return xml("<Response/>".into());
     }
     if endpoint == "/incoming" {
+        // A signed probe uses a fresh call ID so an older instance also refuses it as unplaced.
+        if is_outbound(&params)
+            && params
+                .get(ROUTE_PROBE_FIELD)
+                .is_some_and(|id| id == call_sid)
+            && !st.handler.dialer().is_ringing(call_sid)
+        {
+            let body = json!({"instance": st.handler.instance(), "probe": call_sid});
+            return HttpResponse::new(200, "application/json", body.to_string().into_bytes());
+        }
         if let Some(greeting) = &st.cfg.greeting {
             st.handler.get_ready(greeting);
         }

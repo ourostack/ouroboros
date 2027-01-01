@@ -16,6 +16,8 @@ use ouro_voice_sense::trust::PSTN_CALLER_ID_MAX_TRUST;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
+
+pub(crate) const ROUTE_PROBE_FIELD: &str = "OuroRouteProbe";
 use std::sync::Arc;
 
 const CALL_TOKEN_TTL_MS: u64 = 120_000;

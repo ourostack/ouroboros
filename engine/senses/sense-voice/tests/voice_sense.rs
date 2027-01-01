@@ -421,11 +421,18 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
             .map(|_| {
                 s.spawn(|| {
                     dialer
-                        .place("+15550160", None, None, Some("race".into()), 0, || {
-                            dials.fetch_add(1, Ordering::SeqCst);
-                            std::thread::sleep(Duration::from_millis(20));
-                            Ok(placed("CA-RACE"))
-                        })
+                        .place(
+                            "+15550160",
+                            None,
+                            None,
+                            Some("race".into()),
+                            || 0,
+                            || {
+                                dials.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(20));
+                                Ok(placed("CA-RACE"))
+                            },
+                        )
                         .unwrap()
                 })
             })
@@ -436,9 +443,14 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
     assert!(sids.iter().all(|(sid, _)| sid == "CA-RACE"));
     assert_eq!(sids.iter().filter(|(_, dialed)| *dialed).count(), 1);
     // A refused dial records nothing.
-    let refused = dialer.place("+15550161", None, None, None, 0, || {
-        Err(ouro_sense_sdk::RpcError::new(-32000, "no"))
-    });
+    let refused = dialer.place(
+        "+15550161",
+        None,
+        None,
+        None,
+        || 0,
+        || Err(ouro_sense_sdk::RpcError::new(-32000, "no")),
+    );
     assert!(refused.is_err());
     assert!(dialer.reusable(None, "+15550161").is_none());
 

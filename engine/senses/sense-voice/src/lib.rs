@@ -35,6 +35,7 @@ use ouro_voice_sense::auth::PendingCallRegistry;
 use ouro_voice_sense::control::voice_action_capabilities;
 use ouro_voice_sense::reconnect::ReconnectConfig;
 use std::net::SocketAddr;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -144,6 +145,20 @@ impl VoiceSense {
         control: Arc<dyn CallControlSink>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(&cfg.listen)
+            .map_err(|e| std::io::Error::other(format!("bind {}: {e}", cfg.listen)))?;
+        Self::start_on(listener, cfg, sense_token, host, control, telemetry)
+    }
+
+    /// Starts Voice on an already-bound listener.
+    pub fn start_on(
+        listener: TcpListener,
+        cfg: VoiceConfig,
+        sense_token: &str,
+        host: Arc<dyn Connector>,
+        control: Arc<dyn CallControlSink>,
+        telemetry: Arc<dyn TelemetrySink>,
+    ) -> std::io::Result<Self> {
         let media_live = control.media_actuator().is_some();
         let can = capabilities_of(&*control);
         // `/audio/` serves nothing but audio, and only by signed link.
@@ -169,7 +184,8 @@ impl VoiceSense {
         }
         // Before any call can come in, so that none of its words are only in memory.
         let left = handler.keep_in(unreached);
-        let server = VoiceHttpServer::start(
+        let server = VoiceHttpServer::start_on(
+            listener,
             cfg,
             Arc::clone(&pending),
             Arc::clone(&handler),

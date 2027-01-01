@@ -13,7 +13,7 @@ use crate::dial::{Dialer, OUTCOME_WAIT, PlacedCall};
 use crate::opening::{Called, Due, LIMIT, Opening};
 use crate::outbox::{HOST_WAIT, Outbox};
 use crate::talk::{Act, THEM, Talk, WRITTEN, is_own, own_id, strings};
-use crate::twilio::{their_words, voice_says};
+use crate::twilio::{ROUTE_PROBE_FIELD, compute_twilio_signature, their_words, voice_says};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
     ActionRequest, ActionResult, Capabilities, DeliveryReceipt, HealthStatus, InboundParams,
@@ -25,7 +25,7 @@ use ouro_voice_sense::control::{
 use ouro_voice_sense::floor::{BargeInCancel, FloorDecision, GateAction, VoiceFloorController};
 use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager, ReconnectConfig};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -157,11 +157,13 @@ pub trait CallControlSink: Send + Sync {
     fn send_dtmf(&self, call_id: &str, digits: &str) -> Result<(), RpcError>;
     /// Dials `to`. Once answered, Twilio fetches `answer_url` (the sense's `/incoming`), so the
     /// call takes the incoming path; its final status goes to `status_url`.
+    /// `before_dial` must succeed with the actual account and caller ID before placing the call.
     fn place_call(
         &self,
         _to: &str,
         _answer_url: &str,
         _status_url: &str,
+        _before_dial: &mut dyn FnMut(&str, &str) -> Result<(), RpcError>,
     ) -> Result<PlacedCall, RpcError> {
         Err(media_unavailable("voice_place_call"))
     }
@@ -342,7 +344,7 @@ pub struct VoiceHandler {
     /// token: asked through a public address, it says where that address leads.
     instance: String,
     /// Where the HTTP server listens and for which agent, once it does.
-    served: OnceLock<SocketAddr>,
+    served: OnceLock<(SocketAddr, String)>,
     dialer: Dialer,
     reconnect: ReconnectConfig,
     control: Arc<dyn CallControlSink>,
@@ -742,17 +744,18 @@ impl VoiceHandler {
     }
 
     /// The HTTP server answers at `listen`.
-    pub(crate) fn serves(&self, listen: SocketAddr) {
-        let _ = self.served.set(listen);
+    pub(crate) fn serves(&self, listen: SocketAddr, auth_token: String) {
+        let _ = self.served.set((listen, auth_token));
     }
 
     /// Asks the public address who answers there. This holds up whatever else the daemon asks,
     /// so it waits [`OWN_ADDRESS_WAIT`] at most, slow name lookups included.
-    fn who_answers(&self) -> Result<(), String> {
+    fn who_answers(&self, route: RouteCheck) -> Result<(), String> {
         let (tell, told) = std::sync::mpsc::channel();
-        let url = format!("{}/health", self.public_base_url);
+        let endpoint = route.endpoint();
+        let url = format!("{}{endpoint}", self.public_base_url);
         std::thread::spawn(move || {
-            let _ = tell.send(health_at(&url));
+            let _ = tell.send(instance_at(&url, route));
         });
         let slow = |_| Err("this Mac gets no answer there in time".to_string());
         let (status, who) = told.recv_timeout(OWN_ADDRESS_WAIT).unwrap_or_else(slow)?;
@@ -760,9 +763,20 @@ impl VoiceHandler {
             Some(who) if who == self.instance => Ok(()),
             Some(_) => Err("the phone line of another agent or another Mac answers there".into()),
             None => Err(format!(
-                "`/health` there answers HTTP {status}, and not as this phone line does"
+                "`{endpoint}` there answers HTTP {status}, and not as this phone line does"
             )),
         }
+    }
+
+    fn public_route_problem(&self, why: &str) -> String {
+        let public = &self.public_base_url;
+        let mut problem = format!("calls don't seem to get in at {public}: {why}");
+        if let Some((listen, _)) = self.served.get() {
+            problem.push_str(&format!(
+                ". Fix: start the tunnel or proxy that brings every path of {public} to {listen}; if the address changed, run `ouro connect voice --agent <agent> --public-url <the new one>`"
+            ));
+        }
+        problem
     }
 
     /// The attached media actuator's name, or `None` when there is no live one.
@@ -787,6 +801,32 @@ impl VoiceHandler {
         &self.dialer
     }
 
+    fn check_dial_allowed(&self, to: &str, expires: u64) -> Result<(), RpcError> {
+        if self.is_stopping() {
+            return Err(RpcError::new(
+                code::TERMINAL,
+                "the phone line is stopping, and nobody was called: try again once it is back",
+            ));
+        }
+        if self.paused.load(Ordering::SeqCst) {
+            self.telemetry.emit(
+                TelemetryEvent::new("sense_voice", "call_paused", Level::Info, now_ms())
+                    .attr("to", to),
+            );
+            return Err(RpcError::new(
+                code::TERMINAL,
+                "voice_place_call refused: the agent or voice is paused; resume before placing a new call",
+            ));
+        }
+        if now_ms() >= expires {
+            return Err(RpcError::new(
+                code::TERMINAL,
+                "nobody was called: the request expired before dialing; try again",
+            ));
+        }
+        Ok(())
+    }
+
     /// Dials `to`, or reuses the call request `key` already placed (or one to `to` still
     /// ringing), and waits for it to be answered or to fail. Dialing counts against the wait.
     fn place_call(
@@ -796,35 +836,48 @@ impl VoiceHandler {
         opening: Option<String>,
         key: Option<String>,
         follow: bool,
+        expires: u64,
     ) -> Result<Value, RpcError> {
         let deadline = Instant::now() + OUTCOME_WAIT;
         let base = &self.public_base_url;
         let words = opening.clone();
         let (why, asked_as) = (purpose.clone(), key.clone());
+        let mut route_wait = Duration::ZERO;
         let dial = || {
             // Only here: asked again about a call already placed, it answers for that one.
-            if self.is_stopping() {
-                let why =
-                    "the phone line is stopping, and nobody was called: try again once it is back";
-                return Err(RpcError::new(code::RETRYABLE, why));
-            }
-            if self.paused.load(Ordering::SeqCst) {
-                self.telemetry.emit(
-                    TelemetryEvent::new("sense_voice", "call_paused", Level::Info, now_ms())
-                        .attr("to", to),
-                );
-                return Err(RpcError::new(
-                    code::TERMINAL,
-                    "voice_place_call refused: the agent or voice is paused; resume before placing a new call",
-                ));
-            }
-            if let Some(words) = &words {
-                self.control.get_ready(words);
-            }
+            self.check_dial_allowed(to, expires)?;
             let placed = self.control.place_call(
                 to,
                 &format!("{base}/incoming"),
                 &format!("{base}/call-status"),
+                &mut |account, from| {
+                    self.check_dial_allowed(to, expires)?;
+                    let began = Instant::now();
+                    let route = self.served.get().map_or_else(
+                        || Err("the phone line is not serving yet".into()),
+                        |(_, token)| {
+                            self.who_answers(RouteCheck::Callback {
+                                token: token.clone(),
+                                account: account.into(),
+                                from: from.into(),
+                                to: to.into(),
+                            })
+                        },
+                    );
+                    route_wait = began.elapsed().min(OWN_ADDRESS_WAIT);
+                    self.check_dial_allowed(to, expires)?;
+                    route.map_err(|why| {
+                        // This attempt cannot have rung; the host can release its idempotency key.
+                        RpcError::new(
+                            code::TERMINAL,
+                            format!("nobody was called: {}", self.public_route_problem(&why)),
+                        )
+                    })?;
+                    if let Some(words) = &words {
+                        self.control.get_ready(words);
+                    }
+                    self.check_dial_allowed(to, expires)
+                },
             )?;
             // Before they can pick up, which is what looks for it.
             if let Some(words) = words.filter(|_| follow && self.control.talks()) {
@@ -833,24 +886,25 @@ impl VoiceHandler {
             }
             Ok(placed)
         };
-        let (call_sid, dialed) = self
-            .dialer
-            .place(to, purpose, opening, key, now_ms(), dial)?;
+        let (call_sid, dialed) = self.dialer.place(to, purpose, opening, key, now_ms, dial)?;
         if dialed {
             self.telemetry.emit(
                 TelemetryEvent::new("sense_voice", "call_placed", Level::Info, now_ms())
                     .attr("call_id", call_sid.as_str()),
             );
+        } else {
+            // A retry can have been waiting behind the original request's route check.
+            route_wait = OWN_ADDRESS_WAIT;
         }
         let mut call = self
             .dialer
-            .wait_outcome(&call_sid, deadline)
+            .wait_outcome(&call_sid, deadline + route_wait)
             .ok_or_else(|| RpcError::new(code::UNCONFIRMED, "the placed call was forgotten"))?;
         // Nobody follows a call that wasn't answered in time: if they still pick up, it is a
         // session of its own.
-        if call["outcome"] != "answered" {
+        if dialed && call["outcome"] != "answered" {
             lock(&self.talks).remove(&call_sid);
-        } else if lock(&self.talks).contains_key(&call_sid) {
+        } else if call["outcome"] == "answered" && lock(&self.talks).contains_key(&call_sid) {
             call["talks"] = json!(true);
         }
         Ok(call)
@@ -1586,7 +1640,7 @@ impl VoiceHandler {
                 opening,
                 key,
                 follow,
-            } => self.place_call(&to, purpose, opening, key, follow),
+            } => self.place_call(&to, purpose, opening, key, follow, req.deadline),
             VoiceControlCommand::VoiceFollow { call, answer } => self.follow(&call, answer),
             VoiceControlCommand::ResponseCancel {
                 call_id,
@@ -1821,14 +1875,65 @@ fn without_code(text: &str) -> String {
     said.join("\n")
 }
 
+enum RouteCheck {
+    Health,
+    Callback {
+        token: String,
+        account: String,
+        from: String,
+        to: String,
+    },
+}
+
+impl RouteCheck {
+    fn endpoint(&self) -> &'static str {
+        match self {
+            Self::Health => "/health",
+            Self::Callback { .. } => "/incoming",
+        }
+    }
+}
+
 /// The HTTP status at `url`, and which running sense its answer names. A redirect isn't followed:
 /// Twilio signs for the address it was given, so a call sent on to another one is refused.
-fn health_at(url: &str) -> Result<(u16, Option<String>), String> {
+fn instance_at(url: &str, route: RouteCheck) -> Result<(u16, Option<String>), String> {
     let agent = ureq::AgentBuilder::new().redirects(0).build();
-    // `/health` is 503 while the daemon is away; it still says who answers.
-    let answer = match agent.get(url).timeout(OWN_ADDRESS_WAIT).call() {
+    let (response, probe) = match &route {
+        RouteCheck::Health => (agent.get(url).timeout(OWN_ADDRESS_WAIT).call(), None),
+        RouteCheck::Callback {
+            token,
+            account,
+            from,
+            to,
+        } => {
+            let sid = format!("CA{}", ouro_sense_sdk::random_token_hex(16));
+            let form = BTreeMap::from([
+                ("CallSid".into(), sid.clone()),
+                ("CallStatus".into(), "in-progress".into()),
+                ("Direction".into(), "outbound-api".into()),
+                ("AccountSid".into(), account.clone()),
+                ("From".into(), from.clone()),
+                ("To".into(), to.clone()),
+                (ROUTE_PROBE_FIELD.into(), sid.clone()),
+            ]);
+            let signature = compute_twilio_signature(token, url, &form);
+            let body = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(&form)
+                .finish();
+            (
+                agent
+                    .post(url)
+                    .timeout(OWN_ADDRESS_WAIT)
+                    .set("Content-Type", "application/x-www-form-urlencoded")
+                    .set("X-Twilio-Signature", &signature)
+                    .send_string(&body),
+                Some(sid),
+            )
+        }
+    };
+    let answer = match response {
         Ok(r) | Err(ureq::Error::Status(_, r)) => r,
-        Err(e) if e.kind() == ureq::ErrorKind::Dns => {
+        Err(e) if matches!(route, RouteCheck::Health) && e.kind() == ureq::ErrorKind::Dns => {
             // Every call needs OpenAI too.
             let online = ("api.openai.com", 443).to_socket_addrs().is_ok();
             return Err(match online {
@@ -1839,8 +1944,17 @@ fn health_at(url: &str) -> Result<(u16, Option<String>), String> {
         Err(e) => return Err(format!("this Mac gets no answer there ({e})")),
     };
     let status = answer.status();
+    // Health is 503 while the daemon is away; a callback probe must have been authenticated.
+    if matches!(route, RouteCheck::Callback { .. }) && status != 200 {
+        return Ok((status, None));
+    }
     let says = answer.into_string().unwrap_or_default();
     let says: Value = serde_json::from_str(&says).unwrap_or_default();
+    if let Some(probe) = probe.as_deref()
+        && says["probe"].as_str() != Some(probe)
+    {
+        return Ok((status, None));
+    }
     Ok((status, says["instance"].as_str().map(str::to_string)))
 }
 
@@ -1856,22 +1970,16 @@ impl SenseHandler for VoiceHandler {
     /// Asks this sense's public address, where Twilio brings calls, and checks this process is
     /// what answers. It calls nobody.
     fn probe(&self) -> Result<String, RpcError> {
-        let Some(listen) = self.served.get() else {
+        if self.served.get().is_none() {
             return Err(RpcError::new(code::UNSUPPORTED, "not serving yet"));
-        };
+        }
         // A caller got through, and asking would hold up what they hear.
         if self.active_calls() > 0 {
             return Ok("calls get in: one is going on now".into());
         }
         let public = &self.public_base_url;
-        self.who_answers().map_err(|why| {
-            RpcError::new(
-                code::RETRYABLE,
-                format!(
-                    "calls don't seem to get in at {public}: {why}. Fix: start the tunnel or proxy that brings every path of {public} to {listen}; if the address changed, run `ouro connect voice --agent <agent> --public-url <the new one>`"
-                ),
-            )
-        })?;
+        self.who_answers(RouteCheck::Health)
+            .map_err(|why| RpcError::new(code::RETRYABLE, self.public_route_problem(&why)))?;
         Ok(format!("calls get in: {public} reaches this phone line"))
     }
 

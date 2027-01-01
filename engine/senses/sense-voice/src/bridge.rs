@@ -754,11 +754,13 @@ impl CallControlSink for TwilioRealtimeBridge {
         to: &str,
         answer_url: &str,
         status_url: &str,
+        before_dial: &mut dyn FnMut(&str, &str) -> Result<(), RpcError>,
     ) -> Result<PlacedCall, RpcError> {
         let cfg = &self.inner.cfg;
         // Nothing was dialed yet, whatever went wrong.
         let from =
             caller_id(cfg, answer_url).map_err(|e| RpcError::new(code::TERMINAL, e.message))?;
+        before_dial(&cfg.twilio_account_sid, &from)?;
         let ring = RING_SECONDS.to_string();
         let form = [
             ("To", to),

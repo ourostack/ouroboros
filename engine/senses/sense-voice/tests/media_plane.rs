@@ -17,12 +17,15 @@ use ouro_voice_sense::reconnect::ReconnectConfig;
 use sense_voice::bridge::{
     BridgeConfig, CredentialProblem, MEDIA_ACTUATOR, TwilioRealtimeBridge, verify_credentials,
 };
+use sense_voice::dial::{OUTCOME_WAIT, RING_SECONDS};
 use sense_voice::echo::{LAG, TRIP_MARK};
-use sense_voice::http::{Incoming, read_request, write_response};
+use sense_voice::http::{
+    HttpListener, HttpRequest, HttpResponse, HttpService, Incoming, read_request, write_response,
+};
 use sense_voice::media_stream::websocket_accept;
 use sense_voice::opening::greeting;
 use sense_voice::speech::ToPhone;
-use sense_voice::twilio::compute_twilio_signature;
+use sense_voice::twilio::{compute_twilio_signature, parse_form_urlencoded};
 use sense_voice::{CallControlSink, CallLeg, UnconfiguredCallControl, VoiceConfig, VoiceSense};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -105,6 +108,9 @@ struct FakeCloud {
     speech_answers: Mutex<VecDeque<Said>>,
     /// Calls placed through `Calls.json`, which names each `CA-OUT<n>`.
     placed: AtomicUsize,
+    /// The configured Voice webhook for the account's number.
+    voice_url: Mutex<Option<String>>,
+    caller_id_lookup: Mutex<Option<HeldHandshake>>,
 }
 
 impl FakeCloud {
@@ -120,6 +126,10 @@ impl FakeCloud {
             }
         });
         (cloud, addr)
+    }
+
+    fn set_voice_url(&self, url: String) {
+        *self.voice_url.lock().unwrap() = Some(url);
     }
 
     fn serve(&self, mut stream: TcpStream) {
@@ -173,9 +183,18 @@ impl FakeCloud {
                 let body = if status == 404 {
                     json!({"message": "The requested resource was not found"})
                 } else if path.ends_with("/IncomingPhoneNumbers.json") {
+                    if let Some(held) = self.caller_id_lookup.lock().unwrap().take() {
+                        held.entered.send(()).unwrap();
+                        held.release.recv_timeout(WAIT).unwrap();
+                    }
                     json!({"incoming_phone_numbers": [
                         {"phone_number": "+15550000", "voice_url": "https://other.example.test/incoming"},
-                        {"phone_number": "+15550199", "voice_url": format!("{BASE_URL}/incoming")},
+                        {"phone_number": "+15550199", "voice_url": self
+                            .voice_url
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| format!("{BASE_URL}/incoming"))},
                     ]})
                 } else if path.ends_with("/Calls.json") {
                     let n = self.placed.fetch_add(1, Ordering::SeqCst) + 1;
@@ -704,28 +723,61 @@ fn start_sense(
     control: Arc<dyn CallControlSink>,
     telemetry: Arc<MemorySink>,
 ) -> (MockHost, VoiceSense, tempfile::TempDir) {
+    start_sense_at(
+        control,
+        telemetry,
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        BASE_URL,
+    )
+}
+
+fn start_sense_at(
+    control: Arc<dyn CallControlSink>,
+    telemetry: Arc<MemorySink>,
+    listener: TcpListener,
+    public_base_url: &str,
+) -> (MockHost, VoiceSense, tempfile::TempDir) {
     let audio = tempfile::tempdir().unwrap();
     let cfg = VoiceConfig::new(
         "assistant",
-        "127.0.0.1:0",
-        BASE_URL,
+        &listener.local_addr().unwrap().to_string(),
+        public_base_url,
         TWILIO_TOKEN,
         audio.path().to_path_buf(),
     );
     let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
-    let sense =
-        VoiceSense::start(cfg, "tok-voice", Arc::new(connector), control, telemetry).unwrap();
+    let sense = VoiceSense::start_on(
+        listener,
+        cfg,
+        "tok-voice",
+        Arc::new(connector),
+        control,
+        telemetry,
+    )
+    .unwrap();
     assert!(sense.client().wait_connected(WAIT));
     (host, sense, audio)
 }
 
-/// Twilio's signed webhook to `endpoint` with `params`; returns the body of the answer.
 fn webhook(listen: SocketAddr, endpoint: &str, params: &[(&str, &str)]) -> String {
+    webhook_at(listen, BASE_URL, endpoint, params)
+}
+
+fn webhook_at(
+    listen: SocketAddr,
+    public_base_url: &str,
+    endpoint: &str,
+    params: &[(&str, &str)],
+) -> String {
     let params: BTreeMap<String, String> = params
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    let sig = compute_twilio_signature(TWILIO_TOKEN, &format!("{BASE_URL}{endpoint}"), &params);
+    let sig = compute_twilio_signature(
+        TWILIO_TOKEN,
+        &format!("{public_base_url}{endpoint}"),
+        &params,
+    );
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(&params)
         .finish();
@@ -738,10 +790,12 @@ fn webhook(listen: SocketAddr, endpoint: &str, params: &[(&str, &str)]) -> Strin
         .unwrap()
 }
 
-/// Opens `/media-stream` with the token from the TwiML `/incoming` answered.
-fn stream(listen: SocketAddr, call_sid: &str, twiml: &str) -> TwilioPeer {
+fn stream_at(listen: SocketAddr, public_base_url: &str, call_sid: &str, twiml: &str) -> TwilioPeer {
+    let websocket_base = public_base_url
+        .replace("https://", "wss://")
+        .replace("http://", "ws://");
     assert!(
-        twiml.contains("<Stream url=\"wss://voice.example.test/media-stream\""),
+        twiml.contains(&format!("<Stream url=\"{websocket_base}/media-stream\"")),
         "{twiml}"
     );
     let mut peer = TwilioPeer::connect(listen);
@@ -754,8 +808,17 @@ fn stream(listen: SocketAddr, call_sid: &str, twiml: &str) -> TwilioPeer {
 
 /// Dials in: the signed `/incoming` webhook, then `/media-stream` with the TwiML's token.
 fn dial_in(listen: SocketAddr, call_sid: &str) -> TwilioPeer {
-    let twiml = webhook(
+    dial_in_at(listen, BASE_URL, call_sid)
+}
+
+fn dial_in_local(listen: SocketAddr, call_sid: &str) -> TwilioPeer {
+    dial_in_at(listen, &format!("http://{listen}"), call_sid)
+}
+
+fn dial_in_at(listen: SocketAddr, public_base_url: &str, call_sid: &str) -> TwilioPeer {
+    let twiml = webhook_at(
         listen,
+        public_base_url,
         "/incoming",
         &[
             ("CallSid", call_sid),
@@ -763,7 +826,7 @@ fn dial_in(listen: SocketAddr, call_sid: &str) -> TwilioPeer {
             ("To", "+15550199"),
         ],
     );
-    stream(listen, call_sid, &twiml)
+    stream_at(listen, public_base_url, call_sid, &twiml)
 }
 
 fn outbound(host: &MockHost, call_id: &str, key: &str, text: &str) -> OutboundParams {
@@ -2120,8 +2183,12 @@ fn host_goes(sense: &VoiceSense, host: &MockHost, doors: &MockConnector, refusal
 
 /// Twilio asks what to do now the stream has closed, and is told to say sorry and hang up.
 fn hears_sorry(listen: SocketAddr, call_id: &str) {
+    hears_sorry_at(listen, BASE_URL, call_id);
+}
+
+fn hears_sorry_at(listen: SocketAddr, public_url: &str, call_id: &str) {
     let ended = [("CallSid", call_id), ("CallStatus", "in-progress")];
-    let twiml = webhook(listen, "/stream-ended", &ended);
+    let twiml = webhook_at(listen, public_url, "/stream-ended", &ended);
     assert!(
         twiml.contains("<Say>Sorry, I can&apos;t talk right now. Please call again later.</Say>")
             && twiml.contains("<Hangup/>"),
@@ -2570,12 +2637,16 @@ fn a_caller_refused_while_still_sending_reads_the_refusal_and_then_the_end() {
 
 /// Asks the sense to place a call; its result comes later, once the call is answered or fails.
 fn place_call(host: &MockHost, request_id: &str, args: Value) {
+    place_call_until(host, request_id, args, now_ms() + 60_000);
+}
+
+fn place_call_until(host: &MockHost, request_id: &str, args: Value, deadline: u64) {
     let req = ActionRequest {
         meta: host.meta(),
         request_id: request_id.into(),
         action: ActionName::VoicePlaceCall,
         args,
-        deadline: now_ms() + 60_000,
+        deadline,
     };
     assert!(!ActionName::VoicePlaceCall.needs_authorization());
     assert!(host.push(method::ACTION_REQUEST, &req, None));
@@ -2614,12 +2685,17 @@ fn placed_calls(cloud: &FakeCloud) -> Vec<BTreeMap<String, String>> {
 #[test]
 fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_path() {
     let (cloud, cloud_addr) = FakeCloud::start();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    let public_url = format!("http://{listen_addr}");
+    cloud.set_voice_url(format!("{public_url}/incoming"));
     let telemetry = Arc::new(MemorySink::default());
     let bridge = Arc::new(TwilioRealtimeBridge::new(
         bridge_config(cloud_addr),
         Arc::clone(&telemetry) as _,
     ));
-    let (host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
+    let (host, sense, _audio) =
+        start_sense_at(bridge, Arc::clone(&telemetry), listener, &public_url);
     let listen = sense.local_addr().unwrap();
     let hello = host.handshakes.lock().unwrap().recv_timeout(WAIT).unwrap();
     assert!(
@@ -2648,14 +2724,15 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
     let form = &calls[0];
     assert_eq!(form["To"], "+15550142");
     assert_eq!(form["From"], "+15550199");
-    assert_eq!(form["Url"], format!("{BASE_URL}/incoming"));
-    assert_eq!(form["StatusCallback"], format!("{BASE_URL}/call-status"));
+    assert_eq!(form["Url"], format!("{public_url}/incoming"));
+    assert_eq!(form["StatusCallback"], format!("{public_url}/call-status"));
     assert_eq!(form["Timeout"], "30");
 
     // They pick up: the answer is admitted like an incoming call, with them as the other
     // party, and the agent is told it placed the call and should speak first.
-    let twiml = webhook(
+    let twiml = webhook_at(
         listen,
+        &public_url,
         "/incoming",
         &[
             ("CallSid", "CA-OUT1"),
@@ -2671,7 +2748,7 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
         entered: entered_tx,
         release: release_rx,
     });
-    let mut callee = stream(listen, "CA-OUT1", &twiml);
+    let mut callee = stream_at(listen, &public_url, "CA-OUT1", &twiml);
     entered.recv_timeout(WAIT).unwrap();
     let result = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
     let before_attach = sense.client().counters();
@@ -2736,16 +2813,18 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
     // A call nobody answers comes back with Twilio's final status, and is never admitted.
     place_call(&host, "place-2", json!({"to": "+15550143"}));
     assert!(wait_until(WAIT, || placed_calls(&cloud).len() == 2));
-    webhook(
+    webhook_at(
         listen,
+        &public_url,
         "/call-status",
         &[("CallSid", "CA-OUT2"), ("CallStatus", "no-answer")],
     );
     let missed = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
     assert_eq!(missed["result"]["outcome"], "no-answer");
     assert_eq!(missed["result"]["call_id"], "CA-OUT2");
-    let late = webhook(
+    let late = webhook_at(
         listen,
+        &public_url,
         "/incoming",
         &[("CallSid", "CA-OUT2"), ("Direction", "outbound-api")],
     );
@@ -2758,15 +2837,17 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
     // call already answered.
     place_call(&host, "place-3", json!({"to": "+15550144"}));
     assert!(wait_until(WAIT, || placed_calls(&cloud).len() == 3));
-    webhook(
+    webhook_at(
         listen,
+        &public_url,
         "/call-status",
         &[("CallSid", "CA-OUT3"), ("CallStatus", "completed")],
     );
     let hung_up = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
     assert_eq!(hung_up["result"]["outcome"], "hung-up");
-    webhook(
+    webhook_at(
         listen,
+        &public_url,
         "/call-status",
         &[("CallSid", "CA-OUT1"), ("CallStatus", "completed")],
     );
@@ -2779,8 +2860,9 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
     assert_eq!(again["result"]["outcome"], "answered");
 
     // Another app's outbound call on the same account is not answered here.
-    let foreign = webhook(
+    let foreign = webhook_at(
         listen,
+        &public_url,
         "/incoming",
         &[("CallSid", "CA-ELSE"), ("Direction", "outbound-api")],
     );
@@ -2804,6 +2886,337 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
     sense.stop();
 }
 
+struct CallbackRoute {
+    health: SocketAddr,
+    incoming: Mutex<SocketAddr>,
+    hold: Mutex<Option<HeldHandshake>>,
+}
+
+fn hold_request(slot: &Mutex<Option<HeldHandshake>>) -> (Receiver<()>, Sender<()>) {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    *slot.lock().unwrap() = Some(HeldHandshake {
+        entered: entered_tx,
+        release: release_rx,
+    });
+    (entered, release)
+}
+
+impl HttpService for CallbackRoute {
+    fn request(&self, req: HttpRequest) -> HttpResponse {
+        let signature = req.header("X-Twilio-Signature");
+        let own_line = || {
+            parse_form_urlencoded(&req.body)
+                .get("From")
+                .is_some_and(|from| from == "+15550199")
+        };
+        let target = if req.path() == "/incoming" && signature.is_some() && own_line() {
+            *self.incoming.lock().unwrap()
+        } else {
+            self.health
+        };
+        let mut response =
+            ureq::request(&req.method, &format!("http://{target}{}", req.target)).timeout(WAIT);
+        if let Some(signature) = signature {
+            response = response.set("X-Twilio-Signature", signature);
+        }
+        if let Some(content_type) = req.header("Content-Type") {
+            response = response.set("Content-Type", content_type);
+        }
+        let result = if req.method == "POST" {
+            response.send_bytes(&req.body)
+        } else {
+            response.call()
+        };
+        let response = match result {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            Err(error) => panic!("test route to Voice failed: {error}"),
+        };
+        let held = self.hold.lock().unwrap().take();
+        if let Some(held) = held {
+            held.entered.send(()).unwrap();
+            held.release.recv_timeout(WAIT).unwrap();
+        }
+        HttpResponse::new(
+            response.status(),
+            "application/json",
+            response.into_string().unwrap().into_bytes(),
+        )
+    }
+
+    fn upgrade(&self, _: HttpRequest, _: TcpStream, _: Vec<u8>) {
+        panic!("this fixture only forwards Voice webhooks and health");
+    }
+}
+
+#[test]
+fn another_computers_phone_line_refuses_a_call_before_twilio_dials() {
+    let (cloud, cloud_addr) = FakeCloud::start();
+    let owner_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let owner_addr = owner_listener.local_addr().unwrap();
+    let other_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_addr = other_listener.local_addr().unwrap();
+    let route = Arc::new(CallbackRoute {
+        health: owner_addr,
+        incoming: Mutex::new(owner_addr),
+        hold: Mutex::new(None),
+    });
+    let public = HttpListener::start("127.0.0.1:0", 4096, route.clone()).unwrap();
+    let public_addr = public.local_addr();
+    let public_url = format!("http://{public_addr}");
+    cloud.set_voice_url(format!("{public_url}/incoming"));
+    let start = |listener| {
+        let telemetry = Arc::new(MemorySink::default());
+        let bridge = Arc::new(TwilioRealtimeBridge::new(
+            bridge_config(cloud_addr),
+            Arc::clone(&telemetry) as _,
+        ));
+        let (host, sense, audio) =
+            start_sense_at(bridge, Arc::clone(&telemetry), listener, &public_url);
+        (host, sense, audio, telemetry)
+    };
+    let (owner_host, owner, _owner_audio, owner_telemetry) = start(owner_listener);
+    let (other_host, other, _other_audio, _) = start(other_listener);
+    assert_ne!(owner.local_addr(), other.local_addr());
+
+    let answer = |to| {
+        webhook_at(
+            public_addr,
+            &public_url,
+            "/incoming",
+            &[
+                ("CallSid", "CA-OUT1"),
+                ("Direction", "outbound-api"),
+                ("From", "+15550199"),
+                ("To", to),
+            ],
+        )
+    };
+    place_call(&other_host, "non-owner-call", json!({"to": "+15550142"}));
+    let deadline = Instant::now() + WAIT;
+    let refused = loop {
+        if let Some(Frame::Notification { params, .. }) =
+            other_host.recv_method(method::ACTION_RESULT, POLL)
+        {
+            break Some(params);
+        }
+        if !placed_calls(&cloud).is_empty() {
+            break None;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the non-owner did not refuse or place a call"
+        );
+    };
+    let Some(refused) = refused else {
+        let dial_count = placed_calls(&cloud).len();
+        let callback = answer("+15550142");
+        assert!(
+            callback.contains("<Hangup/>") && !callback.contains("<Stream"),
+            "{callback}"
+        );
+        assert!(
+            owner_telemetry
+                .events()
+                .iter()
+                .any(|e| e.name == "call_refused"
+                    && e.attrs.get("reason") == Some(&json!("outbound_call_not_placed_here")))
+        );
+        webhook_at(
+            other.local_addr().unwrap(),
+            &public_url,
+            "/call-status",
+            &[("CallSid", "CA-OUT1"), ("CallStatus", "completed")],
+        );
+        other.stop();
+        owner.stop();
+        public.stop();
+        panic!(
+            "wrong route: expected zero dials, observed {dial_count}; the owner hung up the answer callback"
+        );
+    };
+    assert_eq!(refused["status"], "error");
+    assert_eq!(refused["error"]["code"], code::TERMINAL);
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("nobody was called:"), "{message}");
+    assert!(
+        message.contains("another agent or another Mac"),
+        "{message}"
+    );
+    assert!(message.contains("ouro connect voice --agent"), "{message}");
+    assert!(
+        placed_calls(&cloud).is_empty(),
+        "the other computer must refuse before asking Twilio to dial"
+    );
+    println!("wrong route: zero dials; {message}");
+
+    *route.incoming.lock().unwrap() = other_addr;
+    assert!(ouro_sense_sdk::SenseHandler::probe(&**owner.handler()).is_ok());
+    let asked = json!({"to": "+15550143", "key": "route-retry"});
+    let (entered, release) = hold_request(&route.hold);
+    place_call(&owner_host, "split-route", asked.clone());
+    entered.recv_timeout(WAIT).unwrap();
+    place_call_until(
+        &owner_host,
+        "expired-in-queue",
+        json!({"to": "+15550144"}),
+        now_ms() + 1000,
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    release.send(()).unwrap();
+    let mut results = (0..2)
+        .map(|_| {
+            frames(&owner_host, &[method::ACTION_RESULT])
+                .remove(method::ACTION_RESULT)
+                .unwrap()
+        })
+        .map(|result| (result["request_id"].as_str().unwrap().to_string(), result))
+        .collect::<BTreeMap<_, _>>();
+    let refused = results.remove("split-route").unwrap();
+    assert_eq!(refused["error"]["code"], code::TERMINAL, "{refused}");
+    let expired = results.remove("expired-in-queue").unwrap();
+    assert_eq!(expired["error"]["code"], code::TERMINAL, "{expired}");
+    assert!(
+        expired["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("expired before dialing"),
+        "{expired}"
+    );
+    assert!(placed_calls(&cloud).is_empty());
+    println!(
+        "split route: health reaches the owner, but signed callbacks for its caller ID do not; zero dials"
+    );
+    *route.incoming.lock().unwrap() = owner_addr;
+
+    let (entered, release) = hold_request(&route.hold);
+    place_call(&owner_host, "while-paused", asked.clone());
+    entered.recv_timeout(WAIT).unwrap();
+    ouro_sense_sdk::SenseHandler::pause(&**owner.handler(), true);
+    release.send(()).unwrap();
+    let paused = &frames(&owner_host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
+    assert!(
+        paused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("paused")
+    );
+    assert!(placed_calls(&cloud).is_empty());
+    println!("paused during callback check: zero dials");
+    ouro_sense_sdk::SenseHandler::pause(&**owner.handler(), false);
+
+    place_call(&owner_host, "owner-call", asked);
+    assert!(wait_until(WAIT, || owner
+        .handler()
+        .dialer()
+        .is_ringing("CA-OUT1")));
+    let calls = placed_calls(&cloud);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["To"], "+15550143");
+    assert_eq!(calls[0]["Url"], format!("{public_url}/incoming"));
+    let mut callee = stream_at(owner_addr, &public_url, "CA-OUT1", &answer("+15550143"));
+    let connected = frames(&owner_host, &[method::ACTION_RESULT, method::INBOUND]);
+    let placed = &connected[method::ACTION_RESULT];
+    assert_eq!(placed["status"], "ok");
+    assert_eq!(
+        placed["result"],
+        json!({"call_id": "CA-OUT1", "to": "+15550143", "from": "+15550199", "outcome": "answered"})
+    );
+    let inbound = &connected[method::INBOUND];
+    assert_eq!(inbound["conversation_id"], "CA-OUT1");
+    assert_eq!(inbound["transport_meta"]["direction"], "outbound");
+    assert_eq!(placed_calls(&cloud).len(), 1);
+    println!("correct route: one dial; {}", placed["result"]);
+
+    callee.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    assert!(callee.closed());
+
+    let (entered, release) = hold_request(&route.hold);
+    place_call(&owner_host, "while-stopping", json!({"to": "+15550144"}));
+    entered.recv_timeout(WAIT).unwrap();
+    std::thread::scope(|scope| {
+        let stopping = scope.spawn(|| owner.stop());
+        let stopped_listening = wait_until(WAIT, || TcpStream::connect(owner_addr).is_err());
+        release.send(()).unwrap();
+        stopping.join().unwrap();
+        assert!(stopped_listening);
+    });
+    assert_eq!(placed_calls(&cloud).len(), 1);
+    println!("stopped during callback check: no additional dial");
+    other.stop();
+    public.stop();
+}
+
+#[test]
+fn checking_the_answer_route_does_not_shorten_the_ring_window() {
+    let (cloud, cloud_addr) = FakeCloud::start();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = listener.local_addr().unwrap();
+    let route = Arc::new(CallbackRoute {
+        health: listen,
+        incoming: Mutex::new(listen),
+        hold: Mutex::new(None),
+    });
+    let public = HttpListener::start("127.0.0.1:0", 4096, route.clone()).unwrap();
+    let public_addr = public.local_addr();
+    let public_url = format!("http://{public_addr}");
+    cloud.set_voice_url(format!("{public_url}/incoming"));
+    let telemetry = Arc::new(MemorySink::default());
+    let mut cfg = bridge_config(cloud_addr);
+    cfg.talks = true;
+    let bridge = Arc::new(TwilioRealtimeBridge::new(cfg, Arc::clone(&telemetry) as _));
+    let (host, sense, _audio) = start_sense_at(bridge, telemetry, listener, &public_url);
+
+    let (lookup_entered, release_lookup) = hold_request(&cloud.caller_id_lookup);
+    let (probe_entered, release_probe) = hold_request(&route.hold);
+    let started = Instant::now();
+    place_call(
+        &host,
+        "slow-route",
+        json!({"to": "+15550142", "opening": "Hello!", "follow": true}),
+    );
+    // Both successful requests stay below their 10-second timeouts, but together they would
+    // take more than the old 15-second margin above the provider's 30-second ring window.
+    lookup_entered.recv_timeout(WAIT).unwrap();
+    place_call(&host, "reuse-slow-route", json!({"to": "+15550142"}));
+    std::thread::sleep(Duration::from_millis(8500));
+    release_lookup.send(()).unwrap();
+    probe_entered.recv_timeout(WAIT).unwrap();
+    std::thread::sleep(Duration::from_millis(8500));
+    release_probe.send(()).unwrap();
+    let dialed_after = Instant::now();
+    assert!(wait_until(WAIT, || sense
+        .handler()
+        .dialer()
+        .is_ringing("CA-OUT1")));
+    let past_old_deadline = started + OUTCOME_WAIT + Duration::from_secs(1);
+    std::thread::sleep(past_old_deadline.saturating_duration_since(Instant::now()));
+    assert!(dialed_after.elapsed() < Duration::from_secs(u64::from(RING_SECONDS)));
+    assert_eq!(ouro_sense_sdk::SenseHandler::live(&**sense.handler()), 1);
+    let twiml = webhook_at(
+        public_addr,
+        &public_url,
+        "/incoming",
+        &[
+            ("CallSid", "CA-OUT1"),
+            ("Direction", "outbound-api"),
+            ("From", "+15550199"),
+            ("To", "+15550142"),
+        ],
+    );
+    let mut callee = stream_at(listen, &public_url, "CA-OUT1", &twiml);
+    for _ in 0..2 {
+        let result = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
+        assert_eq!(result["result"]["outcome"], "answered", "{result}");
+        assert_eq!(result["result"]["talks"], true, "{result}");
+    }
+    assert_eq!(placed_calls(&cloud).len(), 1);
+    callee.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    assert!(callee.closed());
+    sense.stop();
+    public.stop();
+}
+
 #[test]
 fn placing_a_call_says_what_is_wrong_when_no_number_answers_here_or_twilio_refuses() {
     let (cloud, cloud_addr) = FakeCloud::start();
@@ -2815,6 +3228,7 @@ fn placing_a_call_says_what_is_wrong_when_no_number_answers_here_or_twilio_refus
             "+15550142",
             "https://nowhere.example.test/incoming",
             "https://nowhere.example.test/call-status",
+            &mut |_, _| Ok(()),
         )
         .unwrap_err();
     assert_eq!(err.code, code::TERMINAL);
@@ -2827,13 +3241,18 @@ fn placing_a_call_says_what_is_wrong_when_no_number_answers_here_or_twilio_refus
     // Twilio refuses the credentials.
     cfg.twilio_auth_token = "wrong".into();
     let refused = TwilioRealtimeBridge::new(cfg, Arc::new(NullSink))
-        .place_call("+15550142", &format!("{BASE_URL}/incoming"), "x")
+        .place_call(
+            "+15550142",
+            &format!("{BASE_URL}/incoming"),
+            "x",
+            &mut |_, _| Ok(()),
+        )
         .unwrap_err();
     assert!(refused.message.contains("HTTP 401"), "{}", refused.message);
     assert!(placed_calls(&cloud).is_empty());
     // Without a live media plane there is nothing to dial with.
     let none = UnconfiguredCallControl::default()
-        .place_call("+15550142", "a", "b")
+        .place_call("+15550142", "a", "b", &mut |_, _| Ok(()))
         .unwrap_err();
     assert_eq!(none.data.unwrap()["reason"], "no_live_media_actuator");
 }
@@ -3113,6 +3532,10 @@ fn phone_line_and_connector(
     change: impl FnOnce(&mut BridgeConfig),
 ) -> (PhoneLine, MockConnector) {
     let (cloud, addr) = FakeCloud::start();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    let public_url = format!("http://{listen_addr}");
+    cloud.set_voice_url(format!("{public_url}/incoming"));
     let telemetry = Arc::new(MemorySink::default());
     let mut bridge = bridge_config(addr);
     bridge.on_azure(&format!("http://{addr}"));
@@ -3126,8 +3549,8 @@ fn phone_line_and_connector(
     let audio = tempfile::tempdir().unwrap();
     let mut cfg = VoiceConfig::new(
         "night-desk",
-        "127.0.0.1:0",
-        BASE_URL,
+        &listen_addr.to_string(),
+        &public_url,
         TWILIO_TOKEN,
         audio.path().to_path_buf(),
     );
@@ -3135,7 +3558,7 @@ fn phone_line_and_connector(
     cfg.line_wait = line_wait.unwrap_or(cfg.line_wait);
     let (host, connector) = MockHost::new("tok-voice", Limits::default(), acks);
     let ours = Arc::new(connector.share());
-    let sense = VoiceSense::start(cfg, "tok-voice", ours, bridge, telemetry).unwrap();
+    let sense = VoiceSense::start_on(listener, cfg, "tok-voice", ours, bridge, telemetry).unwrap();
     assert!(sense.client().wait_connected(WAIT));
     ((cloud, host, sense, audio), connector)
 }
@@ -3152,12 +3575,13 @@ fn they_pick_up_when_asked(
     asked: Value,
 ) -> (TwilioPeer, Value) {
     let listen = sense.local_addr().unwrap();
+    let public_url = format!("http://{listen}");
     place_call(host, "place", asked);
     let ringing = || sense.handler().dialer().is_ringing("CA-OUT1");
     assert!(wait_until(WAIT, ringing));
     let answered = [("CallSid", "CA-OUT1"), ("Direction", "outbound-api")];
-    let twiml = webhook(listen, "/incoming", &answered);
-    let callee = stream(listen, "CA-OUT1", &twiml);
+    let twiml = webhook_at(listen, &public_url, "/incoming", &answered);
+    let callee = stream_at(listen, &public_url, "CA-OUT1", &twiml);
     let placed = frames(host, &[method::ACTION_RESULT]).remove(method::ACTION_RESULT);
     (callee, placed.unwrap()["result"].clone())
 }
@@ -3287,7 +3711,8 @@ fn a_pause_refuses_new_dials_but_not_incoming_or_already_ringing_calls() {
     assert!(placed_calls(&cloud).is_empty());
 
     let listen = sense.local_addr().unwrap();
-    let mut caller = dial_in(listen, "CA-IN");
+    let public_url = format!("http://{listen}");
+    let mut caller = dial_in_at(listen, &public_url, "CA-IN");
     hears_it_out(&mut caller, "open:CA-IN");
     assert_eq!(
         cloud.speech.lock().unwrap()[0]["input"],
@@ -3312,12 +3737,13 @@ fn a_pause_refuses_new_dials_but_not_incoming_or_already_ringing_calls() {
         .is_ringing("CA-OUT1")));
     sense.handler().pause(true);
     place_call(&host, "same-call", args);
-    let twiml = webhook(
+    let twiml = webhook_at(
         listen,
+        &public_url,
         "/incoming",
         &[("CallSid", "CA-OUT1"), ("Direction", "outbound-api")],
     );
-    let mut callee = stream(listen, "CA-OUT1", &twiml);
+    let mut callee = stream_at(listen, &public_url, "CA-OUT1", &twiml);
     for _ in 0..2 {
         let result = frames(&host, &[method::ACTION_RESULT])
             .remove(method::ACTION_RESULT)
@@ -3334,7 +3760,8 @@ fn a_pause_refuses_new_dials_but_not_incoming_or_already_ringing_calls() {
 fn a_caller_hears_who_answered_at_once() {
     let (cloud, host, sense, _audio) = phone_line();
     cloud.has_read(1);
-    let mut caller = dial_in(sense.local_addr().unwrap(), "CA-IN");
+    let listen = sense.local_addr().unwrap();
+    let mut caller = dial_in_local(listen, "CA-IN");
     let first_sound = hears_us(&mut caller, Duration::from_secs(2));
     println!("first sound {first_sound:?} after the call connected");
     assert!(first_sound.is_some_and(|after| after < Duration::from_secs(1)));
@@ -3817,7 +4244,7 @@ fn a_stopping_sense_ends_a_call_the_model_holds_with_a_word_and_the_agent_hears_
     );
     let said = over["said"].as_array().unwrap();
     assert_eq!(said.last().unwrap(), "They: Eight is fine.");
-    hears_sorry(listen, FOLLOWED);
+    hears_sorry_at(listen, &format!("http://{listen}"), FOLLOWED);
     stopping.join().unwrap();
 }
 
@@ -4302,7 +4729,8 @@ fn a_call_asked_for_by_key_says_what_became_of_it_when_nobody_answers() {
         (&json!("none"), &json!(FOLLOWED))
     );
     let missed = [("CallSid", FOLLOWED), ("CallStatus", "no-answer")];
-    webhook(sense.local_addr().unwrap(), "/call-status", &missed);
+    let listen = sense.local_addr().unwrap();
+    webhook_at(listen, &format!("http://{listen}"), "/call-status", &missed);
     let placed = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
     assert_eq!(placed["result"]["outcome"], "no-answer");
     for by in [json!({"key": "k1"}), json!({"call_id": FOLLOWED})] {
@@ -4333,7 +4761,7 @@ const GREETING: &str = "Hi, this is Night Desk.";
 /// message that says so.
 fn they_ring(cloud: &FakeCloud, host: &MockHost, sense: &VoiceSense) -> TwilioPeer {
     cloud.has_read(1);
-    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    let mut caller = dial_in_local(sense.local_addr().unwrap(), RANG);
     let (inbound, _) = texts(host);
     assert_eq!(inbound["idempotency_key"], "voice:connected:CA-IN");
     hears_it_out(&mut caller, "open:CA-IN");
@@ -4408,7 +4836,7 @@ fn the_agent_hangs_up(
 fn a_caller_is_answered_by_the_model_once_greeted() {
     let (cloud, host, sense, _audio) = a_line_that_talks();
     cloud.has_read(1);
-    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    let mut caller = dial_in_local(sense.local_addr().unwrap(), RANG);
     // The agent hears of the call while the greeting plays.
     let (inbound, said) = texts(&host);
     assert_eq!(inbound["idempotency_key"], "voice:connected:CA-IN");
@@ -4445,7 +4873,7 @@ fn a_caller_is_answered_by_the_model_once_greeted() {
 fn a_caller_who_speaks_before_the_host_lets_them_in_is_answered_once_it_does() {
     let (cloud, host, sense, _audio) = phone_line_to(false, None, |bridge| bridge.talks = true);
     cloud.has_read(1);
-    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    let mut caller = dial_in_local(sense.local_addr().unwrap(), RANG);
     let connected = host.recv_method(method::INBOUND, WAIT);
     let Some(Frame::Request { id, .. }) = connected else {
         panic!("the host never heard that they rang");
@@ -4466,7 +4894,7 @@ fn a_stranger_hears_the_hosts_last_words_and_never_the_model() {
     let (cloud, host, sense, _audio) = a_line_that_talks();
     host.accepts.store(false, Ordering::SeqCst);
     cloud.has_read(1);
-    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    let mut caller = dial_in_local(sense.local_addr().unwrap(), RANG);
     let (inbound, _) = texts(&host);
     assert_eq!(inbound["idempotency_key"], "voice:connected:CA-IN");
     hears_it_out(&mut caller, "open:CA-IN");
@@ -4917,11 +5345,11 @@ fn an_answer_over_the_opening_is_not_lost_when_the_sense_stops() {
     assert!(!callee.closed_within(Duration::from_millis(300)));
     place_call(&host, "late", json!({"to": "+15550177"}));
     let late = frames(&host, &[method::ACTION_RESULT]).remove(method::ACTION_RESULT);
-    assert_eq!(late.unwrap()["error"]["code"], code::RETRYABLE);
+    assert_eq!(late.unwrap()["error"]["code"], code::TERMINAL);
     assert_eq!(placed_calls(&cloud).len(), 1);
     cloud.writes_down("answer", "For two? Yes.");
     assert!(callee.closed());
-    hears_sorry(listen, "CA-OUT1");
+    hears_sorry_at(listen, &format!("http://{listen}"), "CA-OUT1");
     stopping.join().unwrap();
     let (_, said) = texts(&host);
     assert!(said.join(" ").contains("For two? Yes."), "{said:?}");
@@ -4941,16 +5369,16 @@ fn a_caller_the_voice_would_hold_is_told_when_the_host_is_away_and_the_call_is_k
         .client()
         .wait_connected(Duration::ZERO)));
 
-    let mut caller = dial_in(listen, "CA-DOWN");
+    let mut caller = dial_in_local(listen, "CA-DOWN");
     hears_it_out(&mut caller, "open:CA-DOWN");
     assert!(caller.closed_within(Duration::from_secs(10)));
     // This one doesn't wait for that, and the voice stops before the host is back.
-    let mut caller = dial_in(listen, "CA-GONE");
+    let mut caller = dial_in_local(listen, "CA-GONE");
     hears_it_out(&mut caller, "open:CA-GONE");
     caller.send(&json!({"event": "stop", "streamSid": "MZ1"}));
     assert!(caller.closed());
     // And this one is still on the line as it stops.
-    let mut caller = dial_in(listen, "CA-STAYS");
+    let mut caller = dial_in_local(listen, "CA-STAYS");
     hears_it_out(&mut caller, "open:CA-STAYS");
 
     let messages = |call: &str| -> Vec<Value> {
@@ -4962,7 +5390,7 @@ fn a_caller_the_voice_would_hold_is_told_when_the_host_is_away_and_the_call_is_k
     let stopping = std::thread::spawn(move || sense.stop());
     assert!(wait_until(WAIT, || messages("CASTAYS.json").len() == 2));
     assert!(caller.closed());
-    hears_sorry(listen, "CA-STAYS");
+    hears_sorry_at(listen, &format!("http://{listen}"), "CA-STAYS");
     stopping.join().unwrap();
 
     let kept = |call: &str| {
@@ -5036,7 +5464,7 @@ fn a_stranger_turned_away_during_the_greeting_is_heard_of_again() {
     let (cloud, host, sense, _audio) = a_line_that_talks();
     host.accepts.store(false, Ordering::SeqCst);
     cloud.has_read(1);
-    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    let mut caller = dial_in_local(sense.local_addr().unwrap(), RANG);
     let (inbound, _) = texts(&host);
     assert_eq!(inbound["idempotency_key"], "voice:connected:CA-IN");
     std::thread::sleep(Duration::from_millis(300));
@@ -5083,7 +5511,7 @@ fn next_message(host: &MockHost) -> (u64, Value) {
 fn a_host_that_fails_on_a_question_does_not_turn_the_caller_away() {
     let (cloud, host, sense, _audio) = phone_line_to(false, None, |bridge| bridge.talks = true);
     cloud.has_read(1);
-    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    let mut caller = dial_in_local(sense.local_addr().unwrap(), RANG);
     host.answer(
         next_message(&host).0,
         &json!({"accepted": true, "duplicate": false}),
@@ -5112,7 +5540,7 @@ fn a_host_that_fails_on_a_question_does_not_turn_the_caller_away() {
 fn a_caller_the_host_failed_on_is_heard_of_again() {
     let (cloud, host, sense, _audio) = phone_line_to(false, None, |bridge| bridge.talks = true);
     cloud.has_read(1);
-    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    let mut caller = dial_in_local(sense.local_addr().unwrap(), RANG);
     let (id, _) = next_message(&host);
     hears_it_out(&mut caller, "open:CA-IN");
     std::thread::sleep(Duration::from_millis(100));
@@ -5133,7 +5561,7 @@ fn last_words_asked_for_while_the_model_is_away_are_said_once_it_is_back() {
         bridge.talks = true;
         bridge.speech_model = None;
     });
-    let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+    let mut caller = dial_in_local(sense.local_addr().unwrap(), RANG);
     texts(&host);
     hears_it_out(&mut caller, "open:CA-IN");
     assert!(wait_until(WAIT, || answers_by_itself(&cloud)));
@@ -5223,7 +5651,7 @@ fn a_call_until_a_signal() {
     let caller = std::thread::scope(|scope| {
         let rings = scope.spawn(|| {
             cloud.has_read(1);
-            let mut caller = dial_in(sense.local_addr().unwrap(), RANG);
+            let mut caller = dial_in_local(sense.local_addr().unwrap(), RANG);
             hears_it_out(&mut caller, "open:CA-IN");
             caller
         });
