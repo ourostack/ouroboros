@@ -1,0 +1,3 @@
+A chat turn that keeps getting stuck now waits longer before each new try, instead of starting again at once every time, and new messages in the chat are answered while it waits. From the second time on, the agent's owner is told privately that it's stuck and still trying.
+
+A chat turn that waits to be tried again, because it got stuck or the model was out, no longer reads the messages it had already read a second time. In the GitHub Copilot app, pressing Stop ends the turn you stopped, even while it waits, and no other in the chat. A turn the app already shows as finished, as it does once the agent has written in the chat, has no Stop.

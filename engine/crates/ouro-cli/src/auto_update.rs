@@ -1481,6 +1481,7 @@ pub(crate) fn read_state(home: Option<&Path>) -> State {
 /// This Mac, with the install the job's own program is in.
 struct Mac {
     dir: PathBuf,
+    main: String,
     /// The bundle of the agent whose daemon started the job, which may live outside
     /// `~/AgentBundles`.
     starter: Option<PathBuf>,
@@ -1492,7 +1493,26 @@ struct Mac {
 
 impl Mac {
     fn main_binary(&self) -> PathBuf {
-        self.dir.join(self.target.main_binary_name())
+        self.dir.join(&self.main)
+    }
+
+    fn starts_agent(&self, args: &[String], root: &Path) -> bool {
+        if !launchd::runs_this_agent(args, root) {
+            return false;
+        }
+        let Some(program) = args.first() else {
+            return false;
+        };
+        let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let program = resolve(Path::new(program));
+        let main = resolve(&self.main_binary());
+        program == main
+            || (main
+                .file_name()
+                .is_some_and(|name| name == self.target.main_binary_name().as_str())
+                && launchd::native_program(&program)
+                    .is_some_and(|name| name.starts_with("ouro-v2-"))
+                && program.parent() == main.parent())
     }
 
     fn update(&self, pinned: Option<(&str, &str)>) -> Result<updater::UpdateResult, String> {
@@ -1532,7 +1552,6 @@ impl Host for Mac {
                 roots.insert(entry.path());
             }
         }
-        let here = self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone());
         let mut found = Vec::new();
         for root in roots {
             if !root.join("agent.json").is_file() {
@@ -1549,11 +1568,7 @@ impl Host for Mac {
                 .ok()
                 .and_then(|text| launchd::plist_arguments(&text))
                 .unwrap_or_default();
-            let program_dir = args
-                .first()
-                .and_then(|p| Path::new(p).parent())
-                .map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()));
-            if launchd::runs_this_agent(&args, &root) && program_dir.as_ref() == Some(&here) {
+            if self.starts_agent(&args, &root) {
                 found.push(Agent {
                     name,
                     auto_update: bundle.is_some_and(|b| b.agent.auto_update),
@@ -1805,6 +1820,7 @@ fn job(starter: Option<PathBuf>) -> Result<Done, String> {
     }
     let mac = Mac {
         dir: updater::default_install_dir()?,
+        main: updater::current_main_binary()?,
         starter,
         state: state_dir().ok_or("no home folder to keep the update's state in")?,
         target: updater::current_target()?,
@@ -1869,6 +1885,57 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::Cell;
+
+    #[test]
+    fn either_native_discovery_keeps_versioned_copies_and_resolved_links_in_their_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&install).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let root = dir.path().join("Ada.ouro");
+        let target = updater::current_target().unwrap();
+        let args = |program: &Path| {
+            vec![
+                program.to_string_lossy().into_owned(),
+                "up".into(),
+                "--foreground".into(),
+                "--bundle".into(),
+                root.to_string_lossy().into_owned(),
+            ]
+        };
+        for main in ["ouro", "ouro-v2"] {
+            let mac = Mac {
+                dir: install.clone(),
+                main: format!("{main}{}", target.exe_suffix),
+                starter: None,
+                state: dir.path().join("state"),
+                target,
+                ordinary: RefCell::default(),
+            };
+            for name in ["ouro", "ouro-v2", "ouro-v2-2.0.37", "ouro-v2-2.0.37-helper"] {
+                let program = install.join(format!("{name}{}", target.exe_suffix));
+                std::fs::write(&program, b"synthetic native program").unwrap();
+                assert_eq!(
+                    mac.starts_agent(&args(&program), &root),
+                    name == main || (main == "ouro-v2" && name == "ouro-v2-2.0.37"),
+                    "{main}: {name}"
+                );
+                let other_install = elsewhere.join(format!("{name}{}", target.exe_suffix));
+                std::fs::write(&other_install, b"another install").unwrap();
+                assert!(!mac.starts_agent(&args(&other_install), &root));
+                assert!(!mac.starts_agent(&args(&program), &dir.path().join("Bea.ouro")));
+            }
+            #[cfg(unix)]
+            {
+                let links = dir.path().join(format!("{main}-links"));
+                std::fs::create_dir(&links).unwrap();
+                let native_link = links.join("ouro");
+                std::os::unix::fs::symlink(mac.main_binary(), &native_link).unwrap();
+                assert!(mac.starts_agent(&args(&native_link), &root));
+            }
+        }
+    }
 
     const OLD: &str = "v2-alpha.47";
     const NEW: &str = "v2-alpha.48";
@@ -4259,6 +4326,7 @@ mod tests {
         let trial = Trial {
             mac: Mac {
                 dir: dir.join("bin"),
+                main: target.main_binary_name(),
                 starter: Some(root.clone()),
                 state: dir.join("kept"),
                 target,

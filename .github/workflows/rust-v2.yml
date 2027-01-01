@@ -260,7 +260,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.engine == 'true'
     runs-on: ${{ github.event_name == 'merge_group' && matrix.os == 'ubuntu-latest' && 'ubuntu-26.04' || matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 30 }}
+    # A Mac took 41 minutes on 31 December, up from 33 the day before, and 45 stopped builds with no failed test.
+    # 80 min: Claude 12-31, twice the usual time, so it stops only a job that hangs; measured.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 80 || 30 }}
     env:
       RUSTFLAGS: "-C debuginfo=0"
       SLICES: ${{ matrix.os == 'windows-latest' && 6 || matrix.os == 'ubuntu-latest' && 2 || 1 }}
@@ -338,9 +340,25 @@ jobs:
         if: matrix.slice == 1
         run: cargo fmt --all --check
 
+      - name: Run the default-trust shell in a disposable AppContainer
+        if: matrix.os == 'windows-latest' && matrix.part == 'rest'
+        run: cargo test --locked --no-fail-fast -p ouro-sandbox -p ouro-hands -p ouro-cli windows_shell -- --ignored
+
       - name: Clippy
         if: matrix.slice == 1
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Half of the daemon tests' time on Windows went on waiting for the disk to flush SQLite's commits, and in
+      # its slow spells one commit took up to 2 seconds, so tests ran out of time (#5850). A flush only keeps saved
+      # work through a power cut or a system crash, which no daemon test causes. The flag joins those in
+      # engine/.cargo/config.toml, because a variable set here replaces that file's.
+      - name: Don't flush the daemon tests' databases to disk
+        if: matrix.os == 'windows-latest' && startsWith(matrix.part, 'daemon')
+        shell: bash
+        run: |
+          flags=$(sed -n 's/^LIBSQLITE3_FLAGS = "\(.*\)"\r*$/\1/p' .cargo/config.toml)
+          test -n "$flags"
+          echo "LIBSQLITE3_FLAGS=$flags -DSQLITE_NO_SYNC" >> "$GITHUB_ENV"
 
       # Most of the daemon's tests wait for a clock or another process, so a Mac's 3 processors sat idle at the
       # default of 3 at once. 24 at once was no faster than 12 (28 Dec, #3074).
@@ -391,7 +409,7 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: cargo test --workspace --locked
 
-      # Only this disposable-database regression uses SQLite's no-sync file layer.
+      # In the jobs that run this step, only this disposable-database regression uses SQLite's no-sync file layer.
       # A separate target keeps its SQLite object out of ordinary and release builds.
       - name: Concurrent database opening with native locks and no disk syncs
         if: matrix.slice == 1

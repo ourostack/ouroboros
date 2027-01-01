@@ -1,0 +1,1 @@
+On Windows, `ouro-v2 up` again says why an agent couldn't start when the start before it failed too. It could say that the daemon "left no reason", because the new reason can't replace the old one while `up` reads it.

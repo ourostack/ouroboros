@@ -1,4 +1,6 @@
-use ouro_arc::{KIND_HABITS, ScheduledTask, format_iso8601_utc, parse_iso8601_utc_ms};
+use ouro_arc::{
+    HabitReceipt, KIND_HABITS, ScheduledTask, format_iso8601_utc, parse_iso8601_utc_ms,
+};
 use ouro_core::{
     CancelToken, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelStream, StopReason, Trust, Usage,
@@ -2796,4 +2798,239 @@ fn background_turns_let_a_persons_turn_get_ready_first() {
     let_go.send(()).unwrap();
     assert!(host.wait_idle(Duration::from_secs(30)));
     sense.shutdown();
+}
+
+/// A model whose runs take as long as `takes` says.
+struct TakesAWhile {
+    inner: RecordingModel,
+    clock: Arc<ManualClock>,
+    takes: Mutex<std::collections::VecDeque<u64>>,
+}
+
+impl ModelExecutor for TakesAWhile {
+    fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        let took = self.takes.lock().unwrap().pop_front().unwrap_or(1_000);
+        self.clock.advance(took);
+        self.inner.complete(r, c)
+    }
+}
+
+/// One made-up agent whose 5 minute repeat runs for `takes` seconds each time.
+struct Repeats {
+    dir: tempfile::TempDir,
+    daemon: Arc<Daemon>,
+    clock: Arc<ManualClock>,
+    model: Arc<TakesAWhile>,
+    scheduler: BackgroundScheduler,
+}
+
+impl Repeats {
+    fn new(session: &str, schedule: &str, takes: &[u64]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "looks", json!({}));
+        let (kind, id) = session.split_once(':').unwrap();
+        if kind == "habit" {
+            let habit = format!("---\ncadence: {schedule}\n---\nLook.\n");
+            write_file(&root, &format!("habits/{id}.md"), &habit);
+        }
+        let start = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+        let clock = Arc::new(ManualClock::new(start));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        if kind == "scheduled" {
+            let mut task = due_task(id, start, false);
+            task.schedule = schedule.into();
+            let store = daemon.arc_store().unwrap();
+            store.create_scheduled_task(&task).unwrap();
+        }
+        let model = Arc::new(TakesAWhile {
+            inner: RecordingModel::new(),
+            clock: clock.clone(),
+            takes: Mutex::new(takes.iter().map(|s| s * 1_000).collect()),
+        });
+        let scheduler = BackgroundScheduler::new(
+            Arc::clone(&daemon),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+            SchedulerConfig::default(),
+        );
+        Self {
+            dir,
+            daemon,
+            clock,
+            model,
+            scheduler,
+        }
+    }
+
+    /// Looks every minute until `runs` more have run, and gives what each was told.
+    fn run(&self, runs: usize) -> Vec<String> {
+        let before = self.model.inner.count();
+        for _ in 0..100_000 {
+            self.scheduler.tick();
+            if self.model.inner.count() == before + runs {
+                return self.model.inner.prompts()[before..].to_vec();
+            }
+            self.clock.advance(60_000);
+        }
+        panic!("it ran {} times", self.model.inner.count() - before);
+    }
+
+    fn told(&self, runs: usize) -> Vec<bool> {
+        let late = |prompt: &String| prompt.contains("Slower than set: ");
+        self.run(runs).iter().map(late).collect()
+    }
+
+    fn tool(&self, call: &str) -> Value {
+        self.clock.advance(1);
+        let mut req = TurnRequest::new("owner", &format!("/tool {call}"));
+        req.trust = Trust::Family;
+        self.daemon
+            .run_turn_arc(&req, Arc::new(SyntheticModel) as Arc<dyn ModelExecutor>)
+            .unwrap();
+        let root = self.dir.path().join("looks.ouro");
+        let (raw, err) = last_tool_result_for_session(&root, "owner");
+        assert!(!err, "{raw}");
+        serde_json::from_str(&raw).unwrap()
+    }
+}
+
+/// Somebody asked for a 5 minute heartbeat. It looked 10 times in about 2.5 hours, because the
+/// next look waits for the last one, and nothing said so until they asked. These are how long its
+/// looks really took.
+#[test]
+fn a_repeat_its_own_runs_hold_up_is_told_within_its_first_runs() {
+    let took = [299, 2466, 93, 143, 111, 944, 75, 779, 1831, 1473];
+    let looks = Repeats::new("scheduled:look", "5m", &took);
+    let told = looks.run(11);
+    assert!(!told[0].contains("Slower than set"), "{}", told[0]);
+    assert!(!told[1].contains("Slower than set"), "{}", told[1]);
+    assert!(
+        told[2].contains(
+            "\nSlower than set: it's set to 5m, but its last 2 runs took up to 41m, which makes it \
+             about every 23m. One runs at a time."
+        ),
+        "{}",
+        told[2]
+    );
+    let late = "its last 10 runs took up to 41m, which makes it about every 15m";
+    assert!(told[10].contains(late), "{}", told[10]);
+    for call in ["{}", r#"{"id":"look"}"#] {
+        let listed = looks.tool(&format!("list_scheduled_tasks {call}"));
+        let task = &listed["scheduled_tasks"][0];
+        assert_eq!(task["schedule"], "5m");
+        let really = task["really"].as_str().unwrap();
+        assert!(
+            really.starts_with("its last 10 runs took up to "),
+            "{listed}"
+        );
+    }
+    // Once its runs are short again, it hears no more of it.
+    assert_eq!(looks.told(10).last(), Some(&false));
+}
+
+/// A habit's wait starts when its last run ends, so what a run takes comes on top of it.
+#[test]
+fn a_habit_its_own_runs_hold_up_is_told_too() {
+    let looks = Repeats::new("habit:look", "5m", &[1200, 1200]);
+    let told = looks.run(3);
+    assert!(!told[0].contains("Slower than set"), "{}", told[0]);
+    assert!(
+        told[2].contains(
+            "Rhythm: 5m (yours to change with tune_habit)\nSlower than set: it's set to 5m, but \
+             its last 2 runs took up to 20m, which makes it about every 25m."
+        ),
+        "{}",
+        told[2]
+    );
+    // A task with the same name ended during two of them. That isn't when the habit's run ended.
+    let start = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+    let store = looks.daemon.arc_store().unwrap();
+    for minutes in [1, 26] {
+        let (at, kind) = (start + minutes * 60_000, "scheduled_task");
+        let id = format!("rcpt-look-{at}-task");
+        let task = HabitReceipt::new(id, "look", kind, at, "completed", 1, "", true);
+        store.record_habit_receipt(&task).unwrap();
+    }
+    let habits = looks.tool("list_scheduled_tasks {}")["habits"].take();
+    let look = habits
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "look");
+    let really = look.unwrap()["really"].as_str().unwrap();
+    assert!(
+        really.starts_with("its last 3 runs took up to 20m"),
+        "{really}"
+    );
+}
+
+/// A cron hears it by the times its runs ran past, a daytime one after its night too.
+#[test]
+fn a_cron_its_own_runs_hold_up_is_told() {
+    let day = Repeats::new("scheduled:look", "*/30 8-9 * * *", &[3000; 4]);
+    let told = day.run(4);
+    assert!(!told[0].contains("Slower than set"), "{}", told[0]);
+    let late = "2 of its last 2 runs took longer than the wait for its next time, up to 50m";
+    assert!(told[2].contains(late), "{}", told[2]);
+    // The fourth is the next morning's first.
+    assert!(
+        told[3].contains("Triggered at (UTC): 2026-12-11T08:"),
+        "{}",
+        told[3]
+    );
+    assert!(told[3].contains("Slower than set"), "{}", told[3]);
+
+    let fits = Repeats::new("scheduled:look", "0 8-10 * * *", &[1800; 8]);
+    assert_eq!(fits.told(8), [false; 8]);
+}
+
+/// What isn't its runs' doing isn't said to be: a habit that waits behind another, and a night.
+#[test]
+fn a_repeat_that_is_late_for_another_reason_hears_nothing() {
+    let looks = Repeats::new("habit:look", "5m", &[10; 40]);
+    let other = "---\ncadence: 5m\n---\nTake a while.\n";
+    let root = looks.dir.path().join("looks.ouro");
+    write_file(&root, "habits/another.md", other);
+    *looks.model.takes.lock().unwrap() = [240_000, 10_000].repeat(8).into();
+    let told = looks.run(8);
+    let look = |p: &&String| p.contains("(id: look)");
+    assert_eq!(told.iter().filter(look).count(), 4, "{told:?}");
+    looks.clock.advance(9 * 3_600_000);
+    let told = [told, looks.run(4)].concat();
+    let late = |p: &&String| look(p) && p.contains("Slower than set");
+    assert_eq!(told.iter().find(late), None);
+}
+
+/// An agent asked for a rhythm hears, as it sets it, what the number can't promise.
+#[test]
+fn setting_a_repeat_says_it_is_the_soonest() {
+    let looks = Repeats::new("habit:look", "5m", &[]);
+    let set = |when: &str| {
+        let call = format!(r#"schedule_task {{"title":"Look","prompt":"Look",{when}}}"#);
+        looks.tool(&call)["rhythm"].take()
+    };
+    for when in [r#""every_minutes":5"#, r#""cron":"*/5 * * * *""#] {
+        let said = set(when);
+        let said = said.as_str().unwrap();
+        assert!(
+            said.contains("a run that takes longer holds up the next"),
+            "{said}"
+        );
+        assert!(
+            said.contains("tell them now how often it will really run"),
+            "{said}"
+        );
+    }
+    assert_eq!(set(r#""in_minutes":5"#), Value::Null);
+    let tuned = |change: &str| {
+        let call = format!(r#"tune_habit {{"id":"look",{change}}}"#);
+        looks.tool(&call)["cadence"].take().to_string()
+    };
+    assert!(tuned(r#""cadence":"10m""#).contains("starts when a run ends"));
+    assert!(tuned(r#""cadence":"0 4 * * *""#).contains("during a run is skipped"));
+    assert_eq!(tuned(r#""cadence":"5m","status":"paused""#), "null");
+    // With this one too, the cadence isn't the soonest it runs.
+    assert_eq!(
+        tuned(r#""cadence":"6h","status":"active","after_activity":"10m""#),
+        "null"
+    );
 }

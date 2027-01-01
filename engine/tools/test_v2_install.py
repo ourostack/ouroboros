@@ -215,10 +215,9 @@ class LocalInstall(unittest.TestCase):
                 binary.replace(sense)
             for action in ("status", "doctor"):
                 args = (self.installed, action, "--bundle", "../lab.ouro")
-                result = self.run_in_repo(*args, "--json", check=False)
-                build = json.loads(result.stdout)["data"]["build"]
+                result, build = self.ask_for_build(*args)
                 self.assertEqual(build["ok"], not stale, build)
-                text = self.run_in_repo(*args, check=False).stdout
+                text = self.ask_for_build_text(*args).stdout
                 self.assertEqual("older than the daemon" in text, stale, text)
                 if stale:
                     self.assertEqual(result.returncode, 3 if action == "doctor" else 0)
@@ -310,7 +309,7 @@ esac
         self.build()
         for action, code in (("doctor", 3), ("status", 0)):
             args = (self.built, action, "--bundle", "../lab.ouro")
-            result = self.run_in_repo(*args, check=False)
+            result = self.ask_for_build_text(*args)
             self.assertEqual(result.returncode, code, result.stdout + result.stderr)
             self.assertIn(branch[:9], result.stdout)
             self.assertIn(fix[:9], result.stdout)
@@ -318,8 +317,8 @@ esac
                 print(result.stdout.strip())
             else:
                 print(next(line for line in result.stdout.splitlines() if line.startswith("  build:")))
-            obj = json.loads(self.run_in_repo(*args, "--json", check=False).stdout)["data"]
-            build = obj["build"]
+            result, build = self.ask_for_build(*args)
+            obj = json.loads(result.stdout)["data"]
             running = {b["binary"]: b["commit"] for b in build["running"]}
             self.assertEqual(running["daemon"], branch)
             self.assertEqual(running["ouro-v2"], other)
@@ -332,6 +331,27 @@ esac
             else:
                 self.assertTrue(obj["daemon_running"])
                 self.assertEqual(obj["engine"]["commit"], branch)
+
+    def ask_for_build(self, *args):
+        # `status` leaves `build` out while the daemon is starting or slow to answer.
+        deadline = time.monotonic() + 60
+        while True:
+            result = self.run_in_repo(*args, "--json", check=False)
+            build = (json.loads(result.stdout).get("data") or {}).get("build")
+            if build is not None:
+                return result, build
+            self.assertLess(time.monotonic(), deadline, result.stdout + result.stderr)
+            time.sleep(0.2)
+
+    def ask_for_build_text(self, *args):
+        # `doctor` reports the build even when the daemon doesn't answer; `status` doesn't.
+        deadline = time.monotonic() + 60
+        while True:
+            result = self.run_in_repo(*args, check=False)
+            if "status" not in args or "\n  build: " in result.stdout:
+                return result
+            self.assertLess(time.monotonic(), deadline, result.stdout + result.stderr)
+            time.sleep(0.2)
 
     def start_daemon(self, name="lab"):
         bundle = self.root / f"{name}.ouro"

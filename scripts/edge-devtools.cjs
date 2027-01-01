@@ -16,12 +16,16 @@ function launchHeadless(options) {
   return launchEdge({ ...options, app: fs.existsSync(EDGE) ? EDGE : CHROME, args: ["--headless=new", "--disable-extensions"], startsWithin: HEADLESS_STARTS_WITHIN_S })
 }
 
+// macOS runs a page nobody can see at its lowest priority unless these are given. On a full Mac (31 December 2026, load 380)
+// GitHub's sign-in page then hadn't loaded after 14 minutes; with them it was signed in after 6 seconds.
+const KEEP_PACE = ["--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "--disable-background-timer-throttling"]
+
 /** Starts Edge on `profile`. close() runs beforeClose(send) first (to forget a site's sign-in), then quits Edge. */
 async function launchEdge({ profile, beforeClose = async () => {}, app = EDGE, args = [], startsWithin = 30 }) {
   const called = app === CHROME ? "Google Chrome" : "Microsoft Edge"
   const portFile = `${profile}/DevToolsActivePort`
   fs.rmSync(portFile, { force: true }) // Edge leaves it behind when it quits, and the last run's port is dead (#2912).
-  const edge = spawn(app, ["--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--window-position=-2400,0", ...args, "about:blank"], { stdio: "ignore" })
+  const edge = spawn(app, ["--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", ...KEEP_PACE, "--window-position=-2400,0", ...args, "about:blank"], { stdio: "ignore" })
   const exited = new Promise((resolve) => edge.once("close", resolve))
   let launchError = null
   edge.once("error", (error) => { launchError = error })

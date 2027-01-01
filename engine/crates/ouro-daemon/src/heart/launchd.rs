@@ -50,18 +50,87 @@ pub fn plist_arguments(json_text: &str) -> Option<Vec<String>> {
         .collect()
 }
 
-/// Whether `args` run `ouro-v2` for the bundle at `bundle`.
+/// A native v2 executable name, including the versioned copies kept by older installs.
+pub fn native_program(program: &Path) -> Option<&str> {
+    let name = program
+        .file_name()?
+        .to_str()?
+        .strip_suffix(".exe")
+        .unwrap_or(program.file_name()?.to_str()?);
+    (name == "ouro"
+        || name == "ouro-v2"
+        || name.strip_prefix("ouro-v2-").is_some_and(|version| {
+            version
+                .parse::<semver::Version>()
+                .is_ok_and(|version| version.pre.is_empty() && version.build.is_empty())
+        }))
+    .then_some(name)
+}
+
+/// The bundle named by the arguments, or an invalid/ambiguous selector.
+fn selector_argument<'a>(args: &'a [String], flag: &str) -> Result<Option<&'a str>, ()> {
+    let mut found = None;
+    for (i, arg) in args.iter().enumerate() {
+        let value = if arg == flag {
+            Some(args.get(i + 1).ok_or(())?.as_str())
+        } else {
+            arg.strip_prefix(flag)
+                .and_then(|rest| rest.strip_prefix('='))
+        };
+        if let Some(value) = value {
+            if value.is_empty() || value.starts_with('-') || found.is_some() {
+                return Err(());
+            }
+            found = Some(value);
+        }
+    }
+    Ok(found)
+}
+
+fn bundle_argument(args: &[String]) -> Result<Option<&str>, ()> {
+    selector_argument(args, "--bundle")
+}
+
+fn names_this_agent(args: &[String], bundle: &Path) -> bool {
+    match selector_argument(args, "--agent") {
+        Ok(None) => true,
+        Ok(Some(agent)) => {
+            let agent = agent.trim().strip_suffix(".ouro").unwrap_or(agent.trim());
+            bundle.file_stem().is_some_and(|name| name == agent)
+                || std::fs::read_to_string(bundle.join("agent.json"))
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .is_some_and(|config| config["name"] == agent)
+        }
+        Err(()) => false,
+    }
+}
+
+/// Whether the arguments start a native v2 daemon, not v1's `ouro up` or a check.
+fn daemon_arguments(program: &Path, args: &[String]) -> bool {
+    native_program(program).is_some_and(|name| {
+        args.first().is_some_and(|a| a == "up")
+            && !args
+                .iter()
+                .any(|a| a == "--check" || a.starts_with("--check="))
+            && (name != "ouro" || args.iter().any(|a| a == "--foreground"))
+    })
+}
+
+/// Whether `args` run the native daemon for the bundle at `bundle`.
 pub fn runs_this_agent(args: &[String], bundle: &Path) -> bool {
-    let program = args.first().map(|p| Path::new(p).file_name());
-    let is_v2 = program
-        .flatten()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("ouro-v2"));
-    let bundle_arg = args
-        .iter()
-        .position(|a| a == "--bundle")
-        .and_then(|i| args.get(i + 1));
-    is_v2 && bundle_arg.is_none_or(|b| same_folder(Path::new(b.trim_end_matches('/')), bundle))
+    let Some(program) = args.first() else {
+        return false;
+    };
+    if !daemon_arguments(Path::new(program), &args[1..]) || !names_this_agent(args, bundle) {
+        return false;
+    }
+    match bundle_argument(&args[1..]) {
+        Ok(Some(path)) => same_folder(Path::new(path), bundle),
+        // Older v2 plists relied on their own label and working directory. `ouro up` does not.
+        Ok(None) => native_program(Path::new(program)) != Some("ouro"),
+        Err(()) => false,
+    }
 }
 
 /// Whether both paths name one folder, through symlinks too.
@@ -72,7 +141,8 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 
 /// On disk v1's label is shared, so only an explicit bundle identifies its owner.
 pub fn plist_runs_agent(label: &str, args: &[String], bundle: &Path) -> bool {
-    (label != V1_LABEL || args.iter().any(|a| a == "--bundle")) && runs_this_agent(args, bundle)
+    (label != V1_LABEL || matches!(bundle_argument(args), Ok(Some(_))))
+        && runs_this_agent(args, bundle)
 }
 
 /// Runs a program and answers its output, or why it failed.
@@ -244,17 +314,13 @@ pub fn defined_senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<
 }
 
 /// The daemons running on `bundle`, whoever started them, by pid with their command lines: the
-/// `ouro-v2 up` processes that name it. One that names its bundle no full way counts when it is
+/// native v2 `up` processes that name it. One that names its bundle no full way counts when it is
 /// `described`, the pid in the bundle's `daemon.json`.
 pub fn daemons(run: Runner<'_>, bundle: &Path, described: Option<u32>) -> Vec<(String, String)> {
     let listed = run("ps", &["-axww", "-o", "pid=,comm="]).unwrap_or_default();
-    // A shell whose own command line mentions `ouro-v2 up` is another program.
-    let named_v2 = |program: &str| {
-        let name = Path::new(program).file_name().and_then(|n| n.to_str());
-        name.is_some_and(|n| n.starts_with("ouro-v2"))
-    };
+    // The process's executable, not a name mentioned in a shell's command line.
     let programs: Vec<(&str, &str)> = pid_lines(&listed)
-        .filter(|(_, program)| named_v2(program))
+        .filter(|(_, program)| native_program(Path::new(program)).is_some())
         .collect();
     if programs.is_empty() {
         return Vec::new();
@@ -277,12 +343,23 @@ pub fn daemons(run: Runner<'_>, bundle: &Path, described: Option<u32>) -> Vec<(S
         if !(args.is_empty() || args.starts_with(' ')) || args.contains(" --check") {
             return None;
         }
-        // `ps` joins the arguments with spaces, which a path may hold, so the path ends at the
-        // next flag.
-        let named = args.split_once(" --bundle ").map(|(_, rest)| {
-            let path = rest.split_once(" --").map_or(rest, |(path, _)| path);
-            Path::new(path.trim())
-        });
+        // ps flattens argv: keep selector values whole, including spaces, up to the next flag.
+        let mut words = vec!["up".to_string()];
+        for flag in args.split(" --").skip(1) {
+            match flag.split_once([' ', '=']) {
+                Some((name, value)) => {
+                    words.push(format!("--{name}"));
+                    words.push(value.to_string());
+                }
+                None => words.push(format!("--{flag}")),
+            }
+        }
+        if !daemon_arguments(Path::new(program), &words) || !names_this_agent(&words, bundle) {
+            return None;
+        }
+        let named = bundle_argument(&words)
+            .ok()?
+            .map(|path| Path::new(path.trim()));
         let ours = match named {
             Some(path) if path.is_absolute() => same_folder(path, bundle),
             _ => described.is_some_and(|known| known.to_string() == pid),
@@ -640,6 +717,89 @@ pub fn submit_update(
     start_job(run, UPDATE_JOB, &update_log(bundle), &command)
 }
 
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn either_native_name_identifies_only_the_intended_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Ada.ouro");
+        let root = bundle.to_string_lossy();
+        for program in [
+            "ouro",
+            "ouro-v2",
+            "ouro-v2-2.0.37",
+            "ouro.exe",
+            "ouro-v2.exe",
+        ] {
+            let args = [program, "up", "--foreground", "--bundle", &root].map(String::from);
+            assert!(runs_this_agent(&args, &bundle), "{program}");
+            assert!(!runs_this_agent(&args, &dir.path().join("Bea.ouro")));
+            for name in ["Ada", "Ada.ouro"] {
+                let named: Vec<String> = args
+                    .iter()
+                    .cloned()
+                    .chain(["--agent", name].map(String::from))
+                    .collect();
+                assert!(
+                    plist_runs_agent("bot.ouro.v2.Ada", &named, &bundle),
+                    "{named:?}"
+                );
+                let no_bundle = [program, "up", "--foreground", "--agent", name].map(String::from);
+                if program.starts_with("ouro-v2") {
+                    assert!(
+                        plist_runs_agent("bot.ouro.v2.Ada", &no_bundle, &bundle),
+                        "{no_bundle:?}"
+                    );
+                }
+            }
+        }
+        for words in [
+            vec!["ouro", "up", "--bundle", &root],
+            vec!["node", "ouro", "up", "--foreground", "--bundle", &root],
+            vec!["ouro-other", "up", "--foreground", "--bundle", &root],
+            vec!["ouro-v20", "up", "--foreground", "--bundle", &root],
+            vec!["ouro-v2-helper", "up", "--foreground", "--bundle", &root],
+            vec![
+                "ouro-v2-2.0.37-helper",
+                "up",
+                "--foreground",
+                "--bundle",
+                &root,
+            ],
+            vec!["ouro-v2-2.0.37.1", "up", "--foreground", "--bundle", &root],
+            vec!["ouro", "status", "--foreground", "--bundle", &root],
+            vec!["ouro", "up", "--foreground", "--bundle"],
+            vec!["ouro", "up", "--foreground", "--bundle", "--check"],
+            vec!["ouro", "up", "--foreground", "--bundle", &root, "--check"],
+            vec![
+                "ouro",
+                "up",
+                "--foreground",
+                "--bundle",
+                &root,
+                "--bundle",
+                &root,
+            ],
+            vec![
+                "ouro",
+                "up",
+                "--foreground",
+                "--bundle",
+                &root,
+                "--agent",
+                "Bea",
+            ],
+            vec!["ouro-v2", "up", "--agent", "Bea"],
+            vec!["ouro-v2", "up", "--agent"],
+        ] {
+            let args: Vec<String> = words.into_iter().map(String::from).collect();
+            assert!(!runs_this_agent(&args, &bundle), "{args:?}");
+        }
+    }
+}
+
 // Unix only: the paths and programs here are a Mac's.
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
@@ -738,6 +898,105 @@ mod tests {
             Path::new("/b/other.ouro"),
         );
         assert!(other.unwrap_err().contains("no LaunchAgent"));
+    }
+
+    #[test]
+    fn restart_and_update_keep_either_native_program_and_its_bundle() {
+        for program in ["/x/ouro", "/x/ouro-v2"] {
+            let calls = RefCell::default();
+            let up = [program, "up", "--foreground", "--bundle", BUNDLE];
+            let plists = [("bot.ouro.v2.slugger", up.to_vec())];
+            let run = mac(&plists, &["launchctl list"], &calls);
+            submit(&run).unwrap();
+            assert_eq!(
+                started_job(&calls)["ProgramArguments"],
+                json!([program, "restart", "--bundle", BUNDLE, "--replacing", "100"])
+            );
+            calls.borrow_mut().clear();
+            assert_eq!(
+                submit_update(&run, Path::new("/agents"), "slugger", Path::new(BUNDLE)),
+                Ok(true)
+            );
+            assert_eq!(
+                started_job(&calls)["ProgramArguments"],
+                json!([program, "update", "--at-lull", "--bundle", BUNDLE])
+            );
+        }
+    }
+
+    #[test]
+    fn either_native_process_is_found_without_matching_mentions_or_other_agents() {
+        for program in ["ouro", "ouro-v2", "ouro-v2-2.0.37"] {
+            let path = format!("/x y/{program}");
+            let ours = format!("{path} up --foreground --bundle {BUNDLE}");
+            let relative = format!("{path} up --foreground --bundle ../slugger.ouro");
+            let other = format!("{path} up --foreground --bundle /b/other.ouro");
+            let check = format!("{path} up --foreground --bundle {BUNDLE} --check");
+            let mentioned = format!("/bin/sh -c {ours}");
+            let v1 = format!("node ouro up --bundle {BUNDLE}");
+            let not_daemon = format!("{path} run-turn --message up --bundle {BUNDLE}");
+            let missing = format!("{path} up --foreground --bundle");
+            let duplicate = format!("{ours} --bundle {BUNDLE}");
+            let prefixed = format!("{path}-helper up --foreground --bundle {BUNDLE}");
+            let commands = [
+                &ours,
+                &relative,
+                &other,
+                &check,
+                &mentioned,
+                &v1,
+                &not_daemon,
+                &missing,
+                &duplicate,
+                &prefixed,
+            ];
+            let run = |_: &str, args: &[&str]| match args[0] {
+                "-axww" => Ok(format!(
+                    "1 {path}\n2 {path}\n3 {path}\n4 {path}\n5 /bin/sh\n6 node\n7 {path}\n8 {path}\n9 {path}\n10 {path}-helper\n"
+                )),
+                _ => Ok(commands
+                    .iter()
+                    .enumerate()
+                    .map(|(i, command)| format!("{} {command}\n", i + 1))
+                    .collect()),
+            };
+            assert_eq!(
+                daemons(&run, Path::new(BUNDLE), None),
+                vec![("1".into(), ours.clone())]
+            );
+            assert_eq!(daemons(&run, Path::new(BUNDLE), Some(2)).len(), 2);
+            for pid in 3..=10 {
+                assert_eq!(
+                    daemons(&run, Path::new(BUNDLE), Some(pid)),
+                    vec![("1".into(), ours.clone())],
+                    "{pid}: {}",
+                    commands[pid as usize - 1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn either_native_process_keeps_agent_and_bundle_names_with_spaces() {
+        let bundle = Path::new("/b/Ada Lovelace.ouro");
+        for program in ["ouro", "ouro-v2"] {
+            for (root, described) in [
+                ("/b/Ada Lovelace.ouro", None),
+                ("../Ada Lovelace.ouro", Some(7)),
+            ] {
+                let command = format!(
+                    "/x/{program} up --foreground --bundle {root} --agent Ada Lovelace.ouro"
+                );
+                let run = |_: &str, args: &[&str]| match args[0] {
+                    "-axww" => Ok(format!("7 /x/{program}\n")),
+                    _ => Ok(format!("7 {command}\n")),
+                };
+                assert_eq!(
+                    daemons(&run, bundle, described),
+                    vec![("7".into(), command)]
+                );
+            }
+        }
     }
 
     #[test]
