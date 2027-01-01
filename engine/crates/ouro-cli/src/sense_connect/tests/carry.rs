@@ -471,7 +471,10 @@ fn a_machine_gone_quiet_keeps_its_channel_until_it_is_known_to_have_stopped() {
     new.needs_a_restart(2);
     let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
     assert_eq!(states, ["telegram here"], "{said}");
-    assert!(said.contains("remove `ada` from Old Mac"), "{said}");
+    assert!(
+        said.contains("for good on Old Mac: run `ouro-v2 down --agent ada`"),
+        "{said}"
+    );
 
     // One that was stopped has closed its senses, and starts them again at its next login.
     let mut new = Mac::new().alone();
@@ -480,7 +483,26 @@ fn a_machine_gone_quiet_keeps_its_channel_until_it_is_known_to_have_stopped() {
     new.needs_a_restart(2);
     let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
     assert_eq!(states, ["telegram here"], "{said}");
-    assert!(said.contains("remove `ada` from Old Mac"), "{said}");
+    assert!(
+        said.contains("for good on Old Mac: run `ouro-v2 down --agent ada`"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_machine_whose_sense_was_restarting_at_its_last_note_keeps_its_channel() {
+    let old = Mac::new();
+    old.connect(TOKEN);
+    let kept = [old.record(&TELEGRAM_BOT)];
+    for (seen, says) in [(20, "where it worked"), (2_000, "may only be asleep")] {
+        let mut new = Mac::new().alone();
+        new.copies = json!([{"name": "Old Mac", "here": false, "stopped": false,
+            "seen_s_ago": seen, "senses": [], "senses_worked": ["telegram"]}, new.copies[0]]);
+        let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
+        assert_eq!(states, ["telegram elsewhere"], "{said}");
+        assert!(said.contains(says), "{said}");
+        new.untouched();
+    }
 }
 
 #[test]

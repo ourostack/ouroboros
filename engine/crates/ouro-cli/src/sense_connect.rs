@@ -319,6 +319,8 @@ struct Holder {
     machine: String,
     /// How long ago it was last heard from.
     seen_s: u64,
+    /// Its last note says that it worked there, not that it was connected just then.
+    worked: bool,
 }
 
 impl Holder {
@@ -342,6 +344,24 @@ fn holder(copies: &[Value], id: &str) -> Option<Holder> {
     Some(Holder {
         machine: found["name"].as_str()?.into(),
         seen_s: seen(found),
+        worked: false,
+    })
+}
+
+/// Which of the other `copies` may still have the channel `id`, though its last note doesn't name
+/// it as connected: a note can go out while a sense restarts, and the sense is back right after.
+fn may_hold(copies: &[Value], id: &str) -> Option<Holder> {
+    let named: Vec<Value> = copies
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            c["senses"] = c["senses_worked"].take();
+            c
+        })
+        .collect();
+    holder(&named, id).map(|holder| Holder {
+        worked: true,
+        ..holder
     })
 }
 
@@ -1060,7 +1080,9 @@ impl Connect<'_> {
                     format!("leave it off here, or run this on {machine} to change it"),
                 ))
             }
-            Some(Holder { machine, seen_s: s }) => Err((
+            Some(Holder {
+                machine, seen_s: s, ..
+            }) => Err((
                 format!(
                     "{machine} had `{}` on {} and may still; it was last heard from {} ago. Nothing was changed",
                     self.agent,
@@ -1143,9 +1165,13 @@ impl Connect<'_> {
                     && c["seen_s_ago"].as_u64() < Some(copies::SILENT / 1000)
             })
         };
+        let has = |all: &[Value]| {
+            let id = self.channel.id;
+            holder(all, id).or_else(|| self.bringing.and_then(|_| may_hold(all, id)))
+        };
         let known = || {
             let all = recent(&(self.copies)());
-            ((self.hears)() && !may_return(&all)) || holder(&all, self.channel.id).is_some()
+            ((self.hears)() && !may_return(&all)) || has(&all).is_some()
         };
         if !known() {
             crate::printing::say_err!(
@@ -1167,7 +1193,7 @@ impl Connect<'_> {
             );
         }
         let last = recent(&last);
-        if let Some(holder) = holder(&last, self.channel.id) {
+        if let Some(holder) = has(&last) {
             return Ok(Some(holder));
         }
         if !hears || may_return(&last) {

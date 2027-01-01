@@ -6612,6 +6612,15 @@ mod machine_loss {
         a.copies.beat();
         assert_eq!(status(&a, "after"), "cancelled");
         assert_eq!(status(&b, "replacement"), "watching");
+        // Heard from since, it is lost anew even with no work left there.
+        w.clock.advance(MINUTE);
+        a.copies.beat();
+        b.copies.beat();
+        w.clock.advance(SECOND);
+        let now = w.clock.now_ms();
+        let anew = declare(&b, "mini", Trust::Family).unwrap();
+        assert_eq!(anew["ended_watches"], json!({}));
+        assert_eq!(anew["work_before_ms"], now);
     }
 
     #[test]

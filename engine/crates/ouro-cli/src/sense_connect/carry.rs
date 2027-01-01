@@ -403,8 +403,11 @@ pub(super) fn told(agent: &str, again: String, brought: Result<Vec<Brought>, Sto
     let had: Vec<&str> = had.collect::<BTreeSet<_>>().into_iter().collect();
     let warning = (!had.is_empty()).then(|| {
         let had = had.join(" and ");
+        let job = launchd::label_for(agent);
+        let word = shell_word(agent);
+        let [daemon, minder] = ["plist", "minder.plist"].map(|end| shell_word(&format!("{job}.{end}")));
         format!(
-            "{had} had channels that are set up here now. `ouro-v2 down` stops `{agent}` there only until the next login, and then both would answer, so remove `{agent}` from {had}."
+            "{had} had channels that are set up here now. `ouro-v2 down` stops `{agent}` there only until the next login, and then both would answer. So stop it for good on {had}: run `ouro-v2 down --agent {word}`, then `rm -f ~/Library/LaunchAgents/{daemon} ~/Library/LaunchAgents/{minder}`."
         )
     });
     if let Some(warning) = &warning {
@@ -567,7 +570,11 @@ impl Connect<'_> {
             Err(stop) => return Brought::stopped(channel, stop),
             Ok(Some(holder)) => {
                 let silent = holder.silent();
-                let Holder { machine, seen_s } = holder;
+                let Holder {
+                    machine,
+                    seen_s,
+                    worked,
+                } = holder;
                 let ago = minutes(seen_s);
                 let (agent, again) = (self.agent, self.bring_again());
                 let word = agent_word(self.bundle);
@@ -582,6 +589,16 @@ impl Connect<'_> {
                     } else {
                         String::new()
                     };
+                    if worked {
+                        let command = self.command();
+                        return Brought::new(
+                            channel,
+                            "elsewhere",
+                            format!(
+                                "it stays on {machine}, where it worked and `{agent}` still runs{heard}. Once `{agent}` no longer runs there, run `{again}` again. If {machine} no longer has this channel, run `{command}` here."
+                            ),
+                        );
+                    }
                     format!(
                         "it stays on {machine}, which has it now{heard}. Once `{agent}` no longer runs there, run `{again}` again."
                     )

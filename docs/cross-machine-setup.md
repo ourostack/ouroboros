@@ -69,7 +69,7 @@ The agent name is inferred from the URL. Override with `--agent <name>` if neede
 
 **An agent on ouro-v2** gets the commands that work for it: `ouro vault unlock` if it has a vault, `ouro auth verify`, `ouro up --agent <name>` and `ouro chat <name>`. Starting it leaves v1's daemon alone.
 
-**Its channels come along on a Mac.** The old Mac keeps Telegram, iMessage, mail, Teams and Voice in the agent's vault while they work, and `ouro clone` sets them up on the new one and says for each whether it works or what it still needs. Stop the agent on the old Mac first with `ouro stop --agent <name>`, and remove it there afterwards, because it starts again at the next login. A channel stays on a Mac that only went quiet; if that Mac is gone for good, add `--stopped-there`. [More on each channel](../engine/README.md#one-agent-on-several-machines-ouro-v2).
+**Its channels come along on a Mac.** The old Mac keeps Telegram, iMessage, mail, Teams and Voice in the agent's vault while they work, and `ouro clone` sets them up on the new one and says for each whether it works or what it still needs. Stop the agent on the old Mac first with `ouro stop --agent <name>`, and once it has moved, run `rm -f ~/Library/LaunchAgents/"bot.ouro.v2.<name>.plist" ~/Library/LaunchAgents/"bot.ouro.v2.<name>.minder.plist"` there, because it would start again at the next login and both would answer. A channel stays on a Mac that only went quiet; if that Mac is gone for good, add `--stopped-there`. [More on each channel](../engine/README.md#one-agent-on-several-machines-ouro-v2).
 
 A clone that fails exits 1 and says why.
 
