@@ -481,6 +481,9 @@ impl TurnRunner for FnRunner {
         wrote.then_some(words).into_iter().chain(answers).collect()
     }
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        if !req.cancel.may_ask() {
+            return TurnReply::Silent;
+        }
         let reply = (self.run)(req, on_delta);
         if let (TurnReply::Sent, Some(key)) = (&reply, &req.inbound_key) {
             self.sent_by.lock().unwrap().push(key.clone());

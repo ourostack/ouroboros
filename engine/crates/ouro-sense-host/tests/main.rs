@@ -12,6 +12,7 @@ mod outage_replay;
 mod outbound_media;
 mod owed_inbound;
 mod put_in_chat;
+mod ready_early;
 mod relay;
 mod reply_context;
 mod side;

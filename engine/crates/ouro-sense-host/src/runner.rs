@@ -431,7 +431,8 @@ pub trait TurnRunner: Send + Sync {
     }
 
     /// `on_delta` receives text as it is produced; a runner that cannot stream just returns
-    /// the final text.
+    /// the final text. Once it is ready to ask its model it calls [`CancelToken::may_ask`], and
+    /// returns [`TurnReply::Silent`] when it may not: the person may still be writing.
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply;
     /// The journal key ties decisions and optional side effects to this inbound across retries.
     fn run_inbound(
@@ -682,6 +683,9 @@ impl CoreTurnRunner {
 
 impl TurnRunner for CoreTurnRunner {
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        if !req.cancel.may_ask() {
+            return TurnReply::Silent;
+        }
         let text = req.text.clone();
         self.drive(
             &req.session_id,
