@@ -2005,6 +2005,7 @@ fn cycle(
     stopped: &AtomicBool,
     unfinished: &RefCell<Unfinished>,
     now: Option<&SyncNow>,
+    push_failed: &Cell<bool>,
     mut again: u8,
 ) -> Result<Value, String> {
     let (remote, branch) = (to.remote.as_str(), to.branch.as_str());
@@ -2100,8 +2101,9 @@ fn cycle(
                 .long(&["ls-remote", remote, &head])
                 .is_ok_and(|now| !now.starts_with(&fetched));
             if moved && again > 0 {
-                return cycle(root, to, stopped, unfinished, now, again - 1);
+                return cycle(root, to, stopped, unfinished, now, push_failed, again - 1);
             }
+            push_failed.set(!cut_off(&why));
             return Err(why);
         }
         pushed = json!({"commit": commit, "commits": commits, "bytes": bytes, "at_ms": SystemClock.now_ms()});
@@ -2146,7 +2148,16 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
             crate::printing::say_err!("bundle sync: could not record that it is running: {e}");
         })
         .ok();
-    let done = cycle(root, to, stopped, &unfinished, going.as_ref(), 3);
+    let push_failed = Cell::new(false);
+    let done = cycle(
+        root,
+        to,
+        stopped,
+        &unfinished,
+        going.as_ref(),
+        &push_failed,
+        3,
+    );
     if stopped.load(Ordering::SeqCst) {
         // Cut short, not failed: the next daemon says how it stands.
         return false;
@@ -2159,7 +2170,7 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
             if before["problem"] != json!(why) {
                 crate::printing::say_err!("bundle sync: {why}");
             }
-            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "cut_off": cut_off(&why), "problem": why, "trying_again": trying_again})
+            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why, "trying_again": trying_again})
         }
     };
     if now["pushed"].is_null() {
@@ -2168,6 +2179,8 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     // Also after a failure: a deletion waits from when it was first seen.
     now["unfinished"] = json!(unfinished.into_inner());
     now["at_ms"] = json!(SystemClock.now_ms());
+    // For the updater: whether this try pushed and failed, other than by being cut off.
+    now["push_failed"] = json!(push_failed.get());
     let pending = record_path(root).with_extension("json.new");
     if let Err(e) = fs::write(&pending, format!("{now:#}\n"))
         .and_then(|()| fs::rename(&pending, record_path(root)))
@@ -3123,6 +3136,7 @@ exec cat
                 &AtomicBool::new(false),
                 &RefCell::default(),
                 None,
+                &Cell::default(),
                 0
             )
             .is_err()
@@ -4257,11 +4271,26 @@ esac"#
             "git: ssh: connect to host example.test port 22: Operation timed out"
         ));
 
+        assert!(!cut_off("git: remote: refused"));
+    }
+
+    #[test]
+    fn only_a_push_that_was_tried_is_recorded_as_failed() {
         let w = World::new();
-        w.sh("git -C remote.git update-ref -d refs/heads/main");
+        let failed = || report(&w.bundle(), SystemClock.now_ms()).unwrap()["push_failed"].clone();
+        assert!(w.sync());
+        assert_eq!(failed(), false);
+
+        w.sh("echo new > twin.ouro/new.md
+              printf '%s\\n' '#!/bin/sh' 'echo refused >&2' 'exit 1' > remote.git/hooks/pre-receive
+              chmod +x remote.git/hooks/pre-receive");
         assert!(!w.sync());
-        let said = report(&w.bundle(), SystemClock.now_ms()).unwrap();
-        assert_eq!(said["cut_off"], false, "{said}");
+        assert_eq!(failed(), true);
+
+        // Out of reach before there was anything to push to.
+        w.sh("mv remote.git away.git");
+        assert!(!w.sync());
+        assert_eq!(failed(), false);
     }
 
     #[test]

@@ -712,6 +712,11 @@ fn restart_one(
         // The last look at which every red had a cause other than this build, and those causes.
         let mut passing: Option<(u32, String)> = None;
         let mut looked = 0;
+        // When the daemon started, by the first look that says, and whether it did so again since.
+        let mut started = None;
+        let mut came_back = false;
+        // A push that failed still counts when the next one is cut off.
+        let mut sync_counts = false;
         for look in 0..SETTLE_LOOKS {
             looked = look;
             if look > 0 {
@@ -723,6 +728,10 @@ fn restart_one(
                 }
                 let build = commit.get(..12).unwrap_or(commit);
                 why = format!("{} does not run build {build}", agent.name);
+                // One that runs and is only too busy to answer may still be well.
+                if !matches!(host.live(agent), Live::Unsure(_)) {
+                    passing = None;
+                }
                 continue;
             }
             let now = host.lines(agent);
@@ -735,7 +744,20 @@ fn restart_one(
                 return Ok(true);
             }
             if let Some(now) = &now {
-                let causes: Vec<_> = lost.iter().map(|a| (*a, cause(a, now))).collect();
+                let start = now.data["started_ms"].as_u64();
+                started = started.or(start);
+                came_back |= start != started;
+                let mut causes: Vec<_> = lost.iter().map(|a| (*a, cause(a, now))).collect();
+                sync_counts = causes
+                    .iter()
+                    .any(|(a, c)| *a == "sync" && (sync_counts || *c == Cause::Counts));
+                for (area, cause) in &mut causes {
+                    // A daemon that went down by itself after the update isn't well.
+                    let counts = came_back || (sync_counts && *area == "sync");
+                    if counts && matches!(cause, Cause::NotYet(_)) {
+                        *cause = Cause::Counts;
+                    }
+                }
                 let whys = causes.iter().filter_map(|(area, cause)| match cause {
                     Cause::Never(why) | Cause::NotYet(why) => Some(format!("`{area}`: {why}")),
                     Cause::Counts => None,
@@ -2504,8 +2526,10 @@ mod tests {
         /// Doctor's lines on the old release and on the new one, instead of the usual ones.
         line_change: RefCell<Option<[Areas; 2]>>,
         /// Doctor's facts at each look at the new build beside those lines, the last one from then
-        /// on, or "no answer".
+        /// on, or "no answer". At a "busy" or "down" look the daemon doesn't say what it runs.
         facts: RefCell<Vec<Value>>,
+        /// Which of those two the last look was.
+        mute: Cell<Option<&'static str>>,
         /// What the job wrote in its log.
         log: RefCell<Vec<String>>,
         steps: RefCell<Vec<String>>,
@@ -2578,6 +2602,7 @@ mod tests {
                 hold_during_checks: RefCell::default(),
                 line_change: RefCell::default(),
                 facts: RefCell::default(),
+                mute: Cell::new(None),
                 log: RefCell::default(),
                 steps: RefCell::default(),
                 trials: RefCell::default(),
@@ -2677,6 +2702,11 @@ mod tests {
                     "installed_engine": {"commit": self.installed().unwrap().1},
                     "senses": {"senses": [{"id": "teams", "connected": true,
                         "health": {"commit": commit(stays || then == Some("sense")), "live": live}}]}}));
+            }
+            match self.mute.get().filter(|_| *self.installed.borrow() != OLD) {
+                Some("down") => return Live::Down,
+                Some(_) => return Live::Unsure("timed out".into()),
+                None => {}
             }
             let twin_at = self.twin_at.get().filter(|_| agent.name == "twin");
             let again = self
@@ -2839,6 +2869,16 @@ mod tests {
             let mut killed = self.killed.borrow_mut();
             if *self.installed.borrow() != OLD && killed.first() == Some(&"daemon") {
                 killed.remove(0);
+                return false;
+            }
+            let facts = &mut *self.facts.borrow_mut();
+            let next = facts.first().and_then(Value::as_str);
+            self.mute
+                .set(["busy", "down"].into_iter().find(|how| next == Some(how)));
+            if *self.installed.borrow() != OLD && self.mute.get().is_some() {
+                if facts.len() > 1 {
+                    facts.remove(0);
+                }
                 return false;
             }
             commit == self.on(agent)
@@ -3632,14 +3672,14 @@ mod tests {
     fn slow() -> Value {
         json!({
             "started_ms": 1_000,
-            "sync": {"problem": "slow", "at_ms": 2_000, "cut_off": true},
+            "sync": {"problem": "slow", "at_ms": 2_000, "push_failed": false},
             "copies": [
                 {"machine": "m1", "name": "mini", "host": "h1", "here": true, "alive": false,
                     "stopped": true, "teams": {"why": "sense_unhealthy"}},
                 {"machine": "m2", "name": "studio", "host": "h2", "here": false, "alive": false,
                     "stopped": false, "teams": {"offers": "b"}},
             ],
-            "own_note": {"at_ms": 2_000, "sent": false,
+            "own_note": {"at_ms": 2_000, "age_ms": 30_000, "sent": false,
                 "teams": {"offers": "a", "verdict": {"kind": "here"}}},
         })
     }
@@ -3676,6 +3716,8 @@ mod tests {
         let world = stays(&["opening"], Value::Null);
         assert_eq!(world.minute(), 0, "nothing to wait for");
         assert!(world.log.borrow()[0].contains("opening"));
+        let (_, gone) = update_between(&[("opening", true)], &[("lanes", true)]);
+        assert_eq!(gone, onto(NEW));
 
         let world = stays(&["copies", "opening", "teams bot"], slow());
         let log = world.log.borrow().join("\n");
@@ -3717,13 +3759,15 @@ mod tests {
             *facts.pointer_mut(at).unwrap() = value;
             facts
         };
-        goes_back(&["sync"], with("/sync/cut_off", json!(false)));
-        goes_back(&["sync"], with("/sync/cut_off", Value::Null));
+        goes_back(&["sync"], with("/sync/push_failed", json!(true)));
+        goes_back(&["sync"], with("/sync/push_failed", Value::Null));
 
         // The new build wrote no note, can't read one, or can't tell its copies or machine.
         for area in ["copies", "teams bot"] {
             goes_back(&[area], with("/own_note", Value::Null));
             goes_back(&[area], with("/own_note/at_ms", json!(999)));
+            // Written once, by a daemon that has stopped writing them since.
+            goes_back(&[area], with("/own_note/age_ms", json!(600_000)));
             goes_back(&[area], with("/copies/1", json!({"unreadable": true})));
             goes_back(&[area], with("/copies", json!({"off": "no_remote"})));
         }
@@ -3757,9 +3801,22 @@ mod tests {
     #[test]
     fn a_cause_that_only_shows_later_in_the_check_still_puts_the_release_back() {
         let mut refused = slow();
-        refused["sync"]["cut_off"] = json!(false);
-        let (_, done) = turned_red(&["sync"], vec![slow(), slow(), refused]);
+        refused["sync"]["push_failed"] = json!(true);
+        // Also when the push after it is cut off.
+        for facts in [
+            vec![slow(), slow(), refused.clone()],
+            vec![slow(), refused, slow()],
+        ] {
+            let (_, done) = turned_red(&["sync"], facts);
+            assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
+        }
+        // A daemon that went down and came back by itself isn't well, whatever it says now.
+        let mut again = slow();
+        again["started_ms"] = json!(1_500);
+        let (_, done) = turned_red(&["sync"], vec![slow(), again.clone()]);
         assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
+        let (_, done) = turned_red(&["opening"], vec![slow(), again]);
+        assert_eq!(done, onto(NEW));
 
         // A busy Mac misses a look, also the last. A build that stopped answering misses more.
         let missed = |looks: usize| {
@@ -3769,6 +3826,15 @@ mod tests {
         };
         assert_eq!(missed(1), onto(NEW));
         assert!(matches!(missed(4), Done::RolledBack { .. }));
+
+        // So it does one that can't say what it runs, but not one that is down at the end.
+        let ends = |how: &str| {
+            let mut facts = vec![slow(); SETTLE_LOOKS as usize - 1];
+            facts.push(json!(how));
+            turned_red(&["sync"], facts).1
+        };
+        assert_eq!(ends("busy"), onto(NEW));
+        assert!(matches!(ends("down"), Done::RolledBack { .. }));
     }
 
     /// The new build installed with the one agent not running.

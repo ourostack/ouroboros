@@ -22,14 +22,15 @@ pub(crate) enum Cause {
 
 /// Why `area` is red in `seen`.
 pub(crate) fn cause(area: &str, seen: &Doctor) -> Cause {
+    // Also when it is gone: this build may not read the count that the one before it kept.
+    if area == "opening" {
+        return Cause::Never("it is about the chat it was counted in, whatever the build");
+    }
     if !seen.lines.iter().any(|(a, ok)| a == area && !ok) {
         return Cause::Counts;
     }
     let data = &seen.data;
     let passes = match area {
-        "opening" => {
-            return Cause::Never("it grows with the chat it was counted in, whatever the build");
-        }
         "sync" => sync(data),
         "copies" => copies(data),
         "teams bot" if seen.lines.iter().all(|(a, ok)| a != "teams" || *ok) => teams_bot(data),
@@ -45,8 +46,16 @@ fn sync(data: &Value) -> Option<&'static str> {
     if tried.is_none_or(|at| at < started) {
         return Some("no push has ended since the restart");
     }
-    (sync.get("cut_off")? == true).then_some("the last push was cut off or ran out of time")
+    (sync.get("push_failed")? == false)
+        .then_some("no push failed other than by being cut off or running out of time")
 }
+
+/// How old the new build's last note may be. It writes one about every 30 seconds while another copy
+/// is around, as one was when the line was green, so an older one is from a daemon that no longer
+/// writes them.
+// 5 minutes: worker for #6384 1-1, for a few rounds whose git steps each take their whole 20 s on
+// a busy Mac, and still well within the 12 minutes of the check; guess, not measured.
+const OWN_NOTE_MS: u64 = 5 * 60 * 1_000;
 
 const OWN_LATE: &str = "this build writes and reads the copies' notes, but its own is not out yet";
 const OTHER_LATE: &str =
@@ -59,7 +68,8 @@ fn notes(data: &Value) -> Option<(&Vec<Value>, &Value)> {
     let own = &data["own_note"];
     let copies = data["copies"].as_array()?;
     let readable = copies.iter().all(|c| c["unreadable"] != true);
-    (readable && own["at_ms"].as_u64()? >= started).then_some((copies, own))
+    let fresh = own["at_ms"].as_u64()? >= started && own["age_ms"].as_u64()? <= OWN_NOTE_MS;
+    (readable && fresh).then_some((copies, own))
 }
 
 fn copies(data: &Value) -> Option<&'static str> {

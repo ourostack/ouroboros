@@ -327,7 +327,11 @@ pub(super) fn report_with(
         if (bot_red || !copies_line(&copies).ok)
             && let Some(place) = ouro_daemon::heart::copies::Place::of(daemon.bundle().root())
         {
-            data["own_note"] = place.own_note(desc.started_at_ms);
+            let mut own = place.own_note(desc.started_at_ms);
+            if let Some(at) = own["at_ms"].as_u64() {
+                own["age_ms"] = json!(daemon.clock().now_ms().saturating_sub(at));
+            }
+            data["own_note"] = own;
         }
     }
     data["copies"] = copies;
