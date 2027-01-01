@@ -9948,7 +9948,7 @@ mod only_one_has {
         let away = asks(&second, "read_chat", input.clone());
         let why = until_read((&w, &[&second]), &second, &input, away).unwrap_err();
         assert!(
-            why.contains("mini didn't answer")
+            (why.starts_with("mini can't be asked:") || why.starts_with("mini didn't answer."))
                 && why.contains("mini was still reading")
                 && why.contains("ask again later"),
             "{why}"
@@ -9956,7 +9956,7 @@ mod only_one_has {
         assert_eq!(*methods.lock().unwrap(), ["chats.list"]);
         drop(holding);
         w.pass(MINUTE, &up);
-        // The missed call was answered while mini was away; asking now joins the original read.
+        // The unavailable result was heard while mini was away; asking now joins the original read.
         // Its reader and calls finish in real time, so don't age the late answer out while waiting.
         let mut asked = Some(asks(&second, "read_chat", input.clone()));
         let said = crate::patience::until_some("the late read's answer arrives", || {
