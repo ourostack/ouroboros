@@ -592,22 +592,15 @@ describe("privileged external-event spool", () => {
       spoolRoot: holderRoot,
       eventRoot,
       resultPath,
-      lockBarrier: { dir: barrierDir, inLockPrefix: "ready", releasePrefixes: ["release"], inLockReleaseCount: 0, waitMs: 10_000 },
+      lockBarrier: { dir: barrierDir, inLockPrefix: "ready", releasePrefixes: ["release"], inLockReleaseCount: 0, waitMs: 120_000 }, // twice the test's limit: only the release below lets go
     })
     let earlyExit: ScannerProcessOutcome | null = null
     void holder.completion.then((outcome) => { earlyExit = outcome })
-    const readyPath = async (): Promise<string> => {
-      const deadline = Date.now() + 10_000
-      while (Date.now() < deadline) {
-        const found = fs.readdirSync(barrierDir).find((name) => name.startsWith("ready."))
-        if (found) return path.join(barrierDir, found)
-        if (earlyExit) throw new Error(`scanner child exited before acquiring its replay lease: ${formatScannerOutcomes([earlyExit])}`)
-        await new Promise((resolve) => setTimeout(resolve, 10))
-      }
-      throw new Error("scanner child did not acquire its replay lease")
-    }
     try {
-      await readyPath()
+      await vi.waitUntil(() => {
+        if (earlyExit) throw new Error(`scanner child exited before acquiring its replay lease: ${formatScannerOutcomes([earlyExit])}`)
+        return fs.readdirSync(barrierDir).some((name) => name.startsWith("ready."))
+      })
       const lockPath = path.join(eventRoot, "caretaker", "house-watch", ".privileged-replay.lock")
       const owner = JSON.parse(fs.readFileSync(path.join(lockPath, "owner.json"), "utf8"))
       expect(owner).toMatchObject({ token: expect.any(String), pid: holder.pid, processStart: expect.any(String), leaseUntil: expect.any(String) })
