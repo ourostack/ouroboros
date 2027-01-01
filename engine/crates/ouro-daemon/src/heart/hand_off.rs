@@ -9,6 +9,8 @@
 //! is done once it reached the person, for a session that is no chat. While a turn of that session
 //! runs, that turn is told instead ([`InTurn`]) and no other starts. A chat is given the news as a
 //! message of its own ([`Host::put_in_chat`]), and its turn decides what to say.
+//! A reminder whose own turn is refused or keeps failing is left to the board ([`wake_lost`]). One
+//! that restarts cut off wakes the agent first, and is left to the board only if that tells nobody.
 
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
@@ -326,6 +328,22 @@ fn is_own(id: &str, job: &HandOff, task: &ScheduledTask) -> bool {
             || task.created_by_session.as_deref().and_then(job_in) == Some(id))
 }
 
+/// The session that what tells of cut-off `task` comes from. A reminder a job set for a chat isn't
+/// the job's to go on by, so it comes from where the first job did, and outlives a cancelled one.
+pub(crate) fn notice_from(arc: &ArcStore, task: &ScheduledTask) -> Option<String> {
+    let mut from = task.created_by_session.clone()?;
+    let mut seen = HashSet::new();
+    while task.target_sense.is_some()
+        && let Some(job) = job_in(&from).filter(|id| of(arc, id).is_some())
+    {
+        if !seen.insert(job.to_string()) {
+            return None;
+        }
+        from = arc.get_scheduled_task(job).ok()??.body.created_by_session?;
+    }
+    Some(from)
+}
+
 /// Keeps task `task_id`, about to be scheduled in `session`, with the job that runs there, if one
 /// does.
 pub(crate) fn scheduled(arc: &ArcStore, session: &str, task_id: &str) -> Result<(), String> {
@@ -481,10 +499,12 @@ fn waits(arc: &ArcStore, id: &str, job: &HandOff) -> ouro_arc::Result<bool> {
     }))
 }
 
-/// Whether task `id` is a handed-off job or the wake that tells of one.
+/// Whether task `id` is a handed-off job, the wake that tells of one, or what tells of a wake that
+/// was cut off.
 ///
 /// The id says so, because another machine has the wake without the record of its job.
 pub(crate) fn is_of_one(id: &str) -> bool {
+    let id = id.strip_prefix(super::scheduler::CUT_OFF).unwrap_or(id);
     id.strip_prefix("wake-").unwrap_or(id).starts_with(PREFIX)
 }
 
@@ -1580,17 +1600,23 @@ fn wake(
     Ok(())
 }
 
-/// Reminder `wake_id` won't run again and told nobody, which the board then shows.
-/// Kept before the reminder is settled, so a restart between the two loses nothing. A reminder of
-/// anything but a job of this machine's is left as it is.
+/// Reminder `wake_id`, or what tells that it was cut off, won't run again and told nobody, which the
+/// board then shows. Kept before it is settled, so a restart between the two loses nothing. A
+/// reminder of anything but a handed-off job is left as it is.
 pub(crate) fn wake_lost(arc: &ArcStore, wake_id: &str, now_ms: u64) -> Result<(), String> {
+    // What tells of a reminder that was cut off has its id, and when that was.
+    let wake_id = wake_id
+        .strip_prefix(super::scheduler::CUT_OFF)
+        .and_then(|rest| rest.rsplit_once('-'))
+        .map_or(wake_id, |(wake, _)| wake);
     let Some((id, _)) = wake_id
         .strip_prefix("wake-")
         .and_then(|rest| rest.rsplit_once('-'))
     else {
         return Ok(());
     };
-    if of(arc, id).is_none() {
+    let job = arc.get_record(KIND_HAND_OFFS, id);
+    if job.map_err(|e| e.to_string())?.is_none() {
         return Ok(());
     }
     update(arc, id, |job, _| {
@@ -1934,5 +1960,22 @@ mod turn_tests {
         assert_eq!(scan.fired, ["wake-job-1"]);
         let wake = arc.get_scheduled_task("wake-job-1").unwrap().unwrap();
         assert!(wake.body.prompt.contains("Which one?"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_of_one;
+
+    #[test]
+    fn what_tells_of_a_jobs_lost_wake_is_as_private_as_the_job() {
+        for id in [
+            "handoff-1",
+            "wake-handoff-1-1",
+            "cut-off-wake-handoff-1-1-5",
+        ] {
+            assert!(is_of_one(id), "{id}");
+        }
+        assert!(!is_of_one("cut-off-rem-1-5"));
     }
 }

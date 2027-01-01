@@ -18,8 +18,9 @@
 //! policy when it was first started, run again under the policy alone. When it can't be started
 //! right now, it is tried again every [`START_AGAIN_MS`], up to [`MAX_FAILED_STARTS`] times. A job the agent or a
 //! person killed through its job tools ends its monitor quietly. A wake whose turn failed, or was
-//! cut off by a restart, runs again, up to [`MAX_WAKE_ATTEMPTS`] times. While the daemon is
-//! paused, only the jobs of cancelled or explicitly paused monitors are seen to.
+//! cut off by a restart, runs again, up to [`MAX_WAKE_ATTEMPTS`] times. After that a task of its
+//! own tells the agent of one that restarts cut off. While the daemon is paused, only the jobs of
+//! cancelled or explicitly paused monitors are seen to.
 //!
 //! A command started again, there or when a paused watch resumes, may print what it printed
 //! before. A line it prints no more often than its earlier runs did wakes the agent marked as
@@ -214,6 +215,14 @@ fn step(
             task.enabled = true;
             task.next_run_ms = Some(now_ms.saturating_add(60_000 * u64::from(wake.attempts)));
         } else if woke && let Some(wake) = monitor.wake.take() {
+            use crate::heart::scheduler::{tell_cut_off, was_cut_off, was_refused};
+            if cut_off
+                && (task.status == "interrupted" || was_cut_off(arc, &task, wake.at_ms))
+                && !was_refused(arc, &task, wake.at_ms)
+            {
+                let found = found_lines(&monitor, &wake, id);
+                tell_cut_off(daemon, &task, wake.at_ms, &found).map_err(|e| e.to_string())?;
+            }
             if wake.last {
                 // Its job may not have been stopped when it woke.
                 end_job(jobs, &monitor.job_id)?;
@@ -1666,6 +1675,15 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         ));
     }
     text
+}
+
+/// [`wake_lines`] for a wake that is told of later: a watch that is over can't be restarted then.
+pub(crate) fn found_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str) -> String {
+    let mut monitor = monitor.clone();
+    if wake.last {
+        monitor.max_wakes = monitor.wakes;
+    }
+    wake_lines(&monitor, wake, task_id)
 }
 
 /// What an event monitor's wake says: like a message from the sense that heard it.

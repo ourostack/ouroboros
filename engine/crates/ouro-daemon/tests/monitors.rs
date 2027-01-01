@@ -17,6 +17,7 @@ use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, 
 use ouro_mind::prompt::turn_context_of;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,7 @@ fn make_bundle(dir: &Path) -> PathBuf {
 struct Prompts {
     prompts: Mutex<Vec<String>>,
     context: Mutex<String>,
+    refuses: AtomicBool,
 }
 
 impl Prompts {
@@ -70,6 +72,9 @@ impl ModelExecutor for Prompts {
             .lock()
             .unwrap()
             .push(text.strip_prefix(context).unwrap_or(&text).to_string());
+        if self.refuses.load(Ordering::Relaxed) {
+            return Err(ModelError::Refused("not this".into()));
+        }
         SyntheticModel.complete(req, cancel)
     }
 }
@@ -112,6 +117,22 @@ fn open_world(dir: tempfile::TempDir, root: PathBuf) -> World {
         daemon,
         model,
         scheduler,
+    }
+}
+
+/// The same bundle and clock under a new daemon.
+fn restarted(w: World) -> World {
+    let daemon = Daemon::open(&w.root).unwrap().with_clock(w.clock.clone());
+    let daemon = Arc::new(daemon);
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&w.model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    World {
+        daemon,
+        scheduler,
+        ..w
     }
 }
 
@@ -2635,6 +2656,118 @@ fn a_wake_cut_off_by_a_restart_runs_again_a_few_times() {
     cut_off(&w);
     scan(&w.daemon, now);
     assert!(w.record(&id).done);
+}
+
+/// Gives up the run of `id` that is due, which three daemons in a row stopped in.
+fn cut_off_wake(mut w: World, id: &str, due: u64) -> World {
+    let session = format!("scheduled:{id}");
+    let key = format!("{session}:{due}");
+    let mut payload = serde_json::to_value(TurnRequest::new(&session, "wake")).unwrap();
+    payload["inbound_key"] = json!(key);
+    payload["owner"] = json!({"boot": "gone", "owner_pid": 999_999_999, "owner_start": 0});
+    let arc = w.arc();
+    let event = ouro_arc::InboundEvent {
+        transport: "scheduler",
+        idempotency_key: &key,
+        payload: &payload,
+    };
+    arc.record_inbound(&event, due).unwrap();
+    for _ in 0..3 {
+        arc.recover_incomplete(9).unwrap();
+        arc.begin_turn(&key, 9, due).unwrap();
+    }
+    w.clock
+        .advance(due.saturating_sub(w.daemon.clock().now_ms()));
+    // The next daemon, with one pass for each task that is due.
+    w = restarted(w);
+    w.daemon.interrupted_turns().unwrap();
+    w.scheduler.tick();
+    scan(&w.daemon, w.daemon.clock().now_ms());
+    w
+}
+
+/// Three daemons in a row stopped in each run of the wake, so each is given up. The agent hears
+/// what the watch found all the same, and a standing watch watches on.
+#[test]
+fn a_wake_restarts_always_cut_off_is_told_with_what_the_watch_found() {
+    for wakes in [1, 2] {
+        let mut w = world();
+        let watch = json!({"wake_on": "line", "match": "^READY", "max_wakes": wakes,
+                           "prompt": "Tell Sam it is ready."});
+        let Some(id) = w.monitor("echo READY one; sleep 600", watch) else {
+            return;
+        };
+        w.wait_output(&id, "READY one");
+        let now = w.daemon.clock().now_ms();
+        assert_eq!(scan(&w.daemon, now).fired, [id.as_str()]);
+        let told = |w: &World| {
+            let mut tasks = w.arc().list_scheduled_tasks().unwrap();
+            tasks.retain(|t| t.id.starts_with("cut-off-"));
+            tasks
+        };
+        let mut runs = 0;
+        while let Some(due) = (w.arc().get_scheduled_task(&id).unwrap().unwrap().body)
+            .next_run_ms
+            .filter(|_| w.record(&id).wake.is_some())
+        {
+            runs += 1;
+            assert!(runs < 10, "it is given up in the end");
+            assert!(told(&w).is_empty());
+            w = cut_off_wake(w, &id, due);
+        }
+        assert_eq!(runs, 3);
+        let told = told(&w);
+        let [one] = &told[..] else {
+            panic!("{told:?}");
+        };
+        for says in [
+            "READY one",
+            "Tell Sam it is ready.",
+            "already have done part",
+            "what it had to do won't be tried again",
+        ] {
+            assert!(one.prompt.contains(says), "{says}: {}", one.prompt);
+        }
+        assert!(!one.prompt.contains("in this turn"), "{}", one.prompt);
+        assert_eq!(one.created_by_session.as_deref(), Some("cli"));
+        assert_eq!(w.record(&id).done, wakes == 1);
+        w.clock.advance(1_000);
+        w.scheduler.tick();
+        let heard = w.model.all();
+        assert!(heard.iter().any(|p| p.contains("READY one")), "{heard:?}");
+        w.call("cancel_scheduled_task", json!({"id": id}));
+        scan(&w.daemon, w.daemon.clock().now_ms());
+    }
+}
+
+#[test]
+fn a_wake_cut_off_and_refused_is_not_put_to_a_model_by_another_task() {
+    // Which of its three runs is cut off.
+    for cut_off in [0, 2] {
+        let mut w = world();
+        let watch = json!({"wake_on": "line", "match": "^READY"});
+        let Some(id) = w.monitor("echo READY one; sleep 600", watch) else {
+            return;
+        };
+        w.wait_output(&id, "READY one");
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        w.model.refuses.store(true, Ordering::Relaxed);
+        for run in 0..3 {
+            let task = w.arc().get_scheduled_task(&id).unwrap().unwrap().body;
+            let due = task.next_run_ms.unwrap();
+            if run == cut_off {
+                w = cut_off_wake(w, &id, due);
+            } else {
+                let now = w.daemon.clock().now_ms();
+                w.clock.advance(due.saturating_sub(now));
+                w.scheduler.tick();
+                scan(&w.daemon, w.daemon.clock().now_ms());
+            }
+        }
+        assert!(w.record(&id).done);
+        let tasks = w.arc().list_scheduled_tasks().unwrap();
+        assert!(tasks.iter().all(|t| !t.id.starts_with("cut-off-")));
+    }
 }
 
 #[test]

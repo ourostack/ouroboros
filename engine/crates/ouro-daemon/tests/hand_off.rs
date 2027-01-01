@@ -2734,3 +2734,168 @@ fn a_try_that_finished_is_told_though_another_was_refused() {
     }
     assert!(!sent[0].contains("Tell them it stopped"), "{}", sent[0]);
 }
+
+/// Runs reminder `wake` after restarts cut it off until it was given up.
+fn cut_off_wake(w: &mut World, wake: &str) {
+    let arc = w.arc();
+    let due = arc.get_scheduled_task(wake).unwrap().unwrap().body;
+    let due = due.next_run_ms.unwrap();
+    w.clock.advance(due.saturating_sub(w.clock.now_ms()));
+    let session = format!("scheduled:{wake}");
+    let key = format!("{session}:{due}");
+    crate::restart_resumes_turns::cut_off(&arc, &session, &key, 3, false);
+    drop(arc);
+    w.teams.take().unwrap().close(&w.daemon);
+    (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
+    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.daemon.interrupted_turns().unwrap();
+    let ticked = w.scheduler.tick();
+    // What tells of it may run in the same pass.
+    assert_eq!(ticked.tasks_ran[0], wake, "{ticked:?}");
+}
+
+/// A reminder that restarts cut off wakes the agent first. The board has the job only when that turn
+/// is refused, or never tells the chat.
+#[test]
+fn a_wake_that_restarts_cut_off_goes_to_the_agent_and_to_the_board_only_if_that_tells_nobody() {
+    // How the notice's turn goes, how often it is asked, and whether the chat is told.
+    for (ends, asked, told) in [
+        ("sends", 2, true),
+        ("sends, then is refused", 2, true),
+        ("is refused", 1, false),
+        ("sends nothing", 3, false),
+        ("is cut off and fails", 3, false),
+    ] {
+        let mut w = world(model(move |prompt, request| {
+            let refused = || Err(ModelError::Refused("safety".into()));
+            if !prompt.contains("[Scheduled Task: Cut off: ") {
+                return Ok(say("Tram A is cheaper."));
+            }
+            match (ends, has_result(request)) {
+                ("is refused", _) | ("sends, then is refused", true) => refused(),
+                ("is cut off and fails", _) => Err(ModelError::Invalid("not now".into())),
+                ("sends nothing", _) | (_, true) => Ok(say("Done.")),
+                _ => {
+                    let to = json!({"sense": "teams", "conversation_id": "conv-nora",
+                                    "in_reply_to": "msg-7", "text": "Tram A is cheaper."});
+                    Ok(call("send", "send_message", to))
+                }
+            }
+        }));
+        let id = w.hand_off(&comparison()).remove(0);
+        let wake = format!("wake-{id}-1");
+        // The job runs; the scan after it makes the reminder, which must not run yet.
+        w.clock.advance(1_000);
+        w.scheduler.tick();
+        let found = scan(&w.daemon, w.clock.now_ms());
+        assert!(found.errors.is_empty(), "{:?}", found.errors);
+        for _ in 0..3 {
+            cut_off_wake(&mut w, &wake);
+        }
+        assert_eq!(w.status(&wake), "failed");
+        let mut tasks = w.arc().list_scheduled_tasks().unwrap();
+        tasks.retain(|t| t.id.starts_with("cut-off-"));
+        assert_eq!(tasks.len(), 1, "{ends}: {tasks:?}");
+        if ends == "is cut off and fails" {
+            for _ in 0..4 {
+                cut_off_wake(&mut w, &tasks[0].id);
+                assert_eq!(w.status(&tasks[0].id), "active", "it is told until heard");
+            }
+        }
+        w.run_on();
+        w.run_on();
+        let prompts = w.model.requests();
+        let prompts = prompts.iter().map(newest_prompt);
+        let notices = prompts.filter(|p| p.contains("[Scheduled Task: Cut off: "));
+        assert_eq!(notices.count(), asked, "{ends}");
+        let hears: &[&str] = if told { &["Tram A is cheaper."] } else { &[] };
+        assert_eq!(w.sent(), hears, "{ends}");
+        let unheard = w.board().contains(&format!("- job {id} from "));
+        assert_eq!(unheard, !told, "{ends}");
+    }
+}
+
+#[test]
+fn a_cut_off_wake_no_chat_waits_for_is_on_the_board_once_its_notice_is_lost_too() {
+    let mut w = world(model(|prompt, _| {
+        match prompt.contains("[Scheduled Task: Cut off: ") {
+            true => Err(ModelError::Invalid("not now".into())),
+            false => Ok(say("Tram A is cheaper.")),
+        }
+    }));
+    let mut job = comparison();
+    job.as_object_mut().unwrap().remove("answer_to");
+    job.as_object_mut().unwrap().remove("words");
+    let id = w.hand_off(&job).remove(0);
+    let wake = format!("wake-{id}-1");
+    w.clock.advance(1_000);
+    w.scheduler.tick();
+    let found = scan(&w.daemon, w.clock.now_ms());
+    assert!(found.errors.is_empty(), "{:?}", found.errors);
+    for _ in 0..3 {
+        cut_off_wake(&mut w, &wake);
+    }
+    let tasks = w.arc().list_scheduled_tasks().unwrap();
+    let notice = tasks.iter().find(|t| t.id.starts_with("cut-off-"));
+    let notice = notice.expect("the agent is told first").id.clone();
+    let row = format!("- job {id} from ");
+    assert_eq!(w.status(&notice), "active", "it failed once, or hasn't run");
+    assert!(!w.board().contains(&row));
+    for _ in 0..4 {
+        cut_off_wake(&mut w, &notice);
+        assert_eq!(w.status(&notice), "active", "it is told until heard");
+    }
+    w.run_on();
+    w.run_on();
+    assert!(w.board().contains(&row), "{}", w.board());
+    assert_eq!(w.sent(), Vec::<String>::new());
+}
+
+/// A reminder for a chat outlives the job that set it up, and so does what tells of it. What tells
+/// of a task the job would have gone on by stays the job's, to be cancelled with it.
+#[test]
+fn what_tells_of_a_cut_off_task_a_job_set_up_outlives_the_job_only_if_it_was_for_a_chat() {
+    for for_a_chat in [true, false] {
+        tells_of_a_jobs_task(for_a_chat);
+    }
+}
+
+fn tells_of_a_jobs_task(for_a_chat: bool) {
+    let mut w = world(model(|_, _| Ok(say("Done."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    if !for_a_chat {
+        // The job is over, so its task runs a turn of its own.
+        w.settle();
+    }
+    let arc = w.arc();
+    let now = w.clock.now_ms();
+    let mut reminder = arc.wake_task(
+        "rem-1".into(),
+        "Trams".into(),
+        "Say it.".into(),
+        "family",
+        now,
+    );
+    reminder.created_by_session = Some(format!("scheduled:{id}"));
+    if for_a_chat {
+        reminder.target_sense = Some("teams".into());
+        reminder.target_conversation_id = Some("conv-nora".into());
+    }
+    arc.create_scheduled_task(&reminder).unwrap();
+    if for_a_chat {
+        arc.cancel_scheduled_task(&id).unwrap();
+    }
+    drop(arc);
+    for _ in 0..3 {
+        cut_off_wake(&mut w, "rem-1");
+    }
+    let tasks = w.arc().list_scheduled_tasks().unwrap();
+    let notice = tasks.iter().find(|t| t.id.starts_with("cut-off-")).unwrap();
+    let the_jobs = notice.created_by_session == reminder.created_by_session;
+    assert_eq!(the_jobs, !for_a_chat, "{notice:?}");
+    assert_eq!(w.status("rem-1"), "failed");
+    w.settle();
+    let requests = w.model.requests();
+    let mut prompts = requests.iter().map(newest_prompt);
+    assert!(prompts.any(|p| p.contains("[Scheduled Task: Cut off: Trams")));
+}
