@@ -63,6 +63,14 @@ pub const LET_GO: &str = "[The daemon restarted, and that cut nothing off: any c
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with it";
 
+/// Starts the result of a change held so that what was said about its tool is read first.
+const NOT_RUN_YET: &str = "this did not run yet, so you can read this first. Make the call again \
+    if it still fits, changed where this changes it, or leave it out if this rules it out";
+
+/// Result text for the calls made after a held one in the same step.
+const REMINDED_SKIP: &str =
+    "the call before it was held for you to read something. Make this one again if it still fits";
+
 /// Result text for a change skipped because the job was told something its turn hasn't read.
 const TOLD_SKIP: &str = "this did not run: the conversation this job came from said something new. \
     Read it when it comes, then re-plan. If you are a sub-agent it won't come to you: change \
@@ -134,6 +142,16 @@ pub struct TurnConfig {
     pub cause: Option<Arc<Cause>>,
     /// The message the turn answers, for [`CancelToken::message`].
     pub message: Option<Arc<crate::exec::Answering>>,
+    /// What was said before about a tool, asked just before each call. Sub-agents have it too.
+    pub remind: Option<Arc<dyn Remind>>,
+}
+
+/// What a host knows about a tool that the model should read before it uses it.
+pub trait Remind: std::fmt::Debug + Send + Sync {
+    /// The words to show for `call`, or `None` when nothing applies or `seen`, the conversation
+    /// up to the call, has them already. A call that changes something isn't run until the model
+    /// has read them and made it again. A call that only reads runs, and brings them along.
+    fn before(&self, call: &ToolCall, seen: &[&ContentBlock]) -> Option<String>;
 }
 
 /// The message or occurrence a turn answers, and how often it has made each call.
@@ -198,6 +216,7 @@ impl TurnConfig {
             expects_result: false,
             cause: None,
             message: None,
+            remind: None,
         }
     }
 }
@@ -7851,6 +7870,16 @@ fn process_calls(
     };
     let width = cfg.max_parallel_reads.max(1);
     let is_rest = |call: &ToolCall| cfg.rest_enabled && call.name == "rest";
+    // Nothing is held for a call someone approved: they, and the model, have been past it.
+    let reminded = |call: &ToolCall, results: &[ContentBlock]| {
+        let remind = cfg.remind.as_ref().filter(|_| !is_rest(call))?;
+        let seen: Vec<&ContentBlock> = (history.iter().flat_map(|m| &m.content))
+            .chain(results)
+            .collect();
+        cut_off_call(&call.input)
+            .is_none()
+            .then(|| remind.before(call, &seen))?
+    };
     let waited = forced.is_some();
     let mut forced_disposition: Option<ApprovalDisposition> = None;
     let mut i = start;
@@ -7934,7 +7963,14 @@ fn process_calls(
                     break;
                 }
                 match preflight(deps, cfg, &descriptors, next) {
-                    Gate::Ready(prepared) => group.push(prepared),
+                    Gate::Ready(mut prepared) => {
+                        if let Some(text) = reminded(next, &results)
+                            && !group.iter().any(|member| member.context.contains(&text))
+                        {
+                            prepared.context.push(text);
+                        }
+                        group.push(prepared);
+                    }
                     Gate::Approval(call) => {
                         approval = Some(call);
                         break;
@@ -7973,6 +8009,14 @@ fn process_calls(
                     STEERED_SKIP.into()
                 };
                 skipped(calls, i, &mut results, &why);
+                return CallStep {
+                    step: Step::Steered(results),
+                    forced_disposition,
+                };
+            }
+            if let Some(text) = reminded(&calls[i], &results) {
+                results.push(skip(&calls[i], &format!("{NOT_RUN_YET}\n{text}")));
+                skipped(calls, i + 1, &mut results, REMINDED_SKIP);
                 return CallStep {
                     step: Step::Steered(results),
                     forced_disposition,

@@ -63,11 +63,13 @@ pub enum PreparationPhase {
     SessionStartHooks,
     DeskContext,
     TurnStartHooks,
+    /// Picking what was said before that applies to this message.
+    SaidBefore,
     Context,
 }
 
 impl PreparationPhase {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Host,
         Self::Friends,
         Self::Refresh,
@@ -86,6 +88,7 @@ impl PreparationPhase {
         Self::SessionStartHooks,
         Self::DeskContext,
         Self::TurnStartHooks,
+        Self::SaidBefore,
         Self::Context,
     ];
 
@@ -108,6 +111,7 @@ impl PreparationPhase {
             Self::Tools => "tools",
             Self::SessionStartHooks => "session_start_hooks",
             Self::DeskContext => "desk_context",
+            Self::SaidBefore => "said_before",
             Self::TurnStartHooks => "turn_start_hooks",
             Self::Context => "context",
         }
