@@ -716,6 +716,80 @@ pub fn within(session: &str, of: &str) -> bool {
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Freezes everything a job has under way where it is: its turn and each of its sub-agents,
+/// attached with [`CancelToken::heed_pause`].
+pub struct Pause {
+    state: Mutex<Paused>,
+    /// Whether the process that holds the turn stops, and leaves it to the next one.
+    stops: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Default for Pause {
+    fn default() -> Self {
+        Self::new(|| false)
+    }
+}
+
+impl std::fmt::Debug for Pause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Pause").field(&self.state).finish()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Paused {
+    since: Option<Instant>,
+    /// Whether it ever was paused.
+    ever: bool,
+    /// How long it was paused before `since`.
+    before: Duration,
+    /// How many times the commands then under way were stopped.
+    stops: u64,
+}
+
+impl Pause {
+    /// One for a turn whose process says through `stops` that it is ending.
+    pub fn new(stops: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            state: Mutex::default(),
+            stops: Box::new(stops),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, Paused> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Freezes the commands under way, and starts nothing more until [`Self::carry_on`].
+    pub fn pause(&self) {
+        let mut state = self.state();
+        state.since.get_or_insert_with(Instant::now);
+        state.ever = true;
+    }
+
+    pub fn carry_on(&self) {
+        let mut state = self.state();
+        if let Some(since) = state.since.take() {
+            state.before += since.elapsed();
+        }
+    }
+
+    /// Ends the commands under way, frozen or not. What the turn does next is up to it.
+    pub fn stop_commands(&self) {
+        self.state().stops += 1;
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.state().since.is_some()
+    }
+
+    /// How long it has been paused in all.
+    fn total(&self) -> Duration {
+        let state = self.state();
+        state.before + state.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+}
+
 #[derive(Debug, Default)]
 struct TurnSignals {
     /// When its host took the turn up, where one said so.
@@ -725,6 +799,10 @@ struct TurnSignals {
     cancelled: AtomicBool,
     /// Cancelled while the turn itself went on. Cancelling the turn later doesn't undo it.
     dropped: AtomicBool,
+    /// What can pause it, and how long that had been paused when it was attached.
+    pause: OnceLock<(Arc<Pause>, Duration)>,
+    /// How often commands had been stopped when the turn last took up its calls.
+    stops_seen: AtomicU64,
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
     unread: OnceLock<Unread>,
@@ -863,6 +941,8 @@ struct Limit {
     limit: Duration,
     what: Alive,
     began: Instant,
+    /// How long the turn had been paused by then.
+    paused: Duration,
 }
 
 #[derive(Debug)]
@@ -1018,6 +1098,100 @@ impl CancelToken {
     pub fn has_unread_words(&self) -> bool {
         let unread = self.0.root().unread.get();
         unread.is_some_and(|Unread(unread)| unread())
+    }
+
+    /// Has `pause` freeze the turn, and what runs in it. The first one set stays.
+    pub fn heed_pause(&self, pause: &Arc<Pause>) {
+        let paused = (Arc::clone(pause), pause.total());
+        let stops = pause.state().stops;
+        if self.0.root().pause.set(paused).is_ok() {
+            self.0.root().stops_seen.store(stops, Ordering::SeqCst);
+        }
+    }
+
+    /// Has the pause that `turn` heeds, if any, freeze this one too.
+    pub fn heed_pause_of(&self, turn: &Self) {
+        if let Some((pause, _)) = turn.pause() {
+            self.heed_pause(pause);
+        }
+    }
+
+    fn pause(&self) -> Option<&(Arc<Pause>, Duration)> {
+        self.0.root().pause.get()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.pause().is_some_and(|(pause, _)| pause.is_paused())
+    }
+
+    /// How long the turn has been paused: no deadline of its counts that time.
+    pub fn paused_for(&self) -> Duration {
+        self.pause().map_or(Duration::ZERO, |(pause, before)| {
+            pause.total().saturating_sub(*before)
+        })
+    }
+
+    /// Changes when the commands under way are to end, though the turn goes on.
+    pub fn command_stops(&self) -> u64 {
+        self.pause().map_or(0, |(pause, _)| pause.state().stops)
+    }
+
+    /// Whether the daemon stops, and leaves the turn to the next one.
+    pub fn must_stop(&self) -> bool {
+        self.pause().is_some_and(|(pause, _)| (pause.stops)())
+    }
+
+    /// Waits until the turn isn't paused, and says whether the last reply it wrote meanwhile still
+    /// answers all it was told. A hold that came and went during that reply counts too. A chat's own
+    /// turn is never paused, only its commands end, and its reply stands.
+    pub(crate) fn reply_stands(&self) -> bool {
+        let held = self.is_paused();
+        self.stand_still();
+        let corrected =
+            self.commands_must_end() && (self.pause()).is_some_and(|(pause, _)| pause.state().ever);
+        !corrected
+            && !(held && (self.is_paused() || self.is_cancelled() || self.has_unread_words()))
+    }
+
+    /// Returns once the turn isn't paused, or is cancelled or its daemon stops. The calls it takes
+    /// up next are ended only by what is said from now on.
+    pub(crate) fn wait_while_paused(&self) {
+        self.stand_still();
+        let stops = self.command_stops();
+        self.0.root().stops_seen.store(stops, Ordering::SeqCst);
+    }
+
+    /// Whether the command under way is to end because of what they said, though the turn goes on.
+    pub fn commands_must_end(&self) -> bool {
+        self.command_stops() != self.0.root().stops_seen.load(Ordering::SeqCst)
+    }
+
+    /// Waits to start a command until the turn isn't paused, and answers the
+    /// [`Self::command_stops`] to end it at once that changes. `None` when it mustn't start: it
+    /// was already told to end, or the turn is still paused as it ends.
+    pub fn may_start_command(&self) -> Option<u64> {
+        let seen = self.0.root().stops_seen.load(Ordering::SeqCst);
+        self.stand_still();
+        (self.command_stops() == seen && !self.is_paused()).then_some(seen)
+    }
+
+    fn stand_still(&self) {
+        if !self.is_paused() {
+            return;
+        }
+        while self.is_paused() && !self.is_cancelled() {
+            if self.must_stop() {
+                return;
+            }
+            for _ in 0..10 {
+                if !self.is_paused() || self.is_cancelled() {
+                    break;
+                }
+                self.beat();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        self.beat();
     }
 
     /// A child can lose ownership independently, but still reads the same mailbox.
@@ -1381,6 +1555,7 @@ impl CancelToken {
             limit,
             what,
             began: Instant::now(),
+            paused: self.paused_for(),
         });
         Within(self.clone(), call)
     }
@@ -1401,9 +1576,14 @@ impl CancelToken {
 
     /// What is alive in the turn now. A call past the limit it named no longer is.
     pub fn alive_inside(&self) -> Alive {
+        if self.is_paused() {
+            return Alive::WaitingFor("the word to go on");
+        }
         let root = self.0.root();
         let limits = lock_limits(root);
-        let call = limits.iter().rev().find(|l| l.began.elapsed() < l.limit);
+        let paused = self.paused_for();
+        let call = (limits.iter().rev())
+            .find(|l| l.began.elapsed() < l.limit + paused.saturating_sub(l.paused));
         if let Some(call) = call {
             return call.what;
         }

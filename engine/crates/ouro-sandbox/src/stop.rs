@@ -36,6 +36,9 @@ static RUNNING: Mutex<Vec<Arc<Running>>> = Mutex::new(Vec::new());
 struct Running {
     pid: u32,
     container: Option<ContainerHandle>,
+    /// The process groups that are frozen now.
+    #[cfg(unix)]
+    frozen: Mutex<Vec<u32>>,
     #[cfg(windows)]
     job: Mutex<Option<Job>>,
 }
@@ -50,7 +53,11 @@ impl Running {
                 .take(),
         );
         #[cfg(unix)]
-        procinfo::kill_group(self.pid);
+        {
+            procinfo::kill_group(self.pid);
+            let frozen = std::mem::take(&mut *self.frozen());
+            frozen.into_iter().for_each(procinfo::kill_group);
+        }
     }
 
     fn stop(&self) {
@@ -58,6 +65,11 @@ impl Running {
         if let Some(container) = &self.container {
             remove_container(container);
         }
+    }
+
+    #[cfg(unix)]
+    fn frozen(&self) -> MutexGuard<'_, Vec<u32>> {
+        self.frozen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -82,6 +94,8 @@ fn ask_to_end(pids: &[u32]) {
     for pid in pids {
         let _ = procinfo::signal_group(*pid, libc::SIGTERM);
     }
+    // A frozen one hears it only now.
+    procinfo::thaw(pids);
     let asked = Instant::now();
     while asked.elapsed() < ASKED && pids.iter().any(|pid| procinfo::group_left(*pid)) {
         std::thread::sleep(Duration::from_millis(5));
@@ -176,7 +190,11 @@ fn start_noted(
                 return None;
             }
             let path = note(pid, container.as_ref());
-            let command = Arc::new(Running { pid, container });
+            let command = Arc::new(Running {
+                pid,
+                container,
+                frozen: Mutex::default(),
+            });
             // [`stop_foreground`] keeps this lock until the process ends, and then nothing is let go.
             let mut running = running();
             running.push(Arc::clone(&command));
@@ -211,19 +229,16 @@ pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> usize {
         if !gone(&command["owner"]) {
             continue;
         }
-        let pid = command["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
-        if let Some(pid) = pid {
-            let Ok(found) = procinfo::inspect(pid) else {
-                continue;
-            };
-            if found.is_some_and(|p| p.start_token != 0 && command["start"] == p.start_token) {
-                #[cfg(unix)]
-                if command["container"].is_null() {
-                    ask_to_end(&[pid]);
-                }
-                procinfo::kill_group(pid);
-                stopped += 1;
+        let Ok(groups) = groups_left(&command) else {
+            continue;
+        };
+        if !groups.is_empty() {
+            #[cfg(unix)]
+            if command["container"].is_null() {
+                ask_to_end(&groups);
             }
+            groups.into_iter().for_each(procinfo::kill_group);
+            stopped += 1;
         }
         if let Ok(runtime) = serde_json::from_value(command["container"]["runtime"].clone())
             && let Some(name) = command["container"]["name"].as_str()
@@ -234,6 +249,29 @@ pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> usize {
         let _ = std::fs::remove_file(entry.path());
     }
     stopped
+}
+
+/// The groups of a `command` that was written down which still hold a process written down there.
+fn groups_left(command: &Value) -> std::io::Result<Vec<u32>> {
+    let number = |value: &Value| value.as_u64().and_then(|n| u32::try_from(n).ok());
+    let mut groups = Vec::new();
+    for process in
+        std::iter::once(command).chain(command["frozen"].as_array().into_iter().flatten())
+    {
+        let Some(pid) = number(&process["pid"]) else {
+            continue;
+        };
+        let group = number(&process["group"]).unwrap_or(pid);
+        let found = procinfo::inspect(pid)?;
+        // One that has moved on says nothing about who has its old group's number now.
+        if found.is_some_and(|p| p.start_token != 0 && process["start"] == p.start_token)
+            && (group == pid || procinfo::is_in_group(pid, group))
+            && !groups.contains(&group)
+        {
+            groups.push(group);
+        }
+    }
+    Ok(groups)
 }
 
 /// A foreground command, until it is dropped.
@@ -331,6 +369,8 @@ impl Foreground {
     ) -> std::io::Result<()> {
         #[cfg(unix)]
         if self.0.container.is_none() {
+            // They stay listed until they are killed, in case the daemon is stopped before that.
+            let frozen = self.0.frozen().clone();
             if interrupted || output_open() {
                 // Asking twice would cut short what it does before it ends.
                 let asked = STOPPING.load(Ordering::SeqCst);
@@ -338,7 +378,12 @@ impl Foreground {
                 // signal a root command that has just ended and whose output is still being read.
                 if !asked {
                     let _ = procinfo::signal_group(self.0.pid, libc::SIGTERM);
+                    // Only once they go on do frozen groups hear it, so each is told before that.
+                    for group in frozen.iter().filter(|group| **group != self.0.pid) {
+                        let _ = procinfo::signal_group(*group, libc::SIGTERM);
+                    }
                 }
+                procinfo::thaw(&frozen);
                 // Tests give a busy runner longer.
                 let grace = if cfg!(test) { GRACE * 8 } else { GRACE };
                 let deadline = Instant::now() + if asked { ASKED } else { grace };
@@ -347,11 +392,51 @@ impl Foreground {
                 }
             }
             let left = before_kill();
+            let frozen = std::mem::take(&mut *self.0.frozen());
+            frozen.into_iter().for_each(procinfo::kill_group);
             return left.and(procinfo::signal_group(self.0.pid, libc::SIGKILL));
         }
         let _ = (interrupted, output_open);
         self.stop();
         before_kill()
+    }
+
+    /// Freezes the command where it is, or lets it go on, and says whether it does. Windows
+    /// can't: there one that has no container runs on.
+    pub(crate) fn freeze(&self, freeze: bool) -> bool {
+        if let Some(container) = &self.0.container {
+            let verb = if freeze { "pause" } else { "unpause" };
+            return crate::exec::on_container(container, verb).is_ok();
+        }
+        #[cfg(unix)]
+        {
+            let mut frozen = self.0.frozen();
+            procinfo::thaw(&std::mem::take(&mut *frozen));
+            if freeze {
+                *frozen = procinfo::freeze(self.0.pid, |groups| self.note_frozen(groups));
+            }
+        }
+        cfg!(unix) || !freeze
+    }
+
+    /// Writes down each process that is about to be frozen: one in a group of its own would
+    /// otherwise stay for good if this process is killed.
+    #[cfg(unix)]
+    fn note_frozen(&self, processes: &[[u32; 2]]) {
+        let Some(path) = &self.1 else { return };
+        let noted = std::fs::read_to_string(path).ok();
+        let noted = noted.and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let Some(mut noted) = noted else { return };
+        let processes = processes.iter().filter_map(|[pid, group]| {
+            let start = procinfo::inspect(*pid).ok()??.start_token;
+            Some(json!({"pid": pid, "group": group, "start": start}))
+        });
+        noted["frozen"] = processes.collect();
+        // Never half written, which would lose the command itself too.
+        let new = path.with_extension("new");
+        if std::fs::write(&new, noted.to_string()).is_ok() {
+            let _ = std::fs::rename(&new, path);
+        }
     }
 
     #[cfg(windows)]
@@ -453,7 +538,13 @@ pub fn stop_foreground() -> impl Sized {
     {
         STOPPING.store(true, Ordering::SeqCst);
         let plain = running.iter().filter(|c| c.container.is_none());
-        ask_to_end(&plain.map(|c| c.pid).collect::<Vec<_>>());
+        let groups = plain.flat_map(|c| {
+            let mut groups = c.frozen().clone();
+            groups.retain(|group| *group != c.pid);
+            groups.push(c.pid);
+            groups
+        });
+        ask_to_end(&groups.collect::<Vec<_>>());
     }
     for command in running.iter() {
         command.kill();
@@ -652,6 +743,59 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!dir.path().join("ran").exists());
+    }
+
+    #[test]
+    fn a_frozen_worker_in_a_group_of_its_own_is_ended_after_its_daemon_died() {
+        let dir = tempfile::tempdir().unwrap();
+        let (notes, ticks) = (dir.path().join("notes"), dir.path().join("ticks"));
+        std::fs::create_dir(&notes).unwrap();
+        // What ends its launcher tells it to hang up, which it doesn't heed.
+        let worker = r#"
+            $SIG{HUP} = "IGNORE"; setpgrp(0, 0); $| = 1;
+            for (1..1200) { print "$$\n"; select(undef, undef, undef, 0.05); }
+        "#;
+        let mut launch = crate::exec::unsandboxed(&crate::CommandSpec::new(
+            "/bin/sh",
+            &[
+                "-c",
+                "/usr/bin/perl -e \"$1\" > \"$0\" & wait",
+                ticks.to_str().unwrap(),
+                worker,
+            ],
+            "/",
+        ));
+        let (mut child, foreground) = start_noted(&mut launch, |pid, _| {
+            let start = procinfo::inspect(pid).unwrap().unwrap().start_token;
+            let path = notes.join(format!("{pid}.json"));
+            let noted = json!({"owner": 1, "pid": pid, "start": start});
+            std::fs::write(&path, noted.to_string()).unwrap();
+            Some(path)
+        })
+        .unwrap();
+        let ticked = || std::fs::read_to_string(&ticks).unwrap_or_default();
+        let give_up = Instant::now() + Duration::from_secs(30);
+        while ticked().lines().count() < 3 && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(foreground.freeze(true));
+        let before = ticked();
+        std::thread::sleep(Duration::from_millis(500));
+        let stood_still = ticked() == before;
+        // The launcher is gone before anyone looks, as when the machine is short of memory.
+        procinfo::kill_group(child.id());
+        child.wait().unwrap();
+        let stopped = stop_left_behind(&notes, |_| true);
+        let pid = before.lines().next().unwrap().parse().unwrap();
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while procinfo::is_alive(pid) && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = procinfo::is_alive(pid);
+        procinfo::kill_group(pid);
+        assert!(stood_still, "it ran on while it was frozen");
+        assert_eq!(stopped, 1);
+        assert!(!survived);
     }
 
     #[test]

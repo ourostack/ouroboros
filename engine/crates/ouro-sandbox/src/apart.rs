@@ -6,13 +6,14 @@
 use crate::probe::Capabilities;
 use crate::spec::{CommandSpec, SandboxSpec};
 use crate::{RunOutput, Sandbox, note_foreground, procinfo, stop_left_behind};
-use ouro_core::{CancelToken, private_files};
+use ouro_core::{CancelToken, Pause, private_files};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,8 @@ const ASKED: &str = "asked.json";
 const STARTED: &str = "started.json";
 /// Has the command stopped, by being there.
 const STOP: &str = "stop";
+/// Has the command stand still where it is, for as long as it is there.
+const PAUSED: &str = "paused";
 /// An [`Ended`].
 const ENDED: &str = "ended.json";
 /// Where that process notes the command it runs ([`note_foreground`]).
@@ -183,6 +186,28 @@ impl Apart {
         self.0.join(STOP).exists() || self.nobody_waits()
     }
 
+    /// Has `pause` stand for what the folder says now.
+    fn keep_pace(&self, pause: &Pause) {
+        match self.0.join(PAUSED).try_exists() {
+            Ok(true) => pause.pause(),
+            Ok(false) => pause.carry_on(),
+            // It can't be looked at now.
+            Err(_) => {}
+        }
+    }
+
+    /// Has the command stand still where it is, or go on. One that hasn't begun waits to.
+    pub fn pause(&self, still: bool) -> Result<()> {
+        let paused = self.0.join(PAUSED);
+        if still {
+            return private_files::create_file(&paused);
+        }
+        match fs::remove_file(paused) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// Runs the command in this process, which should do nothing else, unless another took it up.
     pub fn run(&self) -> Result<()> {
         let asked: Asked = read(&self.0.join(ASKED))
@@ -196,12 +221,17 @@ impl Apart {
         } else {
             note_foreground(self.0.join(RUNNING), Value::Null);
             let (cancel, over) = (CancelToken::new(), AtomicBool::new(false));
+            let pause = Arc::new(Pause::default());
+            cancel.heed_pause(&pause);
+            // Before it starts too, so one that stood still by then does nothing.
+            self.keep_pace(&pause);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     while !over.load(Ordering::SeqCst) {
                         if self.told_to_stop() {
                             return cancel.cancel();
                         }
+                        self.keep_pace(&pause);
                         // 50 ms: slugger-mini, 2026-12-31, an estimate, short for whoever stops it.
                         std::thread::sleep(Duration::from_millis(50));
                     }

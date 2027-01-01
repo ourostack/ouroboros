@@ -337,17 +337,22 @@ impl ChildRegistry {
     pub(crate) fn let_go(&self) {
         let held: Vec<String> = self.lock().keys().cloned().collect();
         for id in held {
-            let _ = self.store.transaction(|tx| {
-                let Some(mut steps) = tx
-                    .get_record(STEPS, &id)?
-                    .filter(|_| owned(tx, &id).unwrap_or(false))
-                else {
-                    return Ok(());
-                };
-                steps.body["tries"] = json!(0);
-                put(tx, STEPS, &id, &steps.body)
-            });
+            self.let_go_of(&id);
         }
+    }
+
+    /// [`Self::let_go`] for child `id` alone.
+    pub(crate) fn let_go_of(&self, id: &str) {
+        let _ = self.store.transaction(|tx| {
+            let Some(mut steps) = tx
+                .get_record(STEPS, id)?
+                .filter(|_| owned(tx, id).unwrap_or(false))
+            else {
+                return Ok(());
+            };
+            steps.body["tries"] = json!(0);
+            put(tx, STEPS, id, &steps.body)
+        });
     }
 
     /// Whether a daemon that is gone left children that can go on and none has taken over yet.

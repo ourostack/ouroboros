@@ -4213,6 +4213,8 @@ pub struct DaemonSubagentRuntime {
     pub base: TurnConfig,
     /// When the evidence in `base` was read, and whose local time it gives.
     pub turn_clock: ouro_core::TurnClock,
+    /// The turn these sub-agents stand still with.
+    pub turn: Option<CancelToken>,
     pub max_depth: u32,
     /// For whom the turn runs.
     pub asked: AskedBy,
@@ -4441,10 +4443,12 @@ fn run_child(
         ),
     );
     let used = Arc::new(Mutex::new(steps.used));
+    let let_go = || saves.children.let_go_of(id);
     let model = Counted {
         inner: &trimmed,
         used: Arc::clone(&used),
         leaving: rt.leaving.clone(),
+        let_go: &let_go,
     };
     let used = || *used.lock().unwrap_or_else(PoisonError::into_inner);
     let deps = TurnDeps {
@@ -4557,7 +4561,8 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         let now = self.rt.clock.now_ms();
         let id = format!("sub-{now}-{}", random_hex(self.rt.rng.as_ref(), 4));
         let cancel = self.scoped(CancelToken::new());
-        let heeds = sub_agent_heeds(&self.rt.store, &parent.session_id, &cancel);
+        let turn = self.rt.turn.as_ref();
+        let heeds = sub_agent_heeds(&self.rt.store, &parent.session_id, turn, &cancel);
         // Held under the id every lookup of this spawner uses, so it reaches what it starts.
         self.children.start(
             &id,

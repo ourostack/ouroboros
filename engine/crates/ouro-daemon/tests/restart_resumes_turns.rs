@@ -2400,6 +2400,50 @@ fn a_turn_waits_for_the_command_that_outlived_its_daemon() {
     assert!(ouro_sandbox::Apart::all(&root.join("state/commands")).is_empty());
 }
 
+/// The command of a job that was told to wait outlives the daemon too, and the next one doesn't let
+/// it go on.
+#[cfg(unix)]
+#[test]
+fn a_command_of_a_job_that_stands_still_does_so_after_a_restart_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let (id, session) = ("handoff-1", "scheduled:handoff-1");
+    let job = json!({"asker": "desk", "job": "Count", "held": "Wait!", "began_ms": 1});
+    store
+        .put_record(ouro_arc::KIND_HAND_OFFS, id, &job)
+        .unwrap();
+    let task: ouro_arc::ScheduledTask = serde_json::from_value(json!({
+        "id": id, "title": "Count", "prompt": "Count", "schedule": "1d", "enabled": true,
+        "next_run_ms": u32::MAX as u64 * 1_000, "one_shot": true, "status": "active",
+        "trust": "friend",
+    }))
+    .unwrap();
+    store.create_scheduled_task(&task).unwrap();
+    let endless = "while :; do printf x >> ticks; sleep 0.05; done";
+    let shell = call("shell", json!({"command": endless}));
+    save(&store, session, &[asked(AFTER_CALL), shell]);
+    cut_off(&store, session, AFTER_CALL, 1, false);
+    let command = apart(&root, AFTER_CALL, endless);
+    let mut runs = run_apart(&command);
+    let ticks = || std::fs::metadata(root.join("ticks")).map_or(0, |ticks| ticks.len());
+    crate::patience::until("the command starts", || ticks() > 3);
+
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let model = Arc::new(NoteModel(Arc::new(Stuck(None)), Mutex::default()));
+    let _server = ControlServer::start(daemon, model, None, ControlConfig::default()).unwrap();
+    let mut last = ticks();
+    crate::patience::until("the command stands still", || {
+        std::thread::sleep(Duration::from_millis(500));
+        std::mem::replace(&mut last, ticks()) == last
+    });
+    let turn = store.poll_turn_attempt(AFTER_CALL).unwrap().unwrap();
+    assert_eq!(turn.status, TurnStatus::Running);
+    assert_eq!(command.stands(), ouro_sandbox::Stands::Runs);
+    command.stop().unwrap();
+    runs.wait().unwrap();
+}
+
 #[test]
 fn a_turn_every_restart_cut_off_is_given_up_and_told() {
     let dir = tempfile::tempdir().unwrap();

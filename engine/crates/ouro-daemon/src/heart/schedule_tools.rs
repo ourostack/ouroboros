@@ -299,6 +299,7 @@ impl ScheduleTools {
                 "cwd": run.cwd,
                 "shows": (!run.text.is_empty()).then(|| self.brief(&run.text)),
             }))),
+            "stands_still": hand_off::of(&self.store, &task.id).and_then(|job| job.held),
             "watch": watch.map(|m| said(json!({
                 "wake_on": m.wake_on,
                 "job_id": (m.wake_on != WakeOn::Event).then_some(&m.job_id),
@@ -785,6 +786,7 @@ impl ScheduleTools {
                     "cwd": run.cwd,
                     "shows": run.text,
                 })),
+                "stands_still": hand_off::of(&self.store, &task.id).and_then(|job| job.held),
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
                     if let Some((_, runs, _)) = theirs {
@@ -1278,6 +1280,7 @@ impl ScheduleTools {
             .store
             .cancel_scheduled_task_from(id)
             .map_err(|e| e.to_string())?;
+        hand_off::let_go_cancelled(&self.store, id);
         let noted = asks::note_cancel(&self.store, id, ctx.starting_session());
         if let Some(jobs) = self.jobs.as_deref().filter(|_| runs_here) {
             let root = self.bundle_root.as_deref();
@@ -1810,7 +1813,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "hand_off",
-                "Move a job of more than a few minutes out of this chat, tell them you're on it and keep answering here. It has your tools and this turn's trust. You are woken when it ends, asks something or goes quiet, so never wait for it; for a part you need before you reply, use a sub-agent. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on; `cancel_scheduled_task` stops one.",
+                "Move a job of more than a few minutes out of this chat, tell them you're on it and keep answering here. It has your tools and this turn's trust. You are woken when it ends, asks something or goes quiet, so never wait for it; for a part you need before you reply, use a sub-agent. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on, and `say` \"wait\" holds one until \"go on\"; `cancel_scheduled_task` stops one.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1823,7 +1826,7 @@ impl ToolExecutor for ScheduleTools {
                         "to": {"type": "string", "description": format!("A coding tool to do the job instead of you ({to}). Needs Family trust and cwd.")},
                         "cwd": {"type": "string", "description": "With to: the full path of an existing folder it works in. Put what it needs from the plan in job: a coding tool can't look it up."},
                         "tries": {"type": "integer", "minimum": 1, "description": "Copies doing the same job side by side, each its own way."},
-                        "id": {"type": "string", "description": "The job. `list_scheduled_tasks` shows what it asks; wrote has whole what a reply hid."},
+                        "id": {"type": "string", "description": "The job. `list_scheduled_tasks` shows what it asks, and in `stands_still` the words that hold it; wrote has whole what a reply hid."},
                         "say": {"type": "string", "description": "Pass on a person's answer in their words."},
                         "ask": {"type": "string", "description": "Inside a job: the one question it can't go on without. End your turn after it."}
                     }

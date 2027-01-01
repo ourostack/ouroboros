@@ -3,6 +3,7 @@
 //! that keeps its structured body, and cancelling the turn stops the command it is running.
 //! Each test returns early on a host that cannot enforce the sandbox profile.
 
+use crate::patience::until;
 use ouro_arc::ArcStore;
 use ouro_core::exec::*;
 use ouro_core::hooks::Hooks;
@@ -12,7 +13,9 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::*;
 use ouro_core::turn::*;
 use ouro_hands::*;
-use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
+use ouro_sandbox::{
+    Apart, Asked, Capabilities, CommandSpec, HostOs, NetworkScope, Sandbox, SandboxSpec,
+};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -394,6 +397,62 @@ fn what_a_command_of_unknown_end_printed_does_not_stay() {
     let told = wait_for(&command, &asked, &asks, false, &turn, &place, &redactor);
     assert!(
         told.content.contains("may or may not have finished"),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_command_that_runs_apart_stands_still_goes_on_and_ends_as_its_turn_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let ticks = || std::fs::metadata(dir.path().join("ticks")).map_or(0, |ticks| ticks.len());
+    let endless = "while :; do printf x >> ticks; sleep 0.05; done";
+    let asked = Asked {
+        turn: "k".into(),
+        session: "s".into(),
+        call: "c".into(),
+        spec: SandboxSpec::unsandboxed("owner"),
+        command: CommandSpec::new("/bin/sh", &["-c", endless], dir.path()),
+        capabilities: Capabilities {
+            os: HostOs::current(),
+            native: None,
+            containers: Vec::new(),
+        },
+        overflow_dir: None,
+    };
+    let command = Apart::ask(&dir.path().join("commands/c"), &asked).unwrap();
+    let place = Place::new(dir.path(), dir.path(), None);
+    let (asks, redactor) = (AsksApart::new(|| false), SecretRedactor::new());
+    let (turn, pause) = (CancelToken::new(), Arc::new(Pause::default()));
+    turn.heed_pause(&pause);
+    let goes_on = |what: &str| {
+        let before = ticks();
+        until(what, || ticks() > before + 3);
+    };
+    let stands_still = || {
+        let mut last = ticks();
+        until("the command stands still", || {
+            std::thread::sleep(Duration::from_millis(500));
+            std::mem::replace(&mut last, ticks()) == last
+        });
+    };
+    let told = std::thread::scope(|scope| {
+        // As the process of its own that runs it does.
+        scope.spawn(|| Apart::at(command.folder()).run());
+        let told =
+            scope.spawn(|| wait_for(&command, &asked, &asks, false, &turn, &place, &redactor));
+        goes_on("the command starts");
+        pause.pause();
+        stands_still();
+        pause.carry_on();
+        goes_on("the command goes on");
+        pause.pause();
+        stands_still();
+        pause.stop_commands();
+        told.join().unwrap()
+    });
+    assert!(told.is_error, "{told:?}");
+    assert!(
+        told.content.contains("because of what they just wrote"),
         "{told:?}"
     );
 }

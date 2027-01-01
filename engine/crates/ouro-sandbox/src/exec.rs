@@ -238,6 +238,21 @@ fn try_remove_container(c: &ContainerHandle) -> std::io::Result<()> {
     }
 }
 
+/// Runs `verb` on the container, such as `pause`.
+pub(crate) fn on_container(c: &ContainerHandle, verb: &str) -> std::io::Result<()> {
+    let status = Command::new(c.runtime.binary())
+        .args([verb, &c.name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    match status.success() {
+        true => Ok(()),
+        false => Err(std::io::Error::other(format!(
+            "container {verb} returned {status}"
+        ))),
+    }
+}
+
 pub(crate) fn start(command: &mut Command) -> std::io::Result<Child> {
     #[cfg(unix)]
     {
@@ -266,6 +281,21 @@ pub(crate) fn run_until(
     _deadline: Option<Instant>,
 ) -> Result<RunOutput, SandboxError> {
     let mut launch = launch;
+    let Some(stops) = cancel.may_start_command() else {
+        return Ok(RunOutput {
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            timed_out: false,
+            cancelled: true,
+            backend: launch.backend.name(),
+            fell_back,
+            overflow_artifact: None,
+            cut_streams: Vec::new(),
+        });
+    };
     #[cfg(not(windows))]
     launch
         .command
@@ -302,6 +332,13 @@ pub(crate) fn run_until(
     #[cfg(not(windows))]
     let deadline = Instant::now() + limit;
     let (mut timed_out, mut cancelled) = (false, false);
+    // Only the time it really stood still for doesn't count.
+    let (mut still_since, mut stood_still) = (None::<Instant>, Duration::ZERO);
+    let mut frozen = false;
+    let (mut try_again, mut look_again) = (Instant::now(), Instant::now());
+    // A second: slugger-mini-ouroboros-3854, 2026-12-31, an estimate, soon enough for whoever
+    // waits and seldom enough for a container that can't be paused.
+    let second = Duration::from_secs(1);
     loop {
         #[cfg(unix)]
         let ended = procinfo::exited(&mut child);
@@ -310,9 +347,28 @@ pub(crate) fn run_until(
         if !matches!(ended, Ok(false)) {
             break;
         }
-        if cancel.is_cancelled() {
+        let mut stopped = cancel.is_cancelled() || cancel.command_stops() != stops;
+        let pause = cancel.is_paused();
+        let now = Instant::now();
+        if !stopped && pause != frozen && now >= try_again {
+            if foreground.freeze(pause) {
+                frozen = pause;
+                stood_still += still_since.take().map_or(Duration::ZERO, |s| s.elapsed());
+                still_since = pause.then(Instant::now);
+            } else {
+                try_again = now + second;
+            }
+        }
+        if pause && now >= look_again {
+            stopped |= cancel.must_stop();
+            look_again = now + second;
+        }
+        if pause {
+            cancel.beat();
+        }
+        if stopped {
             cancelled = true;
-        } else if Instant::now() >= deadline {
+        } else if still_since.is_none() && Instant::now() >= deadline + stood_still {
             timed_out = true;
         }
         if cancelled || timed_out {
@@ -455,6 +511,7 @@ pub fn spawn_detached(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use ouro_core::Pause;
 
     fn worker(script: &str, turn: &CancelToken, timeout_ms: u64) -> RunOutput {
         #[cfg(target_os = "macos")]
@@ -571,6 +628,113 @@ mod tests {
             assert!(ends(pid), "{pid} survived: {out:?}");
         }
         assert_eq!(lines.next(), Some("cleaned"), "{out:?}");
+    }
+
+    #[test]
+    fn a_paused_command_carries_on_and_its_limit_leaves_out_the_pause() {
+        let turn = CancelToken::new();
+        let pause = Arc::new(Pause::default());
+        turn.heed_pause(&pause);
+        let cancel = turn.clone();
+        let script = "for i in 1 2 3 4 5 6 7 8 9 10; do echo $i; sleep 0.2; done";
+        let thread = std::thread::spawn(move || worker(script, &turn, 8_000));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cancel.beats() < 2 && !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pause.pause();
+        std::thread::sleep(Duration::from_secs(9));
+        assert!(!thread.is_finished(), "it ran on or was stopped");
+        pause.carry_on();
+        let out = thread.join().unwrap();
+        assert!(!out.timed_out && !out.cancelled, "{out:?}");
+        assert_eq!(out.stdout.lines().last(), Some("10"), "{out:?}");
+    }
+
+    #[test]
+    fn a_paused_command_they_stop_cleans_up_and_leaves_nothing_frozen() {
+        let turn = CancelToken::new();
+        let cancel = turn.clone();
+        // Its worker has a group of its own and goes on after it is told, so it must be killed.
+        let script = r#"
+            trap 'echo cleaned; exit 0' TERM
+            /usr/bin/perl -e '$SIG{TERM} = sub { print "told\n" }; setpgrp(0, 0); $| = 1; print "$$\n"; sleep 1 for 1..30' &
+            wait
+        "#;
+        let pause = Arc::new(Pause::default());
+        turn.heed_pause(&pause);
+        let thread = std::thread::spawn(move || worker(script, &turn, 10_000));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // The first beat starts the command; the next is the worker reporting readiness.
+        while cancel.beats() < 2 && !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pause.pause();
+        std::thread::sleep(Duration::from_millis(500));
+        pause.stop_commands();
+        let stopped = Instant::now();
+        let out = thread.join().unwrap();
+        assert!(stopped.elapsed() < Duration::from_secs(15), "{out:?}");
+        assert!(out.cancelled, "{out:?}");
+        let mut lines = out.stdout.lines();
+        assert!(ends(lines.next().unwrap()), "{out:?}");
+        let said: Vec<_> = lines.collect();
+        assert!(
+            said.contains(&"cleaned") && said.contains(&"told"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_command_they_stop_before_it_starts_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let script = format!("touch '{}'", marker.display());
+        for paused in [false, true] {
+            let turn = CancelToken::new();
+            let pause = Arc::new(Pause::default());
+            turn.heed_pause(&pause);
+            if paused {
+                pause.pause();
+            } else {
+                pause.stop_commands();
+            }
+            let out = std::thread::scope(|scope| {
+                let command = scope.spawn(|| worker(&script, &turn, 10_000));
+                if paused {
+                    std::thread::sleep(Duration::from_millis(500));
+                    pause.stop_commands();
+                    pause.carry_on();
+                }
+                command.join().unwrap()
+            });
+            assert!(out.cancelled, "{out:?}");
+            assert!(!marker.exists(), "paused: {paused}");
+        }
+    }
+
+    #[test]
+    fn a_paused_command_ends_when_the_daemon_stops() {
+        let turn = CancelToken::new();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stops = Arc::clone(&stopping);
+        let pause = Arc::new(Pause::new(move || stops.load(Ordering::SeqCst)));
+        turn.heed_pause(&pause);
+        let cancel = turn.clone();
+        let thread = std::thread::spawn(move || worker("sleep 30", &turn, 40_000));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cancel.beats() < 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pause.pause();
+        std::thread::sleep(Duration::from_millis(1_500));
+        let early = thread.is_finished();
+        stopping.store(true, Ordering::SeqCst);
+        let told = Instant::now();
+        let out = thread.join().unwrap();
+        assert!(!early, "{out:?}");
+        assert!(out.cancelled, "{out:?}");
+        assert!(told.elapsed() < Duration::from_secs(15), "{out:?}");
     }
 
     #[test]
