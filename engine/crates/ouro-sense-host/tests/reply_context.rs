@@ -2,6 +2,7 @@
 //! said, recalled from the host's own journals (or taken from the sense), else only its id.
 
 use crate::common::*;
+use ouro_arc::InboundEvent;
 use ouro_core::exec::{Clock, ManualClock, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
@@ -204,6 +205,23 @@ fn a_reply_to_a_refused_message_says_so_without_its_words() {
     chat.say(DM, "dana-ext", "in-3", "hello?", quoting);
     let last = chat.last();
     assert!(last.contains(gone) && !last.contains("SECRET"), "{last}");
+    // Read again alone, it was answered: the refusal was of what it was read together with.
+    chat.say(DM, "dana-ext", "in-5", "lunch?", json!({}));
+    refuse("in-5");
+    let again = json!({"params": inbound("imessage", DM, "dana-ext", "in-5#alone", "lunch?")});
+    let again = InboundEvent {
+        transport: "imessage",
+        idempotency_key: "imessage:imessage:in-5#alone",
+        payload: &again,
+    };
+    chat.rig.store.record_inbound(&again, 2).unwrap();
+    chat.reply(DM, "dana-ext", "in-6", "well?", "in-5");
+    assert!(chat.last().contains(gone), "{}", chat.last());
+    let key = again.idempotency_key;
+    chat.rig.store.begin_turn(key, 3, 3).unwrap();
+    chat.rig.store.complete_turn(key).unwrap();
+    chat.reply(DM, "dana-ext", "in-7", "well?", "in-5");
+    assert!(chat.last().contains("\"lunch?\""), "{}", chat.last());
     // The same id in another chat is another message.
     chat.say(
         "iMessage;-;other",

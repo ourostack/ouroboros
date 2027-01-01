@@ -363,7 +363,7 @@ pub fn picture(result: &Value, refused: Option<u64>, now_ms: u64) -> Option<Stri
         let (Some(refused), Some(quote)) = (refused, owed["quote"].as_str()) else {
             continue;
         };
-        // friends rounds the age down to a second. One with no age may be the refused one.
+        // friends rounds the age to a second. One with no age may be the refused one.
         let age_ms = owed["ageSeconds"].as_u64().map(|s| s.saturating_mul(1_000));
         if age_ms.is_none_or(|age| now_ms.saturating_sub(age) <= refused.saturating_add(1_000)) {
             text = text.replace(&format!("(\"{quote}\")"), NOT_QUOTED);

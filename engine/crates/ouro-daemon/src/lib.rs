@@ -7226,13 +7226,14 @@ impl Daemon {
         let room = friends_living::room_of(req)?;
         self.tell_roster(req, &room);
         let args = json!({ "room": room, "self": self.bundle().agent.name });
+        // Before the call: read after a slow one, a refused message would seem newer than its refusal.
+        let now_ms = self.clock.now_ms();
         let result = self
             .mcp_tools
             .call(friends_living::FRIENDS_SERVER, "perceive", args)?
             .ok()?;
         let reply = req.reply_to.as_ref()?;
         let transport = req.transport.as_deref().unwrap_or(&reply.sense);
-        let now_ms = self.clock.now_ms();
         let arc = self.arc_store().ok();
         // With no answer from the records, any message may be the refused one.
         let refused = arc
