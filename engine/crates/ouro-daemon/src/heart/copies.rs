@@ -721,6 +721,8 @@ struct State {
     peers: BTreeMap<String, Peer>,
     /// When the other notes were last read.
     read_ms: u64,
+    /// When the last read of them began, whether or not it got them.
+    tried_ms: u64,
     /// When this copy's own note last reached the remote.
     noted_ms: u64,
     notes: u32,
@@ -1747,12 +1749,14 @@ impl Copies {
                 state.settle_until = now + SETTLE;
             }
             state.read_ms = from;
+            state.tried_ms = from;
             state.move_claims(told, Stage::Heard);
             state.blind_since = None;
             state.acts_blind = false;
         } else if !self.stop.load(Ordering::SeqCst) {
             // A read cut off because this copy stops says nothing of the remote.
             state.blind_since = state.blind_since.or(Some(now));
+            state.tried_ms = from;
         }
         // Only a read started with the sense back can release it. Time asleep alone
         // isn't an outage, and a failed push mustn't strand a returning listener.
@@ -2273,6 +2277,10 @@ impl Copies {
         // another copy may have done it while this one was busy.
         let person_waits = sense.is_some() && home.is_none();
         let look = ahead > 0 || (!person_waits && state.heard_within(now, SILENT));
+        // A fetch that fails for one ref still brings the others, but never moves `read_ms`.
+        // Once this copy acts without a whole read, as [`State::unsure`] says, a try is enough.
+        let blind = state.misses_word(now) && !state.unsure(now);
+        let looked = if blind { state.tried_ms } else { state.read_ms };
         // A copy whose turns are all busy lets its messages go and may take one up at any moment, so
         // a message is claimed before it is begun by any copy but the first to hear of it in line.
         let claims = sense.is_some()
@@ -2287,7 +2295,7 @@ impl Copies {
                 return None;
             }
             state.claimed.insert(key.into());
-        } else if look && asks != Asks::Now && state.read_ms < first + ahead * TURN_TO_ACT {
+        } else if look && asks != Asks::Now && looked < first + ahead * TURN_TO_ACT {
             drop(state);
             self.kick();
             return Some(Say::Wait);

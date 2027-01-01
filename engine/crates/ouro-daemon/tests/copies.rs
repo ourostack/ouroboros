@@ -705,6 +705,49 @@ fn total(copies: &[&Copy], what: &str) -> usize {
     copies.iter().map(|c| c.asked(what)).sum()
 }
 
+/// A git that dies holding a ref leaves a lock that fails every later fetch of that ref.
+mod left_lock {
+    use super::*;
+    use std::time::SystemTime;
+
+    /// Leaves a lock of `age` on `machine`'s own ref in its own notes' repository.
+    fn leave(w: &World, machine: &str, age: Duration) -> PathBuf {
+        let refs = w.root(machine).join("state/copies.git/refs/ouro/copies");
+        std::fs::create_dir_all(&refs).unwrap();
+        let lock = refs.join(format!("{machine}.lock"));
+        let file = std::fs::File::create(&lock).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+        lock
+    }
+
+    #[test]
+    fn an_old_lock_is_not_removed_just_because_a_fetch_fails() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        a.remind("bins", T0 + 10 * MINUTE);
+        w.pass(2 * MINUTE, &[&a, &b]);
+        let lock = leave(&w, "mini", Duration::from_secs(60 * 60));
+        w.pass(9 * MINUTE, &[&a, &b]);
+        assert!(lock.exists());
+        assert!(!a.copies.observing());
+        assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 0));
+    }
+
+    #[test]
+    fn a_fresh_one_is_left_alone_and_the_due_task_still_starts_once() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        a.remind("bins", T0 + 10 * MINUTE);
+        w.pass(2 * MINUTE, &[&a, &b]);
+        // As a git still at work would hold it.
+        let lock = leave(&w, "mini", Duration::ZERO);
+        w.pass(9 * MINUTE, &[&a, &b]);
+        assert!(lock.exists());
+        assert!(!a.copies.observing(), "every read of the notes fails");
+        assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 0));
+    }
+}
+
 fn check_peer(copy: &Copy, areas: &[&str]) {
     let lines = areas
         .iter()

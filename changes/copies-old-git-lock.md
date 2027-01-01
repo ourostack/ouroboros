@@ -1,0 +1,1 @@
+- When a copy cannot fetch all of its notes, its own scheduled tasks can proceed after about 3 minutes, as when the remote cannot be reached. As with other outages, another copy may also run the work.
