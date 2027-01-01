@@ -77,9 +77,19 @@ fn note(pid: u32, container: Option<&ContainerHandle>) -> Option<PathBuf> {
         "pid": pid,
         "start": procinfo::inspect(pid).ok().flatten().map_or(0, |p| p.start_token),
         "container": container.map(|c| json!({"runtime": c.runtime, "name": c.name})),
+        "birth": birth(pid),
     });
     std::fs::write(&path, command.to_string()).ok()?;
     Some(path)
+}
+
+fn birth(_pid: u32) -> Option<(i64, i32)> {
+    #[cfg(target_os = "macos")]
+    {
+        procinfo::inspect_birth(_pid).ok().flatten()
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
 }
 
 /// Starts `launch` once `note` has written its process down. Until then the process only waits,
@@ -183,9 +193,31 @@ pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> usize {
             let Ok(found) = procinfo::inspect(pid) else {
                 continue;
             };
-            if found.is_some_and(|p| p.start_token != 0 && command["start"] == p.start_token) {
-                if crate::exec::try_kill_tree_if(pid, None, |info| {
-                    command["start"] == info.start_token
+            let matching = found.is_some_and(|_p| {
+                #[cfg(target_os = "macos")]
+                {
+                    true
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    _p.start_token != 0 && command["start"] == _p.start_token
+                }
+            });
+            if matching {
+                if crate::exec::try_kill_tree_checked(pid, None, |info| {
+                    #[cfg(not(target_os = "macos"))]
+                    if command["start"] != info.start_token {
+                        return Ok(false);
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = info;
+                        let birth = serde_json::from_value::<(i64, i32)>(command["birth"].clone())
+                            .map_err(std::io::Error::other)?;
+                        Ok(procinfo::inspect_birth(pid)? == Some(birth))
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    Ok(true)
                 })
                 .is_err()
                 {

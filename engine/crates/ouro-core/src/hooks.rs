@@ -1232,6 +1232,22 @@ pub fn child_identity(child: &Child) -> std::io::Result<ChildIdentity> {
     }
 }
 
+/// Signals the original launcher and its workers without synchronously reaping it.
+pub fn signal_process_group(child: &mut Child, _identity: &ChildIdentity) -> std::io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        crate::process_tree::stop_child(child, &_identity.inner)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        if child.try_wait()?.is_some() {
+            return Ok(false);
+        }
+        kill_group(child.id());
+        child.kill().map(|()| true)
+    }
+}
+
 /// Stops a child launched with [`own_process_group`] and everything it started, then reaps it.
 pub fn stop_process_group(child: &mut Child, _identity: &ChildIdentity) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
