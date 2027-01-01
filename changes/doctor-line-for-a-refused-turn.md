@@ -1,0 +1,1 @@
+- When a model refused a turn, `ouro doctor` no longer says not to switch models, which Ouroboros now does itself. It says to see what the sender is still owed and, if there is one, to get there a properly different way.
