@@ -3367,6 +3367,15 @@ impl Trust {
         }
     }
 
+    /// The level as the least a call needs, in the names a turn's context uses.
+    pub fn at_least(self) -> String {
+        match self {
+            Self::Own => "Own or Family trust".into(),
+            Self::Family => "Family trust".into(),
+            _ => format!("{self:?} trust or higher"),
+        }
+    }
+
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|level| level.as_str() == name)
     }

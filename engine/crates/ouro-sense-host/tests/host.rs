@@ -1049,7 +1049,7 @@ fn a_friend_can_take_back_a_call_only_the_owner_can_approve() {
     let (client, rec) = connected(&rig, text_caps());
     let bob = |key: &str, text: &str| inbound("chat-dm", "c1", "bob-ext", key, text);
     for (n, (key, text, said)) in [
-        ("f1", "pay Robin", "Family trust or higher"),
+        ("f1", "pay Robin", "Approval needs: Family trust"),
         ("f2", "1", "higher trust"),
         ("f3", "2", "approved=false"),
     ]
