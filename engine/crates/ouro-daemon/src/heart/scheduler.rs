@@ -1526,17 +1526,13 @@ impl BackgroundScheduler {
         let last = self.swept_at_ms.load(Ordering::SeqCst);
         let hourly = last == 0 || now_ms.saturating_sub(last) >= EVERY_MS;
         // Look up the release hourly. A server that was busy or still cold can switch on
-        // a later idle tick, without another network lookup or blocking a turn.
-        if self.daemon.mcp_tools().update_due(hourly)
-            && (hourly || self.daemon.active_turns(None).is_empty())
-        {
+        // a later tick, without another network lookup or blocking a turn.
+        if self.daemon.mcp_tools().update_due(hourly) {
             let daemon = Arc::clone(&self.daemon);
             std::thread::spawn(move || {
                 let root = daemon.bundle().root();
                 let turn = turn_of(daemon.copies(), root, "mcp-updates");
-                daemon
-                    .mcp_tools()
-                    .check_updates(hourly, turn, || daemon.active_turns(None).is_empty());
+                daemon.mcp_tools().check_updates(hourly, turn);
             });
         }
         if !hourly {

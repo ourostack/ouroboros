@@ -1,0 +1,1 @@
+A new Friends release goes in while other turns are running. Before, it waited until the agent was doing nothing at all, which on a busy day could take hours. It now waits only for a call that Friends is still answering, and `sense_status` and `ouro-v2 doctor` say when it does.
