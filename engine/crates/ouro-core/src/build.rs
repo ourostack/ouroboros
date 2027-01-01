@@ -19,6 +19,23 @@ pub const VERSION: &str = match option_env!("OURO_V2_VERSION") {
     _ => env!("CARGO_PKG_VERSION"),
 };
 
+/// Which build this is, told apart from every other: the release tag, or the commit of a build no
+/// release job made. All of those have the same [`VERSION`].
+pub fn identity() -> String {
+    if option_env!("OURO_V2_VERSION").is_some_and(|v| !v.is_empty()) {
+        return VERSION.into();
+    }
+    source_build(commit())
+}
+
+fn source_build(commit: &str) -> String {
+    match commit {
+        "unknown" => "a source build".into(),
+        // 12: arimendelow 2026-12-27, Git's usual short length for a repository this size; guess.
+        commit => format!("source build {}", commit.get(..12).unwrap_or(commit)),
+    }
+}
+
 /// Records the commit this binary was built from; the first call wins.
 pub fn set_commit(commit: &'static str) {
     let _ = COMMIT.set(commit);
@@ -60,5 +77,15 @@ mod tests {
         set_commit("");
         assert_eq!(commit(), "unknown");
         assert!(describe("x").starts_with(&format!("x {VERSION} (")));
+    }
+
+    #[test]
+    fn two_source_builds_are_told_apart_by_commit() {
+        assert_eq!(source_build("unknown"), "a source build");
+        assert_eq!(
+            source_build("0123456789abcdef"),
+            "source build 0123456789ab"
+        );
+        assert_ne!(identity(), VERSION, "tests run in a source build");
     }
 }

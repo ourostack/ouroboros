@@ -457,6 +457,10 @@ jobs:
           cargo tree --locked -p ouro-providers -e normal > "$RUNNER_TEMP/tree.txt"
           if grep -E 'rusqlite|libsqlite3-sys' "$RUNNER_TEMP/tree.txt"; then exit 1; fi
 
+      - name: Check which change notes a release carries
+        if: matrix.os == 'ubuntu-latest' && matrix.slice == 1
+        run: python3 tools/test_release_changes.py
+
       - name: Acyclic layer & public lockfile check
         if: matrix.os == 'ubuntu-latest' && matrix.slice == 1
         run: |

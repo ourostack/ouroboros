@@ -392,11 +392,12 @@ class Round(unittest.TestCase):
         """The whole script, with stand-ins for what it starts. The gate runs in the background and ends last here."""
         programs = {"cargo": '''while [ "$1" != --target ]; do shift; done
 [ "$2" != "${BREAKS:-}" ] || exit 101
-mkdir -p "target/$2/release"; printf '#!/bin/bash\\necho "{\\\\"tool\\\\":\\\\"ouro-v2\\\\"}"\\n' > "target/$2/release/ouro-v2"; chmod +x "target/$2/release/ouro-v2"''',
+mkdir -p "target/$2/release"; printf '#!/bin/bash\\necho "{\\\\"tool\\\\":\\\\"ouro-v2\\\\"}"; exit\\n' > "target/$2/release/ouro-v2"; cat "$OURO_V2_CHANGES" >> "target/$2/release/ouro-v2"; chmod +x "target/$2/release/ouro-v2"''',
                     "rustup": "", "codesign": "", "file": "echo Mach-O ${KIND:-x86_64}"}
-        for breaks, code in ({}, 0), ({"GATE": "1"}, r.GATE), ({"BREAKS": r.MAC_TARGETS[0]}, r.COMPILE), ({"BREAKS": r.MAC_TARGETS[1]}, r.COMPILE), ({"KIND": "arm64"}, 1):
+        for breaks, code in ({}, 0), ({"GATE": "1"}, r.GATE), ({"BREAKS": r.MAC_TARGETS[0]}, r.COMPILE), ({"BREAKS": r.MAC_TARGETS[1]}, r.COMPILE), ({"KIND": "arm64"}, 1), ({"NOTES": "{}"}, 1):
             with self.subTest(breaks), tempfile.TemporaryDirectory() as home:
                 for path, text in {**{f"bin/{name}": f"#!/bin/bash\n{text}\n" for name, text in programs.items()}, "engine/crates/ouro-core/release-binaries.txt": "ouro-v2\n", "engine/tools/package-release.py": "",
+                                   "engine/tools/release_changes.py": "import os, sys\nopen(sys.argv[2], 'w').write(os.environ.get('NOTES', '\"version\": \"%s\"' % sys.argv[1]))\n",
                                    "engine/tools/lived-in/run_lived_in.py": "import os, sys, time\ntime.sleep(0.5)\nsys.exit(int(os.environ.get('GATE', '0')))\n"}.items():
                     os.makedirs(os.path.dirname(os.path.join(home, path)), exist_ok=True)
                     with open(os.path.join(home, path), "w") as file:

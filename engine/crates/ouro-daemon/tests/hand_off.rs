@@ -1688,8 +1688,11 @@ fn nobody_is_woken_twice_when_a_wait_is_running() {
         .unwrap();
     let last = chat.requests().pop().unwrap();
     let heard: Vec<String> = last.messages.iter().map(|m| m.text()).collect();
-    let news = heard.iter().filter(|t| t.contains("Tram A it is.")).count();
-    assert_eq!(news, 1, "{heard:#?}");
+    let mut news = heard.iter().filter(|t| t.contains("Tram A it is."));
+    // It comes with the time it is now.
+    let told = news.next().unwrap();
+    assert!(told.contains("time_utc: 2026-12-27T17:00:03Z"), "{told}");
+    assert_eq!(news.count(), 0, "{heard:#?}");
     w.settle();
     assert_eq!(w.sent(), Vec::<String>::new());
 }

@@ -15,9 +15,12 @@ compile() {
 verify() {
   python3 engine/tools/package-release.py verify-binaries \
     --bin-dir "$1" --version "$OURO_V2_VERSION" --commit "$(git rev-parse HEAD)"
+  grep -aqF "\"version\": \"$OURO_V2_VERSION\"" "$1/ouro-v2" || { echo "$1/ouro-v2 carries no change notes" >&2; return 1; }
 }
 # Here already, unless this commit changes the toolchain.
 (cd engine && { rustup show active-toolchain || rustup toolchain install; } && rustup target add "$ARM" "$INTEL")
+export OURO_V2_CHANGES="$HOME/changes.json"
+python3 engine/tools/release_changes.py "$OURO_V2_VERSION" "$OURO_V2_CHANGES"
 compile "$ARM"
 # Signed for real only once it's merged. Until then it's under the same rules with nobody's name on it, so the gate meets
 # what macOS refuses a hardened program.

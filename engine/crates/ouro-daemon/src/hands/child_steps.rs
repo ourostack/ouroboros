@@ -12,7 +12,7 @@ use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{Cause, TurnConfig};
 use ouro_core::{
     CancelToken, ContentBlock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, SubagentSpec, SystemBlock, Trust, Usage,
+    ModelStream, SubagentSpec, SystemBlock, Trust, TurnClock, Usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -201,4 +201,16 @@ impl Saves<'_> {
 pub(crate) fn own(history: &[Message], id: &str) -> usize {
     let opening = |m: &Message| resume::turn_key(m) == Some(id);
     history.iter().position(opening).unwrap_or(history.len())
+}
+
+/// The time sub-agent `id`, which goes on, was last given. Steps an earlier version saved don't say,
+/// so it gets the time at once.
+pub(crate) fn last_clock(history: &[Message], id: &str, steps: &Steps) -> TurnClock {
+    let mut own = history[own(history, id)..].iter().rev();
+    own.find_map(|m| m.turn_clock.clone())
+        .unwrap_or_else(|| TurnClock {
+            shown_ms: 0,
+            friend_id: steps.asked.friend.clone(),
+            approval_id: None,
+        })
 }

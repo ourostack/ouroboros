@@ -4211,6 +4211,8 @@ pub struct DaemonSubagentRuntime {
     pub bundle_root: PathBuf,
     pub context_budget: ContextBudget,
     pub base: TurnConfig,
+    /// When the evidence in `base` was read, and whose local time it gives.
+    pub turn_clock: ouro_core::TurnClock,
     pub max_depth: u32,
     /// For whom the turn runs.
     pub asked: AskedBy,
@@ -4406,7 +4408,12 @@ fn run_child(
         Ok(Before::Approval(_)) => return saves.children.cannot_go_on(id),
         Err(e) => return ended(SubagentStatus::Failed, e.to_string()),
     };
-    let opening = crate::resume::mark(Message::user_text(opening), id);
+    let mut opening = crate::resume::mark(Message::user_text(opening), id);
+    opening.turn_clock = Some(if goes_on {
+        child_steps::last_clock(&history, id, &steps)
+    } else {
+        rt.turn_clock.clone()
+    });
     let approvals = MemoryApprovalStore::default();
     let tools = NarrowedTools::new(Arc::clone(&rt.tools), spec.allowed_tools);
     let child_tools = LastCalls::new(Arc::new(tools), rt.leaving.clone());
@@ -4461,6 +4468,9 @@ fn run_child(
         steps.used = used();
         saves.step(&mut steps, &cfg, &trimmed.saved(history), &mut calls);
     };
+    // One started late in a long turn has that turn's old time from its first request, and one that
+    // goes on after a restart has the time it was last given.
+    let mut first = true;
     let result = run_turn_observed(
         &deps,
         &cfg,
@@ -4469,7 +4479,17 @@ fn run_child(
         TurnObserver {
             on_step_complete: Some(&mut step),
             on_call_end: Some(&mut |result| saves.result(&cfg, result)),
-            news: Some(&mut |history| Ok(own_jobs.news(history))),
+            news: Some(&mut |history, step| {
+                step.tool_result |= std::mem::take(&mut first);
+                let time = crate::local_time::news_clock(
+                    &rt.bundle_root,
+                    &rt.redactor,
+                    rt.clock.as_ref(),
+                    step,
+                    false,
+                );
+                Ok(time.into_iter().chain(own_jobs.news(history)).collect())
+            }),
             ..TurnObserver::default()
         },
     );
