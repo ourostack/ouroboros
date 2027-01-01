@@ -37,6 +37,7 @@ const BROWSER_PROGRAM: &str = "mcp/web.cjs";
 /// job that does it: told only to use a card, live models scheduled the work and made none.
 const CARDS: &str = "Track work that outlives a turn as cards on your desk through its `mcp__desk` tools. \
     When someone asks for something that outlasts this turn, put it on a card yourself, in their own words, before you answer; a yes to something you suggested counts like an ask. \
+    A card is `processing` once they've asked for it or said yes, so the work starts; while it's still being talked about it's `drafting`, and nothing starts. \
     schedule_task and hand_off get the work done but don't keep the ask, so make the card first and name it in their prompt. \
     Give it a step for each thing they asked: something you can finish and tell them about by itself, so two things that could finish on different days are two steps. \
     When it's asked again, go back to that card. If you've made a second one, `task_create`'s answer shows the first and the `task_update` that folds yours into it. \
