@@ -61,6 +61,7 @@ struct RecordingModel {
     prompts: Mutex<Vec<String>>,
     evidence: Mutex<Vec<String>>,
     systems: Mutex<Vec<String>>,
+    never_stand_in: Mutex<Vec<Vec<String>>>,
 }
 
 impl RecordingModel {
@@ -71,6 +72,7 @@ impl RecordingModel {
             prompts: Mutex::new(Vec::new()),
             evidence: Mutex::new(Vec::new()),
             systems: Mutex::new(Vec::new()),
+            never_stand_in: Mutex::new(Vec::new()),
         }
     }
 
@@ -121,6 +123,10 @@ impl ModelExecutor for RecordingModel {
                 .map(|block| block.text.as_str())
                 .collect(),
         );
+        self.never_stand_in
+            .lock()
+            .unwrap()
+            .push(request.never_stand_in.clone());
         self.lanes.lock().unwrap().push(request.lane.clone());
         let last_user = request
             .messages
@@ -868,7 +874,11 @@ fn a_recurring_task_runs_while_the_chat_that_made_it_is_busy_and_only_its_own_se
 #[test]
 fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), "tools-agent", json!({}));
+    let root = make_bundle(
+        dir.path(),
+        "tools-agent",
+        json!({"neverStandIn": ["other-model"]}),
+    );
     write_file(
         &root,
         "habits/daily-brief.md",
@@ -1013,6 +1023,8 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
             .any(|e| e.contains("2 reports") && e.contains("sense_status")),
         "{habit_evidence:?}"
     );
+    let never = model.never_stand_in.lock().unwrap().clone();
+    assert!(never.iter().all(|n| n == &["other-model"]), "{never:?}");
     assert_eq!(run_json["receipt"]["paid_turn"], true);
     assert!(
         run_json["summary"]

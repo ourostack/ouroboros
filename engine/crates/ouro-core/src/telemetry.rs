@@ -1,5 +1,6 @@
 //! OTel-compatible structured events and counts-only telemetry.
 
+use crate::exec::{ModelError, TriedModel};
 use crate::redact::SecretRedactor;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -113,6 +114,8 @@ impl PreparationPhase {
     }
 }
 
+const MODEL_BLOCKED: &str = "model_blocked";
+
 impl TelemetryEvent {
     pub fn new(component: &str, name: &str, level: Level, ts_ms: u64) -> Self {
         Self {
@@ -156,6 +159,48 @@ impl TelemetryEvent {
             }
         }
         Some(safe.attr("phases_ms", json!(phases)))
+    }
+
+    /// One model provider's block, however it ended: who was asked with what result, and who
+    /// answered, if anybody did.
+    pub fn model_blocked(
+        component: &str,
+        ts_ms: u64,
+        lane: &str,
+        tried: &[TriedModel],
+        answered_by: Option<&str>,
+    ) -> Self {
+        Self::new(component, MODEL_BLOCKED, Level::Warn, ts_ms)
+            .attr("lane", lane)
+            .attr("category", tried.first().map(|t| t.outcome.as_str()))
+            .attr("tried", json!(tried))
+            .attr("answered_by", answered_by)
+    }
+
+    /// What is kept of a [`Self::model_blocked`]: known categories and models' names, and nothing
+    /// of what was asked or said.
+    pub fn block_summary(&self) -> Option<Self> {
+        if self.name != MODEL_BLOCKED {
+            return None;
+        }
+        let tried = self.attrs.get("tried").cloned().unwrap_or_default();
+        let mut tried: Vec<TriedModel> = serde_json::from_value(tried).unwrap_or_default();
+        for asked in &mut tried {
+            if asked.outcome != TriedModel::NOT_ASKED
+                && asked.was_listed()
+                && ModelError::refusal_category(&asked.outcome).is_none()
+            {
+                asked.outcome = ModelError::UNLISTED_REFUSAL.into();
+            }
+        }
+        let text = |key| self.attrs.get(key).and_then(Value::as_str);
+        Some(Self::model_blocked(
+            &self.component,
+            self.ts_ms,
+            text("lane").unwrap_or_default(),
+            &tried,
+            text("answered_by"),
+        ))
     }
 
     /// OTLP/JSON `LogRecord` shape, ready for an exporter.

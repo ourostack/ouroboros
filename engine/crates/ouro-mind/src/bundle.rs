@@ -138,6 +138,8 @@ pub struct AgentConfig {
     pub desks: BTreeMap<String, Value>,
     /// Other plugins of Desk's repository whose skills the agent wants, by name.
     pub plugins: Vec<String>,
+    /// The models that never take over a turn that another model's provider blocked (`neverStandIn`).
+    pub never_stand_in: Vec<String>,
     /// How long a turn nobody waits on may stand still (`scheduler` in `agent.json`).
     pub scheduler: SchedulerSettings,
     /// Whether the daemon installs a newer `v2-*` release by itself at a lull: on unless
@@ -224,6 +226,13 @@ fn non_blank(v: Option<&Value>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// The strings listed under `key`.
+fn strings(obj: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
+    let listed = obj.get(key).and_then(Value::as_array);
+    let listed = listed.into_iter().flatten().filter_map(Value::as_str);
+    listed.map(str::to_string).collect()
 }
 
 fn parse_auto_update(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> bool {
@@ -457,6 +466,7 @@ const READ_KEYS: &[&str] = &[
     "desk",
     "desks",
     "plugins",
+    "neverStandIn",
     "autoUpdate",
     "presence",
     "scheduler",
@@ -891,14 +901,8 @@ impl Bundle {
                 .and_then(Value::as_object)
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
-            plugins: obj
-                .get("plugins")
-                .and_then(Value::as_array)
-                .map(|names| {
-                    let names = names.iter().filter_map(Value::as_str);
-                    names.map(str::to_string).collect()
-                })
-                .unwrap_or_default(),
+            plugins: strings(&obj, "plugins"),
+            never_stand_in: strings(&obj, "neverStandIn"),
             scheduler: parse_scheduler(&obj, &mut diagnostics),
             auto_update: parse_auto_update(&obj, &mut diagnostics),
         };
