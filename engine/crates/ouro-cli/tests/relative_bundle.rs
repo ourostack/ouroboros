@@ -96,6 +96,20 @@ fn typed(home: &Path, cwd: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+/// `status` once the daemon has answered it. On a busy Mac one that has just started can take longer than `status` waits, and
+/// then it says so in `daemon_silent`.
+fn answered_status(home: &Path, cwd: &Path) -> Value {
+    let started = Instant::now();
+    loop {
+        let status = typed(home, cwd, &["status"]);
+        if status["data"]["daemon_silent"].is_null() || started.elapsed() > Duration::from_secs(60)
+        {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 fn write(file: &Path, text: &str) {
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(file, text).unwrap();
@@ -223,7 +237,7 @@ fn up_synthetic_with_no_agent_makes_one_to_try_that_gives_way_to_a_real_one() {
     assert!(!tryout.exists());
 
     let up = typed(&home, &elsewhere, &["up", "--synthetic"]);
-    let status = typed(&home, &elsewhere, &["status"]);
+    let status = answered_status(&home, &elsewhere);
     let said = typed(&home, &elsewhere, &["run-turn", "--message", "hello there"]);
     let again = typed(&home, &elsewhere, &["up", "--synthetic"]);
     let down = typed(&home, &elsewhere, &["down"]);
