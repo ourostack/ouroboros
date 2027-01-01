@@ -562,6 +562,7 @@ impl World {
     /// a second each here. How long after the first run of `what` a second began, if one did.
     fn taken_over_after(&self, a: &Copy, b: &Copy, what: &str, steps: usize) -> Option<u64> {
         let mut began = None;
+        let calls_a_tool = self.tool.lock().unwrap().is_some();
         let ticking = [a, b].map(|c| (c, Arc::new(AtomicBool::new(false))));
         // Counted from the first run.
         let mut left = steps;
@@ -577,6 +578,16 @@ impl World {
                     }));
                 }
             }
+            // On a busy machine this step's work takes longer. Time that went on meanwhile would
+            // count as time the run stood still.
+            crate::patience::until("each scheduler is done or inside the run", || {
+                total(&[a, b], what) > 1
+                    || ticking.iter().all(|(copy, busy)| {
+                        !busy.load(SeqCst)
+                            || copy.asked(what) > 0 && (!calls_a_tool || copy.is_in_a_call())
+                    })
+            });
+            // What a call says meanwhile comes in real time.
             std::thread::sleep(Duration::from_millis(500));
             match total(&[a, b], what) {
                 0 => {}
@@ -636,6 +647,13 @@ impl World {
 }
 
 impl Copy {
+    /// Whether a turn here is inside a tool call that named its limit.
+    fn is_in_a_call(&self) -> bool {
+        let here = Here::of(&self.daemon, Some(&self.host));
+        let chats = here.sessions.values().map(|(_, progress)| progress);
+        chats.chain(here.others.values()).any(|p| p.call != 0)
+    }
+
     fn shown_in_context(&self, what: &str) -> usize {
         let calls = self.model.asked.lock().unwrap();
         calls
