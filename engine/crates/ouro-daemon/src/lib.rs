@@ -4737,7 +4737,14 @@ impl Daemon {
             );
         }
         ouro_sandbox::note_foreground(commands, hands::tools::child_registry::owner());
-        self.drop_approvals_of_earlier_boots(&arc)?;
+        if let Err(error) = self.drop_approvals_of_earlier_boots(&arc) {
+            // Left alone, one is still withdrawn when its message is sent again.
+            let now = self.clock.now_ms();
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "approvals_not_looked_at", Level::Warn, now)
+                    .attr("error", error.to_string()),
+            );
+        }
         let mut in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
         let left = RefCell::new(BTreeMap::new());
         let elsewhere = arc.elsewhere();
