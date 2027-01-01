@@ -95,6 +95,18 @@ struct State {
     sweep_requests: u64,
     /// The thread looks right now.
     looking: bool,
+    /// Something was booked or a sweep asked for since the last look began.
+    unseen: bool,
+}
+
+/// What the thread still has to look for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    Nothing,
+    /// It looks again every tick.
+    Again,
+    /// It looks right now, or no look has begun since the last booking.
+    Owed,
 }
 
 impl Shared {
@@ -119,6 +131,7 @@ impl Shared {
             .wait_timeout_while(state, tick, |s| !s.stopped)
             .unwrap_or_else(PoisonError::into_inner);
         state.looking = !state.stopped;
+        state.unseen = false;
         state.looking
     }
 }
@@ -157,13 +170,20 @@ impl Replays {
         let mut state = lock(&self.shared.state);
         state.sweeping = true;
         state.sweep_requests += 1;
+        state.unseen = true;
         self.shared.wake.notify_all();
     }
 
-    /// Whether the thread has nothing to look for, and isn't looking.
-    pub(crate) fn rest(&self) -> bool {
+    pub(crate) fn looking(&self) -> Look {
         let state = lock(&self.shared.state);
-        state.booked.is_empty() && !state.sweeping && !state.looking
+        let waits = !state.booked.is_empty() || state.sweeping;
+        if state.looking || waits && state.unseen {
+            Look::Owed
+        } else if waits {
+            Look::Again
+        } else {
+            Look::Nothing
+        }
     }
 
     /// Requests so far; a sweep reads it before it starts and hands it to [`Self::end_sweep`].
@@ -205,6 +225,7 @@ impl Replays {
 
     fn book_in(&self, mut state: MutexGuard<'_, State>, key: &str, sense_id: &str, due_ms: u64) {
         state.seq += 1;
+        state.unseen = true;
         let booking = Booking {
             sense_id: sense_id.into(),
             due_ms,
@@ -249,5 +270,27 @@ impl Drop for Replays {
     fn drop(&mut self) {
         // Never joined here: the host's last handle may be the one its own thread holds.
         self.shared.halt();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_booking_made_during_a_look_is_owed_the_next_one() {
+        let replays = Replays::new();
+        let look = || assert!(replays.shared.next_look(Duration::ZERO));
+        replays.book("first", "chat", 0);
+        look();
+        replays.book("second", "chat", 0);
+        lock(&replays.shared.state).looking = false;
+        assert_eq!(replays.looking(), Look::Owed);
+        look();
+        lock(&replays.shared.state).looking = false;
+        assert_eq!(replays.looking(), Look::Again);
+        replays.remove("first");
+        replays.remove("second");
+        assert_eq!(replays.looking(), Look::Nothing);
     }
 }

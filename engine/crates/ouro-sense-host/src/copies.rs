@@ -331,6 +331,7 @@ impl Host {
     ) -> Option<(String, Job)> {
         let now = self.now();
         let mut wakes = Vec::new();
+        let _settling = self.inner.looks.join(Looker::Settles(key.into()));
         // In the order `load` takes them, so each message is always counted somewhere.
         let mut held = lock(&self.inner.held);
         let mut convs = lock(&self.inner.convs);

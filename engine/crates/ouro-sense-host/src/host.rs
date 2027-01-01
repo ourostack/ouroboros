@@ -26,7 +26,7 @@ use crate::link::{LinkError, SenseLink, lock};
 use crate::looks::{Looker, Looking, Looks};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
-use crate::outage_replay::{Booking, Replays};
+use crate::outage_replay::{Booking, Look, Replays};
 use crate::relay::{self, Handed, Relayed};
 use crate::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, ReplyTo, ResumeReply, TurnReply,
@@ -2097,13 +2097,12 @@ impl Host {
     /// it has.
     pub fn behind(&self, since: u64) -> Vec<String> {
         let mut behind = Vec::new();
-        // Before the chats: both end by putting what they bring back there.
+        // With the chats locked for all of it, so nothing on its way to or from them is missed.
+        let convs = lock(&self.inner.convs);
         if self.inner.recovering.load(Ordering::SeqCst) > 0 {
             behind.push("a recovery".into());
         }
-        let replays_rest = self.inner.replays.rest();
-        // With the chats locked, so a message on its way between them and the held ones shows.
-        let convs = lock(&self.inner.convs);
+        let replays = self.inner.replays.looking();
         let looks = self.inner.looks.since(since);
         for (ck, conv) in &convs.running {
             if !looks.contains(&(Looker::Chat(ck.clone()), true)) {
@@ -2113,9 +2112,21 @@ impl Host {
         if looks.contains(&(Looker::Held, false)) {
             behind.push("the held messages".into());
         }
-        if !replays_rest && looks.contains(&(Looker::Replays, false)) {
+        let replays_behind = looks.iter().any(|(who, looked)| {
+            *who == Looker::Replays
+                && match replays {
+                    Look::Owed => true,
+                    Look::Again => !looked,
+                    Look::Nothing => false,
+                }
+        });
+        if replays_behind {
             behind.push("the booked replays".into());
         }
+        behind.extend(looks.into_iter().filter_map(|(who, _)| match who {
+            Looker::Settles(key) => Some(key),
+            _ => None,
+        }));
         behind
     }
 
@@ -4245,6 +4256,7 @@ impl Host {
             if !absorbed.is_empty() {
                 self.settle_absorbed(&key, settled, &absorbed);
             }
+            let _settling = self.inner.looks.join(Looker::Settles(key.clone()));
             let (goes_on, stopped, following) = self.finish_turn(&ck, &unseen);
             if stopped && self.stop_waiting(&key) {
                 self.settle_absorbed(&key, false, &absorbed);
