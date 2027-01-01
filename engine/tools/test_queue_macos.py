@@ -446,14 +446,6 @@ class Say(unittest.TestCase):
         self.assertEqual(self.says(build(1, "e0", others="SUCCESS"))[0][2:], ("success", "Linux and Windows passed, and main has the same engine"))
         self.assertEqual(self.says(build(1, "e1", "P"), build(2, "e1", others="SUCCESS"))[0][:3], ("c2", q.WHOLE, "success"))
 
-    def test_the_queues_own_jobs_never_say_rust_v2(self):
-        """Only `settle` may, because it looks for a Mac's pass. A job with that name would let a change land on Linux and Windows alone."""
-        with open(os.path.join(os.path.dirname(__file__), "../../.github/workflows/rust-v2.yml")) as f:
-            gate = re.search(r"\n  gate:\n(.+?)\n    steps:\n", f.read(), re.S)[1]
-        self.assertIn(f"name: ${{{{ github.event_name == 'merge_group' && '{q.OTHERS}' || ", gate)
-        # Skipped, its name isn't worked out, so it would never report.
-        self.assertRegex(gate, r"(?m)^    if: always\(\)$")
-
     def test_it_says_a_thing_once(self):
         self.assertEqual(self.says(build(1, "e1", "P", others="SUCCESS", whole=[("SUCCESS", "")])), [])
         self.assertEqual(self.says(build(1, "e1", others="FAILURE"))[0][2:], ("failure", "Linux or Windows didn't pass"))
@@ -472,15 +464,22 @@ class Say(unittest.TestCase):
         found = q.checks({"mac": {"nodes": [{"mac": mac}, {"mac": mac}]}, "others": {"nodes": []}, "whole": None, "any": {"nodes": [{"mac": mac, "others": others, "whole": {"nodes": []}}]}})
         self.assertEqual({half: [c["databaseId"] for c in of] for half, of in found.items()}, {"mac": [163705120482, 163706129697], "others": [163702568714], "whole": []})
 
-    def test_no_other_job_in_the_queue_says_rust_v2(self):
+    def test_no_job_in_the_queue_says_rust_v2(self):
+        """Only `settle` may, because it looks for a Mac's pass. A job with that name would let a change land on Linux and Windows
+        alone, also when it's skipped."""
         workflow = here("../../.github/workflows/rust-v2.yml")
         names = [name.strip("'\"") for name in re.findall(r"(?m)^    name: (.+)$", workflow)]
         self.assertNotRegex(workflow, r"(?m)^  rust-v2:")
-        self.assertIn("rust-v2, both halves", names)
-        self.assertNotIn(q.WHOLE, names)
-        for job in "ask", "whole":  # what's tested mustn't bring the tool that says it passed
-            self.assertIn("ref: main\n", re.search(rf"\n  {job}:\n(.+?)(?=\n  \w+:\n|\Z)", workflow, re.S)[1])
-        self.assertIn("queue_macos.py ask", workflow)
+        self.assertFalse([name for name in names if name == q.WHOLE or f"'{q.WHOLE}'" in name])
+        job = re.search(r"\n  others:\n(.+?)(?=\n  \w+:\n|\Z)", workflow, re.S)[1]
+        self.assertIn(f"name: {q.OTHERS}\n", job)
+        # What's tested mustn't bring the tool that says it passed.
+        self.assertEqual(re.findall(r"uses: (.+)", job), ["actions/checkout@v6"] * 2)
+        self.assertEqual(re.findall(r"(?m)^        with: (.+)", job), ["&main-tools", "*main-tools"])
+        self.assertEqual(re.findall(r"git fetch .+", job), ["git fetch --quiet --depth=1 --filter=blob:none origin main && git checkout --quiet --detach FETCH_HEAD || echo \"Going on with main's tools from the start of this job.\""])
+        self.assertIn("ref: main\n", job)
+        self.assertEqual(re.findall(r"queue_macos\.py (\w+)", job), ["ask", "settle"])
+        self.assertEqual(workflow.count("checks: write"), 1)
 
     def test_the_mac_runs_what_a_build_of_its_own_ran(self):
         self.assertRegex(here("queue_macos_tests.sh"), r"(?m)^ *cargo test --locked --workspace$")
