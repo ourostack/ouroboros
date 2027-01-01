@@ -471,6 +471,11 @@ pub struct TurnRequest {
     pub(crate) waited_context: Vec<waiting::Attribution>,
     /// Transport idempotency key. A replay of the same key never runs the model twice.
     pub inbound_key: Option<String>,
+    /// The start of this machine the message is for. Once the machine has started again, the turn is
+    /// over as `cancelled` instead of starting or going on: its caller may have given the message to
+    /// somebody else meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     /// Active sense / transport identifier (e.g. `teams`, `imessage`, `cli`, `mcp`).
     pub transport: Option<String>,
     /// Bound sender display name resolved through the friend directory.
@@ -515,6 +520,7 @@ impl TurnRequest {
             caller_why: None,
             waited_context: Vec::new(),
             inbound_key: None,
+            boot_id: None,
             transport: None,
             sender_name: None,
             friend_id: None,
@@ -2896,6 +2902,18 @@ fn models_tried(
     tried
 }
 
+/// Whether `boot_id` names an earlier start of this machine. On Windows, which names none, never.
+fn earlier_boot(boot_id: Option<&str>) -> bool {
+    boot_id.is_some_and(|id| {
+        ouro_sandbox::boot_session_id().is_some_and(|now| !now.eq_ignore_ascii_case(id))
+    })
+}
+
+/// How a turn for an earlier start of this machine ended ([`TurnRequest::boot_id`]).
+fn ended_with_boot() -> Value {
+    json!({"status": "cancelled", "text": ""})
+}
+
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
     TurnReport {
         refusal_code: None,
@@ -4771,9 +4789,14 @@ impl Daemon {
         let mut untold = untold.into_inner();
         let mut turns = Vec::new();
         let mut lost: Vec<(String, String)> = Vec::new();
+        let mut with_boot = Vec::new();
         for turn in found.replay {
             let command = turn.payload["command"] == true;
             let theirs = elsewhere(turn.machine_id.as_deref());
+            if !theirs && earlier_boot(turn.payload["boot_id"].as_str()) {
+                with_boot.push(turn.inbound_key);
+                continue;
+            }
             // Run here as well, one that failed would be told of, and run again by the scheduler.
             if !theirs && heart::asks::still_goes_on(&turn.inbound_key, &owed_jobs) {
                 continue;
@@ -4823,6 +4846,9 @@ impl Daemon {
                 untold.push((turn.inbound_key.clone(), why.into()));
             }
             lost.push((turn.inbound_key, why.into()));
+        }
+        for key in &with_boot {
+            arc.complete_turn_early(key, &ended_with_boot())?;
         }
         // Told first: stopped in between, the next start tells of them again rather than never.
         let settled = self.tell_unanswered(&untold).and_then(|()| {
@@ -7422,6 +7448,11 @@ impl Daemon {
             Ok(ended)
         };
         let attempt = match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
+            TurnStart::Started { .. } if earlier_boot(req.boot_id.as_deref()) => {
+                preparation.discard();
+                arc.complete_turn_early(&key, &ended_with_boot())?;
+                return ended("cancelled", "");
+            }
             TurnStart::Started { attempt } => attempt,
             TurnStart::AlreadyRunning => {
                 preparation.discard();
