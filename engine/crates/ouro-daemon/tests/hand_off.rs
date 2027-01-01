@@ -3453,6 +3453,290 @@ fn a_refused_reminder_is_told_though_its_telling_is_refused_too() {
     );
 }
 
+const SAFETY: &str = "cyber";
+
+/// Nora's chat has a task for it that runs every hour. `runs` has how
+/// each of the task's runs goes, a minute and then an hour apart.
+/// `tell` answers the chat's turn about it.
+fn hourly(runs: &'static [Run], tell: impl Fn(&str) -> Reply + Send + Sync + 'static) -> World {
+    let begun = AtomicUsize::new(0);
+    let chat = move |request: &ModelRequest| {
+        let prompt = newest_prompt(request);
+        if prompt.contains(NEWS) || prompt.contains("Nobody has told them.") {
+            return Some(tell(&prompt));
+        }
+        if prompt.contains("is due for her") {
+            let to_nora = json!({
+                "sense": "teams", "conversation_id": "conv-nora", "text": "Pay the fare.",
+            });
+            let n = match has_result(request) {
+                true => begun.load(Ordering::SeqCst) - 1,
+                false => begun.fetch_add(1, Ordering::SeqCst),
+            };
+            return Some(match (runs[n], has_result(request)) {
+                (Run::Blocked, _) | (Run::Writes, true) => Err(ModelError::Refused(SAFETY.into())),
+                (Run::Writes, false) => Ok(call("write", "send_message", to_nora)),
+                (Run::Done, _) => Ok(say("Nothing is due.")),
+                (Run::Fails, _) => Err(ModelError::InvalidRequest("made up".into())),
+            });
+        }
+        None
+    };
+    let w = nora_asked_with(|_, _| Ok(say("Tram A is 2 euros cheaper.")), chat);
+    w.run_on();
+    let (arc, now) = (w.arc(), w.clock.now_ms());
+    let words = "Say what is due for her.".to_string();
+    let task = ouro_arc::ScheduledTask {
+        schedule: "1h".into(),
+        one_shot: false,
+        target_sense: Some("teams".into()),
+        target_conversation_id: Some("conv-nora".into()),
+        ..arc.wake_task("hourly-1".into(), "Fares due".into(), words, "family", now)
+    };
+    arc.create_scheduled_task(&task).unwrap();
+    drop(arc);
+    for n in 1..=runs.len() {
+        w.run_on();
+        assert_eq!(w.receipts("hourly-1").len(), n);
+        w.clock.advance(55 * MINUTE);
+    }
+    w
+}
+
+#[derive(Clone, Copy)]
+enum Run {
+    Blocked,
+    /// Writes in the chat, and is then refused.
+    Writes,
+    Done,
+    Fails,
+}
+
+impl World {
+    fn receipts(&self, id: &str) -> Vec<String> {
+        let receipts = self.arc().list_habit_receipts(Some(id)).unwrap();
+        receipts.into_iter().map(|r| r.outcome).collect()
+    }
+
+    /// What the agent was woken with in private because `id` was blocked.
+    fn woken_about(&self, id: &str) -> Vec<String> {
+        let mut tasks = self.arc().list_scheduled_tasks().unwrap();
+        tasks.retain(|t| t.id.starts_with(&format!("cut-off-refused-{id}-")));
+        assert!(tasks.iter().all(|t| t.target_sense.is_none()));
+        tasks.into_iter().map(|t| t.prompt).collect()
+    }
+}
+
+fn tells(prompt: &str) -> Reply {
+    Ok(say(match prompt.contains("A repeating task of yours") {
+        true => "It was blocked, and runs again in an hour.",
+        false => "Tram A it is.",
+    }))
+}
+
+const TOLD: &str = "It was blocked, and runs again in an hour.";
+
+#[test]
+fn a_repeating_task_that_is_blocked_is_told_in_its_chat_once() {
+    let w = hourly(&[Run::Blocked], tells);
+    assert_eq!(w.texts(), ["On it.", "Tram A it is.", TOLD]);
+    assert_eq!(w.status("hourly-1"), "active");
+    assert!(w.woken_about("hourly-1").is_empty(), "one turn tells them");
+    let news = w.news().pop().unwrap();
+    let next = w.arc().get_scheduled_task("hourly-1").unwrap().unwrap();
+    let next = ouro_arc::format_iso8601_utc(next.body.next_run_ms.unwrap());
+    let next = format!("It runs again at {next}.");
+    for part in ["its category `cyber`", "`hourly-1`", next.as_str()] {
+        assert!(news.contains(part), "{part}: {news}");
+    }
+    assert!(!news.contains("is due for her"), "{news}");
+
+    use Run::{Blocked, Done, Fails};
+    let w = hourly(&[Blocked, Fails, Blocked, Blocked], tells);
+    assert_eq!(w.texts(), ["On it.", "Tram A it is.", TOLD], "only once");
+    let woken = w.woken_about("hourly-1");
+    assert_eq!(woken.len(), 1, "{woken:#?}");
+    assert!(
+        woken[0].contains("refused 2 runs of your repeating task `hourly-1`")
+            && !woken[0].contains("is due for her"),
+        "{}",
+        woken[0]
+    );
+
+    let w = hourly(&[Blocked, Blocked, Done, Blocked], tells);
+    assert_eq!(w.texts()[2..], [TOLD, TOLD], "it had run since");
+    let told = |r: &ModelRequest| newest_prompt(r).contains("A model refused 2 runs of this");
+    assert_eq!(w.model.requests().iter().filter(|r| told(r)).count(), 1);
+    assert_eq!(w.woken_about("hourly-1").len(), 1);
+}
+
+#[test]
+fn a_blocked_repeating_task_that_wrote_in_its_chat_leaves_it_at_that() {
+    let w = hourly(&[Run::Writes], tells);
+    assert_eq!(w.texts(), ["On it.", "Tram A it is.", "Pay the fare."]);
+}
+
+/// A message handed to the turn running in the chat reaches it too.
+#[test]
+fn a_blocked_repeating_task_whose_words_a_running_turn_says_leaves_it_at_that() {
+    let (writing, written) = std::sync::mpsc::channel();
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    let gone = Mutex::new(gone);
+    let held = AtomicBool::new(false);
+    let w = nora_asked_with(
+        |_, _| Ok(say("Tram A is 2 euros cheaper.")),
+        move |request| {
+            let prompt = newest_prompt(request);
+            if prompt.contains("is due for her") {
+                let fare = json!({
+                    "sense": "teams", "conversation_id": "conv-nora", "text": "Pay the fare.",
+                });
+                return Some(match has_result(request) {
+                    true => Err(ModelError::Refused(SAFETY.into())),
+                    false => Ok(call("write", "send_message", fare)),
+                });
+            }
+            let all = request.messages.iter().map(Message::text);
+            let all = all.collect::<Vec<_>>().join("\n");
+            if all.contains("Is it raining?") && !held.swap(true, Ordering::SeqCst) {
+                writing.send(()).unwrap();
+                gone.lock().unwrap().recv().unwrap();
+            }
+            (all.contains("Is it raining?") || prompt.contains(NEWS))
+                .then(|| Ok(say("It's dry. Pay the fare.")))
+        },
+    );
+    w.run_on();
+    let (arc, now) = (w.arc(), w.clock.now_ms());
+    let words = "Say what is due for her.".to_string();
+    let task = ouro_arc::ScheduledTask {
+        schedule: "1h".into(),
+        one_shot: false,
+        target_sense: Some("teams".into()),
+        target_conversation_id: Some("conv-nora".into()),
+        ..arc.wake_task("hourly-1".into(), "Fares due".into(), words, "family", now)
+    };
+    arc.create_scheduled_task(&task).unwrap();
+    w.teams().nora_sends("msg-8", "Is it raining?");
+    written.recv_timeout(Duration::from_secs(30)).unwrap();
+    w.clock.advance(MINUTE);
+    w.scheduler.tick();
+    go.send(()).unwrap();
+    w.teams().idle();
+    w.run_on();
+    assert_eq!(w.receipts("hourly-1"), ["refused"]);
+    let sends = w.model.requests();
+    let handed = |r: &ModelRequest| {
+        (r.messages.iter().flat_map(|m| &m.content)).any(|block| match block {
+            ContentBlock::ToolResult { content, .. } => content.contains("\"handed\":true"),
+            _ => false,
+        })
+    };
+    assert!(sends.iter().any(handed), "it was handed over");
+    let told = |r: &ModelRequest| {
+        (r.messages.iter()).any(|m| m.text().contains("A repeating task of yours"))
+    };
+    assert!(!sends.iter().any(told));
+}
+
+/// A chat's turn may decide that nobody there would miss it. Refusing that turn leaves a fixed line.
+#[test]
+fn a_blocked_repeating_task_is_told_as_its_chats_turn_decides() {
+    let about_it = |prompt: &str| !prompt.contains("Tram A is 2 euros cheaper.");
+    let w = hourly(&[Run::Blocked], move |prompt| match about_it(prompt) {
+        true => Ok(call(
+            "rest",
+            "rest",
+            json!({"reason": "Nobody waits for it."}),
+        )),
+        false => tells(prompt),
+    });
+    assert_eq!(w.texts(), ["On it.", "Tram A it is."]);
+
+    let w = hourly(
+        &[Run::Blocked, Run::Blocked],
+        move |prompt| match about_it(prompt) {
+            true => Err(ModelError::Refused(SAFETY.into())),
+            false => tells(prompt),
+        },
+    );
+    let texts = w.texts();
+    assert_eq!(texts.len(), 3, "{texts:#?}");
+    for part in ["what I do here regularly", "try it again at its next time"] {
+        assert!(texts[2].contains(part), "{part}: {}", texts[2]);
+    }
+    assert!(!texts[2].contains("due for her"), "{}", texts[2]);
+}
+
+/// The chat is no place to tell it when nobody there is trusted with it, so the agent hears.
+#[test]
+fn a_blocked_repeating_task_whose_chat_cant_be_told_wakes_the_agent() {
+    let w = world(ScriptedModel::new(|_, _| {
+        Err(ModelError::Refused(SAFETY.into()))
+    }));
+    let (arc, now) = (w.arc(), w.clock.now_ms());
+    let words = "Say what is due for her.".to_string();
+    let task = ouro_arc::ScheduledTask {
+        schedule: "1h".into(),
+        one_shot: false,
+        target_sense: Some("teams".into()),
+        target_conversation_id: Some("conv-nobody".into()),
+        ..arc.wake_task("hourly-1".into(), "Fares due".into(), words, "family", now)
+    };
+    arc.create_scheduled_task(&task).unwrap();
+    w.run_on();
+    assert_eq!(w.sent(), Vec::<String>::new());
+    let woken = w.woken_about("hourly-1");
+    assert_eq!(woken.len(), 1, "{woken:#?}");
+    assert!(woken[0].contains("refused a run of your repeating task"));
+    w.clock.advance(55 * MINUTE);
+    w.run_on();
+    assert_eq!(w.receipts("hourly-1"), ["refused", "refused"]);
+    assert_eq!(w.woken_about("hourly-1").len(), 1, "once for the whole row");
+}
+
+/// The next run of a habit reads that the last was blocked, without its words, and two in a row
+/// wake the agent once.
+#[test]
+fn a_blocked_habit_is_known_to_its_next_run_and_then_wakes_the_agent() {
+    let w = world(ScriptedModel::new(|_, request| {
+        match newest_prompt(request).contains("Look at the tide") {
+            true => Err(ModelError::Refused(SAFETY.into())),
+            false => Ok(say("Seen.")),
+        }
+    }));
+    let habit = "---\ncadence: 1h\nstatus: active\n---\nLook at the tide.";
+    std::fs::write(w.root.join("habits/tide.md"), habit).unwrap();
+    w.run_on();
+    assert_eq!(w.receipts("tide"), ["refused"]);
+    assert!(w.woken_about("tide").is_empty());
+    for n in 2..=3 {
+        w.clock.advance(55 * MINUTE);
+        w.run_on();
+        assert_eq!(w.receipts("tide").len(), n);
+        let woken = w.woken_about("tide");
+        assert_eq!(woken.len(), 1, "{woken:#?}");
+        assert!(woken[0].contains("refused 2 runs of your habit `tide`"));
+        assert!(!woken[0].contains("Look at the tide"));
+    }
+    let requests = w.model.requests();
+    let runs: Vec<&ModelRequest> = (requests.iter())
+        .filter(|r| newest_prompt(r).contains("Look at the tide"))
+        .collect();
+    let prompts: Vec<_> = runs.into_iter().map(newest_prompt).collect();
+    assert_eq!(prompts.len(), 3);
+    assert!(!prompts[0].contains("A model refused"), "{}", prompts[0]);
+    for (prompt, known) in [
+        (&prompts[1], "a run of this"),
+        (&prompts[2], "2 runs of this"),
+    ] {
+        assert!(
+            prompt.contains(&format!("A model refused {known}")),
+            "{prompt}"
+        );
+    }
+}
+
 #[test]
 fn a_try_that_finished_is_told_though_another_was_refused() {
     let w = world(model(|prompt, _| {

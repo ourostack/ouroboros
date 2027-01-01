@@ -137,10 +137,7 @@ pub const REFUSAL_REPLY: &str = "The AI model I run on refused to continue, so I
 
 /// [`REFUSAL_REPLY`], with what each model `asked` answered when any of them gave its own reason.
 pub fn refusal_reply(asked: Option<&str>) -> String {
-    match asked {
-        Some(asked) => format!("{REFUSAL_REPLY}\n\n{asked}"),
-        None => REFUSAL_REPLY.to_string(),
-    }
+    with_reasons(REFUSAL_REPLY.to_string(), asked)
 }
 
 /// How [`news_refusal_reply`] starts.
@@ -151,6 +148,19 @@ const NEWS_REFUSAL_REPLY: &str =
 /// the job or reminder the news is of. Nobody here wrote it, so it speaks of no message of theirs.
 pub(crate) fn news_refusal_reply(about: Option<About>, now_ms: u64, asked: Option<&str>) -> String {
     let (what, state) = match about {
+        Some(About {
+            asked_ms,
+            repeats: true,
+            ..
+        }) => {
+            let line = format!(
+                "{NEWS_REFUSAL_REPLY}what I do here regularly, which I set up {}. I’ll try it again \
+                 at its next time, and I won’t tell you each time it is blocked. Anything already \
+                 done still stands.",
+                how_long_ago(now_ms, asked_ms)
+            );
+            return with_reasons(line, asked);
+        }
         Some(About {
             asked_ms,
             reminder: true,
@@ -177,6 +187,10 @@ pub(crate) fn news_refusal_reply(about: Option<About>, now_ms: u64, asked: Optio
         "{NEWS_REFUSAL_REPLY}{what}.{state} I won’t try to tell you again by myself. Anything already \
          done still stands, so check what was before asking for it again."
     );
+    with_reasons(line, asked)
+}
+
+fn with_reasons(line: String, asked: Option<&str>) -> String {
     match asked {
         Some(asked) => format!("{line}\n\n{asked}"),
         None => line,

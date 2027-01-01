@@ -60,6 +60,9 @@ pub struct About {
     /// It is a reminder for that chat, and not a job.
     #[serde(default)]
     pub reminder: bool,
+    /// That reminder repeats, and runs again at its next time.
+    #[serde(default)]
+    pub repeats: bool,
 }
 
 impl About {
@@ -94,16 +97,28 @@ pub(crate) fn refused(why: &str, said: Option<&str>, on: &On<'_>) -> String {
                 Some(About {
                     asked_ms,
                     reminder: true,
+                    repeats,
                     ..
                 }),
-        } => (
-            format!(
-                "news from your session {from}, a reminder for this chat that you set up at {}, which they didn't write",
-                at(*asked_ms)
-            ),
-            "",
-            "that a reminder for them was blocked and when it was set up".to_string(),
-        ),
+        } => {
+            let (what, state, and) = match repeats {
+                true => (
+                    "a repeating task",
+                    " That task runs again at its next time.",
+                    ", that it runs again at its next time, and that you won't tell them each \
+                     time it is blocked",
+                ),
+                false => ("a reminder", "", ""),
+            };
+            (
+                format!(
+                    "news from your session {from}, {what} for this chat that you set up at {}, which they didn't write",
+                    at(*asked_ms)
+                ),
+                state,
+                format!("that {what} for them was blocked and when it was set up{and}"),
+            )
+        }
         On::News {
             from,
             about: Some(About {

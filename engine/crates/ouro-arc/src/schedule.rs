@@ -1742,6 +1742,36 @@ impl ArcStore {
         Ok(receipts)
     }
 
+    /// How many runs of `habit_id` a model has refused since one last ended normally, and when the
+    /// first was. A run that failed or was stopped early neither counts nor ends the row. `None`
+    /// when there is no such refusal.
+    pub fn refused_in_a_row(&self, habit_id: &str) -> Result<Option<(usize, u64)>> {
+        let mut runs: Vec<(u64, String, Option<String>)> = (self.list(KIND_HABIT_RECEIPTS)?)
+            .into_iter()
+            .filter_map(|rec| {
+                let run = rec.body["scheduled_key"].as_str().map(str::to_owned);
+                let receipt = parse_receipt_record(rec).filter(|r| r.habit_id == habit_id)?;
+                Some((receipt.ran_at_ms, receipt.outcome, run))
+            })
+            .collect();
+        runs.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+        // A restart can leave one run two receipts.
+        let mut counted = std::collections::HashSet::new();
+        let (mut refused, mut first) = (0, None);
+        for (at, outcome, run) in runs {
+            match outcome.as_str() {
+                "refused" => {
+                    first = Some(at);
+                    refused += usize::from(run.is_none_or(|run| counted.insert(run)));
+                }
+                "failed" | "no_model" | "abandoned" | "timed_out" | "budget_exceeded"
+                | "loop_broken" | "cancelled" | "in_progress" => {}
+                _ => break,
+            }
+        }
+        Ok(first.map(|first| (refused, first)))
+    }
+
     /// Returns the most recent execution receipt for `habit_id`, if any.
     pub fn latest_habit_receipt(&self, habit_id: &str) -> Result<Option<HabitReceipt>> {
         Ok(self.list_habit_receipts(Some(habit_id))?.into_iter().next())
@@ -1912,6 +1942,34 @@ impl ArcStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refusals_count_until_a_run_ends_normally() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let mut at = 0;
+        let mut after = |outcome: &str| {
+            at += 1;
+            let receipt =
+                HabitReceipt::new(format!("r{at}"), "h", "habit", at, outcome, 0, "", false);
+            store.record_habit_receipt(&receipt).unwrap();
+            store.refused_in_a_row("h").unwrap()
+        };
+        assert_eq!(after("completed"), None);
+        assert_eq!(after("refused"), Some((1, 2)));
+        for outcome in [
+            "in_progress",
+            "timed_out",
+            "budget_exceeded",
+            "loop_broken",
+            "cancelled",
+        ] {
+            assert_eq!(after(outcome), Some((1, 2)), "{outcome}");
+        }
+        assert_eq!(after("refused"), Some((2, 2)));
+        assert_eq!(after("completed"), None);
+        assert_eq!(after("refused"), Some((1, 10)));
+    }
+
     #[test]
     fn first_habit_due_is_idempotent_under_concurrent_ticks_and_reanchors_an_edited_cadence() {
         let dir = tempfile::tempdir().unwrap();
