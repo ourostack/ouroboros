@@ -336,7 +336,8 @@ fn mcp_never_repairs_a_policy_rejection_after_a_large_http_error_field() {
     check_mcp_refusal(
         ouro_providers::FakeResponse::json(400, &body),
         Trust::Acquaintance,
-        Some(&"x".repeat(600)),
+        // It was cut, and says so.
+        Some(&format!("{}…", "x".repeat(599))),
     );
 }
 

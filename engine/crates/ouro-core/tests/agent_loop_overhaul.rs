@@ -1489,6 +1489,32 @@ fn a_turn_nobody_takes_ends_as_blocked_and_no_model_is_asked_twice() {
     }
 }
 
+/// A memory search shares the turn's token, and may have been blocked before the turn asks.
+#[test]
+fn a_blocked_turn_is_recorded_without_what_an_earlier_request_was_told() {
+    let rig = Rig::new(Scripted::with_replies(vec![Err(ModelError::Refused(
+        "bio".into(),
+    ))]));
+    rig.cancel.set_models_tried(vec![ouro_core::TriedModel {
+        model: "other-model".into(),
+        outcome: "cyber".into(),
+        said: None,
+    }]);
+    run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut Vec::new(),
+        Message::user_text("go"),
+    )
+    .unwrap_err();
+    let kept = rig.events("model_blocked");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        kept[0].attrs["tried"],
+        json!([{"model": "test-model", "outcome": "bio"}])
+    );
+}
+
 /// One out of reach doesn't hold up the others, or send the turn back to who blocked it.
 #[test]
 fn a_stand_in_out_of_reach_is_passed_over() {

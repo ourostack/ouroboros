@@ -1250,8 +1250,11 @@ impl CancelToken {
     }
 
     /// The models that a blocked request went to and what became of each, in order. Empty when no
-    /// provider said.
+    /// provider said, and for a request that was dropped: what is there is another's.
     pub fn models_tried(&self) -> Vec<TriedModel> {
+        if self.0.dropped() {
+            return Vec::new();
+        }
         let kept = self.0.root().tried.lock();
         kept.unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -1989,7 +1992,7 @@ impl Refusal {
     pub fn saying(mut self, words: &str) -> Self {
         let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
         if !words.is_empty() {
-            self.said = Some(words.chars().take(REASON_LIMIT).collect());
+            self.said = Some(crate::cut::cut(&words, REASON_LIMIT));
         }
         self
     }
