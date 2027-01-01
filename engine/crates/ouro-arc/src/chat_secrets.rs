@@ -39,15 +39,14 @@ fn hide(input: &str, values: &[(String, String)]) -> Result<String> {
     fn text(input: &str, values: &[(String, String)]) -> Result<String> {
         let mut out = input.to_owned();
         for (secret, marker) in values {
-            let protected: Vec<_> = values
-                .iter()
-                .flat_map(|(_, marker)| {
+            let protected: Vec<_> = std::iter::once("[REDACTED]")
+                .chain(values.iter().flat_map(|(_, marker)| {
                     let item = marker
                         .strip_prefix("[REDACTED:")
                         .and_then(|s| s.strip_suffix(']'))
-                        .unwrap_or(marker);
-                    [marker.as_str(), item]
-                })
+                        .filter(|item| item.starts_with("chat-secrets/"));
+                    std::iter::once(marker.as_str()).chain(item)
+                }))
                 .flat_map(|word| out.match_indices(word).map(|(at, _)| (at, at + word.len())))
                 .collect();
             let mut next = String::new();
@@ -519,6 +518,27 @@ impl ArcStore {
         hide(text, &values)
     }
 
+    /// Hide known shapes in derived text without claiming custody or changing the original.
+    pub fn hide_chat_projection(
+        &self,
+        text: &str,
+        redactor: &ouro_core::redact::SecretRedactor,
+    ) -> Result<String> {
+        let registered = self
+            .chat_secrets
+            .values
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut values = registered.clone();
+        for secret in redactor.shaped_secrets(text) {
+            if !values.iter().any(|(value, _)| value == &secret) {
+                values.push((secret, "[REDACTED]".into()));
+            }
+        }
+        values.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
+        hide(text, &values)
+    }
+
     pub fn chat_secret_items(&self) -> Result<Vec<String>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
@@ -780,6 +800,79 @@ pub fn with_hidden_history<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_hides_shapes_without_registering_or_losing_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let redactor = ouro_core::redact::SecretRedactor::new();
+        let secret = format!("ghp_{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+        let ordinary = ouro_core::random_hex(&ouro_core::OsRng, 24);
+        let raw = format!("Use {secret}; order {ordinary}");
+        store
+            .put_record("notes", "synthetic", &json!({"text":raw}))
+            .unwrap();
+        let projected = store.hide_chat_projection(&raw, &redactor).unwrap();
+        assert!(
+            !projected.contains(&secret),
+            "the projection retained a known shape"
+        );
+        assert!(
+            projected.contains(&ordinary),
+            "the projection hid an ordinary identifier"
+        );
+        assert!(
+            store.hide_chat_text(&raw).unwrap() == raw,
+            "projection claimed custody"
+        );
+        assert!(
+            store
+                .get_record("notes", "synthetic")
+                .unwrap()
+                .unwrap()
+                .body["text"]
+                == raw,
+            "projection discarded the original before custody"
+        );
+        store
+            .keep_chat_secret("chat-secrets/synthetic", &secret)
+            .unwrap();
+        assert!(
+            store
+                .hide_chat_projection(&raw, &redactor)
+                .unwrap()
+                .contains("[REDACTED:chat-secrets/synthetic]"),
+            "confirmed custody lost its usable reference"
+        );
+    }
+
+    #[test]
+    fn projection_does_not_rewrite_reference_ids_or_its_generic_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let redactor = ouro_core::redact::SecretRedactor::new();
+        let id = ouro_core::random_hex(&ouro_core::OsRng, 16);
+        let item = format!("chat-secrets/{id}");
+        store.keep_chat_secret(&item, "chat-secrets").unwrap();
+        let marker = format!("[REDACTED:{item}]");
+        let raw = format!("Use {marker}; Bearer {id}");
+        let hidden = store.hide_chat_projection(&raw, &redactor).unwrap();
+        assert!(
+            hidden.contains(&marker),
+            "projection corrupted the reference"
+        );
+        assert!(
+            !hidden.contains(&format!("Bearer {id}")),
+            "projection retained a bearer value"
+        );
+        store
+            .keep_chat_secret("chat-secrets/second", "REDACTED")
+            .unwrap();
+        assert!(
+            store.hide_chat_projection(&hidden, &redactor).unwrap() == hidden,
+            "projection rewrote its existing generic marker"
+        );
+    }
 
     #[test]
     fn a_literal_password_cannot_destroy_an_existing_vault_reference() {

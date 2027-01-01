@@ -531,52 +531,102 @@ fn chat_custody_hides_literal_json_passwords_and_preserves_other_documents() {
 
 #[test]
 fn chat_custody_hides_quotes_before_cutting_actual_requests_into_history() {
-    let secret = format!("ghp_{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
-    let observed = Arc::new(Mutex::new(None));
-    let output = observed.clone();
-    let vault = Arc::new(ChatVault::default());
-    let fake = vault.clone();
-    let expected = secret.clone();
-    let rig = rig_with(
-        FnRunner::new(move |req, _| {
-            assert!(
-                req.text.contains(&expected),
-                "the current task lost its original key"
+    for vault_unavailable in [false, true] {
+        for cached in [false, true] {
+            let secret = format!("ghp_{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+            let observed = Arc::new(Mutex::new(None));
+            let output = observed.clone();
+            let vault = Arc::new(ChatVault::default());
+            vault.unavailable.store(vault_unavailable, Ordering::SeqCst);
+            let fake = vault.clone();
+            let expected = secret.clone();
+            let rig = rig_with(
+                FnRunner::new(move |req, _| {
+                    if !cached {
+                        assert!(
+                            req.text.contains(&expected),
+                            "the current task lost its original key"
+                        );
+                    }
+                    *output.lock().unwrap() = Some(req.text.clone());
+                    TurnReply::Text("usable".into())
+                }),
+                |c| c.chat_vault = Some(fake),
             );
-            *output.lock().unwrap() = Some(req.text.clone());
-            TurnReply::Text("usable".into())
-        }),
-        |c| c.chat_vault = Some(fake),
-    );
-    let padding = "ordinary ".repeat(25);
-    let cut = ouro_sense_host::host::QUOTE_SNIPPET_CHARS - padding.len();
-    assert!(cut < secret.len());
-    let prefix = &secret[..cut];
-    let mut p = dm("cut-quote", "Use the key in the quoted reply.");
-    p.transport_meta = json!({
-        "message_id":"synthetic-current",
-        "reply_to":{"message_id":"synthetic-first","text":format!("{padding}{secret}")},
-    });
-    let (client, rec) = connected(&rig, text_caps());
-    client.send_inbound(&p).unwrap();
-    wait_for("the actual quote request", || rec.texts() == ["usable"]);
-    assert!(rig.host.wait_idle(T));
-    let actual = observed.lock().unwrap().take().unwrap();
-    rig.store
-        .put_session_history_blob_cas("synthetic", &json!({"text":actual}).to_string(), 0)
-        .unwrap();
-    rig.store.online_backup_at(2, 2_000).unwrap();
-    let reopened = ouro_arc::ArcStore::open_bundle(rig.dir.path()).unwrap();
-    assert!(
-        !reopened
-            .session_history_blob("synthetic")
-            .unwrap()
-            .unwrap()
-            .contains(prefix),
-        "the cropped original quote remained in reopened history"
-    );
-    nowhere(&rig.dir.path().join("state"), prefix);
-    client.shutdown();
+            let padding = "ordinary ".repeat(25);
+            let cut = ouro_sense_host::host::QUOTE_SNIPPET_CHARS - padding.len();
+            assert!(cut < secret.len());
+            let prefix = &secret[..cut];
+            let mut p = dm("cut-quote", "Use the key in the quoted reply.");
+            p.transport_meta = json!({
+                "message_id":"synthetic-current",
+                "reply_to":{"message_id":"synthetic-first","text":format!("{padding}{secret}")},
+            });
+            let (client, rec) = connected(&rig, text_caps());
+            if cached {
+                let mut first = dm("cut-source", &format!("{padding}{secret}"));
+                first.transport_meta = json!({"message_id":"synthetic-first"});
+                client.send_inbound(&first).unwrap();
+                wait_for("the actual source request", || rec.texts() == ["usable"]);
+                assert!(rig.host.wait_idle(T));
+                assert!(
+                    observed.lock().unwrap().as_ref().unwrap().contains(&secret),
+                    "the original source turn lost its usable key"
+                );
+                p.transport_meta["reply_to"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("text");
+            }
+            client.send_inbound(&p).unwrap();
+            wait_for("the actual quote request", || {
+                rec.texts().len() == if cached { 2 } else { 1 }
+            });
+            assert!(rig.host.wait_idle(T));
+            let actual = observed.lock().unwrap().take().unwrap();
+            assert!(
+                actual.contains("[REDACTED"),
+                "the quoted source was not projected"
+            );
+            rig.store
+                .put_session_history_blob_cas("synthetic", &json!({"text":actual}).to_string(), 0)
+                .unwrap();
+            if vault_unavailable {
+                let original = if cached {
+                    serde_json::to_string(&rig.store.query_readonly(
+                    "SELECT payload FROM inbound_journal WHERE json_extract(payload, '$.params.transport_meta.message_id') = 'synthetic-first'",
+                        Default::default(),
+                    ).unwrap().rows).unwrap()
+                } else {
+                    rig.store
+                        .session_history_blob("synthetic")
+                        .unwrap()
+                        .unwrap()
+                };
+                assert!(
+                    original.contains(&secret),
+                    "a failed save lost the original usable copy"
+                );
+                vault.unavailable.store(false, Ordering::SeqCst);
+                assert_eq!(
+                    capture_chat(&rig.store, vault.as_ref(), &secret)["hidden"],
+                    true
+                );
+            }
+            rig.store.online_backup_at(2, 2_000).unwrap();
+            let reopened = ouro_arc::ArcStore::open_bundle(rig.dir.path()).unwrap();
+            assert!(
+                !reopened
+                    .session_history_blob("synthetic")
+                    .unwrap()
+                    .unwrap()
+                    .contains(prefix),
+                "the cropped original quote remained in reopened history"
+            );
+            nowhere(&rig.dir.path().join("state"), prefix);
+            client.shutdown();
+        }
+    }
 }
 
 #[test]
