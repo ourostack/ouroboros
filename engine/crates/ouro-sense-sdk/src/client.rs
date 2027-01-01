@@ -7,7 +7,7 @@ use crate::protocol::{
     ActionResult, BargeIn, Capabilities, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
     HealthReport, HealthStatus, HeartbeatAnswer, HostMeta, InboundAck, InboundParams,
     OutboundParams, PROTOCOL_VERSION, PauseParams, ReactionParams, RpcError, START_WITHIN,
-    TypingParams, code, method,
+    TakeOverParams, TypingParams, code, method,
 };
 use crate::transport::{Connection, Connector, FrameReader, FrameWriter, ReadError, lock};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -131,6 +131,11 @@ pub trait SenseHandler: Send + Sync + 'static {
     }
 
     fn typing(&self, _params: TypingParams) {}
+
+    /// Learns a chat, and a message in it, from the plugin that had them on another machine.
+    fn take_over(&self, _params: TakeOverParams) -> Result<(), RpcError> {
+        Err(RpcError::new(code::UNSUPPORTED, "cannot take over a chat"))
+    }
 
     fn reaction(&self, _params: ReactionParams) -> Result<DeliveryReceipt, RpcError> {
         Err(RpcError::new(
@@ -1047,6 +1052,7 @@ fn own_line(shared: &Shared, method: &str, params: &Value) -> Option<String> {
             | method::OUTBOUND_RECEIPT
             | method::REACTION
             | method::ANSWERED
+            | method::TAKE_OVER
             | method::TYPING
     );
     if !shared.config.chats_beside || !of_a_chat {
@@ -1134,6 +1140,9 @@ fn handle_request(shared: &Shared, name: &str, params: &Value) -> Result<Value, 
         }
         method::RECOVER_OUTBOUND => to_value(shared.handler.recover_outbound(parse(params)?)),
         method::OUTBOUND_RECEIPT => to_value(shared.handler.outbound_receipt(parse(params)?)),
+        method::TAKE_OVER => {
+            (shared.handler.take_over(parse(params)?)).map(|()| json!({ "ok": true }))
+        }
         method::A2A_SENT_STATUS => shared
             .handler
             .a2a_sent_status(parse(params)?)

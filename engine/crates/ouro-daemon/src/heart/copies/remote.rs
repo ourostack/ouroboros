@@ -51,8 +51,9 @@ pub(super) struct Reading<'a> {
     pub(super) from: u64,
     /// The claims the others had been told of by then.
     pub(super) told: Vec<(String, u64)>,
-    /// The last note of this copy that had gone out by then.
+    /// The last note of this copy that had gone out by then, and when that was written.
     note_out: u64,
+    pub(super) noted: u64,
     /// It took longer than one that isn't held up by anything.
     pub(super) slow: std::cell::Cell<bool>,
     _under_way: UnderWay<'a>,
@@ -180,6 +181,7 @@ impl Copies {
             from: self.clock.now_ms(),
             told: state.claims_at(Stage::Told),
             note_out: state.note_out,
+            noted: state.noted_ms,
             slow: std::cell::Cell::new(false),
             _under_way: self.under_way(),
         }
@@ -466,11 +468,13 @@ impl Copies {
         state.note_out = note.number;
         state.on_remote = note.commit;
         state.noted_ms = note.now;
+        let told = self.clock.now_ms();
+        state.out_ms = told;
+        state.back.noted(&note.senses, told);
         let mut waits = !note.claims.is_empty();
         state.move_claims(note.claims, Stage::Told);
         state.told_teams = note.teams;
         state.told_worked = note.worked;
-        let told = self.clock.now_ms();
         state.told_ms.retain(|sense, _| note.senses.contains(sense));
         for sense in note.senses {
             state.told_ms.entry(sense).or_insert_with(|| {

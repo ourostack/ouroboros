@@ -72,6 +72,11 @@ impl BotApi {
         }
     }
 
+    /// Whether a bot token may go to `service_url`.
+    pub fn reaches(&self, service_url: &str) -> bool {
+        url_allowed(service_url, self.allow_loopback_http)
+    }
+
     pub fn send_health(&self) -> Arc<SendHealth> {
         Arc::clone(&self.send_health)
     }

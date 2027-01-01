@@ -2,7 +2,8 @@ use crate::common::*;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
 use ouro_sense_sdk::{
     AttachmentRef, ComposedUi, HostMeta, MemorySink, OutboundKind, OutboundParams, RpcError,
-    SenseHandler, TypingParams, TypingState, UiAction, UiFact, UiStyle, code, now_ms,
+    SenseHandler, TakeOverParams, TypingParams, TypingState, UiAction, UiFact, UiStyle, code,
+    now_ms,
 };
 use sense_teams::activity::Account;
 use sense_teams::connector::ConversationRef;
@@ -2099,4 +2100,110 @@ fn a_record_that_cannot_be_read_or_kept_is_reported_and_messages_still_go_out() 
     r.send(&msg("k", "Hello.")).unwrap();
     assert!(!r.rig.events("deliveries_not_saved").is_empty());
     assert_eq!(r.rig.chat().len(), 1);
+}
+
+/// Another machine of the agent opened a message with "Half an" and went quiet. This one has
+/// never been in the chat.
+fn taken_over(r: &Rig) -> (TeamsHandler, TakeOverParams) {
+    r.feed(OutboundKind::StreamStart, "theirs", "there", "Half an");
+    let here = handler(
+        &Arc::new(Hub::new()),
+        OutboundConfig::default(),
+        &r.telemetry,
+    );
+    let asked = TakeOverParams {
+        transport: "teams".into(),
+        conversation_id: CONV.into(),
+        route: json!({"service_url": r.fake.url, "bot_id": "28:bot-1", "user_id": "29:user-1"}),
+        stream_id: "here".into(),
+        message_id: Some("m1".into()),
+    };
+    (here, asked)
+}
+
+fn answers(here: &TeamsHandler, text: &str) {
+    let first = params(OutboundKind::StreamStart, "p", Some("here"), "An");
+    let shown = here.outbound(first).unwrap();
+    assert_eq!(shown.external_message_id, "m1", "the next copy is told too");
+    here.outbound(params(
+        OutboundKind::StreamFinal,
+        "mine",
+        Some("here"),
+        text,
+    ))
+    .unwrap();
+}
+
+#[test]
+fn an_answer_taken_over_takes_the_place_of_what_the_other_machine_had_begun() {
+    let r = rig(4000);
+    let (here, asked) = taken_over(&r);
+    let unknown = here.outbound(msg("k", "hello"));
+    assert!(err_of(unknown).message.contains("service url"));
+    here.take_over(asked).unwrap();
+    answers(&here, "An answer of its own.");
+    assert_eq!(r.chat(), [("An answer of its own.".to_string(), false)]);
+}
+
+#[test]
+fn an_answer_that_had_arrived_after_all_is_replaced_not_doubled() {
+    let r = rig(4000);
+    let (here, asked) = taken_over(&r);
+    r.feed(
+        OutboundKind::StreamFinal,
+        "whole",
+        "there",
+        "Half an answer.",
+    );
+    here.take_over(asked).unwrap();
+    answers(&here, "An answer of its own.");
+    assert_eq!(r.chat(), [("An answer of its own.".to_string(), false)]);
+}
+
+#[test]
+fn a_chat_is_taken_over_only_where_a_bot_token_may_go() {
+    let r = rig(4000);
+    let (here, mut asked) = taken_over(&r);
+    asked.route["service_url"] = json!("http://example.test");
+    assert_eq!(here.take_over(asked).unwrap_err().code, code::TERMINAL);
+    assert!(here.outbound(msg("k", "hello")).is_err());
+}
+
+#[test]
+fn a_machine_that_slept_leaves_its_half_message_to_whoever_finished_it() {
+    let r = rig(4000);
+    let (here, asked) = taken_over(&r);
+    let now = now_ms();
+    r.handler.tick(now);
+    here.take_over(asked).unwrap();
+    answers(&here, "An answer of its own.");
+    r.handler.tick(now + 200_000);
+    r.handler.tick(now + 220_000);
+    assert_eq!(r.chat(), [("An answer of its own.".to_string(), false)]);
+}
+
+/// The host restarted while it wrote in the message it had taken over, and its next try finished it.
+#[test]
+fn words_left_open_by_a_try_that_was_cut_off_do_not_come_back_over_the_answer() {
+    let r = rig(4000);
+    let (here, mut asked) = taken_over(&r);
+    here.take_over(asked.clone()).unwrap();
+    let first = params(OutboundKind::StreamStart, "p", Some("here"), "An");
+    here.outbound(first).unwrap();
+    asked.stream_id = "again".into();
+    here.take_over(asked).unwrap();
+    let whole = "The answer of the next try.";
+    here.outbound(params(
+        OutboundKind::StreamFinal,
+        "mine",
+        Some("again"),
+        whole,
+    ))
+    .unwrap();
+    let now = now_ms();
+    for later in [20_000, 130_000, 200_000] {
+        here.tick(now + later);
+    }
+    here.flush_all();
+    assert_eq!(r.chat(), [(whole.to_string(), false)]);
 }

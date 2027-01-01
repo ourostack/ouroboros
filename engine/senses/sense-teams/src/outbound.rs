@@ -3,7 +3,7 @@
 use crate::card::{card_attachment, choices, summary};
 use crate::connector::{BotApi, ConversationRef, retry_after_ms, unconfirmed};
 use crate::health::SendHealth;
-use crate::hub::{Hub, emit, lock};
+use crate::hub::{Hub, StoredConversationRef, emit, lock};
 use crate::ledger::{Delivery, Ledger};
 use crate::markdown::{DEFAULT_TEAMS_MAX_BYTES, chunk_teams_markdown};
 use crate::picture;
@@ -11,7 +11,8 @@ use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetrySink};
 use ouro_sense_sdk::{
     ActionName, ActionRequest, ActionResult, AttachmentRef, ComposedUi, DeliveryReceipt,
-    OutboundKind, OutboundParams, RpcError, SenseHandler, TypingParams, TypingState, code, now_ms,
+    OutboundKind, OutboundParams, RpcError, SenseHandler, TakeOverParams, TypingParams,
+    TypingState, code, now_ms,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -22,6 +23,10 @@ use std::time::Duration;
 const MAX_STREAM_RETRY_BACKOFF_MS: u64 = 30_000;
 /// How long a closed stream is remembered, so a late final for it edits instead of reposting.
 const SETTLED_STREAM_RETENTION_MS: u64 = 600_000;
+/// How long after the host's last word this sense may still close a stream by itself. Another copy
+/// of the agent takes over 3 minutes after this machine's last note at the soonest, and the host
+/// shows words only within a minute of one.
+const CLOSE_WITHIN_MS: u64 = 120_000;
 /// Attachments named one by one in a "not delivered" note; the rest are counted.
 const MAX_LISTED_ATTACHMENTS: usize = 10;
 const MAX_ATTACHMENT_LABEL_CHARS: usize = 80;
@@ -670,7 +675,16 @@ impl TeamsHandler {
             with_attachment_note(&s.latest, &p.attachments)
         };
         let parts = self.render_streamed(&text);
-        self.finish(&mut s, &parts[0])?;
+        // A message from before a restart or from another machine can be gone by now.
+        let unseen = s.pieces == 0;
+        match self.finish(&mut s, &parts[0]) {
+            Err(e) if unseen && is_gone(&e) && !ends_as_is => {
+                drop(s);
+                self.forget_stream(sid);
+                return self.send_message(p, conv);
+            }
+            finished => finished?,
+        }
         drop(s);
         let receipt = if p.composed_ui.is_some() {
             self.send_message(p, conv)?
@@ -756,7 +770,7 @@ impl TeamsHandler {
         for (sid, stream) in streams {
             let mut s = lock(&stream);
             if !s.finished && now.saturating_sub(s.fed_ms) >= self.cfg.stream_stall_ms {
-                if now >= s.next_ms {
+                if now >= s.next_ms && may_close(&s, now) {
                     let text = self.render_streamed(&s.latest).swap_remove(0);
                     if let Err(e) = self.finish(&mut s, &text) {
                         self.back_off(&mut s, &e, now);
@@ -807,7 +821,7 @@ impl TeamsHandler {
         let streams: Vec<Arc<Mutex<Stream>>> = lock(&self.streams).values().cloned().collect();
         for stream in streams {
             let mut s = lock(&stream);
-            if !s.finished {
+            if !s.finished && may_close(&s, now_ms()) {
                 let text = self.render_streamed(&s.latest).swap_remove(0);
                 let _ = self.finish(&mut s, &text);
             }
@@ -904,7 +918,58 @@ fn human_size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+/// Whether this sense may still end a stream the host left. After a sleep or an outage only the
+/// host's final ends it, since the host first hears whether another copy answered.
+fn may_close(s: &Stream, now: u64) -> bool {
+    now.saturating_sub(s.fed_ms) < CLOSE_WITHIN_MS
+}
+
+/// Whether Teams says that the message to edit isn't there.
+fn is_gone(e: &RpcError) -> bool {
+    let status = e.data.as_ref().and_then(|d| d["http_status"].as_u64());
+    e.code == code::TERMINAL && matches!(status, Some(404 | 410))
+}
+
 impl SenseHandler for TeamsHandler {
+    fn take_over(&self, p: TakeOverParams) -> Result<(), RpcError> {
+        if self.hub.conversation(&p.conversation_id).is_none() {
+            let route = serde_json::from_value::<StoredConversationRef>(p.route);
+            let route = route.map_err(|e| RpcError::new(code::INVALID_PARAMS, e.to_string()))?;
+            if !self.api.reaches(&route.service_url) {
+                let why = "another machine gave a service url that isn't allowed";
+                return Err(RpcError::new(code::TERMINAL, why));
+            }
+            let tenant = route.tenant_id.clone();
+            let kept = self.hub.remember_verified(
+                &p.conversation_id,
+                route.into_ref(None),
+                tenant.as_deref(),
+            );
+            if let Err(e) = kept {
+                let error = [("error", e.to_string().into())];
+                emit(
+                    self.telemetry.as_ref(),
+                    "conversations_persist_failed",
+                    Level::Warn,
+                    &error,
+                );
+            }
+        }
+        if let Some(message) = p.message_id {
+            // A try that a restart of the host cut off may have left its words open in the same
+            // message. Closing them later would put them over what is written there now.
+            let streams: Vec<_> = lock(&self.streams).values().cloned().collect();
+            for stream in streams {
+                let mut s = lock(&stream);
+                if s.sid != p.stream_id && s.message_id.as_ref() == Some(&message) {
+                    s.finished = true;
+                }
+            }
+            lock(&self.ledger).stream_opened(&p.stream_id, &message);
+        }
+        Ok(())
+    }
+
     fn execute_action(&self, req: &ActionRequest) -> ActionResult {
         if req.action != ActionName::PersonVouch {
             let e = RpcError::new(code::UNSUPPORTED, "action not supported by sense-teams");

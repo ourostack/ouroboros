@@ -211,8 +211,11 @@ fn attachments_of_any_type_are_staged_within_the_cap() {
             .unwrap()
             .contains("larger than")
     );
-    // No raw URL is forwarded anywhere in the event.
-    assert!(!serde_json::to_string(p).unwrap().contains(&fake.url));
+    // No raw URL is forwarded anywhere in the event, apart from where the chat itself is.
+    let mut said = p.clone();
+    let route = said.transport_meta["route"].take();
+    assert_eq!(route["service_url"], fake.url);
+    assert!(!serde_json::to_string(&said).unwrap().contains(&fake.url));
     // Only the connector-hosted inline image gets the bot token; file downloads do not.
     let gets = fake.requests.lock().unwrap().clone();
     let auth_of = |suffix: &str| {
