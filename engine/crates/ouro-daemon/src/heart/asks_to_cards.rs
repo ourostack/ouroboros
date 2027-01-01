@@ -1,6 +1,8 @@
 //! Older versions kept what people asked for, and what the agent promised, as `obligations`
 //! records that every turn showed. Those live on desk cards now. This puts each old one on a card,
-//! once per store, before the first turn: its receipt says it is done. The records stay as they are,
+//! once per store. What is left to do goes before the first turn, so that turn sees it. What is over,
+//! and the commit, can take minutes on a busy machine, so they go once the engine is open. The
+//! receipt says which records are on a card and when it is all done. The records stay as they are,
 //! for `look_up` and `ouro-v2 obligations`.
 
 use super::cards::{Card, card_field, card_files, find_card};
@@ -15,42 +17,46 @@ use ouro_mind::bundle::DeskRoots;
 use ouro_mind::now::gist;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 const RECEIPT: &str = "old-asks-on-cards";
 const TRACK: &str = "earlier-asks";
+const LOG: &str = "log.md";
 const CAME_OF_IT: &str = "What came of it";
 /// The step that is only to tell them. Desk's starter knows it by this name and opens no worker.
 const TELL: &str = "tell-the-person";
+/// Why a part that another card has isn't to be started from this one.
+const NOT_HERE: &str = "do it there, not here";
 const HEADER: &str = "| Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n";
 /// Desk's row names go up to this.
 const NAME_CHARS: usize = 40;
+// 60 s: the old-asks import, asked for by Slugger 2027-01-01, for a Git step the agent's start waits
+// for; a few of them took about 20 s on a Mac with a load of 80, so a guess at room enough
+const START_LIMIT: Duration = Duration::from_secs(60);
+// 10 min: the old-asks import, asked for by Slugger 2027-01-01, for a Git step nothing waits for; a
+// whole commit took about 2 min on a busy Mac, and one that never fits leaves its cards uncommitted
+const COMMIT_LIMIT: Duration = Duration::from_secs(600);
 
 /// The files an unfinished try was writing: each one's desk, its path there, the text's hash and the
 /// path it was moved from, if it was. One that says anything else by now is its author's to commit,
 /// old place and new.
-type Written = BTreeSet<(PathBuf, PathBuf, String, Option<PathBuf>)>;
-
-/// A file to commit, by its path on its desk, and the one it was moved from.
-type Move = (String, Option<String>);
+type Written = BTreeSet<Item>;
+type Item = (PathBuf, PathBuf, String, Option<PathBuf>);
 
 impl Daemon {
-    /// Moves what older versions kept as promises to where it is read now, and says how many
-    /// records changed tables. The next try goes on from an error.
+    /// Moves what older versions kept as promises to where it is read now, and puts those with
+    /// something left to do on cards. Says how many records changed tables. The rest is for
+    /// [`Self::finish_old_asks`], and the next try goes on from an error.
     pub fn put_old_asks_on_cards(&self) -> usize {
-        let root = self.bundle().root();
-        if !bundle_db_path(root).exists() {
+        if !bundle_db_path(self.bundle().root()).exists() {
             return 0;
         }
-        let now_ms = self.clock().now_ms();
-        let say = |name: &str, level: Level| TelemetryEvent::new("scheduler", name, level, now_ms);
-        let failed = |name: &str, why: String| {
-            let event = say(name, Level::Warn).attr("error", why);
-            self.telemetry_sink().emit(event);
-        };
         let arc = self.arc_store().map_err(|e| e.to_string());
         let folded = arc.and_then(|arc| {
             let folded = arc.fold_old_promises().map_err(|e| e.to_string())?;
@@ -59,66 +65,208 @@ impl Daemon {
         let (arc, folded) = match folded {
             Ok(done) => done,
             Err(why) => {
-                failed("old_promises_not_moved", why);
+                self.say_old_asks("old_promises_not_moved", Err(why));
                 return 0;
             }
         };
         if folded > 0 {
             self.mark_snapshots_dirty();
         }
-        let name = &self.bundle().agent.name;
-        match run(&arc, root, name, &self.redactor(), now_ms) {
-            Ok(None) => {}
-            Ok(Some(asks)) => {
-                let event = say("old_asks_on_cards", Level::Info).attr("asks", asks as u64);
-                self.telemetry_sink().emit(event);
+        if let Some(_one) = OneAtATime::take(&self.old_asks_going) {
+            match self.old_asks(&arc, |import| import.start()) {
+                Ok(0) => {}
+                Ok(asks) => self.say_old_asks("open_old_asks_on_cards", Ok(asks)),
+                Err(why) => self.say_old_asks("old_asks_not_on_cards", Err(why)),
             }
-            Err(why) => failed("old_asks_not_on_cards", why),
         }
         folded
     }
+
+    /// Puts the other old asks on cards and commits them all, on a thread of its own. None when
+    /// that is going on already.
+    pub fn finish_old_asks(self: &Arc<Self>) -> Option<JoinHandle<()>> {
+        let one = OneAtATime::take(&self.old_asks_going)?;
+        let daemon = Arc::clone(self);
+        let work = move || {
+            let _one = one;
+            if !bundle_db_path(daemon.bundle().root()).exists() {
+                return;
+            }
+            let arc = daemon.arc_store().map_err(|e| e.to_string());
+            match arc.and_then(|arc| daemon.old_asks(&arc, |import| import.finish())) {
+                Ok(None) => {}
+                Ok(Some(asks)) => daemon.say_old_asks("old_asks_on_cards", Ok(asks)),
+                Err(why) => daemon.say_old_asks("old_asks_not_on_cards", Err(why)),
+            }
+        };
+        let thread = std::thread::Builder::new().name("ouro-old-asks".into());
+        thread.spawn(work).ok()
+    }
+
+    fn old_asks<T>(&self, arc: &ArcStore, work: impl Fn(&Import) -> T) -> T {
+        work(&Import {
+            arc,
+            bundle: self.bundle().root(),
+            agent: &self.bundle().agent.name,
+            redactor: self.redactor(),
+            now_ms: self.clock().now_ms(),
+            commit_limit: COMMIT_LIMIT,
+        })
+    }
+
+    fn say_old_asks(&self, name: &str, asks: Result<usize, String>) {
+        let event = |level| TelemetryEvent::new("scheduler", name, level, self.clock().now_ms());
+        self.telemetry_sink().emit(match asks {
+            Ok(asks) => event(Level::Info).attr("asks", asks as u64),
+            Err(why) => event(Level::Warn).attr("error", why),
+        });
+    }
 }
 
-/// Puts every old record that no card has whole on one, and says how many it put there, or `None`
-/// when there was nothing to do: it was done before, or the agent has no desk yet. An error leaves
-/// what is written, and the next try goes on from there.
-fn run(
-    arc: &ArcStore,
-    bundle: &Path,
-    agent: &str,
-    redactor: &SecretRedactor,
-    now_ms: u64,
-) -> Result<Option<usize>, String> {
-    let receipt = arc.migration_receipt(RECEIPT).map_err(|e| e.to_string())?;
-    let receipt = receipt.unwrap_or_default();
-    if receipt["done"] == true || !bundle.join("desk").is_dir() {
-        return Ok(None);
+/// Holds a flag until it is dropped.
+struct OneAtATime(Arc<AtomicBool>);
+
+impl OneAtATime {
+    fn take(going: &Arc<AtomicBool>) -> Option<Self> {
+        (!going.swap(true, Ordering::SeqCst)).then(|| Self(Arc::clone(going)))
     }
-    let mut written: Written = serde_json::from_value(receipt["files"].clone()).unwrap_or_default();
-    // Once every card is written they are in use, so a later try only commits.
-    let (asks, told_unknown) = match receipt["placed"].as_u64() {
-        Some(asks) => (asks as usize, receipt["told_unknown"].clone()),
-        None => place(arc, bundle, redactor, now_ms, &mut written)?,
-    };
-    let mut by_desk: BTreeMap<&Path, Vec<Move>> = BTreeMap::new();
-    for (desk, path, was, from) in &written {
-        let file = desk.join(path);
-        let text = std::fs::read_to_string(&file).unwrap_or_default();
-        let gone = from.as_ref().is_none_or(|from| !desk.join(from).exists());
-        if file.exists() && gone && hash(&text) == *was {
-            let from = from.as_deref().map(slashed);
-            by_desk.entry(desk).or_default().push((slashed(path), from));
+}
+
+impl Drop for OneAtATime {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// How far earlier tries got, as the receipt keeps it.
+struct SoFar {
+    files: Written,
+    /// The records that are on a card, each with its table. A card is in use from then on, so its
+    /// ask is never put anywhere again, whatever became of the card.
+    on: BTreeSet<String>,
+    /// How many asks the cards took.
+    asks: usize,
+    /// How many kept ones don't say whether anyone was told.
+    told_unknown: Value,
+    /// Whether every record is on a card, so only the commit is left.
+    placed: bool,
+}
+
+impl SoFar {
+    fn keep(&self, arc: &ArcStore) -> Result<(), String> {
+        let mut receipt = json!({
+            "done": false, "files": self.files, "on": self.on, "asks": self.asks,
+            "told_unknown": self.told_unknown,
+        });
+        if self.placed {
+            receipt["placed"] = self.asks.into();
+        }
+        keep(arc, receipt)
+    }
+}
+
+/// A file to write, as it was read and as it will be.
+struct Page {
+    desk: PathBuf,
+    before: String,
+    after: String,
+    /// It is a card of an ask's own, or their track, so its folder may have to be made.
+    own: bool,
+    /// The records it takes.
+    asks: Vec<String>,
+    /// Where an archived card with something left to do goes back to.
+    live: Option<PathBuf>,
+}
+
+impl Page {
+    fn new(desk: &Path, before: String) -> Self {
+        Self {
+            desk: desk.into(),
+            after: before.clone(),
+            before,
+            own: false,
+            asks: Vec::new(),
+            live: None,
         }
     }
-    let commits = by_desk.into_iter();
-    let commits: Vec<_> = commits
-        .map(|(desk, paths)| commit(desk, &paths, agent))
-        .collect();
-    commits.into_iter().collect::<Result<(), _>>()?;
-    let at = format_iso8601_utc(now_ms);
-    let done = json!({"done": true, "at": at, "asks": asks, "told_unknown": told_unknown});
-    keep(arc, done)?;
-    Ok(Some(asks))
+}
+
+struct Import<'a> {
+    arc: &'a ArcStore,
+    bundle: &'a Path,
+    agent: &'a str,
+    redactor: Arc<SecretRedactor>,
+    now_ms: u64,
+    /// How long each Git step of the commit may take.
+    commit_limit: Duration,
+}
+
+impl Import<'_> {
+    /// Puts each old ask with something left to do on a card, and says how many. It commits nothing.
+    fn start(&self) -> Result<usize, String> {
+        match self.so_far()? {
+            Some(mut so_far) if !so_far.placed => {
+                let before = so_far.asks;
+                self.place(true, &mut so_far)?;
+                Ok(so_far.asks - before)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    /// Puts every other old ask on a card, commits them all, and says how many there were, or `None`
+    /// when there was nothing to do: it was done before, or the agent has no desk yet. An error
+    /// leaves what is written, and the next try goes on from there.
+    fn finish(&self) -> Result<Option<usize>, String> {
+        let Some(mut so_far) = self.so_far()? else {
+            return Ok(None);
+        };
+        let mut placed = Ok(());
+        if !so_far.placed {
+            placed = self.place(true, &mut so_far);
+            placed = placed.and(self.place(false, &mut so_far));
+            if placed.is_ok() {
+                so_far.placed = true;
+                so_far.keep(self.arc)?;
+            }
+        }
+        let mut by_desk: BTreeMap<&Path, Vec<&Item>> = BTreeMap::new();
+        for file in &so_far.files {
+            by_desk.entry(&file.0).or_default().push(file);
+        }
+        let commits = by_desk.into_iter();
+        let commits: Vec<_> = commits
+            .map(|(desk, files)| commit(desk, &files, self.agent, self.commit_limit))
+            .collect();
+        placed?;
+        commits.into_iter().collect::<Result<(), _>>()?;
+        let done = json!({
+            "done": true, "at": format_iso8601_utc(self.now_ms), "asks": so_far.asks,
+            "told_unknown": so_far.told_unknown,
+        });
+        keep(self.arc, done)?;
+        Ok(Some(so_far.asks))
+    }
+
+    /// None when it is all done, or there is no desk to put them on.
+    fn so_far(&self) -> Result<Option<SoFar>, String> {
+        let receipt = self.arc.migration_receipt(RECEIPT);
+        let receipt = receipt.map_err(|e| e.to_string())?.unwrap_or_default();
+        if receipt["done"] == true || !self.bundle.join("desk").is_dir() {
+            return Ok(None);
+        }
+        let placed = receipt["placed"].as_u64();
+        let asks = placed.or_else(|| receipt["asks"].as_u64());
+        let on = serde_json::from_value(receipt["on"].clone());
+        let files = serde_json::from_value(receipt["files"].clone());
+        Ok(Some(SoFar {
+            files: files.unwrap_or_default(),
+            on: on.unwrap_or_default(),
+            asks: asks.unwrap_or_default() as usize,
+            told_unknown: receipt["told_unknown"].clone(),
+            placed: placed.is_some(),
+        }))
+    }
 }
 
 fn keep(arc: &ArcStore, receipt: Value) -> Result<(), String> {
@@ -126,149 +274,288 @@ fn keep(arc: &ArcStore, receipt: Value) -> Result<(), String> {
     kept.map_err(|e| e.to_string())
 }
 
-/// Writes the cards, adds each to `written` before that, and says how many asks they took and how many
-/// kept ones don't say whether anyone was told.
-fn place(
-    arc: &ArcStore,
-    bundle: &Path,
-    redactor: &SecretRedactor,
-    now_ms: u64,
-    written: &mut Written,
-) -> Result<(usize, Value), String> {
-    let own = bundle.join("desk");
-    let desks = DeskRoots::read(bundle);
-    if desks.partial {
-        return Err("agent.json, or a desk it names, can't be read".into());
+/// A card, with the text of the log beside it.
+struct Seen {
+    card: Card,
+    log: String,
+}
+
+impl Seen {
+    /// What of it says that `ask` is there. An open one is only seen on the card.
+    fn said(&self, ask: &Ask) -> Cow<'_, str> {
+        if ask.to_do() || self.log.is_empty() {
+            return Cow::Borrowed(&self.card.text);
+        }
+        Cow::Owned(format!("{}\n\n{}", self.card.text, self.log))
     }
-    let mut records = Vec::new();
-    for kind in [KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER] {
-        let list = arc.list(kind).map_err(|e| e.to_string())?;
-        records.extend(list.into_iter().map(|record| (kind, record)));
+}
+
+/// Reads a card as it will be once `pages` are written.
+fn now(pages: &BTreeMap<PathBuf, Page>) -> impl Fn(&Card) -> String {
+    |card| {
+        let page = pages.get(&card.file);
+        page.map_or(&card.text, |page| &page.after).clone()
     }
-    let unknown = records
-        .iter()
-        .filter(|(_, record)| record.body["status"] == "kept" && record.body.get("told").is_none());
-    let unknown = json!(unknown.count());
+}
+
+/// Every card on `desks`, those in use first.
+fn cards_on(desks: &DeskRoots) -> Vec<Seen> {
     let mut cards = Vec::new();
     for (_, desk) in &desks.roots {
         for file in card_files(desk) {
             if let Ok(text) = std::fs::read_to_string(&file) {
                 let mut folders = file.strip_prefix(desk).unwrap_or(&file).iter();
-                cards.push(Card {
+                let log = std::fs::read_to_string(file.with_file_name(LOG));
+                let card = Card {
                     archived: folders.any(|f| f == "_archive"),
                     desk: desk.clone(),
                     file,
                     text,
-                });
+                };
+                let log = log.unwrap_or_default();
+                cards.push(Seen { card, log });
             }
         }
     }
-    cards.sort_by_key(|card| card.archived);
+    cards.sort_by_key(|seen| seen.card.archived);
+    cards
+}
 
-    let friends = FriendRoster::load(bundle);
-    // Each file's text before and after.
-    let mut pages: BTreeMap<PathBuf, (String, String)> = BTreeMap::new();
-    let mut desk_of = BTreeMap::new();
-    // Where an archived card with something left to do goes back to.
-    let mut back = BTreeMap::new();
-    let mut asks = 0;
-    for (kind, record) in &records {
-        let mut ask = Ask::read(kind, record, &friends, redactor, now_ms);
-        // A card can name a record in passing, so its id alone doesn't say that its ask is there.
-        let named = cards.iter().filter(|card| has_id(&card.text, &record.id));
-        let named: Vec<&Card> = named.collect();
-        if named.iter().any(|card| ask.is_on(&card.text)) {
-            continue;
-        }
-        asks += 1;
-        let kept = ask.kept_by.as_deref().and_then(|by| {
-            let id = by.split('#').next().unwrap_or(by);
-            find_card(bundle, id)
-        });
-        let takes = |card: &&Card| match card_field(&card.text, "status").as_str() {
-            "cancelled" => false,
-            "done" if ask.open => false,
-            _ => !ask.to_do() || !card.archived || (ask.untold && live_file(card).is_some()),
-        };
-        // The one that got the step to tell them has the ask, whatever became of it since.
-        let got = |card: &&&Card| ask.untold && !ask.to_tell(&card.text);
-        let got = named.iter().find(got).copied();
-        if let Some(card) = got.or_else(|| kept.iter().chain(named).find(takes)) {
-            if has_id(&card.text, &record.id) {
-                ask.leave_out_what_is_on(&card.text);
+/// Which of `cards` may name each of `ids`. Every word is looked at once: a desk can hold tens of
+/// megabytes, too much to go through for each record.
+fn naming<'a>(cards: &[Seen], ids: &HashSet<&'a str>) -> HashMap<&'a str, BTreeSet<usize>> {
+    let joins = |c: char| c.is_alphanumeric() || "-_".contains(c);
+    let (words, odd): (Vec<&'a str>, Vec<&'a str>) =
+        ids.iter().copied().partition(|id| id.chars().all(joins));
+    let words: HashSet<&'a str> = words.into_iter().collect();
+    let mut found: HashMap<&'a str, BTreeSet<usize>> = HashMap::new();
+    for (n, seen) in cards.iter().enumerate() {
+        for text in [&seen.card.text, &seen.log] {
+            let named = text
+                .split(|c| !joins(c))
+                .filter_map(|word| words.get(word).copied());
+            let odd = odd.iter().copied().filter(|id| text.contains(*id));
+            for id in named.chain(odd) {
+                found.entry(id).or_default().insert(n);
             }
-            let page = pages
-                .entry(card.file.clone())
-                .or_insert_with(|| (card.text.clone(), card.text.clone()));
-            page.1 = ask.onto(&page.1);
-            if ask.to_tell(&card.text) {
-                page.1 = reopened(&page.1);
-                if let Some(live) = live_file(card).filter(|_| card.archived) {
-                    back.insert(card.file.clone(), live);
+        }
+    }
+    found
+}
+
+impl Import<'_> {
+    /// Writes the cards for the records with something `left` to do, or for those with nothing, and
+    /// keeps in the receipt what it is about to write and then what it wrote. A card that can't be
+    /// written costs only its own asks, which the next try takes.
+    fn place(&self, left: bool, so_far: &mut SoFar) -> Result<(), String> {
+        let mut records = Vec::new();
+        let mut unknown = 0;
+        for kind in [KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER] {
+            for record in self.arc.list(kind).map_err(|e| e.to_string())? {
+                let body = &record.body;
+                unknown += usize::from(body["status"] == "kept" && body.get("told").is_none());
+                let key = format!("{kind}/{}", record.id);
+                if to_do(kind, body) == left && !so_far.on.contains(&key) {
+                    records.push((key, kind, record));
                 }
             }
-            desk_of.insert(card.file.clone(), card.desk.clone());
-            continue;
         }
-        let track = own.join(TRACK);
-        let folder = if ask.to_do() {
-            track.clone()
-        } else {
-            track.join("_archive")
-        };
-        let file = folder.join(&ask.slug).join("task.md");
-        if file.exists() {
-            continue;
+        so_far.told_unknown = unknown.into();
+        if records.is_empty() {
+            return Ok(());
         }
-        let about = track.join("track.md");
-        if !about.exists() {
-            let page = track_page(&ask.created);
-            pages.entry(about.clone()).or_insert((String::new(), page));
-            desk_of.insert(about, own.clone());
+        let desks = DeskRoots::read(self.bundle);
+        if desks.partial {
+            return Err("agent.json, or a desk it names, can't be read".into());
         }
-        pages.insert(file.clone(), (String::new(), ask.page()));
-        desk_of.insert(file, own.clone());
+        let cards = cards_on(&desks);
+        let ids = records.iter().map(|(_, _, record)| record.id.as_str());
+        let naming = naming(&cards, &ids.collect());
+        let friends = FriendRoster::load(self.bundle);
+        let own = self.bundle.join("desk");
+        let mut pages: BTreeMap<PathBuf, Page> = BTreeMap::new();
+        for (key, kind, record) in &records {
+            let mut ask = Ask::read(kind, record, &friends, &self.redactor, self.now_ms);
+            let named = naming.get(record.id.as_str()).into_iter().flatten();
+            let named = named.map(|n| &cards[*n]);
+            // Another copy of this agent had it closed, and wrote down how it ended.
+            let over = |seen: &Seen| {
+                [&seen.card.text, &seen.log]
+                    .iter()
+                    .any(|t| ended(t, &ask.id))
+            };
+            if ask.open && named.clone().any(over) {
+                so_far.on.insert(key.clone());
+                continue;
+            }
+            // A card can name a record in passing, so its id alone doesn't say that its ask is there.
+            let named: Vec<&Seen> = named
+                .filter(|seen| has_id(&seen.said(&ask), &record.id))
+                .collect();
+            // Another copy of this agent had it open, and wrote its steps down as still to do.
+            for Seen { card, .. } in named.iter().filter(|seen| !ask.open && !seen.card.archived) {
+                let text = pages.get(&card.file).map_or(&card.text, |page| &page.after);
+                let settled = ask.settled(text, card);
+                if settled != *text {
+                    let page = pages.entry(card.file.clone());
+                    let page = page.or_insert_with(|| Page::new(&card.desk, card.text.clone()));
+                    page.after = settled;
+                    page.asks.push(key.clone());
+                }
+            }
+            let on = named.iter().filter(|seen| ask.is_on(&seen.said(&ask)));
+            let on: Vec<&Card> = on.map(|seen| &seen.card).collect();
+            if !on.is_empty() {
+                // Nobody looks at a finished card, and it doesn't say that they were told.
+                let done = |card: &&Card| card_field(&card.text, "status") == "done";
+                let unseen = ask.open && on.iter().all(done);
+                if unseen {
+                    ask.only_to_tell(&on[0].text);
+                }
+                if !unseen || named.iter().any(|seen| !ask.to_tell(&seen.card.text)) {
+                    so_far.on.insert(key.clone());
+                    continue;
+                }
+            }
+            let kept = ask.kept_by.as_deref().and_then(|by| {
+                let id = by.split('#').next().unwrap_or(by);
+                find_card(self.bundle, id)
+            });
+            let takes = |card: &&Card| match card_field(&card.text, "status").as_str() {
+                "cancelled" => false,
+                "done" if ask.open && !ask.untold => false,
+                _ => !ask.to_do() || !card.archived || (ask.untold && live_file(card).is_some()),
+            };
+            // The one that got the step to tell them has the ask, whatever became of it since.
+            let got = |card: &&Card| ask.untold && !ask.to_tell(&card.text);
+            let names = || named.iter().map(|seen| &seen.card);
+            let on = names().find(got);
+            if let Some(card) = on.or_else(|| kept.iter().chain(names()).find(takes)) {
+                if let Some(seen) = named.iter().find(|seen| seen.card.file == card.file) {
+                    let said = seen.said(&ask);
+                    ask.leave_out_what_is_on(&said);
+                }
+                // A card is read all the time, so what is over goes in the log beside it.
+                let (file, text) = if ask.to_do() {
+                    (card.file.clone(), card.text.clone())
+                } else {
+                    let log = card.file.with_file_name(LOG);
+                    let text = std::fs::read_to_string(&log).unwrap_or_default();
+                    (log, text)
+                };
+                ask.look_elsewhere(&card.file, now(&pages), self.bundle);
+                let page = pages.entry(file);
+                let page = page.or_insert_with(|| Page::new(&card.desk, text));
+                page.asks.push(key.clone());
+                if !ask.to_do() {
+                    page.after = ask.in_log(&page.after, card, key);
+                    continue;
+                }
+                page.after = ask.onto(&page.after);
+                if ask.to_tell(&card.text) {
+                    page.after = reopened(&page.after);
+                    if card.archived {
+                        page.live = live_file(card);
+                    }
+                }
+                continue;
+            }
+            ask.told = false;
+            let track = own.join(TRACK);
+            let folder = if ask.to_do() {
+                track.clone()
+            } else {
+                track.join("_archive")
+            };
+            let file = folder.join(&ask.slug).join("task.md");
+            if file.exists() {
+                so_far.on.insert(key.clone());
+                continue;
+            }
+            ask.look_elsewhere(&file, now(&pages), self.bundle);
+            let fresh = |after: String, asks: Vec<String>| Page {
+                after,
+                own: true,
+                asks,
+                ..Page::new(&own, String::new())
+            };
+            let about = track.join("track.md");
+            if !about.exists() {
+                let page = || fresh(track_page(&ask.created), Vec::new());
+                pages.entry(about).or_insert_with(page);
+            }
+            pages.insert(file, fresh(ask.page(), vec![key.clone()]));
+        }
+        self.write_down(pages, so_far)
     }
 
-    // What Git would commit on each desk this writes to, before it does.
-    let desks: BTreeSet<PathBuf> = desk_of.values().cloned().collect();
-    let edits: BTreeMap<_, _> = desks
-        .into_iter()
-        .map(|d| (d.clone(), changes(&d)))
-        .collect();
-    for (file, (before, after)) in &pages {
-        if let Some(desk) = desk_of.remove(file)
-            && let Ok(path) = file.strip_prefix(&desk)
-            // A card with someone's edits in it, or one Git can't tell about, is theirs to commit
-            // with this in it.
-            && (before.is_empty()
-                || match &edits[&desk] {
-                    Ok(edits) => !edits.as_ref().is_some_and(|e| e.contains(&slashed(path))),
-                    Err(_) => false,
-                })
-        {
-            let Some(live) = back.get(file) else {
-                written.insert((desk.clone(), path.to_path_buf(), hash(after), None));
-                continue;
-            };
-            if let Ok(Some(edits)) = &edits[&desk] {
-                written.extend(moved(&desk, path, live, after, edits)?);
+    fn write_down(&self, pages: BTreeMap<PathBuf, Page>, so_far: &mut SoFar) -> Result<(), String> {
+        // What Git would commit of the files that are there, before this writes to them.
+        let mut there: BTreeMap<&Path, Vec<String>> = BTreeMap::new();
+        for (file, page) in &pages {
+            let whole = page.live.as_ref().and(file.parent()).unwrap_or(file);
+            if let Ok(path) = whole.strip_prefix(&page.desk)
+                && !page.before.is_empty()
+            {
+                there.entry(&page.desk).or_default().push(slashed(path));
             }
         }
-    }
-    keep(arc, json!({"done": false, "files": written}))?;
-    for (file, (before, after)) in &pages {
-        let live = back.get(file);
-        if let Some((from, to)) = live.and_then(|live| file.parent().zip(live.parent())) {
-            std::fs::rename(from, to).map_err(|e| format!("{}: {e}", from.display()))?;
+        let edits: BTreeMap<&Path, _> = there
+            .into_iter()
+            .map(|(desk, paths)| (desk, changes(desk, &paths, START_LIMIT)))
+            .collect();
+        for (file, page) in &pages {
+            let Ok(path) = file.strip_prefix(&page.desk) else {
+                continue;
+            };
+            let edits = edits.get(page.desk.as_path());
+            let desk = &page.desk;
+            if let Some(live) = &page.live {
+                if let Some(Ok(Some(edits))) = edits {
+                    let files = moved(desk, path, live, &page.after, edits)?;
+                    so_far.files.extend(files);
+                }
+                continue;
+            }
+            // A file with someone's edits in it, or one Git can't tell about, is theirs to commit
+            // with this in it. One that says what an earlier try wrote isn't.
+            let item = |text: &str| (desk.clone(), path.to_path_buf(), hash(text), None);
+            let clean = match edits {
+                Some(Ok(Some(edits))) => !edits.contains(&slashed(path)),
+                Some(Err(_)) => false,
+                Some(Ok(None)) | None => true,
+            };
+            if page.before.is_empty() || clean || so_far.files.contains(&item(&page.before)) {
+                so_far.files.insert(item(&page.after));
+            }
         }
-        write(live.unwrap_or(file), before, after)?;
+        so_far.keep(self.arc)?;
+        // One that goes on two files is on a card once both are written.
+        let (mut took, mut missed) = (BTreeSet::new(), BTreeSet::new());
+        let mut all = Ok(());
+        for (file, page) in pages {
+            let to = page.live.as_ref().unwrap_or(&file);
+            let back = match page.live.as_ref().and(file.parent()).zip(to.parent()) {
+                Some((from, to)) => {
+                    std::fs::rename(from, to).map_err(|e| format!("{}: {e}", from.display()))
+                }
+                None => Ok(()),
+            };
+            match back.and_then(|()| write(to, &page.before, &page.after, page.own)) {
+                Ok(()) => took.extend(page.asks),
+                why => {
+                    missed.extend(page.asks);
+                    all = all.and(why);
+                }
+            }
+        }
+        let took = took.difference(&missed).cloned();
+        let took: Vec<String> = took.filter(|ask| !so_far.on.contains(ask)).collect();
+        so_far.asks += took.len();
+        so_far.on.extend(took);
+        so_far.keep(self.arc)?;
+        all
     }
-    let placed = json!({
-        "done": false, "files": written, "placed": asks, "told_unknown": unknown,
-    });
-    keep(arc, placed)?;
-    Ok((asks, unknown))
 }
 
 /// Where `card` is when it isn't in its track's archive. None when something is there already, or
@@ -296,7 +583,12 @@ fn moved(
         return Ok(Written::new());
     };
     let to = to.strip_prefix(desk).map_err(|e| e.to_string())?;
-    let files = git(desk, &["ls-files", "-z", "--", &slashed(from)], None)?;
+    let files = git(
+        desk,
+        &["ls-files", "-z", "--", &slashed(from)],
+        None,
+        START_LIMIT,
+    )?;
     let mut written = Written::new();
     for file in files.split('\0').filter(|f| !f.is_empty()) {
         let old = Path::new(file);
@@ -307,8 +599,8 @@ fn moved(
             continue;
         };
         let text = match old == path {
-            true => after.to_string(),
-            false => std::fs::read_to_string(desk.join(old)).unwrap_or_default(),
+            true => after.into(),
+            false => std::fs::read(desk.join(old)).unwrap_or_default(),
         };
         written.insert((desk.into(), to.join(name), hash(&text), Some(old.into())));
     }
@@ -339,7 +631,7 @@ fn reopened(card: &str) -> String {
     lines.collect()
 }
 
-fn hash(text: &str) -> String {
+fn hash(text: impl AsRef<[u8]>) -> String {
     let digest = Sha256::digest(text);
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -385,19 +677,48 @@ fn has_id(card: &str, id: &str) -> bool {
     })
 }
 
+/// Whether `text` says, as [`Ask::telling`] does, how the record `id` ended.
+fn ended(text: &str, id: &str) -> bool {
+    let own = format!("- Old record: `{id}`");
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.trim_end() == own);
+    at.into_iter().any(|(at, _)| {
+        let said = lines[..at]
+            .iter()
+            .rev()
+            .take_while(|line| line.starts_with("- "));
+        said.into_iter()
+            .any(|line| line.starts_with("- How it ended: "))
+    })
+}
+
 struct Part {
     row: String,
     words: String,
     state: &'static str,
     evidence: String,
-    /// The row of another card that has this part.
-    elsewhere: Option<String>,
+    /// The card that has this part, and its row there.
+    kept_on: Option<(String, String)>,
 }
 
 impl Part {
     fn is_on(&self, card: &str) -> bool {
         says(card, &self.words) && (self.state != "delivered" || says(card, &self.evidence))
     }
+}
+
+/// It was kept, and the person hasn't been told. Closing one as kept wrote `false` here until a
+/// message that told them was named.
+fn untold(kind: &str, body: &Value) -> bool {
+    lifecycle_open(kind, body) == Some(false) && body["status"] == "kept" && body["told"] == false
+}
+
+/// Whether something is left to do for a record.
+fn to_do(kind: &str, body: &Value) -> bool {
+    lifecycle_open(kind, body) != Some(false) || untold(kind, body)
 }
 
 /// An old record, as a card says it.
@@ -472,7 +793,6 @@ impl Ask {
             }
         }
         let kept_by = text("keptBy");
-        let card = kept_by.as_deref().and_then(|by| by.split('#').next());
         let mut parts: Vec<Part> = Vec::new();
         for (n, step) in body["steps"].as_array().into_iter().flatten().enumerate() {
             let words = step["step"].as_str().or_else(|| step.as_str());
@@ -496,37 +816,22 @@ impl Ask {
                 None if open => ("pending", String::new()),
                 None => ("dropped", "Not finished when this was closed".into()),
             };
-            let elsewhere = on.filter(|(by, _)| card != Some(by));
             parts.push(Part {
                 row: fresh,
                 words,
                 state,
                 evidence,
-                elsewhere: elsewhere.map(|(by, row)| format!("{by}#{row}")),
+                kept_on: on.map(|(by, row)| (by.into(), row.into())),
             });
         }
         // The same record gets the same card on each of the agent's machines.
-        let mut mark = hash(&format!("{kind}/{}", record.id));
+        let mut mark = hash(format!("{kind}/{}", record.id));
         // unseen: a hash, for the card's file name
         mark.truncate(6);
         let who = body["origin"]["friendId"].as_str();
         let who = who.map(|id| friends.identity_for_turn(id).display_name().to_string());
-        // Closing one as kept wrote `false` here until a message that told them was named.
-        let untold = !open && body["status"] == "kept" && body["told"] == false;
-        if untold {
-            let who = who.as_deref().unwrap_or("them");
-            parts.push(Part {
-                row: TELL.into(),
-                words: format!("Tell {who} what came of \"{}\"", gist(&words)),
-                state: "pending",
-                evidence: "The work is done, so don't do it again; if you have told them since, \
-                           this is done too. Only telling is left: no worker, the chat that talks \
-                           to them does it."
-                    .into(),
-                elsewhere: None,
-            });
-        }
-        Self {
+        let untold = untold(kind, body);
+        let mut ask = Self {
             id: record.id.clone(),
             slug: format!("{}-{mark}", name(&words).unwrap_or_else(|| "ask".into())),
             title: gist(&words),
@@ -535,7 +840,7 @@ impl Ask {
             words,
             who,
             open,
-            untold,
+            untold: false,
             created: stamp(created),
             updated: stamp(updated),
             dated,
@@ -543,10 +848,110 @@ impl Ask {
             outcome: text("status").unwrap_or_else(|| "closed".into()),
             kept_by,
             parts,
+        };
+        if untold {
+            ask.owe_telling();
+        }
+        ask
+    }
+
+    /// Adds the step to tell them.
+    fn owe_telling(&mut self) {
+        self.untold = true;
+        let who = self.who.as_deref().unwrap_or("them");
+        self.parts.push(Part {
+            row: TELL.into(),
+            words: format!("Tell {who} what came of \"{}\"", gist(&self.words)),
+            state: "pending",
+            evidence: "The work is done, so don't do it again; if you have told them since, \
+                       this is done too. Only telling is left: no worker, the chat that talks \
+                       to them does it."
+                .into(),
+            kept_on: None,
+        });
+    }
+
+    /// Before this goes in `file`: what became of each part that another card has, as `read` finds
+    /// that card now. Nothing keeps the two in step afterwards.
+    fn look_elsewhere(&mut self, file: &Path, read: impl Fn(&Card) -> String, bundle: &Path) {
+        for part in &mut self.parts {
+            let Some((id, row)) = &part.kept_on else {
+                continue;
+            };
+            let card = find_card(bundle, id);
+            if card.as_ref().is_some_and(|card| card.file == file) {
+                part.kept_on = None;
+                continue;
+            }
+            if part.state != "pending" {
+                continue;
+            }
+            let over = |text: &str| ["done", "cancelled"].contains(&&*card_field(text, "status"));
+            let found = card.and_then(|card| {
+                let text = read(&card);
+                let found = there(&text.lines().collect::<Vec<_>>(), row)?;
+                Some((found, over(&text)))
+            });
+            let at = format!("tep `{row}` on `{id}`");
+            (part.state, part.evidence) = match found {
+                Some(((state, _), _)) if state == "delivered" => ("delivered", format!("S{at}")),
+                Some(((state, _), _)) if state == "dropped" => ("dropped", format!("S{at}")),
+                Some(((_, evidence), false)) => {
+                    // Said first: as its last words, Desk would start this one too once it's over.
+                    let wait = wait(&evidence).map(|wait| format!("{wait}. "));
+                    let wait = wait.unwrap_or_default();
+                    ("blocked", format!("{wait}S{at}: {NOT_HERE}"))
+                }
+                _ => {
+                    let was = format!("It was to be s{at}, so look there first");
+                    ("pending", was)
+                }
+            };
+            part.kept_on = None;
         }
     }
 
-    /// Whether something is left to do for it.
+    /// The finished `card` has it whole, so telling them is all that is left of it.
+    fn only_to_tell(&mut self, card: &str) {
+        self.leave_out_what_is_on(card);
+        self.owe_telling();
+    }
+
+    /// The text of `card` with the steps this closed ask still has pending there as they ended. On a
+    /// card that isn't only about it, a step it never finished may be somebody's work, and stays.
+    fn settled(&self, text: &str, card: &Card) -> String {
+        let own = card
+            .file
+            .parent()
+            .is_some_and(|dir| dir.ends_with(&self.slug));
+        let ended = |part: &&Part| part.state == "delivered" || own && part.state == "dropped";
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let Some(table) = table(&lines).filter(|_| says(text, &self.words)) else {
+            return text.into();
+        };
+        let lines = lines.iter().enumerate().map(|(n, line)| {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            let open = match cells.get(4) {
+                Some(&"pending") => true,
+                Some(&"blocked") => line.contains(NOT_HERE),
+                _ => false,
+            };
+            let pending = table.contains(&n) && open;
+            let parts = self.parts.iter().filter(ended).filter(|_| pending);
+            match parts.into_iter().find(|part| part.row == cells[1]) {
+                Some(part) => {
+                    let (depends, repo) = (cells[2], cells[3]);
+                    let said =
+                        row(part).replacen("| — | — |", &format!("| {depends} | {repo} |"), 1);
+                    said.replace('\n', line_end(line))
+                }
+                None => line.to_string(),
+            }
+        });
+        lines.collect()
+    }
+
+    /// [`to_do`], as it was read.
     fn to_do(&self) -> bool {
         self.open || self.untold
     }
@@ -626,6 +1031,43 @@ impl Ask {
         format!("{}{}", card.trim_end(), added.replace('\n', end))
     }
 
+    /// `log` with this ask in it, as Desk writes an entry, by the date it ended: the log's last entry
+    /// stays its newest. The same record makes the same entry on each of the agent's machines, so
+    /// its time is in UTC.
+    fn in_log(&self, log: &str, card: &Card, key: &str) -> String {
+        let at = self.updated.replace('T', " ");
+        let at = at.get(..16).unwrap_or(&at);
+        let id = hash(key);
+        let id = [&id[..8], &id[8..12], &id[13..16], &id[17..20], &id[20..32]];
+        let id = format!("{}-{}-4{}-8{}-{}", id[0], id[1], id[2], id[3], id[4]);
+        let telling = self.telling();
+        let entry = format!(
+            "## {at}\n\n<!-- desk-log-id: {id} -->\n\n**Asked earlier: {}**\n\n{}\n",
+            self.title,
+            telling.trim_end()
+        );
+        if log.is_empty() {
+            let folders = card.file.strip_prefix(&card.desk).unwrap_or(&card.file);
+            let folders = folders.parent().unwrap_or(folders).iter();
+            let id: PathBuf = folders.filter(|f| *f != "_archive").collect();
+            return format!(
+                "# Log: {}\n\nAppend-only record for this task, oldest first: rulings, decisions \
+                 and where the evidence is. Write entries with task_update's `log`.\n\n{entry}",
+                slashed(&id)
+            );
+        }
+        let (before, after) = log.split_at(where_newer(log, at));
+        let end = line_end(log);
+        let gap = match before {
+            before if before.ends_with(&end.repeat(2)) => String::new(),
+            before if before.ends_with('\n') => end.into(),
+            _ => end.repeat(2),
+        };
+        let entry = entry.replace('\n', end);
+        let next = if after.is_empty() { "" } else { end };
+        format!("{before}{gap}{entry}{next}{after}")
+    }
+
     fn telling(&self) -> String {
         let mut text = String::new();
         if !self.told {
@@ -654,8 +1096,8 @@ impl Ask {
         }
         for part in &self.parts {
             text.push_str(&format!("- `{}`: {}", part.row, flat(&part.words)));
-            if let Some(at) = &part.elsewhere {
-                text.push_str(&format!(" (also `{at}`)"));
+            if let Some((card, row)) = &part.kept_on {
+                text.push_str(&format!(" (also `{card}#{row}`)"));
             }
             if !part.evidence.is_empty() {
                 text.push_str(&format!(". {}", flat(&part.evidence)));
@@ -664,6 +1106,30 @@ impl Ask {
         }
         text
     }
+}
+
+/// Where the entries at the end of `log` start that are newer than `at`, or its end.
+fn where_newer(log: &str, at: &str) -> usize {
+    let (mut fence, mut from, mut found) = (None, 0, Vec::new());
+    for line in log.split_inclusive('\n') {
+        let said = line.trim();
+        let marks = ["```", "~~~"].into_iter();
+        let mark = marks.clone().find(|mark| said.starts_with(mark));
+        match (fence, mark) {
+            (None, Some(mark)) => fence = Some(mark),
+            (Some(open), Some(mark)) if open == mark => fence = None,
+            _ => {}
+        }
+        let plain = |day: &str| day.replace(|c: char| c.is_ascii_digit(), "0");
+        let dated = |day: &&str| ["0000-00-00", "0000-00-00 00:00"].contains(&&*plain(day));
+        let day = line.strip_prefix("## ").map(str::trim_end);
+        if let Some(day) = day.filter(dated).filter(|_| fence.is_none()) {
+            found.push((from, day));
+        }
+        from += line.len();
+    }
+    let newer = found.iter().rev().take_while(|(_, day)| *day > at);
+    newer.last().map_or(log.len(), |(from, _)| *from)
 }
 
 fn track_page(created: &str) -> String {
@@ -688,13 +1154,42 @@ fn line_end(card: &str) -> &'static str {
     if card.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
+/// Where the rows of a Steps table in Desk's own form are in `lines`.
+fn table(lines: &[&str]) -> Option<std::ops::Range<usize>> {
+    let titled = |l: &&str| l.trim().eq_ignore_ascii_case("## steps");
+    let steps = lines.iter().position(titled)? + 1;
+    let from = steps + lines[steps..].iter().position(|l| !l.trim().is_empty())?;
+    let plain = lines[from].trim_end().replace(' ', "").to_lowercase();
+    let rows = lines[from..].iter().take_while(|l| l.starts_with('|'));
+    (plain == "|step|dependson|repo|state|evidence|").then(|| from..from + rows.count())
+}
+
+/// The state and evidence of the step `id` in the Steps table of a card's `lines`.
+fn there(lines: &[&str], id: &str) -> Option<(String, String)> {
+    lines[table(lines)?].iter().find_map(|line| {
+        let mut cells = line.splitn(6, '|').skip(1).map(str::trim);
+        let state = cells.next().filter(|row| *row == id).and(cells.nth(2))?;
+        let evidence = cells.next()?.trim_end_matches('|').trim_end();
+        Some((state.to_lowercase(), evidence.replace("\\|", "|")))
+    })
+}
+
+/// What a step's `evidence` says it waits for, in the words Desk reads, or nothing.
+fn wait(evidence: &str) -> Option<&str> {
+    let lower = evidence.to_ascii_lowercase();
+    let at = ["waits for ", "look again by"]
+        .into_iter()
+        .find_map(|words| lower.rfind(words))?;
+    Some(evidence[at..].trim_end_matches('.'))
+}
+
 /// `card` with a row for each of `parts` that has none in its Steps table. A table that isn't in
 /// Desk's own form is left as it is: the parts are in the card's text all the same.
 fn with_rows(card: &str, parts: &[Part]) -> String {
     let end = line_end(card);
     let lines: Vec<&str> = card.lines().collect();
     let titled = |l: &&str| l.trim().eq_ignore_ascii_case("## steps");
-    let Some(steps) = lines.iter().position(titled) else {
+    if !lines.iter().any(titled) {
         let close = lines.iter().skip(1).position(|l| l.trim_end() == "---");
         let Some(body) = close.filter(|_| !parts.is_empty()).map(|n| n + 2) else {
             return card.into();
@@ -703,15 +1198,12 @@ fn with_rows(card: &str, parts: &[Part]) -> String {
         let table = format!("\n\n## Steps\n\n{HEADER}{rows}").replace('\n', end);
         let (head, rest) = (lines[..body].join(end), lines[body..].join(end));
         return format!("{head}{table}{rest}{end}");
-    };
-    let from = lines[steps + 1..].iter().position(|l| !l.trim().is_empty());
-    let from = steps + 1 + from.unwrap_or(0);
-    let plain = |l: &str| l.replace(' ', "").to_lowercase();
-    if (lines.get(from)).is_none_or(|l| plain(l) != "|step|dependson|repo|state|evidence|") {
-        return card.into();
     }
-    let to = from + (lines[from..].iter().take_while(|l| l.starts_with('|'))).count();
-    let known: HashSet<&str> = lines[from..to]
+    let Some(table) = table(&lines) else {
+        return card.into();
+    };
+    let to = table.end;
+    let known: HashSet<&str> = lines[table]
         .iter()
         .filter_map(|l| l.split('|').nth(1).map(str::trim))
         .collect();
@@ -756,27 +1248,42 @@ fn stamp(ms: u64) -> String {
     format_iso8601_utc(ms - ms % 1000).replace(".000Z", "Z")
 }
 
-/// Writes `after` whole or not at all, unless the file no longer says `before`.
-fn write(file: &Path, before: &str, after: &str) -> Result<(), String> {
+/// Writes `after` whole or not at all, unless the file no longer says `before`, or its card has gone.
+/// Only one of its `own` gets its folder made.
+fn write(file: &Path, before: &str, after: &str, own: bool) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("{}: {e}", file.display());
-    let now = std::fs::read_to_string(file).unwrap_or_default();
-    if now != before {
-        return Err(format!("{} changed meanwhile", file.display()));
+    if own {
+        std::fs::create_dir_all(file.parent().unwrap_or(file)).map_err(failed)?;
     }
-    std::fs::create_dir_all(file.parent().unwrap_or(file)).map_err(failed)?;
     let part = file.with_extension("md.ouro-tmp");
     std::fs::write(&part, after).map_err(failed)?;
-    std::fs::rename(&part, file).map_err(failed)
+    // Looked at last, so as little as possible can change in between.
+    let now = match std::fs::read_to_string(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        now => now.map_err(failed),
+    };
+    let gone = !own && !file.with_file_name("task.md").exists();
+    let written = match now {
+        Ok(now) if now == before && !gone => std::fs::rename(&part, file).map_err(failed),
+        Ok(_) => Err(format!("{} changed meanwhile", file.display())),
+        Err(why) => Err(why),
+    };
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
 }
 
-fn git(desk: &Path, args: &[&str], paths: Option<&str>) -> Result<String, String> {
-    // 10 s: the old-asks import (#6060) 12-31, a local step that the agent's start waits for; guess, not measured
-    const STEP_LIMIT: Duration = Duration::from_secs(10);
+/// What `git` says to `args`, or what went wrong and in which step.
+fn git(desk: &Path, args: &[&str], paths: Option<&str>, limit: Duration) -> Result<String, String> {
     let mut c = git_in(desk);
     c.arg("--literal-pathspecs");
     c.args(["-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false"]);
     c.args(args).env("LC_ALL", "C");
-    run_until(c, paths, STEP_LIMIT, &AtomicBool::new(false))
+    let said = run_until(c, paths, limit, &AtomicBool::new(false));
+    let step = args.chunks(2).find(|pair| pair[0] != "-c");
+    let step = step.map_or("", |pair| pair[0]);
+    said.map_err(|why| format!("git {step}: {}", why.trim_start_matches("git: ")))
 }
 
 fn slashed(path: &Path) -> String {
@@ -784,12 +1291,19 @@ fn slashed(path: &Path) -> String {
     parts.join("/")
 }
 
-/// The files on `desk` that Git would commit something of, by their paths there. None when it isn't
-/// in Git. Paths stay relative: through a symlinked desk, Git takes a whole one for a file outside
-/// the repository.
-fn changes(desk: &Path) -> Result<Option<HashSet<String>>, String> {
+/// The files at `paths` on `desk` that Git would commit something of, by their paths there. None
+/// when it isn't in Git. Paths stay relative: through a symlinked desk, Git takes a whole one for a
+/// file outside the repository.
+fn changes(
+    desk: &Path,
+    paths: &[String],
+    limit: Duration,
+) -> Result<Option<HashSet<String>>, String> {
+    // 100: the old-asks import 2027-01-01; derived, so many paths fit on a command line on Windows
+    // (32,767 characters), and looking at the whole desk instead is only slower
+    const MOST_PATHS: usize = 100;
     let at = ["rev-parse", "--is-inside-work-tree", "--show-prefix"];
-    let said = match git(desk, &at, None) {
+    let said = match git(desk, &at, None, limit) {
         Ok(said) => said,
         Err(why) if why.contains("not a git repository") => return Ok(None),
         Err(why) => return Err(why),
@@ -799,52 +1313,68 @@ fn changes(desk: &Path) -> Result<Option<HashSet<String>>, String> {
         return Ok(None);
     }
     let prefix = lines.next().unwrap_or_default();
-    let list = [
-        "status",
-        "--porcelain",
-        "-z",
-        "-uall",
-        "--no-renames",
-        "--",
-        ".",
-    ];
-    let said = git(desk, &list, None)?;
+    let mut list = vec!["status", "--porcelain", "-z", "-uall", "--no-renames", "--"];
+    if (1..=MOST_PATHS).contains(&paths.len()) {
+        list.extend(paths.iter().map(String::as_str));
+    } else {
+        list.push(".");
+    }
+    let said = git(desk, &list, None, limit)?;
     let paths = said
         .split('\0')
         .filter_map(|l| l.get(3..)?.strip_prefix(prefix));
     Ok(Some(paths.map(String::from).collect()))
 }
 
-/// Commits `files` and nothing else that is staged or changed there.
-fn commit(desk: &Path, files: &[Move], agent: &str) -> Result<(), String> {
-    let Some(changes) = changes(desk)? else {
+/// Whether a file still says what was written there, and is gone from where it was moved from.
+fn as_written((desk, path, was, from): &Item) -> bool {
+    let gone = from.as_ref().is_none_or(|from| !desk.join(from).exists());
+    gone && std::fs::read(desk.join(path)).is_ok_and(|text| hash(&text) == *was)
+}
+
+/// Commits those of `files` that are as they were written, and nothing else that is staged or
+/// changed there.
+fn commit(desk: &Path, files: &[&Item], agent: &str, limit: Duration) -> Result<(), String> {
+    let git = |args: &[&str], paths: Option<&str>| git(desk, args, paths, limit);
+    let Some(changes) = changes(desk, &[], limit)? else {
         return Ok(());
     };
-    let (mut there, mut changed) = (Vec::new(), Vec::new());
-    for (path, from) in files {
-        let from = from.as_deref().filter(|from| changes.contains(*from));
-        if from.is_some() || changes.contains(path) {
-            there.push(path.as_str());
-            changed.extend(from);
+    // Each file's path, after the one it was moved from.
+    let listed = |files: &[&Item], from_too: bool| {
+        let mut paths = Vec::new();
+        for (_, path, _, from) in files {
+            let from = from.as_deref().map(slashed);
+            paths.extend(from.filter(|from| from_too && changes.contains(from)));
+            paths.push(slashed(path));
         }
-    }
-    if there.is_empty() {
+        paths.join("\0")
+    };
+    let changed = |file: &Item| {
+        let from = file.3.as_deref().map(slashed);
+        changes.contains(&slashed(&file.1)) || from.is_some_and(|from| changes.contains(&from))
+    };
+    let files = files.iter().copied();
+    let mut files: Vec<&Item> = files.filter(|f| changed(f) && as_written(f)).collect();
+    if files.is_empty() {
         return Ok(());
     }
-    changed.extend(&there);
     // They go in on stdin, since hundreds don't fit on a command line on Windows.
-    let listed = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+    let stdin = ["--pathspec-from-file=-", "--pathspec-file-nul"];
     // Forced, for a file Git had where it was moved from but ignores. Git refuses to add one that is
     // gone once it has been told so, and commits it all the same.
-    let add = [&["add", "-f"], &listed[..]].concat();
-    git(desk, &add, Some(&there.join("\0")))?;
-    let changed = changed.join("\0");
+    let add = [&["add", "-f"], &stdin[..]].concat();
+    git(&add, Some(&listed(&files, false)))?;
     let name = format!("user.name={agent}");
-    let email = address(|args| git(desk, args, None), agent, "HEAD");
+    let email = address(|args| git(args, None), agent, "HEAD");
     let email = format!("user.email={email}");
+    // The agent is at work by now, and one it changed during those steps is its own to commit.
+    files.retain(|file| as_written(file));
+    if files.is_empty() {
+        return Ok(());
+    }
     let commit = ["-c", &name, "-c", &email, "commit", "-q", "--only"];
-    let commit = [&commit[..], &["-m", "Put earlier asks on cards"], &listed].concat();
-    git(desk, &commit, Some(&changed)).map(drop)
+    let commit = [&commit[..], &["-m", "Put earlier asks on cards"], &stdin].concat();
+    git(&commit, Some(&listed(&files, true))).map(drop)
 }
 
 #[cfg(test)]
@@ -885,7 +1415,7 @@ mod tests {
 
         fn git(&self, args: &[&str]) -> String {
             let me = ["-c", "user.name=Nora", "-c", "user.email=nora@example.com"];
-            git(&self.desk(), &[&me[..], args].concat(), None).unwrap()
+            git(&self.desk(), &[&me[..], args].concat(), None, START_LIMIT).unwrap()
         }
 
         fn put_card(&self, at: &str, status: &str, body: &str) {
@@ -896,16 +1426,38 @@ mod tests {
         }
 
         fn ask(&self, id: &str, body: Value) {
-            self.arc.put_record(KIND_OBLIGATIONS, id, &body).unwrap();
+            match self.arc.get_record(KIND_OBLIGATIONS, id).unwrap() {
+                Some(was) => self
+                    .arc
+                    .cas_update(KIND_OBLIGATIONS, id, was.generation, &body),
+                None => self.arc.put_record(KIND_OBLIGATIONS, id, &body),
+            }
+            .unwrap();
         }
 
         fn run(&self) -> Result<Option<usize>, String> {
             self.run_at(NOW)
         }
 
+        /// Both halves, as a start and the first sweep after it do them.
         fn run_at(&self, now_ms: u64) -> Result<Option<usize>, String> {
-            let hidden = SecretRedactor::default();
-            run(&self.arc, self.dir.path(), "Pip", &hidden, now_ms)
+            let _ = self.import(now_ms).start();
+            self.import(now_ms).finish()
+        }
+
+        fn import(&self, now_ms: u64) -> Import<'_> {
+            Import {
+                arc: &self.arc,
+                bundle: self.dir.path(),
+                agent: "Pip",
+                redactor: Arc::default(),
+                now_ms,
+                commit_limit: COMMIT_LIMIT,
+            }
+        }
+
+        fn read(&self, at: &str) -> String {
+            std::fs::read_to_string(self.desk().join(at)).unwrap()
         }
 
         /// The card that has `id`, by its path on the desk. There is never a second.
@@ -1029,7 +1581,8 @@ mod tests {
         let edited = std::fs::read_to_string(&boat).unwrap() + "Mine.\n";
         std::fs::write(&boat, &edited).unwrap();
 
-        assert_eq!(agent.run(), Ok(Some(1)));
+        // It says how many there were in all, whichever try took them.
+        assert_eq!(agent.run(), Ok(Some(3)));
         let cards = card_files(&agent.desk()).into_iter();
         let every: String = cards.map(|f| std::fs::read_to_string(f).unwrap()).collect();
         for id in ids {
@@ -1220,8 +1773,8 @@ mod tests {
             "- How it ended: kept, 2025-11-30T09:00:00Z",
         ];
         for (n, lacked) in lacked.iter().enumerate() {
-            let file = agent.desk().join(format!("trips/card-{n}/task.md"));
-            let card = std::fs::read_to_string(file).unwrap();
+            let file = if n < 2 { "task.md" } else { "log.md" };
+            let card = agent.read(&format!("trips/card-{n}/{file}"));
             assert!(card.contains(lacked), "{card}");
         }
         // A try that never got its receipt finds them all there, however much later it is.
@@ -1550,5 +2103,465 @@ mod tests {
         std::fs::write(agent.desk().join(&file), "---\ntitle: New\n---\n").unwrap();
         let archived = "trips/_archive/old/task.md";
         stays(again(archived, &told), archived);
+    }
+
+    #[test]
+    fn a_start_writes_only_what_is_left_to_do_and_commits_nothing() {
+        let agent = Agent::with_desk(true);
+        let (open, untold, over) = ("1764579600001-aa", "1764579600002-bb", "1764579600003-cc");
+        let mut first = open_ask();
+        first["keptBy"] = "trips/boat".into();
+        agent.ask(open, first);
+        agent.ask(untold, untold_ask(json!([])));
+        agent.ask(over, finished_ask());
+        let head = agent.git(&["rev-parse", "HEAD"]);
+
+        assert_eq!(agent.import(NOW).start(), Ok(2));
+        agent.card(open);
+        agent.card(untold);
+        let cards = card_files(&agent.desk()).into_iter();
+        let every: String = cards.map(|f| std::fs::read_to_string(f).unwrap()).collect();
+        assert!(!every.contains(over), "{every}");
+        assert_eq!(agent.git(&["rev-parse", "HEAD"]), head);
+        let receipt = agent.arc.migration_receipt(RECEIPT).unwrap().unwrap();
+        assert!(
+            receipt["done"] == false && receipt.get("placed").is_none(),
+            "{receipt}"
+        );
+        assert_eq!(agent.import(NOW).start(), Ok(0));
+
+        // Stopped there, and the agent reworded, finished and refiled one before the rest went on.
+        let (at, _) = agent.card(untold);
+        let moved = agent.desk().join("trips/plumber");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::write(moved.join("task.md"), "---\nstatus: done\n---\nTold her.\n").unwrap();
+        std::fs::remove_dir_all(agent.desk().join(at).parent().unwrap()).unwrap();
+        assert_eq!(agent.import(NOW).start(), Ok(0));
+        assert_eq!(agent.import(NOW).finish(), Ok(Some(3)));
+        agent.card(over);
+        assert_eq!(card_files(&agent.desk()).len(), 3);
+        assert_eq!(agent.git(&["status", "--porcelain"]), "?? trips/plumber/\n");
+        assert_eq!(agent.import(NOW).finish(), Ok(None));
+    }
+
+    #[test]
+    fn a_card_that_changes_meanwhile_costs_only_itself() {
+        let agent = Agent::with_desk(true);
+        let busy = "1764579600001-aa";
+        let mut kept = open_ask();
+        kept["keptBy"] = "trips/boat".into();
+        agent.ask(busy, kept);
+        agent.ask("1764579600002-bb", open_ask());
+        agent.ask("1764579600003-cc", finished_ask());
+        let blocked = agent.desk().join("trips/boat/task.md.ouro-tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(agent.import(NOW).start().is_err());
+        assert!(agent.import(NOW).finish().is_err());
+        agent.card("1764579600002-bb");
+        agent.card("1764579600003-cc");
+        assert_eq!(agent.git(&["status", "--porcelain"]), "");
+        std::fs::remove_dir(&blocked).unwrap();
+        assert_eq!(agent.import(NOW).finish(), Ok(Some(3)));
+        assert_eq!(agent.card(busy).0, "trips/boat/task.md");
+        assert_eq!(agent.git(&["status", "--porcelain"]), "");
+
+        // What is refused is left as it is, and a card that has gone isn't half made again.
+        let boat = agent.desk().join("trips/boat/task.md");
+        let now = agent.read("trips/boat/task.md");
+        assert!(write(&boat, "as it was read", "mine", false).is_err());
+        assert_eq!(agent.read("trips/boat/task.md"), now);
+        assert!(!blocked.exists());
+        let gone = agent.desk().join("trips/gone/log.md");
+        assert!(write(&gone, "", "mine", false).is_err());
+        assert!(!gone.parent().unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_step_that_runs_out_of_time_is_named_and_the_next_try_finishes() {
+        let agent = Agent::with_desk(true);
+        agent.ask("1764579600001-aa", open_ask());
+        let slow = agent.desk().join(".git/info/attributes");
+        std::fs::create_dir_all(slow.parent().unwrap()).unwrap();
+        std::fs::write(&slow, "earlier-asks/** filter=slow\n").unwrap();
+        agent.git(&["config", "filter.slow.clean", "sleep 60"]);
+        let mut import = agent.import(NOW);
+        import.start().unwrap();
+        import.commit_limit = Duration::from_secs(5);
+        let why = import.finish().unwrap_err();
+        assert!(why.contains("git add: no answer in 5 s"), "{why}");
+        std::fs::remove_file(&slow).unwrap();
+        assert_eq!(agent.import(NOW).finish(), Ok(Some(1)));
+        assert_eq!(agent.git(&["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn a_finished_ask_goes_in_the_log_beside_a_card_that_is_there() {
+        let agent = Agent::with_desk(true);
+        agent.put_card("trips/lunch", "processing", "\nLunch.\n");
+        agent.put_card("trips/_archive/menu", "done", "");
+        let older = "\n## 2026-10-01 10:00\n\nFirst.\n";
+        let newer = "\n## 2026-12-01 10:00\n\n```\n## 2025-01-01 10:00\n```\n";
+        let log = format!("# Log: trips/lunch\n\nAbout it.\n{older}{newer}");
+        std::fs::write(agent.desk().join("trips/lunch/log.md"), &log).unwrap();
+        agent.git(&["add", "."]);
+        agent.git(&["commit", "-qm", "cards"]);
+        let card = agent.read("trips/lunch/task.md");
+        let asks = [
+            ("1764579600001-aa", "trips/lunch", "Find a plumber"),
+            ("1764579600002-bb", "trips/lunch", "Fix the tap"),
+            ("1764579600003-cc", "trips/boat", "Paint the boat"),
+            ("1764579600004-dd", "trips/menu", "Print the menu"),
+        ];
+        for (id, by, words) in asks {
+            let mut ask = finished_ask();
+            ask["keptBy"] = by.into();
+            ask["content"] = words.into();
+            agent.ask(id, ask);
+        }
+        assert_eq!(agent.run(), Ok(Some(4)));
+
+        assert_eq!(agent.read("trips/lunch/task.md"), card);
+        assert_eq!(card_files(&agent.desk()).len(), 3);
+        // By date, so what was newest in the log still is.
+        let after = agent.read("trips/lunch/log.md");
+        let between = after.strip_prefix(&log[..log.len() - newer.len()]).unwrap();
+        let between = between.strip_suffix(newer).unwrap();
+        let form = regex::Regex::new(
+            r"^\n## 2026-11-02 10:00\n\n<!-- desk-log-id: [0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12} -->\n\n\*\*Asked earlier: Find a plumber\*\*\n",
+        );
+        assert!(form.unwrap().is_match(between), "{between}");
+        for part in [
+            "> Find a plumber\n",
+            "- What came of it: Found one\n- Told them: msg-7\n",
+            "- How it ended: kept, 2026-11-02T10:00:00Z\n- Old record: `1764579600001-aa`\n",
+            "- `ring-two-plumbers`: Ring two plumbers. Not finished when this was closed\n",
+            "- Old record: `1764579600002-bb`\n",
+        ] {
+            assert!(between.contains(part), "{part}\n---\n{between}");
+        }
+        assert_eq!(between.matches("- Old record: ").count(), 2, "{between}");
+        for (at, title) in [
+            ("trips/boat", "trips/boat"),
+            ("trips/_archive/menu", "trips/menu"),
+        ] {
+            let made = agent.read(&format!("{at}/log.md"));
+            let top = format!("# Log: {title}\n\nAppend-only record for this task, ");
+            assert!(made.starts_with(&top), "{made}");
+            assert!(made.contains(".\n\n## 2026-11-02 10:00\n"), "{made}");
+        }
+        assert_eq!(agent.git(&["status", "--porcelain"]), "");
+
+        // A try that never got its receipt finds them in the logs.
+        keep(&agent.arc, json!({})).unwrap();
+        assert_eq!(agent.run_at(NOW + 3_600_000), Ok(Some(0)));
+        assert_eq!(agent.read("trips/lunch/log.md"), after);
+    }
+
+    #[test]
+    fn a_log_has_a_finished_ask_but_never_stands_in_for_an_open_one() {
+        let agent = Agent::with_desk(true);
+        let (open, over) = ("1764579600001-aa", "1764579600002-bb");
+        let log = format!(
+            "{open}: can you book the boat and sort Nora's lunch? Book the boat (booked, ref B2). \
+             Sort lunch.\n\n{over}: find a plumber. Ring two plumbers. Found one. Kept, \
+             2026-11-02T10:00:00Z\n"
+        );
+        std::fs::write(agent.desk().join("trips/boat/log.md"), &log).unwrap();
+        for (id, mut ask) in [(open, open_ask()), (over, finished_ask())] {
+            ask["keptBy"] = "trips/boat".into();
+            agent.ask(id, ask);
+        }
+        assert_eq!(agent.run(), Ok(Some(1)));
+        assert_eq!(agent.card(open).0, "trips/boat/task.md");
+        assert_eq!(agent.read("trips/boat/log.md"), log);
+    }
+
+    #[test]
+    fn a_log_with_someones_edits_stays_theirs_to_commit() {
+        let agent = Agent::with_desk(true);
+        std::fs::write(agent.desk().join("trips/boat/log.md"), "Mine").unwrap();
+        let mut ask = finished_ask();
+        ask["keptBy"] = "trips/boat".into();
+        agent.ask("1764579600001-aa", ask);
+        assert_eq!(agent.run(), Ok(Some(1)));
+        assert!(
+            agent
+                .read("trips/boat/log.md")
+                .starts_with("Mine\n\n## 2026-11-02 10:00\n")
+        );
+        assert_eq!(
+            agent.git(&["status", "--porcelain"]),
+            "?? trips/boat/log.md\n"
+        );
+    }
+
+    #[test]
+    fn a_closed_ask_settles_the_steps_another_copy_left_open() {
+        let id = "1764579600001-aa";
+        let mut closed = open_ask();
+        closed["status"] = "kept".into();
+        closed["told"] = "msg-9".into();
+        closed["steps"][1]["done"] = "Lunch | at noon".into();
+        // The copy that has it open went first, on a card that was there and on one of its own.
+        for by in [Some("trips/boat"), None] {
+            let agent = Agent::with_desk(true);
+            let mut open = open_ask();
+            if let Some(by) = by {
+                open["keptBy"] = by.into();
+                closed["keptBy"] = by.into();
+            } else {
+                closed.as_object_mut().unwrap().remove("keptBy");
+                let parking = json!({"step": "Ask about parking"});
+                // Its own card is only about this, so a step that was left is over with it.
+                open["steps"].as_array_mut().unwrap().push(parking.clone());
+                closed["steps"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(parking.clone());
+            }
+            agent.ask(id, open);
+            assert_eq!(agent.run(), Ok(Some(1)));
+            let (at, card) = agent.card(id);
+            assert!(card.contains("| sort-lunch | — | — | pending | — |\n"));
+            keep(&agent.arc, json!({})).unwrap();
+            agent.ask(id, closed.clone());
+            assert_eq!(agent.run(), Ok(Some(1)));
+            let after = agent.read(&at);
+            let lunch = "| sort-lunch | — | — | delivered | Lunch \\| at noon |\n";
+            let mut wanted = card.replace("| sort-lunch | — | — | pending | — |\n", lunch);
+            if by.is_none() {
+                wanted = wanted.replace(
+                    "| ask-about-parking | — | — | pending | — |",
+                    "| ask-about-parking | — | — | dropped | Not finished when this was closed |",
+                );
+            }
+            assert_eq!(after, wanted);
+            let log = agent.read(&at.replace("task.md", "log.md"));
+            assert!(log.contains("- Told them: msg-9\n"), "{log}");
+            assert_eq!(agent.git(&["status", "--porcelain"]), "");
+            // The copy that still has it open comes again, and finds that it is over.
+            keep(&agent.arc, json!({})).unwrap();
+            agent.ask(id, open_ask());
+            assert_eq!(agent.run(), Ok(Some(0)));
+            assert_eq!(agent.read(&at), after);
+        }
+    }
+
+    #[test]
+    fn a_step_someone_is_on_or_that_was_never_finished_isnt_settled() {
+        let agent = Agent::with_desk(true);
+        let id = "1764579600001-aa";
+        let text = format!(
+            "\n## Steps\n\n{HEADER}| book-the-boat | — | — | in progress | — |\n\
+             | sort-lunch | — | — | pending | — |\n\n{id}\n"
+        );
+        agent.put_card("trips/boat", "processing", &text);
+        let card = agent.read("trips/boat/task.md");
+        let mut closed = open_ask();
+        closed["status"] = "kept".into();
+        closed["keptBy"] = "trips/boat".into();
+        agent.ask(id, closed);
+        assert_eq!(agent.run(), Ok(Some(1)));
+        assert_eq!(agent.read("trips/boat/task.md"), card);
+    }
+
+    #[test]
+    fn an_open_ask_that_is_only_on_a_finished_card_is_still_to_tell() {
+        let id = "1764579600001-aa";
+        let said = format!(
+            "\n{id}: can you book the boat and sort Nora's lunch? Book the boat. Booked, ref B2. \
+             Sort lunch.\n"
+        );
+        for (at, live) in [
+            ("trips/old", "trips/old"),
+            ("trips/_archive/old", "trips/old"),
+            ("_archive/trips/old", "earlier-asks/"),
+        ] {
+            let agent = Agent::with_desk(true);
+            agent.put_card(at, "done", &said);
+            agent.git(&["add", "."]);
+            agent.git(&["commit", "-qm", "old"]);
+            agent.ask(id, open_ask());
+            assert_eq!(agent.import(NOW).start(), Ok(1));
+            let cards = card_files(&agent.desk()).into_iter();
+            let cards: Vec<String> = cards
+                .filter(|file| !file.to_string_lossy().contains("_archive"))
+                .map(|file| std::fs::read_to_string(file).unwrap())
+                .filter(|text| text.contains(TELL))
+                .collect();
+            let [card] = &cards[..] else {
+                panic!("{at}: {cards:?}");
+            };
+            assert_eq!(card_field(card, "status"), "processing", "{card}");
+            assert!(card.contains("| tell-the-person | — | — | pending | The work is done, so"));
+            assert!(!card.contains("| sort-lunch |"), "{card}");
+            assert!(!card.contains("How it ended"), "{card}");
+            let files = card_files(&agent.desk());
+            assert!(
+                files
+                    .iter()
+                    .any(|file| file.to_string_lossy().replace('\\', "/").contains(live))
+            );
+            assert_eq!(agent.run(), Ok(Some(1)));
+            assert_eq!(agent.git(&["status", "--porcelain"]), "");
+            keep(&agent.arc, json!({})).unwrap();
+            assert_eq!(agent.run(), Ok(Some(0)));
+        }
+
+        // One that is on an open card too, or whose card was cancelled, is as it should be.
+        for status in ["processing", "cancelled"] {
+            let agent = Agent::with_desk(true);
+            agent.put_card("trips/a", "done", &said);
+            agent.put_card("trips/b", status, &said);
+            agent.ask(id, open_ask());
+            assert_eq!(agent.run(), Ok(Some(0)));
+        }
+    }
+
+    #[test]
+    fn two_copies_that_share_a_desk_can_both_go_first() {
+        let first = Agent::with_desk(true);
+        std::fs::write(
+            first.desk().join(".gitattributes"),
+            "**/log.md merge=union\n",
+        )
+        .unwrap();
+        first.git(&["add", "."]);
+        first.git(&["commit", "-qm", "logs keep both sides"]);
+        let second = Agent::new();
+        let (from, to) = (first.desk(), second.desk());
+        let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+        first.git(&["clone", "-q", &from, &to]);
+        let ask = |agent: &Agent, n: usize, by: Option<&str>| {
+            let mut ask = finished_ask();
+            ask["keptBy"] = by.into();
+            ask["content"] = format!("Find plumber number {n}").into();
+            agent.ask(&format!("176457960000{n}-aa"), ask);
+        };
+        // Some are in both stores, and each has some of its own.
+        for (agent, own) in [(&first, [2, 3]), (&second, [4, 5])] {
+            for n in [1, 6].into_iter().chain(own) {
+                ask(agent, n, (n != 6).then_some("trips/boat"));
+            }
+            agent.ask("1764579600009-aa", open_ask());
+            assert_eq!(agent.run(), Ok(Some(5)));
+        }
+        second.git(&["pull", "-q", "--rebase"]);
+        let log = second.read("trips/boat/log.md");
+        for n in 1..6 {
+            let own = format!("- Old record: `176457960000{n}-aa`\n");
+            assert_eq!(log.matches(&own).count(), 1, "{log}");
+            let words = format!("> Find plumber number {n}\n");
+            assert_eq!(log.matches(&words).count(), 1, "{log}");
+        }
+        second.card("1764579600006-aa");
+        second.card("1764579600009-aa");
+        assert_eq!(second.git(&["status", "--porcelain"]), "");
+    }
+
+    /// The state and evidence of the row `id` on `card`.
+    fn cells(card: &str, id: &str) -> (String, String) {
+        let lines: Vec<&str> = card.lines().collect();
+        there(&lines, id).unwrap()
+    }
+
+    #[test]
+    fn a_part_that_another_card_has_is_not_new_work() {
+        let agent = Agent::with_desk(true);
+        let rows = [
+            "| hall | — | — | delivered | Booked, ref H1 |",
+            "| band | — | — | dropped | They want no band |",
+            "| cake | — | — | pending | — |",
+            "| tent | — | — | pending | Ordered \\| red. Waits for 2027-02-01. |",
+            "| flyer | — | — | merged | Printed |",
+        ];
+        let party = format!("\n## Steps\n\n{HEADER}{}\n", rows.join("\n"));
+        agent.put_card("trips/party", "processing", &party);
+        let party = agent.read("trips/party/task.md");
+        let mut ask = open_ask();
+        ask["keptBy"] = "trips/boat".into();
+        let parts = ["hall", "band", "cake", "tent", "flyer", "gone"];
+        let steps = parts.map(
+            |row| json!({"step": format!("See to the {row}"), "keptBy": format!("trips/party#{row}")}),
+        );
+        ask["steps"] = steps.to_vec().into();
+        agent.ask("1764579600001-aa", ask);
+        agent.run().unwrap();
+
+        let (at, card) = agent.card("1764579600001-aa");
+        assert_eq!(at, "trips/boat/task.md");
+        let on = |row: &str| format!("Step `{row}` on `trips/party`");
+        assert_eq!(cells(&card, "hall"), ("delivered".into(), on("hall")));
+        assert_eq!(cells(&card, "band"), ("dropped".into(), on("band")));
+        for row in ["cake", "flyer"] {
+            let (state, why) = cells(&card, row);
+            assert_eq!(state, "blocked");
+            assert_eq!(why, format!("{}: {NOT_HERE}", on(row)));
+        }
+        let (state, why) = cells(&card, "tent");
+        assert_eq!(state, "blocked");
+        let waits = "Waits for 2027-02-01";
+        assert_eq!(why, format!("{waits}. {}: {NOT_HERE}", on("tent")));
+        let (state, why) = cells(&card, "gone");
+        assert_eq!(state, "pending");
+        assert_eq!(
+            why,
+            "It was to be step `gone` on `trips/party`, so look there first"
+        );
+        assert_eq!(agent.read("trips/party/task.md"), party);
+    }
+
+    /// The card it was kept on is over, so the ask gets one of its own.
+    #[test]
+    fn a_part_that_a_finished_card_did_is_not_to_do_again() {
+        for status in ["done", "cancelled"] {
+            let agent = Agent::with_desk(true);
+            let rows = "| hall | — | — | delivered | H1 |\n| cake | — | — | pending | — |";
+            let party = format!("\n## Steps\n\n{HEADER}{rows}\n");
+            agent.put_card("trips/party", status, &party);
+            let mut ask = open_ask();
+            ask["keptBy"] = "trips/party".into();
+            ask["steps"] = json!([
+                {"step": "See to the hall", "keptBy": "trips/party#hall"},
+                {"step": "See to the cake", "keptBy": "trips/party#cake"},
+            ]);
+            agent.ask("1764579600001-aa", ask);
+            agent.run().unwrap();
+            let (at, card) = agent.card("1764579600001-aa");
+            assert!(at.starts_with(TRACK), "{at}");
+            assert_eq!(cells(&card, "hall").0, "delivered");
+            assert_eq!(cells(&card, "cake").0, "pending");
+        }
+    }
+
+    /// The other copy finished the part after this one wrote that it is somebody else's.
+    #[test]
+    fn a_part_that_waited_on_another_card_ends_with_the_record() {
+        let agent = Agent::with_desk(true);
+        let party = format!("\n## Steps\n\n{HEADER}| cake | — | — | pending | — |\n");
+        agent.put_card("trips/party", "processing", &party);
+        let mut ask = open_ask();
+        ask["keptBy"] = "trips/boat".into();
+        ask["steps"] = json!([{"step": "See to the cake", "keptBy": "trips/party#cake"}]);
+        agent.ask("1764579600001-aa", ask.clone());
+        agent.import(NOW).start().unwrap();
+        assert_eq!(
+            cells(&agent.read("trips/boat/task.md"), "cake").0,
+            "blocked"
+        );
+
+        let other = Agent::new();
+        std::fs::rename(agent.desk(), other.desk()).unwrap();
+        ask["status"] = "kept".into();
+        ask["updatedAt"] = "2026-12-02T09:00:00.000Z".into();
+        ask["steps"][0]["done"] = "Ordered from Ana".into();
+        other.ask("1764579600001-aa", ask);
+        other.run().unwrap();
+        let card = other.read("trips/boat/task.md");
+        assert_eq!(
+            cells(&card, "cake"),
+            ("delivered".into(), "Ordered from Ana".into())
+        );
     }
 }

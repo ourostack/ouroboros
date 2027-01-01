@@ -1547,6 +1547,7 @@ impl BackgroundScheduler {
         let root = self.daemon.bundle().root();
         let swept = crate::heart::upkeep::sweep(root, now);
         let folded = self.daemon.put_old_asks_on_cards();
+        drop(self.daemon.finish_old_asks());
         let (mut cares_moved, mut cares_error) = (0, None);
         if bundle_db_path(root).exists() {
             match self.daemon.arc_store() {

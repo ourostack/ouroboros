@@ -1334,6 +1334,8 @@ pub struct Daemon {
     /// Serializes cold initialization of [`Self::state`] (and cold [`Self::open_arc_readonly`]
     /// checks) so concurrent callers inside one daemon open a single shared SQLite connection.
     state_init: Mutex<()>,
+    /// Whether old asks are being put on cards ([`heart::asks_to_cards`]).
+    old_asks_going: Arc<AtomicBool>,
     /// Live `ouro-sense-host::Host` attached when the daemon serves out-of-process sense plugins.
     sense_host: Arc<Mutex<Option<Host>>>,
     /// Per-session serialization locks across CLI, Control API, Sense Host, MCP, ACP, and Scheduler.
@@ -2990,6 +2992,7 @@ impl Daemon {
             on_trial: None,
             copies: Arc::default(),
             state_init: Mutex::new(()),
+            old_asks_going: Arc::default(),
             sense_host: Arc::clone(&sense_host),
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             habit_runs: Mutex::default(),
