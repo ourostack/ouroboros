@@ -81,6 +81,16 @@ impl Ask {
             .map(move |(nth, text)| (format!("{key}:{nth}"), &**text));
         before.chain([(last, &*self.text)])
     }
+
+    /// Whether all of it is out, as [`is_out`] has it.
+    pub fn is_out(&self, store: &ArcStore) -> Result<bool, String> {
+        for (key, _) in self.messages() {
+            if !is_out(store, &key)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// What a person answered.
@@ -258,11 +268,7 @@ impl Host {
             if !here || !cp.stage.is_pending() || self.ask_answer(&cp.id)?.is_some() {
                 continue;
             }
-            let mut out = true;
-            for (key, _) in ask.messages() {
-                out &= is_out(store, &key)?;
-            }
-            if !out {
+            if !ask.is_out(store)? {
                 continue;
             }
             let sent = store.get_side_effect(&ask_send_key(&cp.id));

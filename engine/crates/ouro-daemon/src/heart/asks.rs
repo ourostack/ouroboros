@@ -4,7 +4,7 @@
 use super::hand_off;
 use super::scheduler::scheduler_lane;
 use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnRequest};
-use ouro_arc::{ArcError, ArcStore, ScheduledTask, SideEffectStatus, TurnStatus};
+use ouro_arc::{ArcError, ArcStore, ScheduledTask, TurnStatus};
 use ouro_core::policy::{
     ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStage,
 };
@@ -281,7 +281,7 @@ fn waits_at(arc: &ArcStore, cp: &ApprovalCheckpoint, now: u64) -> WaitsFor {
     match approved {
         Some(true) => WaitsFor::Call,
         Some(false) => WaitsFor::Turn,
-        None if !attempted(arc, &cp.id) && question_chat(arc, None, cp).is_some() => {
+        None if !is_asked(arc, &cp.id) && question_chat(arc, None, cp).is_some() => {
             WaitsFor::Question
         }
         None => WaitsFor::Answer,
@@ -424,10 +424,10 @@ fn sent(arc: &ArcStore, checkpoint_id: &str) -> bool {
     sent.ok().flatten().is_some_and(|r| r.receipt.is_some())
 }
 
-/// Whether the question may have reached its chat, confirmed or not.
-fn attempted(arc: &ArcStore, checkpoint_id: &str) -> bool {
-    let sent = arc.get_side_effect(&ask_send_key(checkpoint_id));
-    (sent.ok().flatten()).is_some_and(|r| r.status != SideEffectStatus::Cleared)
+/// Whether the whole question for `checkpoint_id` is out.
+fn is_asked(arc: &ArcStore, checkpoint_id: &str) -> bool {
+    let ask = asked_in(arc, checkpoint_id);
+    ask.is_ok_and(|ask| ask.is_some_and(|ask| ask.is_out(arc).unwrap_or(false)))
 }
 
 /// Removes the counter `name`, and no longer one that starts the same: a space sorts before
@@ -603,6 +603,11 @@ fn go_on(
     if cancelled(arc, &ask.session) || review_settled(arc, &ask.session)? {
         return dropped(arc, checkpoint_id);
     }
+    // It asked again since, so this answer was used: only the note of it outlived a crash.
+    let open = arc.list_approvals(None).map_err(|e| e.to_string())?;
+    if (open.iter()).any(|other| other.session_id == ask.session && other.id != checkpoint_id) {
+        return settled(arc, checkpoint_id);
+    }
     let what = format!("request {} ({})", ask.number, ask.summary);
     let job = ask.session.strip_prefix(JOB).unwrap_or_default();
     let answer = host.ask_answer(checkpoint_id)?;
@@ -633,7 +638,7 @@ fn go_on(
             ),
         },
         answer => {
-            let why = match (answer, attempted(arc, checkpoint_id)) {
+            let why = match (answer, ask.is_out(arc)?) {
                 (Some(_), _) => "The answer came too late to use",
                 (None, true) => "Nobody answered in time",
                 (None, false) => "Nobody could be asked in time",
