@@ -226,6 +226,9 @@ fn a_note_from_another_session_reaches_a_turn_that_gets_ready() {
         chat.says(&dm("k1", "one"));
         chat.readies_with("one");
         let host = &chat.rig.host;
+        // What the daemon asks before it sends a note on.
+        let running = host.active_turns_snapshot();
+        assert!(running[0].steerable, "{running:?}");
         host.steer_active_turn("chat-dm", "c1", "the build finished")
             .unwrap();
         if more {
