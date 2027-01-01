@@ -646,12 +646,13 @@ impl State {
                 chat.dropped.insert(id, s.part_id);
             }
         }
-        self.end_turn(chat_uri, End::Cancelled, origin, err);
+        // Ending the turn can deliver the next prompt; cancel before it replaces this one.
         self.send_to_host(Delivery::Cancel {
             chat: chat_uri.into(),
             turn_id,
             prompt,
         });
+        self.end_turn(chat_uri, End::Cancelled, origin, err);
     }
 
     #[allow(clippy::too_many_arguments)]

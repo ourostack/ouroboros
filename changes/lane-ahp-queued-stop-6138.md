@@ -1,0 +1,1 @@
+In the GitHub Copilot app, Stop now reaches Ouroboros for the running turn before the next queued message is delivered. The queued message still runs once; pausing the sense keeps it queued until resume.
