@@ -147,6 +147,27 @@ fn words_of(text: &str) -> Option<Words> {
     })
 }
 
+/// The question for `checkpoint_id` kept in `store`, if one was put.
+pub fn asked_in(store: &ArcStore, checkpoint_id: &str) -> Result<Option<Ask>, String> {
+    fact_in(store, &ask_key(checkpoint_id))
+}
+
+/// What a person answered to the question for `checkpoint_id` kept in `store`.
+pub fn answer_in(store: &ArcStore, checkpoint_id: &str) -> Result<Option<AskAnswer>, String> {
+    fact_in(store, &answer_key(checkpoint_id))
+}
+
+fn fact_in<T: serde::de::DeserializeOwned>(
+    store: &ArcStore,
+    key: &str,
+) -> Result<Option<T>, String> {
+    let found = store.side_effect_payload(key);
+    let found = found.map_err(|e| e.to_string())?;
+    found
+        .map(|body| serde_json::from_value(body).map_err(|e| e.to_string()))
+        .transpose()
+}
+
 impl Host {
     /// The question `checkpoint` puts to `conversation`: `title` names the job. Asking again
     /// gives the same one.
@@ -210,20 +231,12 @@ impl Host {
 
     /// The question already made for `checkpoint_id`, sent or not.
     pub fn asked(&self, checkpoint_id: &str) -> Result<Option<Ask>, String> {
-        self.ask_fact(&ask_key(checkpoint_id))
+        asked_in(&self.inner.store, checkpoint_id)
     }
 
     /// What a person answered the question for `checkpoint_id`.
     pub fn ask_answer(&self, checkpoint_id: &str) -> Result<Option<AskAnswer>, String> {
-        self.ask_fact(&answer_key(checkpoint_id))
-    }
-
-    fn ask_fact<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>, String> {
-        let found = self.inner.store.side_effect_payload(key);
-        let found = found.map_err(|e| e.to_string())?;
-        found
-            .map(|body| serde_json::from_value(body).map_err(|e| e.to_string()))
-            .transpose()
+        answer_in(&self.inner.store, checkpoint_id)
     }
 
     /// The questions open in `p`'s chat that went out whole, each with the id of the message that

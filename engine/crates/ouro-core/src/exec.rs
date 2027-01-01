@@ -5,7 +5,7 @@ use crate::message::{ContentBlock, Effect, Message, SILENT_REPLY, ToolDescriptor
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// The longest one foreground shell command may run. A turn may make no progress for that long and
@@ -336,6 +336,15 @@ impl std::fmt::Debug for ApprovalStop {
     }
 }
 
+/// Whether the turn was told something it hasn't read ([`CancelToken::before_changes`]).
+struct Unread(Box<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Unread")
+    }
+}
+
 /// The message a turn answers, shared by the turn and its sub-agents.
 #[derive(Debug)]
 pub struct Answering {
@@ -461,6 +470,7 @@ struct TurnSignals {
     dropped: AtomicBool,
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
+    unread: OnceLock<Unread>,
     steering: Mutex<Steering>,
     /// Whether what its next model request needs has been gathered.
     ready: AtomicBool,
@@ -683,6 +693,17 @@ impl CancelToken {
             record()?;
         }
         Ok(())
+    }
+
+    /// Has the turn, and each sub-agent in it, ask `unread` before every call that changes
+    /// something, and read first when it was told something. The first one set stays.
+    pub fn before_changes(&self, unread: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.0.root().unread.set(Unread(Box::new(unread)));
+    }
+
+    pub(crate) fn has_unread_words(&self) -> bool {
+        let unread = self.0.root().unread.get();
+        unread.is_some_and(|Unread(unread)| unread())
     }
 
     /// A child can lose ownership independently, but still reads the same mailbox.

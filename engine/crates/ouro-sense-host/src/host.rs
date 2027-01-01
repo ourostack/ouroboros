@@ -69,7 +69,7 @@ pub use copies::{Copies, Say};
 
 #[path = "asks.rs"]
 mod asks;
-pub use asks::{Ask, AskAnswer, ask_send_key, asked_by, is_out};
+pub use asks::{Ask, AskAnswer, answer_in, ask_send_key, asked_by, asked_in, is_out};
 
 #[path = "decisions.rs"]
 mod decisions;
