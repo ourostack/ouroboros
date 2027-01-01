@@ -274,7 +274,7 @@ jobs:
     timeout-minutes: ${{ matrix.os == 'macos-latest' && 80 || 30 }}
     env:
       RUSTFLAGS: "-C debuginfo=0"
-      SLICES: ${{ matrix.os == 'windows-latest' && 6 || matrix.os == 'ubuntu-latest' && 2 || 1 }}
+      SLICES: ${{ matrix.os == 'windows-latest' && 8 || matrix.os == 'ubuntu-latest' && 3 || 1 }}
       # Windows runs every ouro-sim scenario on 4 seeds, not 16: each SQLite commit flushes to
       # disk (`synchronous=FULL`), about 10 ms there, and the notice storm alone took 160 s at
       # 16 seeds (#2523). rust-v2-sim runs the 16-seed sweep (400 on main) on Linux.
@@ -292,19 +292,23 @@ jobs:
         os: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["ubuntu-latest", "windows-latest"]' || inputs.system == 'linux' && '["ubuntu-latest"]' || inputs.system == 'windows' && '["windows-latest"]' || inputs.system == 'macos' && '["macos-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
         # process is slow, they take longest. So several machines share a system's tests, each with a slice of them, and a new
-        # test falls into one by itself. Slice 1 also runs what isn't an ordinary test. Macs are scarce, so one runs everything
-        # (#3074). SLICES above says how many each system has.
-        slice: [1, 2, 3, 4, 5, 6]
+        # test falls into one by itself. What isn't an ordinary test runs in slice 1, or on Windows in 1 and 2, so that none
+        # takes ten minutes (#6321). Macs are scarce, so one runs everything (#3074).
+        # SLICES above says how many each system has.
+        slice: [1, 2, 3, 4, 5, 6, 7, 8]
         exclude:
-          - { os: ubuntu-latest, slice: 3 }
           - { os: ubuntu-latest, slice: 4 }
           - { os: ubuntu-latest, slice: 5 }
           - { os: ubuntu-latest, slice: 6 }
+          - { os: ubuntu-latest, slice: 7 }
+          - { os: ubuntu-latest, slice: 8 }
           - { os: macos-latest, slice: 2 }
           - { os: macos-latest, slice: 3 }
           - { os: macos-latest, slice: 4 }
           - { os: macos-latest, slice: 5 }
           - { os: macos-latest, slice: 6 }
+          - { os: macos-latest, slice: 7 }
+          - { os: macos-latest, slice: 8 }
     steps:
       - &checkout
         name: Checkout
@@ -345,22 +349,11 @@ jobs:
           echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
           echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
 
-      - name: Format
-        if: matrix.slice == 1
-        run: cargo fmt --all --check
-
-      - name: Run the default-trust shell in a disposable AppContainer
-        if: matrix.os == 'windows-latest' && matrix.slice == 1
-        run: cargo test --locked --no-fail-fast -p ouro-sandbox -p ouro-hands -p ouro-cli windows_shell -- --ignored
-
-      - name: Clippy
-        if: matrix.slice == 1
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
       # Half of the daemon tests' time on Windows went on waiting for the disk to flush SQLite's commits, and in
       # its slow spells one commit took up to 2 seconds, so tests ran out of time (#5850). A flush only keeps saved
       # work through a power cut or a system crash, which no daemon test causes. The flag joins those in
       # engine/.cargo/config.toml, because a variable set here replaces that file's. Every slice has some of these tests.
+      # It comes before anything is compiled, or SQLite and all that uses it would be compiled twice.
       - name: Don't flush the daemon tests' databases to disk
         if: matrix.os == 'windows-latest'
         shell: bash
@@ -368,6 +361,14 @@ jobs:
           flags=$(sed -n 's/^LIBSQLITE3_FLAGS = "\(.*\)"\r*$/\1/p' .cargo/config.toml)
           test -n "$flags"
           echo "LIBSQLITE3_FLAGS=$flags -DSQLITE_NO_SYNC" >> "$GITHUB_ENV"
+
+      - name: Format
+        if: matrix.slice == 1
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        if: matrix.slice == 1
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # Most of the daemon's tests wait for a clock or another process, so a Mac's 3 processors sat idle at the
       # default of 3 at once. 24 at once was no faster than 12 (28 Dec, #3074).
@@ -394,6 +395,12 @@ jobs:
           echo "$SHA256  nextest.tgz" | sha256sum -c -
           tar -xzf nextest.tgz -C ~/.cargo/bin
 
+      # With the whole workspace, as below, so that the tests there use what this compiles. For these packages alone, cargo compiles
+      # them and much of what they use again, for over a minute.
+      - name: Run the default-trust shell in a disposable AppContainer
+        if: matrix.os == 'windows-latest' && matrix.slice == 2
+        run: cargo nextest run --workspace --locked --no-fail-fast --no-output-indent -j 1 --run-ignored only -E "(package(ouro-sandbox) | package(ouro-hands) | package(ouro-cli)) & test(windows_shell)"
+
       # Most of these tests wait for a clock, a retry or another process. At one per processor, the
       # default, Linux's 4 processors sat mostly idle and this step took 20 minutes.
       # 16: Claude 12-27, #3998, seven runs of the daemon's tests passed at 4 to 6 minutes, not 13; measured.
@@ -411,7 +418,7 @@ jobs:
 
       # cargo-nextest leaves these out.
       - name: Test the examples in the documentation
-        if: matrix.os != 'macos-latest' && matrix.slice == 1
+        if: matrix.os == 'ubuntu-latest' && matrix.slice == 1 || matrix.os == 'windows-latest' && matrix.slice == 2
         run: cargo test --workspace --doc --locked
 
       - name: Test on a Mac
@@ -444,7 +451,7 @@ jobs:
 
       # Alone, so no other crate turns ouro-core's machine-id on: an app that has its own SQLite can use both.
       - name: The turn loop and the model clients build without SQLite
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && matrix.slice == 1
         run: |
           cargo check --locked -p ouro-providers
           cargo tree --locked -p ouro-providers -e normal > "$RUNNER_TEMP/tree.txt"

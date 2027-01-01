@@ -264,6 +264,11 @@ describe("the slices of the engine's tests", () => {
     return found[1]!
   }
 
+  const slicesOf = (os: string): number => {
+    const count = match(/\n {6}SLICES: \$\{\{ (.*) \}\}\n/).replaceAll("matrix.os", JSON.stringify(os)).replaceAll("==", "===")
+    return new Function(`return ${count}`)() as number
+  }
+
   // With one missing its tests would never run, and nothing would say so.
   it.each(["ubuntu-latest", "macos-latest", "windows-latest"])("%s has a job for each one", (os) => {
     const listed = JSON.parse(match(/\n {8}slice: (\[.*\])\n/)) as number[]
@@ -273,9 +278,7 @@ describe("the slices of the engine's tests", () => {
       .map((line) => /^ {10}- \{ os: ((?:ubuntu|macos|windows)-latest), slice: (\d+) \}$/.exec(line) ?? expect.fail(`can't read "${line}"`))
       .filter((entry) => entry[1] === os)
       .map((entry) => Number(entry[2]))
-    const count = match(/\n {6}SLICES: \$\{\{ (.*) \}\}\n/).replaceAll("matrix.os", JSON.stringify(os)).replaceAll("==", "===")
-    const slices = new Function(`return ${count}`)() as number
-    expect(listed.filter((slice) => !excluded.includes(slice))).toEqual(Array.from({ length: slices }, (_, at) => at + 1))
+    expect(listed.filter((slice) => !excluded.includes(slice))).toEqual(Array.from({ length: slicesOf(os) }, (_, at) => at + 1))
   })
 
   // GitHub reads one that doesn't exist as empty, so a step that asks for it never runs, and nothing says so.
@@ -284,8 +287,24 @@ describe("the slices of the engine's tests", () => {
     expect([...new Set(asked)].sort()).toEqual(["os", "slice"])
   })
 
+  // A step that asks for a slice its system hasn't got never runs either. Windows shares these out to stay under ten minutes.
+  it.each([
+    ["Format", [1], [1], [1]],
+    ["Clippy", [1], [1], [1]],
+    ["Test the examples in the documentation", [1], [], [2]],
+    ["Run the default-trust shell in a disposable AppContainer", [], [], [2]],
+    ["Concurrent database opening with native locks and no disk syncs", [1], [1], [1]],
+    ["The turn loop and the model clients build without SQLite", [1], [], []],
+  ])("run %s where they should", (step, ...where) => {
+    const condition = match(new RegExp(`\\n {6}- name: ${step}\\n {8}if: (.*)\\n`)).replaceAll("==", "===").replaceAll("!=", "!==")
+    const runs = new Function("matrix", `return ${condition}`) as (matrix: { os: string; slice: number }) => boolean
+    const found = ["ubuntu-latest", "macos-latest", "windows-latest"].map((os) =>
+      Array.from({ length: slicesOf(os) }, (_, at) => at + 1).filter((slice) => runs({ os, slice })))
+    expect(found).toEqual(where)
+  })
+
   it("are dealt out by the numbers the jobs have", () => {
-    expect(match(/( cargo nextest run .*)\n/)).toBe(' cargo nextest run --workspace --locked --partition "hash:${{ matrix.slice }}/$SLICES"')
+    expect(match(/( cargo nextest run .*--partition.*)\n/)).toBe(' cargo nextest run --workspace --locked --partition "hash:${{ matrix.slice }}/$SLICES"')
   })
 })
 
