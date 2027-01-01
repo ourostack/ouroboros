@@ -8,6 +8,7 @@ import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bu
 import { startA2AServer, type A2AServerHandle, type A2ATurnRunner, type A2ATurnRunnerInput } from "../../a2a/server"
 import { a2aPeerSessionId } from "../../a2a/config"
 import { getSenseSessionPath } from "../../heart/session-path"
+import { inboundJournalDir, inboundRecordFileName } from "../../heart/session-path"
 import { deriveSessionChronology, loadSessionEnvelopeFile, parseSessionEnvelope } from "../../heart/session-events"
 import * as sessionTransactions from "../../mind/session-transaction"
 import { openChatMessage, sealChatMessage } from "../../a2a/sealed-chat"
@@ -417,6 +418,98 @@ describe("A2A inbound outcomes", () => {
     await server.close()
     expect(readInboundOutcome(tmp.agentRoot, "a2a", "failed")).toBeNull()
     expect(pendingIds(tmp.agentRoot)).toEqual([])
+  })
+
+  it("leaves an unrelated waiting chat untouched if the transport receipt disappears before its session lease", async () => {
+    const tmp = bundle("a2a-missing-leased-receipt")
+    let inboundId = ""
+    let file = ""
+    let bytes = ""
+    const read = sessionTransactions.readSessionTransaction
+    const transaction = vi.spyOn(sessionTransactions, "readSessionTransaction").mockImplementationOnce((sessionPath, lease) => {
+      fs.rmSync(path.join(inboundJournalDir(tmp.agentRoot, "a2a"), "inbound-outcomes", inboundRecordFileName(inboundId)), { force: true })
+      return read(sessionPath, lease)
+    })
+    const nerves = vi.spyOn(nervesRuntime, "emitNervesEvent")
+    try {
+      const server = await start({
+        agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0,
+        turnRunner: async (input) => {
+          inboundId = input.inboundId
+          file = getSenseSessionPath(tmp.agentName, a2aPeerSessionId(input.peerAgentId), "a2a", input.sessionKey, tmp.agentRoot)
+          fs.mkdirSync(path.dirname(file), { recursive: true })
+          bytes = JSON.stringify(parseSessionEnvelope({ version: 2, projection: {}, events: [
+            { role: "user", content: "unrelated waiting request", provenance: { inbound: { messageId: "a2a:other" } } },
+          ] }))
+          fs.writeFileSync(file, bytes)
+          return { response: "delivered answer" }
+        },
+      })
+      expect(taskOf(await postRpc(server, "SendMessage", textMessage("receipt lost"))).status.state).toBe("TASK_STATE_COMPLETED")
+      await vi.waitFor(() => expect(nerves).toHaveBeenCalledWith(expect.objectContaining({ event: "channel.a2a_answer_record_error" })))
+      expect(fs.readFileSync(file, "utf8")).toBe(bytes)
+      expect(deriveSessionChronology(loadSessionEnvelopeFile(file)!.events).unansweredInboundCount).toBe(1)
+      expect(readInboundOutcome(tmp.agentRoot, "a2a", inboundId)).toBeNull()
+    } finally {
+      transaction.mockRestore()
+      nerves.mockRestore()
+    }
+  })
+
+  it("preserves another writer's confirmed outcome when the turn finishes after it", async () => {
+    const tmp = bundle("a2a-outcome-already-confirmed")
+    let inboundId = ""
+    const server = await start({
+      agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0,
+      turnRunner: async (input) => {
+        inboundId = input.inboundId
+        expect(openInboundJournal(tmp.agentRoot, "a2a").settle(inboundId, "answered", "confirmed by another writer")).toBe(true)
+        return { response: "already delivered" }
+      },
+    })
+    const task = taskOf(await postRpc(server, "SendMessage", textMessage("already answered")))
+    expect(task.status.state).toBe("TASK_STATE_COMPLETED")
+    expect(task.metadata?.a2a).not.toHaveProperty("answerReceipt")
+    await server.close()
+    expect(readInboundOutcome(tmp.agentRoot, "a2a", inboundId)).toMatchObject({ outcome: "answered", detail: "confirmed by another writer" })
+    expect(pendingIds(tmp.agentRoot)).toEqual([])
+  })
+
+  it.each(["running", "startup"] as const)("preserves a withdrawal recorded by another writer during %s", async (mode) => {
+    const tmp = bundle("a2a-concurrent-withdrawal")
+    const journal = openInboundJournal(tmp.agentRoot, "a2a")
+    const held = heldTurn()
+    const canceledTask: A2ATask = { id: "task-withdrawn", contextId: "default", status: { state: "TASK_STATE_CANCELED", timestamp: new Date().toISOString() }, history: [] }
+    const runner = vi.fn<A2ATurnRunner>(async (input) => {
+      input.signal?.addEventListener("abort", () => journal.settle(input.inboundId, "canceled", "withdrawn by another writer"), { once: true })
+      return held.runner(input)
+    })
+    if (mode === "startup") {
+      journalAccepted(tmp.agentRoot, "withdrawn")
+      new FileA2ATaskStore(tmp.agentRoot).put(canceledTask, "a2a-task-token:hash-withdrawn")
+    }
+    const get = mode === "startup"
+      ? vi.spyOn(FileA2ATaskStore.prototype, "get").mockImplementationOnce(() => {
+        expect(journal.settle("withdrawn", "canceled", "withdrawn by another writer")).toBe(true)
+        return canceledTask
+      })
+      : undefined
+    try {
+      const server = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: runner })
+      if (mode === "running") {
+        const task = taskOf(await postRpc(server, "SendMessage", { ...textMessage("withdraw during turn"), configuration: { returnImmediately: true } }))
+        await held.started
+        expect(taskOf(await postRpc(server, "CancelTask", { id: task.id, accessToken: tokenOf(task) })).status.state).toBe("TASK_STATE_CANCELED")
+      } else {
+        await server.replayed
+        expect(runner).not.toHaveBeenCalled()
+      }
+      await server.close()
+      expect(outcomes(tmp.agentRoot)).toEqual([expect.objectContaining({ outcome: "canceled", detail: "withdrawn by another writer" })])
+      expect(pendingIds(tmp.agentRoot)).toEqual([])
+    } finally {
+      get?.mockRestore()
+    }
   })
 
   it("records a message before its turn runs and settles it as answered", async () => {
