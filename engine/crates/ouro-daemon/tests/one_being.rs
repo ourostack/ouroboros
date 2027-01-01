@@ -2319,6 +2319,75 @@ fn a_refused_message_opens_on_purpose_and_only_for_that_turn() {
     assert!(!friend.contains("PRIVATE"), "{friend}");
 }
 
+/// The agent's next turn knows that a message was there and how to read it. A guest's turn learns
+/// whose it was and when, as it would of any message there, and nothing of what the agent did.
+#[test]
+fn the_next_turn_knows_that_a_message_was_refused_and_how_to_open_it() {
+    use ouro_core::{ModelEvent::*, StopReason};
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::open(bundle(dir.path())).unwrap();
+    let session = "mcp:local:project";
+    let send = |key: &str, trust: Trust, model: &dyn ModelExecutor| {
+        let mut req = TurnRequest::new(session, &format!("{key}_PRIVATE"));
+        req.transport = Some("mcp".into());
+        req.inbound_key = Some(key.into());
+        req.sender_name = Some("Nora".into());
+        req.trust = trust;
+        d.run_turn(&req, model).unwrap().status
+    };
+    let refusing = ouro_mind::testing::ScriptedModel::new(Box::new(|_, step| {
+        if step > 0 {
+            return Err(ModelError::Refused("safety".into()));
+        }
+        Ok(vec![
+            Block(ContentBlock::tool_use("c", "sense_status", json!({}))),
+            Stop(StopReason::ToolUse),
+        ])
+    }));
+    assert_eq!(send("denied", Trust::Family, &refusing), "refused");
+    for (key, trust, named) in [
+        ("own", Trust::Family, true),
+        ("guest", Trust::Friend, false),
+    ] {
+        let next = Recording(Mutex::default());
+        send(key, trust, &next);
+        let asked = next.0.lock().unwrap();
+        let said: Vec<String> = (asked[0].messages.iter())
+            .map(ouro_core::Message::text)
+            .collect();
+        let notes: Vec<&String> = (said.iter())
+            .filter(|text| text.contains("A turn of yours was here, on Nora's message"))
+            .collect();
+        let [note] = notes[..] else {
+            panic!("{said:?}");
+        };
+        assert!(!said.concat().contains("denied_PRIVATE"), "{said:?}");
+        assert!(!note.contains("denied"), "{note}");
+        assert_eq!(note.contains("sense_status (finished)"), named, "{note}");
+    }
+    // A provider counts the note when it says which message it could not take.
+    let picky = ouro_mind::testing::ScriptedModel::new(Box::new(|request, _| {
+        let sent = request.sendable().messages;
+        let guest = (sent.iter()).position(|m| m.text().contains("guest_PRIVATE"));
+        let guest = guest.expect("the guest's message is sent");
+        Err(ModelError::InvalidRequest(format!(
+            "HTTP 400: messages.{guest}.content.0: not taken"
+        )))
+    }));
+    let mut req = TurnRequest::new(session, "the last one");
+    req.transport = Some("mcp".into());
+    req.trust = Trust::Family;
+    let failed = d.run_turn(&req, &picky).unwrap_err().to_string();
+    let named = ouro_core::message::stored_item(&failed).expect("names the stored item");
+    let store = d.arc_store().unwrap();
+    let row = store.session_history_blob_with_generation(session).unwrap();
+    let saved: Vec<ouro_core::Message> = serde_json::from_str(&row.unwrap().body).unwrap();
+    assert!(
+        saved[named - 1].text().contains("guest_PRIVATE"),
+        "{failed}"
+    );
+}
+
 #[test]
 fn a_steer_read_before_a_refusal_is_not_delivered_twice() {
     use ouro_core::{ModelEvent::*, StopReason};
