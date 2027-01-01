@@ -291,7 +291,9 @@ jobs:
     name: resolve release version
     needs: ahead
     if: ${{ !cancelled() && (!inputs.windows_startup_only || inputs.binary_verification_only) && needs.ahead.outputs.done != 'true' }}
-    runs-on: ubuntu-latest
+    # This one, `release`, `ahead` and `ask` are short and hold up everything after them, and this machine comes sooner. On 1 January
+    # 2027 it took 1.5 minutes at the median, and the ones these jobs had before about 9.
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       version: ${{ steps.resolve.outputs.version }}
@@ -834,7 +836,7 @@ jobs:
     # For the commit the Mac took, which can be another push's.
     needs: build-macos
     if: ${{ !cancelled() && needs.build-macos.result == 'success' && needs.build-macos.outputs.commit && !inputs.binary_verification_only }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: write
@@ -957,7 +959,7 @@ jobs:
   ahead:
     name: publish what was built ahead
     if: github.event_name == 'push'
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-24.04
     # It waits for a build that's still going, because that one began before any begun now: PATIENCE in release_ahead.py.
     timeout-minutes: 60
     continue-on-error: true
@@ -1146,7 +1148,7 @@ jobs:
     name: ask for Macs to build ahead
     needs: resolve-version
     if: ${{ !cancelled() && github.event_name == 'merge_group' && needs.resolve-version.outputs.build == 'true' }}
-    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     continue-on-error: true
     permissions:
