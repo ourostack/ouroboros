@@ -160,7 +160,7 @@ fn v2_bundles(folder: &Path) -> Option<Vec<PathBuf>> {
 
 /// Whether the bundle is an ouro-v2 agent's, by the signs v1's `isV2Bundle` reads
 /// (src/heart/daemon/v2-daemon.ts). `agent` is its agent.json, when that parses.
-fn runs_on_v2(bundle: &Path, agent: Option<&Value>) -> bool {
+pub(crate) fn runs_on_v2(bundle: &Path, agent: Option<&Value>) -> bool {
     object(&bundle.join("bundle-meta.json")).is_some_and(|meta| meta["engine"] == "rust-v2")
         || bundle.join("state/ouro.db").exists()
         || agent.is_some_and(|a| a["providerFallback"].is_object())

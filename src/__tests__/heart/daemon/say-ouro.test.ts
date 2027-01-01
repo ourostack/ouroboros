@@ -23,6 +23,9 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     ["ouro-v2 auth --bundle /b/ada.ouro --provider anthropic --from-vault --replace", "ouro auth --agent ada --provider anthropic --from-vault --replace"],
     ["ouro-v2 auth --provider anthropic --check --json", "ouro auth --agent ada --provider anthropic --check --json"],
     ["ouro-v2 mcp list --agent ada", "ouro mcp list --agent ada"],
+    ["ouro-v2 doctor --moved --agent ada", "ouro doctor --agent ada --moved"],
+    ["ouro-v2 clone https://github.com/you/ada.ouro.git --agent ada --stopped-there", "ouro clone https://github.com/you/ada.ouro.git --agent ada --stopped-there"],
+    ["ouro-v2 status --agent ada --json", "ouro status --agent ada --json"],
     ["ouro-v2 restart", "ouro restart --agent ada"],
     ["ouro-v2 restart --agent me --json", "ouro restart --json --agent ada"],
     ["ouro-v2 cancel --agent me --session cli --json", "ouro cancel --session cli --json --agent ada"],
@@ -70,8 +73,17 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     expect(sayOuro(`run \`${v2}\``, "ada")).toBe(`run \`${v2}\``)
   })
 
-  it.each(["start the copy on attic with `ouro-v2 up` there", "run `ouro-v2 update` on attic; a copy in a container", "run `ouro-v2 up` on its machine"])("leaves a command for another machine alone, which may have no ouro: %s", (said) => {
-    expect(sayOuro(said, "ada")).toBe(said)
+  it.each([
+    ["start the copy on attic with `ouro-v2 up` there", "start the copy on attic with `ouro up` there (in a container, `ouro-v2 up`)"],
+    ["run `ouro-v2 update` on attic; a copy in a container", "run `ouro update` on attic (in a container, `ouro-v2 update`); a copy in a container"],
+    ["run `ouro-v2 up` on its machine", "run `ouro up` on its machine (in a container, `ouro-v2 up`)"],
+    ["run `ouro-v2 doctor` there", "run `ouro-v2 doctor` there"],
+  ])("gives both names for another machine, which may have no ouro: %s", (said, instead) => {
+    expect(sayOuro(said, "ada")).toBe(instead)
+  })
+
+  it("says ouro stop where the agent's name comes in the words after the command", () => {
+    expect(sayOuro("stop it with `ouro-v2 down --agent` and its name", "ada")).toBe("stop it with `ouro stop --agent` and its name")
   })
 
   it("quotes a name that needs it, and leaves ouro-v2 alone where it names the program", () => {

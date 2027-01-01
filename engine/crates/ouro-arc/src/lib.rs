@@ -47,7 +47,8 @@ pub use backup::{
     BACKUPS_DIR, BackupReceipt, DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt,
 };
 pub use bundle::{
-    ENGINE_V2, RollbackReceipt, assert_state_ignored, rollback_to_v1, update_bundle_runtime_version,
+    ENGINE_V2, RollbackReceipt, assert_state_ignored, mark_engine_v2, rollback_to_v1,
+    update_bundle_runtime_version,
 };
 pub use error::{ArcError, Result};
 pub use export::{

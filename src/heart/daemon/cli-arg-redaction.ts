@@ -38,6 +38,11 @@ export function redactCliArgs(args: readonly string[]): string[] {
   return safe
 }
 
+/** `text` with the password or token left out of each web address in it, such as a git remote's. */
+export function withoutSignIn(text: string): string {
+  return text.replace(/(\bhttps?:\/\/)[^\s/'"`]*@/gi, "$1")
+}
+
 /** The same safe command line, for an error that repeats what was typed. */
 export function showableCliArgs(args: readonly string[]): string[] {
   const vault = mayHoldVaultSecret(args)
@@ -53,6 +58,6 @@ export function showableCliArgs(args: readonly string[]): string[] {
     const recorded = friction !== -1 && index > friction && arg !== "add"
     if (afterFlag || searched || recorded) return "[redacted]"
     if (inline) return `${flag}=[redacted]`
-    return vault ? showVaultArg(arg, args[index - 1]) : arg
+    return withoutSignIn(vault ? showVaultArg(arg, args[index - 1]) : arg)
   })
 }

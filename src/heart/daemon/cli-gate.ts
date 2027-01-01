@@ -32,7 +32,7 @@ export const PARSER_FLAGS: readonly string[] = [
   "--public-field", "--public-url", "--question", "--realtime-model", "--reason", "--replay-output", "--repo-path", "--report",
   "--report-title", "--request-id", "--require-sense", "--reserve-mb", "--role", "--root", "--rotate-missing-mail-keys",
   "--run-id", "--save-from", "--scope", "--secret-field", "--secret-file", "--secret-stdin", "--server", "--server-url", "--session", "--setup-token",
-  "--silent-consent", "--since", "--socket", "--source", "--speech-model", "--state", "--status", "--store", "--strict", "--summary",
+  "--silent-consent", "--since", "--socket", "--source", "--speech-model", "--state", "--status", "--stopped-there", "--store", "--strict", "--summary",
   "--surface", "--switch", "--task", "--template", "--tenant", "--test", "--text", "--title", "--to", "--tool", "--topic", "--track", "--trigger",
   "--trust", "--trust-gateway", "--ttl-minutes", "--type", "--uid", "--unattended", "--upstream", "--use", "--username",
   "--v1", "--value", "--value-file", "--verify", "--version", "--voice", "--web", "--website", "--which", "--why", "--workbench-mcp", "--worker-idle-minutes", "--yes"

@@ -68,6 +68,7 @@ describe("how ouro runs in this terminal", () => {
   })
 
   it("replaces only commands", () => {
+    expect(commandsHere("then run `ouro clone https://x/ada.git`", "~/o")).toBe("then run `~/o clone https://x/ada.git`")
     expect(commandsHere("Ada: ouro updates itself. See: ouro doctor --agent Ada, or `ouro up`\nouro status", "~/o")).toBe("Ada: ouro updates itself. See: ~/o doctor --agent Ada, or `~/o up`\n~/o status")
   })
 

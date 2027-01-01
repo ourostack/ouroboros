@@ -18,6 +18,7 @@ mod backup_cli;
 mod can_answer;
 mod cancel_cli;
 pub mod chat;
+mod clone_cli;
 mod doctor_bluebubbles;
 mod doctor_build;
 mod doctor_custody;
@@ -285,6 +286,50 @@ const COMMANDS: &[Command] = &[
         flags: &[BUNDLE, AGENT],
         refusals: &["bundle_unreadable", "arc_store_error"],
         example: "ouro-v2 status --bundle ~/AgentBundles/me.ouro --json",
+    },
+    Command {
+        name: "clone",
+        aliases: &[],
+        summary: "Bring an agent to this computer from its git remote: fetch it, turn its sync on, check that its vault opens, start it, and list what it could do on its other computers and can't do here (`doctor --moved`). Run it again after a stop and it goes on from there",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "remote",
+            description: "The git remote of the agent's bundle, as `git clone` takes it",
+            required: true,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[
+            Flag::str_opt(
+                "agent",
+                "The agent's name here (default: the remote's last part, without .ouro.git)",
+            ),
+            Flag::bool_opt(
+                "stopped-there",
+                "Say that no other computer runs the agent any more, when its own notes can't show it. Both would answer if one still does",
+            ),
+        ],
+        refusals: &[
+            "agent_json_unwritable",
+            "already_here",
+            "branch_missing",
+            "clone_failed",
+            "folder_taken",
+            "folder_unwritable",
+            "git_missing",
+            "key_missing",
+            "no_home",
+            "not_an_agent",
+            "remote_unreachable",
+            "runs_on_v1",
+            "sync_off_there",
+            "vault_locked",
+            "vault_unreachable",
+            "vault_unusable",
+        ],
+        example: "ouro-v2 clone https://github.com/you/ada.ouro.git",
     },
     Command {
         name: "up",
@@ -5458,6 +5503,11 @@ fn execute(
     // A backup is checked anywhere, before it is restored: no bundle needed.
     if p.command == "backup verify" {
         return backup_cli::verify(p);
+    }
+
+    // Its bundle isn't here yet.
+    if p.command == "clone" {
+        return clone_cli::run(p);
     }
 
     // The reader serves every agent on the Mac: no bundle needed.

@@ -488,10 +488,10 @@ export function usage(): string {
     "  ouro update <installed-version>",
     "  ouro rollback [<version>] [--force]",
     "  ouro version",
-    "  ouro clone <remote> [--agent <name>]",
+    "  ouro clone <remote> [--agent <name>] [--stopped-there]",
     "  ouro sync [--agent <name>]",
     "  ouro doctor [--agent <name>] [--category <name>] [--strict] [--json]",
-    "  ouro doctor [--agent <name>] [--probe] [--sense <name>] [--json]",
+    "  ouro doctor [--agent <name>] [--probe] [--moved] [--sense <name>] [--json]",
     "  ouro logs prune [--agent <name>]",
     "  ouro hatch [--agent <name>] [--human <name>] [--provider <provider>] [--answers <json-file>] [--secret-file <path>] [--no-chat]",
     "  ouro self-update [--unattended]",
@@ -722,7 +722,7 @@ type V2Command = Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" | "v2.keep
 /** Flags with which a command of `ouro`'s own asks for something ouro-v2 alone does, so the whole line goes there. */
 const V2_ONLY_FLAGS: Readonly<Record<"auth" | "doctor", RegExp>> = {
   auth: /^--(?:second|check|delete|from-vault|replace|credential-stdin)$/,
-  doctor: /^--(?:probe|sense(?:=.*)?)$/,
+  doctor: /^--(?:probe|moved|sense(?:=.*)?)$/,
 }
 
 /** What to call the command in an error, such as `doctor --probe`; null when `ouro` does the line itself. */
@@ -2354,26 +2354,13 @@ export function inferAgentNameFromRemote(remote: string): string {
 }
 
 function parseCloneCommand(args: string[]): OuroCliCommand {
-  let remote: string | undefined
-  let agent: string | undefined
-
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--agent" && args[i + 1]) {
-      agent = args[++i]
-      continue
-    }
-    if (!remote) {
-      remote = args[i]
-    }
-  }
-
+  const { agent, rest } = extractAgentFlag(args)
+  const stoppedThere = rest.includes("--stopped-there")
+  const remote = rest.find((word) => word !== "--stopped-there")
   if (!remote) {
-    throw new Error("clone requires a remote URL.\nUsage: ouro clone <remote> [--agent <name>]")
+    throw new Error("clone requires a remote URL.\nUsage: ouro clone <remote> [--agent <name>] [--stopped-there]")
   }
-
-  return agent
-    ? { kind: "clone", remote, agent }
-    : { kind: "clone", remote }
+  return { kind: "clone", remote, ...(agent ? { agent } : {}), ...(stoppedThere ? { stoppedThere: true as const } : {}) }
 }
 
 function parseSyncCommand(args: string[]): OuroCliCommand {
@@ -3463,7 +3450,7 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     const deeper = v2Only("doctor", tail)
     if (deeper) {
       const beside = ["--category", "--strict"].find((flag) => tail.some((word) => word === flag || word.startsWith(`${flag}=`)))
-      if (beside) throw Object.assign(new Error(`${beside} is for Ouro's own checks, and --probe and --sense are for one agent's. Run: ouro doctor --agent <name> --probe`), { code: "usage" })
+      if (beside) throw Object.assign(new Error(`${beside} is for Ouro's own checks, and --probe, --moved and --sense are for one agent's. Run: ouro doctor --agent <name> --probe`), { code: "usage" })
       return parseV2Read(deeper, args)
     }
     const json = tail.includes("--json")

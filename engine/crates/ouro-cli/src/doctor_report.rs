@@ -1416,7 +1416,7 @@ fn copies_line(copies: &Value) -> Line {
     }
     let says = says.join("; ");
     let health = of::health(copies);
-    let add = "add a copy on another machine: clone the bundle there, update `ouro`, unlock the agent's vault and run `ouro-v2 up` there (the engine README's \"One agent on several machines\")";
+    let add = "add a copy on another machine: update `ouro` there and run `ouro clone` with that remote (the engine README's \"One agent on several machines\")";
     let Some(problem) = health.problem else {
         let (live, hosts) = (health.live.len(), health.hosts.len());
         return Line::green(
