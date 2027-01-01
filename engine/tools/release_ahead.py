@@ -104,14 +104,15 @@ def from_a_mac(commit, target):
     for check in checks:
         going = check["conclusion"] is None or check["conclusion"] == "success" and check["completed_at"] > lately
         if going and alive(check):
-            return check["details_url"], False
+            return check["external_id"], False
     return None
 
 
 def alive(check):
-    """Whether the job that wrote this check is still on its Mac."""
-    job = re.search(r"/job/(\d+)$", check["details_url"] or "")
-    return bool(job) and api(f"actions/jobs/{job[1]}")["status"] != "completed"
+    """Whether the job that wrote this check is still on its Mac. `round_` puts it in `external_id`, because GitHub puts a page of
+    its own in `details_url`, whatever we send."""
+    job = check["external_id"].partition(":")[2]
+    return bool(job) and api(f"actions/jobs/{job}")["status"] != "completed"
 
 
 def on_main(commit):
@@ -286,8 +287,14 @@ def wanted(commit):
         return True
 
 
+# What release_ahead_macos.sh ends with, and what that says. Each has words of its own so that they can be counted (#6222). None is
+# proof against the change: a full disk fails cargo too, and many of the gate's waits have a limit that a slow Mac can pass.
+GATE, COMPILE = 3, 4
+BUILT, SAYS = "Built", {GATE: "The release gate failed", COMPILE: "cargo build failed"}
+
+
 def build(commit, target, version, folder, nth):
-    """Whether it was built and passed, with the programs in the folder. None when nobody wants it any more."""
+    """(How it ended, more on that). BUILT when it passed, with the programs in the folder. None when nobody wants it any more."""
     user, number = f"builder{nth}", 7000 + nth
     home = make_room(commit, user, number)
     # A new environment, so nothing of this job's goes along: no token, and none of the files that steer its next steps.
@@ -301,24 +308,32 @@ def build(commit, target, version, folder, nth):
                 going.wait(queue.LOOK)
             except subprocess.TimeoutExpired:
                 if time.monotonic() > end:
-                    print(f"Still going after {queue.LONGEST} minutes, so it counts as failed.")
-                    return False
+                    return f"It was still going after {queue.LONGEST} minutes", ""
                 if not wanted(commit):
-                    return None
+                    return None, ""
         end_all(user, number)
         # A link in place of a program, or of their folder, could name what only this job can read.
-        if going.returncode or os.path.islink(f"{home}/built"):
-            return False
+        if going.returncode:
+            return SAYS.get(going.returncode, f"The Mac's script ended with {going.returncode}"), gate_said(user, home) if going.returncode == GATE else ""
+        if os.path.islink(f"{home}/built"):
+            return "What it built isn't plain programs", ""
         shutil.copytree(f"{home}/built", folder, symlinks=True)
         with os.scandir(folder) as programs:
             if not all(program.is_file(follow_symlinks=False) for program in programs):
                 shutil.rmtree(folder)
-                return False
-        return True
+                return "What it built isn't plain programs", ""
+        return BUILT, ""
     finally:
         end_all(user, number)
         going.wait()
         sudo("rm", "-rf", home, check=False)
+
+
+def gate_said(user, home):
+    """The gate's scorecard. The commit's own code ran where it lies, so it's read as the user that wrote it, who can't read anything
+    of this job's, and only when it's a plain file: another kind could keep this waiting for ever."""
+    read = subprocess.run(["sudo", "-n", "-u", user, "sh", "-c", 'test -f "$1" && exec head -c 20000 "$1"', "sh", f"{home}/gate.md"], stdin=subprocess.DEVNULL, capture_output=True, cwd="/")
+    return read.stdout.decode(errors="replace").replace("\0", "")
 
 
 def round_(target, folder, idle, tried):
@@ -340,21 +355,21 @@ def round_(target, folder, idle, tried):
             continue
         tried.add(commit)
         version, job = numbers.version(commit), queue.this_job()
-        check = queue.post(commit, check_name(target), "in_progress", title="On a Mac now", job=job)
+        check = queue.post(commit, check_name(target), "in_progress", title="On a Mac now", job=job, piece=f":{job}")
         # Neutral, because nothing waits for this. Without it the release is built after the merge.
-        said = ("neutral", "Failed, so this one is built after it lands")
+        said, ended = ("neutral", "The Mac stopped, so this one is built after it lands"), None
         try:
             print(f"::group::{commit}, {version}", flush=True)
-            passed = build(commit, target, version, folder, len(tried))
-            said = ("cancelled", "The build left the queue") if passed is None else ("success", "Built") if passed else said
+            ended, more = build(commit, target, version, folder, len(tried))
+            said = ("cancelled", "The build left the queue") if ended is None else ("success", BUILT) if ended == BUILT else ("neutral", f"{ended}, so this one is built after it lands", more)
         except Exception as error:
             # This run goes on for hours, and its log can't be read before it ends.
             said = ("neutral", "The Mac couldn't start on it, so this one is built after it lands", f"{type(error).__name__}: {error}"[:2000])
             raise
         finally:
             print(f"::endgroup::\n{commit[:9]}: {said[1]}", flush=True)
-            queue.post(commit, check_name(target), "completed", *said, job=job, check=check)
-        if passed:
+            queue.post(commit, check_name(target), "completed", *said, job=job, check=check, piece=f":{job}")
+        if ended == BUILT:
             return commit
         end = time.monotonic() + idle * 60
 
