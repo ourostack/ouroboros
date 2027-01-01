@@ -4701,6 +4701,7 @@ impl Daemon {
     /// ([`TurnRequest::boot_id`]), and its turn is over, so nothing else looks at it at start.
     fn drop_approvals_of_earlier_boots(&self, arc: &ArcStore) -> Result<()> {
         let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let mut outcome = Ok(());
         for cp in arc.list_approvals(None)? {
             // One whose chat can't be read stays as it is.
             let Ok(history) = self.load_history(&cp.session_id) else {
@@ -4709,12 +4710,17 @@ impl Daemon {
             let Some(key) = resume::asked_in(&history, &cp.tool_call.id) else {
                 continue;
             };
-            let turn = arc.find_payload(sql, &[key])?.unwrap_or_default();
-            if earlier_boot(turn["boot_id"].as_str()) {
-                drop_approval(arc, &cp)?;
-            }
+            // One that fails doesn't keep the others.
+            let dropped = (|| -> Result<()> {
+                let turn = arc.find_payload(sql, &[key])?.unwrap_or_default();
+                if earlier_boot(turn["boot_id"].as_str()) {
+                    drop_approval(arc, &cp)?;
+                }
+                Ok(())
+            })();
+            outcome = outcome.and(dropped);
         }
-        Ok(())
+        outcome
     }
 
     fn recover_turns(&self, owner_stopped: impl Fn(&Value) -> bool) -> Result<Vec<TurnRequest>> {
