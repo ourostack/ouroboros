@@ -43,44 +43,52 @@ fn append(path: &Path, records: &[Record]) -> Result<(), String> {
     if records.is_empty() {
         return Ok(());
     }
-    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
-    let page = match std::fs::read_to_string(path) {
-        Ok(page) => page,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(failed(e)),
-    };
-    let mut new = String::new();
-    for record in records {
-        let line = line(record);
-        if !page.lines().chain(new.lines()).any(|l| l == line) {
-            new.push_str(&line);
-            new.push('\n');
+    let root = path
+        .parent()
+        .ok_or("the care page has no parent directory")?;
+    let bodies = serde_json::to_string(&records.iter().map(|r| &r.body).collect::<Vec<_>>())
+        .map_err(|e| e.to_string())?;
+    ouro_arc::with_hidden_history(&root.join("state"), &bodies, |hidden| {
+        let bodies: Vec<Value> = serde_json::from_str(hidden).map_err(|e| e.to_string())?;
+        let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+        let page = match std::fs::read_to_string(path) {
+            Ok(page) => page,
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(failed(e)),
+        };
+        let mut new = String::new();
+        for body in bodies {
+            let line = line(&body);
+            if !page.lines().chain(new.lines()).any(|l| l == line) {
+                new.push_str(&line);
+                new.push('\n');
+            }
         }
-    }
-    if new.is_empty() {
-        return Ok(());
-    }
-    let gap = match page.as_str() {
-        "" => "",
-        p if p.ends_with('\n') => "\n",
-        _ => "\n\n",
-    };
-    // Appended, so that a line the agent is writing at this moment isn't lost.
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| {
-            file.write_all(format!("{gap}From my old care records:\n{new}").as_bytes())?;
-            file.sync_all()
-        })
-        .map_err(failed)
+        if new.is_empty() {
+            return Ok(());
+        }
+        let gap = match page.as_str() {
+            "" => "",
+            p if p.ends_with('\n') => "\n",
+            _ => "\n\n",
+        };
+        // Appended, so that a line the agent is writing at this moment isn't lost.
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| {
+                file.write_all(format!("{gap}From my old care records:\n{new}").as_bytes())?;
+                file.sync_all()
+            })
+            .map_err(failed)
+    })
+    .map_err(|e| e.to_string())?
 }
 
 /// One care as a line of the page: what it is and why, how it stands, when to look again and who
 /// it is about.
-fn line(record: &Record) -> String {
-    let body = &record.body;
+fn line(body: &Value) -> String {
     let text = |key: &str| said(&body[key]);
     let Some(what) = ["label", "title", "summary", "content"]
         .into_iter()
@@ -134,6 +142,28 @@ mod tests {
 
     /// 2026-12-19T12:00:00Z.
     const NOW: u64 = 1_797_681_600_000;
+
+    #[test]
+    fn chat_custody_filters_care_records_collected_before_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let secret = format!(
+            "phrase\"{}\nend",
+            ouro_core::random_hex(&ouro_core::OsRng, 12)
+        );
+        arc.put_record(KIND_CARES, "synthetic", &json!({"label":secret}))
+            .unwrap();
+        let collected = arc.list(KIND_CARES).unwrap();
+        arc.keep_chat_secret("chat-secrets/synthetic", &secret)
+            .unwrap();
+        let page = dir.path().join(PAGE);
+        append(&page, &collected).unwrap();
+        let projected = secret.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !std::fs::read_to_string(page).unwrap().contains(&projected),
+            "a stale care projection restored the original"
+        );
+    }
 
     #[test]
     fn old_cares_move_into_the_page_once() {
