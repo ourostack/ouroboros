@@ -51,6 +51,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+mod sends;
+
 mod calls;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) use calls::{FOR_ANOTHER, abroad};
@@ -215,6 +217,10 @@ struct Note {
     /// When the texts its person sent the agent showed up there ([`texts`]).
     #[serde(default)]
     shown: Vec<texts::ShownText>,
+    /// Its sends to people outside the chat it answered, each before it went out and then as
+    /// it went ([`sends`]). None is an old build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sends: Option<Vec<sends::Sent>>,
     /// The sign-ins that end soon that the agent was told of there.
     #[serde(default)]
     ends_told: Vec<EndTold>,
@@ -777,6 +783,8 @@ struct State {
     sealed_conversation: Option<String>,
     /// The texts timed here lately.
     shown: Vec<texts::ShownText>,
+    /// The sends this copy announced lately, by key ([`sends`]).
+    sending: HashMap<String, sends::Sent>,
 }
 
 /// Where the notes go.
@@ -885,6 +893,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// One machine may write a chat `iMessage;-;+1555…` where another writes `any;-;+1555…`.
 pub(crate) fn same_chat(chat: &str) -> &str {
     chat.rsplit(';').next().unwrap_or(chat)
+}
+
+/// Whether sessions `a` and `b` are one chat: its sub-agents count as it.
+pub(crate) fn same_session(a: &str, b: &str) -> bool {
+    let chat = |s: &str| {
+        let s = s.split("/sub-").next().unwrap_or(s);
+        let sense = s.split(':').next().unwrap_or_default().to_string();
+        (sense, same_chat(s).to_string())
+    };
+    chat(a) == chat(b)
 }
 
 /// Where `machine` stands in the fixed order of copies for `chat`: lowest first.
@@ -1551,6 +1569,7 @@ impl Copies {
             takes_cancels: true,
             addresses: here.addresses,
             shown: self.shown_lately(now),
+            sends: Some(self.sends_here(now)),
             ends_told: peers::endings(&self.place.bundle, now)
                 .into_iter()
                 .filter(|end| end.quiet.is_none())
@@ -1738,7 +1757,12 @@ impl Copies {
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
         let mut warnings = BTreeMap::<String, u64>::new();
+        let first = lock(&self.state).noted_ms == 0;
+        let before = first.then(|| self.sends_before(&notes, now));
         let mut state = lock(&self.state);
+        for send in before.into_iter().flatten() {
+            state.sending.entry(send.key().into()).or_insert(send);
+        }
         unread.retain(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < FORGOTTEN);
         state.unread = unread;
         let mut relay_answers = Vec::new();
@@ -1778,7 +1802,8 @@ impl Copies {
                 note.drop_old_watches(*before);
             }
             match state.peers.get_mut(&note.machine) {
-                Some(peer) if peer.note.at_ms == note.at_ms => {
+                // A note published to announce a send may carry the same time as the one before.
+                Some(peer) if peer.note.at_ms == note.at_ms && peer.note.sends == note.sends => {
                     if let Some(before) = losses.get(&note.machine) {
                         peer.note.drop_old_watches(*before);
                     }
@@ -2501,7 +2526,10 @@ impl Copies {
                 .unwrap_or_else(PoisonError::into_inner);
             *kicked = false;
         }
-        let reached = lock(&self.state).blind_since.is_none();
+        let reached = {
+            let state = lock(&self.state);
+            state.noted_ms != 0 && state.blind_since.is_none()
+        };
         if reached {
             self.stop.store(false, Ordering::SeqCst);
             let _ = self.publish(true);
@@ -2557,8 +2585,8 @@ impl Copies {
     /// Even without a key, read so Doctor can say another copy is there.
     fn first_read(&self) -> bool {
         let ready = self.open().and_then(|()| self.have_key()).is_ok();
-        let _ = self.read(&[]);
-        ready
+        // Never replace the only surviving note of a rebuilt machine before reading it.
+        self.read(&[]).is_ok() && ready
     }
 
     /// Runs the beats on a thread of their own until the handle is dropped.

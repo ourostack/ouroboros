@@ -2327,9 +2327,13 @@ impl Host {
 
     /// Whether [`Self::relay`] has handed over the message with this `key`.
     pub fn was_handed(&self, sense_id: &str, key: &str) -> ouro_arc::Result<bool> {
-        let transport = self.unprompted_transport(sense_id);
-        let key = relay::turn_key(sense_id, &transport, key);
+        let key = self.handed_key(sense_id, key);
         Ok(self.inner.store.turn_attempt(&key)?.is_some())
+    }
+
+    /// The journal key of the message with this `key` once [`Self::relay`] has handed it over.
+    pub fn handed_key(&self, sense_id: &str, key: &str) -> String {
+        relay::turn_key(sense_id, &self.unprompted_transport(sense_id), key)
     }
 
     /// The hand-off's worker still owns the send and will record either its receipt or
@@ -2558,7 +2562,8 @@ impl Host {
     /// `asked` there and where they asked. It is journaled, joins the turn running there or gets
     /// one of its own, waits for its sense and is owed like anything a person writes; only that
     /// turn decides what to say. `from` is the session it comes from and its trust, and `about` the
-    /// job it is of. The same `key` again brings nothing new.
+    /// job it is of. The same `key` again brings nothing new. Returns the key its turn is
+    /// journaled by, so the caller can follow it.
     pub fn put_in_chat(
         &self,
         sense_id: &str,
@@ -2567,7 +2572,7 @@ impl Host {
         about: Option<relay::About>,
         key: &str,
         text: &str,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         self.put(sense_id, asked, from, key, text, json!({"about": about}))
     }
 
@@ -2596,7 +2601,7 @@ impl Host {
         key: &str,
         text: &str,
         mut meta: Value,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         if !self.has_sense(sense_id) {
             return Err(format!("no sense `{sense_id}` is set up here"));
         }
@@ -2627,9 +2632,9 @@ impl Host {
             InboundOutcome::Fresh { .. }
         );
         if fresh && !self.held_by_pause(&key, sense_id) {
-            self.start(self.news(sense_id, key, params));
+            self.start(self.news(sense_id, key.clone(), params));
         }
-        Ok(())
+        Ok(key)
     }
 
     fn news(&self, sense_id: &str, key: String, params: InboundParams) -> Job {

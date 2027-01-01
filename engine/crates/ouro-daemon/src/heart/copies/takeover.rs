@@ -70,6 +70,18 @@ fn last_done<'a>(turns: impl IntoIterator<Item = &'a RecentTurn>, chat: &str) ->
         .max()
 }
 
+impl State {
+    /// Whether the turn in `session` has the work of a run on `machine` that hasn't got on since.
+    pub(super) fn took_over(&self, session: &str, machine: &str) -> bool {
+        let here = self
+            .takeovers
+            .iter()
+            .filter(|(at, _)| same_session(at, session));
+        here.flat_map(|(_, active)| &active.peers)
+            .any(|run| run.machine == machine && !run.told)
+    }
+}
+
 impl Copies {
     pub(super) fn remember_takeover(state: &mut State, key: &str, session: &str, now: u64) {
         if !crate::heart::scheduler::is_occurrence(key) {
@@ -410,6 +422,10 @@ mod tests {
         let _guard = here.taking_over(&mut req).unwrap();
         let token = CancelToken::new();
         here.takeover_mailbox(chat, &token);
+        let machine = first.place.machine.clone();
+        let has = |session: &str| lock(&here.state).took_over(session, &machine);
+        assert!(has(chat) && has("scheduled:bins/sub-1-a"));
+        assert!(!has("scheduled:other"));
         clock.advance(MINUTE);
         hears(&here, &first, turn.clone());
         here.tell_takeovers();
@@ -419,6 +435,55 @@ mod tests {
         hears(&here, &first, turn);
         here.tell_takeovers();
         assert_eq!(token.steering_len(), 1, "its run got on");
+    }
+
+    #[test]
+    fn a_send_by_a_run_taken_over_is_not_left_to_the_copy_it_stood_still_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(NOW));
+        let (here, first) = (
+            copy(dir.path(), "second", &clock),
+            copy(dir.path(), "first", &clock),
+        );
+        let (chat, key) = ("scheduled:bins", format!("scheduled:bins:{NOW}"));
+        let beats = |trail: u64| {
+            let mut turn = run(&key, chat, "running", NOW);
+            turn.trail = trail;
+            hears(&here, &first, turn);
+            let send = json!({"key": "k", "sense": "teams", "to": "guest-01", "from": chat,
+                "state": "trying", "at_ms": NOW});
+            let send = serde_json::from_value(send).unwrap();
+            let mut state = lock(&here.state);
+            state.peers.get_mut("first").unwrap().note.sends = Some(vec![send]);
+        };
+        beats(1);
+        clock.advance(SILENT);
+        beats(1);
+        let told = |from: &str, guest: bool| {
+            let (_, told) = here
+                .sent_elsewhere(from, guest, "teams", "guest-01", "Bins out")
+                .unwrap();
+            told
+        };
+        assert!(told(chat, false).contains("leave it to that copy"));
+        let mut req = request(chat, &key);
+        let _guard = here.taking_over(&mut req).unwrap();
+        let shown = here.sends_from(&[chat]).unwrap();
+        for words in [&shown, &told(chat, false)] {
+            assert!(words.contains("stood still"), "{words}");
+            assert!(!words.contains("leave it to that copy"), "{words}");
+        }
+        assert!(told("imessage:other", false).contains("leave it to that copy"));
+        let friend = told(chat, true);
+        assert!(friend.contains("another copy of you"), "{friend}");
+        assert!(!friend.contains("on first"), "{friend}");
+        // It got on, so the work is that copy's again.
+        let token = CancelToken::new();
+        here.takeover_mailbox(chat, &token);
+        clock.advance(MINUTE);
+        beats(2);
+        here.tell_takeovers();
+        assert!(told(chat, false).contains("leave it to that copy"));
     }
 
     #[test]
