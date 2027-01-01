@@ -4,7 +4,7 @@
 
 use crate::recent_exchange::{self, Said, one_line, spoken};
 use crate::{Daemon, LaneName, TurnRequest};
-use ouro_core::telemetry::{Level, TelemetryEvent};
+use ouro_core::telemetry::{Level, TelemetryEvent, Turn};
 use ouro_core::{
     CancelToken, ContentBlock, Effort, Message, ModelExecutor, ModelRequest, SystemBlock,
 };
@@ -338,7 +338,9 @@ impl Asked {
         let cancel = CancelToken::new();
         let stop = cancel.clone();
         let began = Instant::now();
+        let turn = Turn::current();
         std::thread::spawn(move || {
+            let _turn = Turn::enter(turn);
             let read = model
                 .complete(&request, &stop)
                 .and_then(ouro_core::collect_response);
@@ -623,6 +625,27 @@ mod tests {
         gone.removed = Some("compacted".into());
         let gone = told(&[gone], &req, None);
         assert!(!gone.contains(HELLO), "it may have spoken in what is gone");
+    }
+
+    #[test]
+    fn the_question_is_asked_as_part_of_its_turn() {
+        struct Tells(std::sync::mpsc::Sender<Option<Turn>>);
+        impl ModelExecutor for Tells {
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> Result<ouro_core::ModelStream, ouro_core::ModelError> {
+                self.0.send(Turn::current()).unwrap();
+                Ok(Box::new(std::iter::empty()))
+            }
+        }
+        let (tell, asked_in) = channel();
+        let turn = Turn::new("cli:robin", 0);
+        let _turn = Turn::enter(Some(turn.clone()));
+        let request = ModelRequest::new("inner", "m", Vec::new());
+        let _asked = Asked::of(Arc::new(Tells(tell)), request, false);
+        assert_eq!(asked_in.recv().unwrap(), Some(turn));
     }
 
     #[test]
