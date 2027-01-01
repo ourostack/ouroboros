@@ -17,7 +17,7 @@ use ouro_providers::{BuildContext, UreqTransport, build_executor};
 use serde_json::{Value, json};
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
@@ -160,7 +160,10 @@ impl ToolExecutor for Calendar {
     }
 
     fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
-        self.0.lock().unwrap().push(call.input.clone());
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(call.input.clone());
         ToolOutcome::ok("Added.")
     }
 }
@@ -185,7 +188,7 @@ impl ModelExecutor for Watched {
             self.shown.store(true, Ordering::SeqCst);
         }
         self.model.complete(req, cancel).inspect_err(|e| {
-            *self.failed.lock().unwrap() = Some(e.clone());
+            *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.clone());
         })
     }
 }
@@ -278,14 +281,24 @@ fn play(
     req.inbound_key = Some("ask".into());
     let report = daemon.run_turn_arc(&req, Arc::clone(&watched) as _);
     let completed = report.as_ref().is_ok_and(|r| r.status == "completed");
-    if !completed && let Some(e) = watched.failed.lock().unwrap().take() {
+    if !completed
+        && let Some(e) = watched
+            .failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    {
         return Err(Failed::Model(e));
     }
     let report = report?;
     if !completed {
         return Err(Failed::Other(format!("The turn ended {}", report.status)));
     }
-    let added = calendar.0.lock().unwrap().clone();
+    let added = calendar
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     Ok(Played {
         outcome: case.outcome(&added, &report.text),
         shown: watched.shown.load(Ordering::SeqCst),
