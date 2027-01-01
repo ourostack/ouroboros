@@ -52,7 +52,7 @@ use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES, KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind,
     QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, SideEffectWithPayloadOutcome, Span,
-    TABLES_IN_WORDS, TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc,
+    TABLES_IN_WORDS, TableLookupFilter, TurnStatus, dated_lines, day_from_ms, format_iso8601_utc,
     inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
@@ -4190,6 +4190,12 @@ impl DaemonSubagentSpawner {
         let cfg = steps.config(&self.rt.base);
         if let Some(read) = steps.heeds {
             sub_agent_heeds_again(&self.rt.store, self.conversation(), read, &cancel);
+        }
+        if let Some(message) = &cfg.message
+            && let Ok(Some(turn)) = self.rt.store.turn_attempt(message.key())
+            && turn.status == TurnStatus::Completed
+        {
+            message.finish();
         }
         self.run(left.id, steps, left.kept, cfg, cancel);
     }

@@ -479,7 +479,13 @@ impl SubagentTools {
     }
 
     /// Blocks in short slices so a cancelled or redirected parent turn stops waiting promptly.
-    fn wait(&self, handle: &SubagentHandle, a: &Value, cancel: &CancelToken) -> ToolOutcome {
+    fn wait(
+        &self,
+        handle: &SubagentHandle,
+        a: &Value,
+        reader: &str,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         let wait_ms = a
             .get("timeout_ms")
             .and_then(Value::as_u64)
@@ -526,7 +532,7 @@ impl SubagentTools {
                     );
                 }
                 SubagentState::Finished(result) => {
-                    crate::exec::report_read(&handle.id);
+                    crate::exec::report_read(&handle.id, reader, cancel.message().as_deref());
                     return ToolOutcome::ok(serde_json::to_string(&result).unwrap_or_default());
                 }
                 SubagentState::Unknown => {
@@ -609,7 +615,7 @@ impl ToolExecutor for SubagentTools {
         match call.name.as_str() {
             "subagent_spawn" => self.spawn(&call.input, ctx),
             "subagent_wait" => match handle() {
-                Ok(h) => self.wait(&h, &call.input, cancel),
+                Ok(h) => self.wait(&h, &call.input, &ctx.session_id, cancel),
                 Err(e) => e,
             },
             "subagent_cancel" => match handle() {
