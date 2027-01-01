@@ -8711,7 +8711,11 @@ fn dies_waiting(
         assert!(std::time::Instant::now() < until, "it was never done");
         first.copies.make_calls();
     }
-    let said = until_sent(w, &[&second], send).unwrap_err();
+    // Its last note says that its turn still runs. One more, once the turn has ended here, would
+    // say that it was over, which a machine that died never does.
+    w.pass(MINUTE, &[&second]);
+    assert!(!send.is_finished(), "its turn is over already");
+    let said = until_sent(w, &[], send).unwrap_err();
     assert!(said.contains("may have"), "{said}");
     drop(second);
     std::fs::remove_file(&hook).unwrap();
