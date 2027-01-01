@@ -2770,12 +2770,11 @@ fn a_paused_or_unready_copy_takes_no_orphaned_command_watch() {
         w.pass(5 * MINUTE, &[&second]);
         assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
         assert!(second.store.list_jobs(None).unwrap().is_empty());
-        let task = second
+        assert!(second
             .store
             .get_scheduled_task("orphan-watch")
             .unwrap()
-            .unwrap();
-        assert_eq!(task.body.machine_id.as_deref(), Some("mini"));
+            .is_none());
         second
             .store
             .set_flag("paused", false, w.clock.now_ms())
@@ -3137,17 +3136,11 @@ fn a_watch_turn_already_running_is_not_transferred_as_a_command_watch() {
     w.pass(5 * MINUTE, &[&second]);
     assert!(second.store.list_jobs(None).unwrap().is_empty());
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
-    assert_eq!(
-        second
+    assert!(second
             .store
             .get_scheduled_task("orphan-watch")
             .unwrap()
-            .unwrap()
-            .body
-            .machine_id
-            .as_deref(),
-        Some("mini")
-    );
+            .is_none());
 }
 
 #[test]
@@ -3183,6 +3176,59 @@ fn cancelling_a_note_only_orphan_prevents_its_command_and_its_wake() {
         w.pass(2 * MINUTE, &[&first, &second]);
         assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
     }
+}
+
+#[test]
+fn a_watch_stays_note_only_while_its_owner_answers() {
+    let (w, first, second) = watch_before_loss(false);
+    w.pass(2 * MINUTE, &[&first, &second]);
+    assert!(
+        second
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        second
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, "orphan-watch")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(second.asked("remember fictional delivery"), 0);
+}
+
+#[test]
+fn a_returning_running_watch_turn_is_not_overwritten_by_an_older_takeover_snapshot() {
+    let (w, first, second) = watch_before_loss(false);
+    let rec = first
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap();
+    let mut task = rec.body;
+    task.status = "running".into();
+    task.next_run_ms = Some(w.clock.now_ms() + 60 * MINUTE);
+    first
+        .store
+        .cas_update(
+            ouro_arc::KIND_SCHEDULED_TASKS,
+            &rec.id,
+            rec.generation,
+            &serde_json::to_value(task).unwrap(),
+        )
+        .unwrap();
+    w.pass(5 * MINUTE, &[&second]);
+    w.pass(MINUTE, &[&first, &second]);
+    let task = first
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(task.machine_id.as_deref(), Some("mini"));
+    assert_eq!(task.status, "running");
 }
 
 #[test]
@@ -7598,6 +7644,11 @@ fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
     w.bundle("laptop");
     // This one has the watches' records, and the other only what the notes say of them.
     let (copied, told) = (w.start("studio"), w.start("laptop"));
+    for copy in [&copied, &told] {
+        copy.store
+            .set_flag("paused", true, w.clock.now_ms())
+            .unwrap();
+    }
     w.pass(2 * MINUTE, &[&gone, &copied, &told]);
     let status = |copy: &Copy, id: &str| {
         let all = json!({"include_completed": true});
@@ -7610,7 +7661,7 @@ fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
         list["scheduled_tasks"].to_string().contains(id)
     };
 
-    // Silence alone ends nothing.
+    // With no eligible receiver, silence alone ends nothing.
     w.pass(5 * MINUTE, &[&copied, &told]);
     for copy in [&copied, &told] {
         assert_eq!(
