@@ -9019,7 +9019,11 @@ impl Host {
         }
         let start = start_of(params);
         let reason = failure_detail(&self.inner.config.redactor, reason);
-        let next = if params.transport == "imessage" {
+        let next = if params.transport == "mail" {
+            "Do not resend; check the Sent folder first."
+        } else if params.transport == "a2a" && !sure {
+            "Do not resend; check with the peer first."
+        } else if params.transport == "imessage" {
             owed::CHECK_IMESSAGE
         } else if partial && !sure {
             "Check the chat, then send only what isn't there."

@@ -50,6 +50,7 @@ const NOT_A_RELAY: &str = "what answered at its address isn't a relay";
 pub struct RelayError {
     pub status: Option<u16>,
     pub why: String,
+    pub may_have_arrived: bool,
 }
 
 /// A sealed envelope waiting at the relay (`None` when what waits isn't one).
@@ -81,6 +82,7 @@ fn answered(field: &Value) -> Result<(), RelayError> {
         false => Err(RelayError {
             status: None,
             why: NOT_A_RELAY.into(),
+            may_have_arrived: true,
         }),
     }
 }
@@ -144,11 +146,15 @@ impl RelayClient {
         bearer: Option<&str>,
         body: Option<Value>,
     ) -> Result<Value, RelayError> {
-        let fault = |status, why: String| RelayError { status, why };
+        let fault = |status: Option<u16>, why: String| RelayError {
+            status,
+            why,
+            may_have_arrived: status.is_none_or(|s| (!(400..500).contains(&s) && s != 507) || s == 408),
+        };
         let url = self
             .base
             .join(path)
-            .map_err(|e| fault(None, e.to_string()))?;
+            .map_err(|e| RelayError { status: None, why: e.to_string(), may_have_arrived: false })?;
         let mut request = self.agent.request_url(method, &url);
         if path.starts_with("a2a/") {
             request = request.timeout(SEND_TIMEOUT);
@@ -204,7 +210,11 @@ impl RelayClient {
                     None => fault(None, format!("it answered HTTP {status}")),
                 })
             }
-            Err(ureq::Error::Transport(t)) => Err(fault(None, t.to_string())),
+            Err(ureq::Error::Transport(t)) => Err(RelayError {
+                status: None,
+                why: t.to_string(),
+                may_have_arrived: !crate::sense::never_sent(t.kind()),
+            }),
         }
     }
 
@@ -302,7 +312,7 @@ impl RelayClient {
         let answer = self.ask("GET", &path, Some(&self.inbox_auth), None)?;
         let Some(messages) = answer["messages"].as_array() else {
             let why = NOT_A_RELAY.into();
-            return Err(RelayError { status: None, why });
+            return Err(RelayError { status: None, why, may_have_arrived: true });
         };
         let waiting = messages.iter().filter_map(|m| {
             Some(Waiting {
@@ -333,7 +343,7 @@ impl RelayClient {
     ) -> Result<(), RelayError> {
         let Some(credential) = self.send_credential(peer, peer, files) else {
             let why = "the peer's DID is not a valid Ed25519 did:key".into();
-            return Err(RelayError { status: None, why });
+            return Err(RelayError { status: None, why, may_have_arrived: false });
         };
         let mut request = message_send_request(id, "message/send", sealed, peer);
         let mut message = request["params"]["message"].take();
