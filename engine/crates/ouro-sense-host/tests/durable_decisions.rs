@@ -179,6 +179,10 @@ struct ProbedRunner {
 }
 
 impl TurnRunner for ProbedRunner {
+    fn refusal_settled(&self, session: &str) {
+        self.inner.refusal_settled(session);
+    }
+
     #[cfg(windows)]
     fn wait_for_foreground(&self, session: &str) -> bool {
         self.inner.wait_for_foreground(session)
@@ -1568,6 +1572,7 @@ struct DiskCoreRunner {
     clock: Arc<ManualClock>,
     rng: SeqRng,
     resumes: AtomicUsize,
+    refusals: Mutex<Vec<String>>,
     crash: ResumeCrash,
     crashed: AtomicBool,
 }
@@ -1588,6 +1593,7 @@ impl DiskCoreRunner {
             clock,
             rng: SeqRng::default(),
             resumes: AtomicUsize::new(0),
+            refusals: Mutex::default(),
             crash,
             crashed: AtomicBool::new(false),
         })
@@ -1693,6 +1699,10 @@ impl DiskCoreRunner {
 }
 
 impl TurnRunner for DiskCoreRunner {
+    fn refusal_settled(&self, session: &str) {
+        self.refusals.lock().unwrap().push(session.to_owned());
+    }
+
     fn run(&self, req: &TurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         if self.model.refuse_on_post_tool.load(Ordering::SeqCst) {
             req.cancel.read_note("note:helper:live");
@@ -1884,7 +1894,10 @@ fn a_refusal_survives_retirement_before_the_host_records_resume() {
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
     assert!(first.host.wait_idle(T));
     let id = first.store.list_approvals(None).unwrap()[0].id.clone();
-    client.send_inbound(&dm("m2", "1")).unwrap();
+    // Restart replays the answer's thread, not the original turn's mailbox.
+    let mut answer = dm("m2", "1");
+    answer.thread_id = Some("answer".into());
+    client.send_inbound(&answer).unwrap();
     assert!(first.host.wait_idle(T));
     assert!(before.crashed.load(Ordering::SeqCst));
     assert!(!before.model.refuse_on_post_tool.load(Ordering::SeqCst));
@@ -1926,6 +1939,7 @@ fn a_refusal_survives_retirement_before_the_host_records_resume() {
     });
     assert!(second.host.wait_idle(T));
     assert_eq!(after.resumes(), 0);
+    assert_eq!(*after.refusals.lock().unwrap(), ["chat-dm:c1"]);
     assert!(
         after.model.inner.asked.lock().unwrap().is_empty(),
         "retired refusal reached the model again"

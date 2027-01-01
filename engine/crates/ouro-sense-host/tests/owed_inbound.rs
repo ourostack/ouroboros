@@ -1712,7 +1712,7 @@ fn a_pause_holds_the_owed_turn_until_resume() {
     stop(d, client);
 }
 
-/// A chat that owes an answer, held by a pause, on a host whose sends are retried at once.
+/// A chat that owes an answer, held by a pause, on a host that retries sends at once and turns never.
 fn held_by_a_pause() -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
     held_by_a_pause_on(fixed_build())
 }
@@ -1734,6 +1734,7 @@ fn held_by_a_pause_shown(
 
     let d = start_with(Some(dir), "v2", next_build, T15 + HOUR, |cfg| {
         cfg.outbound_retry_ms = vec![0, 0];
+        cfg.max_turn_attempts = 1;
     });
     let (client, rec) = connect(&d.rig.host, "chat", "tok-chat", caps);
     assert!(client.wait_connected(T));
@@ -1942,25 +1943,32 @@ fn a_reply_held_by_a_second_pause_outlives_a_restart_during_it() {
 
 #[test]
 fn a_recovery_turns_reply_held_by_a_second_pause_goes_out_once_at_the_next_resume() {
-    let (d, client, rec, _) = held_by_a_pause_on(model(|req| {
-        if !req.clean_context {
-            return TurnReply::Failed {
-                retryable: false,
-                outage: false,
-                detail: POISONED.into(),
-            };
-        }
-        TurnReply::Text("Sorry, something broke on my side.".into())
-    }));
-    paused_during_the_next_send(&d, &rec, "paused", RpcError::paused("sense is paused"));
-    resume(&d, &rec, "paused");
-    assert_eq!(sent_to(&rec, GROUP).len(), 1, "tried once");
-    rec.outbound.lock().unwrap().clear();
-    resume(&d, &rec, "paused");
-    resume(&d, &rec, "paused");
-    assert_eq!(sent_to(&rec, GROUP), ["Sorry, something broke on my side."]);
-    assert!(owed(&d).is_empty());
-    stop(d, client);
+    // A failure no retry fixes, and one that used up the turn's attempts.
+    for retryable in [false, true] {
+        let (d, client, rec, _) = held_by_a_pause_on(model(move |req| {
+            if !req.clean_context {
+                return TurnReply::Failed {
+                    retryable,
+                    outage: false,
+                    detail: POISONED.into(),
+                };
+            }
+            TurnReply::Text("Sorry, something broke on my side.".into())
+        }));
+        paused_during_the_next_send(&d, &rec, "paused", RpcError::paused("sense is paused"));
+        resume(&d, &rec, "paused");
+        assert_eq!(sent_to(&rec, GROUP).len(), 1, "{retryable}: tried once");
+        rec.outbound.lock().unwrap().clear();
+        resume(&d, &rec, "paused");
+        resume(&d, &rec, "paused");
+        assert_eq!(
+            sent_to(&rec, GROUP),
+            ["Sorry, something broke on my side."],
+            "{retryable}"
+        );
+        assert!(owed(&d).is_empty());
+        stop(d, client);
+    }
 }
 
 #[test]

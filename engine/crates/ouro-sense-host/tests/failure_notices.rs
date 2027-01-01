@@ -863,7 +863,7 @@ fn a_refused_message_is_told_of_and_not_asked_again_after_a_crash() {
     let was = |key: &str| rig.store.find_payload(sql, &[key]).unwrap().unwrap();
     let rows = ["chat:chat-dm:b1", "chat:chat-dm:b1#refused"].map(|key| (key, was(key)));
     let (runner, seen) = refusing("", false);
-    let rig = rig_with(runner, |_| {});
+    let rig = rig_with(runner.clone(), |_| {});
     for (key, payload) in &rows {
         let event = ouro_arc::InboundEvent {
             transport: "chat-dm",
@@ -890,6 +890,8 @@ fn a_refused_message_is_told_of_and_not_asked_again_after_a_crash() {
     assert!(rig.host.wait_idle(T));
     assert_eq!(seen.lock().unwrap().len(), 1);
     assert!(rig.store.turn_refused("chat:chat-dm:b1").unwrap());
+    // What other sessions sent into this chat can go back into its history.
+    assert_eq!(*runner.settled.lock().unwrap(), ["chat-dm:dm;-;bob"]);
     client.shutdown();
 }
 

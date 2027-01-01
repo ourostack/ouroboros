@@ -421,6 +421,8 @@ pub struct FnRunner {
     pub refused: std::sync::atomic::AtomicBool,
     /// What its second look reads, given the message the look follows.
     pub look: Mutex<Option<Look>>,
+    /// The session of each refused turn the host said was written down.
+    pub settled: Mutex<Vec<String>>,
 }
 
 impl FnRunner {
@@ -447,6 +449,7 @@ impl FnRunner {
             sends_arrive: Mutex::new(vec![true]),
             refused: false.into(),
             look: Mutex::default(),
+            settled: Mutex::default(),
         })
     }
 }
@@ -455,6 +458,10 @@ impl TurnRunner for FnRunner {
     fn second_look(&self, _: &str, _: &str, _: &BoundSender, after: &str) -> Option<String> {
         self.look.lock().unwrap().and_then(|look| look(after))
     }
+    fn refusal_settled(&self, session: &str) {
+        self.settled.lock().unwrap().push(session.into());
+    }
+
     fn goes_on(&self, _: &str, _: &str) -> Result<bool, String> {
         Ok(self.goes_on.load(std::sync::atomic::Ordering::SeqCst))
     }

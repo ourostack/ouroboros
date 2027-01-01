@@ -282,9 +282,15 @@ pub(crate) fn turn_key(message: &Message) -> Option<&str> {
 /// The pending file can be gone by the next attempt. Recover only the IDs
 /// checkpointed with this turn, even if another turn ran between attempts.
 pub(crate) fn restore_read_notes(history: &[Message], key: &str, cancel: &ouro_core::CancelToken) {
-    for message in history.iter().filter(|m| turn_key(m) == Some(key)) {
-        for id in &message.read_notes {
-            cancel.read_note(id);
+    let mut own = false;
+    for message in history {
+        if let Some(opening) = turn_key(message) {
+            own = opening == key;
+        }
+        if own {
+            for id in &message.read_notes {
+                cancel.read_note(id);
+            }
         }
     }
 }
@@ -1119,6 +1125,30 @@ mod tests {
         let unknown = ContentBlock::tool_result("t2", OUTCOME_UNKNOWN, true);
         assert_eq!(history[2].content, [ended, unknown]);
         assert!(ask.contains(GO_ON));
+    }
+
+    #[test]
+    fn a_new_approval_mailbox_restores_reads_on_its_own_continuations() {
+        let mut first = Message::user_text(ouro_core::turn::CONTINUE_PROMPT);
+        first.read_notes.push("send:one:line".into());
+        let mut other = first.clone();
+        other.read_notes = vec!["send:other:line".into()];
+        let mut last = first.clone();
+        last.read_notes = vec!["send:two:line".into()];
+        let history = [
+            opening("ask", "k"),
+            first,
+            opening("unrelated", "other"),
+            other,
+            opening(GO_ON, "k"),
+            last,
+        ];
+        let cancel = ouro_core::CancelToken::new();
+        restore_read_notes(&history, "k", &cancel);
+        assert_eq!(
+            cancel.steer_notes().read,
+            ["send:one:line", "send:two:line"]
+        );
     }
 
     #[test]

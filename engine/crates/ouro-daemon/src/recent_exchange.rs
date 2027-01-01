@@ -338,6 +338,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
             Role::Assistant if !is_silent_reply(&words) => {
                 // The output token limit cut one reply into several messages.
                 if std::mem::take(&mut mid_reply)
+                    && !m.proactive_outbound
                     && let Some(cut) = out
                         .last_mut()
                         .filter(|said| said.from_agent && !said.has_send_header)
