@@ -291,9 +291,9 @@ jobs:
     name: resolve release version
     needs: ahead
     if: ${{ !cancelled() && (!inputs.windows_startup_only || inputs.binary_verification_only) && needs.ahead.outputs.done != 'true' }}
-    # This one, `release`, `ahead` and `ask` are short and hold up everything after them, and this machine comes sooner. On 1 January
-    # 2027 it took 1.5 minutes at the median, and the ones these jobs had before about 9.
-    runs-on: ubuntu-24.04
+    # This one, `ahead` and `ask` are short and hold up everything after them, and this machine comes soonest. On 1 January 2027,
+    # 11:15 to 13:10 UTC, it took 0.5 minutes at the median, ubuntu-24.04 3.9 and the newer ones 5 to 7.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     outputs:
       version: ${{ steps.resolve.outputs.version }}
@@ -959,7 +959,7 @@ jobs:
   ahead:
     name: publish what was built ahead
     if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     # It waits for a build that's still going, because that one began before any begun now: PATIENCE in release_ahead.py.
     timeout-minutes: 60
     continue-on-error: true
@@ -1001,7 +1001,7 @@ jobs:
           # The folder comes first: this machine's Python 3.12.3 refuses it after the options.
           python3 engine/tools/release_ahead.py stamp "$RUNNER_TEMP/ahead" --commit "$COMMIT" --main "$(git rev-parse refs/remotes/origin/main)" --version "$VERSION"
           # The one this machine can run, which was built by the queue's own run of this very commit.
-          BIN="$RUNNER_TEMP/ahead/x86_64-unknown-linux-gnu/ouro-v2"
+          BIN="$RUNNER_TEMP/ahead/aarch64-unknown-linux-gnu/ouro-v2"
           chmod +x "$BIN"
           env -i "$BIN" --version --json | jq -e --arg tag "$VERSION" --arg commit "$COMMIT" --arg main "$(git rev-parse refs/remotes/origin/main)" \
             '.data | if .version == $tag and .commit == $commit and .main == $main and .on_main == true
@@ -1016,8 +1016,8 @@ jobs:
         env:
           CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_BASE64 }}
           PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
-          TOOL: apple-codesign-0.29.0-x86_64-unknown-linux-musl
-          TOOL_SHA256: dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
+          TOOL: apple-codesign-0.29.0-aarch64-unknown-linux-musl
+          TOOL_SHA256: 4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/tool.tgz" "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/0.29.0/$TOOL.tar.gz"
           echo "$TOOL_SHA256  $RUNNER_TEMP/tool.tgz" | sha256sum -c -
@@ -1160,7 +1160,7 @@ jobs:
     name: ask for Macs to build ahead
     needs: resolve-version
     if: ${{ !cancelled() && github.event_name == 'merge_group' && needs.resolve-version.outputs.build == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     continue-on-error: true
     permissions:
