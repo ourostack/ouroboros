@@ -1,0 +1,1 @@
+On Windows, stopping an agent no longer reports a cleanup failure when the daemon has already removed its record. Records belonging to another daemon, startup locks, and files that cannot actually be removed still prevent cleanup.
