@@ -10,7 +10,7 @@
 //! A chat that has worked with a card also hears when another session changes its plan or closes
 //! it, so a person isn't left with a plan that was dropped.
 
-use crate::nerves::opening::prose_tokens;
+use crate::nerves::opening::{OPENING_TOKENS_LIMIT, prose_tokens};
 use crate::proprioception::lessons;
 use crate::proprioception::now_board::View;
 use crate::proprioception::peer_board::{Row, boards, is_agent};
@@ -55,6 +55,21 @@ const MORE_THERE: &str = "more on it, which your next turns here show";
 /// 600: Ari 2026-12-31: about 20k tokens before a person's first word; this is the cards' share;
 /// guess
 const CARD_TOKENS: f64 = 600.0;
+
+/// What the cards leave free of a turn's [`OPENING_TOKENS_LIMIT`], for what an estimate misses.
+/// 300: Slugger 2027-01-01, "less 300 to spare"; guess
+const SPARE_TOKENS: f64 = 300.0;
+
+/// The estimated tokens the cards may take in a turn whose opening has `others` estimated beside
+/// them: what is left of the limit, up to [`CARD_TOKENS`] by the estimate and by the model's count,
+/// which is `scale` for each estimated one. With no count yet, all of those.
+pub(crate) fn cards_room(others: f64, scale: Option<f64>) -> f64 {
+    let Some(scale) = scale else {
+        return CARD_TOKENS;
+    };
+    let left = OPENING_TOKENS_LIMIT as f64 - SPARE_TOKENS - others * scale;
+    (left.clamp(0.0, CARD_TOKENS) / scale).min(CARD_TOKENS)
+}
 
 /// How [`Desk::related`] names the card a turn is about.
 const OPEN_CARD: &str = " open card ";
@@ -304,6 +319,8 @@ struct Excerpt {
 
 struct Line {
     rank: Rank,
+    /// It has words of what the turn is about.
+    fits: bool,
     start: String,
     /// What comes under `start`.
     under: Option<String>,
@@ -1090,7 +1107,7 @@ impl Desk {
         shared / (10.0 + passage.words.len() as f64).sqrt()
     }
 
-    /// What the cards say that a turn should have in front of it, within [`CARD_TOKENS`]: first the
+    /// What the cards say that a turn should have in front of it, within `room`: first the
     /// newest a person said on the open card and what they said there that fits `topic`, then its
     /// next step, then the cards named in this chat whose plan changed, the one talked about last
     /// first, then the open card's other lines. What there is no room for is named with where to
@@ -1100,6 +1117,7 @@ impl Desk {
         topic: &Topic,
         history: &[Message],
         asked: Option<&Message>,
+        room: f64,
         redactor: &SecretRedactor,
     ) -> Cards {
         let mut excerpt = self.related(topic, history, redactor);
@@ -1124,10 +1142,17 @@ impl Desk {
         // The cards are numbered after the lines.
         let mut order = turn(&excerpt, Rank::Newest);
         let said = turn(&excerpt, Rank::Said);
-        // A person's newest words, and the first that fit, are shown however long they are.
-        // told: the excerpt says how many lines had no room, and where they are
-        let always: Vec<usize> = order.iter().take(2).chain(said.first()).copied().collect();
         let newest = order.clone();
+        // A person's newest words, and the first that fit, are shown however long they are.
+        // told: the excerpt's last line says how many aren't shown
+        let always: Vec<usize> = order.iter().take(2).chain(said.first()).copied().collect();
+        // Their words that fit, and the newer ones that may have changed those, don't wait for the
+        // rest of a turn to leave room.
+        let fits = |at: &usize| excerpt.as_ref().is_some_and(|e| e.lines[*at].fits);
+        let words = match said.is_empty() {
+            true => newest.iter().rposition(fits).map_or(0, |at| at + 1),
+            false => newest.len() + said.len(),
+        };
         order.extend(said);
         order.extend(turn(&excerpt, Rank::Next));
         order.extend((0..changed.len()).map(|at| lines + at));
@@ -1151,17 +1176,18 @@ impl Desk {
         };
         // The ids can leave no room for any card's news, and then one a turn still shows.
         let crowded = own.is_some_and(|own| {
-            let over = show(lines + own, true) > CARD_TOKENS;
+            let over = show(lines + own, true) > room;
             show(lines + own, false);
             over
         });
         // Older words don't show without the newer ones that may have changed them.
         let mut left_out = false;
-        for at in order {
+        for (n, at) in order.into_iter().enumerate() {
             if left_out && quotes[at] {
                 continue;
             }
-            if show(at, true) > CARD_TOKENS && !always.contains(&at) {
+            let room = if n < words { CARD_TOKENS } else { room };
+            if show(at, true) > room && !always.contains(&at) {
                 show(at, false);
                 left_out |= newest.contains(&at);
             }
@@ -1282,11 +1308,13 @@ impl Desk {
         shown.extend(best);
         let lines = shown.into_iter().filter(|p| !seen(p)).map(|p| {
             let (start, under) = show(p);
+            let fits = self.fits(p, topic) > 0.0;
             Line {
+                fits,
                 date: p.date.as_deref().filter(|_| under.is_some()).map(&clean),
                 rank: match p {
                     p if p.newest => Rank::Newest,
-                    p if p.said.is_some() && self.fits(p, topic) > 0.0 => Rank::Said,
+                    p if p.said.is_some() && fits => Rank::Said,
                     p if p.next => Rank::Next,
                     _ => Rank::Rest,
                 },
@@ -1441,7 +1469,7 @@ impl Desk {
 
     /// [`Self::cards`] and [`lessons::again`] for a turn already running, as its news.
     pub(crate) fn news(&self, history: &[Message], redactor: &SecretRedactor) -> Vec<String> {
-        let cards = self.cards(&Topic::step(history), history, None, redactor);
+        let cards = self.cards(&Topic::step(history), history, None, CARD_TOKENS, redactor);
         let again = lessons::again(self, history, redactor);
         let news = cards.changed.into_iter().chain(cards.related).chain(again);
         news.map(|text| format!("{NEWS_PREFIX} {text}")).collect()
@@ -1450,7 +1478,10 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::{Card, Desk, OpenCards, Page, Shelf, Topic, brief, first_sentence, prose};
+    use super::{
+        CARD_TOKENS, Card, Desk, OpenCards, Page, Shelf, Topic, brief, cards_room, first_sentence,
+        prose,
+    };
     use crate::proprioception::now_board::View;
     use crate::proprioception::steering::Steering;
     use ouro_arc::ArcStore;
@@ -1461,6 +1492,22 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn the_cards_get_what_the_rest_of_an_opening_leaves_as_the_model_counts_it() {
+        for (others, scale, counted) in [
+            (30_000.0, None, 600.0),
+            (10_000.0, Some(1.25), 600.0),
+            (15_600.0, Some(1.25), 200.0),
+            (19_400.0, Some(1.0), 300.0),
+            (25_000.0, Some(1.0), 0.0),
+            // A provider that counts too little makes them no longer.
+            (10_000.0, Some(0.5), 300.0),
+        ] {
+            let room = cards_room(others, scale) * scale.unwrap_or(1.0);
+            assert!((room - counted).abs() < 0.01, "{others}, {scale:?}: {room}");
+        }
+    }
 
     /// A bundle whose desk has `cards` open cards with long logs.
     fn desk_of(cards: usize) -> tempfile::TempDir {
@@ -1505,7 +1552,7 @@ mod tests {
     fn shown(desk: &Desk, about: &str) -> Option<String> {
         let message = Message::user_text(about);
         let topic = Topic::opening(&message, &[]);
-        desk.cards(&topic, &[], None, &SecretRedactor::default())
+        desk.cards(&topic, &[], None, CARD_TOKENS, &SecretRedactor::default())
             .related
     }
 
@@ -1650,8 +1697,14 @@ mod tests {
         let ask = Message::user_text("Should I book the harbour ferry crew?");
         let related = |history: &[Message]| {
             let topic = Topic::opening(&ask, &[]);
-            desk.cards(&topic, history, None, &SecretRedactor::default())
-                .related
+            desk.cards(
+                &topic,
+                history,
+                None,
+                CARD_TOKENS,
+                &SecretRedactor::default(),
+            )
+            .related
         };
         let text = related(&[]).unwrap();
         let tide = "The tide table was copied out again.";
@@ -1688,7 +1741,7 @@ mod tests {
         let ask = Message::user_text(ids.join(", "));
         let redactor = SecretRedactor::default();
         let desk = seen(root, &shelf);
-        let opening = desk.cards(&Topic::default(), &[], Some(&ask), &redactor);
+        let opening = desk.cards(&Topic::default(), &[], Some(&ask), CARD_TOKENS, &redactor);
         let opening = opening.changed.unwrap();
         assert!(opening.contains("site/crate-3, next: Pack"), "{opening}");
         assert!(opening.contains("site/crate-1, site/crate-0"), "{opening}");

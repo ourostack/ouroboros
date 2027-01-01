@@ -764,10 +764,7 @@ fn what_an_older_version_kept_open_is_on_the_first_turn_as_a_card() {
 
     let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
     // The four still open; the kept one waits until the engine is open.
-    assert!(
-        seen.contains("nothing I can see running on them or set to wake me: 4 ("),
-        "{seen}"
-    );
+    assert!(seen.contains("4 idle cards ("), "{seen}");
     assert!(!seen.contains("photos"), "{seen}");
     let seen = turn_context(&asked(&d, "chat-sam", Trust::Friend, "hi")[0]);
     assert!(!seen.contains("boat"), "{seen}");
@@ -829,7 +826,7 @@ fn old_asks_that_are_over_go_on_cards_once_while_the_engine_is_at_work() {
 }
 
 #[test]
-fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
+fn only_a_card_that_a_standing_watch_names_isnt_idle() {
     for (prompt, names_one) in [
         ("Call Sam about trips/open", true),
         ("Call Sam about trips/paused", true),
@@ -870,14 +867,9 @@ fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
         arc.put_record(ouro_arc::KIND_JOB_MONITORS, "crew", &monitor)
             .unwrap();
         let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
-        assert_eq!(
-            seen.contains("1 watch names no card and may cover some"),
-            !names_one,
-            "{prompt}: {seen}"
-        );
         // The ferry's card has nothing live, and the open one has only when the watch names it.
         let idle = 2 - usize::from(names_one && prompt.contains("open"));
-        let idle = format!("nothing I can see running on them or set to wake me: {idle} (");
+        let idle = format!("{idle} idle cards (");
         assert!(seen.contains(&idle), "{prompt}: {seen}");
     }
 }
@@ -927,10 +919,7 @@ fn the_full_board_finds_idle_cards_and_skips_paused_and_live_work() {
         release.send(()).unwrap();
         turn.join().unwrap().unwrap();
         // Only the boat's.
-        assert!(
-            seen.contains("nothing I can see running on them or set to wake me: 1 ("),
-            "{seen}"
-        );
+        assert!(seen.contains("1 idle cards ("), "{seen}");
     });
     assert_eq!(arc.list_scheduled_tasks().unwrap().len(), 3);
 }
@@ -952,12 +941,9 @@ fn a_partial_desk_keeps_readable_cards_and_an_unreadable_card_alone_is_unknown()
     );
     let seen = board("cli:partial", Trust::Family);
     assert!(seen.contains("some cards are unknown"), "{seen}");
-    assert!(
-        seen.contains("nothing I can see running on them or set to wake me: 1 ("),
-        "{seen}"
-    );
+    assert!(seen.contains("1 idle cards ("), "{seen}");
     let restricted = board("cli:friend", Trust::Friend);
-    assert!(!restricted.contains("nothing I can see") && !restricted.contains("cards are unknown"));
+    assert!(!restricted.contains("idle cards") && !restricted.contains("cards are unknown"));
 
     let mut notice = TurnRequest::new("scheduled:refusal-test", "A private notice");
     notice.transport = Some("scheduler".into());
@@ -965,7 +951,7 @@ fn a_partial_desk_keeps_readable_cards_and_an_unreadable_card_alone_is_unknown()
     let model = Recording(Mutex::default());
     d.run_turn(&notice, &model).unwrap();
     let seen = turn_context(&model.0.lock().unwrap()[0]);
-    assert!(!seen.contains("nothing I can see") && !seen.contains("cards are unknown"));
+    assert!(!seen.contains("idle cards") && !seen.contains("cards are unknown"));
 }
 
 /// Every way work shows on a card, and each way it stops: a session's lookups or brief, the task or
@@ -1006,9 +992,10 @@ fn a_card_is_idle_only_while_nothing_live_is_on_it() {
     let idle = || {
         clock.advance(MIN);
         let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
-        let (_, rest) = seen.split_once("set to wake me: ").unwrap_or_default();
-        rest.chars()
-            .next()
+        let (before, _) = seen.split_once(" idle cards (").unwrap_or_default();
+        before
+            .chars()
+            .last()
             .and_then(|n| n.to_digit(10))
             .unwrap_or(0)
     };
@@ -1066,7 +1053,7 @@ fn a_card_is_idle_only_while_nothing_live_is_on_it() {
     clock.advance(MIN);
     let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
     assert!(
-        seen.contains("work on open cards is unknown") && !seen.contains("set to wake me"),
+        seen.contains("work on open cards is unknown") && !seen.contains("idle cards"),
         "{seen}"
     );
 }
@@ -2149,12 +2136,12 @@ fn the_board_shows_notes_a_persons_chat_has_not_read() {
     let seen = board("mcp:worker", Trust::Family);
     let lines: Vec<&str> = seen
         .lines()
-        .filter(|l| l.contains("notes waiting for a chat's next turn"))
+        .filter(|l| l.contains("unread notes in other chats"))
         .collect();
-    let call = json!({"since": first, "session": chat});
+    let call = json!({"since": first});
     assert_eq!(lines.len(), 1, "{seen}");
     assert!(
-        lines[0].contains(": 2 in 1 other chat, the oldest 4h"),
+        lines[0].contains("2 unread notes in other chats ("),
         "{seen}"
     );
     assert!(
@@ -2162,10 +2149,10 @@ fn the_board_shows_notes_a_persons_chat_has_not_read() {
         "{seen}"
     );
     // Its words can be private, so whoever is below Family doesn't see that it waits.
-    assert!(!board("mcp:guest", Trust::Friend).contains("notes waiting for a chat's next turn"));
+    assert!(!board("mcp:guest", Trust::Friend).contains("unread notes in other chats"));
     // Its own turn reads them, and then none waits.
-    assert!(!board(&chat, Trust::Family).contains("notes waiting for a chat's next turn"));
-    assert!(!board("mcp:worker", Trust::Family).contains("notes waiting for a chat's next turn"));
+    assert!(!board(&chat, Trust::Family).contains("unread notes in other chats"));
+    assert!(!board("mcp:worker", Trust::Family).contains("unread notes in other chats"));
 }
 
 #[test]
@@ -2203,8 +2190,7 @@ fn a_refused_chat_leaves_no_retired_note_waiting_on_the_board() {
     d.run_turn(&req, &board).unwrap();
     let context = turn_context(&board.0.lock().unwrap()[0]);
     assert!(
-        !context.contains("notes waiting for a chat's next turn")
-            && !context.contains("PRIVATE_NOTE"),
+        !context.contains("unread notes in other chats") && !context.contains("PRIVATE_NOTE"),
         "{context}"
     );
 }
@@ -3468,7 +3454,7 @@ fn a_chat_a_friend_reads_does_not_get_an_unlinked_send() {
     ]
     .each_ref()
     .map(turn_context);
-    for line in ["nothing I can see running on them or set to wake me: 1 ("] {
+    for line in ["idle cards ("] {
         assert!(family.contains(line), "missing {line}: {family}");
         for board in &restricted {
             assert!(!board.contains(line.split(':').next().unwrap()), "{board}");
@@ -4197,8 +4183,8 @@ fn a_busy_chats_context_stays_small() {
         "in flight for longer: 2 more",
         "- sent ",
         "rested since you last looked: 9",
-        "1 nobody has accepted",
-        "set to wake me: ",
+        "1 problem reports (",
+        " idle cards (",
         "your open card home/observatory",
         "keep lens cap 5 on until dark",
         "Calibrate the lighthouse telescope lens.",
@@ -4294,6 +4280,165 @@ fn a_long_open_card_and_thirty_changed_ones_share_a_budget_and_none_goes_unnamed
         assert_eq!(shown.matches(&next(n)).count(), 1, "{n}: {shown}");
     }
     assert_eq!(of_cards(&context("ok")), "");
+}
+
+const COUNTED: f64 = 1.25;
+const STOP: &str = "Pat: \"stop, leave it until Monday\".";
+
+/// The cards of a busy turn, and the whole opening as doctor then counts it, for an agent with
+/// `own` tokens in its own file. Its model counts [`COUNTED`] for each estimated token, or has
+/// counted nothing yet.
+fn busy_opening(own: f64, counted: bool) -> (String, f64) {
+    use ouro_daemon::nerves::opening::{Opening, prose_tokens};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    let soul = "k ".repeat((own / COUNTED / prose_tokens(2)) as usize);
+    write(&root, "psyche/SOUL.md", &soul);
+    for n in 0..14 {
+        let step = format!("Carry crate {n} down to the harbour shed before the ferry crew lands.");
+        let task = format!("---\nstatus: processing\n---\n\n**Next step:** {step}\n");
+        write(&root, &format!("desk/errands/job-{n}/task.md"), &task);
+    }
+    let long = "The tide table was copied out again and pinned up beside the door. ".repeat(2);
+    let task = format!(
+        "---\ntitle: home/observatory\nstatus: processing\n---\n\n**Next step:** Calibrate the telescope lens by hand. {long}\n"
+    );
+    write(&root, "desk/home/observatory/task.md", &task);
+    let id = "3f2b8c1e-9a4d-4c7b-8e21-5d6f7a8b9c0d";
+    let days: String = (0..4)
+        .map(|n| format!("## Day {n}\n\n<!-- desk-log-id: {id} -->\n\nPat: \"calibrate the telescope on star {n}\".\n\n"))
+        .collect();
+    write(
+        &root,
+        "desk/home/observatory/log.md",
+        &format!("{days}## Today\n\n{STOP}\n"),
+    );
+    let d = Daemon::open(&root).unwrap();
+    let other = format!("imessage:{OWNER_CHAT}");
+    inbound(&d, "A1", OWNER_CHAT, OWNER, None, "yo");
+    call(
+        &d,
+        "scheduled:film",
+        "steer_session",
+        json!({"session": other, "guidance": "the draft is out"}),
+    );
+    let problem = json!({"component": "tool:review", "severity": "high", "symptom": "It stopped",
+        "board_title": "Reviews stopped after the restart", "evidence": "none"});
+    call(&d, "cli:reporter", "report_friction", problem);
+    let say = |text: &str| {
+        let mut req = TurnRequest::new("mcp:worker", text);
+        req.trust = Trust::Family;
+        let model = Recording(Mutex::default());
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.into_inner().unwrap()[0])
+    };
+    // A long chat keeps the scale a short one had.
+    say(&"x".repeat(200_000));
+    let saved = root.join("state/opening.json");
+    let mut opening: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    opening["scale"] = json!(counted.then_some(COUNTED));
+    std::fs::write(&saved, opening.to_string()).unwrap();
+    let ids: Vec<String> = (0..14).map(|n| format!("errands/job-{n}")).collect();
+    let seen = say(&format!(
+        "{}. Calibrate the telescope lens now?",
+        ids.join(", ")
+    ));
+    let cards = of_cards(&seen).to_string();
+    for id in &ids {
+        assert!(cards.contains(id.as_str()), "{id}: {cards}");
+    }
+    assert!(cards.contains(STOP), "{cards}");
+    let opening = Opening::read(&root).unwrap();
+    assert_eq!(opening.scale, counted.then_some(COUNTED));
+    (cards, opening.total() as f64)
+}
+
+/// On 2027-01-01 a busy chat opened at 20,472 tokens, 737 of them from cards.
+#[test]
+fn the_cards_take_only_the_room_that_the_rest_of_a_turn_leaves() {
+    let tokens = |cards: &str| ouro_daemon::nerves::opening::prose_tokens(cards.len()) * COUNTED;
+    let (cards, total) = busy_opening(1_000.0, true);
+    let others = total - tokens(&cards) - 1_000.0;
+    println!(
+        "With room: {:.0} tokens of cards, {total:.0} in all",
+        tokens(&cards)
+    );
+    assert!((400.0..=600.0).contains(&tokens(&cards)), "{cards}");
+
+    // What the same turn has with no count yet, as every turn had before.
+    let whole = tokens(&busy_opening(1_000.0, false).0);
+    assert!(whole > 600.0 && whole <= 600.0 * COUNTED, "{whole}");
+
+    let (cards, total) = busy_opening(19_700.0 - 450.0 - others, true);
+    println!(
+        "450 left: {:.0} tokens of cards, {total:.0} in all",
+        tokens(&cards)
+    );
+    assert!(total <= 19_705.0, "{total}: {cards}");
+
+    // What Pat said on the card takes some of what is kept to spare.
+    let (cards, total) = busy_opening(19_700.0 - 300.0 - others, true);
+    println!(
+        "300 left: {:.0} tokens of cards, {total:.0} in all",
+        tokens(&cards)
+    );
+    assert!(total <= 20_000.0, "{total}: {cards}");
+
+    let (least, total) = busy_opening(25_000.0, true);
+    println!(
+        "None left: {:.0} tokens of cards, {total:.0} in all",
+        tokens(&least)
+    );
+    assert!(total > 20_000.0);
+    // What Pat said on the card stays, and so do the ids.
+    assert!(tokens(&least) < 500.0, "{least}");
+}
+
+/// The older words that fit are the ones the message is about, and the newer may have changed them.
+#[test]
+fn a_persons_words_that_fit_show_with_every_newer_one_when_no_room_is_left() {
+    // With up to three newer ones they are among the newest themselves.
+    for newer in 1..=4 {
+        let newer = (1..=newer).map(|n| format!("paint bench {n} green"));
+        let said: Vec<String> = std::iter::once(NO_HOIST.to_owned()).chain(newer).collect();
+        let days = said.iter().enumerate();
+        let log: String = days
+            .map(|(n, said)| format!("## Day {n}\n\nPat: \"{said}\".\n\n"))
+            .collect();
+        shown_with_no_room("", &log, &said);
+    }
+    // The card's own page dates nothing, so a later line there may take back the first.
+    let first = "hoist the granite anchor at dawn";
+    let page = format!("Pat: \"{first}\".\n\nPat: \"{NO_HOIST}\".\n\n");
+    shown_with_no_room(&page, "", &[first.to_owned(), NO_HOIST.to_owned()]);
+}
+
+const NO_HOIST: &str = "never hoist the granite anchor with the harbour crane";
+
+fn shown_with_no_room(page: &str, log: &str, said: &[String]) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    write(&root, "psyche/SOUL.md", &"k ".repeat(50_000));
+    let task = format!(
+        "---\ntitle: The quay\nstatus: processing\n---\n\n{page}**Next step:** Hoist the granite anchor.\n"
+    );
+    write(&root, "desk/home/quay/task.md", &task);
+    write(&root, "desk/home/quay/log.md", log);
+    let d = Daemon::open(&root).unwrap();
+    asked(&d, OWNER_CHAT, Trust::Family, "hello");
+    let saved = root.join("state/opening.json");
+    let mut opening: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    opening["scale"] = json!(COUNTED);
+    std::fs::write(&saved, opening.to_string()).unwrap();
+    let ask = "Should the harbour crane hoist the granite anchor?";
+    let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
+    for said in said {
+        assert!(seen.contains(said), "{said}: {seen}");
+    }
 }
 
 #[test]
@@ -4665,9 +4810,9 @@ fn a_peers_long_cards_show_one_a_turn() {
     assert!(has(1, 1) && !has(1, 0), "{}", seen[1]);
 }
 
-/// A person wrote, and none of what waits is about that.
+/// None of what waits is about what was just said.
 #[test]
-fn a_chat_with_a_person_has_what_waits_in_one_short_line() {
+fn every_chat_has_what_waits_in_one_short_line() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     for n in 0..3 {
@@ -4681,12 +4826,12 @@ fn a_chat_with_a_person_has_what_waits_in_one_short_line() {
         let line = seen.lines().find(|l| l.starts_with("- backlog"));
         line.unwrap_or_else(|| panic!("{seen}")).to_string()
     };
-    assert!(line("cli:board").contains("nothing I can see running on them"));
-    let person = line(&format!("imessage:{OWNER_CHAT}"));
-    assert_eq!(
-        person,
-        "- backlog, not about this chat: 3 idle cards (`desk_ready {\"limit\":100}`)."
-    );
+    for session in ["cli:board", &format!("imessage:{OWNER_CHAT}")] {
+        assert_eq!(
+            line(session),
+            "- backlog, not about this chat: 3 idle cards (`desk_ready {\"limit\":100}`)."
+        );
+    }
 }
 
 /// Drafts [`BRIEF`] with a tool on its first step, whatever it was asked.
