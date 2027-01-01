@@ -329,6 +329,57 @@ fn direct(transport: &str, meta: &serde_json::Value) -> bool {
     if !meta["participants"].is_null() || !meta["chat_name"].is_null() {
         return false;
     }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+
+        #[test]
+        fn native_group_metadata_rules_out_a_conflicting_direct_flag() {
+            for (transport, meta) in [
+                ("teams", json!({"is_group":false,"conversation_type":"groupChat"})),
+                ("telegram", json!({"is_group":false,"chat_type":"supergroup"})),
+            ] {
+                assert!(!direct(transport, &meta));
+            }
+        }
+
+        #[test]
+        fn a_direct_imessage_can_have_an_empty_participant_list() {
+            assert!(direct("imessage", &json!({"is_group":false,"participants":[]})));
+        }
+
+        #[test]
+        fn a_cleared_send_without_proof_it_never_left_is_still_uncertain() {
+            let dir = tempfile::tempdir().unwrap();
+            let arc = ArcStore::open_bundle(dir.path()).unwrap();
+            let report = Report {
+                key: key("one"),
+                transport: "teams".into(),
+                sense: "teams".into(),
+                chat: "blue".into(),
+                text: "The tram costs two euros.".into(),
+                asked_at: 100,
+            };
+            let attempt = ouro_arc::SideEffectAttempt {
+                idempotency_key: "earlier",
+                action: "sense.outbound",
+                digest: "earlier",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            let payload = json!({
+                "transport":"teams", "conversation_id":"blue", "text":report.text,
+                "idempotency_key":"earlier", "kind":"message"
+            });
+            arc.begin_side_effect_with_payload(&attempt, &payload, None, 101).unwrap();
+            arc.clear_side_effect("earlier", 102).unwrap();
+            assert!(!arc.send_never_left("earlier").unwrap());
+            assert!(report.possibly_sent(&arc).unwrap());
+        }
+    }
     meta["is_group"] == false
         || (transport == "teams" && meta["conversation_type"] == "personal")
         || (transport == "telegram" && meta["chat_type"] == "private")
