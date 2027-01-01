@@ -23,6 +23,8 @@ use std::time::Duration;
 const RECEIPT: &str = "old-asks-on-cards";
 const TRACK: &str = "earlier-asks";
 const CAME_OF_IT: &str = "What came of it";
+/// The step that is only to tell them. Desk's starter knows it by this name and opens no worker.
+const TELL: &str = "tell-the-person";
 const HEADER: &str = "| Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n";
 /// Desk's row names go up to this.
 const NAME_CHARS: usize = 40;
@@ -90,8 +92,8 @@ fn run(
     }
     let mut written: Written = serde_json::from_value(receipt["files"].clone()).unwrap_or_default();
     // Once every card is written they are in use, so a later try only commits.
-    let asks = match receipt["placed"].as_u64() {
-        Some(asks) => asks as usize,
+    let (asks, told_unknown) = match receipt["placed"].as_u64() {
+        Some(asks) => (asks as usize, receipt["told_unknown"].clone()),
         None => place(arc, bundle, redactor, now_ms, &mut written)?,
     };
     let mut by_desk: BTreeMap<&Path, BTreeSet<&Path>> = BTreeMap::new();
@@ -107,7 +109,8 @@ fn run(
         .collect();
     commits.into_iter().collect::<Result<(), _>>()?;
     let at = format_iso8601_utc(now_ms);
-    keep(arc, json!({"done": true, "at": at, "asks": asks}))?;
+    let done = json!({"done": true, "at": at, "asks": asks, "told_unknown": told_unknown});
+    keep(arc, done)?;
     Ok(Some(asks))
 }
 
@@ -116,14 +119,15 @@ fn keep(arc: &ArcStore, receipt: Value) -> Result<(), String> {
     kept.map_err(|e| e.to_string())
 }
 
-/// Writes the cards, adds each to `written` before that, and says how many asks they took.
+/// Writes the cards, adds each to `written` before that, and says how many asks they took and how many
+/// kept ones don't say whether anyone was told.
 fn place(
     arc: &ArcStore,
     bundle: &Path,
     redactor: &SecretRedactor,
     now_ms: u64,
     written: &mut Written,
-) -> Result<usize, String> {
+) -> Result<(usize, Value), String> {
     let own = bundle.join("desk");
     let desks = DeskRoots::read(bundle);
     if desks.partial {
@@ -134,6 +138,10 @@ fn place(
         let list = arc.list(kind).map_err(|e| e.to_string())?;
         records.extend(list.into_iter().map(|record| (kind, record)));
     }
+    let unknown = records
+        .iter()
+        .filter(|(_, record)| record.body["status"] == "kept" && record.body.get("told").is_none());
+    let unknown = json!(unknown.count());
     let mut cards = Vec::new();
     for (_, desk) in &desks.roots {
         for file in card_files(desk) {
@@ -154,6 +162,8 @@ fn place(
     // Each file's text before and after.
     let mut pages: BTreeMap<PathBuf, (String, String)> = BTreeMap::new();
     let mut desk_of = BTreeMap::new();
+    // Where an archived card with something left to do goes back to.
+    let mut back = BTreeMap::new();
     let mut asks = 0;
     for (kind, record) in &records {
         let mut ask = Ask::read(kind, record, &friends, redactor, now_ms);
@@ -170,8 +180,8 @@ fn place(
         });
         let takes = |card: &&Card| match card_field(&card.text, "status").as_str() {
             "cancelled" => false,
-            "done" => !ask.open,
-            _ => !(ask.open && card.archived),
+            "done" if ask.open => false,
+            _ => !ask.to_do() || !card.archived || (ask.untold && live_file(card).is_some()),
         };
         if let Some(card) = kept.iter().chain(named).find(takes) {
             if has_id(&card.text, &record.id) {
@@ -181,11 +191,17 @@ fn place(
                 .entry(card.file.clone())
                 .or_insert_with(|| (card.text.clone(), card.text.clone()));
             page.1 = ask.onto(&page.1);
+            if ask.untold {
+                page.1 = reopened(&page.1);
+                if let Some(live) = live_file(card).filter(|_| card.archived) {
+                    back.insert(card.file.clone(), live);
+                }
+            }
             desk_of.insert(card.file.clone(), card.desk.clone());
             continue;
         }
         let track = own.join(TRACK);
-        let folder = if ask.open {
+        let folder = if ask.to_do() {
             track.clone()
         } else {
             track.join("_archive")
@@ -221,19 +237,97 @@ fn place(
                     Err(_) => false,
                 })
         {
-            let path = path.to_path_buf();
-            written.insert((desk, path, hash(after)));
+            let Some(live) = back.get(file) else {
+                written.insert((desk.clone(), path.to_path_buf(), hash(after)));
+                continue;
+            };
+            if let Ok(Some(edits)) = &edits[&desk] {
+                written.extend(moved(&desk, path, live, after, edits)?);
+            }
         }
     }
     keep(arc, json!({"done": false, "files": written}))?;
     for (file, (before, after)) in &pages {
-        write(file, before, after)?;
+        let live = back.get(file);
+        if let Some((from, to)) = live.and_then(|live| file.parent().zip(live.parent())) {
+            std::fs::rename(from, to).map_err(|e| format!("{}: {e}", from.display()))?;
+        }
+        write(live.unwrap_or(file), before, after)?;
     }
-    keep(
-        arc,
-        json!({"done": false, "files": written, "placed": asks}),
-    )?;
-    Ok(asks)
+    let placed = json!({
+        "done": false, "files": written, "placed": asks, "told_unknown": unknown,
+    });
+    keep(arc, placed)?;
+    Ok((asks, unknown))
+}
+
+/// Where `card` is when it isn't in its track's archive. None when something is there already, or
+/// the whole track is archived.
+fn live_file(card: &Card) -> Option<PathBuf> {
+    let folder = card.file.parent()?;
+    let archive = folder.parent().filter(|dir| dir.ends_with("_archive"))?;
+    let track = archive.parent().filter(|track| *track != card.desk)?;
+    let live = track.join(folder.file_name()?);
+    let whole = track.strip_prefix(&card.desk).ok()?.starts_with("_archive");
+    (!whole && !live.exists()).then(|| live.join("task.md"))
+}
+
+/// What to commit once the folder of the card at `path` is where `live` says, with `after` in the
+/// card: each file Git has there, gone from one place and in the other. One with edits is left to
+/// its author.
+fn moved(
+    desk: &Path,
+    path: &Path,
+    live: &Path,
+    after: &str,
+    edits: &HashSet<String>,
+) -> Result<Written, String> {
+    let (Some(from), Some(to)) = (path.parent(), live.parent()) else {
+        return Ok(Written::new());
+    };
+    let to = to.strip_prefix(desk).map_err(|e| e.to_string())?;
+    let files = git(desk, &["ls-files", "-z", "--", &slashed(from)], None)?;
+    let mut written = Written::new();
+    for file in files.split('\0').filter(|f| !f.is_empty()) {
+        let old = Path::new(file);
+        if edits.contains(file) {
+            continue;
+        }
+        let Ok(name) = old.strip_prefix(from) else {
+            continue;
+        };
+        let text = match old == path {
+            true => after.to_string(),
+            false => std::fs::read_to_string(desk.join(old)).unwrap_or_default(),
+        };
+        written.insert((desk.into(), to.join(name), hash(&text)));
+        written.insert((desk.into(), old.into(), hash("")));
+    }
+    Ok(written)
+}
+
+/// `card` in progress again if it was done, as Desk writes one it reopens.
+fn reopened(card: &str) -> String {
+    if card_field(card, "status") != "done" {
+        return card.into();
+    }
+    let (mut top, mut dropped) = (true, false);
+    let lines = card.split_inclusive('\n').enumerate().map(|(n, line)| {
+        top &= n == 0 || line.trim_end() != "---";
+        if !top || n == 0 {
+            return line.to_string();
+        }
+        if !line.starts_with([' ', '-']) {
+            dropped = line.starts_with("evidence:") || line.starts_with("signoff:");
+        }
+        let key = ["status:", "  reached:"];
+        match key.into_iter().find(|key| line.starts_with(key)) {
+            _ if dropped => String::new(),
+            Some(key) => format!("{key} processing{}", line_end(line)),
+            None => line.into(),
+        }
+    });
+    lines.collect()
 }
 
 fn hash(text: &str) -> String {
@@ -308,6 +402,8 @@ struct Ask {
     promised: Option<String>,
     who: Option<String>,
     open: bool,
+    /// It was kept, and the person hasn't been told.
+    untold: bool,
     created: String,
     updated: String,
     /// Whether its record says when `updated` was.
@@ -380,7 +476,7 @@ impl Ask {
             };
             let mut fresh = row.clone();
             let mut again = 2;
-            while parts.iter().any(|p| p.row == fresh) {
+            while fresh == TELL || parts.iter().any(|p| p.row == fresh) {
                 let end = format!("-{again}");
                 let head = &row[..row.len().min(NAME_CHARS - end.len())];
                 fresh = format!("{}{end}", head.trim_end_matches('-'));
@@ -404,6 +500,22 @@ impl Ask {
         let mut mark = hash(&format!("{kind}/{}", record.id));
         mark.truncate(6);
         let who = body["origin"]["friendId"].as_str();
+        let who = who.map(|id| friends.identity_for_turn(id).display_name().to_string());
+        // Closing one as kept wrote `false` here until a message that told them was named.
+        let untold = !open && body["status"] == "kept" && body["told"] == false;
+        if untold {
+            let who = who.as_deref().unwrap_or("them");
+            parts.push(Part {
+                row: TELL.into(),
+                words: format!("Tell {who} what came of \"{}\"", gist(&words)),
+                state: "pending",
+                evidence: "The work is done, so don't do it again; if you have told them since, \
+                           this is done too. Only telling is left: no worker, the chat that talks \
+                           to them does it."
+                    .into(),
+                elsewhere: None,
+            });
+        }
         Self {
             id: record.id.clone(),
             slug: format!("{}-{mark}", name(&words).unwrap_or_else(|| "ask".into())),
@@ -411,8 +523,9 @@ impl Ask {
             told: false,
             promised: promised.filter(|p| *p != words),
             words,
-            who: who.map(|id| friends.identity_for_turn(id).display_name().to_string()),
+            who,
             open,
+            untold,
             created: stamp(created),
             updated: stamp(updated),
             dated,
@@ -421,6 +534,11 @@ impl Ask {
             kept_by,
             parts,
         }
+    }
+
+    /// Whether something is left to do for it.
+    fn to_do(&self) -> bool {
+        self.open || self.untold
     }
 
     /// Whether `card` has its words, every part, what came of it and that it is over.
@@ -453,7 +571,7 @@ impl Ask {
         let (created, updated) = (quoted(&self.created), quoted(&self.updated));
         let who = self.who.as_deref();
         let who = who.map(|who| format!("requester: {}\n", quoted(who)));
-        let (status, flow) = if self.open {
+        let (status, flow) = if self.to_do() {
             let flow = "  rev: 0\n  reached: processing\n  first_validating_at: null\n  \
                         first_delivered_at: null\n  delivered_at: null\n  deliveries: 0\n";
             ("processing", flow.to_string())
@@ -482,7 +600,11 @@ impl Ask {
     /// `card` with this ask in it.
     fn onto(&self, card: &str) -> String {
         let end = line_end(card);
-        let card = with_rows(card, &self.parts);
+        // Asks on one card share the step to tell them, so one told earlier is to do again.
+        let told = format!("| {TELL} |");
+        let told = |l: &&str| self.untold && l.starts_with(&told);
+        let card: String = card.split_inclusive('\n').filter(|l| !told(l)).collect();
+        let card = with_rows(&card, &self.parts);
         let added = format!("\n\n## Asked earlier: {}\n\n{}", self.title, self.telling());
         format!("{}{}", card.trim_end(), added.replace('\n', end))
     }
@@ -1121,5 +1243,186 @@ mod tests {
         }
         let id = "1764579600123-aa11bb";
         assert_eq!(one.card(id), two.card(id));
+    }
+
+    /// The work is finished and nobody has told them.
+    fn untold_ask(steps: Value) -> Value {
+        let mut ask = finished_ask();
+        ask["told"] = false.into();
+        ask["steps"] = steps;
+        ask["origin"] = json!({"friendId": "Nora"});
+        ask
+    }
+
+    fn tell_row(card: &str) {
+        let rows = card
+            .lines()
+            .filter(|l| l.starts_with("| tell-the-person |"));
+        let rows: Vec<_> = rows.collect();
+        let [row] = rows[..] else {
+            panic!("{rows:?}\n{card}")
+        };
+        assert!(row.contains("| pending | The work is done, so don't do it again"));
+        let end = "Only telling is left: no worker, the chat that talks to them does it. |";
+        assert!(row.ends_with(end), "{row}");
+    }
+
+    #[test]
+    fn finished_work_nobody_was_told_of_is_an_open_card_that_says_to_tell_them() {
+        let agent = Agent::with_desk(true);
+        let (some, none) = ("1764579600001-aa", "1764579600002-bb");
+        let steps = json!([
+            {"step": "Ring two plumbers", "done": "Rang both | Tuesday"},
+            {"step": "Ring a third"},
+        ]);
+        agent.ask(some, untold_ask(steps));
+        agent.ask(none, untold_ask(Value::Null));
+        let told = [
+            ("1764579600003-cc", Value::Null),
+            ("1764579600004-dd", "not needed".into()),
+            ("1764579600005-ee", "msg-7".into()),
+        ];
+        for (id, told) in &told {
+            let mut ask = finished_ask();
+            ask["told"] = told.clone();
+            if told.is_null() {
+                ask.as_object_mut().unwrap().remove("told");
+            }
+            agent.ask(id, ask);
+        }
+        assert_eq!(agent.run(), Ok(Some(5)));
+
+        for id in [some, none] {
+            let (at, card) = agent.card(id);
+            assert!(!at.contains("_archive"), "{at}");
+            assert!(card.contains("status: processing\n"), "{card}");
+            assert!(card.contains("  reached: processing\n"), "{card}");
+            assert!(card.contains("- What came of it: Found one\n"), "{card}");
+            assert!(
+                card.contains("- How it ended: kept, 2026-11-02T10:00:00Z\n"),
+                "{card}"
+            );
+            assert!(card.contains("Tell Nora what came of"), "{card}");
+            tell_row(&card);
+        }
+        let card = agent.card(some).1;
+        let finished = "| ring-two-plumbers | — | — | delivered | Rang both \\| Tuesday |";
+        assert!(card.contains(finished), "{card}");
+        assert!(
+            card.contains("| ring-a-third | — | — | dropped |"),
+            "{card}"
+        );
+        for (id, _) in told {
+            let (at, card) = agent.card(id);
+            assert!(at.contains("_archive") && !card.contains(TELL));
+        }
+        let receipt = agent.arc.migration_receipt(RECEIPT).unwrap().unwrap();
+        assert_eq!(receipt["told_unknown"], 1);
+        assert_eq!(agent.git(&["status", "--porcelain"]), "");
+        assert_eq!(agent.run(), Ok(None));
+    }
+
+    #[test]
+    fn two_to_tell_on_one_card_share_the_step_even_where_it_was_done_before() {
+        let agent = Agent::with_desk(false);
+        let told = format!("\n## Steps\n\n{HEADER}| {TELL} | — | — | delivered | Told them |\n");
+        agent.put_card("trips/boat", "done", &told);
+        for (id, words) in [
+            ("1764579600001-aa", "Find a plumber"),
+            ("1764579600002-bb", "Fix the tap"),
+        ] {
+            let mut ask = untold_ask(json!([{"step": "Tell the person", "done": "Said so"}]));
+            ask["content"] = words.into();
+            ask["keptBy"] = "trips/boat".into();
+            agent.ask(id, ask);
+        }
+        assert_eq!(agent.run(), Ok(Some(2)));
+        let (_, card) = agent.card("1764579600002-bb");
+        tell_row(&card);
+        assert!(
+            card.contains("| tell-the-person-2 | — | — | delivered | Said so |"),
+            "{card}"
+        );
+        for words in ["Find a plumber", "Fix the tap"] {
+            let line = format!("- `{TELL}`: Tell Nora what came of \"{words}\"");
+            assert!(card.contains(&line), "{card}");
+        }
+        keep(&agent.arc, json!({})).unwrap();
+        assert_eq!(agent.run(), Ok(Some(0)));
+    }
+
+    const DONE: &str = "---\nschema_version: 1\ntitle: Plumber\nstatus: done\nflow:\n  since: created\n  \
+        rev: 2\n  reached: done\n  deliveries: 1\nevidence:\n  kind: steps\n  ref: all\nsignoff:\n  \
+        state: delivered_unsigned\n  at: null\n---\n\nStatus: done\n";
+
+    #[test]
+    fn telling_them_goes_on_the_card_that_kept_it_and_brings_a_finished_one_back() {
+        let agent = Agent::with_desk(true);
+        let put = |at: &str, text: &str| {
+            let file = agent.desk().join(at);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        put("trips/done/task.md", DONE);
+        put("trips/_archive/old/task.md", DONE);
+        put("trips/_archive/old/notes/list.txt", "Two plumbers");
+        put("trips/_archive/taken/task.md", DONE);
+        put("trips/taken/other.txt", "");
+        put("_archive/home/pipes/task.md", DONE);
+        agent.git(&["add", "."]);
+        agent.git(&["commit", "-qm", "cards"]);
+        put("trips/_archive/old/mine.txt", "not committed");
+        let asks = [
+            ("1764579600001-aa", "trips/boat"),
+            ("1764579600002-bb", "trips/done"),
+            ("1764579600003-cc", "trips/old"),
+            ("1764579600004-dd", "trips/taken"),
+            ("1764579600005-ee", "home/pipes"),
+        ];
+        for (id, by) in asks {
+            let mut ask = untold_ask(json!([{"step": "Ring two", "done": "Rang"}]));
+            ask["keptBy"] = by.into();
+            agent.ask(id, ask);
+        }
+        // The first try can't write the card it has just brought back.
+        let blocked = agent.desk().join("trips/_archive/old/task.md.ouro-tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(agent.run().is_err());
+        std::fs::remove_dir(agent.desk().join("trips/old/task.md.ouro-tmp")).unwrap();
+        assert!(agent.run_at(NOW + 3_600_000).is_ok());
+
+        for (id, at) in &asks[..3] {
+            let (file, card) = agent.card(id);
+            assert_eq!(file, format!("{at}/task.md"));
+            assert!(card.contains("\nstatus: processing\n"), "{card}");
+            assert!(
+                !card.contains("signoff:") && !card.contains("reached: done"),
+                "{card}"
+            );
+            assert!(
+                card.contains("| ring-two | — | — | delivered | Rang |"),
+                "{card}"
+            );
+            tell_row(&card);
+        }
+        assert!(agent.card(asks[1].0).1.contains("\n---\n\n## Steps\n"));
+        assert!(agent.card(asks[1].0).1.contains("\nStatus: done\n"));
+        // Where one can't come back, the ask gets a card of its own.
+        for (id, _) in &asks[3..] {
+            assert!(agent.card(id).0.starts_with("earlier-asks/find-a-plumber"));
+        }
+        let old = agent.desk().join("trips/old");
+        assert!(old.join("notes/list.txt").exists());
+        assert!(!agent.desk().join("trips/_archive/old").exists());
+        assert_eq!(
+            agent.git(&["status", "--porcelain"]),
+            "?? trips/old/mine.txt\n"
+        );
+
+        // Told and finished since, it isn't brought back by a try that never got its receipt.
+        let (file, card) = agent.card(asks[1].0);
+        put(&file, &card.replace("status: processing", "status: done"));
+        keep(&agent.arc, json!({})).unwrap();
+        assert_eq!(agent.run(), Ok(Some(0)));
     }
 }

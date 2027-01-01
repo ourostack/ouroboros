@@ -783,7 +783,7 @@ fn a_job_says_which_card_it_is_for_or_that_there_is_none() {
     std::fs::create_dir_all(&card).unwrap();
     std::fs::write(card.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
     let mut job = comparison();
-    job["part_of"] = json!("trips/lisbon, getting about");
+    job["part_of"] = json!("trips/lisbon#getting-about");
     let (text, _) = w.hand_off_as(Trust::Family, &job);
     assert!(
         text.contains("the card it is for: `trips/lisbon`."),
@@ -791,7 +791,10 @@ fn a_job_says_which_card_it_is_for_or_that_there_is_none() {
     );
     w.settle();
     for prompt in &w.model.prompts()[..2] {
-        assert!(prompt.contains("Part of: trips/lisbon"), "{prompt}");
+        assert!(
+            prompt.contains("Part of: trips/lisbon#getting-about\n"),
+            "{prompt}"
+        );
     }
 
     let mut no_card = |trust, part_of: Value| {
