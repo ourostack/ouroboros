@@ -1868,8 +1868,7 @@ pub fn message_excerpt(text: &str, query: &str) -> Option<String> {
     };
     let folded = fold(text);
     let mut longest: Option<(usize, usize)> = None;
-    for word in query_words(query) {
-        let word = fold(&word);
+    for word in query_words(&fold(query)) {
         let at = folded.match_indices(&word).map(|(at, _)| at).find(|&at| {
             !word.is_ascii() || !folded[..at].ends_with(|c: char| c.is_alphanumeric())
         })?;
@@ -2803,6 +2802,8 @@ mod tests {
         assert_eq!(found("Feed them, then go", "hen"), None);
         assert_eq!(found("Feed the hens", "hens kayak"), None);
         assert_eq!(found("Feed the hens", "?!"), None);
+        assert_eq!(found("ΟΣ", "ΟΣ").as_deref(), Some("ΟΣ"));
+        assert_eq!(found("İstanbul", "İstanbul").as_deref(), Some("İstanbul"));
         // Scripts that join words together match anywhere in them.
         assert_eq!(
             found("记得关鸡舍的门", "鸡舍").as_deref(),
