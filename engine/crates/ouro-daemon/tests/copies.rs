@@ -7360,6 +7360,24 @@ fn an_answer_sent_just_before_its_copy_stops_is_given_again_by_the_other_copy() 
 }
 
 #[test]
+fn a_failed_message_wake_does_not_wait_for_another_copys_task() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(5 * MINUTE, &[&a, &b]);
+    let due = w.clock.now_ms() + MINUTE;
+    a.remind("bins", due);
+    a.remind("unanswered-1", due + 1);
+    w.clock.advance(2 * MINUTE);
+    for _ in 0..8 {
+        a.copies.beat();
+        b.copies.beat();
+        let leave = a.copies.tasks_to_leave(&[]).unwrap();
+        assert!(!leave.contains(&"unanswered-1".to_string()), "{leave:?}");
+        w.clock.advance(15 * SECOND);
+    }
+}
+
+#[test]
 fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
