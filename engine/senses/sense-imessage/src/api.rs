@@ -139,14 +139,10 @@ impl<'a> SendTo<'a> {
         started: Instant,
         files: usize,
     ) -> Self {
-        // Copilot 2026-12-27: the host waits 15 s per file (at least one).
-        // Use the existing 10 s verdict budget per file for posts, leaving
-        // time for status, typing cleanup and returning the answer.
-        let budget = crate::outbound::VERDICT_BY * u32::try_from(files.max(1)).unwrap_or(u32::MAX);
         Self {
             chat,
             reply,
-            post_by: started + budget,
+            post_by: started + post_budget(files),
         }
     }
 
@@ -161,6 +157,14 @@ impl<'a> SendTo<'a> {
                 data: Some(json!({"not_sent":true})),
             })
     }
+}
+
+/// How long all the posts of a send with this many files may take.
+pub(crate) fn post_budget(files: usize) -> Duration {
+    // Copilot 2026-12-27: the host waits 15 s per file (at least one).
+    // Use the existing 10 s verdict budget per file for posts, leaving
+    // time for status, typing cleanup and returning the answer.
+    crate::outbound::VERDICT_BY * u32::try_from(files.max(1)).unwrap_or(u32::MAX)
 }
 
 const SEND_TOGETHER: &str = "api/v1/message/multipart";
@@ -179,7 +183,7 @@ pub(crate) fn goes_separately(error: &RpcError) -> bool {
         .is_some_and(|d| d["send_separately"] == true)
 }
 
-fn safe_name(filename: &str) -> String {
+pub(crate) fn safe_name(filename: &str) -> String {
     let name: String = filename
         .chars()
         .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\\'))
@@ -1316,7 +1320,10 @@ fn message_response(
     let mut timed_out = false;
     let reached = !matches!(&resp, Err(ureq::Error::Transport(t)) if never_connected(t));
     json_response(path, resp, password, send, || timed_out = true).map_err(|mut error| {
-        let message_post = matches!(path, "api/v1/message/text" | "api/v1/message/attachment");
+        let message_post = matches!(
+            path,
+            "api/v1/message/text" | "api/v1/message/attachment" | SEND_TOGETHER
+        );
         let uncertain = timed_out || ((message_post || to.reply.is_some()) && error.is_retryable());
         if !uncertain || error.data.as_ref().is_some_and(|d| d["not_sent"] == true) {
             return Unsent {
@@ -1419,11 +1426,11 @@ fn json_response(
     Err(response_error(path, status, &body, password, send))
 }
 
-// BlueBubbles' MessageInterface checks the helper before dispatching either private API
+// BlueBubbles' MessageInterface checks the helper before dispatching any private API
 // post. Only its exact send error proves this; a later health check says nothing about it.
 fn helper_refused_post(path: &str, body: &Value) -> bool {
     let message = match path {
-        "api/v1/message/text" => "Message Send Error",
+        "api/v1/message/text" | SEND_TOGETHER => "Message Send Error",
         "api/v1/message/attachment" => "Attachment Send Error",
         _ => return false,
     };

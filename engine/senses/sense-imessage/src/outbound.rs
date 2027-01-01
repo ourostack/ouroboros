@@ -568,9 +568,15 @@ impl IMessageHandler {
             let use_it = match delivery.planned_as(&one)? {
                 Some(planned) => planned,
                 None => {
-                    let limit = Some(self.api.lookup_budget());
-                    self.api.is_imessage(&p.conversation_id, limit)
-                        && self.api.sends_together(limit)
+                    // Two lookups' time in all, with the reply's, so most of the send's time is
+                    // left to post. After that it goes apart, which needs no lookup.
+                    let each = self.api.lookup_budget();
+                    let left = || {
+                        let left = (each * 2).saturating_sub(started.elapsed()).min(each);
+                        (!left.is_zero()).then_some(left)
+                    };
+                    left().is_some_and(|t| self.api.is_imessage(&p.conversation_id, Some(t)))
+                        && left().is_some_and(|t| self.api.sends_together(Some(t)))
                 }
             };
             if use_it {
