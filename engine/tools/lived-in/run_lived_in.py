@@ -1889,6 +1889,11 @@ class World:
         self.keychain: Optional[Path] = None
         self.a2a_key_dir = self.root / "a2a-keys"
         self.env = isolated_env(self.home)
+        # A build Mac hasn't got Housesitter's job that finds a dead line to Apple, and `doctor` is red without it where an agent
+        # gets texts. A work Mac goes without it on purpose, so that's what each world says it is.
+        sort = self.root / "housesitter.json"
+        sort.write_text(json.dumps({"fleet": {"kind": "work"}}))
+        self.env["HOUSESITTER_CONFIG"] = str(sort)
         # Only the isolated Linux package check needs real photo tools.
         names = ("whisper-cli", "ffmpeg", "ffprobe") if self.stub_ffmpeg else ("whisper-cli",)
         tools = [self.home / ".local" / "bin" / t for t in names]
