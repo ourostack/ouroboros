@@ -1,0 +1,1 @@
+Internal: the tests where one copy of the agent sends a message through another keep their clock still until the answer is there, so a busy build machine can't make them fail. Nothing changes for people who use Ouroboros.

@@ -60,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ScopedJoinHandle};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -1200,6 +1200,21 @@ mod sends {
         }
     }
 
+    /// Lets `there` make calls until `send`, which asks it for one, has an end. The clock stands
+    /// still, or a copy that is slow to leave its request would have given up before anyone saw it.
+    fn until_answered<T>(w: &World, there: &Copy, send: ScopedJoinHandle<'_, T>) -> T {
+        let ended = crate::patience::eventually(|| {
+            there.copies.make_calls();
+            send.is_finished()
+        });
+        if !ended {
+            // Past the time a copy waits for an answer, or the test would wait for it in real time.
+            w.clock.advance(4 * MINUTE);
+        }
+        assert!(ended, "the send had no end");
+        send.join().unwrap()
+    }
+
     /// Who heard from the agent, in the order they did.
     #[derive(Default)]
     struct Heard(Mutex<Vec<String>>);
@@ -1510,16 +1525,8 @@ mod sends {
             let send = |c: &Copy| send_from(c, "imessage:requester", "guest-01", "Shuttle at four");
             std::thread::scope(|s| {
                 let sent = s.spawn(|| send(&a));
-                let until = std::time::Instant::now() + Duration::from_secs(60);
-                while !sent.is_finished() {
-                    assert!(std::time::Instant::now() < until, "it still waits");
-                    if through_another {
-                        w.clock.advance(SECOND);
-                        b.copies.make_calls();
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                assert_eq!(sent.join().unwrap().unwrap()["confirmed"], false);
+                let sent = until_answered(&w, &b, sent).unwrap();
+                assert_eq!(sent["confirmed"], false);
             });
             exchange(&w, &a, &c);
             let shown = context(&c, "imessage:requester", "asker", Trust::Family, false);
@@ -1646,14 +1653,7 @@ mod sends {
             both["attachments"] = json!([{"path": path}]);
             std::thread::scope(|s| {
                 let sent = s.spawn(|| send_input(&a, "imessage:requester", &both));
-                let until = std::time::Instant::now() + Duration::from_secs(60);
-                while !sent.is_finished() {
-                    assert!(std::time::Instant::now() < until, "it still waits");
-                    w.clock.advance(SECOND);
-                    b.copies.make_calls();
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                sent.join().unwrap().unwrap();
+                until_answered(&w, &b, sent).unwrap();
             });
             if restarts {
                 drop(a);
@@ -1765,13 +1765,7 @@ mod sends {
                 std::thread::sleep(Duration::from_millis(100));
             }
             assert!(heard.0.lock().unwrap().is_empty());
-            while !first.is_finished() {
-                assert!(std::time::Instant::now() < until, "it still waits");
-                w.clock.advance(SECOND);
-                b.copies.make_calls();
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            first.join().unwrap().unwrap();
+            until_answered(&w, &b, first).unwrap();
         });
         exchange(&w, &a, &c);
         let said = shown();
@@ -1819,14 +1813,7 @@ mod sends {
         let hook = refusing(&w, "copies");
         let sent = std::thread::scope(|s| {
             let send = s.spawn(|| send_from(&second, "imessage:requester", "a:chat", "ready"));
-            let until = std::time::Instant::now() + Duration::from_secs(60);
-            while !send.is_finished() {
-                assert!(std::time::Instant::now() < until, "it still waits");
-                w.clock.advance(SECOND);
-                first.copies.make_calls();
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            send.join().unwrap().unwrap()
+            until_answered(&w, &first, send).unwrap()
         });
         assert!(
             sent["other_copies"]
