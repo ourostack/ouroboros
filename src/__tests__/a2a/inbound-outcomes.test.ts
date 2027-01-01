@@ -411,6 +411,12 @@ describe("A2A inbound outcomes", () => {
       id: "failed-task", contextId: "default", status: { state: "TASK_STATE_FAILED", timestamp: new Date().toISOString() },
       history: [], metadata: { a2a: { accessTokenHash: hash, inboundId: "failed", peerAgentId: "peer", failureReceipt } },
     }, `a2a-task-token:${hash}`)
+    const file = getSenseSessionPath(tmp.agentName, a2aPeerSessionId("peer"), "a2a", "default", tmp.agentRoot)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const bytes = JSON.stringify(parseSessionEnvelope({ version: 2, projection: {}, events: [
+      { role: "user", content: "another sender is still waiting", provenance: { inbound: { messageId: "a2a:other" } } },
+    ] }))
+    fs.writeFileSync(file, bytes)
     const server = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: async () => { throw new Error("must not replay") } })
     const fetched = taskOf(await postRpc(server, "GetTask", { id: "failed-task", accessToken: token }))
     expect(fetched.status.state).toBe("TASK_STATE_FAILED")
@@ -418,6 +424,8 @@ describe("A2A inbound outcomes", () => {
     await server.close()
     expect(readInboundOutcome(tmp.agentRoot, "a2a", "failed")).toBeNull()
     expect(pendingIds(tmp.agentRoot)).toEqual([])
+    expect(fs.readFileSync(file, "utf8")).toBe(bytes)
+    expect(deriveSessionChronology(loadSessionEnvelopeFile(file)!.events).unansweredInboundCount).toBe(1)
   })
 
   it("leaves an unrelated waiting chat untouched if the transport receipt disappears before its session lease", async () => {
