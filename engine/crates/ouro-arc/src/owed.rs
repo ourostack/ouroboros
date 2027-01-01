@@ -232,6 +232,8 @@ owed AS MATERIALIZED (
   -- One journaled again to be read alone is owed there, whole, even if the host stopped before it
   -- recorded the refusal that led to it.
   AND NOT EXISTS (SELECT 1 FROM inbound_journal a WHERE a.idempotency_key = c.k || '#alone')
+  -- Another of the agent's machines was refused it. This one's answer to it still counts below.
+  AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'peer-refused:' || c.k AND f.value = 1)
 ),
 -- The newest message answered in each chat that has one of those. One before all of them settles
 -- none, so the search ends there: the chat may be long.
@@ -1128,6 +1130,7 @@ FROM chat c
 WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
   AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
   AND NOT c.settled AND (c.lost OR NOT c.replied OR c.unshown_by_answerer)
+  AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'peer-refused:' || c.k AND f.value = 1)
   AND NOT EXISTS (SELECT 1 FROM answered a WHERE a.tr = c.tr AND a.conv = c.conv AND a.s >= c.seq
                   AND NOT EXISTS (SELECT 1 FROM control_flags f
                                   WHERE f.name = 'unshown:' || c.k || char(10) || a.answerer
@@ -1210,7 +1213,13 @@ ORDER BY c.seq";
                 )
                 .unwrap();
             }
-            for name in ["owed-settled:", "turn-refused:", "unanswered:"] {
+            let names = [
+                "owed-settled:",
+                "turn-refused:",
+                "peer-refused:",
+                "unanswered:",
+            ];
+            for name in names {
                 if roll(10) == 0 {
                     flag(format!("{name}{k}"), roll(3) > 0);
                 }
@@ -1292,6 +1301,35 @@ ORDER BY c.seq";
             params![key, error],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_message_refused_elsewhere_is_not_owed_and_its_answer_here_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        let refused = |key: &str| {
+            let chat = "chat:c".into();
+            let (key, ids) = (key.into(), vec![]);
+            store
+                .learn_refusals(&[crate::Refusal {
+                    key,
+                    chat,
+                    ids,
+                    at_ms: 1_000,
+                }])
+                .unwrap();
+            store.owed_anywhere(0).unwrap().len()
+        };
+        heard(&store, "failed", "c", 1_000, Some("broke"));
+        heard(&store, "answered", "c", 1_001, None);
+        assert_eq!(
+            refused("answered"),
+            0,
+            "the answer covers the one before it"
+        );
+        heard(&store, "failed later", "c", 1_002, Some("broke"));
+        assert_eq!(store.owed_anywhere(0).unwrap().len(), 1);
+        assert_eq!(refused("failed later"), 0);
     }
 
     /// SQLite's steps for finding the one message owed since 1,000, in chat `c`, after `earlier`

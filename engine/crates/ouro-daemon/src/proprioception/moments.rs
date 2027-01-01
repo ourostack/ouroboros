@@ -126,7 +126,7 @@ fn source(root: &Path, store: &ArcStore, session: &str, message: &str) -> Result
     // A handback and late media share the original id. Skip those rows even if
     // refused. A refused original must instead fail the lookup without reading its words.
     let sql = "SELECT CASE WHEN EXISTS (
-                   SELECT 1 FROM control_flags WHERE name = 'turn-refused:' || ?1 AND value = 1
+                   SELECT 1 FROM control_flags WHERE name IN ('turn-refused:' || ?1, 'peer-refused:' || ?1) AND value = 1
                ) THEN 'null' ELSE json_extract(payload, '$.params') END
                FROM inbound_journal WHERE idempotency_key = ?1
                AND json_extract(payload, '$.side_turn') IS NULL

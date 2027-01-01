@@ -132,6 +132,19 @@ pub enum ApprovalStop {
     Superseded,
 }
 
+/// That a model refused a turn on a chat's message, without its words.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Refusal {
+    /// The message, by its inbound key.
+    pub key: String,
+    /// `<transport>:<conversation id>`.
+    pub chat: String,
+    /// What the sense calls the message, which is what a reply to it names.
+    #[serde(default)]
+    pub ids: Vec<String>,
+    pub at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayTurn {
     pub inbound_key: String,
@@ -877,6 +890,12 @@ impl ArcStore {
         self.read_transaction(|tx| refused_in(tx, key))
     }
 
+    /// Whether a model refused a turn on this message, here or on another of the agent's machines,
+    /// so that its words are left out of later turns.
+    pub fn words_refused(&self, key: &str) -> Result<bool> {
+        Ok(self.turn_refused(key)? || self.flag(&format!("peer-refused:{key}"))?)
+    }
+
     /// Return only the marked turns in the history being read, including interleaved attempts.
     pub fn refused_keys(&self, keys: &[&str]) -> Result<std::collections::HashSet<String>> {
         self.read_transaction(|tx| {
@@ -890,7 +909,8 @@ impl ArcStore {
         })
     }
 
-    /// When a model last refused a turn on a message of this chat, if one ever did.
+    /// When a model last refused a turn on a message of this chat, here or on another of the
+    /// agent's machines, if one ever did.
     pub fn last_refusal(&self, transport: &str, conversation_id: &str) -> Result<Option<u64>> {
         self.read_transaction(|tx| {
             let at: Option<i64> = tx.conn().query_row(
@@ -902,7 +922,89 @@ impl ArcStore {
                 [transport, conversation_id],
                 |r| r.get(0),
             )?;
-            Ok(at.and_then(|at| u64::try_from(at).ok()))
+            let elsewhere: Option<i64> = tx.conn().query_row(
+                "SELECT max(changed_at_ms) FROM control_flags WHERE name = ?1 AND value = 1",
+                [peer_refused_chat(&format!("{transport}:{conversation_id}"))],
+                |r| r.get(0),
+            )?;
+            Ok(at.max(elsewhere).and_then(|at| u64::try_from(at).ok()))
+        })
+    }
+
+    /// Whether another machine's model refused a turn on the message a sense calls `id`.
+    pub fn refused_elsewhere(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        id: &str,
+    ) -> Result<bool> {
+        let chat = format!("{transport}:{conversation_id}");
+        self.flag(&peer_refused_message(&chat, id))
+    }
+
+    /// The newest refusals of chat messages on this machine, at most `limit`, for its other
+    /// machines to [learn](Self::learn_refusals).
+    pub fn refusals(&self, limit: u32) -> Result<Vec<Refusal>> {
+        self.read_transaction(|tx| {
+            let mut query = tx.conn().prepare(
+                "SELECT i.idempotency_key, \
+                 i.transport || ':' || json_extract(i.payload, '$.params.conversation_id'), \
+                 f.changed_at_ms, \
+                 CAST(json_extract(i.payload, '$.params.transport_meta.message_id') AS TEXT), \
+                 CAST(json_extract(i.payload, '$.params.transport_meta.message_guid') AS TEXT) \
+                 FROM control_flags f \
+                 CROSS JOIN inbound_journal i ON i.idempotency_key = substr(f.name, 14) \
+                 WHERE f.name > 'turn-refused:' AND f.name < 'turn-refused;' AND f.value = 1 \
+                 AND json_type(i.payload, '$.params.conversation_id') = 'text' \
+                 ORDER BY f.changed_at_ms DESC, i.seq DESC LIMIT ?1",
+            )?;
+            let rows = query.query_map([limit], |r| {
+                Ok(Refusal {
+                    key: r.get(0)?,
+                    chat: r.get(1)?,
+                    ids: [r.get::<_, Option<String>>(3)?, r.get(4)?]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                    at_ms: u64::try_from(r.get::<_, i64>(2)?).unwrap_or_default(),
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Keeps what another of the agent's machines told of its [`Self::refusals`], so that no turn
+    /// here repeats those words. The chat is marked besides the message, which may never come in
+    /// here. The turn itself isn't: this machine refused nothing, and may have answered it.
+    pub fn learn_refusals(&self, refusals: &[Refusal]) -> Result<()> {
+        let mut new = Vec::new();
+        for refusal in refusals {
+            if !self.flag(&format!("peer-refused:{}", refusal.key))? {
+                new.push(refusal);
+            }
+        }
+        if new.is_empty() {
+            return Ok(());
+        }
+        self.transaction(|tx| {
+            for refusal in &new {
+                let ids = refusal.ids.iter();
+                let names = ids
+                    .map(|id| peer_refused_message(&refusal.chat, id))
+                    .chain([
+                        format!("peer-refused:{}", refusal.key),
+                        peer_refused_chat(&refusal.chat),
+                    ]);
+                for name in names {
+                    tx.conn().execute(
+                        "INSERT INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2) \
+                         ON CONFLICT(name) DO UPDATE SET \
+                         changed_at_ms = max(changed_at_ms, excluded.changed_at_ms)",
+                        params![name, to_i64(refusal.at_ms, "at_ms")?],
+                    )?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -2976,6 +3078,25 @@ fn finish_deferred_stop(tx: &Tx<'_>, key: &str, attempt: u32) -> Result<bool> {
     Ok(true)
 }
 
+/// A chat, as `<transport>:<conversation id>`, by one name on every machine: only an iMessage DM has
+/// two spellings. Other transports and groups must match exactly.
+pub fn chat_id(id: &str) -> std::borrow::Cow<'_, str> {
+    match id.strip_prefix("imessage:any;-;") {
+        Some(to) => format!("imessage:iMessage;-;{to}").into(),
+        None => id.into(),
+    }
+}
+
+/// The flag of a chat in which another machine's model refused a turn, as of the last time.
+fn peer_refused_chat(chat: &str) -> String {
+    format!("peer-refused-chat:{}", chat_id(chat))
+}
+
+/// The flag of a message another machine's model refused a turn on, by what its sense calls it.
+fn peer_refused_message(chat: &str, id: &str) -> String {
+    format!("peer-refused-message:{}\n{id}", chat_id(chat))
+}
+
 fn refused_in(tx: &Tx<'_>, key: &str) -> Result<bool> {
     Ok(tx.conn().query_row(
         "SELECT EXISTS (SELECT 1 FROM turn_attempts t JOIN control_flags f \
@@ -3547,5 +3668,49 @@ mod tests {
         assert_eq!(store.last_refusal("teams", "a").unwrap(), Some(9));
         assert_eq!(store.last_refusal("teams", "b").unwrap(), None);
         assert_eq!(store.last_refusal("imessage", "a").unwrap(), None);
+    }
+
+    #[test]
+    fn a_refusal_another_machine_told_of_counts_for_its_chat_and_leaves_the_turn_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let told = |key: &str, chat: &str, at_ms| Refusal {
+            key: key.into(),
+            chat: chat.into(),
+            ids: vec![format!("id-{key}")],
+            at_ms,
+        };
+        let newest_first = [
+            told("m2", "imessage:any;-;sam", 9),
+            told("m1", "imessage:any;-;sam", 5),
+            told("t1", "teams:any;-;sam", 7),
+        ];
+        // Twice, as every note tells of them again.
+        for _ in 0..2 {
+            store.learn_refusals(&newest_first).unwrap();
+        }
+        for chat in ["any;-;sam", "iMessage;-;sam"] {
+            assert_eq!(store.last_refusal("imessage", chat).unwrap(), Some(9));
+        }
+        assert_eq!(store.last_refusal("teams", "any;-;sam").unwrap(), Some(7));
+        assert_eq!(store.last_refusal("teams", "iMessage;-;sam").unwrap(), None);
+        assert!(store.words_refused("m1").unwrap());
+        assert!(!store.words_refused("m3").unwrap());
+        for (sense, id, refused) in [("imessage", "id-m1", true), ("teams", "id-m1", false)] {
+            let known = store.refused_elsewhere(sense, "iMessage;-;sam", id);
+            assert_eq!(known.unwrap(), refused, "{sense}");
+        }
+        let payload = json!({ "params": { "conversation_id": "any;-;sam" } });
+        let event = InboundEvent {
+            transport: "imessage",
+            idempotency_key: "m1",
+            payload: &payload,
+        };
+        store.record_inbound(&event, 1).unwrap();
+        store.begin_turn("m1", 3, 1).unwrap();
+        store.complete_turn("m1").unwrap();
+        assert!(!store.turn_refused("m1").unwrap());
+        // It tells only of its own.
+        assert_eq!(store.refusals(10).unwrap(), []);
     }
 }

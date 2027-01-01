@@ -102,6 +102,10 @@ const ADDRESS_AGAIN: u64 = 60 * MINUTE;
 /// How long work stays in a note.
 const NOTE_WINDOW: u64 = 24 * 60 * MINUTE;
 const NOTE_TURNS: u32 = 300;
+/// How many refusals a note tells of, however old: a refused message stays owed until it's answered.
+// 100: Claude 01-01, #6429, a guess: months of refusals, in some 15 kB of a note.
+// unseen: another machine learned the older ones when they were new, unless it was away since.
+const NOTE_REFUSALS: u32 = 100;
 /// The cut-off runs this copy gave up ([`Copies::give_up_old_runs`]).
 const KIND_GIVEN_UP: &str = "given_up_runs";
 /// How long one git command here may take, and one to the remote that somebody waits for: the last
@@ -245,6 +249,9 @@ struct Note {
     /// Watches cancelled there while the machines that keep them couldn't be heard ([`cancels`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cancels: Vec<String>,
+    /// The newest messages a model refused a turn on there ([`NOTE_REFUSALS`]), without their words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    refusals: Vec<ouro_arc::Refusal>,
     /// Its build reads the others' `cancels`.
     #[serde(default)]
     takes_cancels: bool,
@@ -1681,6 +1688,7 @@ impl Copies {
                 losses
             },
             cancels: cancels::ids(store).map_err(err)?.into_iter().collect(),
+            refusals: store.refusals(NOTE_REFUSALS).map_err(err)?,
             takes_cancels: true,
             addresses: here.addresses,
             shown: self.shown_lately(now),
@@ -1883,18 +1891,20 @@ impl Copies {
             error.to_string()
         })?;
         // What fails here is tried again at the next beat.
-        let unsaved = |error: ouro_arc::ArcError| {
-            self.log.emit(
-                TelemetryEvent::new(
-                    "copies",
-                    "watch_cancel_not_applied",
-                    Level::Error,
-                    self.clock.now_ms(),
-                )
-                .attr("error", error.to_string()),
-            );
+        let unsaved = |what: &'static str| {
+            move |error: ouro_arc::ArcError| {
+                self.log.emit(
+                    TelemetryEvent::new("copies", what, Level::Error, self.clock.now_ms())
+                        .attr("error", error.to_string()),
+                );
+            }
         };
-        let _ = self.learn_cancels(&notes).map_err(unsaved);
+        let cancel_unsaved = unsaved("watch_cancel_not_applied");
+        let _ = self.learn_cancels(&notes).map_err(cancel_unsaved);
+        for note in notes.iter().filter(|n| n.machine != self.place.machine) {
+            let learned = self.store.learn_refusals(&note.refusals);
+            let _ = learned.map_err(unsaved("refusals_not_learned"));
+        }
         self.read_conversations(&mut notes);
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
@@ -1962,7 +1972,9 @@ impl Copies {
                 }
             }
         }
-        let _ = self.settle_cancels(state.peers.values()).map_err(unsaved);
+        let _ = self
+            .settle_cancels(state.peers.values())
+            .map_err(cancel_unsaved);
         let others = state.heard_within(now, FORGOTTEN);
         if known_here && !others && state.noted_ms == 0 {
             state.settle_until = 0;
