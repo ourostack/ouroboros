@@ -1736,54 +1736,7 @@ impl ArcStore {
     }
 
     fn complete_turn_as(&self, inbound_key: &str, ended: Option<&Value>) -> Result<()> {
-        self.transaction(|tx| {
-            if let Some(ended) = ended {
-                tx.conn().execute(
-                    "UPDATE inbound_journal SET payload = json_set(payload, '$.ended', json(?2)) \
-                     WHERE idempotency_key = ?1",
-                    params![inbound_key, serde_json::to_string(ended)?],
-                )?;
-            }
-            let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
-                kind: "turn_attempts".into(),
-                id: inbound_key.into(),
-            })?;
-            if !matches!(turn.status, TurnStatus::Running | TurnStatus::Pending) {
-                return Err(ArcError::Invalid {
-                    what: "turn transition",
-                    detail: format!(
-                        "`{inbound_key}` is `{}`, not running or pending",
-                        turn.status.as_str()
-                    ),
-                });
-            }
-            let cut = turn.last_error.is_none()
-                && flag_in(tx, &crate::owed::unshown_flag(inbound_key, inbound_key))?;
-            set_turn(
-                tx,
-                inbound_key,
-                TurnStatus::Completed,
-                turn.attempts,
-                None,
-                cut.then_some("it was shown only the start of its message"),
-            )?;
-            let failed = tx
-                .conn()
-                .prepare(
-                    "SELECT t.inbound_key, t.attempts FROM turn_attempts t
-                     JOIN inbound_journal i ON i.idempotency_key = ?1
-                     JOIN json_each(i.payload, '$.read_failed') f ON f.value = t.inbound_key
-                     WHERE t.status = 'pending' AND t.last_error IS NOT NULL",
-                )?
-                .query_map([inbound_key], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            for (key, attempts) in failed {
-                set_turn(tx, &key, TurnStatus::Abandoned, attempts, None, None)?;
-            }
-            Ok(())
-        })
+        self.transaction(|tx| complete_turn_in(tx, inbound_key, ended))
     }
 
     /// Where the files people sent in `session` are kept.
@@ -3842,13 +3795,60 @@ fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {
 }
 
 /// Closes turn `key` if it is still marked running; any other turn stays as it is.
-pub(crate) fn complete_if_running(tx: &Tx<'_>, key: &str) -> Result<()> {
+pub(crate) fn complete_if_running(tx: &Tx<'_>, key: &str, ended: Option<&Value>) -> Result<()> {
     match load_turn(tx, key)? {
-        Some(turn) if turn.status == TurnStatus::Running => {
-            set_turn(tx, key, TurnStatus::Completed, turn.attempts, None, None)
-        }
+        Some(turn) if turn.status == TurnStatus::Running => complete_turn_in(tx, key, ended),
         _ => Ok(()),
     }
+}
+
+fn complete_turn_in(tx: &Tx<'_>, inbound_key: &str, ended: Option<&Value>) -> Result<()> {
+    if let Some(ended) = ended {
+        tx.conn().execute(
+            "UPDATE inbound_journal SET payload = json_set(payload, '$.ended', json(?2)) \
+             WHERE idempotency_key = ?1",
+            params![inbound_key, serde_json::to_string(ended)?],
+        )?;
+    }
+    let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
+        kind: "turn_attempts".into(),
+        id: inbound_key.into(),
+    })?;
+    if !matches!(turn.status, TurnStatus::Running | TurnStatus::Pending) {
+        return Err(ArcError::Invalid {
+            what: "turn transition",
+            detail: format!(
+                "`{inbound_key}` is `{}`, not running or pending",
+                turn.status.as_str()
+            ),
+        });
+    }
+    let cut = turn.last_error.is_none()
+        && flag_in(tx, &crate::owed::unshown_flag(inbound_key, inbound_key))?;
+    set_turn(
+        tx,
+        inbound_key,
+        TurnStatus::Completed,
+        turn.attempts,
+        None,
+        cut.then_some("it was shown only the start of its message"),
+    )?;
+    let failed = tx
+        .conn()
+        .prepare(
+            "SELECT t.inbound_key, t.attempts FROM turn_attempts t
+             JOIN inbound_journal i ON i.idempotency_key = ?1
+             JOIN json_each(i.payload, '$.read_failed') f ON f.value = t.inbound_key
+             WHERE t.status = 'pending' AND t.last_error IS NOT NULL",
+        )?
+        .query_map([inbound_key], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (key, attempts) in failed {
+        set_turn(tx, &key, TurnStatus::Abandoned, attempts, None, None)?;
+    }
+    Ok(())
 }
 
 /// Keep the original (message, time) pairs readable by older daemons. Append the matching

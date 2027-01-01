@@ -2266,7 +2266,7 @@ impl BackgroundScheduler {
                     false,
                 );
                 let key = occurrence_key(arc, &run_session, occurrence_ms);
-                if let Err(e) = arc.record_scheduled_receipt(&key, &receipt, false) {
+                if let Err(e) = arc.record_scheduled_receipt(&key, &receipt, false, None) {
                     report.errors.push(e.to_string());
                 }
                 let (id, claim) = (&claimed.task.id, &claimed.claim_token);
@@ -2368,12 +2368,19 @@ impl BackgroundScheduler {
         let (mut category, mut tried) = (None, Vec::new());
         // Its turn has ended, so its receipt closes it. One still in progress isn't over.
         let mut finished = false;
+        let mut ended = None;
         let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
             .daemon
             .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
         {
             Ok(Some(r)) => {
                 finished = r.status != "in_progress";
+                if stopped_early(&r.status) {
+                    ended = Some(json!({
+                        "status": r.status,
+                        "text": self.daemon.redactor().redact(&r.text),
+                    }));
+                }
                 let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
                 let paid = report_is_paid_turn(&r);
                 category.clone_from(&r.refusal_code);
@@ -2667,7 +2674,7 @@ impl BackgroundScheduler {
             summary,
             paid_turn,
         );
-        if let Err(e) = arc.record_scheduled_receipt(&key, &receipt, finished) {
+        if let Err(e) = arc.record_scheduled_receipt(&key, &receipt, finished, ended.as_ref()) {
             report.errors.push(e.to_string());
             if handed {
                 self.release(arc, &claimed, report);
@@ -3263,12 +3270,19 @@ impl BackgroundScheduler {
         let title = rec.body["title"].as_str().unwrap_or(habit_id);
 
         let mut finished = false;
+        let mut ended = None;
         let (outcome_str, steps, summary, paid_turn) = match self
             .daemon
             .try_run_scheduled_turn_arc(req, self.lanes.executor(req.lane))
         {
             Ok(Some(r)) => {
                 finished = r.status != "in_progress";
+                if stopped_early(&r.status) {
+                    ended = Some(json!({
+                        "status": r.status,
+                        "text": self.daemon.redactor().redact(&r.text),
+                    }));
+                }
                 let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
                 let paid = report_is_paid_turn(&r);
                 (r.status, r.steps, summary, paid)
@@ -3299,7 +3313,7 @@ impl BackgroundScheduler {
             summary,
             paid_turn,
         );
-        if let Err(e) = arc.record_habit_run(key, &receipt, finished) {
+        if let Err(e) = arc.record_habit_run(key, &receipt, finished, ended.as_ref()) {
             report.errors.push(e.to_string());
         }
         if outcome_str == "refused"
@@ -4390,6 +4404,7 @@ mod tests {
                 None,
                 "cli",
                 None,
+                crate::startup::Preparation::new(&daemon),
             )
             .unwrap_err();
 
