@@ -2,10 +2,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 
 const tag = process.argv[2];
 const commits = {
+  "v2-2.0.591": "11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3",
   "v2-2.0.684": "a3d39250b69b0320f2d8ed5ddce6795c46a4429a",
   "v2-2.0.694": "e38b312747138341822ed29781143eddf9d9f50c",
   "v2-2.0.720": "377ea25f7ca9d75c730056eb1fd6b5ac6c93b860",
@@ -119,7 +120,7 @@ fn main() {
     std::process::exit(status.code().unwrap_or(1));
 }
 `);
-    const compiled = run("rustc", [source, "-o", path.join(folder, "gh.exe")]);
+    const compiled = run("rustc", [source, "-o", path.join(folder, "gh.exe")], process.env);
     if (compiled.exit !== 0) throw new Error(`Anonymous metadata adapter compile failed: ${scrub(compiled.stderr)}`);
   } else {
     const shim = path.join(folder, "gh");
@@ -130,6 +131,73 @@ fn main() {
   delete env.GH_TOKEN;
   delete env.GITHUB_TOKEN;
   return env;
+}
+async function windowsLifecycle(binary) {
+  for (let round = 1; round <= 3; round++) {
+    const children = [];
+    try {
+      for (let copy = 1; copy <= 6; copy++) {
+        const name = `lifecycle-${round}-${copy}`;
+        const bundle = writeBundle(name, false);
+        const isolatedHome = path.join(root, `${name}-home`);
+        fs.mkdirSync(isolatedHome);
+        const env = { ...cleanEnv, HOME: isolatedHome, USERPROFILE: isolatedHome, APPDATA: isolatedHome, LOCALAPPDATA: isolatedHome };
+        const child = spawn(binary, ["up", "--bundle", bundle, "--foreground", "--synthetic", "--sense-socket", path.join(root, `${name}.sock`)], {
+          env, cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+        });
+        const item = { child, bundle, env, stdout: "", stderr: "", started: Date.now(), ended: null, error: null };
+        child.stdout.on("data", (data) => { item.stdout += data; });
+        child.stderr.on("data", (data) => { item.stderr += data; });
+        child.on("error", (error) => { item.error = error.message; });
+        child.on("exit", () => { item.ended = Date.now(); });
+        evidence.processes.push({ pid: child.pid, executable: scrub(binary), deadline_seconds: 600 });
+        children.push(item);
+      }
+      const readyBy = Date.now() + 30000;
+      while (Date.now() < readyBy && children.some((item) =>
+        item.child.exitCode === null && item.child.signalCode === null && !item.error &&
+        !fs.existsSync(path.join(item.bundle, "state", "daemon.json")))) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      for (const item of children) {
+        const started = item.child.exitCode === null && item.child.signalCode === null &&
+          fs.existsSync(path.join(item.bundle, "state", "daemon.json"));
+        const status = run(binary, ["status", "--bundle", item.bundle, "--json"], item.env);
+        const down = run(binary, ["down", "--bundle", item.bundle, "--json"], item.env);
+        const exitedBy = Date.now() + 10000;
+        while (item.ended === null && !item.error && Date.now() < exitedBy) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        const downResult = JSON.parse(down.stdout);
+        evidence.scenarios.push({
+          scenario: "windows-six-copy-lifecycle", round,
+          started, daemon_exit: item.child.exitCode, daemon_exited: item.ended !== null,
+          seconds: ((item.ended ?? Date.now()) - item.started) / 1000,
+          status_exit: status.exit, down_exit: down.exit,
+          down: {
+            ok: downResult.ok, state: downResult.state, summary: downResult.summary,
+            was_running: downResult.data?.was_running, postcondition: downResult.postcondition,
+          },
+          record_absent: !fs.existsSync(path.join(item.bundle, "state", "daemon.json")),
+          startup_error: item.error ?? (started ? null : scrub(item.stderr.split("\n").find((line) => line.startsWith("ouro-v2:")) ??
+            "Startup did not remain alive; raw startup logs are not retained in this bounded receipt")),
+        });
+      }
+    } finally {
+      for (const item of children) {
+        if (item.child.exitCode === null && item.child.signalCode === null && !item.error) {
+          const escaped = binary.replaceAll("'", "''");
+          const stopped = run("powershell", ["-NoProfile", "-Command",
+            `$p=Get-Process -Id ${item.child.pid} -ErrorAction Stop; if ($p.Path -ne '${escaped}') { throw 'Owned process identity changed' }; Stop-Process -Id ${item.child.pid}`]);
+          if (stopped.exit !== 0) throw new Error(`Owned daemon cleanup pending: ${scrub(stopped.stderr)}`);
+          const endedBy = Date.now() + 10000;
+          while (item.ended === null && Date.now() < endedBy) await new Promise((resolve) => setTimeout(resolve, 100));
+          evidence.cleanup.push({ scenario: "windows-six-copy-lifecycle", pid: item.child.pid, forced: true, exited: item.ended !== null });
+          if (item.ended === null) throw new Error("Owned daemon exit could not be verified");
+        }
+      }
+    }
+  }
 }
 async function main() {
   const triple = windows ? "x86_64-pc-windows-msvc" :
@@ -158,6 +226,7 @@ async function main() {
     console.log(JSON.stringify(evidence.programs.at(-1)));
     if (!correct) throw new Error(`Published program identity failed: ${program}`);
   }
+  if (windows && ["v2-2.0.591", "v2-2.0.720"].includes(tag)) await windowsLifecycle(binary);
   doctor(binary, writeBundle("manualoff", false), "manual-off-public-release-lookup");
   evidence.public_metadata_adapter = "Separate anonymous public HTTP adapter, not official gh; no saved login, credential or invented release metadata";
   doctor(binary, writeBundle("anonymous", false), "manual-off-anonymous-public-metadata", publicMetadataAdapter());
