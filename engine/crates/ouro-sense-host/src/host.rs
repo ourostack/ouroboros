@@ -5951,7 +5951,7 @@ impl Host {
         };
         ctx.cut_off = barged_in;
         self.note_reached(ctx, &reply);
-        self.finish_reply(ctx, ck, reply, Some(stream))
+        self.finish_reply(ctx, ck, session_id, reply, Some(stream))
     }
 
     fn typing_renewal(&self) -> Duration {
@@ -6127,10 +6127,14 @@ impl Host {
         &self,
         ctx: &mut Ctx<'_>,
         ck: &str,
+        session: &str,
         reply: TurnReply,
         stream: Option<StreamState>,
     ) -> bool {
         if let Some(ended) = self.line_instead(ctx, ck, &reply, stream.as_ref()) {
+            if ctx.refusal_settled {
+                self.inner.runner.refusal_settled(session);
+            }
             return ended;
         }
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
@@ -6338,6 +6342,9 @@ impl Host {
                 } else if !says_line && let Some(id) = stream_id {
                     self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
                 }
+                // An approval can be answered in another thread, and recovery has no open
+                // mailbox, so use the session the decision belongs to.
+                self.inner.runner.refusal_settled(session);
                 true
             }
             TurnReply::Text(t) => {
@@ -6511,8 +6518,12 @@ impl Host {
         self.note_outage(&ctx.job.key, outage);
         // Only a retryable failure goes back to `pending` for another attempt. Any other is
         // settled now: the turn stays `running`, keeps why it failed, and `process` completes it.
-        let status = if retryable {
-            Some(self.inner.store.fail_turn(&ctx.job.key, &detail, max))
+        // One out of attempts stays `running` too while a clean start answers for it below.
+        let store = &self.inner.store;
+        let status = if retryable && outage {
+            Some(store.fail_turn(&ctx.job.key, &detail, max))
+        } else if retryable {
+            Some(store.fail_turn_before_clean_start(&ctx.job.key, &detail, max))
         } else {
             if let Err(e) = self.inner.store.note_turn_error(&ctx.job.key, &detail) {
                 // Settled without it, the failure would pass for an answer.
@@ -6576,7 +6587,14 @@ impl Host {
             // Settled without an answer: a recovery turn decides what to do about it, in the
             // agent's own words. If it fails too, `on_failure` runs again with `recovering`.
             self.recover(ctx, &detail, streak);
-            return !ctx.put_back;
+            if ctx.put_back {
+                return false;
+            }
+            if abandoned {
+                // A bound of no attempts abandons it now, unless the clean start was refused.
+                let _ = store.fail_turn(&ctx.job.key, &detail, 0);
+            }
+            return finished;
         }
         // Told at its first try that it will be tried again, they know: it still will be.
         if !self.told_earlier(&ctx.job.key, ctx.attempt) {
@@ -7747,7 +7765,13 @@ impl Host {
             for member in handled {
                 self.release(&member.key);
             }
-            self.finish_reply(ctx, ck, TurnReply::RefusalUnconfirmed, None);
+            self.finish_reply(
+                ctx,
+                ck,
+                &approved.session_id,
+                TurnReply::RefusalUnconfirmed,
+                None,
+            );
             return stop == ApprovalStop::Recorded && self.complete_stopped_answer(ctx);
         }
         self.close_mailbox(ck, &resumed.reply, &cancel, None);
@@ -7790,6 +7814,7 @@ impl Host {
                     return self.finish_reply(
                         ctx,
                         ck,
+                        &approved.session_id,
                         unless_cancelled(
                             &cancel,
                             TurnReply::Failed {
@@ -7803,7 +7828,13 @@ impl Host {
                         None,
                     );
                 }
-                return self.finish_reply(ctx, ck, unless_cancelled(&cancel, resumed.reply), None);
+                return self.finish_reply(
+                    ctx,
+                    ck,
+                    &approved.session_id,
+                    unless_cancelled(&cancel, resumed.reply),
+                    None,
+                );
             }
         };
         // Never mark the approval spent if its checkpoint is still retained in ArcStore
@@ -7847,7 +7878,13 @@ impl Host {
                                 ("how", json!("reconciled_next_approval")),
                             ],
                         );
-                        return self.finish_reply(ctx, ck, TurnReply::NeedsApproval(prompt), None);
+                        return self.finish_reply(
+                            ctx,
+                            ck,
+                            &approved.session_id,
+                            TurnReply::NeedsApproval(prompt),
+                            None,
+                        );
                     }
                     let how = if resumed.checkpoint_already_claimed
                         || is_already_claimed_approval_reply(&resumed.reply)
@@ -7874,6 +7911,7 @@ impl Host {
                     return self.finish_reply(
                         ctx,
                         ck,
+                        &approved.session_id,
                         unless_cancelled(
                             &cancel,
                             TurnReply::Failed {
@@ -7888,7 +7926,13 @@ impl Host {
                 (None, None) => {}
             }
         }
-        self.finish_reply(ctx, ck, unless_cancelled(&cancel, resumed.reply), None)
+        self.finish_reply(
+            ctx,
+            ck,
+            &approved.session_id,
+            unless_cancelled(&cancel, resumed.reply),
+            None,
+        )
     }
 
     /// A retired checkpoint can have a confirmed tool effect and a refused continuation.
@@ -7925,6 +7969,7 @@ impl Host {
         Some(self.finish_reply(
             ctx,
             ck,
+            &approved.session_id,
             TurnReply::Refused {
                 reason: reason.into(),
                 already_sent,
@@ -8062,7 +8107,13 @@ impl Host {
                 Level::Info,
                 &[("kind", json!("approval")), ("how", json!("next_approval"))],
             );
-            return self.finish_reply(ctx, ck, TurnReply::NeedsApproval(prompt), None);
+            return self.finish_reply(
+                ctx,
+                ck,
+                &approved.session_id,
+                TurnReply::NeedsApproval(prompt),
+                None,
+            );
         }
         self.emit(
             "decision_replayed",
@@ -11300,7 +11351,10 @@ impl Host {
             let now = self.now();
             let store = &self.inner.store;
             let joined = store.joined_to(&job.key).unwrap_or_default();
-            let _ = store.refuse_turn(&job.key, "refusal", None, &joined, &notes, now);
+            if (store.refuse_turn(&job.key, "refusal", None, &joined, &notes, now)).is_ok() {
+                let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+                (self.inner.runner).refusal_settled(&session_of(&ck, &job.params));
+            }
             return false;
         }
         // A message that joined a turn was answered by that turn's answer, unless its recovery gave

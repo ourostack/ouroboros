@@ -469,6 +469,10 @@ pub trait TurnRunner: Send + Sync {
         Vec::new()
     }
 
+    /// The host committed the refusal. A durable runner can now put independent
+    /// sends back in the chat without relying on the refused turn's guidance.
+    fn refusal_settled(&self, _session: &str) {}
+
     /// `on_delta` receives text as it is produced; a runner that cannot stream just returns
     /// the final text. Once it is ready to ask its model it calls [`CancelToken::may_ask`], and
     /// returns [`TurnReply::Silent`] when it may not: the person may still be writing.
