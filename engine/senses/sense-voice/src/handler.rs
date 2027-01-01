@@ -12,7 +12,7 @@ use crate::capabilities_of;
 use crate::dial::{Dialer, OUTCOME_WAIT, PlacedCall};
 use crate::opening::{Called, Due, Opening};
 use crate::outbox::Outbox;
-use crate::talk::{Act, THEM, Talk, WRITTEN, own_id};
+use crate::talk::{Act, ONE_BREATH, THEM, Talk, WRITTEN, own_id};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
     ActionRequest, ActionResult, Capabilities, DeliveryReceipt, HealthStatus, InboundParams,
@@ -237,6 +237,7 @@ pub struct ActiveCallState {
     audio_turn: Arc<Mutex<()>>,
     /// Order speech dispatch, stopping it and hangup without blocking audio or other calls.
     speech_turn: Arc<Mutex<()>>,
+    caller_since: Option<Instant>,
     /// Whether the actuator is currently refusing this call's caller audio.
     caller_audio_failing: bool,
     /// The agent placed this call.
@@ -270,6 +271,10 @@ const STREAM_CLOSED: &str = "stream_closed";
 /// action has. Chosen by the agent on issue 5606 on 2026-12-31; fairly sure.
 const FOLLOW_WAIT: Duration = Duration::from_secs(45);
 
+/// One hang-up's total wait for speech, including its last words. Chosen for #6076 by its
+/// implementation worker on 2027-01-01; a conservative guess matching #5990's ten-second wait.
+const HEARD_WAIT: Duration = Duration::from_secs(10);
+
 pub struct VoiceHandler {
     public_base_url: String,
     /// Tells this process from another agent's or another Mac's, which may hold the same Twilio
@@ -290,6 +295,7 @@ pub struct VoiceHandler {
     /// Recent receipts. A repeated reply gets its own back instead of playing twice, so
     /// `call_ended` means no attempt at that reply was ever spoken.
     receipts: Mutex<VecDeque<DeliveryReceipt>>,
+    receipt_turns: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     outbox: Arc<Outbox>,
     /// Whose phone it is, once the sense has said.
     agent_id: OnceLock<String>,
@@ -298,6 +304,7 @@ pub struct VoiceHandler {
     talks: Mutex<HashMap<String, Talk>>,
     /// Woken when one of them has something for the agent.
     talk_news: Condvar,
+    now: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl VoiceHandler {
@@ -323,11 +330,17 @@ impl VoiceHandler {
             speech_over: Condvar::new(),
             ended: Mutex::new(VecDeque::new()),
             receipts: Mutex::new(VecDeque::new()),
+            receipt_turns: Mutex::new(HashMap::new()),
             outbox: Arc::new(outbox),
             agent_id: OnceLock::new(),
             talks: Mutex::new(HashMap::new()),
             talk_news: Condvar::new(),
+            now: Arc::new(Instant::now),
         }
+    }
+
+    fn now(&self) -> Instant {
+        (self.now)()
     }
 
     pub(crate) fn belongs_to(&self, agent_id: &str) {
@@ -357,7 +370,7 @@ impl VoiceHandler {
         if !lock(&self.talks).contains_key(call_id) {
             return false;
         }
-        let now = Instant::now();
+        let now = self.now();
         let item = event["item_id"].as_str().unwrap_or("item");
         match event["type"].as_str().unwrap_or("") {
             "input_audio_buffer.speech_started" => {
@@ -415,6 +428,7 @@ impl VoiceHandler {
         let turn = self.speech_turn(call_id).ok();
         let _dispatch = turn.as_deref().map(lock);
         let interrupts = lock(&self.calls).get_mut(call_id).and_then(|call| {
+            call.caller_since = Some(self.now());
             // The opening is heard out.
             let opening = call.opening.as_mut().is_some_and(|o| o.talks(item));
             (!opening).then(|| call.floor.on_caller_speech_started(item))
@@ -423,9 +437,7 @@ impl VoiceHandler {
             let clear = cancel.as_ref().and_then(|c| c.twilio_clear_frame.as_ref());
             self.control.talked_over(call_id, clear)
         });
-        self.talk(call_id, |talk| {
-            talk.they_start(item, unplayed, Instant::now())
-        });
+        self.talk(call_id, |talk| talk.they_start(item, unplayed, self.now()));
         self.speech_over.notify_all();
     }
 
@@ -434,7 +446,7 @@ impl VoiceHandler {
         // Asked every few milliseconds, so it wakes nobody.
         let due = || {
             let mut talks = lock(&self.talks);
-            talks.get_mut(call_id)?.due(Instant::now())
+            talks.get_mut(call_id)?.due(self.now())
         };
         while let Some(act) = due() {
             match act {
@@ -502,7 +514,7 @@ impl VoiceHandler {
             let Some(talk) = talks.get_mut(&call_id) else {
                 return gone();
             };
-            talk.answer(&answer, Instant::now());
+            talk.answer(&answer, self.now());
         }
         loop {
             let now = Instant::now();
@@ -536,9 +548,7 @@ impl VoiceHandler {
     }
 
     pub(crate) fn talk_lost(&self, call_id: &str) {
-        self.talk(call_id, |talk| {
-            talk.ended("a lost connection", Instant::now())
-        });
+        self.talk(call_id, |talk| talk.ended("a lost connection", self.now()));
     }
 
     pub(crate) fn instance(&self) -> &str {
@@ -616,7 +626,7 @@ impl VoiceHandler {
             )?;
             // Before they can pick up, which is what looks for it.
             if let Some(words) = words.filter(|_| follow && self.control.talks()) {
-                let now = Instant::now();
+                let now = self.now();
                 let agent_id = self.agent_id.get().map_or("", String::as_str);
                 let talk = Talk::new(agent_id, to, &words, why, asked_as, now);
                 let mut talks = lock(&self.talks);
@@ -660,7 +670,7 @@ impl VoiceHandler {
         let talks = self.talk(call_id, |talk| {
             match params.transport_meta["dtmf_digit"].as_str() {
                 Some(digit) => talk.pressed(digit),
-                None => talk.connected(Instant::now()),
+                None => talk.connected(self.now()),
             }
         });
         if talks.is_some() && params.transport_meta["dtmf_digit"].is_string() {
@@ -720,6 +730,7 @@ impl VoiceHandler {
             cut_short: None,
             audio_turn: Arc::new(Mutex::new(())),
             speech_turn: Arc::new(Mutex::new(())),
+            caller_since: None,
             caller_audio_failing: false,
             placed: false,
             opening: None,
@@ -761,7 +772,7 @@ impl VoiceHandler {
             if talks && let Some(said) = opening.is_over() {
                 call.opening = None;
                 drop(calls);
-                self.talk(call_id, |talk| talk.opened(said, Instant::now()));
+                self.talk(call_id, |talk| talk.opened(said, self.now()));
                 return;
             }
             match due {
@@ -817,10 +828,11 @@ impl VoiceHandler {
 
     /// The model heard the caller stop talking.
     pub(crate) fn on_caller_stopped(&self, call_id: &str) {
-        if let Some(call) = lock(&self.calls).get_mut(call_id)
-            && let Some(opening) = &mut call.opening
-        {
-            opening.stops();
+        if let Some(call) = lock(&self.calls).get_mut(call_id) {
+            call.caller_since = None;
+            if let Some(opening) = &mut call.opening {
+                opening.stops();
+            }
         }
     }
 
@@ -868,6 +880,7 @@ impl VoiceHandler {
         let (cancel, turn) = {
             let mut calls = lock(&self.calls);
             let call = calls.get_mut(call_id)?;
+            call.caller_since = Some(self.now());
             if call.opening.as_mut().is_some_and(|o| o.talks(item_id)) {
                 return None;
             }
@@ -931,9 +944,7 @@ impl VoiceHandler {
         if is_opening(response_id, call_id) {
             self.opening_over(call_id, whole);
         }
-        self.talk(call_id, |talk| {
-            talk.heard(response_id, whole, Instant::now())
-        });
+        self.talk(call_id, |talk| talk.heard(response_id, whole, self.now()));
         self.speech_over.notify_all();
     }
 
@@ -949,6 +960,7 @@ impl VoiceHandler {
     pub fn on_realtime_socket_drop(&self, call_id: &str, now: u64) -> Option<LinkState> {
         let mut calls = lock(&self.calls);
         let call = calls.get_mut(call_id)?;
+        call.caller_since = None;
         let _ = call.link.on_socket_drop(now);
         call.floor.on_caller_unheard();
         // The next session never says that they stopped.
@@ -961,7 +973,7 @@ impl VoiceHandler {
     /// Everything a new model session has to know of a call it talks on, to send before it hears
     /// any of their words: it answers those by itself.
     pub(crate) fn catch_up(&self, call_id: &str) -> Vec<Value> {
-        self.talk(call_id, |talk| talk.restored(Instant::now()))
+        self.talk(call_id, |talk| talk.restored(self.now()))
             .unwrap_or_default()
     }
 
@@ -983,25 +995,33 @@ impl VoiceHandler {
             .count()
     }
 
-    /// Waits, however long it takes, until nothing the agent said is still playing to the caller.
-    /// An error, which says the line is open, if they talked over it.
-    fn until_heard(&self, call_id: &str) -> Result<(), RpcError> {
+    /// Waits within the hang-up's deadline for playback, without claiming an unconfirmed answer
+    /// was heard or clearing it. A caller who cuts in keeps the line open.
+    fn until_heard(&self, call_id: &str, deadline: Instant) -> Result<(), RpcError> {
+        let mut calls = lock(&self.calls);
         let mut talked_over = None;
-        let calls = self
-            .speech_over
-            .wait_while(lock(&self.calls), |calls| {
-                calls.get(call_id).is_some_and(|c| {
-                    let count = c.floor.speech_starts();
-                    *talked_over.get_or_insert(count) == count
-                        && c.floor.active_response_id().is_some()
-                })
-            })
-            .unwrap_or_else(PoisonError::into_inner);
-        let call = calls.get(call_id).ok_or_else(|| self.gone(call_id))?;
-        if talked_over == Some(call.floor.speech_starts()) {
-            Ok(())
-        } else {
-            Err(still_open("they were talking"))
+        loop {
+            let call = calls.get(call_id).ok_or_else(|| self.gone(call_id))?;
+            let count = call.floor.speech_starts();
+            if *talked_over.get_or_insert(count) != count {
+                return Err(still_open("they were talking"));
+            }
+            if call.floor.active_response_id().is_none() {
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(self.now());
+            if left.is_zero() {
+                let mut error = still_open("playback completion is not confirmed");
+                error
+                    .message
+                    .push_str(". Wait for speech to finish, then retry voice_end_call");
+                return Err(error);
+            }
+            calls = self
+                .speech_over
+                .wait_timeout(calls, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
@@ -1015,19 +1035,27 @@ impl VoiceHandler {
         why: &str,
         agreed: impl Fn() -> bool,
     ) -> Result<Value, RpcError> {
+        let deadline = self.now() + HEARD_WAIT;
         let speech_starts = || {
-            let calls = lock(&self.calls);
-            calls.get(call_id).map(|c| c.floor.speech_starts())
+            let mut calls = lock(&self.calls);
+            let call = calls.get_mut(call_id).ok_or_else(|| self.gone(call_id))?;
+            if let Some(since) = call.caller_since {
+                if self.now().saturating_duration_since(since) <= ONE_BREATH {
+                    return Err(still_open("they were talking"));
+                }
+                call.floor.on_caller_unheard();
+            }
+            Ok(call.floor.speech_starts())
         };
-        let before = speech_starts();
-        self.until_heard(call_id)?;
+        let before = speech_starts()?;
+        self.until_heard(call_id, deadline)?;
         if let Some(words) = last_words {
             let id = format!("last:{call_id}:{}", now_ms());
             let said = self.speak_through_floor(call_id, &id, &without_code(words))?;
             if matches!(said, Speech::Held(_)) {
                 return Err(still_open("they were talking"));
             }
-            self.until_heard(call_id)?;
+            self.until_heard(call_id, deadline)?;
             let calls = lock(&self.calls);
             if calls.get(call_id).and_then(|c| c.cut_short.as_ref()) == Some(&id) {
                 return Err(still_open("the voice model broke off"));
@@ -1038,8 +1066,8 @@ impl VoiceHandler {
         // playing while Twilio hangs up.
         let _dispatch = loop {
             let dispatch = lock(&turn);
-            let spoke = speech_starts().is_some_and(|now| Some(now) != before);
-            if (before.is_some() && spoke) || !agreed() {
+            let spoke = speech_starts()? != before;
+            if spoke || !agreed() {
                 return Err(still_open("they were talking"));
             }
             let quiet = |c: &ActiveCallState| c.floor.active_response_id().is_none();
@@ -1047,7 +1075,7 @@ impl VoiceHandler {
                 break dispatch;
             }
             drop(dispatch);
-            self.until_heard(call_id)?;
+            self.until_heard(call_id, deadline)?;
         };
         // Hang up first: if the line does not drop, the call and its floor stay as they were.
         self.control.hangup(call_id, why).map_err(|mut e| {
@@ -1090,7 +1118,7 @@ impl VoiceHandler {
             let heard = json!({"type": "input_audio_buffer.commit"});
             let _ = self.control.tell_model(call_id, heard);
         }
-        self.talk(call_id, |talk| talk.ended(who, Instant::now()));
+        self.talk(call_id, |talk| talk.ended(who, self.now()));
         let teardown = call.floor.request_hangup();
         if let Some(frame) = &teardown.cancel_frame {
             let _ = self.stop_speech(
@@ -1399,12 +1427,25 @@ impl SenseHandler for VoiceHandler {
 
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let response_id = format!("resp:{}", p.idempotency_key);
-        let mut receipts = lock(&self.receipts);
-        if let Some(r) = receipts
-            .iter()
-            .find(|r| r.external_message_id == response_id)
-        {
-            return Ok(r.clone());
+        let cached = || {
+            lock(&self.receipts)
+                .iter()
+                .find(|r| r.external_message_id == response_id)
+                .cloned()
+        };
+        if let Some(receipt) = cached() {
+            return Ok(receipt);
+        }
+        // Serialize only retries of this key, including retries naming another call. No global
+        // receipt lock is kept while a call's dispatch or its actuator waits.
+        let turn = {
+            let mut turns = lock(&self.receipt_turns);
+            turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+            Arc::clone(turns.entry(response_id.clone()).or_default())
+        };
+        let _reply = lock(&turn);
+        if let Some(receipt) = cached() {
+            return Ok(receipt);
         }
         match self.speak_through_floor(&p.conversation_id, &response_id, &without_code(&p.text))? {
             Speech::Spoken => {
@@ -1413,6 +1454,7 @@ impl SenseHandler for VoiceHandler {
                     delivered_at: now_ms(),
                     other_message_ids: vec![],
                 };
+                let mut receipts = lock(&self.receipts);
                 receipts.push_front(receipt.clone());
                 receipts.truncate(512);
                 Ok(receipt)
@@ -1444,6 +1486,9 @@ mod tests {
         stopping: Sender<()>,
         stop: Mutex<Receiver<()>>,
         hangups: Mutex<u32>,
+        hangup_wait: Option<(Sender<()>, Mutex<Receiver<()>>)>,
+        spoken: Mutex<Vec<String>>,
+        on_speak: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl CallControlSink for SlowToStop {
@@ -1460,7 +1505,11 @@ mod tests {
         fn tell_model(&self, _: &str, _: Value) -> Result<(), RpcError> {
             Ok(())
         }
-        fn speak(&self, _: &str, _: &str, _: &str) -> Result<(), RpcError> {
+        fn speak(&self, call: &str, _: &str, _: &str) -> Result<(), RpcError> {
+            lock(&self.spoken).push(call.into());
+            if let Some(on_speak) = &self.on_speak {
+                on_speak();
+            }
             Ok(())
         }
         fn forward_caller_audio(&self, _: &str, _: &AudioChunk) -> Result<(), RpcError> {
@@ -1477,8 +1526,308 @@ mod tests {
         }
         fn hangup(&self, _: &str, _: &str) -> Result<(), RpcError> {
             *lock(&self.hangups) += 1;
+            if let Some((started, gate)) = &self.hangup_wait {
+                started.send(()).unwrap();
+                lock(gate).recv_timeout(Duration::from_secs(60)).unwrap();
+            }
             Ok(())
         }
+    }
+
+    fn synthetic_handler() -> (VoiceHandler, Arc<SlowToStop>) {
+        let (stopping, _) = channel();
+        let (_, stop) = channel();
+        let line = Arc::new(SlowToStop {
+            stopping,
+            stop: Mutex::new(stop),
+            hangups: Mutex::new(0),
+            hangup_wait: None,
+            spoken: Mutex::default(),
+            on_speak: None,
+        });
+        let handler = VoiceHandler::new(
+            "https://voice.example.test",
+            ReconnectConfig::default(),
+            Arc::clone(&line) as _,
+            Arc::new(NullSink),
+            Arc::default(),
+        );
+        (handler, line)
+    }
+
+    fn synthetic_outbound(call: &str, key: &str) -> OutboundParams {
+        use ouro_sense_sdk::{Limits, OutboundKind, testing::MockHost};
+        let (host, _) = MockHost::new("synthetic", Limits::default(), false);
+        OutboundParams {
+            meta: host.meta(),
+            idempotency_key: key.into(),
+            transport: "voice_pstn".into(),
+            conversation_id: call.into(),
+            thread_id: None,
+            in_reply_to: None,
+            kind: OutboundKind::Message,
+            stream_id: None,
+            text: "Synthetic answer".into(),
+            composed_ui: None,
+            attachments: vec![],
+        }
+    }
+
+    fn synthetic_end(call: &str) -> ActionRequest {
+        ActionRequest {
+            meta: synthetic_outbound(call, "metadata").meta,
+            request_id: "synthetic-hangup".into(),
+            action: ouro_sense_sdk::ActionName::VoiceEndCall,
+            args: json!({"call_id": call}),
+            deadline: now_ms() + 60_000,
+        }
+    }
+
+    #[test]
+    fn speech_already_in_progress_keeps_the_line_open_but_noise_expires() {
+        let start = Instant::now();
+        for elapsed in [
+            Duration::ZERO,
+            Duration::from_secs(29),
+            Duration::from_secs(31),
+        ] {
+            let (mut handler, line) = synthetic_handler();
+            let time = Arc::new(Mutex::new(start));
+            let clock = Arc::clone(&time);
+            handler.now = Arc::new(move || *lock(&clock));
+            handler.register_call("CA1", "voice_pstn", "synthetic", None);
+            handler.on_caller_speech("CA1", "still-talking", None);
+            // A transcript alone does not mean they have stopped making sound.
+            handler.on_caller_transcript("CA1", "still-talking");
+            *lock(&time) = start + elapsed;
+            let result = handler.execute_action(&synthetic_end("CA1"));
+            eprintln!(
+                "synthetic speech at {elapsed:?}: {}",
+                serde_json::to_string(&result).unwrap()
+            );
+            if elapsed < Duration::from_secs(30) {
+                assert!(
+                    result.error.is_some(),
+                    "hung up during current speech at {elapsed:?}"
+                );
+                assert_eq!(*lock(&line.hangups), 0);
+                assert_eq!(handler.active_calls(), 1);
+                handler.on_caller_stopped("CA1");
+                assert!(
+                    handler
+                        .execute_action(&synthetic_end("CA1"))
+                        .error
+                        .is_none()
+                );
+            } else {
+                assert!(
+                    result.error.is_none(),
+                    "an unbroken noisy line must not hold forever"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_response_done_returns_with_the_line_and_answer_intact() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (mut handler, line) = synthetic_handler();
+        let start = Instant::now();
+        let reads = AtomicUsize::new(0);
+        handler.now = Arc::new(move || {
+            start
+                + Duration::from_secs(if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    0
+                } else {
+                    11
+                })
+        });
+        handler.register_call("CA1", "voice_pstn", "synthetic", None);
+        handler.on_assistant_speech_started("CA1", "owed-answer");
+        let handler = Arc::new(handler);
+        let (sent, received) = channel();
+        std::thread::scope(|scope| {
+            let worker = Arc::clone(&handler);
+            scope.spawn(move || {
+                sent.send(worker.execute_action(&synthetic_end("CA1")))
+                    .unwrap();
+            });
+            // A watchdog only: the product's ten seconds elapse on the injected clock.
+            let bounded = received.recv_timeout(Duration::from_secs(60));
+            let intact =
+                lock(&handler.calls)["CA1"].floor.active_response_id() == Some("owed-answer");
+            let hangups = *lock(&line.hangups);
+            // Always release the old implementation too, so a red reproduction leaves no worker.
+            handler.on_assistant_speech_done("CA1", "owed-answer");
+            let result = bounded.unwrap_or_else(|_| {
+                let _ = received.recv_timeout(Duration::from_secs(60));
+                panic!("hang-up ignored its elapsed deadline without response.done")
+            });
+            eprintln!(
+                "synthetic missing response.done: {}",
+                serde_json::to_string(&result).unwrap()
+            );
+            let error = result.error.unwrap();
+            assert!(error.message.contains("still open"), "{error:?}");
+            assert!(error.message.contains("not confirmed"), "{error:?}");
+            assert!(intact);
+            assert_eq!(hangups, 0);
+        });
+        assert!(
+            handler
+                .execute_action(&synthetic_end("CA1"))
+                .error
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn another_call_progresses_while_hangup_and_a_reply_wait() {
+        let (mut handler, mut line) = synthetic_handler();
+        let (started, entered) = channel();
+        let (release, gate) = channel();
+        // The handler owns the other reference; rebuild with the gated actuator.
+        drop(handler);
+        Arc::get_mut(&mut line).unwrap().hangup_wait = Some((started, Mutex::new(gate)));
+        handler = VoiceHandler::new(
+            "https://voice.example.test",
+            ReconnectConfig::default(),
+            Arc::clone(&line) as _,
+            Arc::new(NullSink),
+            Arc::default(),
+        );
+        handler.register_call("CA1", "voice_pstn", "synthetic-one", None);
+        handler.register_call("CA2", "voice_pstn", "synthetic-two", None);
+        let turn = handler.speech_turn("CA1").unwrap();
+        let (sent, received) = channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| handler.hang_up("CA1", None, "test", || true));
+            entered.recv_timeout(Duration::from_secs(60)).unwrap();
+            scope.spawn(|| handler.outbound(synthetic_outbound("CA1", "blocked")));
+            let watchdog = Instant::now() + Duration::from_secs(60);
+            while Arc::strong_count(&turn) < 4 && Instant::now() < watchdog {
+                std::thread::yield_now();
+            }
+            scope.spawn(|| {
+                sent.send(handler.outbound(synthetic_outbound("CA2", "independent")))
+                    .unwrap();
+            });
+            let waiting = Arc::strong_count(&turn) >= 4;
+            let independent = received.recv_timeout(Duration::from_secs(60));
+            release.send(()).unwrap();
+            assert!(
+                waiting,
+                "the first call's reply never reached its dispatch wait"
+            );
+            let receipt = independent
+                .expect("another call waited behind this call's hang-up")
+                .unwrap();
+            assert_eq!(receipt.external_message_id, "resp:independent");
+        });
+        assert_eq!(&*lock(&line.spoken), &["CA2"]);
+    }
+
+    #[test]
+    fn last_words_share_the_first_replies_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (handler, mut line) = synthetic_handler();
+        drop(handler);
+        let start = Instant::now();
+        let time = Arc::new(Mutex::new(start + Duration::from_secs(6)));
+        let clock = Arc::clone(&time);
+        Arc::get_mut(&mut line).unwrap().on_speak = Some(Box::new(move || {
+            *lock(&clock) = start + Duration::from_secs(11);
+        }));
+        let mut handler = VoiceHandler::new(
+            "https://voice.example.test",
+            ReconnectConfig::default(),
+            Arc::clone(&line) as _,
+            Arc::new(NullSink),
+            Arc::default(),
+        );
+        let (waiting, reached_wait) = channel();
+        let reads = AtomicUsize::new(0);
+        handler.now = Arc::new(move || match reads.fetch_add(1, Ordering::SeqCst) {
+            0 => start,
+            n => {
+                if n == 1 {
+                    waiting.send(()).unwrap();
+                }
+                *lock(&time)
+            }
+        });
+        handler.register_call("CA1", "voice_pstn", "synthetic", None);
+        handler.on_assistant_speech_started("CA1", "answer");
+        let (sent, received) = channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                sent.send(handler.hang_up("CA1", Some("Goodbye."), "test", || true))
+                    .unwrap();
+            });
+            reached_wait.recv_timeout(Duration::from_secs(60)).unwrap();
+            handler.on_assistant_speech_done("CA1", "answer");
+            let result = received.recv_timeout(Duration::from_secs(60));
+            let intact = lock(&handler.calls)["CA1"]
+                .floor
+                .active_response_id()
+                .is_some_and(|id| id.starts_with("last:"));
+            if result.is_err() {
+                let id = lock(&handler.calls)["CA1"]
+                    .floor
+                    .active_response_id()
+                    .unwrap()
+                    .to_string();
+                handler.on_assistant_speech_done("CA1", &id);
+            }
+            let error = result.unwrap().unwrap_err();
+            assert!(error.message.contains("not confirmed"), "{error:?}");
+            assert!(intact);
+            assert_eq!(*lock(&line.hangups), 0);
+        });
+    }
+
+    #[test]
+    fn concurrent_retries_keep_one_receipt_even_across_calls_and_after_end() {
+        let (handler, mut line) = synthetic_handler();
+        drop(handler);
+        let (started, playing) = channel();
+        let (release, gate) = channel();
+        let gate = Mutex::new(gate);
+        Arc::get_mut(&mut line).unwrap().on_speak = Some(Box::new(move || {
+            started.send(()).unwrap();
+            lock(&gate).recv_timeout(Duration::from_secs(60)).unwrap();
+        }));
+        let handler = VoiceHandler::new(
+            "https://voice.example.test",
+            ReconnectConfig::default(),
+            Arc::clone(&line) as _,
+            Arc::new(NullSink),
+            Arc::default(),
+        );
+        handler.register_call("CA1", "voice_pstn", "synthetic-one", None);
+        handler.register_call("CA2", "voice_pstn", "synthetic-two", None);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| handler.outbound(synthetic_outbound("CA1", "same")));
+            playing.recv_timeout(Duration::from_secs(60)).unwrap();
+            let retry = scope.spawn(|| handler.outbound(synthetic_outbound("CA2", "same")));
+            let turn = Arc::clone(&lock(&handler.receipt_turns)["resp:same"]);
+            let watchdog = Instant::now() + Duration::from_secs(60);
+            while Arc::strong_count(&turn) < 4 && Instant::now() < watchdog {
+                std::thread::yield_now();
+            }
+            let waiting = Arc::strong_count(&turn) >= 4;
+            release.send(()).unwrap();
+            let first = first.join().unwrap().unwrap();
+            let retry = retry.join().unwrap().unwrap();
+            assert!(waiting, "the concurrent retry never reached its key's wait");
+            assert_eq!(first, retry);
+            handler.end_call("CA1");
+            assert_eq!(
+                handler.outbound(synthetic_outbound("CA1", "same")).unwrap(),
+                first
+            );
+        });
+        assert_eq!(&*lock(&line.spoken), &["CA1"]);
     }
 
     /// The hang-up starts between the two things that say they've begun to talk.
@@ -1490,6 +1839,9 @@ mod tests {
             stopping,
             stop: Mutex::new(told_to),
             hangups: Mutex::new(0),
+            hangup_wait: None,
+            spoken: Mutex::default(),
+            on_speak: None,
         });
         let handler = Arc::new(VoiceHandler::new(
             "https://voice.example.test",

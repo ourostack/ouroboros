@@ -32,7 +32,7 @@ const GIVE_UP: Duration = Duration::from_secs(600);
 /// How long one unbroken sound from them counts as somebody talking. Nobody goes this long without
 /// the half second's pause that ends it, but hold music and a noisy line do, and then the model has
 /// to be able to act. Chosen by the agent on issue 5606 on 2026-12-31; fairly sure.
-const ONE_BREATH: Duration = Duration::from_secs(30);
+pub(crate) const ONE_BREATH: Duration = Duration::from_secs(30);
 /// How long the model gets to begin a response, and how long after it refused one it is asked
 /// again. Its own answer to what they said can be on the way. Chosen by the agent on issue 5606 on
 /// 2026-12-31; fairly sure: it began within two seconds on every trial call.
@@ -770,6 +770,20 @@ impl Talk {
             }
             return;
         }
+        if now - self.they_last_spoke > GIVE_UP
+            && self.running.is_none()
+            && self.playing.is_empty()
+            && !self.they_talk(now)
+            && self.leaving.is_none()
+        {
+            self.wanted = None;
+            self.asked_for = None;
+            self.leaving = Some(Leaving {
+                call: None,
+                going: false,
+            });
+            return;
+        }
         let busy = self.running.is_some()
             || self.asked_for.is_some()
             || self.wanted.is_some()
@@ -782,13 +796,6 @@ impl Talk {
         self.nudges += 1;
         self.quiet_since = now;
         let silent = now - self.they_last_spoke;
-        if silent > GIVE_UP {
-            self.leaving = Some(Leaving {
-                call: None,
-                going: false,
-            });
-            return;
-        }
         let silent = silent.as_secs();
         let note = match self.talking {
             Some(_) => format!(
@@ -1266,6 +1273,53 @@ mod tests {
         talk.they_start("so", 0, now + 8 * SECOND);
         talk.note("Four", now + 8 * SECOND);
         assert_eq!(told(&mut talk, now + 8 * SECOND), ("Four".into(), false));
+    }
+
+    #[test]
+    fn persistent_creation_refusal_cannot_postpone_ten_minute_give_up() {
+        let (mut talk, start) = talking();
+        talk.note("Answer them", start);
+        let mut left = false;
+        for half_second in 0..=1_204 {
+            let now = start + Duration::from_millis(half_second * 500);
+            for act in all(&mut talk, now) {
+                match act {
+                    Act::Tell(frame) if frame["type"] == "response.create" => {
+                        talk.model(&json!({"type": "error", "error": {"event_id": ASKED}}), now);
+                    }
+                    Act::HangUp => {
+                        assert!(now > start + GIVE_UP);
+                        left = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(left, "creation refusals kept a silent call busy forever");
+        assert!(all(&mut talk, start + GIVE_UP + SECOND * 3).is_empty());
+    }
+
+    #[test]
+    fn ten_minute_give_up_does_not_cut_unfinished_or_unheard_speech() {
+        let (mut talk, start) = talking();
+        talk.model(
+            &json!({"type": "response.created", "response": {"id": "r1"}}),
+            start,
+        );
+        talk.model(
+            &json!({"type": "response.output_audio.delta", "response_id": "r1",
+                "item_id": "answer", "content_index": 0, "bytes": 160}),
+            start,
+        );
+        let now = start + GIVE_UP + SECOND;
+        assert!(!all(&mut talk, now).contains(&Act::HangUp));
+        talk.model(
+            &json!({"type": "response.done", "response": {"id": "r1"}}),
+            now,
+        );
+        assert!(!all(&mut talk, now).contains(&Act::HangUp));
+        talk.heard(&own_id("r1"), true, now);
+        assert!(all(&mut talk, now).contains(&Act::HangUp));
     }
 
     #[test]
