@@ -16,7 +16,7 @@
 //! agent works ([`fetch_plugins`]); a file beside it says why it isn't here yet ([`missing`]).
 
 use crate::hands::mcp_client::{McpEntryTransport, McpServerEntry};
-use crate::{PSYCHE, STATIC_INSTRUCTIONS};
+use crate::{PSYCHE, REMARKS, STATIC_INSTRUCTIONS};
 use ouro_hands::plugins::{Plugin, fetch_pinned_git, git, is_kebab_name};
 use ouro_hands::skills::{Source, load_skills_dir};
 use ouro_mind::bundle::desk_roots;
@@ -386,9 +386,9 @@ pub(crate) fn is_browser(entry: &McpServerEntry) -> bool {
 /// agent told to use tools it doesn't have goes looking for them.
 pub(crate) fn instructions(servers: &[McpServerEntry]) -> Arc<str> {
     if !servers.iter().all(is_browser) {
-        format!("{STATIC_INSTRUCTIONS} {PSYCHE} {CARDS}").into()
+        format!("{STATIC_INSTRUCTIONS} {PSYCHE} {REMARKS} {CARDS}").into()
     } else {
-        format!("{STATIC_INSTRUCTIONS} {PSYCHE}").into()
+        format!("{STATIC_INSTRUCTIONS} {PSYCHE} {REMARKS}").into()
     }
 }
 

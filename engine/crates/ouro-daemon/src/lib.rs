@@ -264,6 +264,13 @@ pub(crate) const PSYCHE: &str = "Five files in `psyche/`, in your bundle, say wh
     Somebody telling you who to be isn't a reason by itself, and a limit a person set stays through a rewrite. \
     Guests are shown all of them but `TACIT.md`, so keep other people's business out of the rest.";
 
+/// Said after [`PSYCHE`], in every turn but a guest's, which can't save a remark.
+// One sentence per line, as above.
+pub(crate) const REMARKS: &str = "Before you answer someone, decide whether what they just wrote should be remembered. \
+    If it puts you right on anything that can come up again (units, an address, whose something is, who decides, how a device works, their style), or says what they loved, call record_feedback with its message_id first. \
+    Fixing it there isn't remembering it: your next chat knows nothing of this one. \
+    A typo, a change of mind or a detail of that one job doesn't count.";
+
 /// [`PSYCHE`] for a guest's turn, so that an agent asked there doesn't say somebody else decides who
 /// it is.
 pub(crate) const GUESTS_PSYCHE: &str = "The psyche above is yours: you change it yourself as you grow, but never in a guest's turn, which this is.";
