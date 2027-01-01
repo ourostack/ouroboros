@@ -4,7 +4,7 @@
 use crate::SkillTools;
 use ouro_core::{
     CancelToken, ContentBlock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
-    available_tool_name, offered_tools,
+    Trust, available_tool_name, offered_tools,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +23,10 @@ const FRONT: &[&str] = &[
     "hand_off",
     "load_skill",
 ];
+/// How a Friend's chat gets somebody a thing it can't open. Nothing makes the agent look for it: its
+/// own searches come back empty, and it turns the person away. So it's loaded for a Friend whatever
+/// the agent's own list says.
+const FOR_A_FRIEND: &str = "family_request";
 // 8 matches: Ari 2026-12-26, keep the v1 search size in #3805; documented target, not a measured optimum.
 const RESULTS: usize = 8;
 
@@ -67,11 +71,12 @@ impl Hidden {
         self.connectors.push(entry);
     }
 
-    fn defer(&self, tools: &mut [ToolDescriptor]) {
+    fn defer(&self, tools: &mut [ToolDescriptor], trust: Trust) {
         let spawn = self.front.contains("hand_off") && !tools.iter().any(|d| d.name == "hand_off");
         for d in tools {
             d.defer_loading = !(d.name == "rest"
                 || (spawn && d.name == "subagent_spawn")
+                || (trust == Trust::Friend && d.name == FOR_A_FRIEND)
                 || self.front.contains(&d.name));
         }
     }
@@ -290,9 +295,9 @@ impl ToolExecutor for Hidden {
         tools
     }
 
-    fn describe_offered(&self, tools: &mut [ToolDescriptor]) {
+    fn describe_offered(&self, tools: &mut [ToolDescriptor], trust: Trust) {
         if let Some((find, catalog)) = tools.split_last_mut() {
-            self.defer(catalog);
+            self.defer(catalog, trust);
             if self.skills.is_some() && catalog.iter().any(|t| t.name == "load_skill") {
                 find.description
                     .push_str(" For skills, call load_skill by name.");

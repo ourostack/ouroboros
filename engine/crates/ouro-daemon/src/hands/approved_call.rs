@@ -2,7 +2,9 @@
 //! isn't spent on a tool nobody lists yet.
 
 use super::mcp_client::{McpClientTools, names_server};
-use ouro_core::{CancelToken, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::{
+    CancelToken, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -76,8 +78,8 @@ impl ToolExecutor for NotStarted {
         self.tools.descriptors()
     }
 
-    fn describe_offered(&self, tools: &mut [ToolDescriptor]) {
-        self.tools.describe_offered(tools);
+    fn describe_offered(&self, tools: &mut [ToolDescriptor], trust: Trust) {
+        self.tools.describe_offered(tools, trust);
     }
 
     fn why_missing(&self, tool: &str) -> Option<String> {

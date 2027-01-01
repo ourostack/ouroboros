@@ -1,0 +1,1 @@
+When a friend asks your agent for something their chat can't open, the agent again says it's on it and has a turn that can open it send it. Since tools began loading only when needed, it searched, found nothing, and asked the friend what they meant or sent them to you.
