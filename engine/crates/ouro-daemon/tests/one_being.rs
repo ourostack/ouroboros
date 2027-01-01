@@ -1539,6 +1539,56 @@ fn call_as(
     serde_json::from_str(&content).unwrap_or(serde_json::Value::String(content))
 }
 
+/// On a kernel without Landlock, a turn doctor wakes is refused a command, and hands it on with
+/// `family_request` to a turn that runs it, with nobody asked and its own refusal unchanged.
+#[test]
+fn a_fix_an_own_turn_has_no_shell_for_is_run_by_the_family_turn_it_asks_for() {
+    use ouro_daemon::{BackgroundScheduler, SchedulerConfig};
+    use ouro_sandbox::{Capabilities, HostOs, Sandbox};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let unconfined = Sandbox::with_capabilities(Capabilities {
+        os: HostOs::Linux,
+        native: None,
+        containers: Vec::new(),
+    });
+    let d = Arc::new(
+        Daemon::open(&root)
+            .unwrap()
+            .with_sandbox(Arc::new(unconfined)),
+    );
+    let doctor = "mcp:local:doctor";
+    let fix = json!({"command": "echo mended"});
+    let refused = call_as(&d, doctor, Trust::Own, "shell", fix.clone()).to_string();
+    assert!(refused.contains("sandbox_unavailable"), "{refused}");
+    let ask = json!({"step": "Run `echo mended`", "why": "doctor is red", "evidence": "its line"});
+    let id = call_as(&d, doctor, Trust::Own, "family_request", ask)["id"].clone();
+
+    let settle = json!({"id": id, "status": "done"});
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        move |_, step| {
+            let (tool, input) = match step {
+                0 => ("shell", fix.clone()),
+                1 => ("family_request", settle.clone()),
+                _ => ("rest", json!({"reason": "settled"})),
+            };
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::tool_use(format!("fix-{step}"), tool, input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        },
+    )));
+    let ran = BackgroundScheduler::new(d.clone(), model.clone(), SchedulerConfig::default()).tick();
+    assert_eq!(ran.tasks_ran.len(), 1, "{ran:?}");
+    let seen = format!("{:?}", model.requests()[1].messages);
+    assert!(
+        seen.contains("mended") && !seen.contains("sandbox_unavailable"),
+        "{seen}"
+    );
+    let receipt = call_as(&d, doctor, Trust::Own, "family_request", json!({"id": id}));
+    assert_eq!(receipt["status"], "done", "{receipt}");
+}
+
 #[test]
 fn a_family_request_with_only_a_short_title_never_guesses_the_target() {
     let dir = tempfile::tempdir().unwrap();

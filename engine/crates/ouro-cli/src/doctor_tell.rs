@@ -115,6 +115,8 @@ pub(crate) struct Run {
     pub booted_ms: Option<u64>,
     /// The agent's copies, as [`copies::report`] lists them.
     pub copies: Value,
+    /// Why the turn that hears this has no shell, when this machine can't give it one.
+    pub no_shell: Option<String>,
 }
 
 /// The member to tell: a v2 agent on this machine.
@@ -390,6 +392,7 @@ fn receipt_failed(
     fresh: &[(String, &Member, &Line)],
     left: &[String],
     error: &str,
+    no_shell: Option<&str>,
     send: &dyn Fn(&str, &str) -> Result<(), String>,
 ) -> Value {
     let other: Vec<_> = fresh
@@ -409,6 +412,7 @@ fn receipt_failed(
                 None,
                 left,
                 "`ouro-v2 doctor --all`",
+                no_shell,
             ),
             &format!("doctor:{}", now_ms()),
         )
@@ -478,7 +482,9 @@ fn cleared_line(
 /// The message the agent gets: each newly red line with its fix, what `cleared` (each a
 /// [`cleared_line`]), then what doctor `repaired`, since a repair can change the agent's own files.
 /// `earlier` has what goes before a line the agent was told of before, and `left` says which red
-/// lines aren't here ([`peers::settling_note`]).
+/// lines aren't here ([`peers::settling_note`]). `no_shell` is why the turn that hears this has no
+/// shell: it is told where a fix that takes a command can run.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn message(
     fresh: &[(String, &Member, &Line)],
     cleared: &[String],
@@ -487,6 +493,7 @@ pub(crate) fn message(
     restart: Option<(u64, Vec<String>)>,
     left: &[String],
     whole: &str,
+    no_shell: Option<&str>,
 ) -> String {
     let mut out = Vec::new();
     if let Some((at_ms, starting)) = restart {
@@ -506,6 +513,22 @@ pub(crate) fn message(
             peers::SAY_AGAIN.as_secs() / 3600,
             STAYS_GREEN.as_secs() / 3600
         ));
+        if let Some(why) = no_shell
+            && fresh
+                .iter()
+                .any(|(_, _, l)| l.fix.is_some() && actionable(l))
+        {
+            // The same step left twice from here is one request, and starts nothing again.
+            let at = ouro_arc::format_iso8601_utc(now_ms());
+            out.push(format!(
+                "This turn has no shell, so don't try a command in it: this machine can't confine \
+                 one ({why}). Where one of your other tools makes the fix, use that. Leave a fix \
+                 that is yours to make and takes a command with `family_request`, with its line as \
+                 the `evidence` and `{at}` in the `step`, so a fix left before isn't taken for \
+                 this one: a turn of yours that has a shell then starts by itself, checks it and \
+                 runs it."
+            ));
+        }
         for (k, m, l) in fresh {
             let still = earlier.get(k).map_or("", String::as_str);
             let fix = match (&l.fix, &l.actor) {
@@ -1078,6 +1101,7 @@ pub(crate) fn tell(
                 &fresh,
                 &left,
                 &format!("cannot lock doctor notice state: {error}"),
+                run.no_shell.as_deref(),
                 send,
             );
         }
@@ -1097,7 +1121,7 @@ pub(crate) fn tell(
             "cleared": cleared.len(), "told_meanwhile": true});
     }
     if let Some(error) = receipt_error {
-        return receipt_failed(target, &fresh, &left, &error, send);
+        return receipt_failed(target, &fresh, &left, &error, run.no_shell.as_deref(), send);
     }
     if fresh.is_empty()
         && cleared.is_empty()
@@ -1249,6 +1273,7 @@ pub(crate) fn tell(
                     if has_gap { None } else { restart.clone() },
                     &left,
                     &whole,
+                    run.no_shell.as_deref(),
                 )
             });
         let now = now_ms();
@@ -1578,7 +1603,8 @@ mod tests {
                 &told,
                 None,
                 &[],
-                "`ouro-v2 doctor --all`"
+                "`ouro-v2 doctor --all`",
+                None
             ),
             "Doctor: 1 red line(s) for you. Reminders after 6 hours skip fixes that need a person or have an open owner. You'll hear once a line has stayed green for 3 hours. One that is red again sooner for the same problem is counted until the next reminder, unless it is about messages.\n\
              - slugger imessage: latest message 12 min ago, no reply. Fix (agent-runnable): answer the person\n\
@@ -2191,6 +2217,8 @@ mod tests {
         read_ms: std::cell::Cell<Option<u64>>,
         /// The agent's copies as this machine reads them.
         copies: std::cell::RefCell<Value>,
+        /// Why the turn that hears it has no shell.
+        no_shell: std::cell::RefCell<Option<String>>,
     }
 
     impl Runs {
@@ -2236,6 +2264,7 @@ mod tests {
                     read_ms: self.read_ms.get().unwrap_or_else(now_ms),
                     booted_ms,
                     copies: self.copies.borrow().clone(),
+                    no_shell: self.no_shell.borrow().clone(),
                 },
                 &again,
                 &send,
@@ -4410,7 +4439,42 @@ mod tests {
             probe: Default::default(),
             read_ms: Default::default(),
             copies: Default::default(),
+            no_shell: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_turn_without_a_shell_is_told_where_a_command_can_run() {
+        let red = |actor: &str| {
+            let mut red = line("desk", false, "a plugin is missing");
+            red.fix = Some("run `ouro-v2 up`".into());
+            red.actor = Some(actor.into());
+            vec![(member("slugger"), vec![red])]
+        };
+        let told = |why: Option<&str>, actor: &str| {
+            let runs = runs();
+            *runs.no_shell.borrow_mut() = why.map(str::to_string);
+            let did = runs.run(None, &red(actor), &red(actor));
+            assert_eq!(did["sent"], true, "{did}");
+            let text = runs.sent.borrow()[0].clone();
+            assert!(text.contains("run `ouro-v2 up`"), "{text}");
+            text
+        };
+        let why = "landlock: the kernel reports no usable ABI";
+        let text = told(Some(why), "agent-runnable");
+        let (note, lines) = text.split_once("\n- slugger desk").unwrap();
+        assert!(
+            note.contains("This turn has no shell") && note.contains(why),
+            "{text}"
+        );
+        assert!(note.contains("`family_request`"), "{text}");
+        assert!(!lines.contains("has no shell"), "{text}");
+        let year = &ouro_arc::format_iso8601_utc(now_ms())[..5];
+        assert!(note.contains(&format!("`{year}")), "{text}");
+        for person in ["human-required", "human-choice"] {
+            assert!(!told(Some(why), person).contains("no shell"), "{person}");
+        }
+        assert!(!told(None, "agent-runnable").contains("no shell"));
     }
 
     #[test]

@@ -2890,6 +2890,16 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             actor: (!ready).then(|| "agent-runnable".into()),
             ..Line::default()
         });
+    } else if data["sandbox"].get("windows").is_none()
+        && let Some(why) = data["sandbox"]["no_own_shell"].as_str()
+    {
+        // Not red: nothing the agent or its owner runs here puts it right, and Family turns work.
+        out.push(Line::green(
+            "shell",
+            format!(
+                "only in Family turns: this machine can't confine a command ({why}), so every other turn is refused one. Such a turn leaves a step that needs a command with `family_request`. Only a system that can confine commands changes this, for Linux a kernel with Landlock turned on"
+            ),
+        ));
     }
     for s in data["senses"].as_array().unwrap_or(&empty) {
         let area = text(&s["sense"]);
@@ -3479,6 +3489,28 @@ pub(crate) fn row(l: &Line, width: usize) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_machine_that_cannot_confine_a_command_is_named_and_not_red() {
+        let why = "landlock: the kernel reports no usable ABI (not supported)";
+        let found = lines(&json!({"sandbox": {"os": "linux", "no_own_shell": why}}));
+        let shell = found.iter().find(|l| l.area == "shell").unwrap();
+        assert!(
+            shell.ok && shell.fix.is_none() && !shell.unproven(),
+            "{shell:?}"
+        );
+        assert!(shell.says.starts_with("only in Family turns"), "{shell:?}");
+        assert!(shell.says.contains(why) && shell.says.contains("`family_request`"));
+
+        // A machine that can, and a copy on Windows, which has its own words.
+        for quiet in [
+            json!({"os": "linux", "no_own_shell": null}),
+            json!({"os": "windows", "no_own_shell": "x", "windows": {"profile": false, "entry": false}}),
+        ] {
+            let found = lines(&json!({"sandbox": quiet}));
+            assert!(found.iter().all(|l| l.area != "shell"), "{found:?}");
+        }
+    }
 
     #[test]
     fn health_only_status_keeps_urgent_recovery_only_for_a_matching_install() {

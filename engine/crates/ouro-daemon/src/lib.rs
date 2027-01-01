@@ -966,6 +966,13 @@ impl Drop for TurnApart<'_> {
     }
 }
 
+/// Why a turn below Family trust of the agent at `root` has no shell on this machine, if it hasn't.
+pub fn no_own_shell(root: &Path) -> Option<String> {
+    Sandbox::for_bundle(root)
+        .current_capabilities()
+        .no_own_shell()
+}
+
 /// Ends every command that runs apart from the daemon of the agent in `bundle`, once that daemon is
 /// gone and none comes to wait for them. A daemon ends its own with [`Daemon::end_commands`].
 pub fn end_commands(bundle: &Path) {
