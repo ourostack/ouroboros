@@ -233,6 +233,8 @@ struct State {
     busy: Option<(u64, u64)>,
     paused: bool,
     handshake: Option<HandshakeResult>,
+    /// Somebody is waiting for the host, so the next back-off is cut short.
+    connect_now: bool,
 }
 
 impl Shared {
@@ -256,24 +258,29 @@ impl Shared {
         self.changed.notify_all();
     }
 
-    fn sleep_or_stop(&self, d: Duration) {
+    /// Waits out a back-off, and says whether somebody cut it short.
+    fn back_off(&self, d: Duration) -> bool {
         let from = Instant::now();
         let mut st = lock(&self.state);
         while !self.stop.load(Ordering::SeqCst) {
             let now = Instant::now();
+            if std::mem::take(&mut st.connect_now) {
+                return true;
+            }
             let wait = match self.hurried.load(Ordering::SeqCst) {
                 true => d.min(self.config.reconnect.base),
                 false => d,
             };
             let deadline = from + wait;
             if now >= deadline {
-                return;
+                return false;
             }
             st = match self.changed.wait_timeout(st, deadline - now) {
                 Ok((g, _)) => g,
                 Err(e) => e.into_inner().0,
             };
         }
+        false
     }
 }
 
@@ -301,6 +308,7 @@ impl SenseClient {
                 busy: None,
                 paused: false,
                 handshake: None,
+                connect_now: false,
             }),
             changed: Condvar::new(),
             counters: Mutex::new(BTreeMap::new()),
@@ -315,6 +323,16 @@ impl SenseClient {
         SenseClient {
             shared,
             worker: Mutex::new(Some(worker)),
+        }
+    }
+
+    /// Tries the host again now if it is out of reach, rather than when the back-off ends. For
+    /// when somebody is waiting: after a long outage the back-off is half a minute.
+    pub fn connect_now(&self) {
+        let mut st = lock(&self.shared.state);
+        if st.conn.is_none() {
+            st.connect_now = true;
+            self.shared.changed.notify_all();
         }
     }
 
@@ -526,7 +544,9 @@ fn supervise(shared: &Arc<Shared>, connector: &dyn Connector) {
             )],
         );
         shared.bump("reconnects");
-        shared.sleep_or_stop(delay);
+        if shared.back_off(delay) {
+            attempt = 0;
+        }
     }
 }
 
