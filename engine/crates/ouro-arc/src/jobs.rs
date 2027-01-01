@@ -356,12 +356,18 @@ pub struct JobMonitor {
     /// Advances only when another copy takes this watch, so a returning owner can relinquish it.
     #[serde(default)]
     pub copy_epoch: u64,
+    /// This remote row ended only because its owner was declared lost, not by an explicit cancel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_lost_at_ms: Option<u64>,
     /// Explicit pause/resume changes travel independently of the machine that owns the job.
     #[serde(default)]
     pub control_epoch: u64,
     /// Matching lines already represented by a wake, for replaying history on another copy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy_seen: Vec<String>,
+    /// Highest copy epoch whose wake history was imported, even on the original epoch-zero owner.
+    #[serde(default)]
+    pub copy_history_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_reason: Option<String>,
     pub wake_on: WakeOn,

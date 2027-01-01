@@ -907,7 +907,9 @@ fn read_lines(
         return true;
     };
     for line in read.lines {
-        if monitor.copy_epoch > 0 && monitor.copy_seen.contains(&line_hash(&line)) {
+        if (monitor.copy_epoch > 0 || monitor.copy_history_epoch > 0)
+            && monitor.copy_seen.contains(&line_hash(&line))
+        {
             continue;
         }
         let hash = (!monitor.to_repeat.is_empty()).then(|| line_hash(&line));
@@ -939,6 +941,42 @@ fn read_lines(
     }
     monitor.offset += read.bytes;
     read.caught_up
+}
+
+#[cfg(test)]
+mod inherited_history_tests {
+    use super::*;
+
+    #[test]
+    fn a_returned_origin_suppresses_inherited_lines_without_changing_ordinary_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("fictional.log");
+        std::fs::write(&log, "READY answered elsewhere\nREADY new event\n").unwrap();
+        for (epoch, expected) in [
+            (0, vec!["READY answered elsewhere", "READY new event"]),
+            (1, vec!["READY new event"]),
+        ] {
+            let mut monitor: JobMonitor = serde_json::from_value(json!({
+                "job_id": "fictional-job", "command": "not-run", "cwd": "",
+                "wake_on": "line", "pattern": "^READY", "expires_at_ms": 1000,
+                "max_wakes": 3, "copy_seen": [line_hash("READY answered elsewhere")],
+                "copy_history_epoch": epoch
+            }))
+            .unwrap();
+            assert!(read_lines(
+                &SecretRedactor::new(),
+                &mut monitor,
+                &log,
+                false,
+                1,
+                None,
+                usize::MAX
+            ));
+            assert_eq!(monitor.matched, expected);
+            let wake = next_wake(&mut monitor, 1).unwrap();
+            assert_eq!(wake.lines, expected);
+        }
+    }
 }
 
 /// The matching lines of one read of a log.
@@ -1597,8 +1635,10 @@ pub(crate) fn watch_look(
         cwd: String::new(),
         portable: false,
         copy_epoch: 0,
+        owner_lost_at_ms: None,
         control_epoch: 0,
         copy_seen: Vec::new(),
+        copy_history_epoch: 0,
         copy_reason: None,
         start_again: false,
         wake_on: WakeOn::Exit,
