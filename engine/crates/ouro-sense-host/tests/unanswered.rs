@@ -707,3 +707,29 @@ fn a_turn_that_dies_and_goes_on_left_nothing_behind() {
     assert!(rig.host.wait_idle(T));
     client.shutdown();
 }
+
+/// The turn that tells them of the refusal, and the next of theirs, would be refused for its words
+/// too (ouroboros#5586).
+#[test]
+fn a_refused_message_is_listed_without_its_words() {
+    let chat = Chat::whose_turns(0, |req, _| match req.text.contains("SECRET") {
+        true => TurnReply::Refused {
+            reason: "safety".into(),
+            already_sent: false,
+        },
+        false => TurnReply::Silent,
+    });
+    let listed = || {
+        let left = chat.rig.host.unanswered("chat-dm", "c1");
+        let named = left.into_iter().map(|m| (m.message_id.unwrap(), m.text));
+        named.collect::<Vec<_>>()
+    };
+    let gone = "[words left out: the model refused the turn on this message]";
+    chat.in_main("m1", "the SECRET");
+    chat.gate.wait_reached(1);
+    assert_eq!(listed(), [("m1".into(), "the SECRET".into())]);
+    chat.gate.release();
+    chat.gate.wait_reached(2);
+    assert_eq!(listed(), [("m1".into(), gone.into())]);
+    chat.end();
+}
