@@ -371,6 +371,8 @@ pub struct Answering {
     /// The reports it read of sub-agents an earlier turn started, each as the session that read it
     /// and the sub-agent's.
     read: Mutex<Vec<(String, String)>>,
+    /// Somebody else has asked for something in it since it began.
+    joined: AtomicBool,
 }
 
 /// What an [`Answering`] is told apart by, saved with an approval for the turn that goes on.
@@ -382,6 +384,15 @@ pub struct Answers {
     also: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     afresh: Option<String>,
+    /// The chat it acts for, when that is elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat: Option<String>,
+    /// When the turn read its chat, or for a job when the turn that handed it off did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    knows_ms: Option<u64>,
+    /// The job it works on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job: Option<String>,
     /// Who in a group wrote the message it answers first, empty when that isn't known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asker: Option<String>,
@@ -400,6 +411,9 @@ impl Answering {
             key: key.into(),
             also: Vec::new(),
             afresh: None,
+            chat: None,
+            knows_ms: None,
+            job: None,
             asker: None,
             askers: Vec::new(),
             owes: false,
@@ -412,6 +426,9 @@ impl Answering {
             key: key.into(),
             also: Vec::new(),
             afresh: Some(id),
+            chat: None,
+            knows_ms: None,
+            job: None,
             asker: None,
             askers: Vec::new(),
             owes: false,
@@ -422,6 +439,34 @@ impl Answering {
     pub fn along_with(mut self, keys: &[String]) -> Self {
         self.who.also = keys.to_vec();
         self
+    }
+
+    /// It works on `job`, which `chat` handed off: the chat hears what it did only when it is told how
+    /// the job ended.
+    pub fn for_job(mut self, job: &str, chat: &str) -> Self {
+        (self.who.job, self.who.chat) = (Some(job.into()), Some(chat.into()));
+        self
+    }
+
+    /// It goes by what its chat held at `at_ms`.
+    pub fn knowing(mut self, at_ms: u64) -> Self {
+        self.who.knows_ms = Some(at_ms);
+        self
+    }
+
+    /// Until when it knows what its chat was told; 0 when that isn't known.
+    pub fn knows_ms(&self) -> u64 {
+        self.who.knows_ms.unwrap_or_default()
+    }
+
+    /// The chat it acts for, when that is elsewhere.
+    pub fn chat(&self) -> Option<&str> {
+        self.who.chat.as_deref()
+    }
+
+    /// The job it works on.
+    pub fn job(&self) -> Option<&str> {
+        self.who.job.as_deref()
     }
 
     /// `asker` sent the message it answers.
@@ -448,7 +493,13 @@ impl Answering {
             who,
             ending: Ending::default(),
             read: Mutex::default(),
+            joined: AtomicBool::new(false),
         }
+    }
+
+    /// Somebody else asks for something in it too, so from now on it isn't known who asked.
+    pub fn joined_by_another(&self) {
+        self.joined.store(true, Ordering::SeqCst);
     }
 
     pub fn who(&self) -> &Answers {
@@ -465,6 +516,9 @@ impl Answering {
     }
 
     pub fn asker(&self) -> Option<&str> {
+        if self.joined.load(Ordering::SeqCst) {
+            return Some("");
+        }
         self.who.asker.as_deref()
     }
 

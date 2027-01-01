@@ -7,8 +7,8 @@
 use ouro_core::exec::Answering;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
-    StopReason, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust,
+    CancelToken, Clock, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason, SystemClock, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_daemon::credentials::CredentialManager;
 use ouro_daemon::hands::mcp_client::{
@@ -958,17 +958,22 @@ fn an_order_shown_to_a_turn_that_a_restart_cut_off_is_shown_to_it_again() {
     assert_eq!(made.content, "ordered #2");
 }
 
+/// The shop as a server in an agent's settings, with its orders in `dir`.
+pub(crate) fn shop_server(dir: &Path) -> Value {
+    json!({
+        "command": std::env::current_exe().unwrap(),
+        "args": ["--ignored", "--exact", "mcp_pays_once::mock_shop", "--nocapture"],
+        "env": {"SHOP_DIR": dir, "SHOP_MODE": "", "SHOP_TOOLS": "looks"},
+    })
+}
+
 /// An agent's folder in `dir`, with the shop as its server.
 fn shop_agent(dir: &Path) -> PathBuf {
     let root = dir.join("mock.ouro");
     std::fs::create_dir_all(root.join("psyche")).unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
     let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
-    let agent = json!({"name": "mock", "outward": lane, "inner": lane, "mcpServers": {"shop": {
-        "command": std::env::current_exe().unwrap(),
-        "args": ["--ignored", "--exact", "mcp_pays_once::mock_shop", "--nocapture"],
-        "env": {"SHOP_DIR": dir, "SHOP_MODE": "", "SHOP_TOOLS": "looks"},
-    }}});
+    let agent = json!({"name": "mock", "outward": lane, "inner": lane, "mcpServers": {"shop": shop_server(dir)}});
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
     root
 }
@@ -1043,6 +1048,32 @@ fn a_turn_left_behind_has_not_told_the_attempt_in_its_place() {
         let shown = orders_in(&shop, &again, "s", "k3", thing);
         says(&shown, true, &[words, "order #1"]);
     }
+}
+
+/// A job whose turn fails after a yes goes on in another turn, on a message of its own.
+#[test]
+fn a_job_that_goes_on_after_a_yes_is_shown_what_its_failed_turn_ordered() {
+    let job = "scheduled:dinner";
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let approved = goes_on(&shop, on(Answering::new("m1").for_job("dinner", "teams:c")));
+    let made = orders_in(&shop, &approved, job, "k1", "lamp");
+    assert_eq!(made.content, "ordered #1");
+    drop(approved);
+    let turn = |round: &str| on(Answering::new(round).for_job("dinner", "teams:c"));
+    // So is the one after that, when the first to go on fails too.
+    for shop in [&shop, &agent(dir.path(), "", "looks")] {
+        for round in ["asks_owed:c:0", "asks_owed:c:1"] {
+            let shown = orders_in(shop, &turn(round), job, "k2", "lamp");
+            says(&shown, true, &["was not sent yet", "order #1"]);
+        }
+    }
+    assert_eq!(orders(dir.path()).len(), 1);
+    // Shown it, a turn can still mean another one.
+    let next = turn("asks_owed:c:2");
+    orders_in(&shop, &next, job, "k3", "lamp");
+    let made = orders_in(&shop, &next, job, "k3", "lamp");
+    assert_eq!(made.content, "ordered #2");
 }
 
 /// The next message in the chat may ask for the same thing, and nobody was told of the first.
@@ -2098,4 +2129,201 @@ fn a_tool_that_buys_says_to_show_the_order_first() {
 
     let tools = agent(dir.path(), DROPS, "optional").descriptors();
     assert_eq!(tools[0].input_schema.get("required"), None);
+}
+
+/// A turn of the job `id`, on its message `key`, that the chat "teams:c" handed off.
+fn works_on(id: &str, key: &str) -> CancelToken {
+    on(Answering::new(key).for_job(id, "teams:c"))
+}
+
+/// The chat hears what a job did only once the job is over, and can hand the same thing off again.
+#[test]
+fn a_second_job_is_shown_what_the_first_ordered_until_the_chat_has_heard() {
+    for completed in [true, false] {
+        for wants in ["lamp", "a lamp"] {
+            let dir = tempfile::tempdir().unwrap();
+            let shop = agent(dir.path(), "", "looks");
+            let first = works_on("j1", "m1");
+            orders_in(&shop, &first, "scheduled:j1", "k1", "lamp");
+            if completed {
+                completes(&shop, first);
+            } else {
+                drop(first);
+            }
+            // Another chat's job has nothing to do with it.
+            let other = on(Answering::new("m9").for_job("j9", "teams:other"));
+            let made = orders_in(&shop, &other, "scheduled:j9", "k9", "lamp");
+            assert_eq!(made.content, "ordered #2");
+            // So does a restart in between.
+            let shop = agent(dir.path(), "", "looks");
+            let second = works_on("j2", "m2");
+            let shown = orders_in(&shop, &second, "scheduled:j2", "k2", wants);
+            says(&shown, true, &["was answered", "order #1"]);
+            assert_eq!(orders(dir.path()).len(), 2, "{completed}, {wants}");
+            let made = orders_in(&shop, &second, "scheduled:j2", "k2", wants);
+            assert_eq!(made.content, "ordered #3", "{completed}, {wants}");
+        }
+    }
+}
+
+/// The chat itself was shown what the first job ordered, and the jobs it handed off before weren't.
+#[test]
+fn an_older_job_is_shown_an_order_that_the_chats_own_turn_saw() {
+    for job_is_over in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let shop = agent(dir.path(), "", "looks");
+        let first = works_on("j1", "m1");
+        orders_in(&shop, &first, "scheduled:j1", "k1", "lamp");
+        let working = (!job_is_over).then(|| first.clone());
+        if job_is_over {
+            completes(&shop, first);
+        }
+        let read_ms = SystemClock.now_ms();
+        // It waited for an approval first, and the chat had other turns meanwhile.
+        let chat = goes_on(&shop, on(Answering::new("m2").knowing(read_ms - 20)));
+        let shown = orders_in(&shop, &chat, "teams:c", "k2", "lamp");
+        says(&shown, true, &["was answered", "order #1"]);
+        completes(&shop, chat);
+        if let Some(first) = working {
+            completes(&shop, first);
+        }
+        // So does a restart in between.
+        let shop = agent(dir.path(), "", "looks");
+        let job = |id: &str, read_ms| {
+            let message = Answering::new(id).for_job(id, "teams:c");
+            on(message.knowing(read_ms))
+        };
+        // One that the same turn handed off may be from before it was shown the order.
+        for (id, read_ms) in [
+            ("j2", read_ms - 30),
+            ("j3", read_ms - 20),
+            ("j5", read_ms - 10),
+        ] {
+            let session = format!("scheduled:{id}");
+            let shown = orders_in(&shop, &job(id, read_ms), &session, id, "lamp");
+            says(&shown, true, &["was answered", "order #1"]);
+        }
+        assert_eq!(orders(dir.path()).len(), 1, "{job_is_over}");
+        // The chat asks for another one after that.
+        let made = orders_in(
+            &shop,
+            &job("j4", SystemClock.now_ms() + 1),
+            "scheduled:j4",
+            "k4",
+            "lamp",
+        );
+        assert_eq!(made.content, "ordered #2", "{job_is_over}");
+    }
+}
+
+/// The job itself knows what it did.
+#[test]
+fn a_job_that_goes_on_is_not_held_up_by_what_it_ordered() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let first = works_on("j1", "m1");
+    orders_in(&shop, &first, "scheduled:j1", "k1", "lamp");
+    completes(&shop, goes_on(&shop, first));
+    let next = works_on("j1", "m2");
+    let made = orders_in(&shop, &next, "scheduled:j1", "k2", "lamp");
+    assert_eq!(made.content, "ordered #2");
+}
+
+#[test]
+fn a_second_job_is_shown_an_order_still_on_its_way_though_it_words_its_own_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let waiting = agent(dir.path(), HANGS, "looks").with_call_timeout(Duration::from_secs(30));
+    let other = agent(dir.path(), HANGS, "looks");
+    let first = works_on("j1", "m1");
+    std::thread::scope(|threads| {
+        threads.spawn(|| orders_in(&waiting, &first, "scheduled:j1", "k1", "lamp"));
+        wait_for_an_order(dir.path());
+        let second = works_on("j2", "m2");
+        let shown = orders_in(&other, &second, "scheduled:j2", "k2", "a lamp");
+        // Another chat's order is its own.
+        let third = on(Answering::new("m3").for_job("j3", "teams:other"));
+        let made = orders_in(&other, &third, "scheduled:j3", "k3", "a lamp");
+        first.cancel();
+        says(&shown, true, &["still waiting for its answer", "order #1"]);
+        says(&made, false, &["ordered #2"]);
+    });
+}
+
+#[test]
+fn a_guests_second_job_is_shown_their_first_ones_order_and_nobody_elses() {
+    let guest = |shop: &McpClientTools, id: &str, chat: &str, who: Option<&str>| {
+        let message = Answering::new(id).sent_by(who.map(Into::into));
+        let turn = on(message.for_job(id, chat));
+        turn.asked_by(Trust::Friend);
+        let session = format!("scheduled:{id}");
+        let lamp = json!({"item": "lamp"});
+        run(shop, true, &session, id, "place_order", lamp, &turn)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    guest(&shop, "j1", "teams:kit", None);
+    says(
+        &guest(&shop, "j2", "teams:nora", None),
+        false,
+        &["ordered #2"],
+    );
+    let shown = guest(&shop, "j3", "teams:kit", None);
+    says(&shown, true, &["was not sent yet", "order #1"]);
+
+    // In a group, somebody else's is only said to be there.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    guest(&shop, "j1", "teams:group", Some("nora"));
+    let shown = guest(&shop, "j2", "teams:group", Some("kit"));
+    says(&shown, true, &["somebody else in this conversation"]);
+    assert!(!shown.content.contains("lamp"), "{}", shown.content);
+    let shown = guest(&shop, "j3", "teams:group", Some("nora"));
+    says(&shown, true, &["was not sent yet", "order #1"]);
+
+    // Nor is what a job ordered once somebody else had joined in it.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    let message = Answering::new("j1").sent_by(Some("nora".into()));
+    let turn = on(message.for_job("j1", "teams:group"));
+    turn.asked_by(Trust::Friend);
+    turn.message().unwrap().joined_by_another();
+    let lamp = json!({"item": "lamp"});
+    run(
+        &shop,
+        true,
+        "scheduled:j1",
+        "j1",
+        "place_order",
+        lamp,
+        &turn,
+    );
+    for (id, who) in [("j2", "nora"), ("j3", "kit")] {
+        let shown = guest(&shop, id, "teams:group", Some(who));
+        says(&shown, true, &["somebody else in this conversation"]);
+        assert!(!shown.content.contains("lamp"), "{}", shown.content);
+    }
+}
+
+/// Any of several people may have asked for it, and it is the same job that goes on.
+#[test]
+fn a_job_several_people_asked_for_knows_its_own_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    let order = |session: &str, key: &str| {
+        let writers = ["kit".to_string(), "nora".to_string()];
+        let message = Answering::new(key).sent_by(Some(String::new()));
+        let turn = on(message.written_by(&writers).for_job(session, "teams:group"));
+        turn.asked_by(Trust::Friend);
+        let lamp = json!({"item": "lamp"});
+        let session = format!("scheduled:{session}");
+        run(&shop, true, &session, key, "place_order", lamp, &turn)
+    };
+    order("handoff-1-ab", "m1");
+    // So does the wake that tells of it.
+    for (session, key) in [("handoff-1-ab", "m2"), ("wake-handoff-1-ab-1", "m3")] {
+        let shown = order(session, key);
+        says(&shown, true, &["was not sent yet", "order #1", "lamp"]);
+    }
+    let shown = order("handoff-2-cd", "m4");
+    says(&shown, true, &["somebody else in this conversation"]);
 }

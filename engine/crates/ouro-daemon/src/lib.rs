@@ -46,7 +46,7 @@ mod chat_attempt_tests;
 #[cfg(all(test, unix))]
 use control_api::patience;
 use hands::{chat_history, outbound_record};
-use heart::hand_off::InTurn;
+use heart::hand_off::{self, InTurn};
 use heart::monitors::OwnJobs;
 use nerves::{experiments, imessage_health, surface_usage};
 
@@ -8628,6 +8628,7 @@ impl Daemon {
         let model: &dyn ModelExecutor = &waits;
         let child_model = self.child_waits(child_model, model_name, req.lane);
         self.drain_outbound_records(&req.session);
+        let read_ms = self.clock.now_ms();
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
@@ -8864,6 +8865,14 @@ impl Daemon {
             .sent_by(asker)
             .written_by(&req.askers)
             .owing(owes);
+        // A clean turn isn't given what the chat was told.
+        let knows_ms = if req.clean_context { 0 } else { read_ms };
+        let answering = hand_off::acting(&shared.arc, &req.session, answering.knowing(knows_ms));
+        if !req.clean_context {
+            self.mcp_tools.chat_has_heard(&req.session, read_ms, |job| {
+                hand_off::chat_heard(&shared.arc, job, &history)
+            });
+        }
         cfg.message = Some(Arc::new(answering));
         let lets_go = |tools| {
             let asked = (req.reply_to.as_ref(), req.message.as_str());
@@ -9285,6 +9294,10 @@ impl Daemon {
                     .saved(self.clock.now_ms());
             }
         };
+        // Before the turn reads what others ask of its job.
+        if let Some(message) = &cfg.message {
+            cancel.answers(Arc::clone(message));
+        }
         let handed_off = InTurn::begin(
             &shared.arc,
             &self.redactor,
@@ -9739,7 +9752,8 @@ impl Daemon {
             friend: friend.clone(),
         };
         let base = self.live_tools(shared);
-        let base = heart::hand_off::asked_by(origin.clone(), friend, &shared.arc, base);
+        let message = cfg_preview.message.as_deref();
+        let base = hand_off::asked_by(origin.clone(), friend, message, &shared.arc, base);
         let base = heart::scheduler::writing_for(origin, &shared.files, base);
         let bundle = self.bundle();
         let lane = [LaneName::Outward, LaneName::Inner]
@@ -10075,11 +10089,14 @@ impl Daemon {
             w.thread = None;
         }
         let answers = checkpoint.as_ref().and_then(|cp| cp.answers.clone());
-        cfg.message = match (answers, &original_key) {
-            (Some(answers), _) => Some(Arc::new(Answering::going_on(answers))),
-            (None, Some(key)) => Some(Arc::new(Answering::new(key))),
+        let message = match (answers, &original_key) {
+            (Some(answers), _) => Some(Answering::going_on(answers)),
+            // Saved by an older version.
+            (None, Some(key)) => Some(Answering::new(key)),
             (None, None) => None,
         };
+        // Older versions didn't save which chat a job is for, and others can have joined since.
+        cfg.message = message.map(|m| Arc::new(hand_off::acting(&shared.arc, &req.session, m)));
         // The yes can come from anywhere, so the session says which chat goes on.
         let sense = req.session.split(':').next().unwrap_or_default();
         cfg.hedge_silent_model |= ASKED_TWICE_IN.contains(&sense);
@@ -10298,6 +10315,10 @@ impl Daemon {
         cancel.beat();
         let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
         cancel.beat();
+        // Before the turn reads what others ask of its job.
+        if let Some(message) = &cfg.message {
+            cancel.answers(Arc::clone(message));
+        }
         let handed_off = InTurn::begin(
             &shared.arc,
             &self.redactor,

@@ -4,10 +4,12 @@
 use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
+use crate::mcp_pays_once::shop_server;
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
 use ouro_core::{
     Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    ModelRequest, Role, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust,
 };
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
@@ -78,15 +80,23 @@ fn has_result(request: &ModelRequest) -> bool {
 }
 
 fn world(model: Arc<ScriptedModel>) -> World {
-    world_with_tool(model, None)
+    world_with(model, None, json!({}))
 }
 
 fn world_with_tool(
     model: Arc<ScriptedModel>,
     tool: Option<Arc<dyn ouro_core::ToolExecutor>>,
 ) -> World {
+    world_with(model, tool, json!({}))
+}
+
+fn world_with(
+    model: Arc<ScriptedModel>,
+    tool: Option<Arc<dyn ouro_core::ToolExecutor>>,
+    agent: Value,
+) -> World {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), "handy", json!({}));
+    let root = make_bundle(dir.path(), "handy", agent);
     let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
     let (daemon, scheduler) = open_with_tool(&root, &clock, &model, tool);
     let teams = Some(TeamsSense::connect(&daemon, &root));
@@ -2869,6 +2879,14 @@ fn nora_asked_with(
         }
     });
     let mut w = world(Arc::clone(&model));
+    nora_and_oli(&mut w, model);
+    w.teams().nora_writes("msg-7", "compare the trams");
+    assert_eq!(w.texts(), ["On it."]);
+    w
+}
+
+/// Gives the chats `model`, and makes the friends who write there.
+fn nora_and_oli(w: &mut World, model: Arc<ScriptedModel>) {
     let friend = json!({
         "id": "nora", "name": "Nora", "kind": "human", "trustLevel": "family",
         "externalIds": [{"provider": "teams", "externalId": "nora-ext"}],
@@ -2882,9 +2900,6 @@ fn nora_asked_with(
     std::fs::write(w.root.join("friends/oli.json"), oli.to_string()).unwrap();
     w.teams.take().unwrap().close(&w.daemon);
     w.teams = Some(TeamsSense::connect_with(&w.daemon, &w.root, model));
-    w.teams().nora_writes("msg-7", "compare the trams");
-    assert_eq!(w.texts(), ["On it."]);
-    w
 }
 
 fn no_reminders(w: &World) {
@@ -5443,5 +5458,253 @@ fn a_job_cancelled_after_a_restart_during_its_start_is_not_said_to_be_stopped() 
         let (text, _) = kit.w.tool(Trust::Family, "cancel_scheduled_task", &input);
         assert!(text.contains("could only go by the job's id"), "{text}");
         kit.w.clock.advance(5 * MINUTE);
+    }
+}
+
+/// The job a prompt is about. The rest of the prompt can name others: every turn is told what the
+/// agent's other sessions are doing.
+fn its_job(prompt: &str) -> &str {
+    let job = prompt.split_once("\nThe job:").map(|(_, rest)| rest);
+    let job = job.and_then(|rest| rest.split_once("\nDone means: "));
+    job.map_or("", |(job, _)| job.trim())
+}
+
+/// The results of the shop's tool in `request`.
+fn from_shop(request: &ModelRequest) -> Vec<String> {
+    let blocks = request.messages.iter().flat_map(|m| m.content.iter());
+    let results = blocks.filter_map(|b| match b {
+        ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+        _ => None,
+    });
+    results.filter(|r| r.contains("order")).collect()
+}
+
+/// Whether the request holds a call that asked something.
+fn asked(request: &ModelRequest) -> bool {
+    let mut blocks = request.messages.iter().flat_map(|m| m.content.iter());
+    blocks.any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if id == "ask"))
+}
+
+/// Nora's chat and the owner's own session, whose jobs order lamps from a made-up shop.
+struct Lamps {
+    w: World,
+    shop: tempfile::TempDir,
+    said: AtomicUsize,
+}
+
+const PLEASE: &str = "Please use hand_off with ";
+const GO_ON: &str = "Order it after all";
+const OVER: &str = "A job you handed off is over";
+
+fn lamps() -> Lamps {
+    let shop = tempfile::tempdir().unwrap();
+    let servers = json!({"mcpServers": {"shop": shop_server(shop.path())}});
+    let orders = || {
+        let lamp = json!({"item": "lamp"});
+        Ok(call("buy", "mcp__shop__place_order", lamp))
+    };
+    let model = ScriptedModel::new(move |_, request| {
+        let prompt = newest_prompt(request);
+        if let Some((_, input)) = prompt.split_once(PLEASE) {
+            return Ok(if has_result(request) {
+                say("On it.")
+            } else {
+                let input = input.lines().next().unwrap();
+                call("off", "hand_off", serde_json::from_str(input).unwrap())
+            });
+        }
+        // What the chat's turn is told while she waits.
+        if prompt.contains("Nora has waited") {
+            return Ok(say("On it."));
+        }
+        let results = from_shop(request);
+        if prompt.contains("[Scheduled Task: A job you handed off") {
+            return if its_job(&prompt).contains("the wake orders") && results.is_empty() {
+                orders()
+            } else {
+                Ok(say("I told nobody."))
+            };
+        }
+        if prompt.contains(NEWS) {
+            return Ok(say("There you are."));
+        }
+        let job = its_job(&prompt);
+        let told_more = prompt.contains(GO_ON);
+        if job.is_empty() && !told_more {
+            return Ok(say("Nothing to do."));
+        }
+        if job.contains("Only look") && !told_more {
+            return Ok(say("There is a lamp."));
+        }
+        let another = job.contains("whatever came before")
+            && !results.iter().any(|r| r.starts_with("ordered"));
+        if results.is_empty() || another {
+            return orders();
+        }
+        if job.contains("badly") {
+            return Err(ModelError::Invalid("the tram site is down".into()));
+        }
+        // Told to go on, it orders and then asks.
+        Ok(if told_more && !asked(request) {
+            call("ask", "hand_off", json!({"ask": "Another?"}))
+        } else {
+            say("Done.")
+        })
+    });
+    let mut w = world_with(Arc::clone(&model), None, servers);
+    nora_and_oli(&mut w, model);
+    // An order is dated by the real clock.
+    let now = SystemClock.now_ms() + 24 * 60 * MINUTE;
+    w.clock.advance(now - w.clock.now_ms());
+    Lamps {
+        w,
+        shop,
+        said: AtomicUsize::new(0),
+    }
+}
+
+impl Lamps {
+    /// Nora's chat calls `hand_off` with `input`.
+    fn nora(&self, input: &Value) {
+        let n = self.said.fetch_add(1, Ordering::SeqCst);
+        let text = format!("{PLEASE}{input}");
+        self.w.teams().nora_writes(&format!("lamp-{n}"), &text);
+    }
+
+    fn nora_wants(&self, job: &str) {
+        self.nora(&json!({"job": job, "done_when": "It is there."}));
+    }
+
+    /// The id of the job `job`.
+    fn id(&self, job: &str) -> String {
+        let tasks = self.w.arc().list_scheduled_tasks().unwrap();
+        let its = |t: &&ouro_arc::ScheduledTask| its_job(&t.prompt) == job;
+        tasks.iter().find(its).unwrap().id.clone()
+    }
+
+    /// The first thing the shop's tool told a turn whose prompt `is` it.
+    fn told(&self, is: impl Fn(&str) -> bool) -> String {
+        let requests = self.w.model.requests();
+        let its = requests.iter().filter(|r| is(&newest_prompt(r)));
+        let told = its.map(from_shop).find(|r| !r.is_empty());
+        let mut told = told.unwrap_or_else(|| {
+            let prompts: Vec<_> = requests.iter().map(newest_prompt).collect();
+            panic!("none of these called the shop: {prompts:#?}")
+        });
+        told.remove(0)
+    }
+
+    /// What the shop's tool told `job` itself.
+    fn did(&self, job: &str) -> String {
+        self.told(|prompt| !prompt.contains(OVER) && its_job(prompt) == job)
+    }
+
+    /// What the shop's tool told `job`, which Nora's chat hands off and then hears the end of.
+    fn order(&self, job: &str) -> String {
+        self.nora_wants(job);
+        self.settle();
+        self.did(job)
+    }
+
+    /// As [`Self::order`] from the owner's own session, which no news is put in.
+    fn order_for_nobody(&self, job: &str) -> String {
+        self.w
+            .hand_off(&json!({"job": job, "done_when": "It is there."}));
+        self.settle();
+        self.did(job)
+    }
+
+    /// Gives all there is time to end, a job whose model fails included.
+    fn settle(&self) {
+        for _ in 0..4 {
+            self.w.run_on();
+            self.w.clock.advance(6 * MINUTE);
+        }
+    }
+
+    fn placed(&self, n: usize) {
+        let orders = std::fs::read_to_string(self.shop.path().join("orders"));
+        assert_eq!(orders.unwrap().lines().count(), n);
+    }
+
+    /// `told` is that the first order was made, and no other was.
+    #[track_caller]
+    fn shown_it(&self, told: &str) {
+        assert!(
+            told.contains("order #1") && !told.starts_with("ordered"),
+            "{told}"
+        );
+        self.placed(1);
+    }
+}
+
+#[test]
+fn a_job_for_the_same_order_is_shown_it_until_the_chat_was_told_by_one_that_finished() {
+    let lamps = lamps();
+    // It ordered, and then its model failed for good.
+    assert_eq!(lamps.order("Order a lamp, badly"), "ordered #1");
+    lamps.shown_it(&lamps.order("Order a lamp, please"));
+    // The chat was told by that one, so the next is another order.
+    assert_eq!(lamps.order("Order one more lamp"), "ordered #2");
+}
+
+#[test]
+fn two_jobs_handed_off_before_either_ended_order_once() {
+    let lamps = lamps();
+    lamps.nora_wants("Order a lamp");
+    lamps.nora_wants("Order that lamp");
+    lamps.settle();
+    lamps.placed(1);
+}
+
+#[test]
+fn what_a_job_orders_after_it_was_told_to_go_on_is_not_known_from_what_it_said_before() {
+    let lamps = lamps();
+    lamps.nora_wants("Only look for a lamp");
+    lamps.settle();
+    let id = lamps.id("Only look for a lamp");
+    lamps.nora(&json!({"id": id, "say": GO_ON}));
+    lamps.settle();
+    assert_eq!(
+        lamps.told(|p| p.contains(GO_ON) && !p.contains(PLEASE)),
+        "ordered #1"
+    );
+    lamps.shown_it(&lamps.order("Order a lamp, please"));
+}
+
+#[test]
+fn an_older_job_that_goes_on_is_shown_what_the_chat_was_told_of_since() {
+    let lamps = lamps();
+    lamps.nora_wants("Only look for a lamp");
+    lamps.settle();
+    assert_eq!(lamps.order("Order a lamp"), "ordered #1");
+    // Told of it, the chat has other turns first.
+    lamps.nora_wants("Only look at the shop");
+    lamps.settle();
+    let id = lamps.id("Only look for a lamp");
+    lamps.nora(&json!({"id": id, "say": GO_ON}));
+    lamps.settle();
+    lamps.shown_it(&lamps.told(|p| p.contains(GO_ON) && !p.contains(PLEASE)));
+}
+
+#[test]
+fn a_wake_is_shown_what_its_job_ordered() {
+    let lamps = lamps();
+    let job = "Order a lamp badly, then the wake orders";
+    assert_eq!(lamps.order_for_nobody(job), "ordered #1");
+    lamps.shown_it(&lamps.told(|p| p.contains(OVER)));
+}
+
+/// Its history never holds the news, so only a later order passes one on.
+#[test]
+fn orders_nobody_can_be_told_of_do_not_pile_up() {
+    let lamps = lamps();
+    assert_eq!(lamps.order_for_nobody("Order a lamp"), "ordered #1");
+    lamps.shown_it(&lamps.order_for_nobody("Order that lamp"));
+    for n in 1..3 {
+        let shown = lamps.order_for_nobody(&format!("Order lamp {n}, whatever came before"));
+        assert!(shown.contains(&format!("order #{n}")), "{shown}");
+        assert!(!shown.contains(&format!("order #{}", n - 1)), "{shown}");
+        lamps.placed(n + 1);
     }
 }

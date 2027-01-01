@@ -3528,6 +3528,11 @@ impl McpClientTools {
         self.unanswered.ended(message);
     }
 
+    /// Notes which calls a chat was told of ([`Book::chat_has_heard`]).
+    pub(crate) fn chat_has_heard(&self, chat: &str, now_ms: u64, told: impl Fn(&str) -> bool) {
+        self.unanswered.chat_has_heard(chat, now_ms, told);
+    }
+
     /// Whether the bundle configures a server by this name.
     pub fn has_server(&self, server: &str) -> bool {
         self.lock_inner()
@@ -3910,10 +3915,11 @@ impl McpClientTools {
         earlier: &Earlier,
     ) -> Option<ToolOutcome> {
         // An order for something else may be the same one, asked for in other words. One still
-        // running is just another order.
-        let others = earlier.others.iter();
-        let others = others.filter(|u| contract.buys && !u.under_way);
+        // running is just another order, unless another job of the chat sent it.
         let message = sending.cancel.message();
+        let beside = |u: &Unanswered| u.sent_beside(&sending.ctx.session_id, message.as_ref());
+        let others = earlier.others.iter();
+        let others = others.filter(|u| contract.buys && (!u.under_way || beside(u)));
         let to = |u: &Unanswered| Reader {
             session: &sending.ctx.session_id,
             // Only another go at the same thing can be taken for the one still open, but a turn
@@ -3947,7 +3953,7 @@ impl McpClientTools {
                 "Another call"
             };
             let left = if earlier_call.answered()
-                && !earlier_call.answered_elsewhere(&sending.ctx.session_id)
+                && !earlier_call.answered_elsewhere(&sending.ctx.session_id, message.as_ref())
             {
                 "was answered, so it most likely went through, but the turn or sub-agent that made it was cut short and you may not have seen the answer"
             } else if earlier_call.answered() {
