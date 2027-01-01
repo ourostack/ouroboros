@@ -647,9 +647,12 @@ fn asked_text(payload: &Value) -> Option<String> {
             let texts: Vec<_> = texts.filter_map(|b| b["text"].as_str()).collect();
             ouro_core::redact::hide_link_keys(&texts.join(" "))
         }
-        None => ouro_mind::now::prompt_preview(&ouro_core::redact::hide_link_keys(
-            payload["message"].as_str()?,
-        )),
+        None => {
+            let prompt = payload["message"].as_str()?;
+            ouro_mind::now::prompt_preview(&ouro_core::redact::hide_link_keys(
+                &crate::heart::scheduler::from_title(prompt),
+            ))
+        }
     };
     (!text.trim().is_empty()).then_some(text)
 }
@@ -1098,7 +1101,7 @@ mod tests {
         assert!(first["receipt"].as_str().unwrap().contains("Nobody"));
         let offer = first["offer"].as_str().unwrap();
         assert!(pending.contains(offer) && pending.contains("1 nobody has accepted"));
-        assert!(pending.contains("the first, Stalled reviews (high),"));
+        assert!(pending.contains("the first, Stalled reviews (high))"));
         assert!(!pending.contains("private") && !pending.contains("Review queue"));
         assert!(board("cli:mixed", false).is_empty());
         let take = json!({"accept":offer});
@@ -1207,6 +1210,28 @@ mod tests {
                 .unwrap()
                 .contains("another machine")
         );
+    }
+
+    #[test]
+    fn a_scheduled_turn_in_flight_starts_at_its_own_title() {
+        let cut = "… [cut; the rest may include a restriction]";
+        for (message, shown) in [
+            (
+                "[Scheduled Task: Mend the gate (id: gate-7)]\nTriggered at (UTC): now\n\nMend it.",
+                format!("Mend the gate{cut}"),
+            ),
+            (
+                "[Scheduled Task: Fix (id: 4)\ntwice (id: gate-7)]\nTriggered at (UTC): now\n\nFix it.",
+                format!("Fix (id: 4){cut}"),
+            ),
+            // A person's own words, though they quote one.
+            (
+                "[Scheduled Task: Mend (id: gate-7)] failed; don't run it again",
+                "[Scheduled Task: Mend (id: gate-7)] failed; don't run it again".into(),
+            ),
+        ] {
+            assert_eq!(asked_text(&json!({ "message": message })), Some(shown));
+        }
     }
 
     #[test]
