@@ -17,9 +17,10 @@ const CARD_BYTES: usize = 4 * 1024;
 /// What all of them may take in a note, and in a turn. The rest are named.
 // 32 KiB: Ouroboros 2027-01-01, #6332, half of what the chats get; guess, not measured
 const CARDS_BYTES: usize = 32 * 1024;
-/// How long a turn waits for git to say whether a card's version was ever here.
+/// How long a turn, a tool or the last note waits for git to say which version a card is, or whether
+/// that was ever here.
 // 5 s: Ouroboros 2027-01-01, #6332, as long as a chat waits for the notes; guess, not measured
-const LOOK_LIMIT: Duration = Duration::from_secs(5);
+pub(super) const LOOK_LIMIT: Duration = Duration::from_secs(5);
 
 /// A card as it was on the copy that tells of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +32,11 @@ pub(super) struct Told {
     /// `None` when there was no room: then only its name is told.
     text: Option<String>,
 }
+
+/// How long a card's file has to be unchanged before git's id for it is kept: some disks keep times
+/// so roughly that a file can change again without showing it.
+// 2 s: Claude 2027-01-01, #6436; the roughest file times in use (FAT)
+const SETTLED: Duration = Duration::from_secs(2);
 
 /// A card's file, when it last changed and how long it is.
 pub(super) type Seen = (PathBuf, SystemTime, u64);
@@ -135,13 +141,33 @@ impl Copies {
         })
     }
 
-    /// What this copy's note tells of its cards, and which files that was read from.
-    pub(super) fn cards_to_tell(&self, daemon: &Daemon) -> (Option<Vec<Told>>, Vec<Seen>) {
-        let seen = changed(&self.place.bundle);
-        let files: Vec<_> = seen.iter().map(|(file, ..)| file.as_path()).collect();
-        let Some(versions) = self.versions(&files, Instant::now() + LOOK_LIMIT) else {
-            return (None, seen);
+    /// The cards to tell of and git's id for what each has now, or no ids when git couldn't say
+    /// within `limit`. It is asked only for those that changed since it last said.
+    pub(super) fn look_at_cards(&self, limit: Duration) -> (Vec<Seen>, Option<Vec<String>>) {
+        let seen = self.cards_seen();
+        let mut known = lock(&self.state).card_versions.clone();
+        known.retain(|card, _| seen.contains(card));
+        let new: Vec<_> = seen.iter().filter(|c| !known.contains_key(*c)).collect();
+        let files: Vec<_> = new.iter().map(|(file, ..)| file.as_path()).collect();
+        let now = SystemTime::now();
+        let Some(ids) = self.versions(&files, Instant::now() + limit) else {
+            return (seen, None);
         };
+        known.extend(new.into_iter().cloned().zip(ids));
+        let versions = seen.iter().filter_map(|card| known.get(card).cloned());
+        let versions = versions.collect();
+        known.retain(|(_, at, _), _| now.duration_since(*at).is_ok_and(|ago| ago >= SETTLED));
+        lock(&self.state).card_versions = known;
+        (seen, Some(versions))
+    }
+
+    /// What this copy's note tells of its cards, as [`Self::look_at_cards`] found them.
+    pub(super) fn cards_to_tell(
+        &self,
+        daemon: &Daemon,
+        (seen, versions): &(Vec<Seen>, Option<Vec<String>>),
+    ) -> Option<Vec<Told>> {
+        let versions = versions.as_ref()?;
         let redactor = daemon.redactor();
         let mut room = CARDS_BYTES;
         let told = seen
@@ -157,13 +183,13 @@ impl Copies {
                 }
                 Some(Told {
                     id: id_of(file)?,
-                    version,
+                    version: version.clone(),
                     at_ms: (at.duration_since(SystemTime::UNIX_EPOCH))
                         .map_or(0, |at| at.as_millis() as u64),
                     text: fits.then_some(text),
                 })
             });
-        (Some(told.collect()), seen)
+        Some(told.collect())
     }
 
     /// Git's id for what each of `files` has now.

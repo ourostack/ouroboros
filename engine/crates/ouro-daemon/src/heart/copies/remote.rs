@@ -2,6 +2,9 @@
 //! (#6357), so nothing else waits for that: the lock on the notes' repository is held only to get a
 //! note ready and to take in what came. Two reads, or two notes, can so be on the way at once.
 //!
+//! There, any git at all can take as long to start (#6436). So a note starts only the one that sends
+//! it, and a beat's read has all but one of its own run before it takes the lock.
+//!
 //! - Each read brings the refs to a place of its own, `refs/ouro/coming/<read>/`. Under the lock they
 //!   then move to where the notes are read from, unless a later read has put its own there.
 //! - Each note goes out only in place of an older one. What is there shows once git has reached the
@@ -52,6 +55,19 @@ pub(super) struct Reading<'a> {
     /// It took longer than one that isn't held up by anything.
     pub(super) slow: std::cell::Cell<bool>,
     _under_way: UnderWay<'a>,
+}
+
+/// What was said in the chats of other copies, by the id that their notes give it. `None` for what
+/// couldn't be read.
+pub(super) type Words = HashMap<String, Option<Arc<conversation::Snapshot>>>;
+
+/// What a read brought, and what was here besides.
+pub(super) struct Came {
+    /// Every ref in the notes' repository, and what it points at.
+    refs: BTreeMap<String, String>,
+    /// The notes that came, or `None` if git couldn't list them.
+    pub(super) notes: Option<(Vec<Note>, Unread)>,
+    pub(super) words: Words,
 }
 
 /// How long what goes to the remote may take.
@@ -194,25 +210,60 @@ impl Copies {
         self.git_to_remote(&args, &[], time, meanwhile).map(|_| ())
     }
 
-    /// Puts what `read` brought where the notes are read from, and takes away what the remote no
-    /// longer has. Nothing of it is needed when a later read has done so, and nothing is known of the
-    /// remote unless it came `whole`. The caller holds the repository.
-    pub(super) fn keep_what_came(&self, read: &Reading, whole: bool) -> Result<(), String> {
+    /// Lists what `read` brought. It needs no lock on the repository: nobody else changes that, and
+    /// what of the rest changes meanwhile is put right by the next read. `None` for notes that are
+    /// handed over.
+    pub(super) fn look_over(&self, read: &Reading) -> Result<Option<Came>, String> {
         if self.handed.is_some() {
-            return Ok(());
+            return Ok(None);
         }
-        let format = "--format=%(refname) %(objectname)";
-        let refs = self.git(&["for-each-ref", format, "refs/ouro/"], None)?;
-        let refs: BTreeMap<&str, &str> = refs.lines().filter_map(|l| l.split_once(' ')).collect();
-        let place = read.place();
-        let came: BTreeMap<String, &str> = refs
+        let format = "--format=%(refname) %(objectname) %(committerdate:unix) %(contents:subject)";
+        let said = self.git(&["for-each-ref", format, "refs/ouro/"], None)?;
+        let (mut refs, mut notes) = (BTreeMap::new(), String::new());
+        let place = format!("{}copies/", read.place());
+        for line in said.lines() {
+            let mut parts = line.splitn(3, ' ');
+            let (Some(at), Some(id)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            refs.insert(at.to_string(), id.to_string());
+            if let Some(machine) = at.strip_prefix(&place) {
+                notes += &format!("{REFS}{machine} {}\n", parts.next().unwrap_or_default());
+            }
+        }
+        let notes = unseal_notes(&self.place, &notes);
+        let words = notes.as_ref().map(|(notes, _)| self.words_of(notes));
+        Ok(Some(Came {
+            refs,
+            notes,
+            words: words.unwrap_or_default(),
+        }))
+    }
+
+    /// Whether a later read than `read` was taken in, which told more of the remote.
+    pub(super) fn overtaken(&self, read: &Reading) -> bool {
+        self.handed.is_none() && lock(&self.state).heard_read > read.number
+    }
+
+    /// Whether all that reads ever brought here was taken in since this copy started.
+    pub(super) fn has_all_that_came(&self) -> bool {
+        let state = lock(&self.state);
+        self.handed.is_none() && state.heard_read != 0 && state.heard_read == state.kept_read
+    }
+
+    /// Puts what `read` brought where the notes are read from, and takes away what the remote no
+    /// longer has. Nothing of it is needed when a later read has done so; whether this was the latest.
+    /// The caller holds the repository.
+    pub(super) fn keep_what_came(&self, read: &Reading, listed: &Came) -> Result<bool, String> {
+        let (refs, place) = (&listed.refs, read.place());
+        let came: BTreeMap<String, &String> = refs
             .iter()
-            .filter_map(|(at, id)| Some((format!("refs/ouro/{}", at.strip_prefix(&place)?), *id)))
+            .filter_map(|(at, id)| Some((format!("refs/ouro/{}", at.strip_prefix(&place)?), id)))
             .collect();
         let (own, own_words) = (format!("{REFS}{}", self.place.machine), self.words_ref());
         let (latest, note_out, out) = {
             let state = lock(&self.state);
-            let latest = whole && read.number > state.kept_read;
+            let latest = read.number > state.kept_read;
             (latest, state.note_out, state.on_remote.clone())
         };
         // A note that went out since is newer than the one this read may have found.
@@ -220,14 +271,13 @@ impl Copies {
         let mut change = String::new();
         if latest {
             let stays = |at: &str| own_is_known && (at == own || at == own_words);
-            for (at, id) in &came {
-                if !stays(at) && refs.get(at.as_str()) != Some(id) {
-                    change += &format!("update {at} {id}\n");
-                }
+            // Also those that looked the same: an earlier read may have changed them since.
+            for (at, id) in came.iter().filter(|(at, _)| !stays(at)) {
+                change += &format!("update {at} {id}\n");
             }
             let kept = refs.keys().filter(|at| {
                 (at.starts_with(REFS) || at.starts_with(WORDS))
-                    && !came.contains_key(**at)
+                    && !came.contains_key(*at)
                     && !stays(at)
             });
             for at in kept {
@@ -259,10 +309,10 @@ impl Copies {
         if latest {
             state.kept_read = read.number;
             if state.note_out == read.note_out {
-                state.on_remote = came.get(&own).copied().unwrap_or_default().to_string();
+                state.on_remote = came.get(&own).map(|id| (*id).clone()).unwrap_or_default();
             }
         }
-        Ok(())
+        Ok(latest)
     }
 
     /// Brings what the remote has here, for a note that can't go out without knowing it.
@@ -272,8 +322,11 @@ impl Copies {
             self.begin_read()
         };
         self.fetch_notes(&read, time, &|_| {})?;
+        let Some(came) = self.look_over(&read)? else {
+            return Ok(());
+        };
         let _git = self.git_for_note(stopped);
-        self.keep_what_came(&read, true)
+        self.keep_what_came(&read, &came).map(|_| ())
     }
 
     /// The last note of a daemon that stops waits for nobody.
@@ -407,21 +460,33 @@ impl Copies {
         waits
     }
 
-    /// Drops the notes that newer ones replaced, once that is due.
+    /// Drops the notes that newer ones replaced, once that is due. Nothing is dropped unless the refs
+    /// hold what is needed.
     pub(super) fn tidy_when_due(&self) {
         if self.handed.is_some() || !lock(&self.state).tidy_due {
             return;
         }
+        // Nothing changes what an ended daemon left, so it is listed before anyone has to wait.
+        let mut change = self.reads_of_others();
         let _git = self.git_after_chats();
         if self.stop.load(Ordering::SeqCst) || !std::mem::take(&mut lock(&self.state).tidy_due) {
             return;
         }
-        self.drop_reads_of_others();
-        // The last note may not have been read back yet, and the next read needs it.
-        let out = lock(&self.state).on_remote.clone();
-        if !out.is_empty() {
-            let own = format!("{REFS}{}", self.place.machine);
-            let _ = self.git(&["update-ref", &own, &out], None);
+        // The last note may not have been read back yet, and the next read needs it. No ref here may
+        // have what it says of the chats.
+        let (out, words) = {
+            let state = lock(&self.state);
+            (state.on_remote.clone(), state.words_commit.clone())
+        };
+        let own = format!("{REFS}{}", self.place.machine);
+        for (at, id) in [(own, out), (self.words_ref(), words)] {
+            if !id.is_empty() {
+                change += &format!("update {at} {id}\n");
+            }
+        }
+        if !change.is_empty() && self.git(&["update-ref", "--stdin"], Some(&change)).is_err() {
+            lock(&self.state).tidied_partly = true;
+            return;
         }
         // Git never drops what a pack with this mark holds. Reads made while the bundle is a
         // partial clone used to leave the mark.
@@ -438,16 +503,12 @@ impl Copies {
         let _ = self.git(&["gc", "-q", prune], None);
     }
 
-    /// What a daemon that ended amid a read left there.
-    fn drop_reads_of_others(&self) {
-        let Ok(refs) = self.git(&["for-each-ref", "--format=%(refname)", COMING], None) else {
-            return;
-        };
+    /// Takes away what a daemon that ended amid a read left there, as lines for `update-ref`.
+    fn reads_of_others(&self) -> String {
+        let refs = self.git(&["for-each-ref", "--format=%(refname)", COMING], None);
         let own = format!("{COMING}{}-", std::process::id());
+        let refs = refs.unwrap_or_default();
         let others = refs.lines().filter(|at| !at.starts_with(&own));
-        let change: String = others.map(|at| format!("delete {at}\n")).collect();
-        if !change.is_empty() {
-            let _ = self.git(&["update-ref", "--stdin"], Some(&change));
-        }
+        others.map(|at| format!("delete {at}\n")).collect()
     }
 }

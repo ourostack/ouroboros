@@ -9,11 +9,11 @@ use std::time::Instant;
 const SLOW_S: u64 = 25;
 
 /// How long ago, in seconds, the last note of the other copy that this one has was written.
-fn heard_s_ago(w: &World, listener: &str) -> u64 {
+pub(super) fn heard_s_ago(w: &World, listener: &str) -> u64 {
     other_copy(w, listener)["seen_s_ago"].as_u64().unwrap()
 }
 
-fn other_copy(w: &World, listener: &str) -> Value {
+pub(super) fn other_copy(w: &World, listener: &str) -> Value {
     let said = w.report(listener);
     let mut copies = said.as_array().unwrap().iter();
     let other = copies.find(|c| c["name"] != listener);
@@ -21,7 +21,7 @@ fn other_copy(w: &World, listener: &str) -> Value {
 }
 
 /// A copy unheard for this long counts as silent, and another may do its work.
-const SILENT_S: u64 = 3 * 60;
+pub(super) const SILENT_S: u64 = 3 * 60;
 
 /// A file that holds git up for as long as it is there, and one that shows that git got to it.
 struct Hold {
@@ -86,7 +86,7 @@ const PUSH: &str = "receive-pack";
 const FETCH: &str = "upload-pack";
 
 /// Both copies up, each having heard the other.
-fn met() -> (World, Copy, Copy) {
+pub(super) fn met() -> (World, Copy, Copy) {
     let w = World::with_remote();
     let (a, b) = (w.start("mini"), w.start("studio"));
     for copy in [&a, &b, &a, &b] {
@@ -199,7 +199,7 @@ fn a_message_to_claim_does_not_wait_for_a_read_that_hangs() {
 }
 
 /// The commit of `machine`'s note on the remote.
-fn note_on_the_remote(w: &World, machine: &str) -> String {
+pub(super) fn note_on_the_remote(w: &World, machine: &str) -> String {
     let out = Command::new("git")
         .arg("--git-dir")
         .arg(w.notes_remote())
