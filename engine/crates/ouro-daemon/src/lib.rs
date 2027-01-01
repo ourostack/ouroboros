@@ -424,6 +424,8 @@ pub enum DaemonError {
     UnknownAction(String),
     #[error("invalid action input: {0}")]
     InvalidActionInput(String),
+    #[error("{0}")]
+    MessageStatusUnknown(String),
 }
 
 impl DaemonError {
@@ -447,6 +449,7 @@ impl DaemonError {
             }
             Self::UnknownAction(_) => "unknown_action",
             Self::InvalidActionInput(_) => "invalid_action_input",
+            Self::MessageStatusUnknown(_) => "message_status_unknown",
         }
     }
 }
@@ -627,7 +630,7 @@ pub struct TurnReport {
     pub approval: Option<Value>,
     pub inbound_key: String,
     pub events: Vec<String>,
-    /// Messages this turn delivered with `send_message`, each confirmed by the tool's receipt.
+    /// Messages this turn sent, including A2A relay submissions that must not be sent again.
     pub delivered: Vec<Delivered>,
     /// Present only for a deliberate, recorded rest, including the legacy marker.
     pub rest: Option<RestDecision>,
@@ -648,7 +651,7 @@ fn replies(report: &TurnReport) -> bool {
 
 impl TurnReport {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "status": self.status,
             "text": self.text,
             "steps": self.steps,
@@ -663,14 +666,24 @@ impl TurnReport {
             "approval": self.approval,
             "inbound_key": self.inbound_key,
             "events": self.events,
-            "delivered": self.delivered.iter().map(Delivered::to_json).collect::<Vec<_>>(),
+            "delivered": self.delivered.iter().filter(|send| !send.relay_queued()).map(Delivered::to_json).collect::<Vec<_>>(),
             "rest": self.rest,
             "undelivered_guidance": self.undelivered_guidance,
-        })
+        });
+        let submitted: Vec<_> = self
+            .delivered
+            .iter()
+            .filter(|send| send.relay_queued())
+            .map(Delivered::to_json)
+            .collect();
+        if !submitted.is_empty() {
+            out["submitted"] = json!(submitted);
+        }
+        out
     }
 }
 
-/// One message a turn delivered with `send_message`, read from the tool's successful receipt.
+/// One message a turn sent with `send_message`, read from the successful submission or delivery receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delivered {
     pub sense: String,
@@ -680,13 +693,11 @@ pub struct Delivered {
     pub text: String,
     /// When its sense delivered it, if the receipt says.
     pub at_ms: Option<u64>,
+    pub submission: Option<ouro_sense_sdk::A2aSubmission>,
 }
 
 impl Delivered {
     fn from_receipt(input: &Value, receipt: &Value) -> Option<Self> {
-        if receipt["delivered"] != true {
-            return None;
-        }
         let field = |key: &str| {
             receipt
                 .get(key)
@@ -695,8 +706,22 @@ impl Delivered {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let sense = field("sense")?;
+        let submission = if sense == "a2a" {
+            receipt["message_id"]
+                .as_str()
+                .and_then(ouro_sense_sdk::A2aSubmission::from_receipt)
+                .map(|(submission, _)| submission)
+        } else {
+            None
+        };
+        if receipt["delivered"] != true
+            && submission.is_none_or(|s| receipt["submission"] != s.as_str())
+        {
+            return None;
+        }
         Some(Self {
-            sense: field("sense")?,
+            sense,
             conversation_id: field("conversation_id")?,
             message_id: (receipt["message_id"].as_str())
                 .filter(|id| !id.trim().is_empty())
@@ -706,7 +731,10 @@ impl Delivered {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
-            at_ms: receipt["delivered_at"].as_u64(),
+            at_ms: receipt["delivered_at"]
+                .as_u64()
+                .or_else(|| receipt["submitted_at"].as_u64()),
+            submission,
         })
     }
 
@@ -723,12 +751,20 @@ impl Delivered {
         self.sense == sense.trim() && self.conversation_id == conversation_id.trim()
     }
 
+    fn relay_queued(&self) -> bool {
+        self.submission == Some(ouro_sense_sdk::A2aSubmission::Relay)
+    }
+
     fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "sense": self.sense,
             "conversation_id": self.conversation_id,
             "message_id": self.message_id,
-        })
+        });
+        if let Some(submission) = self.submission {
+            out["submission"] = json!(submission.as_str());
+        }
+        out
     }
 }
 
@@ -739,9 +775,7 @@ fn wrote_already(cfg: &mut TurnConfig, sent: &[Delivered]) {
     }
 }
 
-/// The deliveries in `turn` (the messages one turn added to history): every `send_message`
-/// call whose result is a receipt saying `"delivered": true`. A failed send returns an error
-/// result, so it never counts.
+/// The messages a turn sent, including ones an A2A relay accepted for later collection.
 fn deliveries(turn: &[Message]) -> Vec<Delivered> {
     send_results(turn)
         .filter(|(_, _, error)| !error)
@@ -4088,9 +4122,15 @@ impl Daemon {
             let cards = self.contact_cards(&call.input);
             return cards.unwrap_or_else(|| Err("no family member's contacts are here".into()));
         }
+        let session = if call.tool == heart::copies::For::SentMessageStatus {
+            heart::copies::abroad_origin(&call.session)
+                .ok_or("status lookup did not name the original sending chat")?
+        } else {
+            &call.session
+        };
         let ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
-            session_id: call.session.clone(),
+            session_id: session.into(),
             trust: call.trust,
             approved: true,
             subagent_depth: 0,
@@ -5779,6 +5819,42 @@ impl Daemon {
     ) -> Result<Value> {
         let agent = self.bundle().agent.name.clone();
         match action {
+            "sent_message_status" => {
+                let session_id = input["conversationId"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        DaemonError::InvalidActionInput(
+                            "Name the chat that sent the message in `conversationId`.".into(),
+                        )
+                    })?;
+                let ctx = ToolContext {
+                    bundle_id: agent,
+                    session_id: session_id.into(),
+                    trust: Trust::Own,
+                    approved: false,
+                    subagent_depth: 0,
+                    action_key: None,
+                };
+                let tools =
+                    DaemonTools::new(self.bundle().root().to_path_buf(), Arc::clone(&self.clock))
+                        .with_store(Arc::new(self.arc_store()?))
+                        .with_sense_host(Arc::clone(&self.sense_host))
+                        .with_copies(Arc::clone(&self.copies));
+                let status = tools.sent_message_status(
+                    &json!({"message_id": input["messageId"]}),
+                    &ctx,
+                    &CancelToken::new(),
+                )?;
+                Ok(json!({
+                    "messageId": status["message_id"],
+                    "submission": status["submission"],
+                    "state": status["state"],
+                    "attempts": status["attempts"],
+                    "elapsedSinceReceivedMs": status["elapsed_since_received_ms"],
+                    "note": status["note"],
+                }))
+            }
             "pause" | "resume" => {
                 let paused = action == "pause";
                 if let Some(requested) = input.get("requested_at_ms") {
