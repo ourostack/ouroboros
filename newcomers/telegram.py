@@ -1,5 +1,5 @@
 """A pretend https://api.telegram.org on this machine, and an Anthropic and a GitHub Copilot that have the live model answer. Agents only ever hold made-up tokens: the real one stays in this process, and a request to cancel a token is written down and goes nowhere. The released programs are unchanged but for one trusted certificate's key, so it can answer them; curl is told to trust it too."""
-import certifi, datetime, http.server, json, os, random, socket, ssl, string, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import certifi, datetime, http.server, json, os, random, re, socket, ssl, string, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -37,7 +37,7 @@ def fault(e):
 class Telegram:
     token, person_id, owner_id, username = new_token(), 512204417, 700551200, "newcomer_agent_bot"
     def __init__(self, bin_dir, say, anthropic, github):
-        self.cancelled = []
+        self.cancelled, self.billed = [], {}
         self.queue, self.sent, self.next = [], [], 501
         # Juniper's own bot, which the newcomer writes to like anybody Rosa knows.
         self.house_token = "7209915520:AA" + "".join(random.choices(string.ascii_letters + string.digits, k=33)); self.house_queue, self.house_said = [], {}
@@ -76,9 +76,12 @@ class Telegram:
                     for c in chunks: s.wfile.write(c); s.wfile.flush()
                 wrong = lambda code, kind, why: answer(code, "application/json", [json.dumps({"type": "error", "error": {"type": kind, "message": why}}).encode()])
                 if (s.headers.get("x-api-key") or "") != anthropic["key"]: return wrong(401, "authentication_error", "invalid x-api-key")
-                if s.path.startswith("/v1/models"): return answer(200, "application/json", [json.dumps({"data": [{"type": "model", "id": m} for m in (anthropic["model"], anthropic["model"].replace(".", "-"))], "has_more": False}).encode()])
+                if s.path.startswith("/v1/models"): return answer(200, "application/json", [json.dumps({"data": [{"type": "model", "id": m} for m in ("claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5")], "has_more": False}).encode()])
                 if not s.path.startswith("/v1/messages"): return wrong(404, "not_found_error", "not found")
-                key, api = anthropic["bearer"](); b = json.loads(raw); b["model"] = anthropic["model"]
+                key, api = anthropic["bearer"](); b = json.loads(raw); asked = str(b.get("model"))
+                # One live model answers for all of them, so what the agent asked for, and would be billed for, is written down here.
+                if not re.fullmatch(r"claude-(opus|sonnet|haiku|fable)-[0-9-]+", asked): return wrong(404, "not_found_error", f"model: {asked}")
+                me.billed[asked] = me.billed.get(asked, 0) + 1; b["model"] = anthropic["model"]
                 heads = {**anthropic["headers"], "authorization": f"Bearer {key}", "anthropic-version": s.headers.get("anthropic-version") or "2023-06-01"}
                 try:
                     with urllib.request.urlopen(urllib.request.Request(f"{api}/v1/messages", json.dumps(b).encode(), heads), timeout=600) as r: answer(200, r.headers.get("content-type") or "application/json", iter(lambda: r.read1(65536), b""))
