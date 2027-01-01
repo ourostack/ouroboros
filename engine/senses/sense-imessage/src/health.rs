@@ -15,7 +15,7 @@
 
 use crate::outbound::lock;
 use crate::sent_row::{Content, Sought};
-use ouro_sense_sdk::{OffsetFile, now_ms};
+use ouro_sense_sdk::{OffsetFile, chat_names::one_chat, now_ms};
 use serde::{Deserialize, Serialize};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -314,7 +314,10 @@ impl SendHealth {
     ) {
         let mut s = lock(&self.state);
         for send in &mut s.unanswered {
-            if send.chat == chat && send.reply.as_deref() == reply && send.content == *content {
+            if one_chat(&send.chat, chat)
+                && send.reply.as_deref() == reply
+                && send.content == *content
+            {
                 send.until_ms = send.until_ms.min(at_ms.saturating_sub(1));
             }
         }

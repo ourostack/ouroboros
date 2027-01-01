@@ -255,14 +255,17 @@ fn a_refused_look_is_read_by_no_later_turn() {
     );
 }
 
-/// What another session hands the chat while the agent looks still reaches them.
+/// What another session has for the chat while the agent looks still gets its turn there.
 #[test]
-fn a_line_handed_over_during_a_quiet_look_goes_out() {
+fn news_that_comes_during_a_quiet_look_is_told() {
     let (reached, at_look) = std::sync::mpsc::channel();
     let (go, wait) = std::sync::mpsc::channel::<()>();
     let wait = std::sync::Mutex::new(wait);
     let w = world(
-        |_| Ok(say("Morning!")),
+        |r| match newest(r).contains("NEWS") {
+            true => Ok(say("The van is back.")),
+            false => Ok(say("Morning!")),
+        },
         move |_| {
             reached.send(()).unwrap();
             let _ = (wait.lock().unwrap()).recv_timeout(crate::patience::PATIENCE);
@@ -272,15 +275,11 @@ fn a_line_handed_over_during_a_quiet_look_goes_out() {
     let teams = w.teams.as_ref().unwrap();
     teams.nora_sends("m1", "morning!");
     at_look.recv_timeout(crate::patience::PATIENCE).unwrap();
-    let handed = ouro_sense_host::relay::Handed {
-        from: "cli",
-        text: "The van is back.",
-        in_reply_to: None,
-        key: "van",
-    };
     let host = w.daemon.sense_host().unwrap();
-    let trust = ouro_core::exec::Trust::Friend;
-    host.relay("teams", "conv-nora", &handed, trust).unwrap();
+    let nora = host.person_in("teams", "conv-nora").unwrap();
+    let from = ("cli", ouro_core::exec::Trust::Friend);
+    let put = host.put_in_chat("teams", &nora, from, None, "van", "NEWS", &[]);
+    assert_eq!(put, Ok(true));
     drop(go);
     teams.idle();
     assert_eq!(w.sent(), ["Morning!", "The van is back."]);

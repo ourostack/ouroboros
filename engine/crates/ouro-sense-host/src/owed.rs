@@ -575,9 +575,10 @@ impl Host {
 
     /// What every try at the owed message `m` sent the chat with `send_message`, oldest first.
     fn wrote_about(&self, m: &OwedMessage) -> Vec<Wrote> {
-        let Ok(p) = InboundParams::deserialize(&m.payload["params"]) else {
+        let Ok(mut p) = InboundParams::deserialize(&m.payload["params"]) else {
             return Vec::new();
         };
+        p.conversation_id = self.address_now(&p.transport, &p.conversation_id);
         let session = super::session_of(&conv_key(&p.transport, &p.conversation_id), &p);
         let sense = m.payload["sense_id"].as_str().unwrap_or_default();
         let to = super::chat_of(sense, &p.conversation_id);
@@ -740,7 +741,8 @@ impl Host {
         let mut next: Option<u64> = None;
         let mut look = |at: u64| next = Some(next.map_or(at, |next| next.min(at)));
         for chat in chats {
-            let ck = conv_key(&chat.transport, &chat.conversation_id);
+            let ck = self.address_now(&chat.transport, &chat.conversation_id);
+            let ck = conv_key(&chat.transport, &ck);
             let held = self.held_by_card(&ck);
             let asks =
                 |m: &OwedMessage| held.as_ref().is_some_and(|(key, _)| *key == m.inbound_key);

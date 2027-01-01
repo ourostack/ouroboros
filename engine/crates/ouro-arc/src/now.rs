@@ -24,8 +24,8 @@ pub enum MomentKind {
     NotSent,
     /// A message that arrived in the session.
     Received,
-    /// A message another of the agent's sessions handed to the turn running here, for it to say.
-    /// Saying it is a send of its own.
+    /// A message another of the agent's sessions put in this chat, whose own turn decides what
+    /// to say. Saying it is a send of its own.
     Handed,
     /// The turn's answer, given back to the terminal or developer tool that asked. No sense sent
     /// it, so nothing else lists it.

@@ -5,6 +5,7 @@ use crate::delivery::hash;
 use crate::event::{is_address, normalize_handle};
 use crate::format::{Bubble, StyleRange};
 use crate::health::{SendHealth, Unanswered, Verdict, sanitize_error_message};
+use crate::names::{Names, names};
 use crate::outbound::lock;
 use crate::sent_row::Content;
 use ouro_sense_sdk::{RpcError, code, now_ms};
@@ -88,6 +89,8 @@ pub struct BlueBubblesApi {
     agent: ureq::Agent,
     send_health: Arc<SendHealth>,
     own: Mutex<OwnHandles>,
+    /// What to call each chat here; everything above this API uses the host's name for it.
+    pub(crate) names: Names,
 }
 
 /// Only a message found in the destination chat can reach `selectedMessageGuid`.
@@ -224,6 +227,12 @@ impl BlueBubblesApi {
         Self::with_send_health(cfg, Arc::new(SendHealth::new()))
     }
 
+    /// Remembers in `path` what Messages calls its chats.
+    pub fn with_chat_names(mut self, path: std::path::PathBuf) -> Self {
+        self.names = Names::kept_in(path);
+        self
+    }
+
     pub fn with_send_health(
         cfg: BlueBubblesConfig,
         send_health: Arc<SendHealth>,
@@ -255,6 +264,7 @@ impl BlueBubblesApi {
             agent: Self::http_agent(cfg.timeout),
             send_health,
             own: Mutex::default(),
+            names: Names::default(),
         })
     }
 
@@ -385,7 +395,7 @@ impl BlueBubblesApi {
             ));
         }
         let ask = json!({
-            "chatGuid": chat, "with": ["chat"], "limit": ROWS_PER_READ,
+            "chatGuid": self.names.of(chat), "with": ["chat"], "limit": ROWS_PER_READ,
             "where": [{
                 "statement": "message.guid LIKE :prefix",
                 "args": {"prefix": format!("{id}%")},
@@ -417,7 +427,7 @@ impl BlueBubblesApi {
             {
                 return Err(unverified());
             }
-            if linked != chat {
+            if !names(linked, chat) {
                 continue;
             }
             let guid = row["guid"]
@@ -575,7 +585,7 @@ impl BlueBubblesApi {
     /// As [`Self::is_imessage`], with `None` when BlueBubbles couldn't say, or there was no time
     /// to ask it.
     pub(crate) fn known_imessage(&self, chat_guid: &str, limit: Option<Duration>) -> Option<bool> {
-        match chat_guid.split(';').next() {
+        match self.names.of(chat_guid).split(';').next() {
             Some("iMessage") => Some(true),
             Some("any") if limit.is_some_and(|limit| limit.is_zero()) => None,
             Some("any") => (self.chat_info(chat_guid, limit).ok()).map(|chat| chat.all_imessage),
@@ -601,7 +611,7 @@ impl BlueBubblesApi {
         temp_guid: &str,
     ) -> Result<String, Unsent> {
         let mut payload = json!({
-            "chatGuid": to.chat,
+            "chatGuid": self.names.of(to.chat),
             "tempGuid": temp_guid,
             "message": text,
             "method": "private-api",
@@ -654,8 +664,9 @@ impl BlueBubblesApi {
     ) -> Result<String, RpcError> {
         let path = "api/v1/message/attachment";
         let safe_name = safe_name(filename);
+        let chat = self.names.of(to.chat);
         let fields: Vec<_> = [
-            ("chatGuid", to.chat),
+            ("chatGuid", chat.as_str()),
             ("tempGuid", temp_guid),
             ("name", safe_name.as_str()),
             ("method", "private-api"),
@@ -717,7 +728,8 @@ impl BlueBubblesApi {
             })
             .collect();
         parts.push(json!({"partIndex": parts.len(), "text": text}));
-        let mut payload = json!({"chatGuid": to.chat, "tempGuid": temp_guid, "parts": parts});
+        let mut payload =
+            json!({"chatGuid": self.names.of(to.chat), "tempGuid": temp_guid, "parts": parts});
         if let Some(reply) = to.reply {
             payload["selectedMessageGuid"] = json!(reply.guid());
         }
@@ -809,7 +821,7 @@ impl BlueBubblesApi {
         let target = self.resolve_target(chat_guid, target_message_guid)?;
         let target_message_guid = target.guid();
         let payload = json!({
-            "chatGuid": chat_guid,
+            "chatGuid": self.names.of(chat_guid),
             "selectedMessageGuid": target_message_guid,
             "reaction": tapback,
             "partIndex": 0,
@@ -820,7 +832,10 @@ impl BlueBubblesApi {
     }
 
     pub fn set_typing(&self, chat_guid: &str, typing: bool) -> Result<(), RpcError> {
-        let path = format!("api/v1/chat/{}/typing", encode_segment(chat_guid));
+        let path = format!(
+            "api/v1/chat/{}/typing",
+            encode_segment(&self.names.of(chat_guid))
+        );
         let url = self.endpoint(&path)?;
         let resp = if typing {
             self.agent.post(&url).call()
@@ -892,7 +907,7 @@ impl BlueBubblesApi {
     }
 
     fn chat_info(&self, chat_guid: &str, limit: Option<Duration>) -> Result<ChatInfo, RpcError> {
-        let path = format!("api/v1/chat/{}", encode_segment(chat_guid));
+        let path = format!("api/v1/chat/{}", encode_segment(&self.names.of(chat_guid)));
         let url = format!("{}&with=participants", self.endpoint(&path)?);
         let body = self.get_json(&path, &url, limit)?;
         let data = body.get("data").unwrap_or(&Value::Null);
@@ -924,7 +939,7 @@ impl BlueBubblesApi {
     /// Who last added `who` to the chat, by address. `None` when nothing in it says so, such as for
     /// someone who was there from its start, and when this account did it.
     pub fn added_by(&self, chat_guid: &str, who: &str) -> Result<Option<String>, RpcError> {
-        let path = format!("api/v1/chat/{}", encode_segment(chat_guid));
+        let path = format!("api/v1/chat/{}", encode_segment(&self.names.of(chat_guid)));
         let url = format!("{}&with=participants", self.endpoint(&path)?);
         let chat = self.get_json(&path, &url, None)?;
         let who = crate::event::normalize_handle(who);
@@ -943,7 +958,7 @@ impl BlueBubblesApi {
         };
         // Rows come newest first, and a later add is the one that counts.
         let ask = json!({
-            "chatGuid": chat_guid,
+            "chatGuid": self.names.of(chat_guid),
             "where": [{
                 "statement": "message.item_type = 1 AND message.group_action_type = 0 \
                               AND message.other_handle = :row",
@@ -980,7 +995,10 @@ impl BlueBubblesApi {
     /// since then could be read: the oldest would be missing, and a chat that seems to show nothing
     /// gets the same message twice.
     pub fn sent_after(&self, chat_guid: &str, after_ms: u64) -> Result<Vec<String>, RpcError> {
-        let path = format!("api/v1/chat/{}/message", encode_segment(chat_guid));
+        let path = format!(
+            "api/v1/chat/{}/message",
+            encode_segment(&self.names.of(chat_guid))
+        );
         let (base, began) = (self.endpoint(&path)?, std::time::Instant::now());
         let mut rows: Vec<Value> = Vec::new();
         for page in 0.. {
@@ -1043,7 +1061,10 @@ impl BlueBubblesApi {
         since: u64,
         limit: Duration,
     ) -> Result<Vec<Value>, RpcError> {
-        let path = format!("api/v1/chat/{}/message", encode_segment(chat));
+        let path = format!(
+            "api/v1/chat/{}/message",
+            encode_segment(&self.names.of(chat))
+        );
         let url = format!(
             "{}&after={}&sort=DESC&limit={ROWS_PER_READ}&with=attachment",
             self.endpoint(&path)?,
@@ -1556,7 +1577,7 @@ fn response_error(
     // A gateway or server error alone doesn't say whether Messages took the post.
     let data = &body["data"];
     if let Some((chat, temp)) = send {
-        let ours = data["chatGuid"] == chat
+        let ours = names(&data["chatGuid"], chat)
             && data["tempGuid"] == temp
             && data["isFromMe"] == true
             && data["isSent"] == false;

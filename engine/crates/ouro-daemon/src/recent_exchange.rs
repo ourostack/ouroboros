@@ -159,12 +159,20 @@ fn room_in(session: &str) -> Option<ReplyTo> {
 fn chat_history(arc: &ArcStore, bundle_root: &Path, session: &str) -> Result<Vec<Message>, String> {
     // A chat whose peer changed its key goes on from the one under the key before.
     let past = crate::past_sessions(bundle_root, session);
+    let stored = |id: &str| -> Result<Vec<Message>, String> {
+        match arc
+            .session_history_blob_with_generation(id)
+            .map_err(|e| e.to_string())?
+        {
+            Some(stored) => serde_json::from_str(&stored.body).map_err(|e| e.to_string()),
+            None => read_session_history(&session_history_path(bundle_root, id)),
+        }
+    };
     for id in std::iter::once(session).chain(past.iter().map(String::as_str)) {
-        let stored = arc.session_history_blob_with_generation(id);
-        let mut messages: Vec<Message> = match stored.map_err(|e| e.to_string())? {
-            Some(stored) => serde_json::from_str(&stored.body).map_err(|e| e.to_string())?,
-            None => read_session_history(&session_history_path(bundle_root, id))?,
-        };
+        let mut messages = stored(id)?;
+        if let Some(other) = crate::one_chat::other_session(arc, id)? {
+            messages = crate::one_chat::joined(stored(&other)?, messages);
+        }
         if !messages.is_empty() {
             crate::resume::hide_refused(arc, &mut messages).map_err(|e| e.to_string())?;
             return Ok(messages);
@@ -553,7 +561,6 @@ pub(crate) fn harness_wrote(text: &str) -> bool {
     .iter()
     .chain(&ouro_sense_host::host::CARRY_ON)
     .any(|start| text.starts_with(start))
-        || ouro_sense_host::relay::holds_handed(text)
         || ouro_sense_host::relay::is_brought(text)
         || ouro_core::waiting::is_line(text)
 }
@@ -1740,16 +1747,12 @@ mod tests {
         const AT: u64 = 1_766_241_000_000;
         // One line from each writer, about session `from`. The first notes had no time.
         let lines = |from: &str| {
-            let handed = ouro_sense_host::relay::Handed {
-                from,
-                text: "THREE",
-                in_reply_to: None,
-                key: "k",
-            };
             [
                 note_text(from, AT, "ONE [at noon]"),
                 live_guidance("the Control API", Some(from), AT, "TWO"),
-                handed.framed(),
+                format!(
+                    "[from your session {from}, for this chat; as an older version had it.]\nTHREE"
+                ),
                 format!("[from your own session {from}] FOUR, at 2026-12-20T14:30:00Z]"),
             ]
         };

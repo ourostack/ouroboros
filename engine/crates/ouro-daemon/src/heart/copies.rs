@@ -60,8 +60,9 @@ use zeroize::Zeroizing;
 mod sends;
 
 mod calls;
+pub(crate) use calls::at_home;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
-pub(crate) use calls::{FOR_ANOTHER, abroad, from_abroad, is_abroad};
+pub(crate) use calls::{FOR_ANOTHER, abroad, from_abroad, is_abroad, left_as};
 pub(crate) mod cancels;
 mod cards;
 mod channels;
@@ -213,15 +214,6 @@ struct Note {
     /// the whole note. A task that isn't here has none there, or its build doesn't say.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     task_sources: BTreeMap<String, Value>,
-    /// A busy chat owns this occurrence, even when the sender has stopped making
-    /// progress. For forwarded lines, ask the holding copy about its exact send.
-    #[serde(default)]
-    handed: HashMap<String, Vec<ouro_arc::ForwardedReminder>>,
-    /// The receiver can speak for this occurrence before its caller has said a word.
-    #[serde(default)]
-    holding: HashMap<String, String>,
-    #[serde(default)]
-    relay_answers: HashMap<String, ouro_arc::ReminderRelay>,
     /// Chats where it asked for an approval that is still open.
     #[serde(default)]
     asking: Vec<String>,
@@ -710,7 +702,7 @@ impl State {
     fn alone(&self, now: u64) -> bool {
         // A machine that slept, or can't read the others, doesn't know.
         now >= self.settle_until
-            && now.saturating_sub(self.read_ms) < SILENT
+            && now.saturating_sub(self.read_ms) < SETTLE
             && !self.heard_within(now, GONE)
     }
 
@@ -774,6 +766,15 @@ impl State {
                 && self
                     .blind_since
                     .is_none_or(|since| now.saturating_sub(since) < SETTLE)
+    }
+
+    /// Whether a fresh look at the notes may show a copy this one never heard of. A copy that starts
+    /// acts after [`SETTLE`] at the soonest, so a look as old as that can miss what it did.
+    fn stale(&self, now: u64) -> bool {
+        now.saturating_sub(self.read_ms) >= SETTLE
+            && self
+                .slow_since
+                .is_none_or(|since| now.saturating_sub(since) < SETTLE)
     }
 
     /// Whether no other copy can be on a message of `sense`: there are others, and each says it
@@ -1116,7 +1117,6 @@ impl Place {
 }
 
 pub struct Copies {
-    started_ms: u64,
     place: Place,
     store: ArcStore,
     clock: Arc<dyn Clock>,
@@ -1410,7 +1410,6 @@ impl Copies {
             ..State::default()
         };
         Self {
-            started_ms: clock.now_ms(),
             place,
             store,
             clock,
@@ -1705,64 +1704,6 @@ impl Copies {
             r.summary.clear();
         }
         let mut tasks = store.list_scheduled_tasks().map_err(err)?;
-        let mut handed = HashMap::new();
-        for task in tasks.iter().filter(|t| t.enabled && t.one_shot) {
-            let Some(due) = task.next_run_ms.filter(|due| *due <= now) else {
-                continue;
-            };
-            let run = task_run(&task.id, due);
-            let relays = store.reminder_handoffs(&run).map_err(err)?;
-            if relays.outcome.is_some() {
-                handed.insert(run, relays.forwarded);
-            }
-        }
-        let requested: Vec<_> = lock(&self.state)
-            .peers
-            .values()
-            .flat_map(|p| p.note.handed.values().flatten())
-            .filter(|(machine, ..)| machine == &self.place.machine)
-            .map(|(_, key, until)| (key.clone(), *until))
-            .collect();
-        let mut relay_answers = HashMap::new();
-        for (send, start_before) in requested {
-            // Sample live dispatch first. Once the deadline has passed, nothing
-            // can start between this check and reading the durable result.
-            if self.calls.sending(&send) {
-                relay_answers.insert(send, ouro_arc::ReminderRelay::Waiting);
-                continue;
-            }
-            let relays = store
-                .reminder_handoffs(&format!("forwarded:{send}"))
-                .map_err(err)?;
-            let outcome = match relays.outcome {
-                Some(outcome) => outcome,
-                // A caller that stopped before receiving its answer can ask about a
-                // direct send as well. A reaction or a queued tool result proves nothing.
-                None => match store.get_side_effect(&send).map_err(err)? {
-                    Some(row)
-                        if row.action == ouro_sense_sdk::method::OUTBOUND
-                            && row.receipt.is_some() =>
-                    {
-                        ouro_arc::ReminderRelay::Delivered
-                    }
-                    Some(row) if row.status == ouro_arc::SideEffectStatus::Attempted => {
-                        ouro_arc::ReminderRelay::Waiting
-                    }
-                    // A request recorded before a crash isn't an accepted relay.
-                    None if start_before.is_some_and(|until| now >= until) => {
-                        ouro_arc::ReminderRelay::Unconfirmed
-                    }
-                    None if !store
-                        .flag(&format!("reminder-unsent:{send}"))
-                        .map_err(err)? =>
-                    {
-                        ouro_arc::ReminderRelay::Waiting
-                    }
-                    _ => ouro_arc::ReminderRelay::Unconfirmed,
-                },
-            };
-            relay_answers.insert(send, outcome);
-        }
         let watches = monitors::kept_here(store, &tasks);
         let watching = monitors::watched(
             store,
@@ -1845,9 +1786,6 @@ impl Copies {
             peer_warnings,
             task_sources: store.task_sources(&tasks).map_err(err)?,
             tasks,
-            handed,
-            holding: store.held_reminders().map_err(err)?,
-            relay_answers,
             turns_since_ms,
             given_up,
             teams: here.teams,
@@ -2170,7 +2108,6 @@ impl Copies {
         }
         unread.retain(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < FORGOTTEN);
         state.unread = unread;
-        let mut relay_answers = Vec::new();
         let known_here = notes.iter().any(|n| n.machine == self.place.machine);
         for mut note in notes {
             if note.machine == self.place.machine {
@@ -2195,11 +2132,6 @@ impl Copies {
                 }
             }
             receipts.extend(note.receipts.iter().cloned());
-            for (send, status) in &note.relay_answers {
-                if *status != ouro_arc::ReminderRelay::Waiting {
-                    relay_answers.push((note.machine.clone(), send.clone(), *status));
-                }
-            }
             let ran = note.turns.iter().filter(|t| t.state == "done");
             done.extend(ran.map(|t| t.key.clone()));
             shown.push((note.name.clone(), note.shown.clone()));
@@ -2299,11 +2231,6 @@ impl Copies {
         }
         if fetched.is_ok() {
             self.tell_takeovers();
-        }
-        for (machine, send, status) in relay_answers {
-            self.store
-                .settle_forwarded_reminder(&machine, &send, status)
-                .map_err(|e| e.to_string())?;
         }
         if let Some(at) = last_note.filter(|_| blind) {
             self.log.emit(
@@ -2703,17 +2630,6 @@ impl Copies {
             here.iter().any(|c| same_chat(c) == same_chat(chat))
         };
         let mut state = lock(&self.state);
-        // Decide completion and priority from the same read of the notes.
-        if state.peers.values().any(|p| {
-            p.note.handed.contains_key(key)
-                || p.note
-                    .holding
-                    .get(key)
-                    .is_some_and(|caller| caller != &self.place.machine)
-        }) {
-            self.unclaim(&mut state, key);
-            return Some(Say::Wait);
-        }
         if state.any_says(key, |note, t| over(&state, note, t)) {
             self.unclaim(&mut state, key);
             return Some(Say::Done);
@@ -2744,8 +2660,10 @@ impl Copies {
         let alone = shared.filter(|s| state.alone_hears(s, now));
         let ours = alone.is_some_and(|s| state.told_and_read(s, heard));
         let returning = shared.and_then(|s| state.absences.get(s));
+        let stale = asks != Asks::First && state.stale(now);
         if matches!(returning, Some(Absence::Pending(_)))
             || state.unsure(now) && !ours
+            || stale
             || away.is_some_and(|home| state.cant_hear(home, now).is_some())
         {
             let refresh = matches!(returning, Some(Absence::Pending(until)) if now >= *until)
@@ -2754,7 +2672,7 @@ impl Copies {
             state.asked.insert(key.into(), (now, now, heard));
             self.unclaim(&mut state, key);
             drop(state);
-            if refresh || alone.is_some() {
+            if refresh || stale || alone.is_some() {
                 self.kick();
             }
             return Some(Say::Wait);
@@ -2868,17 +2786,11 @@ impl Copies {
         held: impl Fn(&ScheduledTask) -> bool,
     ) -> ouro_arc::Result<Vec<String>> {
         let mut leave = Vec::new();
-        let holding = self.store.held_reminders()?;
         let now = self.clock.now_ms();
         let (alone, no_takeover_evidence) = {
             let state = lock(&self.state);
-            let none_handed = holding.is_empty()
-                && state
-                    .peers
-                    .values()
-                    .all(|p| p.note.handed.is_empty() && p.note.holding.is_empty());
             (
-                none_handed && state.alone(now) && state.unread.is_empty(),
+                state.alone(now) && state.unread.is_empty(),
                 state.peers.is_empty() && state.takeovers.is_empty(),
             )
         };
@@ -2909,7 +2821,6 @@ impl Copies {
             }
             let home = task.machine_id.as_deref();
             if held(&task)
-                || holding.contains_key(&key)
                 || on.is_some()
                 || self.turn_of(&key, &chat, None, home, Asks::First) == Some(Say::Wait)
             {
@@ -3398,25 +3309,9 @@ impl OtherCopies for Copies {
         }
     }
 
-    fn line(&self, key: &str, handed_ms: u64) -> Say {
+    fn lost_touch(&self, since_ms: u64) -> bool {
         let now = self.clock.now_ms();
-        let state = lock(&self.state);
-        if state.any_says(key, |note, t| {
-            state.is_done(note, t) || t.went_out == Some(true)
-        }) {
-            return Say::Done;
-        }
-        // A copy that starts acts after `SETTLE` at the soonest, so another can have said a line
-        // only if this one restarted, or read no notes for that long, since it was handed over.
-        let old = handed_ms < self.started_ms || now.saturating_sub(handed_ms) >= SETTLE;
-        let stale = now.saturating_sub(state.read_ms) >= SETTLE
-            && (state.slow_since).is_none_or(|since| now.saturating_sub(since) < SETTLE);
-        if !old || now >= state.settle_until && !stale {
-            return Say::Act;
-        }
-        drop(state);
-        self.kick();
-        Say::Wait
+        now.saturating_sub(since_ms) >= SETTLE && lock(&self.state).stale(now)
     }
 
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool {

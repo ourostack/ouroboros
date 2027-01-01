@@ -19,6 +19,7 @@ use crate::backoff::set_flag;
 use crate::error::Result;
 use crate::store::{ArcStore, Tx};
 use crate::util::to_i64;
+use ouro_core::chat_names::one_chat;
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
@@ -148,7 +149,8 @@ pub const SIDE_TURN_PREFIX: &str = "side:";
 /// The messages since `?3` in the chat of message `?1`, and whether turn `?2`, which answers it,
 /// had each. A side turn (`?4`) had only what it was given: older ones may still wait for the
 /// chat's own turn.
-const READ_BY_SQL: &str = "\
+const READ_BY_SQL: &str = concat!(
+    "\
 SELECT trim(json_extract(i.payload, '$.params.transport_meta.message_id')) AS id,
        i.seq = m.seq OR (i.seq < m.seq AND NOT ?4 AND NOT EXISTS (
            SELECT 1 FROM control_flags f
@@ -158,14 +160,34 @@ SELECT trim(json_extract(i.payload, '$.params.transport_meta.message_id')) AS id
                                    'waited:' || i.idempotency_key || char(10) || ?2,
                                    'beside:' || i.idempotency_key || char(10) || ?2)) AS had
 FROM inbound_journal m JOIN inbound_journal i ON i.transport = m.transport
-  AND json_extract(i.payload, '$.params.conversation_id')
-      = json_extract(m.payload, '$.params.conversation_id')
+  AND json_extract(i.payload, '$.params.conversation_id') ",
+    crate::in_chat_sql!("json_extract(m.payload, '$.params.conversation_id')"),
+    "
 WHERE m.idempotency_key = ?1 AND i.received_at_ms >= ?3 AND id <> ''
-ORDER BY i.seq";
+ORDER BY i.seq"
+);
+
+/// The newest message answered in the chat `$conv`. Each name of a chat is asked for by itself, so
+/// that the index still gives its rows newest first.
+macro_rules! newest_answered {
+    ($($conv:tt)+) => {
+        concat!("\
+    coalesce((
+      SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = ", $($conv)+, " AND c.seq > o.oldest
+      AND substr(c.k, 1, 5) <> 'owed:'
+      -- One that another turn read settles only itself: somebody else's before it can still wait.
+      AND ((c.settled AND c.attempts > 0) OR (NOT c.lost AND (c.replied
+         OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
+             AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
+             AND c.words))))
+      ORDER BY c.seq DESC LIMIT 1), 0),
+")
+    };
+}
 
 /// The messages received since `?1` that are owed. Only a failed turn's message and those of its
 /// chat are opened: this runs before every turn, over all the agent heard in that time.
-const OWED_SQL: &str = "\
+const OWED_SQL: &str = concat!("\
 WITH turns AS NOT MATERIALIZED (
   -- The flag is sought by its name (see `joined_flag`): a join would walk every one for each turn.
   SELECT t.*, CASE WHEN t.attempts = 0 THEN coalesce(
@@ -241,21 +263,15 @@ owed AS MATERIALIZED (
 -- none, so the search ends there: the chat may be long.
 answered AS MATERIALIZED (
   SELECT o.tr, o.conv, max(
-    coalesce((
-      SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.oldest
-      AND substr(c.k, 1, 5) <> 'owed:'
-      -- One that another turn read settles only itself: somebody else's before it can still wait.
-      AND ((c.settled AND c.attempts > 0) OR (NOT c.lost AND (c.replied
-         OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
-             AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
-             AND c.words))))
-      ORDER BY c.seq DESC LIMIT 1), 0),
-    -- A replay answers its own message and those before it, whatever came in before it ran. There
+",
+    newest_answered!("o.conv"),
+    newest_answered!(crate::other_chat_sql!("o.conv")),
+    "    -- A replay answers its own message and those before it, whatever came in before it ran. There
     -- are few, so each `+` has them found by their key and not by walking the chat.
     coalesce((
       SELECT max((SELECT m.seq FROM inbound_journal m
                   WHERE m.idempotency_key = substr(c.k, 6 + instr(substr(c.k, 6), ':'))))
-      FROM chat c WHERE c.k > 'owed:' AND c.k < 'owed;' AND +c.tr = o.tr AND +c.conv = o.conv
+      FROM chat c WHERE c.k > 'owed:' AND c.k < 'owed;' AND +c.tr = o.tr AND +c.conv ", crate::in_chat_sql!("o.conv"), "
       AND +c.seq > o.oldest
       AND (c.settled OR (NOT c.lost AND (c.replied
          OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
@@ -273,7 +289,7 @@ unshown AS MATERIALIZED (
 unanswered AS MATERIALIZED (
   SELECT o.seq FROM unshown o
   WHERE NOT EXISTS (
-    SELECT 1 FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.seq
+    SELECT 1 FROM chat c WHERE c.tr = o.tr AND c.conv ", crate::in_chat_sql!("o.conv"), " AND c.seq > o.seq
     AND substr(c.k, 1, 5) <> 'owed:'
     AND NOT EXISTS (SELECT 1 FROM control_flags f
                     WHERE f.name = 'unshown:' || o.k || char(10) || c.answerer AND f.value = 1)
@@ -282,7 +298,7 @@ unanswered AS MATERIALIZED (
            AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
            AND c.words)))))
   AND NOT EXISTS (
-    SELECT 1 FROM chat c WHERE c.k > 'owed:' AND c.k < 'owed;' AND +c.tr = o.tr AND +c.conv = o.conv
+    SELECT 1 FROM chat c WHERE c.k > 'owed:' AND c.k < 'owed;' AND +c.tr = o.tr AND +c.conv ", crate::in_chat_sql!("o.conv"), "
     AND (SELECT m.seq FROM inbound_journal m
          WHERE m.idempotency_key = substr(c.k, 6 + instr(substr(c.k, 6), ':'))) >= o.seq
     AND NOT EXISTS (SELECT 1 FROM control_flags f
@@ -295,11 +311,11 @@ SELECT o.k, o.tr, o.conv, i.payload, o.at, CASE WHEN o.lost THEN ?2 ELSE o.last_
 FROM owed o JOIN inbound_journal i ON i.seq = o.seq
 JOIN answered a ON a.tr = o.tr AND a.conv = o.conv
 WHERE o.seq > a.s OR o.seq IN (SELECT seq FROM unanswered)
-ORDER BY o.seq";
+ORDER BY o.seq");
 
 /// Every message still being tried that came to a chat since `?2`, but the turn `?1`, the message
 /// `?3` it answers, and what it read.
-const STILL_TRIED_SQL: &str = "\
+const STILL_TRIED_SQL: &str = concat!("\
 WITH open AS MATERIALIZED (
   SELECT i.seq FROM inbound_journal i CROSS JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
   WHERE i.received_at_ms >= ?2 AND t.status IN ('pending', 'running')
@@ -308,25 +324,29 @@ WITH open AS MATERIALIZED (
 SELECT i.idempotency_key FROM open CROSS JOIN inbound_journal i ON i.seq = open.seq
 JOIN inbound_journal own ON own.idempotency_key = ?1
 WHERE i.transport = own.transport
-AND json_extract(i.payload, '$.params.conversation_id')
-    = json_extract(own.payload, '$.params.conversation_id')
+AND json_extract(i.payload, '$.params.conversation_id') ",
+    crate::in_chat_sql!("json_extract(own.payload, '$.params.conversation_id')"),
+    "
 AND NOT EXISTS (SELECT 1 FROM control_flags f
                 WHERE f.name IN ('joined:' || i.idempotency_key || char(10) || ?1,
-                                 'waited:' || i.idempotency_key || char(10) || ?1))";
+                                 'waited:' || i.idempotency_key || char(10) || ?1))");
 
 /// Those that came between the turn `?1` and the message `?2`, which it read after them.
-const PASSED_OVER_SQL: &str = "\
+const PASSED_OVER_SQL: &str = concat!(
+    "\
 SELECT i.idempotency_key FROM inbound_journal own
 JOIN inbound_journal read ON read.idempotency_key = ?2
 JOIN inbound_journal i ON i.seq > own.seq AND i.seq < read.seq
 JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE own.idempotency_key = ?1 AND t.status IN ('pending', 'running')
 AND i.transport = own.transport AND substr(i.idempotency_key, 1, 5) <> 'owed:'
-AND json_extract(i.payload, '$.params.conversation_id')
-    = json_extract(own.payload, '$.params.conversation_id')
+AND json_extract(i.payload, '$.params.conversation_id') ",
+    crate::in_chat_sql!("json_extract(own.payload, '$.params.conversation_id')"),
+    "
 AND NOT EXISTS (SELECT 1 FROM control_flags f
                 WHERE f.name IN ('joined:' || i.idempotency_key || char(10) || ?1,
-                                 'waited:' || i.idempotency_key || char(10) || ?1))";
+                                 'waited:' || i.idempotency_key || char(10) || ?1))"
+);
 
 impl ArcStore {
     /// The chats with owed messages among turns received since `since_ms`, in the order their
@@ -378,10 +398,9 @@ impl ArcStore {
                     last_error,
                     machine,
                 };
-                match chats
-                    .iter_mut()
-                    .find(|c| c.transport == transport && c.conversation_id == conversation_id)
-                {
+                match chats.iter_mut().find(|c| {
+                    c.transport == transport && one_chat(&c.conversation_id, &conversation_id)
+                }) {
                     Some(chat) => chat.messages.push(message),
                     None => chats.push(OwedChat {
                         transport,
@@ -405,7 +424,7 @@ impl ArcStore {
         Ok(self
             .owed_anywhere(since_ms)?
             .into_iter()
-            .find(|c| c.transport == transport && c.conversation_id == conversation_id)
+            .find(|c| c.transport == transport && one_chat(&c.conversation_id, conversation_id))
             .map(|c| c.messages)
             .unwrap_or_default())
     }

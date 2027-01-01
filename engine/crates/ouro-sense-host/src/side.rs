@@ -6,10 +6,6 @@
 //! One that ran when its daemon stopped for an update has left rows in the journal. A message it
 //! had taken is there a second time, as one of its own ([`BACK`]), and the turn that reads that one
 //! is told what the side turn wrote and did.
-//!
-//! Also here: who in a chat has heard nothing yet ([`Unheard`]), which [`Host::relay`] asks before it
-//! gives a turn another session's words, and how a running turn hears what another session sent its
-//! chat ([`Host::pass_on`]).
 
 use super::*;
 use ouro_arc::SIDE_TURN_PREFIX as SIDE;
@@ -21,11 +17,6 @@ pub const HANDED_BACK: [&str; 2] = [
     "with nothing else to say, reply NO_REPLY.]",
 ];
 
-/// How long a person may hear nothing, or a turn stand still, before another session's words go
-/// straight to the chat.
-// 30 s: this lane 12-27, ouroboros#3756's minute less the 16 s a slow reply took there and 2 s to start; measured
-pub(super) const ANSWER_AFTER: Duration = Duration::from_secs(30);
-
 /// How what a side turn is asked starts.
 pub const BRIEF: &str = "[You are answering beside yourself.";
 
@@ -35,11 +26,6 @@ const BACK: &str = "back:";
 /// The journal key a message comes in again under once the side turn that took it ends.
 pub(super) fn back_key(key: &str) -> String {
     format!("{BACK}{key}")
-}
-
-/// The journal key of the message as it first came in.
-pub(super) fn question(key: &str) -> &str {
-    key.trim_start_matches(BACK)
 }
 
 /// The key of the message that the side turn sending as `key` starts from.
@@ -77,61 +63,6 @@ fn back_note(wrote: &str, did: &str) -> String {
     )
 }
 
-/// The messages nothing has reached the chat since, with when each came, oldest first.
-#[derive(Default)]
-pub(super) struct Unheard(Vec<(u64, Job)>);
-
-impl Unheard {
-    pub(super) fn extend(&mut self, owed: Option<Job>, now: u64) {
-        self.0.extend(owed.map(|job| (now, job)));
-    }
-
-    /// Keeps the messages that are `still` waiting for a turn.
-    pub(super) fn retain(&mut self, still: impl Fn(&Job) -> bool) {
-        self.0.retain(|(_, job)| still(job));
-    }
-
-    /// When the message `key` came, once its sender has waited [`ANSWER_AFTER`].
-    pub(super) fn waiting_since(&self, key: &str, now: u64) -> Option<u64> {
-        let (came, _) = self.0.iter().find(|(_, job)| job.key == key)?;
-        (now.saturating_sub(*came) >= ANSWER_AFTER.as_millis() as u64).then_some(*came)
-    }
-}
-
-impl Mailbox {
-    /// The messages the turn hasn't read yet, and its control handle.
-    fn unread(&mut self) -> (impl Iterator<Item = &mut Job>, &CancelToken) {
-        let read = (self.steers.len()).saturating_sub(self.token.steering_len());
-        (self.steers.iter_mut().skip(read).flatten(), &self.token)
-    }
-}
-
-impl Conv {
-    /// The person has had `sent`: a handed line with the same words that the turn hasn't read no
-    /// longer says that they haven't.
-    pub(super) fn already_went(&mut self, sent: &OutboundParams) {
-        let framed = |job: &mut Job| {
-            let handed = Handed::of(&job.params).filter(|handed| {
-                handed.key != sent.idempotency_key
-                    && handed.in_reply_to == sent.in_reply_to.as_deref()
-                    && handed.text.trim() == sent.text.trim()
-            })?;
-            let (was, now) = (job.steer.clone()?, handed.went());
-            job.steer = Some(now.clone());
-            Some((was, now))
-        };
-        self.queue.iter_mut().for_each(|job| {
-            framed(job);
-        });
-        if let Some(mailbox) = self.turn.open_mailbox() {
-            let (unread, token) = mailbox.unread();
-            for (was, now) in unread.filter_map(framed) {
-                token.reword(&was, &now);
-            }
-        }
-    }
-}
-
 impl Host {
     pub(super) fn on_conv<T>(&self, ck: &str, f: impl FnOnce(&mut Conv) -> T) -> Option<T> {
         let mut convs = lock(&self.inner.convs);
@@ -140,26 +71,6 @@ impl Host {
         } = &mut *convs;
         // A line sent here may be the one a waiting chat has queued.
         (running.get_mut(ck).or_else(|| waiting.get_mut(ck))).map(f)
-    }
-
-    /// The chat of `job` shows something its turn wrote.
-    pub(super) fn heard(&self, job: &Job) {
-        let p = &job.params;
-        self.on_conv(&conv_key(&p.transport, &p.conversation_id), |conv| {
-            let elsewhere = |waits: &Job| waits.params.thread_id != p.thread_id;
-            conv.unheard.retain(elsewhere);
-        });
-    }
-
-    /// Tells the turn running in a chat what went there beside it.
-    pub(crate) fn pass_on(&self, sense: &str, conversation_id: &str, sent: &Handed<'_>) {
-        let words = format!(
-            "[sent to this chat from your session {}]\n{}",
-            sent.from, sent.text
-        );
-        let transport = self.unprompted_transport(sense);
-        // With no turn there, the chat's history has it for the next one.
-        let _ = self.steer_active_note(&transport, conversation_id, &words, None, false);
     }
 
     /// The side turns that answered `message`, by key: those noted as doing so, and those that only
@@ -228,8 +139,9 @@ impl Host {
     pub(super) fn sent_beside(&self, m: &OwedMessage) -> Vec<Option<(bool, String)>> {
         let params = &m.payload["params"];
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-        let conversation_id = text(&params["conversation_id"]);
-        let ck = conv_key(&text(&params["transport"]), &conversation_id);
+        let transport = text(&params["transport"]);
+        let conversation_id = self.address_now(&transport, &text(&params["conversation_id"]));
+        let ck = conv_key(&transport, &conversation_id);
         let to = ReplyTo {
             sense: text(&m.payload["sense_id"]),
             conversation_id,

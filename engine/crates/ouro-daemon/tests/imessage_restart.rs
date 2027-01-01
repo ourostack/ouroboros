@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 use tiny_http::{Method, Request, Response, Server};
 
 const CHAT: &str = "iMessage;-;+15550100";
+// Only the chat's own sessions write in it, so what sends here is a thread of it.
+const TRIP: &str = "imessage:iMessage;-;+15550100#trip";
+const SAM: &str = "sam@example.com";
 const QUESTION: &str = "Where should we meet?";
 const FILE: &str = "Meet at dock A.";
 const FILES: &[(&str, &str)] = &[
@@ -116,7 +119,7 @@ fn new_host(root: &Path, agent: Arc<Agent>, log: Arc<MemorySink>) -> Host {
         trust_level: Trust::Friend,
         external_ids: vec![ExternalId {
             provider: "imessage".into(),
-            external_id: "+15550100".into(),
+            external_id: SAM.into(),
             tenant_id: None,
         }],
     };
@@ -202,10 +205,13 @@ fn send_message_explains_an_ambiguous_reply_before_uploading_the_file() {
                 ModelEvent::Stop(StopReason::ToolUse),
             ]
         } else {
-            vec![ModelEvent::Stop(StopReason::EndTurn)]
+            vec![
+                ModelEvent::TextDelta("Noted.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
         })
     }));
-    let mut turn = RequestTurn::new("trip", "Reply with the plan.");
+    let mut turn = RequestTurn::new(TRIP, "Reply with the plan.");
     turn.trust = Trust::Family;
     turn.inbound_key = Some("trip:reply".into());
     // Each heartbeat may read the account's own addresses, which sends nothing.
@@ -291,7 +297,7 @@ fn use_tool(root: &Path, host: &Host, text: &str, send: Send) {
             ModelEvent::Stop(StopReason::ToolUse),
         ])
     }));
-    let mut turn = RequestTurn::new("trip", "Send the update.");
+    let mut turn = RequestTurn::new(TRIP, "Send the update.");
     turn.trust = Trust::Family;
     turn.inbound_key = Some("mcp-v1:trip:1".into());
     daemon.run_turn(&turn, &model).unwrap();
@@ -335,7 +341,7 @@ fn check_interrupted_tool(root: &Path, host: &Host, confirmed: Option<&str>) {
     let daemon = daemon(root, host);
     let pending = daemon.interrupted_turns().unwrap();
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].session, "trip");
+    assert_eq!(pending[0].session, TRIP);
     let model = ScriptedModel::new(Box::new(|_, _| {
         Ok(vec![
             ModelEvent::TextDelta("Noted.".into()),
@@ -355,7 +361,7 @@ fn check_interrupted_tool(root: &Path, host: &Host, confirmed: Option<&str>) {
         assert!(report.delivered.is_empty());
     }
     drop(daemon);
-    let saved = host.store().session_history_blob("trip").unwrap().unwrap();
+    let saved = host.store().session_history_blob(TRIP).unwrap().unwrap();
     check_tool_result(
         &serde_json::from_str::<Vec<Message>>(&saved).unwrap(),
         confirmed,
@@ -411,7 +417,7 @@ fn recover(root: &Path, port: u16, send: Send, key: &str, sweep: bool, fail_owed
             .client()
             .with_turn_timeout(WAIT)
             .post_message(
-                "trip",
+                TRIP,
                 &json!({"message":"Send the update.", "inbound_key":"mcp-v1:trip:1"}),
             )
             .unwrap();
@@ -438,7 +444,7 @@ fn recover(root: &Path, port: u16, send: Send, key: &str, sweep: bool, fail_owed
             host.store().get_side_effect(key).unwrap().unwrap().status,
             SideEffectStatus::Attempted
         );
-        let saved = host.store().session_history_blob("trip").unwrap().unwrap();
+        let saved = host.store().session_history_blob(TRIP).unwrap().unwrap();
         let history: Vec<Message> = serde_json::from_str(&saved).unwrap();
         assert!(history.last().is_some_and(Message::has_tool_use), "{saved}");
         assert!(
@@ -529,7 +535,7 @@ fn recover(root: &Path, port: u16, send: Send, key: &str, sweep: bool, fail_owed
         assert!(heard.is_empty(), "unexpected wake: {heard:?}");
     }
     if let Some((daemon, model, mut server)) = startup {
-        let mut turn = RequestTurn::new("trip", "Send the update.");
+        let mut turn = RequestTurn::new(TRIP, "Send the update.");
         turn.inbound_key = Some("mcp-v1:trip:1".into());
         let deadline = Instant::now() + WAIT;
         let report = loop {
@@ -550,7 +556,7 @@ fn recover(root: &Path, port: u16, send: Send, key: &str, sweep: bool, fail_owed
             assert_eq!(report.delivered[0].message_id.as_deref(), Some(id));
         }
         check_tool_result(&model.requests()[0].messages, confirmed);
-        let saved = host.store().session_history_blob("trip").unwrap().unwrap();
+        let saved = host.store().session_history_blob(TRIP).unwrap().unwrap();
         check_tool_result(
             &serde_json::from_str::<Vec<Message>>(&saved).unwrap(),
             confirmed,
@@ -600,7 +606,7 @@ fn participant() {
                 transport: "imessage".into(),
                 conversation_id: CHAT.into(),
                 thread_id: None,
-                sender_external_id: "+15550100".into(),
+                sender_external_id: SAM.into(),
                 sent_at: now_ms(),
                 content_blocks: vec![ContentBlock::Text {
                     text: QUESTION.into(),
@@ -928,7 +934,7 @@ fn tool(daemon: &Daemon, id: &str, name: &'static str, input: Value) -> (bool, S
             ]
         })
     }));
-    let mut turn = RequestTurn::new("trip", "Check the update.");
+    let mut turn = RequestTurn::new(TRIP, "Check the update.");
     turn.trust = Trust::Family;
     turn.inbound_key = Some(id.into());
     daemon.run_turn(&turn, &model).unwrap();
@@ -1635,7 +1641,10 @@ fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
     if send == Send::Reply {
         assert_eq!(key, REPLY_KEY);
     } else {
-        assert!(key.starts_with("tool:send_message:trip:"), "{key}");
+        assert!(
+            key.starts_with(&format!("tool:send_message:{TRIP}:")),
+            "{key}"
+        );
     }
     assert_eq!(before.action, ouro_sense_sdk::method::OUTBOUND);
     assert_eq!(before.attempts, 1);

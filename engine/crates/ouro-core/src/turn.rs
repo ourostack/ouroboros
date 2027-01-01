@@ -190,13 +190,27 @@ impl Cause {
     /// The key of the next call of `tool` with `input`. A turn that makes the same call twice
     /// means it twice, so each gets its own.
     pub fn action_key(&self, tool: &str, input: &serde_json::Value) -> String {
-        let call = format!("{}\0{tool}\0{}", self.key, deed(tool, input));
-        let digest = Sha256::digest(call.as_bytes());
-        let digest: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let digest = self.call_digest(tool, input);
         let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
         let n = made.entry(digest.clone()).or_default();
         *n += 1;
         format!("{digest}-{n}")
+    }
+
+    /// What every [`Self::action_key`] of `tool` with `input` starts with, before its `-`.
+    pub fn call_digest(&self, tool: &str, input: &serde_json::Value) -> String {
+        let call = format!("{}\0{tool}\0{}", self.key, deed(tool, input));
+        let digest = Sha256::digest(call.as_bytes());
+        digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Gives the next such call the key the last one had.
+    fn uncount(&self, tool: &str, input: &serde_json::Value) {
+        let digest = self.call_digest(tool, input);
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = made.get_mut(&digest) {
+            *n = n.saturating_sub(1);
+        }
     }
 }
 
@@ -7977,6 +7991,35 @@ struct Prepared {
     context: Vec<String>,
 }
 
+/// Why `call`, which changes something, waits for the model to read what came for the turn first.
+/// It and the calls after it, `left` in all, are then skipped.
+fn yields(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    tool: &ToolDescriptor,
+    call: &ToolCall,
+    left: usize,
+) -> Option<String> {
+    let warned = tool.yields_to_warning(&call.input);
+    let why = if warned && deps.cancel.has_unread_words() {
+        TOLD_SKIP.into()
+    } else if !(tool.yields_to_guidance(&call.input) && deps.cancel.has_steering()
+        || warned && deps.cancel.holds_changes())
+    {
+        return None;
+    } else if tool.takes_repeatable {
+        format!("{STEERED_SKIP}. {STEERED_FINISH}")
+    } else {
+        STEERED_SKIP.into()
+    };
+    deps.telemetry.emit(
+        event(deps, cfg, "tool_calls_preempted", Level::Info)
+            .attr("tool", call.name.as_str())
+            .attr("skipped", left),
+    );
+    Some(why)
+}
+
 enum Gate {
     Ready(Prepared),
     /// Policy wants a digest-bound approval for this (hook-adjusted) call.
@@ -8239,6 +8282,62 @@ fn untried_matches(
         }
     }
     HashSet::new()
+}
+
+/// Makes `call` once more before the model is asked, for a host that knows a restart cut it off
+/// before it did anything. What came for the turn, reminders, hooks and policy hold it as they hold
+/// any call, and it has the key it had. The same call from the model has that key too, so the two
+/// are one. `None` when it didn't run, as when the hooks made it a call that isn't `safe`.
+pub fn make_again(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &[Message],
+    call: &ToolCall,
+    safe: impl FnOnce(&ToolCall) -> bool,
+) -> Option<ContentBlock> {
+    if deps.cancel.is_cancelled() {
+        return None;
+    }
+    if let Some(message) = &cfg.message {
+        deps.cancel.answers(Arc::clone(message));
+    }
+    let descriptors = deps.tools.descriptors();
+    let tool = descriptors.iter().find(|d| d.name == call.name)?;
+    if let Some(why) = yields(deps, cfg, tool, call, 1) {
+        return Some(skip(call, &why));
+    }
+    let seen: Vec<_> = history.iter().flat_map(|m| &m.content).collect();
+    if let Some(text) = cfg.remind.as_ref().and_then(|r| r.before(call, &seen)) {
+        return Some(skip(call, &format!("{NOT_RUN_YET}\n{text}")));
+    }
+    let Gate::Ready(prepared) = preflight(deps, cfg, &descriptors, call) else {
+        return None;
+    };
+    if prepared.action.is_ok() && !safe(&prepared.call) {
+        return None;
+    }
+    let group = [prepared];
+    let (out, took) = execute_group(deps, cfg, &group, None).ok()?.pop()?;
+    let out = out?;
+    let [member] = &group;
+    if let Some(cause) = cfg.cause.as_ref().filter(|_| member.action.is_ok()) {
+        cause.uncount(&member.call.name, &member.call.input);
+    }
+    let mut results = Vec::new();
+    let mut found = SearchMatches {
+        search: None,
+        untried: HashSet::new(),
+    };
+    settle(
+        deps,
+        cfg,
+        &member.call,
+        (out, took),
+        &member.context,
+        &mut results,
+        &mut found,
+    );
+    results.pop()
 }
 
 struct SearchMatches<'a> {
@@ -8598,35 +8697,7 @@ fn process_calls(
             }
         } else {
             let tool = descriptors.iter().find(|d| d.name == calls[i].name);
-            if tool.is_some_and(|d| d.yields_to_warning(&calls[i].input))
-                && deps.cancel.has_unread_words()
-            {
-                deps.telemetry.emit(
-                    event(deps, cfg, "tool_calls_preempted", Level::Info)
-                        .attr("tool", calls[i].name.as_str())
-                        .attr("skipped", calls.len() - i),
-                );
-                skipped(calls, i, &mut results, TOLD_SKIP);
-                return CallStep {
-                    step: Step::Steered(results),
-                    forced_disposition,
-                };
-            }
-            let yielding = tool.filter(|d| {
-                d.yields_to_guidance(&calls[i].input) && deps.cancel.has_steering()
-                    || d.yields_to_warning(&calls[i].input) && deps.cancel.holds_changes()
-            });
-            if let Some(tool) = yielding {
-                deps.telemetry.emit(
-                    event(deps, cfg, "tool_calls_preempted", Level::Info)
-                        .attr("tool", calls[i].name.as_str())
-                        .attr("skipped", calls.len() - i),
-                );
-                let why = if tool.takes_repeatable {
-                    format!("{STEERED_SKIP}. {STEERED_FINISH}")
-                } else {
-                    STEERED_SKIP.into()
-                };
+            if let Some(why) = tool.and_then(|d| yields(deps, cfg, d, &calls[i], calls.len() - i)) {
                 skipped(calls, i, &mut results, &why);
                 return CallStep {
                     step: Step::Steered(results),

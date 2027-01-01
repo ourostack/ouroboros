@@ -63,21 +63,40 @@ fn send(prompt: &str, text: &str) -> Vec<ModelEvent> {
     call("send", "send_message", input)
 }
 
+/// A chat that says what its turn is for, word for word. What it is shown that gets a turn of its
+/// own afterwards, it leaves to that.
+fn repeats() -> Arc<ScriptedModel> {
+    ScriptedModel::new(|_, request| {
+        let prompt = newest_prompt(request);
+        let own = prompt.split("[This gets a turn of its own once").next();
+        Ok(say(own.unwrap_or_default()))
+    })
+}
+
 /// The text of the newest message that isn't a tool's result.
 fn newest_prompt(request: &ModelRequest) -> String {
     let mut texts = request.messages.iter().rev();
+    // What its other sessions did meanwhile is background between two steps.
+    let background = |text: &str| {
+        text.starts_with("[harness: now]") && !text.contains("this job came from tells you")
+    };
     texts
-        .find_map(|m| Some(m.text()).filter(|t| m.role == Role::User && !t.is_empty()))
+        .find_map(|m| {
+            Some(m.text()).filter(|t| m.role == Role::User && !t.is_empty() && !background(t))
+        })
         .unwrap_or_default()
 }
 
 /// Whether the request answers a tool call rather than opening a turn.
 fn has_result(request: &ModelRequest) -> bool {
-    request.messages.last().is_some_and(|m| {
-        m.content
-            .iter()
-            .any(|b| matches!(b, ouro_core::ContentBlock::ToolResult { .. }))
-    })
+    let mut newest = request.messages.iter().rev();
+    let result = |b: &_| matches!(b, ouro_core::ContentBlock::ToolResult { .. });
+    newest
+        .find_map(|m| match m.content.iter().any(result) {
+            true => Some(true),
+            false => (!m.text().starts_with("[harness: now]")).then_some(false),
+        })
+        .unwrap_or_default()
 }
 
 fn world(model: Arc<ScriptedModel>) -> World {
@@ -100,7 +119,7 @@ fn world_with(
     let root = make_bundle(dir.path(), "handy", agent);
     let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
     let (daemon, scheduler) = open_with_tool(&root, &clock, &model, tool);
-    let teams = Some(TeamsSense::connect(&daemon, &root));
+    let teams = Some(TeamsSense::connect_with(&daemon, &root, repeats()));
     World {
         teams,
         scheduler,
@@ -242,6 +261,9 @@ impl World {
         for _ in 0..6 {
             self.clock.advance(1_000);
             let report = self.scheduler.tick();
+            if let Some(teams) = &self.teams {
+                teams.idle();
+            }
             assert!(
                 report.errors.iter().all(|e| e.contains(expected_error)),
                 "{:?}",
@@ -1944,7 +1966,7 @@ fn a_handed_off_job_survives_a_restart() {
     assert!(claimed.is_some());
     w.teams.take().unwrap().close(&w.daemon);
     (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
-    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.teams = Some(TeamsSense::connect_with(&w.daemon, &w.root, repeats()));
     w.settle();
     let sent = w.sent();
     assert_eq!(sent.len(), 1, "{sent:#?}");
@@ -2154,7 +2176,7 @@ fn approval_world(m: Arc<ScriptedModel>) -> World {
         w.model.clone(),
         SchedulerConfig::default(),
     );
-    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.teams = Some(TeamsSense::connect_with(&w.daemon, &w.root, repeats()));
     w
 }
 
@@ -2271,7 +2293,7 @@ fn an_approval_finished_before_the_scheduler_settles_keeps_its_result() {
         w.teams.take().unwrap().close(&w.daemon);
         (w.daemon, w.scheduler) =
             open_with_tool(&w.root, &w.clock, &w.model, Some(Arc::new(Reserve)));
-        w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+        w.teams = Some(TeamsSense::connect_with(&w.daemon, &w.root, repeats()));
         w.settle();
         w.settle();
         let sent = w.sent();
@@ -2536,6 +2558,7 @@ fn a_try_refused_after_its_yes_knows_what_the_others_that_waited_came_to() {
                 for _ in 0..12 {
                     w.clock.advance(1_000);
                     w.scheduler.tick();
+                    w.teams().idle();
                 }
             }
             let sent = w.sent();
@@ -3429,6 +3452,93 @@ fn what_a_person_writes_while_news_is_answered_is_read_before_the_answer_goes_ou
     assert_eq!(w.texts(), ["On it.", "Stopped."]);
 }
 
+/// Two people who wrote faster than the agent answered kept news from their room until they paused.
+/// Here somebody writes every 0.8 seconds, and an answer or a word on one that waits takes 2. The
+/// turn says that a danger goes at once, and that the rest goes as it is.
+#[test]
+fn a_busy_room_hears_news_while_two_people_keep_writing() {
+    for room_was_quiet in [true, false] {
+        let (writing, written) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let gone = Mutex::new(gone);
+        let w = nora_asked_with(
+            |_, _| Ok(say("Done.")),
+            move |request| {
+                let all: String = request.messages.iter().map(Message::text).collect();
+                if !all.contains("chatter") && !all.contains("The bridge is out.") {
+                    return None;
+                }
+                let _ = writing.send(());
+                let _ = gone.lock().unwrap().recv();
+                let answered = |m: &&Message| m.role != Role::Assistant;
+                let turn = request.messages.iter().rev().take_while(answered);
+                let read: String = turn.map(Message::text).collect();
+                if let Some((_, waits)) = read.rsplit_once("Your message below hasn't gone out") {
+                    let danger = waits.contains("Don't drive");
+                    return Some(Ok(say(if danger { "SEND NOW" } else { "SEND" })));
+                }
+                let waits = read.contains("This gets a turn of its own");
+                let tell = read.contains("The bridge is out.")
+                    && (!waits || read.contains("If it can't wait for that"));
+                Ok(say(if tell {
+                    "Don't drive: the bridge is out."
+                } else {
+                    "Ha."
+                }))
+                .into()
+            },
+        );
+        let bring = || {
+            let host = w.daemon.sense_host().unwrap();
+            let asked = serde_json::from_value(json!({
+                "idempotency_key": "", "transport": "teams", "conversation_id": "room",
+                "sender_external_id": "nora-ext", "sent_at": 1, "content_blocks": [],
+                "transport_meta": {"is_group": true, "admitted": true},
+            }));
+            let (from, text) = ("scheduled:watch", "The bridge is out.");
+            host.put_in_chat(
+                "teams",
+                &asked.unwrap(),
+                (from, Trust::Family),
+                None,
+                "n1",
+                text,
+                &[],
+            )
+            .unwrap();
+        };
+        if room_was_quiet {
+            bring();
+        } else {
+            w.teams().room_hears("oli-ext", "r0", "chatter 0");
+        }
+        let mut ids = (1..=26).peekable();
+        let (mut now, mut brought, mut told) = (0, 0, None);
+        while ids.peek().is_some() {
+            written.recv_timeout(Duration::from_secs(30)).unwrap();
+            if told.is_none() && w.texts().iter().any(|t| t.contains("bridge")) {
+                told = Some(now);
+            }
+            now += 2_000;
+            while let Some(id) = ids.next_if(|id| id * 800 <= now) {
+                let who = if id % 2 == 0 { "nora-ext" } else { "oli-ext" };
+                w.teams()
+                    .room_hears(who, &format!("r{id}"), &format!("chatter {id}"));
+                if id == 2 && !room_was_quiet {
+                    bring();
+                    brought = id * 800;
+                }
+            }
+            w.clock.advance(2_000);
+            go.send(()).unwrap();
+        }
+        drop((go, written));
+        w.teams().idle();
+        let took = told.expect("the news waited for a pause") - brought;
+        assert!(took <= 15_000, "quiet: {room_was_quiet}, after {took} ms");
+    }
+}
+
 /// A turn refused with the news and a person's question in it lost the question.
 #[test]
 fn a_question_refused_together_with_news_is_answered_on_its_own() {
@@ -3491,9 +3601,9 @@ fn a_question_refused_together_with_news_is_answered_on_its_own() {
     }
 }
 
-/// A job wrote straight to a friend whose chat had no message yet.
+/// A job wrote straight to a chat that had no message yet, a friend's or a stranger's.
 #[test]
-fn a_job_writes_to_a_quiet_friend_through_their_chats_own_turn() {
+fn a_job_writes_to_a_quiet_chat_through_its_own_turn() {
     let w = nora_asked(
         |prompt, request| {
             let to = |id: &str, chat: &str| {
@@ -3503,16 +3613,16 @@ fn a_job_writes_to_a_quiet_friend_through_their_chats_own_turn() {
             let results = request.messages.iter().filter(|m| {
                 (m.content.iter()).any(|b| matches!(b, ouro_core::ContentBlock::ToolResult { .. }))
             });
-            // Oli isn't told which session brought it, so his chat's turn is answered here.
+            // These chats' turns aren't Nora's, so they are answered here.
             if prompt.contains("Halfway.") {
-                return Ok(say("Hi Oli, half of it is done."));
+                return Ok(say("Hi, half of it is done."));
             }
             match results.count() {
                 0 => to("known", "oli-ext"),
-                1 => to("nobody", "conv-empty"),
+                1 => to("unknown", "new-ext"),
                 _ => {
                     let last = format!("{:?}", request.messages.last().unwrap());
-                    assert!(last.contains("nothing was sent"), "{last}");
+                    assert!(last.contains("handed"), "{last}");
                     Ok(say("Both fares are in the table."))
                 }
             }
@@ -3524,9 +3634,329 @@ fn a_job_writes_to_a_quiet_friend_through_their_chats_own_turn() {
     let sent: Vec<_> = (sent.iter().skip(1))
         .map(|p| (p.conversation_id.as_str(), p.text.as_str()))
         .collect();
-    assert_eq!(sent.len(), 2, "{sent:?}");
-    assert!(sent.contains(&("oli-ext", "Hi Oli, half of it is done.")));
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(sent.contains(&("oli-ext", "Hi, half of it is done.")));
+    assert!(sent.contains(&("new-ext", "Hi, half of it is done.")));
     assert!(sent.contains(&("conv-nora", "All of it is done.")));
+}
+
+const CUT_OFF: &str = "cut-off";
+
+/// What a turn of `session` that a restart cut off in its `send_message` reads of that call once it
+/// goes on. It then makes the call again if it is to `retry`.
+fn told_of_a_cut_off_send(w: &World, session: &str, send: &Value, retry: bool) -> String {
+    let said = goes_on_after(
+        w,
+        session,
+        &[&[("send_message", send)]],
+        retry.then_some(send),
+    );
+    if retry {
+        assert!(said[1].contains("don't resend it"), "{said:?}");
+    }
+    said[0].clone()
+}
+
+/// The results a turn of `session` reads once it goes on after a restart cut it off in the last of
+/// its `steps`, each of them calls. The steps before it ended. It then makes the call `again`.
+fn goes_on_after(
+    w: &World,
+    session: &str,
+    steps: &[&[(&str, &Value)]],
+    again: Option<&Value>,
+) -> Vec<String> {
+    let store = w.arc();
+    let mut opening = Message::user_text("Tell Oli.");
+    opening.id = Some(format!("turn:{CUT_OFF}"));
+    let mut history = vec![opening];
+    for (at, step) in steps.iter().enumerate() {
+        let id = |n| format!("call-{at}-{n}");
+        let calls = step.iter().enumerate();
+        let calls = calls.map(|(n, (tool, input))| {
+            ouro_core::ContentBlock::tool_use(id(n), *tool, (*input).clone())
+        });
+        history.push(Message::assistant(calls.collect()));
+        if at + 1 < steps.len() {
+            let ended = |n| ouro_core::ContentBlock::tool_result(id(n), "done", false);
+            history.push(Message::user((0..step.len()).map(ended).collect()));
+        }
+    }
+    let known: usize = steps.iter().map(|step| step.len()).sum();
+    let generation = store.session_history_generation(session).unwrap();
+    store
+        .put_session_history_blob_cas_if_no_active_approval(
+            session,
+            &serde_json::to_string(&history).unwrap(),
+            generation,
+        )
+        .unwrap();
+    let (told, heard) = std::sync::mpsc::channel();
+    let again = again.cloned();
+    let model = ScriptedModel::new(move |_, request| {
+        let result = |b: &_| match b {
+            ouro_core::ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        };
+        let results = request.messages.iter().flat_map(|m| &m.content);
+        let results: Vec<String> = results.filter_map(result).collect();
+        let first = results.len() == known;
+        told.send(results.last().unwrap().clone()).unwrap();
+        Ok(match again.as_ref().filter(|_| first) {
+            Some(again) => call("send-2", "send_message", again.clone()),
+            None => say("Done."),
+        })
+    });
+    let mut req = TurnRequest::new(session, "Tell Oli.");
+    req.trust = Trust::Family;
+    req.inbound_key = Some(CUT_OFF.into());
+    w.daemon.run_turn_arc(&req, model).unwrap();
+    w.teams().idle();
+    heard.try_iter().collect()
+}
+
+/// The key of the one send that is in a chat.
+fn key_of_the_send(w: &World) -> String {
+    let db = rusqlite::Connection::open(w.arc().path()).unwrap();
+    let sql = "SELECT substr(idempotency_key, instr(idempotency_key, 'tool:')) \
+               FROM inbound_journal WHERE idempotency_key LIKE '%tool:send_message:%'";
+    db.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+/// Has the send of `key` in Oli's chat, and answered there.
+fn put_for_oli(w: &World, key: &str) {
+    let asked = serde_json::from_value(json!({
+        "idempotency_key": "", "transport": "teams", "conversation_id": "oli-ext",
+        "sender_external_id": "oli-ext", "sent_at": 1, "content_blocks": [],
+        "transport_meta": {},
+    }));
+    let from = ("cli:one", Trust::Family);
+    let host = w.daemon.sense_host().unwrap();
+    host.put_in_chat("teams", &asked.unwrap(), from, None, key, "Halfway.", &[])
+        .unwrap();
+    w.teams().idle();
+}
+
+fn halfway_for_oli() -> Value {
+    json!({"sense": "teams", "conversation_id": "oli-ext", "text": "Halfway."})
+}
+
+/// A daemon died after it told the other copies of a message for a chat and before the message was
+/// in it. The turn read that it may have gone, rested, and nobody ever got it.
+#[test]
+fn a_message_for_a_chat_that_a_restart_cut_off_is_in_it_once() {
+    let once = |w: &World, retry: bool| {
+        let told = told_of_a_cut_off_send(w, "cli:one", &halfway_for_oli(), retry);
+        assert!(told.contains("handed"), "{told}");
+        let sent = w.teams().sent();
+        assert_eq!(sent.len(), 1, "{retry}: {sent:?}");
+        assert_eq!(sent[0].conversation_id, "oli-ext");
+        assert!(sent[0].text.contains("Halfway."));
+    };
+    let mut key = String::new();
+    for retry in [false, true] {
+        let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+        once(&w, retry);
+        key = key_of_the_send(&w);
+    }
+    // It was in the chat already when the daemon died.
+    for retry in [false, true] {
+        let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+        put_for_oli(&w, &key);
+        once(&w, retry);
+    }
+}
+
+/// The same for a worker of a turn, which has saved steps of its own.
+#[test]
+fn a_message_for_a_chat_that_cut_off_a_worker_is_in_it_once() {
+    // One that no message or occurrence started has no cause.
+    for cause in [json!({"key": "sub-1", "made": {}}), json!(null)] {
+        let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+        let told = told_a_cut_off_worker(&w, &cause, &[]);
+        assert!(told.contains("handed"), "{told}");
+        let sent = w.teams().sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].conversation_id, "oli-ext");
+    }
+}
+
+/// Some models number their calls afresh in each step.
+#[test]
+fn a_worker_is_not_told_that_an_earlier_send_was_the_one_cut_off() {
+    let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+    put_for_oli(&w, "tool:send_message:cli:one:send-1:0badcafe");
+    let mut first = halfway_for_oli();
+    first["text"] = json!("Started.");
+    let earlier = [
+        Message::assistant(vec![ContentBlock::tool_use(
+            "send-1",
+            "send_message",
+            first,
+        )]),
+        Message::user(vec![ContentBlock::tool_result("send-1", "done", false)]),
+    ];
+    let told = told_a_cut_off_worker(&w, &json!(null), &earlier);
+    assert!(told.contains("it may or may not have finished"), "{told}");
+}
+
+/// What a worker that a restart cut off in its send reads once it goes on. `earlier` is what it did
+/// before.
+fn told_a_cut_off_worker(w: &World, cause: &Value, earlier: &[Message]) -> String {
+    let (store, id) = (w.arc(), "sub-1");
+    let mut opening = Message::user_text("Tell Oli.");
+    opening.id = Some(format!("turn:{id}"));
+    let called = ouro_core::ContentBlock::tool_use("send-1", "send_message", halfway_for_oli());
+    let history = [&[opening][..], earlier, &[Message::assistant(vec![called])]].concat();
+    let left = json!({
+        "parent_session": "cli:one", "state": "running", "boot": "gone", "owner_pid": 999_999_999,
+    });
+    store.put_record("subagents", id, &left).unwrap();
+    let steps = json!({
+        "spec": {
+            "task": "Tell Oli.", "context_slice": [], "allowed_tools": ["send_message"],
+            "sandbox_profile": "",
+        },
+        "session": "cli:one", "lane": "outward", "system": [], "trust": "family", "depth": 1,
+        "cause": cause, "asked": {}, "history": history,
+        "used": {"steps": 1, "usage": ouro_core::Usage::default()},
+    });
+    store
+        .put_record("subagent_steps", id, &json!({"steps": steps}))
+        .unwrap();
+
+    let model = ScriptedModel::new(|_, request| {
+        let said = request.messages.iter().flat_map(|m| &m.content);
+        let result = |b: &_| match b {
+            ouro_core::ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        };
+        Ok(say(&said.filter_map(result).collect::<String>()))
+    });
+    let config = ouro_daemon::ControlConfig::default();
+    let _server = ouro_daemon::ControlServer::start(w.daemon.clone(), model, None, config).unwrap();
+    let wait = json!({"id": id, "timeout_ms": 30_000});
+    let mut req = TurnRequest::new("cli:one", &format!("/tool subagent_wait {wait}"));
+    req.trust = Trust::Family;
+    let told = w
+        .daemon
+        .run_turn_arc(&req, Arc::new(SyntheticModel))
+        .unwrap();
+    w.teams().idle();
+    told.text
+}
+
+/// One that goes out as written may be out already, and so may one that another machine has.
+#[test]
+fn a_cut_off_send_that_may_be_out_is_not_made_again() {
+    let maybe = "it may or may not have finished";
+    let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+    let told = told_of_a_cut_off_send(&w, "teams:oli-ext", &halfway_for_oli(), false);
+    assert!(told.contains(maybe), "{told}");
+    assert_eq!(w.texts(), Vec::<String>::new());
+
+    let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+    let send = halfway_for_oli();
+    let action = ouro_core::turn::Cause::new(CUT_OFF).action_key("send_message", &send);
+    let left = json!({"key": format!("tool:send_message:cli:one:{action}:0badcafe")});
+    w.arc()
+        .put_record("calls_to_copies", "left", &left)
+        .unwrap();
+    let told = told_of_a_cut_off_send(&w, "cli:one", &send, false);
+    assert!(told.contains(maybe), "{told}");
+    assert_eq!(w.texts(), Vec::<String>::new());
+}
+
+/// A hook that stops the turn stops what the turn was sending too.
+#[test]
+fn a_cut_off_send_is_not_made_again_by_a_turn_that_may_not_run() {
+    let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+    std::fs::write(
+        w.root.join("hooks.json"),
+        r#"{"hooks":[{"event":"turnStart","action":{"decision":"block","reason":"paused"}}]}"#,
+    )
+    .unwrap();
+    let send = halfway_for_oli();
+    let told = goes_on_after(&w, "cli:one", &[&[("send_message", &send)]], None);
+    assert_eq!(told, Vec::<String>::new());
+    assert_eq!(w.texts(), Vec::<String>::new());
+}
+
+/// The file it named may hold something else by now, which would be another message.
+#[test]
+fn a_cut_off_send_that_is_in_its_chat_is_not_read_from_its_file_again() {
+    let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+    let mut send = halfway_for_oli();
+    let file = w.root.join("fares.txt");
+    std::fs::write(&file, "Newer fares.").unwrap();
+    send["attachments"] = json!([{"path": file}]);
+    let action = ouro_core::turn::Cause::new(CUT_OFF).action_key("send_message", &send);
+    let key = format!("tool:send_message:cli:one:{action}:0badcafe");
+    put_for_oli(&w, &key);
+    let told = told_of_a_cut_off_send(&w, "cli:one", &send, false);
+    assert!(told.contains("don't resend it"), "{told}");
+    assert_eq!(w.teams().sent().len(), 1);
+}
+
+/// Said twice on purpose, the saved calls don't tell which of the two is in the chat.
+#[test]
+fn the_second_of_two_sends_alike_is_not_taken_for_the_first() {
+    let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+    let send = halfway_for_oli();
+    let step: &[_] = &[("send_message", &send)];
+    let first = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+    goes_on_after(&first, "cli:one", &[step], None);
+    put_for_oli(&w, &key_of_the_send(&first));
+    let told = goes_on_after(&w, "cli:one", &[step, step], Some(&send));
+    assert!(
+        told[0].contains("it may or may not have finished"),
+        "{told:?}"
+    );
+    assert!(
+        told[1].contains("handed") && !told[1].contains("don't resend it"),
+        "{told:?}"
+    );
+    assert_eq!(w.teams().sent().len(), 2);
+}
+
+/// A `rest` shown before it was still to run after it.
+#[test]
+fn a_cut_off_send_shown_after_a_rest_is_made_again() {
+    let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+    let (rest, send) = (json!({}), halfway_for_oli());
+    let step: &[_] = &[("rest", &rest), ("send_message", &send)];
+    goes_on_after(&w, "cli:one", &[step], None);
+    assert_eq!(w.teams().sent().len(), 1);
+}
+
+/// Its chat may have told it not to send that while the daemon was down.
+#[test]
+fn a_cut_off_send_of_a_job_waits_for_what_its_chat_said() {
+    for said in [false, true] {
+        let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+        let id = w.hand_off(&comparison()).remove(0);
+        if said {
+            w.say(&id, "Don't write to Oli");
+        }
+        let send = halfway_for_oli();
+        let session = format!("scheduled:{id}");
+        let told = goes_on_after(&w, &session, &[&[("send_message", &send)]], None);
+        assert_eq!(told[0].contains("did not run"), said, "{told:?}");
+        let to_oli = (w.teams().sent().iter())
+            .filter(|p| p.conversation_id == "oli-ext")
+            .count();
+        assert_eq!(to_oli, usize::from(!said));
+    }
+}
+
+/// What it says may hang on how the call before it went, which nobody knows yet.
+#[test]
+fn a_cut_off_send_behind_a_call_that_may_have_run_is_left_to_the_agent() {
+    let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+    let (book, send) = (json!({"command": "true"}), halfway_for_oli());
+    let step: &[_] = &[("shell", &book), ("send_message", &send)];
+    let told = goes_on_after(&w, "cli:one", &[step], None);
+    assert!(told[0].contains("`send_message` did not run"), "{told:?}");
+    assert_eq!(w.texts(), Vec::<String>::new());
 }
 
 #[test]
@@ -3592,9 +4022,12 @@ fn refused_reminder(
 #[test]
 fn a_refused_reminder_is_told_in_the_chat_it_was_for() {
     let tell = |prompt: &str| {
-        Ok(say(match prompt.contains("A reminder of yours") {
-            true => "Your reminder was blocked.",
-            false => "Tram A it is.",
+        Ok(say(if prompt.contains("A reminder of yours") {
+            "Your reminder was blocked."
+        } else if prompt.contains("Pay the fare.") {
+            "Pay the fare."
+        } else {
+            "Tram A it is."
         }))
     };
     let w = refused_reminder(true, false, tell);
@@ -3619,7 +4052,7 @@ fn a_refused_reminder_is_told_in_the_chat_it_was_for() {
     assert_eq!(
         w.texts(),
         [told[0], told[1], "Pay the fare."],
-        "it had written"
+        "what it wrote is told, and no more"
     );
 }
 
@@ -3717,9 +4150,12 @@ impl World {
 }
 
 fn tells(prompt: &str) -> Reply {
-    Ok(say(match prompt.contains("A repeating task of yours") {
-        true => "It was blocked, and runs again in an hour.",
-        false => "Tram A it is.",
+    Ok(say(if prompt.contains("A repeating task of yours") {
+        TOLD
+    } else if prompt.contains("Pay the fare.") {
+        "Pay the fare."
+    } else {
+        "Tram A it is."
     }))
 }
 
@@ -4166,40 +4602,15 @@ fn cut_off_wake(w: &mut World, wake: &str) {
     drop(arc);
     w.teams.take().unwrap().close(&w.daemon);
     (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
-    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.teams = Some(TeamsSense::connect_with(
+        &w.daemon,
+        &w.root,
+        w.model.clone(),
+    ));
     w.daemon.interrupted_turns().unwrap();
     let ticked = w.scheduler.tick();
     // What tells of it may run in the same pass.
     assert_eq!(ticked.tasks_ran[0], wake, "{ticked:?}");
-}
-
-/// The turn of `task` gives its line to the chat, whose own turn is given up before it says it.
-fn lose_in_a_busy_chat(w: &mut World, task: &ouro_arc::ScheduledTask) {
-    let arc = w.arc();
-    let task = arc.get_scheduled_task(&task.id).unwrap().unwrap().body;
-    let due = task.next_run_ms.unwrap();
-    w.clock.advance(due.saturating_sub(w.clock.now_ms()));
-    let now = w.clock.now_ms();
-    let claimed = arc.claim_due_scheduled_task(now, "old", false, &[]);
-    assert_eq!(claimed.unwrap().unwrap().task.id, task.id);
-    let run = format!("scheduled:{}:{due}", task.id);
-    let payload = json!({"session": format!("scheduled:{}", task.id)});
-    let event = |key| ouro_arc::InboundEvent {
-        transport: "test",
-        idempotency_key: key,
-        payload: &payload,
-    };
-    arc.record_inbound(&event(&run), due).unwrap();
-    arc.begin_turn(&run, 3, due).unwrap();
-    let relay = event("relay");
-    arc.record_inbound_for_reminder(&relay, due, Some((&run, "send")))
-        .unwrap();
-    arc.fail_turn("relay", "the sense gave up", 0).unwrap();
-    arc.complete_turn(&run).unwrap();
-    drop(arc);
-    w.teams.take().unwrap().close(&w.daemon);
-    (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
-    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
 }
 
 /// A reminder that restarts cut off wakes the agent first. The board has the job only when that turn
@@ -4213,7 +4624,6 @@ fn a_wake_that_restarts_cut_off_goes_to_the_agent_and_to_the_board_only_if_that_
         ("is refused", 1, false),
         ("sends nothing", 3, false),
         ("is cut off and fails", 3, false),
-        ("fails, then a busy chat loses it", 1, false),
     ] {
         let mut w = world(model(move |prompt, request| {
             let refused = || Err(ModelError::Refused("safety".into()));
@@ -4222,9 +4632,7 @@ fn a_wake_that_restarts_cut_off_goes_to_the_agent_and_to_the_board_only_if_that_
             }
             match (ends, has_result(request)) {
                 ("is refused", _) | ("sends, then is refused", true) => refused(),
-                ("is cut off and fails" | "fails, then a busy chat loses it", _) => {
-                    Err(ModelError::Invalid("not now".into()))
-                }
+                ("is cut off and fails", _) => Err(ModelError::Invalid("not now".into())),
                 ("sends nothing", _) | (_, true) => Ok(say("Done.")),
                 _ => {
                     let to = json!({"sense": "teams", "conversation_id": "conv-nora",
@@ -4252,9 +4660,6 @@ fn a_wake_that_restarts_cut_off_goes_to_the_agent_and_to_the_board_only_if_that_
                 cut_off_wake(&mut w, &tasks[0].id);
                 assert_eq!(w.status(&tasks[0].id), "active", "it is told until heard");
             }
-        }
-        if ends == "fails, then a busy chat loses it" {
-            lose_in_a_busy_chat(&mut w, &tasks[0]);
         }
         w.run_on();
         w.run_on();
@@ -6410,7 +6815,7 @@ fn a_look_cut_off_by_a_restart_gets_its_whole_time_again() {
         w.model.clone(),
         SchedulerConfig::default(),
     );
-    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.teams = Some(TeamsSense::connect_with(&w.daemon, &w.root, repeats()));
     w.settle();
     let sent = w.sent();
     assert_eq!(sent.len(), 1, "{sent:#?}");

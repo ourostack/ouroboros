@@ -23,6 +23,7 @@ use crate::heart::cards::is_card;
 use crate::heart::coding_tools::{
     Do, Failed, Held, Run, State, Status, Tools, busy_until, hold, is_held,
 };
+use crate::heart::copies::Copies;
 use crate::heart::fresh_look;
 use crate::heart::looks;
 use crate::heart::monitors::{self, Scan, turn_key};
@@ -2369,7 +2370,7 @@ pub(super) fn tell_refused(
         repeats: next.is_some(),
     });
     let text = redactor.redact(&text);
-    host.put_in_chat(&sense, &asked, (&from, trust), about, &key, &text)?;
+    host.put_in_chat(&sense, &asked, (&from, trust), about, &key, &text, &[])?;
     Ok(true)
 }
 
@@ -2573,6 +2574,7 @@ fn cancel_left(arc: &ArcStore) -> ouro_arc::Result<()> {
 pub(crate) fn scan(
     arc: &ArcStore,
     host: Option<&Host>,
+    copies: Option<&Copies>,
     redactor: &SecretRedactor,
     times: (u64, u64, u64),
     scan: &mut Scan,
@@ -2720,10 +2722,10 @@ pub(crate) fn scan(
         // Together, so no try is told of twice or lost.
         let rows: Vec<&Row> = rows.iter().filter(|r| r.job != r.kept).collect();
         save(arc, &rows, None)?;
-        return self::scan(arc, host, redactor, times, scan);
+        return self::scan(arc, host, copies, redactor, times, scan);
     }
     for row in &mut rows {
-        if let Err(e) = wake(arc, host, redactor, row, now_ms, scan) {
+        if let Err(e) = wake(arc, host, copies, redactor, row, now_ms, scan) {
             scan.errors.push(format!("job `{}`: {e}", row.id));
         }
     }
@@ -3114,6 +3116,7 @@ fn save(arc: &ArcStore, rows: &[&Row], wake: Option<&ScheduledTask>) -> ouro_arc
 fn wake(
     arc: &ArcStore,
     host: Option<&Host>,
+    copies: Option<&Copies>,
     redactor: &SecretRedactor,
     row: &mut Row,
     now_ms: u64,
@@ -3146,15 +3149,19 @@ fn wake(
             arc.cancel_scheduled_task(&task.id)?;
         }
     }
-    // A sense that was since removed leaves the reminder to say it.
-    let gone = |(sense, _): &mut (String, _)| host.is_some_and(|host| !host.has_sense(sense));
-    row.job.asked.take_if(gone);
+    // A sense since removed, or connected on another machine now, leaves the reminder to say it.
+    let gone = |sense: &str| {
+        host.is_some_and(|host| !host.has_sense(sense))
+            || copies.is_some_and(|copies| copies.is_elsewhere(host, sense))
+    };
+    row.job.asked.take_if(|(sense, _)| gone(sense));
     if row.job.asked.is_none() {
         if hears(&row.job.asker) {
             return Ok(());
         }
         let to = row.job.answer_to.as_ref();
-        row.job.asked = host.and_then(|host| who_asked(host, &row.job.asker, to, trust));
+        let asked = host.and_then(|host| who_asked(host, &row.job.asker, to, trust));
+        row.job.asked = asked.filter(|(sense, _)| !gone(sense));
     }
     let what = match news.kind {
         Kind::Asks => ASKS,
@@ -3177,7 +3184,7 @@ fn wake(
             format!("job:{}:{}", row.id, row.job.news_n),
         );
         let about = about(&task.body, news.kind == Kind::Ended && news.stopped);
-        if let Err(e) = host.put_in_chat(sense, asked, (&from, trust), about, &key, &text) {
+        if let Err(e) = host.put_in_chat(sense, asked, (&from, trust), about, &key, &text, &[]) {
             scan.errors.push(format!("job `{}`: {e}", row.id));
             return Ok(());
         }
@@ -3857,8 +3864,8 @@ impl<'a> InTurn<'a> {
         }
     }
 
-    /// [`Self::heeds_its_chat`] for a job that goes on from `history` after a yes. What it was told
-    /// while it waited is read before the calls that came with the one the yes allowed.
+    /// [`Self::heeds_its_chat`] for a job that may go on from `history`, after a yes or a restart.
+    /// What it was told meanwhile is read before the calls it was at.
     pub(crate) fn heeds_its_chat_again(&self, history: &[Message], cancel: &CancelToken) {
         if let Some(id) = self.key.1.strip_prefix("scheduled:")
             && !self.news(history).is_empty()
@@ -4685,7 +4692,7 @@ mod turn_tests {
         );
         drop(older);
         let mut scan = Scan::default();
-        wake(&arc, None, &redactor, &mut row, 2, &mut scan).unwrap();
+        wake(&arc, None, None, &redactor, &mut row, 2, &mut scan).unwrap();
         assert!(scan.fired.is_empty());
         assert!(
             newer
@@ -4694,7 +4701,7 @@ mod turn_tests {
                 .any(|text| text.contains("Which one?"))
         );
         drop(newer);
-        wake(&arc, None, &redactor, &mut row, 3, &mut scan).unwrap();
+        wake(&arc, None, None, &redactor, &mut row, 3, &mut scan).unwrap();
         assert_eq!(scan.fired, ["wake-job-1"]);
         let wake = arc.get_scheduled_task("wake-job-1").unwrap().unwrap();
         assert!(wake.body.prompt.contains("Which one?"));

@@ -437,11 +437,15 @@ fn an_unrecognized_chat_alias_needs_a_fresh_address_not_a_suffix_guess() {
     })
     .unwrap();
     let mut p = garden_reply("alias", None);
-    p.conversation_id = "iMessage;-;orchard".into();
-    let error = stream_handler(addr).unwrap().outbound(p).unwrap_err();
+    p.conversation_id = "SMS;-;orchard".into();
+    let sense = stream_handler(addr).unwrap();
+    let error = sense.outbound(p.clone()).unwrap_err();
     assert!(error.message.contains("conversation_id") && !error.message.contains("private"));
     assert_eq!(calls.lock().unwrap().len(), 1);
     eprintln!("Different chat address: {}", error.message);
+    // The other name of that same chat is no guess.
+    p.conversation_id = "iMessage;-;orchard".into();
+    sense.outbound(p).unwrap();
 }
 
 #[test]
@@ -3670,6 +3674,69 @@ fn voice_notes_stage_as_audio_with_one_true_extension() {
             .as_str()
             .unwrap()
             .ends_with("-attachment.caf")
+    );
+}
+
+/// The host goes on with the name it knows a chat by; Messages is asked with the one it last used,
+/// also after a restart.
+#[test]
+fn messages_is_asked_with_its_own_name_for_a_chat() {
+    use sense_imessage::{BlueBubblesApi, BlueBubblesConfig, Webhook, WebhookConfig};
+    let (addr, calls, _) = start_mock_bb().unwrap();
+    let kept = tempfile::tempdir().unwrap();
+    let start = || {
+        let cfg = BlueBubblesConfig {
+            base_url: format!("http://{addr}"),
+            password: "test".into(),
+            allow_loopback_http: true,
+            timeout: Duration::from_secs(5),
+        };
+        let api = BlueBubblesApi::new(cfg).unwrap();
+        Arc::new(api.with_chat_names(kept.path().join("chat-names.json")))
+    };
+    let (theirs, ours) = ("iMessage;-;+15550199", "any;-;+15550199");
+    let said = || {
+        let calls = calls.lock().unwrap();
+        let last = calls
+            .iter()
+            .rfind(|(url, _)| url.starts_with("/api/v1/message/text"));
+        last.unwrap().1["chatGuid"].clone()
+    };
+    let api = start();
+    let text = sense_imessage::format::render_imessage("Hello", 1000).remove(0);
+    api.send_text(ours, &text, None, "t1").unwrap();
+    assert_eq!(said(), ours, "nothing heard yet");
+    let webhook = Webhook::new(
+        WebhookConfig {
+            secret: "s".into(),
+            staging_dir: kept.path().into(),
+            max_attachment_bytes: 1024,
+        },
+        Arc::clone(&api),
+        Arc::new(Forwarded::default()),
+        Arc::new(NullSink),
+    );
+    let body = json!({"type": "new-message", "data": {
+        "guid": "msg-in-1", "isFromMe": false, "text": "hi",
+        "handle": {"address": "+15550199"}, "chats": [{"guid": theirs}],
+    }});
+    let heard = webhook.handle(Some("s"), body.to_string().as_bytes());
+    assert_eq!(heard.status, 200);
+    for api in [api, start()] {
+        api.send_text(ours, &text, Some("msg-in-1"), "t2").unwrap();
+        assert_eq!(said(), theirs);
+        api.react(ours, "msg-in-1", "love").unwrap();
+        api.set_typing(ours, true).unwrap();
+        api.send_text("any;+;chat100", &text, None, "t3").unwrap();
+        assert_eq!(said(), "any;+;chat100");
+    }
+    let calls = calls.lock().unwrap();
+    let typed: Vec<_> = (calls.iter())
+        .filter(|(url, _)| url.contains("/typing"))
+        .collect();
+    assert!(
+        typed.len() == 2 && typed.iter().all(|(url, _)| url.contains("iMessage")),
+        "{typed:?}"
     );
 }
 

@@ -6,7 +6,7 @@ use ouro_core::exec::Trust;
 use ouro_sense_host::runner::{TurnReply, TurnRequest};
 use ouro_sense_sdk::{Capabilities, ContentBlock, InboundParams, SenseClient, TypingState, method};
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const LOOK: &str = "look again after ";
 
@@ -126,7 +126,7 @@ fn a_group_and_news_get_no_look() {
     let news = (("scheduled:job-1", Trust::Family), None, "job:1", "done");
     let (from, about, key, text) = news;
     (rig.host
-        .put_in_chat("chat", &dm("k0", ""), from, about, key, text))
+        .put_in_chat("chat", &dm("k0", ""), from, about, key, text, &[]))
     .unwrap();
     idle(&rig);
     let log = log.lock().unwrap();
@@ -178,6 +178,35 @@ fn what_they_write_during_a_look_is_answered_and_gets_a_look() {
         "{log:?}"
     );
     assert_eq!(rec.texts()[..2], ["re: bread?", "and eggs"]);
+    client.shutdown();
+}
+
+/// A message that comes as a look is queued runs before it, and the look is no news to it.
+#[test]
+fn a_turn_is_not_shown_a_look_that_waits_behind_it() {
+    static AT: OnceLock<Gate> = OnceLock::new();
+    let gate = Arc::<Gate>::default();
+    let (run, log) = runner(&gate, || TurnReply::Rested);
+    *run.look.lock().unwrap() = Some(|after| {
+        AT.get_or_init(Gate::default).pass();
+        Some(format!("{LOOK}{after}"))
+    });
+    let rig = rig_with(run, |_| {});
+    let (client, _) = open(&rig);
+    client.send_inbound(&dm("k1", "bread?")).unwrap();
+    let at = AT.get_or_init(Gate::default);
+    at.wait_reached(1);
+    client.send_inbound(&dm("k2", "wait")).unwrap();
+    came(&rig, "k2");
+    // Its own, and the one after the message.
+    at.release();
+    at.release();
+    gate.wait_reached(1);
+    gate.release();
+    idle(&rig);
+    let log = log.lock().unwrap();
+    assert_eq!(log[..3], ["bread?", "wait", ""], "{log:?}");
+    assert!(log[3].starts_with(LOOK), "{log:?}");
     client.shutdown();
 }
 

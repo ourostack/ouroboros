@@ -338,6 +338,13 @@ impl OutboundMedia {
             path: Some(self.staged.to_string_lossy().into_owned()),
         }
     }
+
+    /// The same file as if it had been sent to a chat of `transport`.
+    pub(crate) fn sent_in(&self, transport: &str) -> AttachmentRef {
+        let mut file = self.attachment_ref();
+        file.handle = file.handle.replacen("outbound", transport, 1);
+        file
+    }
 }
 
 /// Where [`prepare_outbound`] stages copies.

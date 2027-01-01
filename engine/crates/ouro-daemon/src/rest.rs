@@ -5,6 +5,7 @@ use crate::{
     Daemon, Delivered, TurnRequest, hands::tools, push_line, recent_exchange, resume, send_results,
 };
 use ouro_arc::{ArcStore, REPLY_UNCONFIRMED, SideEffectStatus};
+use ouro_core::chat_names::one_chat;
 use ouro_core::cut::cut;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::waiting::NO_WORD_YET;
@@ -276,7 +277,7 @@ impl Rest {
         let (Some(chat), Ok(to)) = (&self.reply, tools::destination(input)) else {
             return;
         };
-        if to.sense != chat.sense || to.conversation_id != chat.conversation_id {
+        if to.sense != chat.sense || !one_chat(to.conversation_id, &chat.conversation_id) {
             return;
         }
         let confirmed = if error {

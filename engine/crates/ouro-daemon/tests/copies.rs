@@ -10,7 +10,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ouro_arc::ReminderRelay;
 #[cfg(unix)]
 use ouro_arc::extract_habit_status;
 use ouro_arc::{ArcStore, ScheduledTask};
@@ -36,7 +35,6 @@ use ouro_daemon::{
 use ouro_mind::LaneName;
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Copies as _, Host, HostParts, Refusal};
-use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
@@ -1268,19 +1266,22 @@ mod sends {
     pub(super) fn guests(w: World) -> (World, Copy, Copy, Arc<Heard>, Vec<SenseClient>) {
         let (a, b) = (w.start("mini"), w.start("studio"));
         let heard = Arc::new(Heard::default());
-        let senses = [&a, &b].map(|c| w.connect(c, Capabilities::default(), heard.clone()));
+        let senses =
+            [&a, &b].map(|c| w.connect_as("a2a", c, Capabilities::default(), heard.clone()));
         exchange(&w, &a, &b);
         (w, a, b, heard, senses.into())
     }
 
-    /// What `send_message` answered when a turn in `session` sent `text` to the guest chat `to`.
+    /// What `send_message` answered when a turn in `session` sent `text` to `to`: the Teams chat
+    /// `a:chat`, or another agent, who gets it as written.
     pub(super) fn send_from(
         c: &Copy,
         session: &str,
         to: &str,
         text: &str,
     ) -> Result<Value, String> {
-        let input = json!({"sense": "teams", "conversation_id": to, "text": text});
+        let sense = if to == "a:chat" { "teams" } else { "a2a" };
+        let input = json!({"sense": sense, "conversation_id": to, "text": text});
         send_input(c, session, &input)
     }
 
@@ -1341,7 +1342,7 @@ mod sends {
         w.pass(5 * MINUTE, &[&b]);
         let shown = context(&b, "imessage:requester", "asker", Trust::Family, false);
         for to in guests(1, 12) {
-            let told = shown.contains(&format!("teams {to}: sent, with a receipt"));
+            let told = shown.contains(&format!("a2a {to}: sent, with a receipt"));
             assert_eq!(told, to.as_str() <= "guest-05", "{to}: {shown}");
             if !told {
                 send_from(&b, "imessage:requester", &to, "Shuttle at four").unwrap();
@@ -1367,18 +1368,18 @@ mod sends {
         let shown = context(&b, "imessage:requester", "asker", Trust::Family, false);
         for to in guests(5) {
             assert!(
-                shown.contains(&format!("teams {to}: sent, with a receipt")),
+                shown.contains(&format!("a2a {to}: sent, with a receipt")),
                 "{shown}"
             );
         }
-        assert!(
-            shown.contains("teams guest-06: may have arrived"),
-            "{shown}"
-        );
+        assert!(shown.contains("a2a guest-06: may have arrived"), "{shown}");
         assert!(!shown.contains("guest-07:"), "{shown}");
         // Only in the chat that asked.
         let elsewhere = context(&b, "imessage:elsewhere", "other", Trust::Family, false);
-        assert!(!elsewhere.contains("Sent from this chat"), "{elsewhere}");
+        assert!(
+            !elsewhere.contains("From this chat, by your copy"),
+            "{elsewhere}"
+        );
         // The agent hears of a send that may have arrived before it repeats it, and decides.
         let again = send_from(&b, "imessage:requester", "guest-06", "Shuttle at four");
         assert!(again.unwrap_err().contains("may already have sent"));
@@ -1392,7 +1393,7 @@ mod sends {
         b.copies.beat();
         let later = context(&b, "imessage:requester", "asker", Trust::Family, false);
         let now = later.rsplit("<turn_context").next().unwrap();
-        assert!(!now.contains("Sent from this chat"), "{now}");
+        assert!(!now.contains("From this chat, by your copy"), "{now}");
         send_from(&b, "imessage:requester", "guest-05", "See you at four").unwrap();
         assert_eq!(heard.0.lock().unwrap().last().unwrap(), "guest-05");
     }
@@ -1435,9 +1436,13 @@ mod sends {
                 send_for(c, (asked, trust), &input, &CancelToken::new())
             };
             send(&a, Trust::Family, "Shuttle at four").unwrap();
+            let in_chat = || w.chat.lock().unwrap().len();
+            crate::patience::until("the chat's turn spoke", || in_chat() == 1);
             drop(a);
-            if !arrived {
-                w.chat.lock().unwrap().clear();
+            // The chat's turn passed it on in the same words.
+            match arrived {
+                true => w.chat.lock().unwrap()[0].1 = "Shuttle at four".into(),
+                false => w.chat.lock().unwrap().clear(),
             }
             w.pass(5 * MINUTE, &[&b]);
             let said = send(&b, trust, now).unwrap_err();
@@ -1446,9 +1451,9 @@ mod sends {
             let quoted = said.contains("Shuttle at four");
             assert_eq!(quoted, told.contains("Shuttle at four"), "{said}");
             // It is only told, once: the same call again sends.
-            let before = w.chat.lock().unwrap().len();
+            let before = in_chat();
             send(&b, trust, now).unwrap();
-            assert_eq!(w.chat.lock().unwrap().len(), before + 1);
+            crate::patience::until("the chat's turn spoke again", || in_chat() == before + 1);
         }
     }
 
@@ -1483,16 +1488,16 @@ mod sends {
         let shown = |session: &str, trust| context(&a, session, "asker", trust, false);
         let told = shown("scheduled:daemon-interruption-1", Trust::Family);
         assert!(
-            told.contains("Sent from imessage:requester, which the interruption cut off, by your"),
+            told.contains("From imessage:requester, which the interruption cut off, by your"),
             "{told}"
         );
         assert!(
-            told.contains("teams guest-04: sent, with a receipt"),
+            told.contains("a2a guest-04: sent, with a receipt"),
             "{told}"
         );
-        assert!(!told.contains("teams guest-09"), "{told}");
+        assert!(!told.contains("a2a guest-09"), "{told}");
         let other = shown("scheduled:something-else", Trust::Family);
-        assert!(!other.contains("teams guest-04"), "{other}");
+        assert!(!other.contains("a2a guest-04"), "{other}");
     }
 
     /// Leaves a note on the remote from `machine`, written at `at_ms`, that no copy can read.
@@ -1535,11 +1540,11 @@ mod sends {
         exchange(&w, &a, &b);
         let shown = context(&b, "imessage:requester", "asker", Trust::Family, false);
         assert!(
-            shown.contains("teams guest-01: sent, with a receipt"),
+            shown.contains("a2a guest-01: sent, with a receipt"),
             "{shown}"
         );
         let other = context(&b, "imessage:another", "asker", Trust::Family, false);
-        assert!(!other.contains("teams guest-01"), "{other}");
+        assert!(!other.contains("a2a guest-01"), "{other}");
     }
 
     #[test]
@@ -1549,7 +1554,7 @@ mod sends {
             let w = World::new();
             let heard = Arc::new(Heard::default());
             let a = w.start("mini");
-            let _guests = w.connect(&a, Capabilities::default(), heard.clone());
+            let _guests = w.connect_as("a2a", &a, Capabilities::default(), heard.clone());
             let mut second = None;
             if case == "alone" {
                 a.copies.beat();
@@ -1562,7 +1567,7 @@ mod sends {
                 let to = format!("guest-{n:02}");
                 send_from(&a, "imessage:requester", &to, "Shuttle at four").unwrap();
             }
-            send_from(&a, "teams:guest-06", "guest-06", "Here you go").unwrap();
+            send_from(&a, "a2a:guest-06", "guest-06", "Here you go").unwrap();
             if case != "alone" {
                 a.copies.beat();
             }
@@ -1580,13 +1585,16 @@ mod sends {
             let shown = context(&b, "imessage:requester", "asker", Trust::Family, false);
             for n in 1..=5 {
                 assert!(
-                    shown.contains(&format!("teams guest-{n:02}: sent, with a receipt")),
+                    shown.contains(&format!("a2a guest-{n:02}: sent, with a receipt")),
                     "{case}: {shown}"
                 );
             }
             // A plain answer in its own chat isn't among them.
-            let there = context(&b, "teams:guest-06", "asker", Trust::Family, false);
-            assert!(!there.contains("Sent from this chat"), "{case}: {there}");
+            let there = context(&b, "a2a:guest-06", "asker", Trust::Family, false);
+            assert!(
+                !there.contains("From this chat, by your copy"),
+                "{case}: {there}"
+            );
         }
     }
 
@@ -1613,7 +1621,7 @@ mod sends {
         let w = World::new();
         let (a, b) = (w.start("mini"), w.start("studio"));
         let heard = Arc::new(Heard::default());
-        let _guests = w.connect(&a, Capabilities::default(), heard.clone());
+        let _guests = w.connect_as("a2a", &a, Capabilities::default(), heard.clone());
         exchange(&w, &a, &b);
         let send = |c: &Copy, text: &str| send_from(c, "imessage:requester", "guest-01", text);
         let (words, amended) = ("Shuttle at four", "Shuttle at four, maybe again");
@@ -1639,8 +1647,8 @@ mod sends {
         let w = World::new();
         let (a, b) = (w.start("mini"), w.start("studio"));
         let heard = Arc::new(Heard::default());
-        let _lost = w.connect(&a, Capabilities::default(), Arc::new(Unsure));
-        let _guests = w.connect(&b, Capabilities::default(), heard.clone());
+        let _lost = w.connect_as("a2a", &a, Capabilities::default(), Arc::new(Unsure));
+        let _guests = w.connect_as("a2a", &b, Capabilities::default(), heard.clone());
         exchange(&w, &a, &b);
         let send = |c: &Copy, text: &str| send_from(c, "imessage:requester", "guest-01", text);
         send(&a, "Shuttle at four").unwrap_err();
@@ -1677,8 +1685,12 @@ mod sends {
             w.bundle("air");
             let (a, b, c) = (w.start("mini"), w.start("studio"), w.start("air"));
             let sender = if through_another { &b } else { &a };
-            let _taken = w.connect(sender, Capabilities::default(), Arc::new(Unconfirmed));
-            let _guests = w.connect(&c, Capabilities::default(), Arc::new(Heard::default()));
+            let _taken = w.connect_as(
+                "a2a",
+                sender,
+                Capabilities::default(),
+                Arc::new(Unconfirmed),
+            );
             w.pass(MINUTE, &[&a, &b, &c]);
             let send = |c: &Copy| send_from(c, "imessage:requester", "guest-01", "Shuttle at four");
             std::thread::scope(|s| {
@@ -1686,9 +1698,15 @@ mod sends {
                 let sent = until_answered(&w, &b, sent).unwrap();
                 assert_eq!(sent["confirmed"], false);
             });
+            let _guests = w.connect_as(
+                "a2a",
+                &c,
+                Capabilities::default(),
+                Arc::new(Heard::default()),
+            );
             exchange(&w, &a, &c);
             let shown = context(&c, "imessage:requester", "asker", Trust::Family, false);
-            let how = "teams guest-01: sent, but its service hasn't said it arrived";
+            let how = "a2a guest-01: sent, but its service hasn't said it arrived";
             assert!(shown.contains(how), "{through_another}: {shown}");
             let said = send(&c).unwrap_err();
             assert!(said.contains("already sent this"), "{said}");
@@ -1710,7 +1728,7 @@ mod sends {
         );
         std::fs::write(&hook, script).unwrap();
         let input =
-            json!({"sense": "teams", "conversation_id": "guest-01", "text": "Shuttle at four"});
+            json!({"sense": "a2a", "conversation_id": "guest-01", "text": "Shuttle at four"});
         let cancel = CancelToken::new();
         let said = std::thread::scope(|s| {
             let send = s.spawn(|| send_in_turn(&a, "imessage:requester", &input, &cancel));
@@ -1732,7 +1750,7 @@ mod sends {
         // It never left, so the other copy isn't told it may have.
         exchange(&w, &a, &b);
         let shown = context(&b, "imessage:requester", "asker", Trust::Family, false);
-        assert!(!shown.contains("Sent from this chat"), "{shown}");
+        assert!(!shown.contains("From this chat, by your copy"), "{shown}");
         send_in_turn(&a, "imessage:requester", &input, &CancelToken::new()).unwrap();
         assert_eq!(*heard.0.lock().unwrap(), ["guest-01"]);
     }
@@ -1834,8 +1852,8 @@ mod sends {
             ..Capabilities::default()
         };
         let heard = Arc::new(Heard::default());
-        let _lost = w.connect(&a, media(), Arc::new(Unsure));
-        let _guests = w.connect(&b, media(), heard.clone());
+        let _lost = w.connect_as("a2a", &a, media(), Arc::new(Unsure));
+        let _guests = w.connect_as("a2a", &b, media(), heard.clone());
         exchange(&w, &a, &b);
         send_from(&a, "imessage:requester", "guest-01", "Shuttle at four").unwrap_err();
         exchange(&w, &a, &b);
@@ -1843,7 +1861,7 @@ mod sends {
             let path = w.dir.path().join("image.txt");
             std::fs::write(&path, held).unwrap();
             let input = json!({
-                "sense": "teams", "conversation_id": "guest-01", "attachments": [{"path": path}],
+                "sense": "a2a", "conversation_id": "guest-01", "attachments": [{"path": path}],
                 "text": text,
             });
             send_input(&b, "imessage:requester", &input)
@@ -1874,25 +1892,57 @@ mod sends {
         let send = |c: &Copy, held: &str| {
             std::fs::write(&path, held).unwrap();
             let input = json!({
-                "sense": "teams", "conversation_id": "guest-01", "text": "Here it is",
+                "sense": "a2a", "conversation_id": "guest-01", "text": "Here it is",
                 "attachments": [{"path": path}],
             });
             send_input(c, "imessage:requester", &input)
         };
         // Alone, it publishes no note of the send.
         let a = w.start("mini");
-        let first = w.connect(&a, media(), heard.clone());
+        let first = w.connect_as("a2a", &a, media(), heard.clone());
         a.copies.beat();
         send(&a, "the map").unwrap();
         first.shutdown();
         drop(a);
         let (a, b) = (w.start("mini"), w.start("studio"));
-        let _guests = w.connect(&b, media(), heard.clone());
+        let _guests = w.connect_as("a2a", &b, media(), heard.clone());
         exchange(&w, &a, &b);
         send_from(&b, "imessage:requester", "guest-01", "Bring a coat").unwrap();
         send(&b, "the menu").unwrap();
         let said = send(&b, "the map").unwrap_err();
         assert!(said.contains("already sent this"), "{said}");
+    }
+
+    #[test]
+    fn what_was_put_in_a_chat_before_a_restart_is_told_as_in_it() {
+        let w = World::new();
+        let path = w.dir.path().join("image.txt");
+        let send = |c: &Copy, held: &str| {
+            std::fs::write(&path, held).unwrap();
+            let input = json!({
+                "sense": "teams", "conversation_id": "a:chat", "text": "Here it is",
+                "attachments": [{"path": path}],
+            });
+            send_input(c, "imessage:requester", &input)
+        };
+        // Alone, it publishes no note of it.
+        let a = w.start("mini");
+        let teams = w.teams_on(&a);
+        a.copies.beat();
+        assert_eq!(send(&a, "the map").unwrap()["handed"], true);
+        crate::patience::until("the chat's turn spoke", || sent_by(&teams) > 0);
+        teams.sense.shutdown();
+        drop(a);
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let _there = w.teams_on(&b);
+        exchange(&w, &a, &b);
+        let at = b.daemon.canonical_session("imessage:requester");
+        let shown = b.copies.sends_from(&[&at]).unwrap();
+        assert!(shown.contains("teams a:chat: in that chat"), "{shown}");
+        assert_eq!(send(&b, "the menu").unwrap()["handed"], true);
+        let said = send(&b, "the map").unwrap_err();
+        assert!(said.contains("already put this in this chat"), "{said}");
+        assert_eq!(send(&b, "the map").unwrap()["handed"], true);
     }
 
     #[test]
@@ -1910,7 +1960,7 @@ mod sends {
         w.bundle("air");
         let (a, b, c) = (w.start("mini"), w.start("studio"), w.start("air"));
         let heard = Arc::new(Heard::default());
-        let _guests = w.connect(&b, Capabilities::default(), heard.clone());
+        let _guests = w.connect_as("a2a", &b, Capabilities::default(), heard.clone());
         let up = [&a, &b, &c];
         w.pass(MINUTE, &up);
         let at = c.daemon.canonical_session("imessage:requester");
@@ -1922,7 +1972,7 @@ mod sends {
             };
             let first = send("guest-01");
             let until = std::time::Instant::now() + Duration::from_secs(60);
-            while !shown().contains("teams guest-01: going out on mini now") {
+            while !shown().contains("a2a guest-01: going out on mini now") {
                 assert!(std::time::Instant::now() < until, "{}", shown());
                 c.copies.beat();
                 std::thread::sleep(Duration::from_millis(100));
@@ -1933,7 +1983,7 @@ mod sends {
         exchange(&w, &a, &c);
         let said = shown();
         assert!(
-            said.contains("teams guest-01: sent, with a receipt"),
+            said.contains("a2a guest-01: sent, with a receipt"),
             "{said}"
         );
         assert_eq!(*heard.0.lock().unwrap(), ["guest-01"]);
@@ -1953,10 +2003,7 @@ mod sends {
         assert_eq!(handed["handed"], true, "{handed}");
         exchange(&w, &first, &second);
         let shown = context(&second, "imessage:requester", "asker", Trust::Family, false);
-        assert!(
-            shown.contains("teams a:chat: going out on mini now"),
-            "{shown}"
-        );
+        assert!(shown.contains("teams a:chat: in that chat"), "{shown}");
         let hook = refusing(&w, "copies");
         let handed = send_from(&first, "imessage:requester", "a:chat", "another update").unwrap();
         assert_eq!(handed["handed"], true, "{handed}");
@@ -1968,6 +2015,46 @@ mod sends {
         );
         std::fs::remove_file(hook).unwrap();
         hangs.store(false, SeqCst);
+    }
+
+    #[test]
+    fn a_call_that_ends_while_the_copies_are_told_gets_no_message_it_cannot_hear() {
+        let w = World::with_remote();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let heard = Arc::new(Heard::default());
+        let call = w.connect_as("voice", &a, Capabilities::default(), heard.clone());
+        exchange(&w, &a, &b);
+        let hangs = w.hang_next();
+        let message = InboundParams {
+            idempotency_key: "voice:call:one".into(),
+            transport: "voice_pstn".into(),
+            conversation_id: "call-1".into(),
+            transport_meta: json!({"admitted": true}),
+            ..w.in_teams()
+        };
+        assert!(call.send_inbound(&message).unwrap().accepted);
+        crate::patience::until("the call's turn began", || a.asked("question one") > 0);
+        let (reached, go) = (w.dir.path().join("reached"), w.dir.path().join("go"));
+        let sh = |path: &Path| path.to_str().unwrap().replace('\\', "/");
+        let hook = refusing(&w, "copies");
+        let script = format!(
+            "#!/bin/sh\ntouch '{}'\nn=0\nwhile [ ! -e '{}' ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done\n",
+            sh(&reached),
+            sh(&go)
+        );
+        std::fs::write(&hook, script).unwrap();
+        let input = json!({"sense": "voice", "conversation_id": "call-1", "text": "ready"});
+        let sent = std::thread::scope(|s| {
+            let send = s.spawn(|| send_input(&a, "imessage:requester", &input));
+            crate::patience::until("the copies are being told", || reached.exists());
+            hangs.store(false, SeqCst);
+            assert!(a.host.wait_idle(crate::patience::PATIENCE));
+            std::fs::write(&go, "").unwrap();
+            send.join().unwrap()
+        });
+        // The voice is asked, and says whether the call is still there.
+        assert_eq!(sent.unwrap()["delivered"], true);
+        assert_eq!(heard.0.lock().unwrap().last().unwrap(), "call-1");
     }
 
     #[test]
@@ -2052,11 +2139,7 @@ mod sends {
         exchange(&w, &first, &second);
         let source = first.daemon.canonical_session("scheduled:job");
         let shown = second.copies.sends_from(&[&source]).unwrap();
-        assert!(shown.contains("teams a:chat:"), "{shown}");
-        assert!(
-            shown.contains("going out") || shown.contains("may have arrived"),
-            "{shown}"
-        );
+        assert!(shown.contains("teams a:chat: in that chat"), "{shown}");
         let refused = send_from(&second, "imessage:requester", "a:chat", "ready").unwrap_err();
         assert!(refused.contains("not sent yet"), "{refused}");
         hangs.store(false, SeqCst);
@@ -2115,9 +2198,9 @@ mod sends {
             String::from_utf8(out.stdout).unwrap()
         };
         let before = note();
-        send_from(&a, "teams:guest-01", "guest-01", "Here you go").unwrap();
+        send_from(&a, "a2a:guest-01", "guest-01", "Here you go").unwrap();
         assert_eq!(note(), before);
-        send_from(&a, "teams:guest-01", "guest-02", "Shuttle at four").unwrap();
+        send_from(&a, "a2a:guest-01", "guest-02", "Shuttle at four").unwrap();
         assert_ne!(note(), before);
         assert_eq!(*heard.0.lock().unwrap(), ["guest-01", "guest-02"]);
     }
@@ -2131,7 +2214,7 @@ mod sends {
         assert!(said.contains("don't know of this send yet ("), "{sent}");
         assert_eq!(*heard.0.lock().unwrap(), ["guest-01"]);
         // Why names the owner's remote, so a guest isn't told.
-        let input = json!({"sense": "teams", "conversation_id": "guest-02", "text": "At five"});
+        let input = json!({"sense": "a2a", "conversation_id": "guest-02", "text": "At five"});
         let guest = ("imessage:friend", Trust::Friend);
         let sent = send_for(&a, guest, &input, &CancelToken::new()).unwrap();
         let said = sent["other_copies"].as_str().unwrap_or_default();
@@ -2353,13 +2436,15 @@ mod other_machines {
         Vec<SenseClient>,
         Arc<AtomicBool>,
     ) {
-        let (w, a, b, heard, senses) = guests(World::new());
+        let (w, a, b, heard, mut senses) = guests(World::new());
+        let teams = w.teams_on(&a).sense;
         let hangs = w.hang_next();
         let menu = InboundParams {
             content_blocks: vec![ContentBlock::Text { text: MENU.into() }],
             ..w.in_teams()
         };
-        assert!(senses[0].send_inbound(&menu).unwrap().accepted);
+        assert!(teams.send_inbound(&menu).unwrap().accepted);
+        senses.push(teams);
         assert!(crate::patience::eventually(|| !a
             .model
             .asked
@@ -2384,7 +2469,7 @@ mod other_machines {
             "{seen}"
         );
         assert!(seen.contains(MENU), "{seen}");
-        assert!(seen.contains("- on mini, sent 1m ago to teams"), "{seen}");
+        assert!(seen.contains("- on mini, sent 1m ago to a2a"), "{seen}");
         assert!(seen.contains(HOURS), "{seen}");
         assert!(!seen.contains("is quiet"), "{seen}");
         // What a turn has no room for is read with this call.
@@ -2396,7 +2481,7 @@ mod other_machines {
         let why = tool_on(&b, "peek_session", json!({"on": "attic"})).unwrap_err();
         assert!(why.contains("they are: mini"), "{why}");
         // The chat it was sent to has no other way to know: its history here doesn't hold it.
-        assert!(family(&b, "teams:guest-01").contains(HOURS));
+        assert!(family(&b, "a2a:guest-01").contains(HOURS));
 
         hangs.store(false, SeqCst);
         assert!(a.host.wait_idle(Duration::from_secs(30)));
@@ -2596,7 +2681,8 @@ mod other_machines {
     fn what_a_session_had_another_machine_send_is_news_to_the_others_alone() {
         let w = World::new();
         let (a, b) = (w.start("mini"), w.start("studio"));
-        let _guests = w.connect(&b, Capabilities::default(), Arc::new(Heard::default()));
+        let heard = Arc::new(Heard::default());
+        let _guests = w.connect_as("a2a", &b, Capabilities::default(), heard);
         exchange(&w, &a, &b);
         std::thread::scope(|s| {
             let send = s.spawn(|| send_from(&a, "imessage:requester", "guest-01", HOURS));
@@ -3301,12 +3387,14 @@ fn started_work_takeover(kind: &str, finished: bool) {
     );
     let calls = a.model.asked.lock().unwrap().len();
     let mut first = Some(std::thread::spawn(move || scheduler.tick()));
-    wait_for_model_calls(&a, calls + 2);
+    // Two of its own, and one of the chat's turn, which says what it brought.
+    wait_for_model_calls(&a, calls + 3);
     assert!(a.asked(words) > 0);
+    assert!(a.host.wait_idle(crate::patience::PATIENCE));
     assert_eq!(
         a.sent(),
         1,
-        "the scheduled original sent before going quiet"
+        "what the scheduled original had was said before it went quiet"
     );
     w.clock.advance(1);
     a.copies.beat();
@@ -9975,28 +10063,26 @@ fn a_chat_turn_cut_off_by_a_move_is_answered_on_the_machine_its_sense_moved_to()
     hangs.store(false, SeqCst);
 }
 
-fn hand_a_line(copy: &Copy) {
-    hand_a_line_in(copy, "teams", "a:chat");
+fn hand_a_line(w: &World, copy: &Copy) {
+    hand_a_line_in(copy, "teams", &w.in_teams());
 }
 
-fn hand_a_line_in(copy: &Copy, sense: &str, chat: &str) {
-    let handed = Handed {
-        from: "scheduled:trip on another machine",
-        text: "Your train leaves at nine.",
-        in_reply_to: None,
-        key: "line-1",
-    };
-    let relayed = (copy.host).relay(sense, chat, &handed, Trust::Family);
-    assert_eq!(relayed, Ok(Relayed::Handed));
+/// Puts news for whoever writes in a chat into it, from another of the agent's sessions.
+fn hand_a_line_in(copy: &Copy, sense: &str, asked: &InboundParams) {
+    let text = "Your train leaves at nine.";
+    let put = copy.host.put_in_chat(
+        sense,
+        &ouro_sense_host::relay::asked(asked),
+        ("another session", Trust::Family),
+        None,
+        "line-1",
+        text,
+        &[],
+    );
+    assert_eq!(put, Ok(true));
 }
 
-/// What `copy` tells the reminder's own machine of the line.
-fn told_of_the_line(copy: &Copy) -> Option<ReminderRelay> {
-    let handoffs = copy.store.reminder_handoffs("forwarded:line-1");
-    handoffs.unwrap().outcome
-}
-
-/// The first machine is busy in Teams when a reminder hands that chat a line, `quiet` after its
+/// The first machine is busy in Teams when another session hands that chat a line, `quiet` after its
 /// last note. Its database is then copied.
 fn copied_with_a_line_handed(quiet: u64) -> (World, Copy, Chatting, Arc<AtomicBool>) {
     let (w, first, teams, hangs) = copied_with_teams_up(false);
@@ -10005,7 +10091,7 @@ fn copied_with_a_line_handed(quiet: u64) -> (World, Copy, Chatting, Arc<AtomicBo
         w.clock.advance(MINUTE);
         first.copies.beat();
     }
-    hand_a_line(&first);
+    hand_a_line(&w, &first);
     w.copy_database();
     (w, first, teams, hangs)
 }
@@ -10025,11 +10111,13 @@ fn line_whose_machine_restarts(quiet: u64, away: u64) -> (usize, usize) {
     let second = w.start("studio");
     let there = w.teams_on(&second);
     w.pass_for_chats_while_busy(away, &[&second]);
+    // It may have begun only as the clock stopped.
+    caught_up(&[&second]);
     assert_eq!(lines(&there), 1, "the other machine took it over");
     let first = w.start("mini");
     let back = w.teams_on(&first);
     w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
-    assert_eq!(told_of_the_line(&first), Some(ReminderRelay::Delivered));
+    caught_up(&[&first, &second]);
     (lines(&back), lines(&there))
 }
 
@@ -10084,14 +10172,14 @@ fn a_handed_line_waits_a_little_and_goes_out_once_when_its_machine_wakes_offline
 }
 
 #[test]
-fn a_reminder_the_other_machine_sent_by_imessage_counts_as_delivered() {
+fn a_handed_line_the_other_machine_sent_by_imessage_is_not_sent_again() {
     let w = World::new();
     let first = w.start("mini");
     w.pass(3 * MINUTE, &[&first]);
     let _hangs = w.hang_next();
     first.hear(w.message("one"));
     crate::patience::until("the turn began", || first.asked("question one") > 0);
-    hand_a_line_in(&first, "imessage", "iMessage;-;+15550199");
+    hand_a_line_in(&first, "imessage", &w.message("one"));
     w.copy_database();
     drop(first);
     let second = w.start("studio");
@@ -10106,11 +10194,10 @@ fn a_reminder_the_other_machine_sent_by_imessage_counts_as_delivered() {
     let first = w.start("mini");
     w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
     assert_eq!((texts(&first), texts(&second)), (0, 1));
-    assert_eq!(told_of_the_line(&first), Some(ReminderRelay::Delivered));
 }
 
 #[test]
-fn a_line_the_other_machine_left_out_is_not_sent_and_not_called_delivered() {
+fn a_line_the_other_machine_left_out_is_not_sent() {
     let (w, first, teams, _hangs) = copied_with_a_line_handed(0);
     teams.sense.shutdown();
     until_teams_is_gone(&first);
@@ -10124,7 +10211,6 @@ fn a_line_the_other_machine_left_out_is_not_sent_and_not_called_delivered() {
     let back = w.teams_on(&first);
     w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
     assert_eq!(lines(&back), 0);
-    assert_eq!(told_of_the_line(&first), Some(ReminderRelay::Unconfirmed));
 }
 
 #[test]
@@ -10139,7 +10225,7 @@ fn a_line_handed_over_just_after_a_restart_goes_out_at_once() {
     let hangs = w.hang_next();
     assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
     crate::patience::until("the turn began", || first.asked("question one") > 0);
-    hand_a_line(&first);
+    hand_a_line(&w, &first);
     hangs.store(false, SeqCst);
     assert!(first.host.wait_idle(crate::patience::PATIENCE));
     assert_eq!(lines(&teams), 1);
@@ -10226,26 +10312,31 @@ fn a_message_that_failed_before_the_copy_is_left_to_its_machine_while_its_sense_
     assert_eq!((sent_by(&here), sent_by(&there)), (1, 0));
 }
 
-/// Has `from` send `text` to a Teams chat from its session `cli:here`, on a thread of its own.
+/// A thread of the person's chat, so what it sends there goes out as written.
+const CHATS_OWN: &str = "teams:chat-ari#here";
+
+/// Has `from` send `text` in the person's chat, as that chat.
 fn sending(
     from: &Copy,
     text: &str,
     key: &'static str,
 ) -> JoinHandle<Result<String, ouro_daemon::heart::copies::NoReceipt>> {
-    sending_to(from, "chat-ari", text, key)
+    sending_until(from, CHATS_OWN, "chat-ari", text, key, &CancelToken::new())
 }
 
+/// Has `from` bring `text` to `chat` from another session.
 fn sending_to(
     from: &Copy,
     chat: &str,
     text: &str,
     key: &'static str,
 ) -> JoinHandle<Result<String, ouro_daemon::heart::copies::NoReceipt>> {
-    sending_until(from, chat, text, key, &CancelToken::new())
+    sending_until(from, "cli:here", chat, text, key, &CancelToken::new())
 }
 
 fn sending_until(
     from: &Copy,
+    session: &str,
     chat: &str,
     text: &str,
     key: &'static str,
@@ -10253,10 +10344,11 @@ fn sending_until(
 ) -> JoinHandle<Result<String, ouro_daemon::heart::copies::NoReceipt>> {
     let (copies, cancel) = (Arc::clone(&from.copies), cancel.clone());
     let input = json!({"sense": "teams", "conversation_id": chat, "text": text});
+    let session = session.to_owned();
     std::thread::spawn(move || {
         copies.send_through_another(
             For::SendMessage,
-            "cli:here",
+            &session,
             Trust::Family,
             key,
             &input,
@@ -10293,7 +10385,10 @@ fn until_sent<T>(w: &World, up: &[&Copy], send: JoinHandle<T>) -> T {
             "it has no end, and doesn't look for an answer, with the clock standing still"
         );
         if send.is_finished() {
-            return send.join().unwrap();
+            let sent = send.join().unwrap();
+            // What was put in a chat is said by that chat's turn, after the tool's answer.
+            caught_up(up);
+            return sent;
         }
         w.pass(15 * SECOND, up);
         for copy in up {
@@ -10303,171 +10398,92 @@ fn until_sent<T>(w: &World, up: &[&Copy], send: JoinHandle<T>) -> T {
     panic!("it still waits");
 }
 
+/// Somebody writes in the chat that is on `teams`, and it is answered.
+fn written_in(w: &World, copy: &Copy, teams: &Chatting, id: &str) {
+    let text = format!("question {id}");
+    let message = InboundParams {
+        idempotency_key: format!("teams:chat:{id}"),
+        content_blocks: vec![ContentBlock::Text { text: text.clone() }],
+        ..w.in_teams()
+    };
+    assert!(teams.sense.send_inbound(&message).unwrap().accepted);
+    crate::patience::until("it happened", || copy.asked(&text) > 0);
+    assert!(copy.host.wait_idle(crate::patience::PATIENCE));
+}
+
+/// How often `text` went out on `teams`.
+fn said(teams: &Chatting, text: &str) -> usize {
+    let sent = teams.sent.lock().unwrap();
+    sent.iter().filter(|s| s.contains(text)).count()
+}
+
+/// Lets `up` go on, making calls, until `so`.
+fn pass_until(w: &World, up: &[&Copy], so: impl Fn() -> bool) {
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for copy in up {
+            s.spawn(|| {
+                while !over.load(SeqCst) {
+                    copy.copies.make_calls();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+        }
+        while !so() && std::time::Instant::now() < until {
+            w.pass(15 * SECOND, up);
+        }
+        over.store(true, SeqCst);
+    });
+    assert!(so(), "it never happened");
+}
+
 #[test]
-fn a_handed_reminder_on_another_copy_waits_past_takeover_and_settles_once() {
+fn a_reminder_is_done_once_it_is_in_the_chat_on_another_copy_which_says_it() {
     let (w, first, second, teams) = teams_on_the_first();
     let up = [&first, &second];
-    w.pass(5 * MINUTE, &up);
-    let hangs = w.hang_next();
-    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    crate::patience::until("the chat started", || first.asked("question one") > 0);
+    written_in(&w, &first, &teams, "one");
     let input = json!({"sense":"teams","conversation_id":"a:chat","text":"Time to stretch."});
     *w.tool.lock().unwrap() = Some(("send_message", input));
     second.remind_in(Some(("teams", "a:chat")), "stretch", w.clock.now_ms());
-    let making = first.copies.clone();
-    let done = Arc::new(AtomicBool::new(false));
-    let over = done.clone();
-    let worker = std::thread::spawn(move || {
-        while !over.load(SeqCst) {
-            making.make_calls();
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    });
-    // Stop the sender's notes immediately after the hand-off. The holding machine must
-    // still leave the occurrence alone after the usual takeover window.
-    let until = std::time::Instant::now() + Duration::from_secs(90);
-    while second
-        .store
-        .latest_habit_receipt("stretch")
-        .unwrap()
-        .is_none()
-    {
-        assert!(std::time::Instant::now() < until, "no hand-off");
-        w.pass(15 * SECOND, &up);
-    }
-    done.store(true, SeqCst);
-    worker.join().unwrap();
-    first.copies.beat();
-    first.copies.take_in_tasks().unwrap();
-    assert!(first.store.get_scheduled_task("stretch").unwrap().is_some());
-    w.pass(6 * MINUTE, &[&first]);
-    let pending = second
-        .store
-        .latest_habit_receipt("stretch")
-        .unwrap()
-        .unwrap();
-    hangs.store(false, SeqCst);
-    assert_eq!(pending.outcome, "handed");
-    assert_eq!(total(&up, "remember stretch"), 1);
+    let receipt = || second.store.latest_habit_receipt("stretch").unwrap();
+    pass_until(&w, &up, || receipt().is_some());
+    assert_eq!(receipt().unwrap().outcome, "completed");
     assert!(first.host.wait_idle(crate::patience::PATIENCE));
-    w.pass(3 * MINUTE, &up);
-    let receipts = second.store.list_habit_receipts(Some("stretch")).unwrap();
-    assert_eq!(receipts.len(), 1);
-    assert_eq!(receipts[0].outcome, "completed");
+    w.pass(6 * MINUTE, &up);
     assert_eq!(total(&up, "remember stretch"), 1);
-    let sent = teams.sent.lock().unwrap();
+    assert_eq!(first.asked("Time to stretch."), 1, "the chat's own turn");
+    assert_eq!(said(&teams, "Time to stretch."), 1);
     assert_eq!(
-        sent.iter()
-            .filter(|s| s.contains("Time to stretch."))
-            .count(),
-        1
+        said(&teams, "synthetic reply"),
+        2,
+        "nothing went out as written"
     );
 }
 
+/// The chat moved to the other machine while the job worked here.
+#[cfg(unix)]
 #[test]
-fn a_handed_reminder_asked_about_before_the_other_copy_processes_it_waits() {
-    let (w, first, second, _teams) = teams_on_the_first();
+fn a_jobs_news_reaches_its_chat_on_the_machine_it_moved_to() {
+    let (w, first, second, here) = teams_on_the_first();
     let up = [&first, &second];
-    w.pass(5 * MINUTE, &up);
-    let due = w.clock.now_ms();
-    second.remind_in(Some(("teams", "a:chat")), "early", due);
-    let run = format!("scheduled:early:{due}");
-    second
-        .store
-        .forward_reminder(&run, "mini", "early-send", Some(due + 3 * MINUTE))
-        .unwrap();
-    w.pass(2 * MINUTE, &up);
-    assert_eq!(
-        second
-            .store
-            .get_scheduled_task("early")
-            .unwrap()
-            .unwrap()
-            .body
-            .status,
-        "running"
-    );
-    let send = ouro_arc::SideEffectAttempt {
-        idempotency_key: "early-send",
-        action: ouro_sense_sdk::method::OUTBOUND,
-        digest: "synthetic",
-        supports_idempotency: true,
-        can_reconcile: false,
-    };
-    first
-        .store
-        .begin_side_effect(&send, w.clock.now_ms())
-        .unwrap();
-    first
-        .store
-        .record_receipt(
-            "early-send",
-            &json!({"external_message_id":"synthetic"}),
-            w.clock.now_ms(),
-        )
-        .unwrap();
-    w.pass(2 * MINUTE, &up);
-    assert_eq!(
-        second
-            .store
-            .get_scheduled_task("early")
-            .unwrap()
-            .unwrap()
-            .body
-            .status,
-        "completed"
-    );
-    assert_eq!(total(&up, "remember early"), 0);
-}
-
-#[test]
-fn a_handed_reminder_withdrawn_before_dispatch_reports_loss_even_after_a_crash() {
-    let (w, first, second, _teams) = teams_on_the_first();
-    w.pass(5 * MINUTE, &[&first, &second]);
-    let due = w.clock.now_ms();
-    for id in ["withdrawn", "interrupted"] {
-        second.remind_in(Some(("teams", "a:chat")), id, due);
-        let run = format!("scheduled:{id}:{due}");
-        let key = format!("{id}-send");
-        second
-            .store
-            .forward_reminder(&run, "mini", &key, Some(due + 3 * MINUTE))
-            .unwrap();
-        if id == "interrupted" {
-            // The old receiver recorded the request and stopped before dispatch.
-            first
-                .store
-                .expect_forwarded_reminder(&run, "studio", &key)
-                .unwrap();
-        }
-    }
-    // Neither request can start now, and only the second left a record.
-    w.clock.advance(5 * MINUTE);
-    let mut failures = Vec::new();
-    for _ in 0..12 {
-        w.clock.advance(30 * SECOND);
-        second.copies.beat();
-        first.copies.beat();
-        failures.extend(second.scheduler.tick().errors);
-    }
-    assert_eq!(failures.len(), 2, "{failures:?}");
-    for id in ["withdrawn", "interrupted"] {
-        assert!(failures.iter().any(|why| why.contains(id)));
-        assert_eq!(
-            second
-                .store
-                .get_scheduled_task(id)
-                .unwrap()
-                .unwrap()
-                .body
-                .status,
-            "failed"
-        );
-        // It isn't run again. What tells the agent of it says what it was.
-        assert_eq!(total(&[&first, &second], &format!("remember {id}")), 1);
-    }
-    let told = "nothing shows that it was said";
-    assert_eq!(total(&[&first, &second], told), 2);
+    let job = json!({
+        "title": "Count them", "job": "Count the boxes.", "done_when": "There is a number.",
+    });
+    written_in(&w, &first, &here, "one");
+    tool_in("teams:a:chat", &first.daemon, "hand_off", &job).unwrap();
+    here.sense.shutdown();
+    until_teams_is_gone(&first);
+    let there = w.teams_on(&second);
+    written_in(&w, &second, &there, "two");
+    second.copies.beat();
+    first.copies.beat();
+    pass_until(&w, &up, || first.asked("A job you handed off is over") > 0);
+    let input = json!({"sense":"teams","conversation_id":"a:chat","text":"There are 12."});
+    *w.tool.lock().unwrap() = Some(("send_message", input));
+    pass_until(&w, &up, || second.asked("There are 12.") > 0);
+    assert!(second.host.wait_idle(crate::patience::PATIENCE));
+    assert_eq!(said(&there, "There are 12."), 1);
 }
 
 #[test]
@@ -10507,7 +10523,7 @@ fn a_refusal_before_handoff_on_another_copy_releases_the_words_only_when_nothing
             std::thread::spawn(move || {
                 copies.send_through_another(
                     For::SendMessage,
-                    "cli:here",
+                    "imessage:room#here",
                     Trust::Family,
                     key,
                     &json!({"sense":"imessage","conversation_id":"room","text":"ready"}),
@@ -10557,7 +10573,7 @@ fn a_message_goes_out_once_through_the_copy_that_has_the_sense() {
 fn a_sender_that_restarts_while_it_waits_gets_the_answer_to_the_call_it_left() {
     let (w, first, second, teams) = teams_on_the_first();
     let cancel = CancelToken::new();
-    let waiting = sending_until(&second, "chat-ari", "ready", "call-1", &cancel);
+    let waiting = sending_until(&second, CHATS_OWN, "chat-ari", "ready", "call-1", &cancel);
     let left = until_left(&w);
     cancel.cancel();
     assert!(!waiting.join().unwrap().unwrap_err().never_sent);
@@ -10629,7 +10645,9 @@ fn the_send_tool_and_the_control_api_reach_a_sense_on_another_machine() {
     let runs = second.store.list_habit_receipts(Some("tell")).unwrap();
     let ended: Vec<_> = runs.iter().map(|r| r.outcome.as_str()).collect();
     assert_eq!(ended, ["completed"], "{runs:?}");
-    assert_eq!(*teams.sent.lock().unwrap(), ["from the tool"]);
+    assert!(first.host.wait_idle(crate::patience::PATIENCE));
+    assert_eq!(first.asked("from the tool"), 1, "the chat's own turn");
+    assert_eq!(said(&teams, "from the tool"), 1);
     let server = ControlServer::start(
         second.daemon.clone(),
         second.model.clone(),
@@ -10657,10 +10675,9 @@ fn the_send_tool_and_the_control_api_reach_a_sense_on_another_machine() {
         (&receipt["ok"], &receipt["via"]),
         (&json!(true), &json!("mini"))
     );
-    assert_eq!(
-        *teams.sent.lock().unwrap(),
-        ["from the tool", "from the api"]
-    );
+    assert!(first.host.wait_idle(crate::patience::PATIENCE));
+    assert_eq!(said(&teams, "from the api"), 1);
+    assert_eq!(sent_by(&teams), 2, "nothing went out as written");
 }
 
 /// Has the remote refuse what is left under `refs/ouro/<what>/` until the file returned is gone.
@@ -10779,7 +10796,7 @@ fn a_message_goes_through_no_other_copy_while_either_one_is_paused() {
 fn a_message_another_copy_may_have_sent_is_asked_about_there_though_its_sense_is_here_now() {
     let (w, first, second, teams) = teams_on_the_first();
     let input = json!({"sense": "teams", "conversation_id": "chat-ari", "text": "ready"});
-    let carries = |key: &str, input: &Value| second.copies.carries(true, "cli:here", key, input);
+    let carries = |key: &str, input: &Value| second.copies.carries(true, CHATS_OWN, key, input);
     let hook = refusing(&w, "answers");
     let send = sending(&second, "ready", "call-1");
     let until = std::time::Instant::now() + Duration::from_secs(60);
@@ -10807,56 +10824,32 @@ fn a_message_another_copy_may_have_sent_is_asked_about_there_though_its_sense_is
     assert_eq!(sent_by(&teams), 1);
 }
 
-/// The other machine gives the words to the turn running in that chat, and its answer is lost.
+/// The other machine puts the words in its chat, and its answer is lost.
 #[test]
-fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
+fn a_message_put_in_a_chat_elsewhere_goes_in_once_however_often_it_is_asked_for() {
     let (w, first, second, teams) = teams_on_the_first();
     let up = [&first, &second];
-    let hangs = w.hang_next();
-    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
-    crate::patience::until("the turn began", || first.asked("question one") > 0);
+    written_in(&w, &first, &teams, "one");
     let hook = refusing(&w, "answers");
     let send = sending_to(&second, "a:chat", "ready", "call-1");
-    let journal = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini"))).unwrap();
-    let was_handed = || {
-        let handed = "SELECT count(*) FROM turn_attempts WHERE inbound_key LIKE '%:relay:%'";
-        let rows: u32 = journal.query_row(handed, [], |row| row.get(0)).unwrap();
-        rows > 0
-    };
-    let until = std::time::Instant::now() + Duration::from_secs(60);
-    while !was_handed() {
-        assert!(
-            std::time::Instant::now() < until,
-            "it was never handed over"
-        );
+    crate::patience::until("it happened", || {
         first.copies.make_calls();
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        first.asked("ready") > 0
+    });
     assert!(!until_sent(&w, &[&second], send).unwrap_err().never_sent);
     std::fs::remove_file(&hook).unwrap();
-    first
-        .store
-        .set_flag("paused", true, w.clock.now_ms())
-        .unwrap();
     w.pass(MINUTE, &up);
     let again = sending_to(&second, "a:chat", "ready", "call-2");
-    let said = until_sent(&w, &up, again).unwrap_err();
-    assert!(!said.never_sent && said.why.contains("paused"), "{said:?}");
-    assert!(
-        first
-            .store
-            .flight_events(&ouro_arc::day_from_ms(w.clock.now_ms()))
-            .unwrap()
-            .iter()
-            .all(|e| e["event"] != "side_effect.failed")
-    );
-    hangs.store(false, SeqCst);
+    let again = until_sent(&w, &up, again).unwrap();
+    assert!(again.contains("\"handed\":true"), "{again}");
+    assert!(first.host.wait_idle(crate::patience::PATIENCE));
+    assert_eq!((first.asked("ready"), said(&teams, "ready")), (1, 1));
 }
 
-/// A restart starts a call over whose words a turn here was given to say, and by then its sense is
-/// on the other machine.
+/// A restart starts a call over whose words are in the chat here, and by then its sense is on the
+/// other machine.
 #[test]
-fn a_message_handed_to_a_running_turn_here_goes_through_no_other_copy() {
+fn a_message_put_in_a_chat_here_goes_through_no_other_copy() {
     let (w, first, second, teams) = teams_on_the_first();
     let up = [&first, &second];
     let hangs = w.hang_next();
@@ -11200,7 +11193,7 @@ fn teams_moved_to_a_third(
 fn assert_the_first_sent_it(said: Result<Value, String>) {
     let said = said.unwrap();
     assert_eq!(
-        (&said["delivered"], &said["via"]),
+        (&said["handed"], &said["via"]),
         (&json!(true), &json!("mini"))
     );
 }
@@ -11258,6 +11251,7 @@ fn a_machine_that_has_just_started_looks_for_what_a_dead_one_had_sent() {
     let up = [&first];
     assert_the_first_sent_it(until_sent(&w, &up, saying(&third, "turn-1", "chat-ari")));
     until_sent(&w, &up, saying(&third, "turn-2", "chat-bo")).unwrap();
+    caught_up(&[&third]);
     assert_eq!((sent_by(&teams), sent_by(&there)), (1, 1));
 }
 
@@ -11346,7 +11340,7 @@ fn the_next_run_of_a_habit_or_task_sends_its_own_message() {
         let send = saying_in(&third, (session, after), "chat-ari", "ready");
         let said = until_sent(&w, &up, send).unwrap();
         assert_eq!(
-            (&said["delivered"], &said["via"]),
+            (&said["handed"], &said["via"]),
             (&json!(true), &Value::Null)
         );
         // The one that was cut off still finds its own.
@@ -11371,7 +11365,7 @@ fn what_a_machine_sent_for_a_dead_one_is_over_once_it_has_finished_that_turn() {
             std::fs::remove_file(&hook).unwrap();
         }
         let said = until_sent(&w, &up, saying(&first, "turn-1", "chat-ari")).unwrap();
-        assert_eq!((&said["delivered"], sent_by(&teams)), (&json!(true), 1));
+        assert_eq!((&said["handed"], sent_by(&teams)), (&json!(true), 1));
         // Past the minutes in which it is asked whether it means to repeat itself.
         w.pass(11 * MINUTE, &up);
         until_sent(&w, &up, saying(&first, "turn-2", "chat-ari")).unwrap();
@@ -11383,12 +11377,12 @@ fn what_a_machine_sent_for_a_dead_one_is_over_once_it_has_finished_that_turn() {
         first.copies.make_calls();
         assert_eq!(calls_left(&w), "");
         // Nor does another machine take it for one that still waits: it is told once that these
-        // words arrived.
+        // words are in that chat.
         let shown = third.copies.sends_from(&[THEIR_CHAT]).unwrap();
         assert!(!shown.contains("may have arrived"), "{shown}");
         let said = until_sent(&w, &up, saying(&third, "turn-3", "chat-ari")).unwrap_err();
         assert!(
-            said.contains("it arrived") && !said.contains("may already"),
+            said.contains("already put this") && !said.contains("may already"),
             "{said}"
         );
         until_sent(&w, &up, saying(&third, "turn-4", "chat-ari")).unwrap();
@@ -11407,8 +11401,11 @@ fn two_machines_that_say_the_same_from_their_own_command_lines_each_send_it() {
     let there = w.teams_on(&third);
     let ours = saying_in(&third, ("cli", "turn-2"), "chat-ari", "ready");
     ours.join().unwrap().unwrap();
+    // The chat's own turn says it.
+    caught_up(&[&third]);
     assert_eq!((sent_by(&teams), sent_by(&there)), (0, 1));
     assert_the_first_sent_it(until_sent(&w, &[&first, &second, &third], theirs));
+    caught_up(&[&first, &third]);
     assert_eq!((sent_by(&teams), sent_by(&there)), (1, 1));
 }
 
@@ -11697,7 +11694,8 @@ fn send_message_records_one_failure_before_handoff_when_paused_or_offline_everyw
     store.set_flag("paused:imessage", true, now).unwrap();
     for (sense, why) in [("imessage", "paused"), ("teams", "isn't connected")] {
         let input = json!({"sense":sense, "conversation_id":"room", "text":"ready"});
-        let error = tool_on(&second, "send_message", input).unwrap_err();
+        let here = format!("{sense}:room#here");
+        let error = tool_in(&here, &second.daemon, "send_message", &input).unwrap_err();
         assert!(error.contains(why), "{error}");
         let events = store.flight_events(&ouro_arc::day_from_ms(now)).unwrap();
         let mut failed = events.iter().filter(|e| {
@@ -12364,7 +12362,7 @@ fn a_message_whose_receipt_was_lost_goes_out_once_though_its_line_is_reworded() 
         let input = json!({
             "as_said": line, "sense": "teams", "conversation_id": "chat-ari", "text": "ready",
         });
-        std::thread::spawn(move || tool_by(&daemon, "send_message", &input))
+        std::thread::spawn(move || tool_in("teams:chat-ari#here", &daemon, "send_message", &input))
     };
     let hook = refusing(&w, "answers");
     let lost = send("They asked to hear when it was ready.");
@@ -12454,11 +12452,14 @@ fn takes_over_a_send(others: &[&'static str]) {
     move_dir(&away, &remote);
     let receipt = until_sent(&w, &up, again).unwrap();
     assert_eq!(
-        (&receipt["delivered"], &receipt["via"]),
+        (&receipt["handed"], &receipt["via"]),
         (&json!(true), &json!("mini"))
     );
-    let all: Vec<&str> = [&["ready"][..], others].concat();
-    assert_eq!(*teams.sent.lock().unwrap(), all);
+    caught_up(&[&first]);
+    for text in [&["ready"][..], others].concat() {
+        assert_eq!(crate::copies::said(&teams, text), 1, "{text}");
+    }
+    assert_eq!(sent_by(&teams), 1 + others.len());
 }
 
 /// The one that takes over is the machine that sent it, and the one that asked had already taken
@@ -12486,8 +12487,9 @@ fn a_copy_that_takes_over_a_turn_has_the_receipt_of_what_it_sent_for_it() {
     assert_eq!(calls_left(&w), "");
     w.pass(MINUTE, &[&first]);
     let receipt = until_sent(&w, &[&first], send(&first)).unwrap();
-    assert_eq!(receipt["delivered"], true, "{receipt}");
-    assert_eq!(*teams.sent.lock().unwrap(), ["ready"]);
+    assert_eq!(receipt["handed"], true, "{receipt}");
+    caught_up(&[&first]);
+    assert_eq!((said(&teams, "ready"), sent_by(&teams)), (1, 1));
 }
 
 /// A machine sends to a guest itself and dies. The one that takes over its turn has to go through
@@ -12515,7 +12517,7 @@ fn a_copy_that_takes_over_a_turn_is_told_of_what_it_had_sent_directly() {
     let up = [&second, &third];
     w.pass(MINUTE, &up);
     let said = until_sent(&w, &up, send(&third)).unwrap_err();
-    assert!(said.contains("already sent this"), "{said}");
+    assert!(said.contains("already put this"), "{said}");
     assert_eq!(sent_by(&there), 0);
 }
 
@@ -12531,7 +12533,7 @@ fn sending_files(w: &World, from: &Copy) -> JoinHandle<Result<Value, String>> {
     let input = json!({
         "sense": "teams", "conversation_id": "chat-ari", "text": "both", "attachments": paths,
     });
-    std::thread::spawn(move || tool_by(&daemon, "send_message", &input))
+    std::thread::spawn(move || tool_in("teams:chat-ari#here", &daemon, "send_message", &input))
 }
 
 /// What the remote holds of calls, their files and their answers.

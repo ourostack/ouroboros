@@ -1319,10 +1319,13 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
             }),
         )
         .unwrap();
-    assert_eq!(api_send["delivered"], true);
+    // It is that chat's now, and nobody has been told yet.
+    assert_eq!(api_send["handed"], true);
+    assert!(api_send.get("delivered").is_none(), "{api_send}");
     assert_eq!(api_send["sense"], "teams");
     assert_eq!(api_send["conversation_id"], "19:conv-live@thread.v2");
-    assert_eq!(api_send["message_id"], "ext-msg-1");
+    assert!(api_send.get("message_id").is_none(), "{api_send}");
+    assert!(host.wait_idle(Duration::from_secs(10)));
 
     // Built-in `send_message` tool works for Friend and Family trust and returns JSON receipt.
     let mut friend_req = TurnRequest::new(
@@ -1335,7 +1338,7 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
         .unwrap();
     assert_eq!(tool_turn.status, "completed");
     assert!(
-        tool_turn.text.contains(r#""delivered":true"#) && tool_turn.text.contains("ext-msg-2"),
+        tool_turn.text.contains(r#""handed":true"#) && !tool_turn.text.contains("delivered"),
         "{}",
         tool_turn.text
     );
@@ -1357,7 +1360,8 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
         );
     }
 
-    // Durable pause switch blocks both POST /v1/senses/:id/send (409) and tool send_message.
+    // A pause keeps what is put in a chat until it ends, like what a person writes there.
+    assert!(host.wait_idle(Duration::from_secs(10)));
     client.action("pause", &json!({})).unwrap();
     let (paused_code, paused_body) = client
         .post(
@@ -1365,8 +1369,19 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
             &json!({"conversation_id": "19:conv-live@thread.v2", "text": "while paused"}),
         )
         .unwrap();
-    assert_eq!(paused_code, 409, "{paused_body}");
+    assert_eq!(paused_code, 200, "{paused_body}");
+    assert_eq!(paused_body["handed"], true, "{paused_body}");
+    assert!(host.wait_idle(Duration::from_secs(10)));
+    assert_eq!(handler.received.lock().unwrap().len(), 2);
     client.action("resume", &json!({})).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while handler.received.lock().unwrap().len() < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never answered after the pause"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     // Disconnected sense returns 503 cleanly.
     let (disc_code, _) = client
@@ -1398,7 +1413,10 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
         .unwrap();
     assert_eq!(del["data"]["result"]["status"], "completed");
 
-    assert_eq!(handler.received.lock().unwrap().len(), 2);
+    assert!(host.wait_idle(Duration::from_secs(10)));
+    let said = handler.received.lock().unwrap();
+    assert_eq!(said.len(), 3, "one answer to each: {said:?}");
+    drop(said);
 
     sense_client.shutdown();
     server.shutdown();

@@ -76,12 +76,17 @@ impl World {
 
     /// `from` writes `text` in `chat`, an hour after the last thing that happened.
     fn hears(&self, from: &str, chat: &str, text: &str) {
+        self.gets(from, chat, text, json!({}));
+    }
+
+    fn gets(&self, from: &str, chat: &str, text: &str, mut meta: Value) {
         self.clock.advance(HOUR);
         let now = self.clock.now_ms();
+        meta["message_id"] = json!(format!("m{now}"));
         let payload = json!({"sense_id": "imessage", "params": {
             "conversation_id": chat, "transport": "imessage", "sender_external_id": from,
             "content_blocks": [{"kind": "text", "text": text}],
-            "transport_meta": {"message_id": format!("m{now}")},
+            "transport_meta": meta,
         }});
         let key = format!("imessage:imessage:bb:msg:{now}");
         let event = InboundEvent {
@@ -647,14 +652,8 @@ fn a_day_with_nothing_in_it_saves_nothing_and_asks_nothing() {
         w.hears(id, id, MEMO);
     }
     // Another session's words, handed to Kit's chat in Kit's name, aren't Kit's.
-    let handed = ouro_sense_host::relay::Handed {
-        from: "cli:main",
-        text: MEMO,
-        in_reply_to: None,
-        key: "k",
-    }
-    .framed();
-    w.hears("kit", "kit", &handed);
+    let handed = json!({"relay": {"from": "cli:main", "trust": "family"}});
+    w.gets("kit", "kit", MEMO, handed);
     // Neither is what a program sends over the terminal known to be the owner's.
     let mut turn = TurnRequest::new("release-watch", MEMO);
     turn.trust = Trust::Own;

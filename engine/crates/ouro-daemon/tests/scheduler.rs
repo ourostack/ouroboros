@@ -411,6 +411,8 @@ fn one_shot_reminder_fires_once_disables_and_delivers_proactively_via_send_messa
         delivery_model.lanes.lock().unwrap().as_slice(),
         &["inner", "inner"]
     );
+    // The chat's own turn says it.
+    assert!(sense_host.wait_idle(Duration::from_secs(30)));
     let sent = handler.0.lock().unwrap().clone();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].conversation_id, "conv-owner");

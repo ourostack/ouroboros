@@ -195,97 +195,6 @@ fn from_peer(key: &str, text: &str) -> InboundParams {
 }
 
 #[test]
-fn a_reused_peer_answer_binds_the_turn_before_its_different_final_reply() {
-    use ouro_core::{ManualClock, Trust};
-    use ouro_sense_host::relay::{Handed, Relayed};
-    let gate = Arc::new(Gate::default());
-    let held = gate.clone();
-    let (arrived, running) = std::sync::mpsc::channel();
-    let runner = FnRunner::new(move |req, _| {
-        arrived
-            .send((req.session_id.clone(), req.cancel.clone()))
-            .unwrap();
-        held.pass();
-        TurnReply::Text("A differently worded final answer.".into())
-    });
-    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
-    let rig = rig_on(clock.clone(), runner, manual_peers);
-    let peer = Scripted::new(|_, _| Ok(()));
-    let client = connect_with(
-        &rig,
-        "a2a",
-        Capabilities {
-            typing: true,
-            ..Capabilities::default()
-        },
-        peer.clone(),
-    );
-    client
-        .send_inbound(&from_peer("ask", "what time is the van?"))
-        .unwrap();
-    let (session, cancel) = running.recv_timeout(T).unwrap();
-    clock.advance(31_000);
-    let answer = Handed {
-        from: "cli:dispatch",
-        text: "The van comes at noon.",
-        in_reply_to: Some("ask"),
-        key: "dispatch",
-    };
-    assert_eq!(
-        rig.host
-            .relay("a2a", "did:key:butler", &answer, Trust::Family),
-        Ok(Relayed::NoRunningTurn)
-    );
-    rig.host
-        .send_proactive_with_receipt(
-            "a2a",
-            "did:key:butler",
-            answer.in_reply_to,
-            answer.text,
-            &[],
-            answer.key,
-        )
-        .unwrap();
-    rig.host
-        .finish_direct_answer("a2a", "did:key:butler", answer.key);
-    let own = Handed {
-        from: &session,
-        in_reply_to: None,
-        key: "tool:send_message:original",
-        ..answer
-    };
-    rig.host
-        .reserve_turn_answer("a2a", "did:key:butler", &own, &cancel)
-        .unwrap();
-    rig.host
-        .send_peer_message(
-            "did:key:butler",
-            None,
-            own.text,
-            own.key,
-            Some(PeerSender {
-                session: &session,
-                turn: Some("a2a:a2a:ask"),
-            }),
-        )
-        .unwrap();
-    rig.host
-        .finish_direct_answer("a2a", "did:key:butler", own.key);
-    assert_eq!(
-        rig.store
-            .peer_submission("a2a:a2a:ask", Some("did:key:butler"), &[])
-            .unwrap(),
-        Some(SideEffectStatus::Receipt)
-    );
-    gate.release();
-    assert!(rig.host.wait_idle(T));
-    assert_eq!(peer.kinds().len(), 1);
-    assert_eq!(peer.kinds()[0].1, answer.text);
-    client.shutdown();
-    rig.host.shutdown();
-}
-
-#[test]
 fn boundary_progress_covers_what_was_read_then_not_a_later_saved_question() {
     use ouro_core::ManualClock;
     let clock = Arc::new(ManualClock::new(100_000));
@@ -2088,6 +1997,38 @@ fn a_network_error_mid_stream_and_on_the_final_is_retried_until_the_whole_answer
     client.shutdown();
 }
 
+/// The turn waits for every piece, so a chat app that stopped answering would hold it up each time.
+#[test]
+fn after_an_update_that_failed_the_rest_of_the_answer_waits_for_its_final() {
+    let runner = FnRunner::new(|_, on_delta| {
+        for piece in ["The ", "cake ", "is ", "in ", "the ", "oven."] {
+            on_delta(piece);
+        }
+        TurnReply::Text("The cake is in the oven.".into())
+    });
+    let rig = rig_on(
+        Arc::new(ouro_core::ManualClock::new(100_000)),
+        runner,
+        |_| {},
+    );
+    let sense = Scripted::new(|p, _| match p.kind {
+        OutboundKind::StreamUpdate => Err(network_error()),
+        _ => Ok(()),
+    });
+    let client = connect_scripted(&rig, sense.clone());
+    client.send_inbound(&dm("t1", "Where is it?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        sense.kinds(),
+        [
+            (OutboundKind::StreamStart, "The ".into()),
+            (OutboundKind::StreamUpdate, "The cake ".into()),
+            (OutboundKind::StreamFinal, "The cake is in the oven.".into()),
+        ]
+    );
+    client.shutdown();
+}
+
 #[test]
 fn a_stream_that_cannot_be_finished_is_sent_whole_as_a_new_message_once() {
     let (rig, turns) = rig_and_turns();
@@ -3390,7 +3331,7 @@ fn replay_tool_send(turn: &str, own: bool) {
 }
 
 #[test]
-fn an_in_flight_imessage_cannot_be_repeated_directly_or_handed_to_a_turn() {
+fn an_in_flight_imessage_cannot_be_repeated() {
     use ouro_core::Clock;
 
     let (rig, clock, phone, client) = unsure_phone();
@@ -3402,32 +3343,14 @@ fn an_in_flight_imessage_cannot_be_repeated_directly_or_handed_to_a_turn() {
         clock.now_ms(),
     );
     let again = "tool:send_message:trip:2:d";
-    let relay = rig.host.unsettled_repeat("c1", None, ANSWER).unwrap();
     let direct = rig
         .host
         .send_proactive("imessage", "c1", ANSWER, again)
         .unwrap_err();
-    eprintln!(
-        "handoff: {relay:?}; direct: {direct}; posts: {}",
-        *phone.posts.lock().unwrap()
-    );
-    assert!(relay.unwrap().contains("Do not resend"));
     assert!(direct.contains("Do not resend"));
     assert_eq!(*phone.posts.lock().unwrap(), 0);
     assert!(rig.store.get_side_effect(again).unwrap().is_none());
     assert!(rig.store.checked_sends("imessage:c1").unwrap().is_empty());
-    assert!(
-        rig.host
-            .unsettled_repeat("c1", Some("other"), ANSWER)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        rig.host
-            .unsettled_repeat("c2", None, ANSWER)
-            .unwrap()
-            .is_none()
-    );
     let key = "tool:send_message:trip:1:d";
     rig.store
         .unconfirmed_send(key, "no answer", false, clock.now_ms())
@@ -3439,12 +3362,6 @@ fn an_in_flight_imessage_cannot_be_repeated_directly_or_handed_to_a_turn() {
             clock.now_ms(),
         )
         .unwrap();
-    assert!(
-        rig.host
-            .unsettled_repeat("c1", None, ANSWER)
-            .unwrap()
-            .is_none()
-    );
     let confirmed = rig
         .host
         .send_proactive("imessage", "c1", ANSWER, again)
@@ -3709,20 +3626,11 @@ fn an_unconfirmed_imessage_holds_its_words_back_for_ten_minutes_and_not_for_good
             .send_proactive("imessage", "room", ANSWER, key)
             .unwrap_err()
     };
-    let repeat = || rig.host.unsettled_repeat("room", None, ANSWER).unwrap();
     assert!(send("tool:send_message:trip:1:d").contains("unconfirmed"));
-    assert!(repeat().is_some());
-    assert!(
-        rig.host
-            .unsettled_repeat("room", Some("other"), ANSWER)
-            .unwrap()
-            .is_none()
-    );
     assert!(send("tool:send_message:trip:2:d").contains("identical"));
     assert_eq!(*phone.posts.lock().unwrap(), 1);
 
     clock.advance(ouro_sense_host::host::REPEAT_WINDOW_MS + 1);
-    assert!(repeat().is_none());
     let mut refused = RpcError::new(code::RETRYABLE, "nothing went");
     refused.data = Some(serde_json::json!({"nothing_sent":true}));
     *phone.verdict.lock().unwrap() = refused;
@@ -3766,234 +3674,6 @@ fn a_late_word_that_nothing_was_sent_is_kept_and_lets_the_words_go_again() {
         client.shutdown();
         rig.host.shutdown();
     }
-}
-
-/// The daemon died while a message that had waited for its chat went out, and iMessage then says
-/// that nothing went. Its writer was told it goes out, so the hand-off sends it after all.
-#[test]
-fn a_handed_imessage_refused_after_a_crash_still_goes_out_once() {
-    let (sent, status, on_record) = handed_imessage_after_a_crash(Tries::Left, false);
-    assert_eq!((sent, status), (1, SideEffectStatus::Receipt));
-    assert!(on_record.is_empty(), "{on_record:?}");
-}
-
-/// When that was the last try, the record waits for iMessage's word on whether it arrived.
-#[test]
-fn a_handed_imessage_given_up_by_a_crash_is_only_on_record_if_it_never_went() {
-    // A second crash can come after it was given up and before iMessage was asked.
-    for tries in [Tries::Last, Tries::GivenUp] {
-        let (sent, status, on_record) = handed_imessage_after_a_crash(tries, true);
-        assert_eq!((sent, status), (0, SideEffectStatus::Receipt));
-        assert!(on_record.is_empty(), "{on_record:?}");
-        let (sent, status, on_record) = handed_imessage_after_a_crash(tries, false);
-        assert_eq!((sent, status), (0, SideEffectStatus::Cleared));
-        assert_eq!(on_record.len(), 1, "{on_record:?}");
-        assert!(on_record[0].contains("never went out"), "{on_record:?}");
-    }
-}
-
-/// Where a crash left the hand-off of a message.
-#[derive(Clone, Copy, PartialEq)]
-enum Tries {
-    Left,
-    Last,
-    GivenUp,
-}
-
-const HANDED: &str = "tool:send_message:cli:s1:0f";
-
-/// Journals the hand-off of a message for `c1` as a crash left it.
-fn crashed_hand_off(rig: &Rig, (sense, transport): (&str, &str), tries: Tries, max: u32, now: u64) {
-    let line = ouro_sense_host::relay::Handed {
-        from: "cli:s1",
-        text: ANSWER,
-        in_reply_to: None,
-        key: HANDED,
-    };
-    let mut params = inbound(
-        transport,
-        "c1",
-        "dana-ext",
-        &line.journal_key(),
-        &line.framed(),
-    );
-    params.transport_meta = serde_json::json!({"relay": line.meta(ouro_core::exec::Trust::Family)});
-    let key = format!("{sense}:{transport}:{}", params.idempotency_key);
-    let event = ouro_arc::InboundEvent {
-        transport,
-        idempotency_key: &key,
-        payload: &serde_json::json!({"sense_id": sense, "key": key, "params": params, "bound_approval": null}),
-    };
-    rig.store.record_inbound(&event, now).unwrap();
-    if tries != Tries::Left {
-        for _ in 1..max {
-            rig.store.begin_turn(&key, max, now).unwrap();
-            rig.store.fail_turn(&key, "cut off", max).unwrap();
-        }
-        rig.store.begin_turn(&key, max, now).unwrap();
-    }
-    if tries == Tries::GivenUp {
-        let turn = rig.store.fail_turn(&key, "cut off", max).unwrap();
-        assert_eq!(turn, TurnStatus::Abandoned);
-    }
-}
-
-/// It was given up, the crash came before its send was tried again, and the sense stayed away until
-/// that send was too old for it.
-#[test]
-fn a_given_up_message_whose_send_grew_too_old_meanwhile_is_on_record() {
-    const NOW: u64 = 1_700_000_000_000;
-    let runner = FnRunner::new(|_, _| TurnReply::Silent);
-    let (mut max, mut window) = (0, 0);
-    let rig = rig_on(
-        Arc::new(ouro_core::ManualClock::new(NOW)),
-        runner.clone(),
-        |c| (max, window) = (c.max_turn_attempts, c.outbound_resend_window_ms),
-    );
-    crashed_hand_off(&rig, ("chat", "chat-dm"), Tries::GivenUp, max, NOW);
-    stuck_answer(&rig, HANDED, NOW - window - 1);
-    let sense = Scripted::new(|_, _| Ok(()));
-    let client = connect_scripted(&rig, sense.clone());
-    assert!(rig.host.wait_idle(T));
-    assert_eq!(sense.whole(OutboundKind::Message), 0);
-    let row = rig.store.get_side_effect(HANDED).unwrap().unwrap();
-    assert_eq!(row.status, SideEffectStatus::Unknown);
-    let friction = runner.friction.lock().unwrap();
-    assert_eq!(friction.len(), 1, "{friction:?}");
-    let symptom = &friction[0].symptom;
-    assert!(symptom.contains("may not have arrived"), "{symptom}");
-    client.shutdown();
-    rig.host.shutdown();
-}
-
-/// It was given up with its send still open, and the sense can't say at first what became of that.
-/// Nothing goes on record until it does, and then only once, if the message didn't arrive.
-#[test]
-fn a_given_up_message_is_on_record_only_once_its_send_is_settled() {
-    const NOW: u64 = 1_700_000_000_000;
-    for arrives in [true, false] {
-        let clock = Arc::new(ouro_core::ManualClock::new(NOW));
-        let runner = FnRunner::new(|_, _| TurnReply::Silent);
-        let mut max = 0;
-        let rig = rig_on(clock.clone(), runner.clone(), |c| {
-            max = c.max_turn_attempts;
-        });
-        crashed_hand_off(&rig, ("chat", "chat-dm"), Tries::GivenUp, max, NOW);
-        stuck_answer(&rig, HANDED, NOW);
-        let sense = Scripted::new(move |_, n| match (n, arrives) {
-            (1, _) => Err(RpcError::new(code::INTERNAL_ERROR, "lost")),
-            (_, true) => Ok(()),
-            (_, false) => Err(RpcError::new(code::TERMINAL, "refused")),
-        });
-        let client = connect_scripted(&rig, sense.clone());
-        assert!(rig.host.wait_idle(T));
-        assert_eq!(sense.whole(OutboundKind::Message), 1);
-        let on_record = || runner.friction.lock().unwrap().len();
-        assert_eq!(on_record(), 0, "it may still arrive");
-        for _ in 0..3 {
-            // Past its time in flight, and not yet too old to send again.
-            clock.advance(300_000);
-            rig.host.sweep_stuck_outbound();
-            assert!(rig.host.wait_idle(T));
-        }
-        let row = rig.store.get_side_effect(HANDED).unwrap().unwrap();
-        assert_eq!(row.status == SideEffectStatus::Receipt, arrives);
-        assert_eq!(sense.whole(OutboundKind::Message), 2);
-        assert_eq!(on_record(), usize::from(!arrives));
-        client.shutdown();
-        rig.host.shutdown();
-    }
-}
-
-/// Whichever sense comes back first settles a send that can't be asked about, and reports it.
-#[test]
-fn a_given_up_message_another_sense_settled_is_on_record() {
-    const NOW: u64 = 1_700_000_000_000;
-    let runner = FnRunner::new(|_, _| TurnReply::Silent);
-    let mut max = 0;
-    let clock = Arc::new(ouro_core::ManualClock::new(NOW));
-    let rig = rig_on(clock, runner.clone(), |c| max = c.max_turn_attempts);
-    crashed_hand_off(&rig, ("chat", "chat-dm"), Tries::GivenUp, max, NOW);
-    stuck_sending(&rig, "chat-dm", HANDED, NOW, false);
-    let voice = connect_as(&rig, "voice", Scripted::new(|_, _| Ok(())));
-    assert!(rig.host.wait_idle(T));
-    let chat = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
-    assert!(rig.host.wait_idle(T));
-    let row = rig.store.get_side_effect(HANDED).unwrap().unwrap();
-    assert_eq!(row.status, SideEffectStatus::Unknown);
-    assert_eq!(runner.friction.lock().unwrap().len(), 1);
-    voice.shutdown();
-    chat.shutdown();
-    rig.host.shutdown();
-}
-
-/// How often the message was sent after the crash, what became of it, and what went on record.
-fn handed_imessage_after_a_crash(
-    tries: Tries,
-    arrived: bool,
-) -> (usize, SideEffectStatus, Vec<String>) {
-    use ouro_core::Clock;
-    use std::sync::atomic::AtomicUsize;
-
-    struct Phone {
-        arrived: bool,
-        lookups: AtomicUsize,
-        sent: Mutex<Vec<String>>,
-    }
-    impl SenseHandler for Phone {
-        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-            self.sent.lock().unwrap().push(p.text);
-            Ok(DeliveryReceipt {
-                external_message_id: "new".into(),
-                delivered_at: 1,
-                other_message_ids: vec![],
-            })
-        }
-        fn recover_outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-            self.lookups.fetch_add(1, Ordering::SeqCst);
-            if !self.arrived {
-                return Err(RpcError::new(code::TERMINAL, "refused").nothing_sent());
-            }
-            Ok(DeliveryReceipt {
-                external_message_id: "old".into(),
-                delivered_at: 1,
-                other_message_ids: vec![],
-            })
-        }
-    }
-    const NOW: u64 = 1_700_000_000_000;
-    let clock = Arc::new(ouro_core::ManualClock::new(NOW));
-    let runner = FnRunner::new(|_, _| TurnReply::Silent);
-    let mut max = 0;
-    let rig = rig_on(clock.clone(), runner.clone(), |c| {
-        imessage(c);
-        max = c.max_turn_attempts;
-    });
-    crashed_hand_off(&rig, ("imessage", "imessage"), tries, max, NOW);
-    let key = HANDED;
-    stuck_on(&rig, "imessage", key, clock.now_ms());
-
-    let phone = Arc::new(Phone {
-        arrived,
-        lookups: AtomicUsize::new(0),
-        sent: Mutex::default(),
-    });
-    let client = connect_as(&rig, "imessage", phone.clone());
-    for _ in 0..5 {
-        assert!(rig.host.wait_idle(T));
-        clock.advance(60_000);
-        rig.host.poll_outage_replays();
-    }
-    assert!(rig.host.wait_idle(T));
-    assert_eq!(phone.lookups.load(Ordering::SeqCst), 1);
-    let row = rig.store.get_side_effect(key).unwrap().unwrap();
-    assert!(runner.left_out.lock().unwrap().is_empty());
-    let sent = phone.sent.lock().unwrap().len();
-    let friction = runner.friction.lock().unwrap();
-    let on_record = friction.iter().map(|f| f.symptom.clone()).collect();
-    client.shutdown();
-    rig.host.shutdown();
-    (sent, row.status, on_record)
 }
 
 #[test]
@@ -4165,12 +3845,9 @@ fn a_definitive_imessage_recovery_refusal_releases_the_words_but_not_the_key() {
         assert_eq!(phone.lookups.load(Ordering::SeqCst), lookups);
         if first_part_only || key != tool {
             assert_eq!(row.status, SideEffectStatus::Unknown);
-            assert!(
-                rig.host
-                    .unsettled_repeat("c1", None, ANSWER)
-                    .unwrap()
-                    .is_some()
-            );
+            let again = "tool:send_message:trip:new:d";
+            let held = rig.host.send_proactive("imessage", "c1", ANSWER, again);
+            assert!(held.unwrap_err().contains("Do not resend"));
             eprintln!("{key} refused: {:?}, duplicate held", row.status);
             client.shutdown();
             rig.host.shutdown();
@@ -4182,12 +3859,6 @@ fn a_definitive_imessage_recovery_refusal_releases_the_words_but_not_the_key() {
             ouro_arc::MomentKind::NotSent
         );
         assert!(rig.store.flag(&format!("refused:{key}")).unwrap());
-        assert!(
-            rig.host
-                .unsettled_repeat("c1", None, ANSWER)
-                .unwrap()
-                .is_none()
-        );
         let sent = rig
             .host
             .send_proactive("imessage", "c1", ANSWER, "tool:send_message:trip:new:d")
@@ -5115,5 +4786,41 @@ fn a_cut_off_send_is_given_up_when_only_imessage_comes_back() {
         let sent = rig.store.get_side_effect(key).unwrap().unwrap();
         sent.status == SideEffectStatus::Unknown
     });
+    client.shutdown();
+}
+
+#[test]
+fn the_same_text_goes_again_and_the_host_knows_it_went_before() {
+    use ouro_sense_host::host::REPEAT_WINDOW_MS;
+    let clock = Arc::new(ouro_core::exec::ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), echo_runner(), |_| {});
+    let host = &rig.host;
+    let (client, rec) = connect(host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+
+    host.send_proactive("chat", "c1", "Thanks, that did it.", "a")
+        .unwrap();
+    // A retry under the same key answers with the first delivery, as before.
+    host.send_proactive("chat", "c1", "Thanks, that did it.", "a")
+        .unwrap();
+    clock.advance(30_000);
+    let went = |chat, answers, text| host.sent_already("chat", chat, answers, text, "b");
+    let first = Some(("ext-1".to_string(), 30_000));
+    assert_eq!(went("c1", None, " Thanks, that did it. "), first);
+    // Its own send, other words, another chat and an inline answer are none of them a repeat.
+    let own = host.sent_already("chat", "c1", None, "Thanks, that did it.", "a");
+    assert_eq!(own, None);
+    assert_eq!(went("c1", None, "One more thing."), None);
+    assert_eq!(went("c2", None, "Thanks, that did it."), None);
+    assert_eq!(went("c1", Some("m9"), "Thanks, that did it."), None);
+    // Past the window it is news again.
+    clock.advance(REPEAT_WINDOW_MS);
+    assert_eq!(went("c1", None, "Thanks, that did it."), None);
+    // Only the caller chooses whether it goes again.
+    host.send_proactive("chat", "c1", "Thanks, that did it.", "c")
+        .unwrap();
+    host.send_proactive("chat", "c1", "Thanks, that did it.", "d")
+        .unwrap();
+    assert_eq!(rec.texts(), vec!["Thanks, that did it."; 3]);
     client.shutdown();
 }

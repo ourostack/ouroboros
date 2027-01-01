@@ -9,6 +9,7 @@ use crate::startup::timed;
 use crate::{TurnRequest, resume};
 use ouro_arc::chat_id;
 use ouro_core::CancelToken;
+use ouro_core::chat_names::one_chat;
 use ouro_core::telemetry::{NotesRead, NotesReadEnd};
 use ouro_core::{Message, Role, Trust};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
@@ -306,9 +307,7 @@ fn tool_sends(
             continue;
         }
         let bound = match call.step {
-            Some(step) => store.bound_send(&tools::send_binding(
-                session, key, step, call.id, call.input,
-            ))?,
+            Some(step) => tools::bound_send(store, session, key, step, call.id, call.input)?,
             None => None,
         };
         // Only an iMessage call sent from here has its journal key saved. Of any other, such as
@@ -370,7 +369,8 @@ fn replies(
                     || receipt.action != ouro_sense_sdk::method::OUTBOUND
                     || sent.kind != ouro_arc::SideEffectPayloadKind::NonApproval
                     || body["transport"] != p.transport
-                    || body["conversation_id"] != p.conversation_id
+                    || !(body["conversation_id"].as_str())
+                        .is_some_and(|chat| one_chat(chat, &p.conversation_id))
                     || body["thread_id"] != json!(p.thread_id)
                 {
                     continue;
