@@ -2209,23 +2209,42 @@ impl Host {
     }
 
     /// The one-to-one chat that whoever has the phone `number` wrote in last, when `session` isn't
-    /// one of theirs. `None` for somebody with no such chat, and for a number several people have: it
-    /// doesn't say whose chat may hear what the call is about.
-    pub fn chat_of(&self, number: &str, session: &str) -> Option<(String, InboundParams)> {
+    /// one of theirs. `None` for somebody with no such chat. A number several people have doesn't say
+    /// whose chat may hear what the call is about, so `named` has to: a friend's name or id.
+    pub fn chat_of(
+        &self,
+        number: &str,
+        named: Option<&str>,
+        session: &str,
+    ) -> Result<Option<(String, InboundParams)>, String> {
         let friends = &self.inner.friends;
         let calls =
             |id: &friends::ExternalId| friends::CALLER.iter().any(|t| id.matches(t, number, None));
-        let mut have_it =
-            (friends.records().into_iter()).filter(|f| f.external_ids.iter().any(calls));
-        let (friend, None) = (have_it.next()?, have_it.next()) else {
-            return None;
+        let mut have_it = friends.records();
+        have_it.retain(|f| f.external_ids.iter().any(calls));
+        let is = |f: &&FriendRecord, who: &str| f.id == who || f.name.eq_ignore_ascii_case(who);
+        let meant: Vec<_> = match named.filter(|_| have_it.len() > 1) {
+            Some(who) => have_it.iter().filter(|f| is(f, who)).collect(),
+            None => have_it.iter().collect(),
+        };
+        let friend = match meant[..] {
+            [friend] => friend,
+            _ if have_it.is_empty() => return Ok(None),
+            _ => {
+                let all = have_it.iter().map(|f| format!("{} (`{}`)", f.name, f.id));
+                return Err(format!(
+                    "Nobody was rung: several people have {number}, and nothing says which of them \
+                     this is for: {}. Make the call again with that person in `for`.",
+                    all.collect::<Vec<_>>().join(", ")
+                ));
+            }
         };
         let chats = self.inner.config.senses.iter().filter_map(|binding| {
             let sense = &binding.sense_id;
             let transport = self.unprompted_transport(sense);
             let (_, chat) = self.chat_with(sense, &transport, &friend.id)?;
             let person = self.last_in(sense, &chat)?;
-            (self.may_hear(sense, &person, Trust::Acquaintance))
+            (self.may_hear(sense, &person, Trust::Stranger))
                 .then(|| (sense.clone(), relay::asked(&person)))
         });
         let chats: Vec<_> = chats.collect();
@@ -2236,9 +2255,9 @@ impl Host {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('#'))
         };
         if chats.iter().any(theirs) {
-            return None;
+            return Ok(None);
         }
-        chats.into_iter().max_by_key(|(_, person)| person.sent_at)
+        Ok(chats.into_iter().max_by_key(|(_, person)| person.sent_at))
     }
 
     /// The call to `number` that was put in the chat whose turn has the mailbox `token`, once that
@@ -4278,7 +4297,7 @@ impl Host {
         }
         self.on_conv(ck, |conv| conv.turn.trust = Some((bound, sender.effective)));
         // A message another of the agent's sessions left for this chat is the agent's own words.
-        if sender.friend_trust == Trust::Stranger && !job.is_handed() {
+        if sender.friend_trust == Trust::Stranger && !job.is_handed() && job.rings().is_none() {
             let replay = owed::is_owed_replay(&job.key);
             if replay {
                 // An older message it leaves owed has its own try to come.

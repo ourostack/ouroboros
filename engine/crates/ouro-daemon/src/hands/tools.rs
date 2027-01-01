@@ -1629,7 +1629,13 @@ impl DaemonTools {
         }
         let to = required_str(input, "to")?.trim();
         let to = (put.as_ref()).map_or(to, |(_, call)| call["to"].as_str().unwrap_or(to));
-        let purpose = input["purpose"].as_str().map(str::trim).unwrap_or("");
+        let purpose = match &put {
+            Some((_, call)) if ctx.trust < Trust::Family || filled("purpose").is_none() => {
+                call["purpose"].as_str().unwrap_or_default()
+            }
+            _ => filled("purpose").unwrap_or_default(),
+        };
+        let named = filled("for");
         // Who was called and why, for the turn that hears them ring back. A call put here keeps
         // what it was put here for, so that it is the same call however the turn words it.
         let call = (put.as_ref()).map_or_else(
@@ -1664,8 +1670,8 @@ impl DaemonTools {
             return Ok(handed_over(&sense, &chat, ALREADY_HANDED));
         }
         if let Some(host) = host.filter(|_| put.is_none())
-            && let Some((sense, asked)) = host.chat_of(to, &ctx.session_id)
             && !begun(&host).map_err(|e| e.to_string())?
+            && let Some((sense, asked)) = host.chat_of(to, named, &ctx.session_id)?
         {
             let why = match purpose {
                 "" => String::new(),
@@ -1675,7 +1681,7 @@ impl DaemonTools {
             let text = format!(
                 "It wants to ring the person here, at {}. Nobody was rung. This was so at {}.\n\
                  First words: {opening}{why}\n\nWhether they're rung is decided here: ring them with \
-                 `voice_call`, write to them instead, or leave it. If that session needs to know \
+                 `voice_call` in first words of your own, write to them instead, or leave it. If that session needs to know \
                  what came of it, tell it.",
                 to_dial(to),
                 ouro_arc::format_iso8601_utc(self.clock.now_ms()),
@@ -2625,8 +2631,9 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "properties": {
                         "to": {"type": "string", "description": "To call someone (with `opening`): the number, in E.164 form, for example `+15551234567`."},
+                        "for": {"type": "string", "description": "Who it's for, by name or friend id, when several people have the number."},
                         "opening": {"type": "string", "description": "Your first words, exactly as they'll hear them: who you are and what you'd like, in one or two short sentences. Whoever picks up hangs up on silence, so it's said for you, with no turn first."},
-                        "purpose": {"type": "string", "description": "Why you're calling: what to find out or settle, every fact they may ask for, and what may be agreed to without asking you. Your voice knows nothing else about it."},
+                        "purpose": {"type": "string", "description": "Why you're calling: what to find out or settle, every fact they may ask for, and what may be agreed to without asking you. Your voice knows nothing else about it. Below Family, a call put here keeps its own."},
                         "call_id": {"type": "string", "description": "Instead of `to`: the call to answer a question on, or to stay with."},
                         "answer": {"type": "string", "description": "With `call_id`: what you'd have the voice tell them, in a sentence. It answers the question it asked you. If it asked none, it still hears this at once and acts on it, for example `Wrong number: apologise and hang up`."}
                     }
