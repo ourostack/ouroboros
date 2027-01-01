@@ -923,6 +923,9 @@ pub struct PeerDoctorWake {
     pub host: String,
     pub agent: String,
     pub lines: Vec<PeerWarning>,
+    /// Areas that were red too and are left out, because the peer's daemon had just started.
+    #[serde(default)]
+    pub settling: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

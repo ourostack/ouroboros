@@ -3,13 +3,13 @@
 //! event line. One whose daemon still runs has only lost its link to this machine.
 
 use ouro_arc::{events_log_path, parse_iso8601_utc_ms};
-use ouro_core::ManualClock;
+use ouro_core::{Clock, ManualClock};
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
-    CHECK_EVERY, DARK_AFTER, Fault, OWNER_DECIDES, Peer, READ_EVERY, RESTART_TAKES, SAY_AGAIN,
-    Seen, check as check_with_tailscale, daemon_answers, dark_prompt, doctor_probed, doctor_said,
-    names_a_restart, names_an_upgrade, observe, peers, probe_card, recovery, report, spawn, told,
-    watch_own,
+    CHECK_EVERY, DARK_AFTER, DoctorRead, Fault, OWNER_DECIDES, Peer, READ_EVERY, RESTART_TAKES,
+    SAY_AGAIN, SETTLES, Seen, check as check_with_tailscale, daemon_answers, dark_prompt,
+    doctor_probed, doctor_said, names_a_restart, names_an_upgrade, observe, peers, probe_card,
+    recovery, report, spawn, told, watch_own,
 };
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -17,17 +17,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
-fn check(
+fn check<L: Into<DoctorRead>>(
     daemon: &Daemon,
     probe: &dyn Fn(&Peer) -> Result<Value, String>,
     runs: &dyn Fn(&str, &str) -> Option<bool>,
     commands: &dyn Fn(&str) -> Option<String>,
     kvm: &dyn Fn(&str) -> bool,
-    doctor: ouro_daemon::senses::peers::ReadDoctor<'_>,
+    doctor: &dyn Fn(&str, &str) -> Result<L, String>,
     fleet: &Path,
 ) -> std::io::Result<Vec<String>> {
     let local = || Err("local status unavailable in this test".into());
-    check_with_tailscale(daemon, probe, runs, commands, kvm, doctor, &local, fleet)
+    let doctor = |host: &str, agent: &str| doctor(host, agent).map(Into::into);
+    check_with_tailscale(daemon, probe, runs, commands, kvm, &doctor, &local, fleet)
 }
 
 fn synthetic_peers() -> Value {
@@ -50,7 +51,7 @@ fn local_check(
         &unasked,
         &idle,
         &no_kvm,
-        &no_doctor,
+        &|host, agent| no_doctor(host, agent).map(DoctorRead::from),
         local,
         no_fleet(),
     )
@@ -300,7 +301,7 @@ fn local_outage_does_not_consult_peer_ssh_or_hide_an_answering_sense() {
             &ssh,
             &idle,
             &no_kvm,
-            &no_doctor,
+            &|host, agent| no_doctor(host, agent).map(DoctorRead::from),
             &local,
             no_fleet(),
         )
@@ -710,7 +711,7 @@ fn an_announced_peer_failure_still_reports_back_after_a_local_outage_and_restart
                 &|_, _| runs,
                 &idle,
                 &no_kvm,
-                &no_doctor,
+                &|host, agent| no_doctor(host, agent).map(DoctorRead::from),
                 &|| Ok(json!({"BackendState":"Running"})),
                 no_fleet(),
             )
@@ -2185,6 +2186,280 @@ fn a_peers_red_doctor_line_wakes_the_agent_once_and_doctor_says_when_it_was_read
     assert_eq!(asked.borrow().len(), before);
     let got = report(&daemon, None, &probe, &no_kvm).unwrap();
     assert_eq!(got["peers"][0]["doctor_read_ago_ms"], 0);
+}
+
+/// One watched peer, looked at every minute. Its daemon last started at `started`, and its doctor
+/// answers `red`.
+struct Restarting {
+    dir: tempfile::TempDir,
+    clock: Arc<ManualClock>,
+    daemon: Daemon,
+    answers: Cell<bool>,
+    started: Cell<Option<u64>>,
+    red: RefCell<Vec<Value>>,
+    reads: Cell<u32>,
+}
+
+impl Restarting {
+    /// The peer has been up for a day with nothing red, and its doctor was just read.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let now = parse_iso8601_utc_ms("2026-12-31T13:00:00Z").unwrap();
+        let clock = Arc::new(ManualClock::new(now));
+        let daemon = a2a_daemon(dir.path(), json!([two_peers()["peers"][0]]));
+        let peer = Self {
+            dir,
+            daemon: daemon.with_clock(clock.clone()),
+            clock,
+            answers: Cell::new(true),
+            started: Cell::new(Some(now - 24 * 60 * 60_000)),
+            red: RefCell::new(vec![]),
+            reads: Cell::new(0),
+        };
+        peer.minutes(1);
+        assert_eq!(peer.reads.get(), 1);
+        peer
+    }
+
+    fn restarts(&self) {
+        self.started.set(Some(self.clock.now_ms()));
+    }
+
+    fn says(&self, red: &[Value]) {
+        *self.red.borrow_mut() = red.to_vec();
+    }
+
+    fn minutes(&self, n: u64) {
+        for _ in 0..n {
+            self.clock.advance(CHECK_EVERY.as_millis() as u64);
+            check_with_tailscale(
+                &self.daemon,
+                &|_| match self.answers.get() {
+                    true => Ok(json!({"name": "ouroboros",
+                        "metadata": {"ouro": {"machine": "the-peers-own"}}})),
+                    false => Err("no answer".into()),
+                },
+                &unasked,
+                &idle,
+                &no_kvm,
+                &|_, _| {
+                    self.reads.set(self.reads.get() + 1);
+                    Ok(DoctorRead {
+                        lines: self.red.borrow().clone(),
+                        up_ms: self.started.get().map(|at| self.clock.now_ms() - at),
+                    })
+                },
+                &|| Err("local status unavailable in this test".into()),
+                no_fleet(),
+            )
+            .unwrap();
+        }
+    }
+
+    /// Looks until the doctor has been read again.
+    fn next_read(&self) {
+        let before = self.reads.get();
+        while self.reads.get() == before {
+            self.minutes(1);
+        }
+    }
+
+    /// The red lines the agent was woken for, one text a turn.
+    fn told(&self) -> Vec<String> {
+        let mut tasks = recorded_notices(&self.daemon);
+        tasks.retain(|task| task.peer_warnings.is_some());
+        tasks.sort_by_key(|task| task.created_at_ms);
+        tasks.into_iter().map(|task| task.prompt).collect()
+    }
+}
+
+fn connecting() -> Value {
+    json!({"area": "teams", "ok": false, "says": "sense-teams isn't connected to the daemon",
+        "fix": "restart it", "actor": "agent-runnable", "settles": true})
+}
+
+fn refused() -> Value {
+    json!({"area": "lanes", "ok": false, "says": "the sign-in was refused",
+        "fix": "sign in again", "actor": "agent-runnable"})
+}
+
+#[test]
+fn a_line_that_clears_once_a_dark_peer_has_settled_starts_no_turn() {
+    let peer = Restarting::new();
+    peer.answers.set(false);
+    peer.minutes(4 * 60);
+    peer.answers.set(true);
+    peer.restarts();
+    peer.says(&[connecting()]);
+    peer.next_read();
+    peer.says(&[]);
+    peer.next_read();
+    assert_eq!(peer.told(), [""; 0]);
+}
+
+#[test]
+fn a_line_that_clears_once_a_restarted_peer_has_settled_starts_no_turn() {
+    let peer = Restarting::new();
+    peer.minutes(28);
+    peer.restarts();
+    peer.says(&[connecting()]);
+    peer.next_read();
+    peer.says(&[]);
+    peer.next_read();
+    peer.minutes(60);
+    assert_eq!(peer.told(), [""; 0]);
+}
+
+#[test]
+fn a_line_still_red_once_its_peer_has_settled_starts_a_turn_then() {
+    let peer = Restarting::new();
+    peer.minutes(28);
+    peer.restarts();
+    peer.says(&[connecting()]);
+    let settles = SETTLES.as_secs() / 60;
+    peer.minutes(settles - 1);
+    assert_eq!(peer.told(), [""; 0]);
+    peer.minutes(1);
+    let told = peer.told();
+    assert_eq!(told.len(), 1);
+    assert!(told[0].contains("- teams: sense-teams isn't connected"));
+    // As ever after that: once, and again only as a reminder.
+    peer.minutes(3 * 60);
+    assert_eq!(peer.told().len(), 1);
+}
+
+#[test]
+fn a_fault_that_no_start_explains_is_told_at_once_and_names_what_is_left_to_settle() {
+    let peer = Restarting::new();
+    peer.minutes(28);
+    peer.restarts();
+    peer.says(&[connecting(), refused()]);
+    peer.next_read();
+    let told = peer.told();
+    assert_eq!(told.len(), 1);
+    assert!(told[0].contains("- lanes: the sign-in was refused"));
+    assert!(!told[0].contains("- teams:"), "{}", told[0]);
+    assert!(
+        told[0].contains("aren't in this list: teams."),
+        "{}",
+        told[0]
+    );
+    peer.next_read();
+    let told = peer.told();
+    assert_eq!(told.len(), 2);
+    assert!(told[1].contains("- teams:") && !told[1].contains("- lanes:"));
+}
+
+/// Another person's message may be behind each of these, so none waits whatever its mark says.
+#[test]
+fn a_message_without_a_reply_is_never_left_to_settle() {
+    let peer = Restarting::new();
+    peer.minutes(28);
+    peer.restarts();
+    let mut unanswered = connecting();
+    unanswered["says"] = json!("latest message 12 min ago has no reply");
+    peer.says(&[unanswered]);
+    peer.next_read();
+    assert_eq!(peer.told().len(), 1);
+}
+
+#[test]
+fn a_peer_that_keeps_restarting_is_told_of_all_the_same() {
+    // Red at every read.
+    let peer = Restarting::new();
+    peer.says(&[connecting()]);
+    for told in [0, 0, 0, 0, 0, 0, 0, 1] {
+        peer.restarts();
+        peer.minutes(5);
+        assert_eq!(peer.told().len(), told);
+    }
+    // Red at every other one: the wait isn't given anew.
+    let peer = Restarting::new();
+    peer.minutes(28);
+    for (red, told) in [
+        (vec![connecting()], 0),
+        (vec![], 0),
+        (vec![connecting()], 1),
+    ] {
+        peer.says(&red);
+        let before = peer.reads.get();
+        while peer.reads.get() == before {
+            peer.restarts();
+            peer.minutes(1);
+        }
+        assert_eq!(peer.told().len(), told);
+    }
+}
+
+#[test]
+fn a_later_start_gets_its_own_time_to_settle() {
+    let peer = Restarting::new();
+    for outage in [false, true] {
+        peer.minutes(28);
+        peer.restarts();
+        peer.says(&[connecting()]);
+        peer.next_read();
+        if outage {
+            // It went dark before it was read again.
+            peer.answers.set(false);
+            peer.minutes(4 * 60);
+            peer.answers.set(true);
+            peer.restarts();
+            peer.next_read();
+        }
+        peer.says(&[]);
+        peer.next_read();
+        assert_eq!(peer.told(), [""; 0], "outage: {outage}");
+    }
+}
+
+#[test]
+fn a_peer_up_for_a_while_or_that_does_not_say_is_told_of_at_once() {
+    for (age, told) in [
+        (Some(SETTLES - CHECK_EVERY), 0),
+        (Some(SETTLES), 1),
+        (None, 1),
+    ] {
+        let peer = Restarting::new();
+        peer.says(&[connecting()]);
+        peer.minutes(29);
+        let now = peer.clock.now_ms() + CHECK_EVERY.as_millis() as u64;
+        peer.started
+            .set(age.map(|age| now - age.as_millis() as u64));
+        peer.minutes(1);
+        assert_eq!(peer.told().len(), told, "{age:?}");
+    }
+}
+
+#[test]
+fn a_restart_of_the_watching_daemon_keeps_the_wait() {
+    let mut peer = Restarting::new();
+    peer.minutes(28);
+    peer.restarts();
+    peer.says(&[connecting()]);
+    peer.minutes(4);
+    let root = peer.daemon.bundle().root().to_path_buf();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let old = std::mem::replace(&mut peer.daemon, a2a_daemon(elsewhere.path(), json!([])));
+    drop(old);
+    peer.daemon = Daemon::open(&root).unwrap().with_clock(peer.clock.clone());
+    peer.minutes(5);
+    assert_eq!(peer.told(), [""; 0], "{}", peer.dir.path().display());
+    peer.minutes(1);
+    assert_eq!(peer.told().len(), 1);
+}
+
+/// A restart doesn't make news of a line the agent was told of already.
+#[test]
+fn a_line_told_before_the_restart_is_not_told_again_after_it() {
+    let peer = Restarting::new();
+    peer.says(&[connecting()]);
+    peer.minutes(30);
+    assert_eq!(peer.told().len(), 1);
+    peer.minutes(28);
+    peer.restarts();
+    peer.minutes(60);
+    assert_eq!(peer.told().len(), 1);
 }
 
 /// The wake names the command; what it writes in this machine's fleet file stops the reminders.

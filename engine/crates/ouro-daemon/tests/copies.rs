@@ -880,6 +880,10 @@ fn check_peer_lines(copy: &Copy, lines: Vec<Value>, fleet: &Path) {
 }
 
 fn check_peer_read(copy: &Copy, read: Result<Vec<Value>, String>, fleet: &Path) {
+    check_peer_doctor(copy, read.map(Into::into), fleet);
+}
+
+fn check_peer_doctor(copy: &Copy, read: Result<peers::DoctorRead, String>, fleet: &Path) {
     let dir = copy.daemon.bundle().root().join("state/senses/a2a");
     std::fs::create_dir_all(&dir).unwrap();
     let peer = json!({"name":"A Friendly Alias", "did":"did:example:other", "url":"http://box"});
@@ -2027,13 +2031,37 @@ fn peer_warning_can_be_skipped_before_the_watch_finishes_reading_all_peers() {
         &|_, _| {
             Ok(vec![json!({
                 "area":"mail", "ok":false, "says":"down for 3 h", "problem":"offline"
-            })])
+            })]
+            .into())
         },
         &|| Err("local status unavailable in this test".into()),
         Path::new("no-fleet-here.json"),
     )
     .unwrap();
     assert_eq!(a.asked("mail: down for 3 h"), 0);
+}
+
+/// The other copy's turn about it ends while this one still leaves the line to settle.
+#[test]
+fn a_line_left_to_settle_that_another_copy_told_of_is_not_told_again() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let line = json!({"area": "mail", "ok": false, "says": "mail: down", "problem": "offline",
+        "settles": true});
+    let fleet = Path::new("no-fleet-here.json");
+    let read = |copy: &Copy, up_ms: Option<u64>| {
+        let lines = vec![line.clone()];
+        check_peer_doctor(copy, Ok(peers::DoctorRead { lines, up_ms }), fleet);
+    };
+    read(&b, Some(MINUTE));
+    // An older build on the other machine, say, doesn't leave it.
+    read(&a, None);
+    w.pass(9 * MINUTE, &[&a, &b]);
+    b.copies.beat();
+    read(&b, Some(10 * MINUTE));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!((a.asked("mail: down"), b.asked("mail: down")), (1, 0));
 }
 
 #[test]

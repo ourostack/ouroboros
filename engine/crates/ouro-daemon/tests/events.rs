@@ -1117,7 +1117,7 @@ fn a_missed_events_gap_is_told_once_across_a_day_and_the_next_gap_is_news() {
             "name": "watcher", "metadata": {"ouro": {"machine": "synthetic"}}
         }))
     };
-    let read = |_: &str, _: &str| Ok(answers.borrow().clone());
+    let read = |_: &str, _: &str| Ok(answers.borrow().clone().into());
     let look = |daemon: &Daemon| {
         let mut line = doctor(&w.daemon).unwrap();
         line["area"] = json!("events");
