@@ -1242,22 +1242,20 @@ impl Conv {
 
     fn snapshot(&self, now_ms: u64) -> ActiveTurn {
         let t = &self.turn;
+        let early = t.early.as_ref().filter(|early| early.asks);
+        let token = (t.mailbox.as_ref().map(|m| &m.token)).or(early.map(|early| &early.token));
+        let taken = now_ms.saturating_sub(t.started_ms);
         ActiveTurn {
             transport: t.transport.clone(),
             conversation_id: t.conversation_id.clone(),
             session_id: t.session_id.clone(),
             attempt: t.attempt,
             started_ms: t.started_ms,
-            still_ms: (t.mailbox.as_ref()).map_or(now_ms.saturating_sub(t.started_ms), |m| {
-                m.token.still().as_millis() as u64
-            }),
-            since_progress_ms: (t.mailbox.as_ref())
-                .map_or(now_ms.saturating_sub(t.started_ms), |m| {
-                    m.token.since_beat().as_millis() as u64
-                }),
-            waits: t.mailbox.as_ref().is_some_and(|m| m.token.waits()),
+            still_ms: token.map_or(taken, |token| token.still().as_millis() as u64),
+            since_progress_ms: token.map_or(taken, |token| token.since_beat().as_millis() as u64),
+            waits: token.is_some_and(CancelToken::waits),
             queued_count: self.queue.len(),
-            steerable: t.mailbox.as_ref().is_some_and(|m| !m.token.is_cancelled()),
+            steerable: token.is_some_and(|token| !token.is_cancelled()),
         }
     }
 }
