@@ -290,6 +290,17 @@ describe("ouro update", () => {
     await expect(runOuroCli(args, deps)).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining(`so ${effect}.\nTo install it`) })
   })
 
+  it("installs no second ouro-v2 beside the one an agent runs from, kept somewhere else", async () => {
+    v2Agent()
+    const state = path.join(home, "AgentBundles", "ada.ouro", "state")
+    fs.mkdirSync(state)
+    fs.writeFileSync(path.join(state, "daemon.json"), JSON.stringify({ pid: process.pid }))
+    const installOuroV2 = vi.fn()
+    const { deps } = machine({ runV2Command: async () => null, installOuroV2 })
+    await expect(runOuroCli(["update"], deps)).rejects.toMatchObject({ code: "v2-missing", message: expect.stringMatching(/#install-a-release\nIf it is installed somewhere else, add its folder to PATH instead\./) })
+    expect(installOuroV2).not.toHaveBeenCalled()
+  })
+
   it("installs ouro-v2 when an agent needs it, and only looks with --check", async () => {
     v2Agent()
     const installOuroV2 = vi.fn(async () => undefined)
