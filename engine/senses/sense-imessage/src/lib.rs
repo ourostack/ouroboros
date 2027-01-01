@@ -172,6 +172,7 @@ impl IMessageSense {
         handler.open_delivery_book();
         let mut client_config = ClientConfig::new(SENSE_ID, sense_token, capabilities());
         client_config.require_outbound_recovery = true;
+        client_config.chats_beside = true;
         let client = Arc::new(SenseClient::start(
             client_config,
             host,

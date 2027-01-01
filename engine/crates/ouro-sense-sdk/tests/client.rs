@@ -829,3 +829,199 @@ fn immediate_shutdown_racing_mock_host_handshake_completes_promptly() {
         stopper.join().unwrap();
     }
 }
+
+/// Holds typing, a pause and every send to the chat "held" until let go, and keeps the words of every send it began.
+struct HeldChat {
+    began: Mutex<Vec<String>>,
+    started: Mutex<Sender<()>>,
+    go: Mutex<Receiver<()>>,
+}
+
+impl HeldChat {
+    fn hold(&self) {
+        self.started.lock().unwrap().send(()).unwrap();
+        let _ = self.go.lock().unwrap().recv();
+    }
+}
+
+impl SenseHandler for HeldChat {
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.began.lock().unwrap().push(p.text.clone());
+        if p.conversation_id == "held" {
+            self.hold();
+        }
+        Ok(DeliveryReceipt {
+            external_message_id: p.text,
+            delivered_at: 1,
+            other_message_ids: vec![],
+        })
+    }
+
+    fn typing(&self, _: TypingParams) {
+        self.hold();
+    }
+
+    fn pause(&self, _: bool) {
+        self.hold();
+    }
+}
+
+struct Chats {
+    host: MockHost,
+    client: SenseClient,
+    handler: Arc<HeldChat>,
+    started: Receiver<()>,
+    go: Sender<()>,
+}
+
+impl Chats {
+    fn start() -> Self {
+        let (host, connector) = MockHost::new("secret", Limits::default(), true);
+        let (tell, started) = mpsc::channel();
+        let (go, wait_go) = mpsc::channel();
+        let handler = Arc::new(HeldChat {
+            began: Mutex::default(),
+            started: Mutex::new(tell),
+            go: Mutex::new(wait_go),
+        });
+        let mut cfg = ClientConfig::new("voice", "secret", caps());
+        cfg.reconnect.base = Duration::from_millis(10);
+        cfg.chats_beside = true;
+        let sink = Arc::new(MemorySink::default());
+        let client = SenseClient::start(cfg, Arc::new(connector), handler.clone(), sink);
+        assert!(client.wait_connected(T));
+        Self {
+            host,
+            client,
+            handler,
+            started,
+            go,
+        }
+    }
+
+    fn send(&self, id: u64, chat: &str, text: &str, start_within_ms: Option<u64>) {
+        let mut send = json!({
+            "idempotency_key": text, "transport": "voice", "conversation_id": chat,
+            "kind": "message", "text": text
+        });
+        if let Some(ms) = start_within_ms {
+            send[START_WITHIN] = json!(ms);
+        }
+        assert!(self.host.push(method::OUTBOUND, &send, Some(id)));
+    }
+
+    fn began(&self) -> Vec<String> {
+        self.handler.began.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn a_held_send_holds_up_its_own_chat_and_no_other() {
+    let c = Chats::start();
+    c.send(1, "held", "first", None);
+    c.started.recv_timeout(T).unwrap();
+    c.send(2, "held", "second", None);
+    c.send(3, "free", "other", None);
+    let other = c.host.recv_response(3, T);
+    let meanwhile = c.began();
+    c.go.send(()).unwrap();
+    c.go.send(()).unwrap();
+    assert!(matches!(other, Some(Ok(_))), "{other:?}");
+    assert_eq!(meanwhile, ["first", "other"]);
+    for id in [1, 2] {
+        assert!(matches!(c.host.recv_response(id, T), Some(Ok(_))));
+    }
+    assert_eq!(c.began(), ["first", "other", "second"]);
+}
+
+#[test]
+fn a_send_whose_turn_comes_too_late_is_refused_and_goes_once_when_asked_again() {
+    let c = Chats::start();
+    c.send(1, "held", "first", Some(60_000));
+    c.started.recv_timeout(T).unwrap();
+    c.send(2, "held", "late", Some(1));
+    // A send on another chat is answered only once the one before it has been read.
+    c.send(3, "free", "other", None);
+    let other = c.host.recv_response(3, T);
+    std::thread::sleep(Duration::from_millis(20));
+    c.go.send(()).unwrap();
+    assert!(matches!(other, Some(Ok(_))), "{other:?}");
+    let late = c.host.recv_response(2, T).unwrap().unwrap_err();
+    assert_eq!(late, RpcError::too_late());
+    assert_eq!(c.began(), ["first", "other"]);
+    // Asked again under the same key, it goes out, and only then.
+    c.send(4, "held", "late", None);
+    c.go.send(()).unwrap();
+    assert!(matches!(c.host.recv_response(4, T), Some(Ok(_))));
+    assert_eq!(c.began(), ["first", "other", "late"]);
+}
+
+#[test]
+fn the_time_a_send_waits_to_be_handed_over_counts() {
+    let c = Chats::start();
+    assert!(c.host.push(method::PAUSE, &json!({"paused": true}), None));
+    c.started.recv_timeout(T).unwrap();
+    c.send(1, "free", "late", Some(1));
+    // Its ack is read after the send.
+    let read = c.client.send_inbound(&inbound("m1"));
+    std::thread::sleep(Duration::from_millis(20));
+    c.go.send(()).unwrap();
+    read.unwrap();
+    let late = c.host.recv_response(1, T).unwrap().unwrap_err();
+    assert_eq!(late, RpcError::too_late());
+    assert!(c.began().is_empty());
+}
+
+#[test]
+fn a_slow_typing_call_holds_up_no_message_in_its_chat() {
+    let c = Chats::start();
+    let typing = json!({"transport": "voice", "conversation_id": "free", "state": "start"});
+    assert!(c.host.push(method::TYPING, &typing, None));
+    c.started.recv_timeout(T).unwrap();
+    c.send(1, "free", "words", None);
+    let sent = c.host.recv_response(1, T);
+    c.go.send(()).unwrap();
+    assert!(matches!(sent, Some(Ok(_))), "{sent:?}");
+}
+
+#[test]
+fn a_send_still_waiting_when_the_connection_ends_is_never_made() {
+    let c = Chats::start();
+    c.send(1, "held", "first", None);
+    c.started.recv_timeout(T).unwrap();
+    c.send(2, "held", "told it failed", None);
+    c.send(3, "free", "other", None);
+    let other = c.host.recv_response(3, T);
+    c.host.drop_connection();
+    let deadline = std::time::Instant::now() + T;
+    while !c.client.counters().contains_key("reconnects") && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let back = c.client.wait_connected(T);
+    // What is asked on the new connection waits for the send the old one began.
+    c.send(4, "held", "again", None);
+    c.go.send(()).unwrap();
+    c.go.send(()).unwrap();
+    assert!(back && matches!(other, Some(Ok(_))), "{other:?}");
+    assert!(matches!(c.host.recv_response(4, T), Some(Ok(_))));
+    assert_eq!(c.began(), ["first", "other", "again"]);
+}
+
+#[test]
+fn stopping_waits_for_a_send_that_has_begun() {
+    let c = Chats::start();
+    c.send(1, "held", "first", None);
+    c.started.recv_timeout(T).unwrap();
+    std::thread::scope(|s| {
+        let (tell, stopped) = mpsc::channel();
+        let client = &c.client;
+        s.spawn(move || {
+            client.shutdown();
+            let _ = tell.send(());
+        });
+        let early = stopped.recv_timeout(Duration::from_millis(200));
+        c.go.send(()).unwrap();
+        assert!(early.is_err(), "stopped in the middle of a send");
+        stopped.recv_timeout(T).unwrap();
+    });
+}

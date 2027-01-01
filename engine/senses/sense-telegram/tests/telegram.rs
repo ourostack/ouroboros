@@ -703,7 +703,8 @@ fn a_refused_poll_is_reported_and_clears_once_telegram_hands_over_messages() {
     assert_eq!(reaches(HealthStatus::Running).0, HealthStatus::Running);
 }
 
-/// Other people's messages, with files or without, don't wait for a file to go up.
+/// Other chats' messages, with files or without, don't wait for a file to go up. The same chat's
+/// do, so it reads in the order it was written.
 #[test]
 fn a_file_going_up_holds_up_no_other_message() {
     use std::io::{Read, Write};
@@ -779,12 +780,16 @@ fn a_file_going_up_holds_up_no_other_message() {
     send(903, "2", false);
     is_going.recv_timeout(Duration::from_secs(10)).unwrap();
     send(904, "2", true);
-    for id in [902, 903, 904] {
+    for id in [903, 904] {
         let answer = host.recv_response(id, Duration::from_secs(10));
         assert!(matches!(answer, Some(Ok(_))), "{id}: {answer:?}");
     }
+    let early = host.recv_response(902, Duration::from_millis(200));
+    assert!(early.is_none(), "{early:?}");
     release.send(()).unwrap();
-    let answer = host.recv_response(901, Duration::from_secs(10));
-    assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
+    for id in [901, 902] {
+        let answer = host.recv_response(id, Duration::from_secs(10));
+        assert!(matches!(answer, Some(Ok(_))), "{id}: {answer:?}");
+    }
     sense.stop();
 }

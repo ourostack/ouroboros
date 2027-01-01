@@ -6,13 +6,15 @@ use crate::protocol::{
     ActionAuthorize, ActionCancel, ActionRequest, ActionResult, BargeIn, Capabilities,
     DeliveryReceipt, Frame, HandshakeParams, HandshakeResult, HealthReport, HealthStatus, HostMeta,
     InboundAck, InboundParams, OutboundParams, PROTOCOL_VERSION, PauseParams, ReactionParams,
-    RpcError, TypingParams, code, method,
+    RpcError, START_WITHIN, TypingParams, code, method,
 };
 use crate::transport::{Connection, Connector, FrameReader, FrameWriter, ReadError, lock};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -60,9 +62,9 @@ pub struct ClientConfig {
     pub heartbeat_override: Option<Duration>,
     /// An older host can replay an in-flight send as an ordinary outbound request.
     pub require_outbound_recovery: bool,
-    /// A message with files is handled on a thread of its own, so its uploads hold up nothing
-    /// else. The handler must then keep two sends under one key apart itself.
-    pub files_beside: bool,
+    /// Each chat's messages are handled in order, beside other chats', so one chat's upload
+    /// holds up no other. The handler is then called for several chats at once.
+    pub chats_beside: bool,
 }
 
 impl ClientConfig {
@@ -76,7 +78,7 @@ impl ClientConfig {
             request_timeout: Duration::from_secs(30),
             heartbeat_override: None,
             require_outbound_recovery: false,
-            files_beside: false,
+            chats_beside: false,
         }
     }
 }
@@ -99,7 +101,9 @@ pub enum ClientError {
 
 /// The plugin's side of every host-to-plugin frame. Handlers run in order on one thread
 /// (outbound streaming edits must not reorder), so a slow one holds up those after it, and a
-/// reconnect; [`ClientConfig::files_beside`] takes messages with files out of that line. Reading goes on meanwhile, so answers and the connection's end still arrive.
+/// reconnect. With [`ClientConfig::chats_beside`] each chat has a line of its own instead, which
+/// outlives the connection, so a send asked about again waits for the first try to end. Reading
+/// goes on meanwhile, so answers and the connection's end still arrive.
 pub trait SenseHandler: Send + Sync + 'static {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError>;
 
@@ -199,6 +203,10 @@ impl Conn {
         lock(&self.pending).as_mut()?.remove(&id)
     }
 
+    fn ended(&self) -> bool {
+        lock(&self.pending).is_none()
+    }
+
     /// Fails every request still waiting, and any made from now on.
     fn end_pending(&self) {
         for (_, tx) in lock(&self.pending).take().into_iter().flatten() {
@@ -217,7 +225,65 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     counters: Mutex<BTreeMap<String, u64>>,
+    lines: Lines,
 }
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The jobs waiting in each chat that has one running. A chat's thread ends with its last job.
+#[derive(Default)]
+struct Lines {
+    waiting: Mutex<HashMap<String, VecDeque<Job>>>,
+    /// Told when a chat's last job has ended.
+    emptied: Condvar,
+}
+
+thread_local! {
+    static IN_A_LINE: Cell<bool> = const { Cell::new(false) };
+}
+
+impl Lines {
+    /// Runs `job` once every job already in `chat`'s line has ended.
+    fn join(shared: &Arc<Shared>, chat: &str, job: Job) {
+        let mut waiting = lock(&shared.lines.waiting);
+        if let Some(line) = waiting.get_mut(chat) {
+            line.push_back(job);
+            return;
+        }
+        waiting.insert(chat.into(), VecDeque::from([job]));
+        drop(waiting);
+        let (shared, chat) = (Arc::clone(shared), chat.to_string());
+        std::thread::spawn(move || {
+            IN_A_LINE.set(true);
+            loop {
+                let mut waiting = lock(&shared.lines.waiting);
+                let Some(job) = waiting.get_mut(&chat).and_then(VecDeque::pop_front) else {
+                    waiting.remove(&chat);
+                    shared.lines.emptied.notify_all();
+                    return;
+                };
+                drop(waiting);
+                job();
+            }
+        });
+    }
+
+    /// Waits for every line to end, for at most `limit`. Never waits for the line it is called from.
+    fn wait_until_empty(&self, limit: Duration) {
+        if IN_A_LINE.get() {
+            return;
+        }
+        let waiting = lock(&self.waiting);
+        drop(
+            self.emptied
+                .wait_timeout_while(waiting, limit, |w| !w.is_empty()),
+        );
+    }
+}
+
+/// How long stopping waits for sends still going. #5629, 2026-12-31: as long as the host waits
+/// for a message without files; a guess for longer uploads, which a restart then can't confirm.
+const STOP_WAITS: Duration = Duration::from_secs(15);
 
 struct State {
     conn: Option<Arc<Conn>>,
@@ -304,6 +370,7 @@ impl SenseClient {
             }),
             changed: Condvar::new(),
             counters: Mutex::new(BTreeMap::new()),
+            lines: Lines::default(),
             stop: AtomicBool::new(false),
             hurried: AtomicBool::new(false),
             config,
@@ -452,6 +519,7 @@ impl SenseClient {
         {
             let _ = w.join();
         }
+        self.shared.lines.wait_until_empty(STOP_WAITS);
     }
 }
 
@@ -760,7 +828,12 @@ fn parse<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
 
 /// Reads until the connection ends. Answers go straight to whoever waits for them; what the host
 /// asks or tells the sense goes to [`handle_loop`].
-fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: &Sender<Frame>) {
+fn read_loop(
+    shared: &Shared,
+    conn: &Conn,
+    frames: &mut FrameReader,
+    hand_over: &Sender<(Instant, Frame)>,
+) {
     while !shared.stop.load(Ordering::SeqCst) {
         let frame = match frames.next_frame() {
             Ok(Some(f)) => f,
@@ -794,7 +867,7 @@ fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: 
             // Hearing it was all it is for, and a busy handler would let them pile up.
             _ if beat => {}
             asked => {
-                if hand_over.send(asked).is_err() {
+                if hand_over.send((Instant::now(), asked)).is_err() {
                     return;
                 }
             }
@@ -803,11 +876,12 @@ fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: 
 }
 
 /// Tells the sense's handler of the pause or resume it starts with, if any, then runs it for each
-/// frame, in the order the host sent them.
+/// frame, in the order the host sent them. Each comes with when it was read, since what this loop is
+/// busy with counts towards how long a send waited.
 fn handle_loop(
     shared: &Arc<Shared>,
     conn: &Arc<Conn>,
-    to_handle: &Receiver<Frame>,
+    to_handle: &Receiver<(Instant, Frame)>,
     guard: &Mutex<ReplayGuard>,
     tell_pause: Option<bool>,
 ) {
@@ -824,7 +898,7 @@ fn handle_loop(
         shared.handler.pause(paused);
     }
     let gate = Mutex::new(ActionGate::default());
-    for frame in to_handle {
+    for (read_at, frame) in to_handle {
         if shared.stop.load(Ordering::SeqCst) {
             return;
         }
@@ -832,32 +906,26 @@ fn handle_loop(
             Frame::Response { .. } => {}
             Frame::Request { id, method, params } => {
                 let fresh = guarded(shared, guard, &params);
-                let has_files = || {
-                    params["attachments"]
-                        .as_array()
-                        .is_some_and(|a| !a.is_empty())
-                };
                 if fresh.is_ok()
-                    && shared.config.files_beside
-                    && method == method::OUTBOUND
-                    && has_files()
+                    && let Some(chat) = own_line(shared, &method, &params)
                 {
-                    let (shared, conn) = (Arc::clone(shared), Arc::clone(conn));
-                    std::thread::spawn(move || {
-                        let reply = match handle_request(&shared, &method, &params) {
-                            Ok(v) => Frame::Response { id, outcome: Ok(v) },
-                            Err(e) => Frame::err(id, e),
+                    let start_by = params[START_WITHIN]
+                        .as_u64()
+                        .map(|ms| read_at + Duration::from_millis(ms));
+                    let job = in_line(shared, conn, move |shared, conn| {
+                        let outcome = if start_by.is_some_and(|by| Instant::now() > by) {
+                            shared.bump("waited_too_long");
+                            Err(RpcError::too_late())
+                        } else {
+                            handle_request(shared, &method, &params)
                         };
-                        conn.send(&reply);
+                        answer(conn, id, outcome)
                     });
+                    Lines::join(shared, &chat, job);
                     continue;
                 }
                 let outcome = fresh.and_then(|()| handle_request(shared, &method, &params));
-                let reply = match outcome {
-                    Ok(v) => Frame::Response { id, outcome: Ok(v) },
-                    Err(e) => Frame::err(id, e),
-                };
-                if !conn.send(&reply) {
+                if !answer(conn, id, outcome) {
                     return;
                 }
             }
@@ -865,9 +933,77 @@ fn handle_loop(
                 if guarded(shared, guard, &params).is_err() {
                     continue;
                 }
+                if let Some(chat) = own_line(shared, &method, &params) {
+                    let job = in_line(shared, conn, move |shared, _| {
+                        type_in(shared, &params);
+                        true
+                    });
+                    Lines::join(shared, &chat, job);
+                    continue;
+                }
+                if method == method::SHUTDOWN {
+                    shared.lines.wait_until_empty(STOP_WAITS);
+                }
                 handle_notification(shared, conn, &gate, &method, &params);
             }
         }
+    }
+}
+
+/// The line `method` waits in, when chats have their own. Typing has one beside its chat's, so a
+/// slow typing call never makes a message miss its time.
+fn own_line(shared: &Shared, method: &str, params: &Value) -> Option<String> {
+    let of_a_chat = matches!(
+        method,
+        method::OUTBOUND
+            | method::RECOVER_OUTBOUND
+            | method::OUTBOUND_RECEIPT
+            | method::REACTION
+            | method::ANSWERED
+            | method::TYPING
+    );
+    if !shared.config.chats_beside || !of_a_chat {
+        return None;
+    }
+    let chat = params["conversation_id"].as_str()?;
+    let beside = if method == method::TYPING {
+        "typing:"
+    } else {
+        "chat:"
+    };
+    Some(format!("{beside}{chat}"))
+}
+
+/// `run` as a job that is dropped if `conn` ends before its turn, since the host was told by then
+/// that it failed. `run` says whether `conn` still takes answers.
+fn in_line(
+    shared: &Arc<Shared>,
+    conn: &Arc<Conn>,
+    run: impl FnOnce(&Arc<Shared>, &Conn) -> bool + Send + 'static,
+) -> Job {
+    let (shared, conn) = (Arc::clone(shared), Arc::clone(conn));
+    Box::new(move || {
+        if conn.ended() || shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        // A panic closes the connection, as it does outside a line, and frees the line.
+        let ran = catch_unwind(AssertUnwindSafe(|| run(&shared, &conn)));
+        if !ran.unwrap_or(false) {
+            (conn.closer)();
+        }
+    })
+}
+
+fn answer(conn: &Conn, id: u64, outcome: Result<Value, RpcError>) -> bool {
+    conn.send(&match outcome {
+        Ok(v) => Frame::Response { id, outcome: Ok(v) },
+        Err(e) => Frame::err(id, e),
+    })
+}
+
+fn type_in(shared: &Shared, params: &Value) {
+    if let Ok(p) = parse::<TypingParams>(params) {
+        shared.handler.typing(p);
     }
 }
 
@@ -941,11 +1077,7 @@ fn handle_notification(
     params: &Value,
 ) {
     match name {
-        method::TYPING => {
-            if let Ok(p) = parse::<TypingParams>(params) {
-                shared.handler.typing(p);
-            }
-        }
+        method::TYPING => type_in(shared, params),
         method::PAUSE => {
             if let Ok(p) = parse::<PauseParams>(params) {
                 lock(&shared.state).paused = p.paused;
