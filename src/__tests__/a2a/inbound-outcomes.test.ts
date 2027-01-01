@@ -358,6 +358,67 @@ describe("A2A inbound outcomes", () => {
     }
   })
 
+  it.each(["failed", "canceled"] as const)("does not keep a receipt pinned when a %s turn saved no matching message", async (outcome) => {
+    const tmp = bundle("a2a-unmatched-outcome")
+    const held = heldTurn()
+    let file = ""
+    let bytes = ""
+    const server = await start({
+      agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0,
+      turnRunner: async (input) => {
+        file = getSenseSessionPath(tmp.agentName, a2aPeerSessionId(input.peerAgentId), "a2a", input.sessionKey, tmp.agentRoot)
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        bytes = JSON.stringify(parseSessionEnvelope({ version: 2, projection: {}, events: [
+          { role: "user", content: "someone else is still waiting", provenance: { inbound: { messageId: "a2a:other" } } },
+        ] }))
+        fs.writeFileSync(file, bytes)
+        if (outcome === "failed") throw new Error("synthetic provider failed before saving the inbound")
+        return held.runner(input)
+      },
+    })
+    const task = taskOf(await postRpc(server, "SendMessage", { ...textMessage("no saved inbound"), configuration: { returnImmediately: true } }))
+    if (outcome === "canceled") {
+      await held.started
+      expect(taskOf(await postRpc(server, "CancelTask", { id: task.id, accessToken: tokenOf(task) })).status.state).toBe("TASK_STATE_CANCELED")
+    }
+    await vi.waitFor(() => expect(outcomes(tmp.agentRoot)[0]?.outcome).toBe(outcome))
+    if (outcome === "failed") {
+      expect(taskOf(await postRpc(server, "GetTask", { id: task.id, accessToken: tokenOf(task) })).status.state).toBe("TASK_STATE_FAILED")
+    }
+    await vi.waitFor(() => expect(outcomes(tmp.agentRoot)[0]).not.toHaveProperty("sessionPending"))
+    await server.close()
+    openInboundJournal(tmp.agentRoot, "a2a", { now: () => Date.now() + INBOUND_OUTCOME_RETENTION_MS + 1 })
+    expect(outcomes(tmp.agentRoot)).toHaveLength(0)
+    expect(fs.readFileSync(file, "utf8")).toBe(bytes)
+    expect(deriveSessionChronology(loadSessionEnvelopeFile(file)!.events).unansweredInboundCount).toBe(1)
+  })
+
+  it.each([
+    null, "not a receipt", [],
+    { id: 1 }, { sense: "telegram" }, { outcome: "canceled" },
+    { receivedAt: null }, { settledAt: null }, { attempts: "one" },
+  ])("does not recreate an expired outcome from malformed task metadata: %j", async (invalid) => {
+    const tmp = bundle("a2a-invalid-task-receipt")
+    const token = "synthetic-receipt-token"
+    const hash = createHash("sha256").update(token).digest("hex")
+    const receipt = {
+      id: "failed", sense: "a2a", outcome: "failed", receivedAt: new Date().toISOString(),
+      settledAt: new Date().toISOString(), attempts: 1,
+    }
+    const failureReceipt = invalid && typeof invalid === "object" && !Array.isArray(invalid) ? { ...receipt, ...invalid } : invalid
+    new FileA2ATaskStore(tmp.agentRoot).put({
+      id: "failed-task", contextId: "default", status: { state: "TASK_STATE_FAILED", timestamp: new Date().toISOString() },
+      history: [], metadata: { a2a: { accessTokenHash: hash, inboundId: "failed", peerAgentId: "peer", failureReceipt } },
+    }, `a2a-task-token:${hash}`)
+    const server = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: async () => { throw new Error("must not replay") } })
+    const fetched = taskOf(await postRpc(server, "GetTask", { id: "failed-task", accessToken: token }))
+    expect(fetched.status.state).toBe("TASK_STATE_FAILED")
+    expect(fetched.metadata?.a2a).not.toHaveProperty("failureReceipt")
+    await server.close()
+    expect(readInboundOutcome(tmp.agentRoot, "a2a", "failed")).toBeNull()
+    expect(pendingIds(tmp.agentRoot)).toEqual([])
+  })
+
   it("records a message before its turn runs and settles it as answered", async () => {
     const tmp = bundle("a2a-outcome-answered")
     let pendingDuringTurn: string[] = []

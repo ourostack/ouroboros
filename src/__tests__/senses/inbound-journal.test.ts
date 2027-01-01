@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as atomicFile from "../../heart/atomic-file"
-import { MAX_INBOUND_ATTEMPTS, openInboundJournal, readInboundOutcome } from "../../senses/inbound-journal"
+import { INBOUND_OUTCOME_RETENTION_MS, MAX_INBOUND_ATTEMPTS, openInboundJournal, readInboundOutcome, type InboundOutcomeRecord } from "../../senses/inbound-journal"
 import { turnSpoke } from "../../senses/turn-attempts"
 
 const roots: string[] = []
@@ -187,6 +187,63 @@ describe("the shared inbound journal", () => {
     journal.settle("lost", "failed", "disconnected")
     expect(() => journal.recordedInSession("lost")).toThrow("missing pending session receipt")
     expect(journal.outcome("lost")).toMatchObject({ outcome: "failed", detail: "disconnected" })
+  })
+
+  it.each(["markFailureNotified", "markWithdrawn", "markAnswerRetrieved"] as const)(
+    "does not invent an outcome from an absent or unrelated receipt: %s",
+    (mark) => {
+      const root = agentRoot()
+      const journal = openInboundJournal(root, "a2a")
+      const receipt: InboundOutcomeRecord = {
+        id: "other", sense: "a2a", outcome: "failed", attempts: 1,
+        receivedAt: "2027-01-01T00:00:00.000Z", settledAt: "2027-01-01T00:01:00.000Z",
+      }
+      expect(journal[mark]("lost")).toBe(false)
+      expect(journal[mark]("lost", true, receipt)).toBe(false)
+      expect(journal[mark]("lost", true, { ...receipt, id: "lost", sense: "telegram" })).toBe(false)
+      expect(openInboundJournal(root, "a2a").outcome("lost")).toBeNull()
+      expect(journal.pending()).toEqual([])
+    },
+  )
+
+  it.each(["markFailureNotified", "markWithdrawn", "markAnswerRetrieved"] as const)(
+    "persists an exact task receipt after expiry, until its chat records it: %s",
+    (mark) => {
+      const root = agentRoot()
+      let now = Date.parse("2027-01-01T00:00:00.000Z")
+      const journal = openInboundJournal(root, "a2a", { now: () => now })
+      journal.record("lost", {})
+      journal.settle("lost", "failed", "disconnected")
+      const receipt = journal.outcome("lost")!
+      now += INBOUND_OUTCOME_RETENTION_MS + 1
+      const reopened = openInboundJournal(root, "a2a", { now: () => now })
+      expect(reopened.outcome("lost")).toBeNull()
+      expect(reopened[mark]("lost", true, receipt)).toBe(true)
+      const field = mark === "markFailureNotified" ? "failureNotified" : mark === "markWithdrawn" ? "withdrawn" : "answerRetrieved"
+      const retained = openInboundJournal(root, "a2a", { now: () => now })
+      expect(retained.outcome("lost")).toMatchObject({ ...receipt, [field]: true, sessionPending: true })
+      retained.recordedInSession("lost")
+      expect(openInboundJournal(root, "a2a", { now: () => now }).outcome("lost")).toBeNull()
+    },
+  )
+
+  it("does not call a delivered answer a failure notice, and records confirmations without a chat", () => {
+    const root = agentRoot()
+    const journal = openInboundJournal(root, "a2a")
+    journal.record("answered", {})
+    journal.settle("answered", "answered")
+    expect(journal.markFailureNotified("answered")).toBe(false)
+    expect(journal.outcome("answered")).not.toHaveProperty("failureNotified")
+    expect(journal.markAnswerRetrieved("answered")).toBe(true)
+    expect(journal.markWithdrawn("answered")).toBe(true)
+    journal.record("failed", {})
+    journal.settle("failed", "failed")
+    expect(journal.markFailureNotified("failed")).toBe(true)
+    const reopened = openInboundJournal(root, "a2a")
+    expect(reopened.outcome("answered")).toMatchObject({ outcome: "answered", answerRetrieved: true, withdrawn: true })
+    expect(reopened.outcome("failed")).toMatchObject({ outcome: "failed", failureNotified: true })
+    expect(reopened.outcome("answered")).not.toHaveProperty("sessionPending")
+    expect(reopened.outcome("failed")).not.toHaveProperty("sessionPending")
   })
 
   it("serializes concurrent async spoke notes on the same inbound and ignores missing inbounds", async () => {

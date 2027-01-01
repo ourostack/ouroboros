@@ -366,6 +366,24 @@ describe("formatCommitments", () => {
     expect(result).toContain("(checked 0x, last never checked)")
   })
 
+  it("keeps a promised return's due date alongside a condition with no scheduled time", async () => {
+    const { formatAwaiting } = await import("../../heart/commitments")
+    const awaiting = [
+      { name: "build-result", condition: "tell them whether the build passed", wakeAt: "2027-01-02T09:00:00.000Z", checkedCount: 1, lastCheckedAt: new Date().toISOString(), lastObservation: null },
+      { name: "download", condition: "the download is ready", checkedCount: 0, lastCheckedAt: null, lastObservation: null },
+    ]
+    const result = formatCommitments({
+      committedTo: [],
+      completionCriteria: ["bring back the result"],
+      safeToIgnore: [],
+      awaiting,
+    })
+    expect(result).toContain("- build-result: tell them whether the build passed (due 2027-01-02T09:00:00.000Z)")
+    expect(result).toContain("- download: the download is ready\n")
+    expect(result.match(/\(due /g)).toHaveLength(1)
+    expect(formatAwaiting(awaiting)).toContain("(checked 1x, last <1m ago)")
+  })
+
   it("formats awaiting with invalid lastCheckedAt as never-checked", () => {
     const result = formatCommitments({
       committedTo: [],

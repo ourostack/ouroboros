@@ -322,6 +322,8 @@ describe("query_active_work tool", () => {
   })
 
   it.each([false, true])("lists a follow-up i promised, with when it is due, with product sections: %s", async (product) => {
+    const identity = await import("../../heart/identity")
+    vi.mocked(identity.getAgentName).mockReturnValue(product ? "caretaker" : "slugger")
     if (product) await loadSampleProduct()
     sessionFs.readdirSync.mockImplementation((dir: string) => String(dir).replaceAll("\\", "/").endsWith("/awaiting") ? ["check-back-1.md"] : [])
     sessionFs.readFileSync.mockImplementation((file: string) => {
@@ -333,7 +335,10 @@ describe("query_active_work tool", () => {
       const tool = baseToolDefinitions.find((entry) => entry.tool.function.name === "query_active_work")!
       const result = await tool.handler({}, { signin: async () => undefined })
       expect(result).toContain("## what i'm waiting on\n- check-back-1: the build finished (due 2026-03-22T09:00:00.000Z)")
+      if (product) expect(result).toContain("sample status all 0+10")
+      else expect(result).not.toContain("sample status")
     } finally {
+      vi.mocked(identity.getAgentName).mockReturnValue("slugger")
       sessionFs.readdirSync.mockReset()
       sessionFs.readFileSync.mockReset()
     }

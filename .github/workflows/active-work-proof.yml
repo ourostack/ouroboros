@@ -8,6 +8,11 @@ on:
       - .github/moments/active-work.cjs
       - .github/moments/active-work-engine.cjs
       - .github/workflows/active-work-proof.yml
+      - src/__tests__/a2a/inbound-outcomes.test.ts
+      - src/__tests__/heart/commitments.test.ts
+      - src/__tests__/heart/session-events.test.ts
+      - src/__tests__/senses/inbound-journal.test.ts
+      - src/__tests__/repertoire/tools-query-active-work.test.ts
       - src/heart/session-events.ts
       - src/senses/inbound-journal.ts
       - src/a2a/server.ts
@@ -32,7 +37,7 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run build && npm run release:preflight
-      - run: npx vitest run src/__tests__/a2a/inbound-outcomes.test.ts src/__tests__/heart/session-events.test.ts src/__tests__/heart/awaiting/await-loader.test.ts src/__tests__/repertoire/tools-query-active-work.test.ts
+      - run: npx vitest run src/__tests__/a2a/inbound-outcomes.test.ts src/__tests__/heart/session-events.test.ts src/__tests__/heart/commitments.test.ts src/__tests__/senses/inbound-journal.test.ts src/__tests__/heart/awaiting/await-loader.test.ts src/__tests__/repertoire/tools-query-active-work.test.ts
       - name: Walk the transport, saved state and real tool
         run: |
           mkdir -p "$RUNNER_TEMP/active-work-home"

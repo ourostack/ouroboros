@@ -3,6 +3,55 @@ import type OpenAI from "openai"
 import { a003Event, a003Marker, a003Pair, A003_AT } from "../fixtures/a003-session"
 import type { SessionEvent } from "../../heart/session-events"
 
+describe("A2A active-work receipts loaded from disk", () => {
+  it.each([
+    { name: "no receipt", receipt: null, waiting: 1 },
+    { name: "another message's receipt", receipt: { id: "other", sense: "a2a", outcome: "answered" }, waiting: 1 },
+    { name: "another sense's receipt", receipt: { id: "failed", sense: "telegram", outcome: "answered" }, waiting: 1 },
+    { name: "unreported failure", receipt: { id: "failed", sense: "a2a", outcome: "failed" }, waiting: 1 },
+    { name: "confirmed failure notice", receipt: { id: "failed", sense: "a2a", outcome: "failed", failureNotified: true }, waiting: 0 },
+    { name: "retrieved answer after a disconnect", receipt: { id: "failed", sense: "a2a", outcome: "failed", answerRetrieved: true }, waiting: 0 },
+    { name: "withdrawn failed request", receipt: { id: "failed", sense: "a2a", outcome: "failed", withdrawn: true }, waiting: 0 },
+  ])("keeps the right requests waiting after restart: $name", async ({ receipt, waiting }) => {
+    const fs = await import("node:fs")
+    const os = await import("node:os")
+    const path = await import("node:path")
+    const { inboundJournalDir, inboundRecordFileName } = await import("../../heart/session-path")
+    const { loadSessionEnvelopeFile, deriveSessionChronology, parseSessionEnvelope } = await import("../../heart/session-events")
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-active-receipt-"))
+    try {
+      const file = path.join(root, "state", "sessions", "peer", "a2a", "default.json")
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      const events = [
+        { role: "user", content: "an earlier terminal question", provenance: { inbound: { messageId: "cli:earlier" } } },
+        { role: "assistant", content: "its answer" },
+        { role: "user", content: "failed request", provenance: { inbound: { messageId: "a2a:failed" } } },
+        { role: "assistant", content: "prepared but not delivered" },
+        { role: "user", content: "already withdrawn", provenance: { inbound: { messageId: "a2a:withdrawn", withdrawn: true } } },
+        { role: "user", content: "unrelated request", provenance: { inbound: { messageId: "a2a:answered", answered: true } } },
+        { role: "assistant", content: "delivered answer" },
+      ]
+      const bytes = JSON.stringify(parseSessionEnvelope({ version: 2, projection: {}, events }))
+      fs.writeFileSync(file, bytes)
+      if (receipt) {
+        const dir = path.join(inboundJournalDir(root, "a2a"), "inbound-outcomes")
+        fs.mkdirSync(dir, { recursive: true })
+        fs.writeFileSync(path.join(dir, inboundRecordFileName("failed")), JSON.stringify(receipt))
+        for (const id of ["answered", "withdrawn"]) {
+          fs.writeFileSync(path.join(dir, inboundRecordFileName(id)), JSON.stringify({ id, sense: "a2a", outcome: "failed" }))
+        }
+      }
+      const loaded = loadSessionEnvelopeFile(file)!
+      expect(deriveSessionChronology(loaded.events).unansweredInboundCount).toBe(waiting)
+      expect(loaded.events.find((event) => event.provenance.inbound?.messageId === "a2a:answered")?.provenance.inbound?.answered).toBe(true)
+      expect(loaded.events.find((event) => event.provenance.inbound?.messageId === "a2a:withdrawn")?.provenance.inbound?.withdrawn).toBe(true)
+      expect(fs.readFileSync(file, "utf8")).toBe(bytes)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
 describe("D006 native source metadata", () => {
   it("keeps new untagged assistant text during normalization without serializing native origins", async () => {
     const { projectProviderMessages, sanitizeProviderMessages } = await import("../../heart/session-events")
