@@ -5,7 +5,7 @@
 
 use ouro_arc::{ArcStore, InboundEvent, ScheduledTask, TurnStatus};
 use ouro_core::exec::Alive;
-use ouro_core::policy::ApprovalStore;
+use ouro_core::policy::{ApprovalAnswer, ApprovalStore};
 use ouro_core::telemetry::MemorySink;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Effort, ManualClock, Message, ModelError, ModelEvent,
@@ -4271,13 +4271,15 @@ fn a_text_read_before_the_second_stall_is_not_read_again_after_the_wait() {
 }
 
 /// A provider that can't be reached until `up`, and rejects what says POISON, or everything while
-/// `broken`. It refuses what says TOUCHY. While `rambling` it never gets to the end of a reply. Keeps what each request it took ended with. A wake it
-/// answers waits for `go` when `held`.
+/// `broken`. It refuses what says TOUCHY. While `rambling` it never gets to the end of a reply, and
+/// while `signing` it asks for `sign`, which needs an approval. Keeps what each request it took ended
+/// with. A wake it answers waits for `go` when `held`, and so does a turn whose call was approved.
 #[derive(Default)]
 struct Outage {
     up: AtomicBool,
     broken: AtomicBool,
     rambling: AtomicBool,
+    signing: AtomicBool,
     held: AtomicBool,
     go: AtomicBool,
     answered: Mutex<Vec<String>>,
@@ -4294,14 +4296,30 @@ impl ModelExecutor for Outage {
         }
         let wake = asked.contains("These messages failed");
         let refuses = asked.contains("TOUCHY");
-        self.answered.lock().unwrap().push(asked);
+        let signed = asked.contains("noted by");
+        let count = {
+            let mut answered = self.answered.lock().unwrap();
+            answered.push(asked);
+            answered.len()
+        };
         let give_up = Instant::now() + PATIENCE;
-        while wake && self.held.load(Ordering::SeqCst) && !self.go.load(Ordering::SeqCst) {
+        while (wake || signed)
+            && self.held.load(Ordering::SeqCst)
+            && !self.go.load(Ordering::SeqCst)
+        {
             assert!(Instant::now() < give_up);
             std::thread::sleep(Duration::from_millis(5));
         }
         if refuses {
             return Err(ModelError::Refused("safety".into()));
+        }
+        if self.signing.load(Ordering::SeqCst) {
+            let sign = ContentBlock::tool_use(format!("call_{count}"), "sign", json!({"n": count}));
+            let events = [
+                ModelEvent::Block(sign),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ];
+            return Ok(Box::new(events.into_iter().map(Ok)));
         }
         let stop = match self.rambling.load(Ordering::SeqCst) {
             true => StopReason::MaxTokens,
@@ -4324,7 +4342,9 @@ struct OutageWorld {
 
 impl OutageWorld {
     fn on(root: &Path, clock: Arc<ManualClock>, model: Arc<Outage>) -> Self {
-        let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
+        let hands = NoteTool(root.join("notes.txt"), Arc::new(Stuck(None)));
+        let daemon = Daemon::open(root).unwrap().with_clock(clock.clone());
+        let daemon = Arc::new(daemon.with_extra_tools(Arc::new(hands)));
         let store = daemon.arc_store().unwrap();
         Self {
             clock,
@@ -4347,6 +4367,10 @@ impl OutageWorld {
     /// Lets the wake come due and runs it, unless the server's own scheduler got to it first.
     fn wait_and_tick(&self) {
         self.clock.advance(TRY_AGAIN_MS);
+        self.tick();
+    }
+
+    fn tick(&self) {
         let config = SchedulerConfig::default();
         BackgroundScheduler::new(self.daemon.clone(), self.model.clone(), config).tick();
         let give_up = Instant::now() + PATIENCE;
@@ -4363,6 +4387,21 @@ impl OutageWorld {
         let mut tasks = self.store.list_scheduled_tasks().unwrap();
         tasks.retain(|t| t.title == "Messages that failed");
         tasks
+    }
+
+    /// Approves the one call that waits for it. Says how the turn that asked ended then.
+    fn approve(&self) -> String {
+        let waiting = self.store.list_approvals(None).unwrap();
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        let yes = ApprovalAnswer {
+            checkpoint_id: waiting[0].id.clone(),
+            digest: waiting[0].digest.clone(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let lane = TurnRequest::new("cli", "").lane;
+        let ended = self.daemon.decide_approval(&yes, None, lane, &*self.model);
+        ended.map_or_else(|e| e.to_string(), |report| report.status)
     }
 
     fn answered(&self) -> Vec<String> {
@@ -4450,6 +4489,176 @@ fn a_turn_stopped_before_its_answer_leaves_the_failed_messages_it_was_shown_owed
     assert_eq!(lists.len(), 1, "{lists:?}");
     assert!(lists[0].contains("`permit`: "), "{lists:?}");
     assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+}
+
+/// A world in which `permit` failed in an outage, and the turn of its sender's next message, which
+/// showed it, waits for an approval.
+fn paused_after_permit(root: &Path) -> (OutageWorld, ControlServer) {
+    let world = OutageWorld::new(root);
+    let server = world.server();
+    assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.model.signing.store(true, Ordering::SeqCst);
+    let paused = post(&server, "desk", "lunch", "What is for lunch?").unwrap();
+    assert_eq!(paused["status"], "awaiting_approval", "{paused}");
+    assert!(world.answered()[0].contains("renew the permit"));
+    assert_eq!(world.status("permit"), TurnStatus::Pending);
+    (world, server)
+}
+
+#[test]
+fn a_turn_that_waits_for_an_approval_settles_the_failed_messages_it_was_shown_once_it_answers() {
+    for restarts in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let (mut world, server) = paused_after_permit(&root);
+        drop(server);
+        if restarts {
+            world = OutageWorld::on(&root, world.clock, world.model);
+            assert!(world.daemon.interrupted_turns().unwrap().is_empty());
+        }
+        world.wait_and_tick();
+        assert!(world.lists().is_empty(), "{:?}", world.lists());
+        // It asks for one more.
+        assert_eq!(world.approve(), "awaiting_approval");
+        world.wait_and_tick();
+        assert!(world.lists().is_empty(), "{:?}", world.lists());
+        assert_eq!(world.status("permit"), TurnStatus::Pending);
+
+        world.model.signing.store(false, Ordering::SeqCst);
+        assert_eq!(world.approve(), "completed");
+        assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+        world.wait_and_tick();
+        assert!(world.lists().is_empty(), "{:?}", world.lists());
+        assert_eq!(world.wakes()[0].status, "completed");
+    }
+}
+
+#[test]
+fn failed_messages_are_owed_again_when_the_turn_they_were_shown_to_never_answers() {
+    for end in ["expired", "stopped", "failed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (world, server) = paused_after_permit(&bundle(dir.path()));
+        world.model.signing.store(false, Ordering::SeqCst);
+        match end {
+            "expired" => world.clock.advance(15 * 60_000),
+            "stopped" => {
+                world.model.rambling.store(true, Ordering::SeqCst);
+                assert_eq!(world.approve(), "loop_broken");
+                world.model.rambling.store(false, Ordering::SeqCst);
+            }
+            _ => {
+                world.model.broken.store(true, Ordering::SeqCst);
+                let failed = world.approve();
+                assert!(failed.contains("unreadable"), "{failed}");
+                world.model.broken.store(false, Ordering::SeqCst);
+            }
+        }
+        assert_eq!(world.status("permit"), TurnStatus::Pending, "{end}");
+        world.wait_and_tick();
+        let lists = world.lists();
+        assert_eq!(lists.len(), 1, "{end}: {lists:?}");
+        assert!(lists[0].contains("`permit`: "), "{end}: {lists:?}");
+        assert_eq!(world.status("permit"), TurnStatus::Abandoned, "{end}");
+        drop(server);
+    }
+}
+
+#[test]
+fn failed_messages_are_not_told_again_while_the_turn_they_were_shown_to_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (world, _server) = paused_after_permit(&bundle(dir.path()));
+    world.model.signing.store(false, Ordering::SeqCst);
+    world.model.held.store(true, Ordering::SeqCst);
+    // The clock can't go further than this while the turn runs: its hold on the approval would end.
+    world.clock.advance(TRY_AGAIN_MS - 60_000);
+    std::thread::scope(|s| {
+        let approved = s.spawn(|| world.approve());
+        let give_up = Instant::now() + PATIENCE;
+        while !world.answered().iter().any(|a| a.contains("noted by")) {
+            assert!(Instant::now() < give_up);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Its approval is used up by now.
+        world.clock.advance(60_000);
+        s.spawn(|| world.tick()).join().unwrap();
+        let lists = world.lists();
+        world.model.go.store(true, Ordering::SeqCst);
+        assert!(lists.is_empty(), "{lists:?}");
+        assert_eq!(approved.join().unwrap(), "completed");
+    });
+    assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+}
+
+#[test]
+fn a_wake_that_waits_for_an_approval_has_told_the_agent_only_once_it_answers() {
+    for approved in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = OutageWorld::new(&bundle(dir.path()));
+        let server = world.server();
+        assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+        drop(server);
+        world.model.up.store(true, Ordering::SeqCst);
+        world.model.signing.store(true, Ordering::SeqCst);
+        world.wait_and_tick();
+        assert_eq!(world.lists().len(), 1);
+        assert_eq!(world.status("permit"), TurnStatus::Pending);
+        world.model.signing.store(false, Ordering::SeqCst);
+        world.wait_and_tick();
+        assert_eq!(world.lists().len(), 1, "{:?}", world.lists());
+        if approved {
+            assert_eq!(world.approve(), "completed");
+            assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+        } else {
+            world.clock.advance(15 * 60_000);
+        }
+        world.wait_and_tick();
+        let told = if approved { 1 } else { 2 };
+        assert_eq!(world.lists().len(), told, "{:?}", world.lists());
+        assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+        assert_eq!(world.wakes()[0].status, "completed");
+    }
+}
+
+#[test]
+fn a_wake_that_a_restart_cut_off_settles_only_the_messages_it_started_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let world = OutageWorld::new(&root);
+    let server = world.server();
+    assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+    let wake = &world.wakes()[0];
+    let session = format!("scheduled:{}", wake.id);
+    let run = format!("{session}:{}", wake.next_run_ms.unwrap());
+    let mut started = TurnRequest::new(&session, "These messages failed:\n- `permit`: no route");
+    started.inbound_key = Some(run.clone());
+    let event = InboundEvent {
+        transport: "scheduler",
+        idempotency_key: &run,
+        payload: &serde_json::to_value(&started).unwrap(),
+    };
+    let now = world.clock.now_ms();
+    world.store.record_inbound(&event, now).unwrap();
+    world.store.begin_turn(&run, 9, now).unwrap();
+    save(
+        &world.store,
+        &session,
+        &[asked(&run), call("note", json!({}))],
+    );
+    assert!(post(&server, "desk", "later", "Please water the plants.").is_err());
+    drop(server);
+
+    let world = OutageWorld::on(&root, world.clock, world.model);
+    world.store.recover_incomplete(9).unwrap();
+    world.model.up.store(true, Ordering::SeqCst);
+    world.wait_and_tick();
+    assert_eq!(world.status(&run), TurnStatus::Completed, "it went on");
+    assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+    assert_eq!(world.status("later"), TurnStatus::Pending);
+    world.wait_and_tick();
+    let lists = world.lists();
+    assert!(lists.last().unwrap().contains("`later`: "), "{lists:?}");
+    assert_eq!(world.status("later"), TurnStatus::Abandoned);
 }
 
 #[test]

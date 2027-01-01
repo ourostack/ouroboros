@@ -1175,7 +1175,7 @@ impl ArcStore {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
                      '$.stepped', '$.stalls', '$.spared', '$.unstepped', '$.alive_ms', \
-                     '$.read_failed')"
+                     '$.read_failed', '$.shown_to')"
                 )
             };
             let sql = format!(
@@ -1240,6 +1240,29 @@ impl ArcStore {
                 "UPDATE inbound_journal SET payload = json_set(payload, '$.read_failed', json(?2))
                  WHERE idempotency_key = ?1",
                 params![reader, serde_json::to_string(keys)?],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Ties the failed messages shown to `reader` to `approval`, which it now waits for, so that
+    /// its end doesn't settle them: those of its list, and those tied to an earlier approval.
+    pub fn hold_failed_turns(&self, reader: &str, approval: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.shown_to', \
+                 json_object('turn', ?1, 'approval', ?2)) \
+                 WHERE idempotency_key IN (SELECT t.inbound_key FROM turn_attempts t \
+                 WHERE t.status = 'pending' AND t.last_error IS NOT NULL) \
+                 AND (json_extract(payload, '$.shown_to.turn') = ?1 OR idempotency_key IN \
+                 (SELECT f.value FROM inbound_journal r, json_each(r.payload, '$.read_failed') f \
+                 WHERE r.idempotency_key = ?1))",
+                [reader, approval],
+            )?;
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_remove(payload, '$.read_failed') \
+                 WHERE idempotency_key = ?1",
+                [reader],
             )?;
             Ok(())
         })
