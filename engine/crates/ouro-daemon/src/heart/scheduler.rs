@@ -1490,13 +1490,7 @@ impl BackgroundScheduler {
         }
 
         // A copied database also has what another machine's handed-off jobs go on by.
-        let elsewhere = arc.elsewhere();
-        let other_tasks: Vec<_> = tasks
-            .iter()
-            .filter(|t| elsewhere(t.machine_id.as_deref()))
-            .cloned()
-            .collect();
-        let kept_elsewhere = match hand_off::owned(arc, &other_tasks) {
+        let kept_elsewhere = match hand_off::kept_elsewhere(arc, &tasks) {
             Ok(ids) => ids,
             Err(e) => {
                 report.errors.push(e.to_string());
@@ -1933,11 +1927,7 @@ impl BackgroundScheduler {
             &monitor,
         );
         let mut req = TurnRequest::new(&run_session, &prompt);
-        req.scheduled_steps = Some(
-            crate::heart::monitors::assigned_steps(&claimed.task)
-                .map(str::to_owned)
-                .collect(),
-        );
+        req.scheduled_steps = Some(crate::heart::monitors::assigned_steps(arc, &claimed.task));
         req.lane = scheduler_lane(&self.daemon);
         req.trust = resolve_task_trust(&claimed.task);
         req.transport = Some("scheduler".into());

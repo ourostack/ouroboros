@@ -1322,20 +1322,28 @@ pub(crate) fn resolving(task: &ScheduledTask, monitor: &JobMonitor) -> bool {
         })
 }
 
-/// Only the prompt of a task that can still do the work can speak for a step.
-pub(crate) fn assigned_steps(task: &ScheduledTask) -> impl Iterator<Item = &str> {
-    let live = !crate::heart::scheduler::will_run_as_guest(task)
-        && !super::hand_off::is_news_of_one(&task.id)
-        && (task.status != "active" || task.next_run_ms.is_some());
-    let brief = if super::hand_off::is_job(&task.id) {
-        task.prompt
+/// Only the work brief, not quoted news or a person's words, can assign a step.
+pub(crate) fn assigned_steps(arc: &ArcStore, task: &ScheduledTask) -> Vec<String> {
+    if crate::heart::scheduler::will_run_as_guest(task)
+        || super::hand_off::is_news_of_one(&task.id)
+        || (task.status == "active" && task.next_run_ms.is_none())
+    {
+        return Vec::new();
+    }
+    // A heading can occur in the job itself or in the person's quoted words.
+    let job = super::hand_off::is_job(&task.id)
+        .then(|| super::hand_off::of(arc, &task.id))
+        .flatten();
+    let brief: &str = match job.as_ref() {
+        Some(job) if !job.job.is_empty() => &job.job,
+        _ if super::hand_off::is_job(&task.id) => task
+            .prompt
             .split_once("\n\nThe job:")
             .and_then(|(_, job)| job.split_once("\nDone means: "))
-            .map_or(task.prompt.as_str(), |(job, _)| job)
-    } else {
-        &task.prompt
+            .map_or(task.prompt.as_str(), |(job, _)| job),
+        _ => &task.prompt,
     };
-    obligations::step_refs(brief).filter(move |_| live)
+    obligations::step_refs(brief).map(str::to_owned).collect()
 }
 
 /// What a watch is for, as its machine tells the agent's other copies.
@@ -1453,19 +1461,20 @@ pub(crate) fn watched(
                 .named(&words(t, Some(&monitor)), [])
                 .into_iter()
                 .collect(),
-            steps: assigned_steps(t)
-                .filter(|_| live)
-                .map(str::to_owned)
-                .collect(),
-            resolving_steps: assigned_steps(t)
-                .filter(|_| {
-                    paused
-                        || t.status == TASK_PAUSED
-                        || t.status == "running"
-                        || resolving(t, &monitor)
-                })
-                .map(str::to_owned)
-                .collect(),
+            steps: if live {
+                assigned_steps(arc, t)
+            } else {
+                Vec::new()
+            },
+            resolving_steps: if paused
+                || t.status == TASK_PAUSED
+                || t.status == "running"
+                || resolving(t, &monitor)
+            {
+                assigned_steps(arc, t)
+            } else {
+                Vec::new()
+            },
             held: !live,
             standing: monitor.max_wakes > 1,
             paused: t.status == TASK_PAUSED,

@@ -483,10 +483,9 @@ impl View<'_> {
             }
             *on
         };
+        let kept_elsewhere = crate::heart::hand_off::kept_elsewhere(self.arc, &tasks)?;
         tasks.retain(|t| {
-            if crate::heart::hand_off::is_job(&t.id)
-                && self.arc.elsewhere()(t.machine_id.as_deref())
-            {
+            if kept_elsewhere.contains(&t.id) {
                 return false;
             }
             let ours = |m: &JobMonitor| !m.done && monitors::kept_by(self.arc, t, m).is_none();
@@ -557,8 +556,8 @@ impl View<'_> {
                 (None, _) => "task",
             };
             let mut named_card = false;
-            for key in monitors::assigned_steps(task) {
-                if let Some(id) = mark(key, format!("{who} {}", task.id)) {
+            for key in monitors::assigned_steps(self.arc, task) {
+                if let Some(id) = mark(&key, format!("{who} {}", task.id)) {
                     assigned.insert((&task.id, id));
                     named_card |= id.contains('/');
                 }

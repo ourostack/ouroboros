@@ -1193,14 +1193,21 @@ impl Copies {
             &tasks,
             store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
         );
+        // The job's own timers stay here, but live assignments must reach the other copies.
+        let owned = crate::heart::hand_off::owned(store, &tasks).map_err(err)?;
+        let elsewhere = store.elsewhere();
         let handoff_steps = tasks
             .iter()
-            .filter(|task| super::hand_off::is_untold(store, task) && task.status != "cancelled")
-            .flat_map(monitors::assigned_steps)
-            .map(str::to_owned)
+            .filter(|task| {
+                (super::hand_off::is_untold(store, task) && task.status != "cancelled")
+                    || (owned.contains(&task.id)
+                        && !elsewhere(task.machine_id.as_deref())
+                        && !watches.contains(&task.id)
+                        && monitors::live_on_board(task, None, false))
+            })
+            .flat_map(|task| monitors::assigned_steps(store, task))
             .collect();
         // A watch or a handed-off job is told of only by its own machine.
-        let owned = crate::heart::hand_off::owned(store, &tasks).map_err(err)?;
         tasks.retain(|t| {
             !paused_here(t)
                 && !owned.contains(&t.id)

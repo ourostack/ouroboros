@@ -65,6 +65,8 @@ struct Carry {
 struct Begun {
     trust: Option<Trust>,
     sessions: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    refused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +123,7 @@ impl Carry {
         self.proof
             .sessions
             .extend(other.proof.sessions.iter().cloned());
+        self.proof.refused |= other.proof.refused;
         if let Some(report) = &other.report
             && self.report.as_ref().is_none_or(|known| {
                 let incoming = report.to_string();
@@ -444,9 +447,10 @@ pub(crate) fn learn(arc: &ArcStore, shared: &Shared) -> ouro_arc::Result<bool> {
 }
 
 impl Begun {
-    fn add(&mut self, trust: Trust, session: String) {
+    fn add(&mut self, trust: Trust, session: String, refused: bool) {
         self.trust = Some(self.trust.map_or(trust, |old| old.min(trust)));
         self.sessions.insert(session);
+        self.refused |= refused;
     }
 }
 
@@ -656,6 +660,7 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
     // The executed request, not today's editable task prompt, proves what the helper took on.
     let past = arc.find_payload(
         "SELECT json_group_array(json_object(
+            'key', t.inbound_key,
             'session', json_extract(i.payload, '$.session'),
             'trust', json_extract(i.payload, '$.trust'),
             'message', json_extract(i.payload, '$.message'),
@@ -671,12 +676,13 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
            AND json_extract(i.payload, '$.trust') IN ('own', 'family')",
         &[],
     )?;
-    for turn in past
+    let turns = past
         .as_ref()
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+        .map_or(&[][..], Vec::as_slice);
+    let keys: Vec<_> = turns.iter().filter_map(|t| t["key"].as_str()).collect();
+    let refused = arc.refused_keys(&keys)?;
+    for turn in turns {
         let (Some(session), Some(brief), Some(trust)) = (
             turn["session"].as_str(),
             turn["message"].as_str(),
@@ -684,6 +690,7 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
         ) else {
             continue;
         };
+        let stopped = turn["key"].as_str().is_some_and(|k| refused.contains(k));
         let assignments = if let Some(assigned) = turn["assigned"].as_array() {
             assigned
                 .iter()
@@ -701,11 +708,11 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
                 .strip_suffix(task.body.prompt.trim())
                 .is_some_and(|prefix| prefix.ends_with("\n\n"))
             {
-                for key in monitors::assigned_steps(&task.body) {
+                for key in monitors::assigned_steps(arc, &task.body) {
                     begun
-                        .entry(key.into())
+                        .entry(key)
                         .or_default()
-                        .add(trust, session.into());
+                        .add(trust, session.into(), stopped);
                 }
             }
             continue;
@@ -716,7 +723,7 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
             begun
                 .entry(key.into())
                 .or_default()
-                .add(trust, session.into());
+                .add(trust, session.into(), stopped);
         }
     }
     Ok(begun)
@@ -763,7 +770,7 @@ fn remember(
         let before = state.proof.clone();
         if let Some(trust) = proof.trust {
             for session in &proof.sessions {
-                state.proof.add(trust, session.clone());
+                state.proof.add(trust, session.clone(), proof.refused);
             }
         }
         if state.proof == before {
@@ -971,7 +978,7 @@ fn covered(
         .map(|record| serde_json::from_value::<Carry>(record.body))
         .transpose()?
         .unwrap_or_default();
-    if state.uncertain {
+    if state.uncertain || state.proof.refused {
         return Ok(true);
     }
     let mut sessions = state.proof.sessions;
@@ -1009,10 +1016,14 @@ fn covered(
     }) {
         return Ok(true);
     }
+    let kept_elsewhere = hand_off::kept_elsewhere(arc, tasks)?;
     for task in tasks {
         if task.id.starts_with(PREFIX)
+            || kept_elsewhere.contains(&task.id)
             || (!state.reminders.contains(&task.id)
-                && !monitors::assigned_steps(task).any(|key| keys.contains(key)))
+                && !monitors::assigned_steps(arc, task)
+                    .iter()
+                    .any(|key| keys.contains(key)))
         {
             continue;
         }
@@ -1032,9 +1043,6 @@ fn task_live(
     keep_remote: bool,
     wait_over: bool,
 ) -> ouro_arc::Result<bool> {
-    if hand_off::is_job(&task.id) && arc.elsewhere()(task.machine_id.as_deref()) {
-        return Ok(false);
-    }
     // A deliberate pause is not permission to start a replacement.
     if task.status == ouro_arc::TASK_PAUSED {
         return Ok(true);
@@ -1197,6 +1205,27 @@ pub(crate) fn bind_reminder(
         }
     }
     Ok(())
+}
+
+/// A receipt on another copy can precede the local promise update.
+pub(crate) fn reported(arc: &ArcStore, reports: &BTreeMap<String, u64>) -> ouro_arc::Result<bool> {
+    for (id, version) in reports {
+        if let Some(ask) = arc.get_record(KIND_OBLIGATIONS, id)?
+            && report_version(&ask) == *version
+            && ask.body["status"] == "kept"
+            && ask.body["told"].is_string()
+        {
+            continue;
+        }
+        let Some(record) = arc.get_record(KIND, &stem(id, 0))? else {
+            return Ok(false);
+        };
+        let state: Carry = serde_json::from_value(record.body)?;
+        if !state.closed || state.report_version != *version {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn reminder_told(
@@ -1852,7 +1881,7 @@ fn tidy(
         if hand_off::is_of_one(&task.id) {
             continue;
         }
-        let keys: Vec<_> = monitors::assigned_steps(task).collect();
+        let keys = monitors::assigned_steps(arc, task);
         let ended_carry = is_carry(&task.id)
             && task.id.rsplit_once('-').is_some_and(|(id, _)| {
                 retired.contains(id)
@@ -3172,6 +3201,162 @@ mod tests {
     }
 
     #[test]
+    fn handoff_brief_headings_do_not_hide_assignments_or_include_quoted_steps() {
+        for separator in [" ", "\n"] {
+            let w = World::new();
+            let brief = "Compare.\nDone means: compare fares\nPromise-Step: proof#1";
+            let prompt = format!(
+                "Work.\n\nThe job:{separator}{brief}\nDone means: ready.\nWhat they asked, in their words:\nPromise-Step: proof#2\nDone means: book."
+            );
+            let mut job = w.arc.wake_task(
+                "handoff-print".into(),
+                "Compare".into(),
+                prompt.clone(),
+                "family",
+                NOW,
+            );
+            job.status = "completed".into();
+            w.arc.create_scheduled_task(&job).unwrap();
+            w.arc
+                .put_record(
+                    ouro_arc::KIND_HAND_OFFS,
+                    &job.id,
+                    &json!({"job": brief, "done": true}),
+                )
+                .unwrap();
+            w.began_with(
+                "scheduled:handoff-print",
+                Trust::Family,
+                &format!("[Scheduled Task: Compare]\n\n{prompt}"),
+            );
+            let parts = begun(&w.arc).unwrap();
+            assert_eq!(parts.keys().collect::<Vec<_>>(), ["proof#1"]);
+            assert_eq!(scan(&w.daemon).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn a_refusal_reaches_a_copy_that_already_knows_the_helper_began() {
+        let w = World::new();
+        let peer = World::new();
+        let session = "scheduled:handoff-print";
+        w.task("handoff-print", "running", Some(NOW));
+        w.began(session, Trust::Family);
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        peer.take_from(&w);
+        w.arc
+            .refuse_turn(session, "safety", None, &[], &Default::default(), NOW)
+            .unwrap();
+        scan(&w.daemon).unwrap();
+        peer.take_from(&w);
+        assert_eq!(scan(&peer.daemon).unwrap(), 0);
+        assert!(peer.wakes().is_empty());
+    }
+
+    #[test]
+    fn handoff_timer_in_a_copied_database_cannot_keep_the_step_alive() {
+        let w = World::new();
+        let home = w.daemon.arc_store().unwrap();
+        home.set_machine("home").unwrap();
+        w.began("helper", Trust::Family);
+        let timer = w.task("fare-check", "active", Some(NOW + 1_000));
+        w.arc
+            .put_record(
+                ouro_arc::KIND_HAND_OFFS,
+                "handoff-compare",
+                &json!({"own":[timer.id]}),
+            )
+            .unwrap();
+        let mut req = crate::TurnRequest::new("cli:reader", "What is left?");
+        req.trust = Trust::Family;
+        let view = w.daemon.view(&req, &w.arc, &req.session);
+        let covered = || {
+            view.board(NOW, None).asked[0].left[0]
+                .by
+                .iter()
+                .any(|by| by.contains(&timer.id))
+        };
+        assert!(covered());
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        home.set_machine("survivor").unwrap();
+        assert_eq!(scan(&w.daemon).unwrap(), 1);
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        assert_eq!(w.wakes().len(), 1);
+        assert!(!covered());
+    }
+
+    #[test]
+    fn handoff_lost_news_stops_when_the_same_result_is_reported() {
+        let w = World::new();
+        let mut job = w.arc.wake_task(
+            "handoff-print".into(),
+            "Compare".into(),
+            "Promise-Step: proof#1".into(),
+            "family",
+            NOW,
+        );
+        job.status = "completed".into();
+        job.next_run_ms = None;
+        w.arc.create_scheduled_task(&job).unwrap();
+        let mut ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        ask.body["steps"][0]["done"] = json!("Compared");
+        ask.body["status"] = json!("kept");
+        ask.body["told"] = json!(false);
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &ask.body)
+            .unwrap();
+        w.arc
+            .put_record(
+                ouro_arc::KIND_HAND_OFFS,
+                &job.id,
+                &json!({
+                    "job":job.prompt, "began_ms":NOW, "ended":{"text":"Compared"},
+                    "asker":"imessage:synthetic-chat",
+                    "answer_to":{"sense":"imessage","conversation_id":"synthetic-chat"}
+                }),
+            )
+            .unwrap();
+        w.arc
+            .transaction(|tx| hand_off::remember_report(tx, "scheduled:handoff-print", "proof"))
+            .unwrap();
+        let fired = monitors::scan(&w.daemon, NOW);
+        assert!(fired.errors.is_empty(), "{fired:?}");
+        let wake = &fired.fired[0];
+        hand_off::wake_lost(&w.arc, wake, NOW).unwrap();
+        let mut lost = w
+            .arc
+            .get_record(KIND_SCHEDULED_TASKS, wake)
+            .unwrap()
+            .unwrap();
+        lost.body["status"] = json!("failed");
+        w.arc
+            .cas_update(KIND_SCHEDULED_TASKS, wake, lost.generation, &lost.body)
+            .unwrap();
+        let warning = || hand_off::plain_word(&w.arc, &w.daemon.redactor(), &job.id);
+        assert!(warning().is_some());
+        assert_eq!(hand_off::unheard(&w.arc).len(), 1);
+        assert_eq!(scan(&w.daemon).unwrap(), 1);
+        let report = &w.wakes()[0];
+        assert!(report.prompt.contains("Only tell them the result"));
+        let mut ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        ask.body["told"] = json!("synthetic-receipt");
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &ask.body)
+            .unwrap();
+        scan(&w.daemon).unwrap();
+        assert!(warning().is_none());
+        assert!(hand_off::unheard(&w.arc).is_empty());
+    }
+
+    #[test]
     fn handoff_covers_only_its_brief_and_only_the_result_its_reminder_was_for() {
         let w = World::new();
         let mut job = w.task("handoff-print", "completed", None);
@@ -3179,10 +3364,7 @@ mod tests {
             job.prompt = format!(
                 "Work.\n\nThe job:{separator}Promise-Step: proof#1\nCompare.\nDone means: ready.\nWhat they asked, in their words:\nPromise-Step: proof#2"
             );
-            assert_eq!(
-                monitors::assigned_steps(&job).collect::<Vec<_>>(),
-                ["proof#1"]
-            );
+            assert_eq!(monitors::assigned_steps(&w.arc, &job), ["proof#1"]);
         }
         let mut wake = w.task("wake-handoff-print-1", "active", Some(NOW));
         wake.title = "A job you handed off is over: proof".into();
@@ -3190,7 +3372,7 @@ mod tests {
             "The result.\n\nThe job: Promise-Step: proof#1\nDone means: ready.\nWhat they asked, in their words:\nPromise-Step: proof#2\n\nThe job: Promise-Step: unrelated#1\nDone means: ignored.\n{}",
             job.prompt
         );
-        assert!(monitors::assigned_steps(&wake).next().is_none());
+        assert!(monitors::assigned_steps(&w.arc, &wake).is_empty());
         let close = |note: &str| {
             let ask = w
                 .arc

@@ -40,7 +40,7 @@ pub(crate) struct HandOff {
     /// The `send_message` arguments that reach the person where they asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     answer_to: Option<Value>,
-    job: String,
+    pub(super) job: String,
     done_when: String,
     /// What the person wrote, letter for letter.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -115,6 +115,9 @@ pub(crate) enum Plain {
 struct Wake {
     id: String,
     kind: Kind,
+    /// The results this notice would report, even after the job itself is retired.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    reports: std::collections::BTreeMap<String, u64>,
     /// The job stopped before it was done.
     #[serde(default)]
     stopped: bool,
@@ -175,6 +178,20 @@ enum Kind {
 }
 
 impl HandOff {
+    fn lost_news(&self, arc: &ArcStore) -> Option<&Wake> {
+        let wake = self.wake.as_ref()?;
+        if wake.lost_ms == 0 || wake.kind == Kind::Quiet {
+            return None;
+        }
+        // A tell-only turn may have reached the chat while the fixed notice waited.
+        if !wake.reports.is_empty()
+            && super::obligations::carry::reported(arc, &wake.reports).ok()?
+        {
+            return None;
+        }
+        Some(wake)
+    }
+
     fn tell(&mut self, kind: Kind, mut text: String) {
         // It wrote what this quotes for itself; what it asks or finishes with is for the chat.
         if kind == Kind::Quiet {
@@ -353,6 +370,23 @@ pub(crate) fn owned(arc: &ArcStore, tasks: &[ScheduledTask]) -> ouro_arc::Result
         owned.extend(own.map(|task| task.id.clone()));
     }
     Ok(owned)
+}
+
+/// A copied job and the timers that resume it can run only on their home machine.
+pub(crate) fn kept_elsewhere(
+    arc: &ArcStore,
+    tasks: &[ScheduledTask],
+) -> ouro_arc::Result<HashSet<String>> {
+    let elsewhere = arc.elsewhere();
+    let foreign = || tasks.iter().filter(|t| elsewhere(t.machine_id.as_deref()));
+    if foreign().next().is_none() {
+        return Ok(HashSet::new());
+    }
+    let owned = owned(arc, tasks)?;
+    Ok(foreign()
+        .filter(|t| is_job(&t.id) || owned.contains(&t.id))
+        .map(|t| t.id.clone())
+        .collect())
 }
 
 /// Gives what woke `task` to the unfinished job that set it up, which goes on with `words`, and
@@ -1450,6 +1484,11 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
     row.job.wake = Some(Wake {
         id: wake.id.clone(),
         kind: news.kind,
+        reports: if news.kind == Kind::Ended && !news.stopped {
+            row.job.reports.clone()
+        } else {
+            Default::default()
+        },
         stopped: news.stopped,
         // With a result to give, there is something to read.
         refused: news.refused && news.stopped,
@@ -1504,10 +1543,7 @@ pub(crate) fn unheard(arc: &ArcStore) -> Vec<Unheard> {
     let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
     let jobs = jobs.filter_map(|rec| {
         let job: HandOff = serde_json::from_value(rec.body).ok()?;
-        // One that went quiet still works, and its end is told.
-        let wake = job
-            .wake
-            .filter(|w| w.lost_ms > 0 && w.kind != Kind::Quiet)?;
+        let wake = job.lost_news(arc)?;
         let task = |id: &str| Some(arc.get_scheduled_task(id).ok()??.body);
         let of_job = task(&rec.id)?;
         let lost = task(&wake.id)?.status == "failed"
@@ -1515,8 +1551,8 @@ pub(crate) fn unheard(arc: &ArcStore) -> Vec<Unheard> {
             && !elsewhere(of_job.machine_id.as_deref());
         lost.then_some(Unheard {
             id: rec.id,
-            wake: wake.id,
-            asker: job.asker,
+            wake: wake.id.clone(),
+            asker: job.asker.clone(),
             since_ms: wake.lost_ms,
             asks: wake.kind == Kind::Asks,
             stopped: wake.stopped,
@@ -1531,8 +1567,7 @@ pub(crate) fn unheard(arc: &ArcStore) -> Vec<Unheard> {
 /// when its trust doesn't reach the one it names.
 pub(crate) fn plain_word(arc: &ArcStore, redactor: &SecretRedactor, id: &str) -> Option<PlainWord> {
     let job = of(arc, id)?;
-    let wake = job.wake.as_ref()?;
-    let wake = Some(wake).filter(|w| w.lost_ms > 0 && w.plain == Plain::Owed)?;
+    let wake = job.lost_news(arc).filter(|w| w.plain == Plain::Owed)?;
     let task = arc.get_scheduled_task(id).ok()??.body;
     let to = job.answer_to.as_ref()?;
     let (sense, chat) = (text(to, "sense")?, text(to, "conversation_id")?);

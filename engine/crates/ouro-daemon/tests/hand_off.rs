@@ -2401,6 +2401,29 @@ impl World {
 }
 
 #[test]
+fn handoff_refusal_after_a_tool_reports_the_stop_without_repeating_the_work() {
+    let w = world(model(|_, request| {
+        if has_result(request) {
+            Err(ModelError::Refused("safety".into()))
+        } else {
+            Ok(call("look", "list_scheduled_tasks", json!({})))
+        }
+    }));
+    w.asked(&["compare fares"]);
+    let mut job = comparison();
+    job["job"] = json!("Promise-Step: trams#1\nCompare fares.");
+    w.hand_off(&job);
+    w.run_on();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("refused"), "{sent:?}");
+    assert_eq!(w.ask()["status"], "asked");
+    for task in w.arc().list_scheduled_tasks().unwrap() {
+        assert!(!task.id.starts_with("promise-carry-"), "{}", task.id);
+    }
+}
+
+#[test]
 fn a_refused_job_whose_wake_is_refused_too_still_reaches_its_chat() {
     let w = world(refuses_wakes(|_, _| {
         Err(ModelError::Refused("safety".into()))
