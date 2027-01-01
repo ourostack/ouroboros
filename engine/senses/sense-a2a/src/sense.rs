@@ -266,7 +266,7 @@ pub struct A2AHandler {
     telemetry: Arc<dyn TelemetrySink>,
     paused: AtomicBool,
     receipts: Mutex<HashMap<(String, String), A2AReceiptState>>,
-    receipts_file: Option<OffsetFile<Vec<((String, String), A2AReceiptState)>>>,
+    receipts_file: Option<OffsetFile<SavedA2AReceipts>>,
     health: Arc<A2AHealth>,
     /// The address peers reach this sense at, once it serves it.
     public_url: std::sync::OnceLock<String>,
@@ -281,6 +281,8 @@ enum A2AReceiptState {
     Delivered(DeliveryReceipt),
     Sending,
 }
+
+type SavedA2AReceipts = Vec<((String, String), A2AReceiptState)>;
 
 fn unconfirmed_a2a(detail: &str) -> RpcError {
     RpcError::new(
@@ -787,10 +789,10 @@ impl SenseHandler for A2AHandler {
             return Ok(receipt);
         }
         let delivered = self.deliver(&p, &to, true);
-        if let Err(error) = &delivered {
-            if error.code != code::UNCONFIRMED {
-                self.clear_sending(&p)?;
-            }
+        if let Err(error) = &delivered
+            && error.code != code::UNCONFIRMED
+        {
+            self.clear_sending(&p)?;
         }
         match &delivered {
             Ok(_) => self.health.record_send_ok(now_ms()),

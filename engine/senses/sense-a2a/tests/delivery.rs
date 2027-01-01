@@ -1410,7 +1410,8 @@ fn a_refusal_from_an_isolated_peer_remains_unsent_after_both_sides_restart() {
         );
         send.join().unwrap().unwrap_err()
     });
-    assert_eq!(error.code, code::TERMINAL);
+    assert_eq!(error.code, code::RETRYABLE);
+    assert_eq!(error.data.as_ref().unwrap()["verdict"], "refused");
     drop(first);
     bob.sense.stop();
     let bob = Agent::configured(peer_identity, Some(&peer_state));
