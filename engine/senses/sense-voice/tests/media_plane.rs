@@ -1080,6 +1080,7 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
         &caller.heard[after_clear..]
     );
 
+    cloud.push(json!({"type": "input_audio_buffer.speech_stopped", "item_id": "item-1b"}));
     cloud.push(json!({
         "type": "conversation.item.input_audio_transcription.completed",
         "item_id": "item-1b", "transcript": "Can I book a table?"
@@ -1123,6 +1124,7 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
         "delta": reply_audio(98)}),
     );
     cloud.push(json!({"type": "response.done", "response": {"id": "rt-3", "status": "cancelled"}}));
+    cloud.push(json!({"type": "input_audio_buffer.speech_stopped", "item_id": "item-2"}));
     cloud.push(json!({
         "type": "conversation.item.input_audio_transcription.completed",
         "item_id": "item-2", "transcript": "For two."
@@ -2627,6 +2629,9 @@ fn a_noisy_line_never_stops_or_holds_a_reply_but_a_talking_caller_does() {
     caller.acknowledge_mark(&host);
 
     // Last words over the noise are heard to the end, and only then does the line drop.
+    cloud.push(json!({"type": "input_audio_buffer.speech_stopped", "item_id": "item-3"}));
+    cloud.push(transcribed("item-3", "I'm finished."));
+    assert_eq!(inbound_text(&host), "I'm finished.");
     let hung_up = || {
         cloud
             .rest_calls()

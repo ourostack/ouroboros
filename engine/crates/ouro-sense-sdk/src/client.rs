@@ -99,9 +99,17 @@ pub enum ClientError {
 
 /// The plugin's side of every host-to-plugin frame. Handlers run in order on one thread
 /// (outbound streaming edits must not reorder), so a slow one holds up those after it, and a
-/// reconnect; [`ClientConfig::files_beside`] takes messages with files out of that line. Reading goes on meanwhile, so answers and the connection's end still arrive.
+/// reconnect; [`ClientConfig::files_beside`] takes messages with files out of that line. A handler
+/// that orders its own outbound work can opt into [`SenseHandler::outbound_beside`]. Reading goes
+/// on meanwhile, so answers and the connection's end still arrive.
 pub trait SenseHandler: Send + Sync + 'static {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError>;
+
+    /// Dispatch each conversation in its own ordered lane. Opting in requires the handler to
+    /// enforce idempotency across lanes; ordinary streaming edits stay sequential by default.
+    fn outbound_beside(&self) -> bool {
+        false
+    }
 
     fn recover_outbound(&self, _params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         Err(RpcError::new(code::UNSUPPORTED, "cannot recover a send"))
@@ -801,6 +809,7 @@ fn handle_loop(
         shared.handler.pause(paused);
     }
     let gate = Mutex::new(ActionGate::default());
+    let mut outbound_lanes: HashMap<String, Receiver<()>> = HashMap::new();
     for frame in to_handle {
         if shared.stop.load(Ordering::SeqCst) {
             return;
@@ -814,13 +823,32 @@ fn handle_loop(
                         .as_array()
                         .is_some_and(|a| !a.is_empty())
                 };
+                let ordered = shared.handler.outbound_beside();
                 if fresh.is_ok()
-                    && shared.config.files_beside
                     && method == method::OUTBOUND
-                    && has_files()
+                    && (ordered || (shared.config.files_beside && has_files()))
                 {
+                    let (finished, next) = std::sync::mpsc::channel::<()>();
+                    let before = if ordered {
+                        outbound_lanes.retain(|_, tail| {
+                            matches!(tail.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+                        });
+                        let call = params["conversation_id"].as_str().unwrap_or_default();
+                        outbound_lanes.insert(call.to_string(), next)
+                    } else {
+                        None
+                    };
                     let (shared, conn) = (Arc::clone(shared), Arc::clone(conn));
                     std::thread::spawn(move || {
+                        let _finished = finished;
+                        if let Some(before) = before {
+                            let _ = before.recv();
+                        }
+                        if ordered
+                            && (shared.stop.load(Ordering::SeqCst) || lock(&conn.pending).is_none())
+                        {
+                            return;
+                        }
                         let reply = match handle_request(&shared, &method, &params) {
                             Ok(v) => Frame::Response { id, outcome: Ok(v) },
                             Err(e) => Frame::err(id, e),
