@@ -1315,6 +1315,12 @@ fn peek_shows_what_the_agent_answered_in_a_terminal_chat() {
             json!({"session": session}),
         );
         let entries = out["newest_first"].as_array().unwrap().iter();
+        if entries.clone().any(|e| e["kind"] == "answered") {
+            assert_eq!(
+                out["kinds"]["answered"],
+                "your reply to a terminal or developer tool"
+            );
+        }
         entries
             .map(|e| {
                 (
