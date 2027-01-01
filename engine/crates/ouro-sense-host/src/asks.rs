@@ -441,7 +441,7 @@ impl Host {
              SELECT p.payload FROM side_effect_journal j \
              JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
              JOIN side_effect_journal asked ON asked.idempotency_key = ?6 \
-             WHERE j.attempted_at_ms >= asked.attempted_at_ms \
+             WHERE j.rowid > asked.rowid \
              AND instr(j.idempotency_key, ?7) != 1 \
              AND json_extract(p.payload, '$.transport') = ?1 \
              AND replace(json_extract(p.payload, '$.conversation_id'), 'any;-;', 'iMessage;-;') \

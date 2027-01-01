@@ -3317,7 +3317,10 @@ fn a_yes_after_more_talk_runs_only_if_the_chat_says_it_still_goes() {
         };
         *world.model.brought.lock().unwrap() = Some(next);
         if since == "another session" {
-            let (host, chat) = (world.daemon.sense_host().unwrap(), &CHAT["imessage:".len()..]);
+            let (host, chat) = (
+                world.daemon.sense_host().unwrap(),
+                &CHAT["imessage:".len()..],
+            );
             let line = "They have closed for good.";
             let key = "tool:send_message:cli:desk:call:digest";
             let recorder = world.daemon.outbound_recorder("send_message");
@@ -3398,7 +3401,8 @@ fn a_yes_after_more_talk_never_joins_a_turn_that_would_miss_an_objection() {
     let told = requests.iter().any(|r| {
         let read = r.messages.iter().map(ouro_core::Message::text);
         let read = read.collect::<Vec<_>>().join("\n");
-        read.contains("more was said here since") && read.contains("wrote this in the chat meanwhile")
+        read.contains("more was said here since")
+            && read.contains("wrote this in the chat meanwhile")
     });
     assert!(told);
     drop(requests);
