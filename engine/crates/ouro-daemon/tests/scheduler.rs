@@ -3496,6 +3496,28 @@ mod finished_cards_nobody_was_told_about {
         assert_eq!(desk.turns_in(5 * DAY), 0);
     }
 
+    /// A chat that was handed the news may say it later or not at all, so somebody has to look,
+    /// and soon, however many turns the step has had.
+    #[test]
+    fn get_another_look_an_hour_after_the_news_was_handed_to_a_chat() {
+        let desk = Desk::new();
+        desk.card("delivered", "pending", "");
+        assert_eq!(desk.turns_in(10 * MINUTE), 1);
+        let prompt = desk.model.prompts().pop().unwrap();
+        let handed = prompt.split("\n\n").find(|p| p.contains("says `handed`"));
+        let handed = handed.unwrap();
+        assert!(handed.contains("Leave the step `pending`"), "{handed}");
+        assert!(handed.contains("`Look again by:`"), "{handed}");
+        for at in ["13:10", "14:10", "15:10", "16:10"] {
+            let note = format!("Handed to her chat. Look again by: 2026-12-10T{at}Z");
+            desk.card("delivered", "pending", &note);
+            assert_eq!(desk.turns_in(55 * MINUTE), 0, "{at}");
+            assert_eq!(desk.turns_in(5 * MINUTE), 1, "{at}");
+        }
+        // Without a new time the looks end.
+        assert_eq!(desk.turns_in(3 * DAY), 0);
+    }
+
     #[test]
     fn get_a_turn_when_the_time_a_blocked_step_names_has_come() {
         let desk = Desk::new();
