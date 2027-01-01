@@ -61,5 +61,5 @@ export async function askUntil(
 
 /** `text` with the `ouro` commands it suggests given as `ouro` runs here. */
 export function commandsHere(text: string, ouro: string): string {
-  return text.replace(/(^|[`\s(])ouro (?=(?:approvals|auth|backup|cancel|chat|connect|connect-messages|doctor|hatch|logs|models|repair|restart|senses|status|stop|up|update|vault)(?![\w-]))/gm, (_whole, before: string) => `${before}${ouro} `)
+  return text.replace(/(^|[`\s(])ouro (?=(?:approvals|auth|backup|cancel|chat|clone|connect|connect-messages|doctor|friction|hatch|logs|mcp|models|repair|restart|rollback|senses|status|stop|undo-later|up|update|vault)(?![\w-]))/gm, (_whole, before: string) => `${before}${ouro} `)
 }

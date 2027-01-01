@@ -126,6 +126,7 @@ fn help_json_conforms_to_ouro_ax_catalog_schema() {
     let commands = v["commands"].as_array().unwrap();
     let required_commands = [
         "status",
+        "clone",
         "up",
         "down",
         "restart",
