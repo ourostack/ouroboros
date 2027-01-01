@@ -281,7 +281,7 @@ impl View<'_> {
 
     /// Counts the open cards with nothing live on them, by what a turn, a task or a watch leaves in the
     /// store anyway. A task or watch counts for each card it names, and for the card of a session
-    /// it names. A habit runs whatever happens, so it counts for none. Of the agent's other
+    /// it names or was started by. A habit runs whatever happens, so it counts for none. Of the agent's other
     /// machines it knows only the watches. Beside it come the standing watches that name no card,
     /// on any machine: each may cover any of them.
     fn idle(

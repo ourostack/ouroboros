@@ -910,7 +910,7 @@ fn a_partial_desk_keeps_readable_cards_and_an_unreadable_card_alone_is_unknown()
 }
 
 /// Every way work shows on a card, and each way it stops: a session's lookups or brief, the task or
-/// watch that names the card or its session, and the turn running on it.
+/// watch that names the card or its session or was started by it, and the turn running on it.
 #[test]
 fn a_card_is_idle_only_while_nothing_live_is_on_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -968,6 +968,25 @@ fn a_card_is_idle_only_while_nothing_live_is_on_it() {
     task("t-1", "Is look done?", "active");
     assert_eq!(idle(), 1);
     task("t-1", "Is look done?", "completed");
+    // So does one that session started, whatever its words.
+    let mut own = json!({"id": "t-2", "title": "Check the render", "prompt": "Is it done?",
+        "schedule": "once", "next_run_ms": u64::MAX / 4, "enabled": true, "one_shot": true,
+        "status": "active", "created_by_session": "look"});
+    put("scheduled_tasks", "t-2", own.clone());
+    assert_eq!(idle(), 1);
+    own["status"] = json!("completed");
+    put("scheduled_tasks", "t-2", own);
+    // A session whose own words name no card is on the one its turns were shown.
+    let shown = "[harness: now] your open card site/launch (Launch) already says this";
+    let history = json!([{"role": "user", "content": [
+        {"type": "text", "text": shown}, {"type": "text", "text": "carry on"}]}]);
+    arc.put_session_history_blob_cas("shown", &history.to_string(), 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(idle(), 2);
+    task("t-1", "Is shown done?", "active");
+    assert_eq!(idle(), 1);
+    task("t-1", "Is shown done?", "completed");
 
     let (model, started, release) = drafting();
     std::thread::scope(|s| {
@@ -982,6 +1001,15 @@ fn a_card_is_idle_only_while_nothing_live_is_on_it() {
         turn.join().unwrap().unwrap();
     });
     assert_eq!(idle(), 2);
+
+    // A watch that can't be read may be on either, so the board counts neither.
+    put(ouro_arc::KIND_JOB_MONITORS, "broken", json!({}));
+    clock.advance(MIN);
+    let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    assert!(
+        seen.contains("work on open cards is unknown") && !seen.contains("set to wake me"),
+        "{seen}"
+    );
 }
 
 /// The group's model: says when the turn has started, then drafts (calls a tool) only once
