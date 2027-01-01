@@ -13,7 +13,7 @@ use crate::exec::{
     ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust, Usage, collect_response,
     collect_response_streaming, offered_tools, random_hex,
 };
-use crate::going_on::{Heard, Running};
+use crate::going_on::{Became, Heard, Running};
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
     ContentBlock, Effect, Message, Role, ToolDescriptor, apply_conversation_cache_checkpoint,
@@ -846,6 +846,17 @@ fn event(deps: &TurnDeps, cfg: &TurnConfig, name: &str, level: Level) -> Telemet
     TelemetryEvent::new("engine", name, level, deps.clock.now_ms())
         .attr("session_id", cfg.session_id.as_str())
         .attr("lane", cfg.lane.as_str())
+}
+
+/// Puts on record that `what` happened `at` then, with the turn's id.
+fn record_at(deps: &TurnDeps, cfg: &TurnConfig, what: &str, at: Instant) {
+    let mut event = event(deps, cfg, what, Level::Info);
+    let ago = u64::try_from(at.elapsed().as_millis()).unwrap_or(0);
+    event.ts_ms = event.ts_ms.saturating_sub(ago);
+    if let Some(id) = deps.cancel.turn_id() {
+        event = event.attr("turn_id", id);
+    }
+    deps.telemetry.emit(event);
 }
 
 /// A number for a turn's records, which says nothing about it.
@@ -6211,6 +6222,7 @@ fn drive(
         )
     });
     first_word.record(deps, cfg, "first_word_none");
+    first_word.record_beside(deps, cfg);
     record_block(deps, cfg, fallback, &outcome);
     outcome
 }
@@ -6313,6 +6325,10 @@ fn drive_on<'scope>(
         if wrote {
             dctx.observer.on_delta = None;
         }
+        // The step before is over, and saved if it came to anything. A word that just fell due goes first.
+        if kept.is_none() && !first_word.let_go {
+            first_word.record_beside(deps, cfg);
+        }
         deps.cancel.wait_while_paused();
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
@@ -6348,9 +6364,11 @@ fn drive_on<'scope>(
         // A blank reply can resend a result already prepared.
         let tool_result =
             history.len() > sent_len && history.last().is_some_and(is_tool_result_message);
-        if deliver_steering(deps, cfg, history, dctx, &mut wait, kept_back, tool_result)? {
-            // It was asked before they wrote this.
-            kept = None;
+        if deliver_steering(deps, cfg, history, dctx, &mut wait, kept_back, tool_result)?
+            && let Some(mut first) = kept.take()
+        {
+            // It was asked before they wrote this, or before there was this news.
+            first.let_go("first_request_let_go_more_to_read");
         }
         sent_len = history.len();
         deps.cancel.beat();
@@ -6394,7 +6412,7 @@ fn drive_on<'scope>(
         let may_ask = steps_left
             && !continuing
             && in_question.is_none()
-            && (kept.as_ref()).is_none_or(|first| first.cancel.leaves_room())
+            && (kept.as_ref()).is_none_or(|first| first.cancel().leaves_room())
             && cfg.rest_enabled
             && dctx.ownership_fence.is_none()
             && (live || tools.iter().any(|t| t.name == "send_message"));
@@ -6496,13 +6514,14 @@ fn drive_on<'scope>(
         let mut repaired = false;
         // Whether this is the answer that a word said was still to come.
         let mut promised;
+        let mut became;
         let response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.
             deps.cancel.set_models_tried(Vec::new());
             let beside = kept.as_ref().filter(|_| word_step);
             let asking = match beside {
-                Some(first) => deps.cancel.word_beside(&first.cancel),
+                Some(first) => deps.cancel.word_beside(first.cancel()),
                 None => deps.cancel.clone(),
             };
             let beside = beside.is_some();
@@ -6510,19 +6529,28 @@ fn drive_on<'scope>(
             let _ends = beside.then(|| EndsWith(asking.clone()));
             let first = kept.take_if(|_| !word_step);
             promised = first.as_ref().is_some_and(|first| first.promised);
+            became = first.as_ref().map(Running::became);
             let heard = match (first, until) {
                 (Some(first), _) => first.hear(until),
                 (None, Some(until)) => {
                     let own = deps.cancel.first_request();
-                    Running::ask(requests, deps.model, &request, own, until)
+                    let heard = Running::ask(requests, deps.model, &request, own, until);
+                    if let Heard::Silence(first) = &heard {
+                        first_word.beside.push(first.became());
+                    }
+                    heard
                 }
                 (None, None) => Heard::Answer(deps.model.complete(&request, &asking)),
             };
             let sent = match heard {
                 Heard::Answer(sent) => sent,
-                Heard::Silence(first) => {
+                Heard::Silence(mut first) => {
                     // News is asked about once more before it goes out, so that isn't kept.
-                    kept = (!held).then_some(first);
+                    if held {
+                        first.let_go("first_request_let_go_read_news");
+                    } else {
+                        kept = Some(first);
+                    }
                     break None;
                 }
             };
@@ -6550,7 +6578,9 @@ fn drive_on<'scope>(
                     fallback: to,
                 }) => {
                     let to = take_over(deps, cfg, fallback, category, *to)?;
-                    kept = None;
+                    if let Some(mut first) = kept.take() {
+                        first.let_go("first_request_let_go_turn_handed_over");
+                    }
                     request.system.clone_from(&system);
                     append_uncached_system_note(&mut request.system, to.note());
                     request.fallback = Some(to);
@@ -6681,7 +6711,9 @@ fn drive_on<'scope>(
                     fallback: to,
                 }) => {
                     let to = take_over(deps, cfg, fallback, category, *to)?;
-                    kept = None;
+                    if let Some(mut first) = kept.take() {
+                        first.let_go("first_request_let_go_turn_handed_over");
+                    }
                     request.system.clone_from(&system);
                     append_uncached_system_note(&mut request.system, to.note());
                     request.fallback = Some(to);
@@ -6703,7 +6735,7 @@ fn drive_on<'scope>(
         };
         let Some(mut response) = response else {
             // Unless the first request began to answer, a word was asked for and didn't come.
-            if word_step && (kept.as_ref()).is_some_and(|first| first.cancel.leaves_room()) {
+            if word_step && (kept.as_ref()).is_some_and(|first| first.cancel().leaves_room()) {
                 first_word.asked(&[]);
             }
             first_word.let_go = true;
@@ -6722,6 +6754,9 @@ fn drive_on<'scope>(
                 .attr("step", breaker.steps())
                 .attr("output_tokens", response.usage.output_tokens),
         );
+        if let Some(became) = became.filter(|_| rests(&response) && !says_or_does(&response)) {
+            became.rested();
+        }
         // It didn't know of the word, so its silence doesn't say that nothing is to come.
         if promised
             && !says_or_does(&response)
@@ -6730,7 +6765,7 @@ fn drive_on<'scope>(
             continue;
         }
         // Goes on if the word leaves the answer to it.
-        let first = kept.take();
+        let mut first = kept.take();
         let no_word = !overtaken && no_word(&response);
         if no_word {
             // Asked again, it might send what it just chose to keep to itself.
@@ -6765,6 +6800,8 @@ fn drive_on<'scope>(
             word_step && (cfg.waiting.as_ref()).is_some_and(|w| w.take_more(&mut response.blocks));
         if more {
             response.blocks.retain(|block| !is_rest(block));
+        } else if let Some(first) = first.as_mut().filter(|_| says_or_does(&response)) {
+            first.let_go("first_request_let_go_nothing_promised");
         }
         let opening = response.blocks.iter_mut().find_map(|b| match b {
             ContentBlock::Text { text, .. } => Some(text),
@@ -7228,30 +7265,34 @@ struct FirstWord {
     held: Option<crate::exec::Effort>,
     /// Whether a word is on record as due, and not yet how that ended.
     on_record: bool,
+    /// The requests that went on beside a word, until what became of them is put down. That writes
+    /// to the database, so like [`StepTimer`] it waits until the step is over.
+    beside: Vec<Arc<Became>>,
 }
 
 impl FirstWord {
+    /// What became of those requests, which are over.
+    fn record_beside(&mut self, deps: &TurnDeps, cfg: &TurnConfig) {
+        for became in self.beside.drain(..) {
+            for (what, at) in became.rows() {
+                record_at(deps, cfg, what, at);
+            }
+        }
+    }
+
     /// A word is asked for. Asked again, it is still the same one.
     fn asks(&mut self, deps: &TurnDeps, cfg: &TurnConfig) {
         if !self.on_record {
             self.on_record = true;
-            self.emit(deps, cfg, "first_word_due");
+            record_at(deps, cfg, "first_word_due", Instant::now());
         }
     }
 
     /// How that `ended`: whose words reached them, if any did.
     fn record(&mut self, deps: &TurnDeps, cfg: &TurnConfig, ended: &str) {
         if std::mem::take(&mut self.on_record) {
-            self.emit(deps, cfg, ended);
+            record_at(deps, cfg, ended, Instant::now());
         }
-    }
-
-    fn emit(&self, deps: &TurnDeps, cfg: &TurnConfig, name: &str) {
-        let mut event = event(deps, cfg, name, Level::Info);
-        if let Some(id) = deps.cancel.turn_id() {
-            event = event.attr("turn_id", id);
-        }
-        deps.telemetry.emit(event);
     }
 
     /// When the word is due, if one is owed and the turn `may_ask` for it now. Counted from the

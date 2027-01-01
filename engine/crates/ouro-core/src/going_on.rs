@@ -1,10 +1,13 @@
 //! A request to the model that goes on while the turn does something else: the one that had said
 //! nothing yet when a first word became due ([`crate::waiting`]).
 
-use crate::exec::{CancelToken, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream};
+use crate::exec::{
+    CancelToken, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream, StopReason,
+};
 use crate::message::ContentBlock;
 use crate::telemetry::Turn;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, Scope};
 use std::time::Instant;
 
@@ -18,14 +21,73 @@ pub(crate) fn begins(event: &ModelEvent) -> bool {
     )
 }
 
+/// What became of such a request, which its thread may know before the turn comes to read it.
+pub(crate) struct Became {
+    asked: Instant,
+    how: Mutex<Option<(&'static str, Instant)>>,
+}
+
+impl Became {
+    fn known(&self) -> MutexGuard<'_, Option<(&'static str, Instant)>> {
+        self.how.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The first thing noted stands.
+    fn note(&self, how: &'static str) {
+        self.known().get_or_insert_with(|| (how, Instant::now()));
+    }
+
+    /// It had begun to answer, and all it said was that it has nothing to say.
+    pub(crate) fn rested(&self) {
+        if let Some((how @ "first_request_answered", _)) = self.known().as_mut() {
+            *how = "first_request_rested";
+        }
+    }
+
+    /// It may have begun to answer, and this is `how` that ended.
+    fn instead(&self, how: &'static str) {
+        let mut known = self.known();
+        if known.is_none_or(|(was, _)| was == "first_request_answered") {
+            *known = Some((how, Instant::now()));
+        }
+    }
+
+    /// Its two rows: what each says, and when that was.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (&'static str, Instant)> {
+        let asked = ("first_request_asked", self.asked);
+        [Some(asked), *self.known()].into_iter().flatten()
+    }
+}
+
+fn how_it_ends(event: &Event) -> Option<&'static str> {
+    match event {
+        Ok(ModelEvent::Stop(StopReason::Other(code))) if ModelError::refusal(code).is_some() => {
+            Some("first_request_stopped")
+        }
+        Ok(_) => None,
+        Err(ModelError::Refused(_) | ModelError::RefusedForNow { .. }) => {
+            Some("first_request_stopped")
+        }
+        Err(_) => Some("first_request_failed"),
+    }
+}
+
 /// Dropped, it is given up on.
 pub(crate) struct Running {
-    pub(crate) cancel: CancelToken,
-    events: Receiver<Event>,
+    rest: Rest,
     /// What came before any of the answer did, such as thinking.
     held: Vec<Event>,
     /// Whether the word they got meanwhile said that the answer is still to come.
     pub(crate) promised: bool,
+}
+
+/// What it still says. Dropped, it ends.
+struct Rest {
+    cancel: CancelToken,
+    events: Receiver<Event>,
+    became: Arc<Became>,
+    /// Why it is given up on, if it is before it ended.
+    let_go: &'static str,
 }
 
 pub(crate) enum Heard {
@@ -46,23 +108,39 @@ impl Running {
         let (out, events) = channel();
         let (asks, token) = (request.clone(), cancel.clone());
         let turn = Turn::current();
+        let became = Arc::new(Became {
+            asked: Instant::now(),
+            how: Mutex::default(),
+        });
+        let knows = Arc::clone(&became);
         let work = move || {
             let _turn = Turn::enter(turn);
-            let asked = crate::panics::catch(|| match model.complete(&asks, &token) {
-                Ok(stream) => stream.for_each(|event| {
-                    // The word beside it is let go at once, not when the turn next looks here.
-                    if event.as_ref().is_ok_and(begins) {
-                        token.begin();
-                    }
-                    let _ = out.send(event);
-                }),
-                Err(error) => {
-                    let _ = out.send(Err(error));
+            // What it says once it is given up on isn't how it ended.
+            let wanted = || !token.is_cancelled();
+            let send = |event: Event| {
+                let began = event.as_ref().is_ok_and(begins);
+                // The word beside it is let go at once, not when the turn next looks here.
+                if began {
+                    token.begin();
                 }
+                if began && wanted() {
+                    knows.note("first_request_answered");
+                }
+                if let Some(how) = how_it_ends(&event).filter(|_| wanted()) {
+                    knows.instead(how);
+                }
+                let _ = out.send(event);
+            };
+            let ran = crate::panics::catch(|| match model.complete(&asks, &token) {
+                Ok(stream) => stream.for_each(&send),
+                Err(error) => send(Err(error)),
             });
-            if let Err(why) = asked {
+            if let Err(why) = ran {
                 let why = format!("the request panicked: {why}");
-                let _ = out.send(Err(ModelError::Unavailable(why)));
+                send(Err(ModelError::Unavailable(why)));
+            }
+            if wanted() {
+                knows.note("first_request_said_nothing");
             }
             token.end();
         };
@@ -75,12 +153,29 @@ impl Running {
             return Heard::Answer(model.complete(request, &cancel));
         }
         let running = Self {
-            cancel,
-            events,
+            rest: Rest {
+                cancel,
+                events,
+                became,
+                let_go: "first_request_let_go_turn_went_on",
+            },
             held: Vec::new(),
             promised: false,
         };
         running.hear(Some(until))
+    }
+
+    pub(crate) fn became(&self) -> Arc<Became> {
+        Arc::clone(&self.rest.became)
+    }
+
+    /// The turn goes on without it, and `why`, once it is dropped.
+    pub(crate) fn let_go(&mut self, why: &'static str) {
+        self.rest.let_go = why;
+    }
+
+    pub(crate) fn cancel(&self) -> &CancelToken {
+        &self.rest.cancel
     }
 
     /// They were told that its answer is still to come.
@@ -93,22 +188,22 @@ impl Running {
     pub(crate) fn hear(mut self, until: Option<Instant>) -> Heard {
         loop {
             // A call that has begun to be written isn't silence.
-            let event = match until.filter(|_| self.cancel.leaves_room()) {
+            let event = match until.filter(|_| self.rest.cancel.leaves_room()) {
                 Some(at) => {
                     let left = at.saturating_duration_since(Instant::now());
-                    match self.events.recv_timeout(left) {
-                        Err(RecvTimeoutError::Timeout) if self.cancel.leaves_room() => {
+                    match self.rest.events.recv_timeout(left) {
+                        Err(RecvTimeoutError::Timeout) if self.rest.cancel.leaves_room() => {
                             return Heard::Silence(self);
                         }
                         Err(RecvTimeoutError::Timeout) => continue,
                         heard => heard.ok(),
                     }
                 }
-                None => self.events.recv().ok(),
+                None => self.rest.events.recv().ok(),
             };
             match event {
                 Some(Err(error)) if self.held.is_empty() => {
-                    self.cancel.take();
+                    self.rest.cancel.take();
                     return Heard::Answer(Err(error));
                 }
                 Some(event) => {
@@ -120,14 +215,13 @@ impl Running {
                 }
                 None => {}
             }
-            self.cancel.take();
-            let held = std::mem::take(&mut self.held);
-            return Heard::Answer(Ok(Box::new(held.into_iter().chain(self))));
+            self.rest.cancel.take();
+            return Heard::Answer(Ok(Box::new(self.held.into_iter().chain(self.rest))));
         }
     }
 }
 
-impl Iterator for Running {
+impl Iterator for Rest {
     type Item = Event;
 
     fn next(&mut self) -> Option<Event> {
@@ -135,8 +229,25 @@ impl Iterator for Running {
     }
 }
 
-impl Drop for Running {
+impl Drop for Rest {
     fn drop(&mut self) {
         self.cancel.cancel();
+        self.became.note(self.let_go);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Some providers refuse in the reason an answer stopped.
+    #[test]
+    fn a_refusal_is_a_block_wherever_it_is_said() {
+        let stop = |code: &str| Ok(ModelEvent::Stop(StopReason::Other(code.into())));
+        let refused = ModelError::Refused("refusal".into());
+        for event in [stop("refusal"), Err(refused)] {
+            assert_eq!(how_it_ends(&event), Some("first_request_stopped"));
+        }
+        assert_eq!(how_it_ends(&stop("paused")), None);
     }
 }
