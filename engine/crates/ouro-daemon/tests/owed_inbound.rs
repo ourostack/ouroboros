@@ -372,6 +372,7 @@ fn the_group_is_answered_once_the_fixed_build_starts_with_no_new_message() {
             ouro_arc::QueryOptions {
                 max_rows: 1,
                 max_bytes: ouro_arc::DEFAULT_QUERY_MAX_BYTES,
+                without_blocked: false,
             },
         )
         .unwrap();

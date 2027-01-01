@@ -420,3 +420,33 @@ fn a_group_is_still_one_and_nobody_counts_as_having_written() {
     assert_eq!(row["params"]["transport_meta"]["chat_type"], "supergroup");
     assert_eq!(rig.store.last_activity_ms(0).unwrap(), None);
 }
+
+/// Nobody there wrote it, and somebody there asked for it, so also a group hears of it.
+#[test]
+fn news_whose_turn_was_blocked_is_told_as_news() {
+    let (run, _) = runner(&Arc::default(), |_| TurnReply::Refused {
+        reason: "refusal".into(),
+        already_sent: false,
+    });
+    let rig = rig_with(run, |_| {});
+    let (client, rec) = open(&rig);
+    let mut asked = dm("k0", "");
+    asked.transport_meta = json!({"is_group": true});
+    put(&rig, &asked, Trust::Family, "job:1:1", "the blocked news");
+    idle(&rig);
+    let tasks = rig.store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    let told = &tasks[0];
+    assert_eq!(told.target_conversation_id.as_deref(), Some("c1"));
+    assert!(
+        told.prompt
+            .contains("another of your sessions had for this chat")
+            && told.prompt.contains("`job-1`")
+            && !told.prompt.contains("whoever wrote it")
+            && !told.prompt.contains("the blocked news"),
+        "{}",
+        told.prompt
+    );
+    assert_eq!(rec.texts(), Vec::<String>::new());
+    client.shutdown();
+}

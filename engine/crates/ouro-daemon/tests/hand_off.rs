@@ -2016,6 +2016,155 @@ fn one_that_stops_early_says_why_and_can_go_on() {
     assert!(sent[1].contains("All fares are in."));
 }
 
+/// The chat that waits hears who blocked it and what it had done, and told to go on, the job finds
+/// a note where that turn was.
+#[test]
+fn a_blocked_job_says_what_happened_and_its_next_turn_knows() {
+    let w = world(model(|prompt, request| {
+        if prompt.contains("word 1)\nOnly tram B is left") {
+            return Ok(say("Tram B is in as well."));
+        }
+        if has_result(request) {
+            return Err(ModelError::Refused("cyber".into()));
+        }
+        let mut step = call("look", "list_scheduled_tasks", json!({}));
+        step.insert(
+            0,
+            ouro_core::ModelEvent::TextDelta("Tram A is done; B is next.".into()),
+        );
+        Ok(step)
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    for part in [
+        "It stopped early: the model provider's safety check blocked its turn.",
+        "the reason given was cyber",
+        "it had run: list_scheduled_tasks (finished). What finished still stands.",
+        "B is next",
+        WORDS,
+    ] {
+        assert!(sent[0].contains(part), "{part}: {}", sent[0]);
+    }
+    assert!(
+        !sent[0].contains("Compare tram A and tram B."),
+        "{}",
+        sent[0]
+    );
+    w.say(&id, "Only tram B is left");
+    w.settle();
+    assert!(w.sent()[1].contains("Tram B is in as well."));
+    let requests = w.model.requests();
+    let again = requests
+        .iter()
+        .find(|r| newest_prompt(r).contains("Only tram B is left") && !has_result(r))
+        .unwrap();
+    let sent = ouro_core::message::sendable_messages(&again.messages);
+    let whole: String = sent.iter().map(Message::text).collect();
+    for part in [
+        "the model provider blocked your turn on a task of yours, with nobody writing",
+        "(the reason it gave: cyber)",
+        "The last thing you wrote in it: \"Tram A is done; B is next.\".",
+        "It had run: list_scheduled_tasks (finished).",
+    ] {
+        assert!(whole.contains(part), "{part}: {whole}");
+    }
+}
+
+/// What it was told last is part of what was blocked, so the news of the block doesn't repeat it.
+#[test]
+fn news_of_a_block_leaves_out_what_the_job_was_last_told() {
+    let w = world(model(|prompt, _| {
+        match prompt.contains("the violet ladder") {
+            true => Err(ModelError::Refused("cyber".into())),
+            false => Ok(say("Every fare is in.")),
+        }
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    w.say(&id, "Now look at the violet ladder");
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(
+        sent[1].contains("it didn't get to what it was last told"),
+        "{}",
+        sent[1]
+    );
+    assert!(!sent[1].contains("violet ladder"), "{}", sent[1]);
+}
+
+/// Another model finished the job: the chat that waits is told which, to pass on.
+#[test]
+fn a_job_a_stand_in_finished_says_who_wrote_it() {
+    let w = world(model(|_, request| match &request.fallback {
+        None => Err(ModelError::RefusedForNow {
+            category: "cyber".into(),
+            fallback: Box::new(ouro_core::ModelFallback {
+                from: "claude-opus-5.6".into(),
+                to: "gpt-6.3-astra".into(),
+                tried: vec![ouro_core::TriedModel {
+                    model: "claude-opus-5.6".into(),
+                    outcome: "cyber".into(),
+                }],
+                ..Default::default()
+            }),
+        }),
+        Some(_) => Ok(say("Every fare is in.")),
+    }));
+    w.hand_off(&comparison());
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    for part in [
+        "Every fare is in.",
+        "Gpt 6.3 Astra wrote this, standing in for Claude Opus 5.6",
+    ] {
+        assert!(sent[0].contains(part), "{part}: {}", sent[0]);
+    }
+}
+
+/// A turn that was to write to somebody was blocked: a turn made only of the facts tells them, and
+/// when that is blocked too, the one fixed line does, once and in their thread.
+#[test]
+fn whoever_waits_for_a_blocked_wake_still_hears_of_it() {
+    for tells in [true, false] {
+        let w = world(ScriptedModel::new(move |_, request| {
+            let prompt = newest_prompt(request);
+            if prompt.contains("[Scheduled Task: A job you handed off") {
+                return Err(ModelError::Refused("cyber".into()));
+            }
+            if !prompt.contains("[Scheduled Task: Tell them") {
+                return Ok(say("Every fare is in."));
+            }
+            for part in [
+                "news of a job you had handed off for this chat",
+                "no message of it is known to have gone out here",
+                "send with `in_reply_to` `msg-7`",
+            ] {
+                assert!(prompt.contains(part), "{part}: {prompt}");
+            }
+            if !tells {
+                return Err(ModelError::Refused("cyber".into()));
+            }
+            if has_result(request) {
+                return Ok(say("Told them."));
+            }
+            let mut to = comparison()["answer_to"].clone();
+            to["text"] = json!("The tram comparison got blocked.");
+            Ok(call("send", "send_message", to))
+        }));
+        w.hand_off(&comparison());
+        w.settle_accepting("refused");
+        let line = match tells {
+            true => "The tram comparison got blocked.",
+            false => ouro_sense_host::runner::REMINDER_REFUSED,
+        };
+        assert_eq!(w.sent(), [line]);
+    }
+}
+
 #[test]
 fn what_a_job_wrote_before_it_stopped_early_shows_no_links_key() {
     for tries in [1, 2] {
@@ -2302,6 +2451,23 @@ fn a_habit_a_job_makes_says_who_asked_for_the_job() {
     );
 }
 
+const WAKE: &str = "[Scheduled Task: A job you handed off";
+const TELLS: &str = "[Scheduled Task: Tell them what became of a blocked task";
+
+/// A model that refuses every wake and every turn that would tell of one, and does the jobs with
+/// `job`.
+fn refuses_wakes(
+    job: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static,
+) -> Arc<ScriptedModel> {
+    ScriptedModel::new(move |_, request| {
+        let prompt = newest_prompt(request);
+        match prompt.contains(WAKE) || prompt.contains(TELLS) {
+            true => Err(ModelError::Refused("safety".into())),
+            false => job(&prompt, request),
+        }
+    })
+}
+
 impl World {
     /// Lets the scheduler do all that is due for a while, whatever fails.
     fn run_on(&self) {
@@ -2343,6 +2509,7 @@ impl World {
 }
 
 const NEWS: &str = "[brought here by your session scheduled:";
+const TELLS_OF_NEWS: &str = "[Scheduled Task: Tell them what happened to a blocked message";
 
 /// A world whose chats have a model, in which Nora asks for the trams and the chat hands that off.
 /// `job` does the jobs, and `tell` answers the turn that reads the news.
@@ -2353,7 +2520,7 @@ fn nora_asked(
     let model = ScriptedModel::new(move |_, request| {
         let prompt = newest_prompt(request);
         let mut texts = request.messages.iter().map(Message::text);
-        if prompt.contains(NEWS) {
+        if prompt.contains(NEWS) || prompt.contains(TELLS_OF_NEWS) {
             tell(&prompt)
         } else if !texts.any(|t| t.contains("compare the trams")) {
             job(&prompt, request)
@@ -2448,7 +2615,18 @@ fn news_waits_for_its_sense_and_a_refused_turn_leaves_the_chat_told() {
         news[0]
     );
     // The sense started anew, so this is all that was sent since.
-    assert_eq!(w.texts().len(), 1, "{:?}", w.texts());
+    assert_eq!(w.texts(), [ouro_sense_host::runner::REMINDER_REFUSED]);
+    let asked = w.model.requests();
+    let tells = asked.iter().map(newest_prompt);
+    let tells: Vec<_> = tells.filter(|p| p.contains(TELLS_OF_NEWS)).collect();
+    assert_eq!(tells.len(), 1, "the agent gets one turn to say so itself");
+    assert!(
+        tells[0].contains("another of your sessions had for this chat")
+            && !tells[0].contains("whoever wrote it")
+            && !tells[0].contains("Compare tram A and tram B."),
+        "{}",
+        tells[0]
+    );
     no_reminders(&w);
 }
 
@@ -2513,7 +2691,26 @@ fn a_lost_reminder_of_an_asker_with_no_chat_is_on_the_board() {
     }));
     let id = w.hand_off(&comparison()).remove(0);
     w.run_on();
-    assert_eq!(w.sent(), Vec::<String>::new());
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "told once: {sent:#?}");
+    assert_eq!(sent[0], ouro_sense_host::runner::REMINDER_REFUSED);
+    let asked = w.model.requests();
+    assert_eq!(
+        asked.len(),
+        3,
+        "one try each at the job, the wake and telling of it"
+    );
+    assert!(newest_prompt(&asked[2]).contains(TELLS));
+    let wake = newest_prompt(&asked[1]);
+    let (_, wake) = wake.split_once("[Scheduled Task: ").unwrap();
+    // The lines of the chat it shows are the chat's own.
+    let own = wake.lines().filter(|line| !line.starts_with("- "));
+    let own = own.collect::<Vec<_>>().join("\n");
+    assert!(
+        !own.contains("Compare tram A and tram B.") && own.contains(&id),
+        "what was refused isn't put to a model again: {own}"
+    );
+
     let board = w.board();
     let row = format!("- job {id} from ");
     let line = board.lines().find(|l| l.starts_with(&row)).unwrap();
@@ -2525,6 +2722,63 @@ fn a_lost_reminder_of_an_asker_with_no_chat_is_on_the_board() {
     );
     w.say(&id, "Add the night fares");
     assert!(!w.board().contains(&row));
+}
+
+/// The agent's own words may have gone out, so the fixed line would tell them twice.
+#[test]
+fn a_lost_wake_they_may_have_heard_of_gets_no_fixed_line() {
+    let w = world(refuses_wakes(|_, _| Ok(say("Tram A is cheaper."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    let key = format!("tool:send_message:scheduled:refusal-of-task-wake-{id}-1:tell:0011");
+    let send = ouro_arc::SideEffectAttempt {
+        idempotency_key: &key,
+        action: "sense.outbound",
+        digest: "d",
+        supports_idempotency: false,
+        can_reconcile: false,
+    };
+    w.arc().begin_side_effect(&send, 1).unwrap();
+    w.run_on();
+    assert_eq!(w.sent(), Vec::<String>::new());
+    let board = w.board();
+    assert!(
+        board.contains("whoever waits for it may not know"),
+        "{board}"
+    );
+}
+
+#[test]
+fn a_lost_question_is_told_and_a_lost_wake_waits_for_its_sense() {
+    let mut w = world(refuses_wakes(|_, request| {
+        Ok(match has_result(request) {
+            true => say("Waiting."),
+            false => call("ask", "hand_off", json!({"ask": "Which day?"})),
+        })
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.teams.take().unwrap().close(&w.daemon);
+    w.run_on();
+    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.run_on();
+    assert_eq!(w.sent(), [ouro_sense_host::runner::REMINDER_REFUSED]);
+    assert!(w.board().contains(&format!("- job {id} from ")));
+}
+
+#[test]
+fn a_less_trusted_job_is_told_only_in_the_chat_it_came_from() {
+    let w = world(refuses_wakes(|_, _| {
+        Err(ModelError::Refused("safety".into()))
+    }));
+    let (text, is_error) = w.hand_off_as(Trust::Friend, &comparison());
+    assert!(!is_error, "{text}");
+    w.run_on();
+    assert_eq!(w.sent(), Vec::<String>::new());
+    let board = w.board();
+    assert!(
+        board.contains("whoever waits for it may not know"),
+        "{board}"
+    );
+    assert!(!board.contains("Its news is in"));
 }
 
 #[test]
@@ -2543,7 +2797,7 @@ fn a_try_that_finished_is_told_though_another_was_refused() {
     assert_eq!(sent.len(), 1, "{sent:#?}");
     for part in [
         "Try 1 (`",
-        "the model refused its turn",
+        "safety check blocked its turn",
         "Tram A is 2 euros cheaper.",
         "Give them the result above",
     ] {

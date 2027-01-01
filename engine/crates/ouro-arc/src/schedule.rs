@@ -949,6 +949,9 @@ pub struct ScheduledTask {
     pub target_conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_session: Option<String>,
+    /// The message its send goes under, when that was written in a reply thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_in_reply_to: Option<String>,
     /// `"active"`, `"running"`, `"completed"`, `"cancelled"`, `"failed"`, `"interrupted"`, or
     /// `"rested"` (a reminder whose turn chose to send nothing). Watches also use `"watching"`
     /// and `"paused"`.
@@ -1120,6 +1123,7 @@ impl ArcStore {
             one_shot: true,
             target_sense: None,
             target_conversation_id: None,
+            target_in_reply_to: None,
             created_by_session: None,
             status: "active".into(),
             claim_token: None,
@@ -2214,6 +2218,7 @@ mod tests {
             one_shot: true,
             target_sense: Some("teams".into()),
             target_conversation_id: Some("conv-1".into()),
+            target_in_reply_to: None,
             created_by_session: Some("cli".into()),
             status: "active".into(),
             claim_token: None,
@@ -2236,6 +2241,7 @@ mod tests {
             one_shot: false,
             target_sense: None,
             target_conversation_id: None,
+            target_in_reply_to: None,
             created_by_session: Some("cli".into()),
             status: "active".into(),
             claim_token: None,
@@ -2350,6 +2356,7 @@ mod tests {
             one_shot,
             target_sense: Some("teams".into()),
             target_conversation_id: Some("conv-1".into()),
+            target_in_reply_to: None,
             created_by_session: None,
             status: "active".into(),
             claim_token: None,

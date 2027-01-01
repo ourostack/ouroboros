@@ -727,7 +727,7 @@ impl DaemonTools {
                 "when it next runs. This started no turn and sent nothing: nobody in the chat sees it, and this note won't wake it. If a person should get something now, send it to them yourself with `send_message`"
             },
             "check": match listed {
-                Ok(()) => "peek_session shows steer_pending until read, then steer_delivered; steer_undelivered means a refused turn never read it".into(),
+                Ok(()) => "peek_session shows steer_pending until read, then steer_delivered, or steer_blocked if the provider blocked that turn (steer_undelivered: before it read this)".into(),
                 Err(e) => format!("it is on its way, but peek_session can't list it: {e}"),
             },
         });
@@ -1046,6 +1046,22 @@ impl DaemonTools {
             .store
             .as_ref()
             .ok_or_else(|| harness_gap("the store is not open"))?;
+        if let Some(id) = (input["message"].as_str().map(str::trim)).filter(|id| !id.is_empty()) {
+            // By itself, so one that gets a turn blocked takes no other with it.
+            if input["on"].as_str().is_some_and(|on| !on.trim().is_empty()) {
+                return Err(
+                    "`message` opens a note on this machine only, so leave out `on`".into(),
+                );
+            }
+            let note = store.steer_note(id).map_err(|e| e.to_string())?;
+            let (to, text) = note.ok_or_else(|| format!("no note here has the id `{id}`"))?;
+            let mut text = self.redactor.redact(&text);
+            // The session it was left for keeps its working links.
+            if to != ctx.session_id {
+                text = ouro_core::redact::hide_link_keys(&text);
+            }
+            return Ok(json!({"id": id, "text": text}).to_string());
+        }
         let labels = Labels::new(store, &self.bundle_root);
         let running = self.running();
         let asked = input["session"].as_str().map(str::trim);
@@ -1144,7 +1160,7 @@ impl DaemonTools {
                             .map_err(|e| e.to_string())?
                         {
                             Some(false) => "steer_undelivered",
-                            Some(true) => "steer_delivered",
+                            Some(true) => "steer_blocked",
                             None if note_read(&self.bundle_root, store, &from.id, &m)? => {
                                 "steer_delivered"
                             }
@@ -1914,6 +1930,7 @@ impl DaemonTools {
         let opts = QueryOptions {
             max_rows,
             max_bytes,
+            without_blocked: true,
         };
 
         let db_path = ouro_arc::bundle_db_path(&self.bundle_root);
@@ -2606,7 +2623,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "peek_session",
-                "Read a session newest first; shows a running turn. `on` is the machine; `also_on` others. `kind`: `sent` is yours, `by` which session; `handed` is yours for its turn to say; `unconfirmed` may have arrived. Name the chat to recheck unconfirmed iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received` came in, `by` whom; `rested`: why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` have no max; `older` pages on. Pass on verbatim: pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read a session newest first; shows a running turn. `on` is the machine; `also_on` others. `kind`: `sent` is yours, `by` which session; `handed`, for its turn to say; `unconfirmed` may have arrived: name the chat to recheck iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received`, `by` whom; `rested`: why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_blocked` (read, turn blocked), `steer_undelivered` (never). `since`, `until`, `limit`: no max; `older` pages on. Pass on verbatim: pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2614,6 +2631,7 @@ impl ToolExecutor for DaemonTools {
                         "since": {"type": "string", "description": "From here on: a time (`2026-12-22T00:13:00Z`) or a message id. From the beginning by default."},
                         "until": {"type": "string", "description": "Before here: a time or a message id. Now by default."},
                         "limit": {"type": "integer", "minimum": 1, "description": "How many; 20 by default."},
+                        "message": {"type": "string", "description": "One note's id: its words alone, also when the model provider blocked the turn that held it."},
                         "on": {"type": "string", "description": "The machine whose session you mean, when several have one with this name. A chat is always read where its sense is."}
                     }
                 }),

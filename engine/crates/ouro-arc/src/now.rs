@@ -126,7 +126,7 @@ WITH moments AS (
               coalesce(json_extract(p.payload, '$.text'), '')
               WHEN j.action = 'steer' AND EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name = 'steer-read:' || j.idempotency_key)
-              THEN '[guidance for a refused turn]'
+              THEN '[words left out: the model provider blocked the turn that held this]'
               ELSE coalesce(json_extract(p.payload, '$.text'), json_extract(j.receipt, '$.reason'),
                   json_extract(j.receipt, '$.text')) END AS text,
          json_array_length(p.payload, '$.attachments') AS files,
@@ -149,7 +149,7 @@ WITH moments AS (
                   json_extract(payload, '$.params.sender_external_id')),
          CASE WHEN EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name = 'turn-refused:' || inbound_journal.idempotency_key AND f.value = 1)
-              THEN '[model refused this turn]'
+              THEN '[words left out: the model provider blocked the turn on this]'
               ELSE coalesce((SELECT group_concat(json_extract(b.value, '$.text'), char(10))
                    FROM json_each(payload, '$.params.content_blocks') b
                    WHERE json_extract(b.value, '$.kind') = 'text'),

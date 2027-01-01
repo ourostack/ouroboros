@@ -27,6 +27,10 @@ const APPROVAL_DISPOSITION_PREFIX: &str = "approval_disposition:";
 /// (machine-local runtime state, never exported into git).
 const SESSION_HISTORY_BLOB_PREFIX: &str = "session_history:";
 
+fn refused_turn_key(checkpoint_id: &str) -> String {
+    format!("approval_refused_turn:{checkpoint_id}")
+}
+
 fn approval_disposition_key(checkpoint_id: &str) -> String {
     format!("{APPROVAL_DISPOSITION_PREFIX}{checkpoint_id}")
 }
@@ -382,6 +386,14 @@ impl ArcStore {
     /// A refusal after the tool ran is independent of the tool's write-once disposition.
     pub fn retired_refusal(&self, id: &str) -> Result<Option<String>> {
         self.side_effect_payload(&format!("approval_refusal:{id}"))?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(ArcError::from)
+    }
+
+    /// The turn whose refusal used up the approval `id`, when that was kept with it.
+    pub fn turn_of_retired_refusal(&self, id: &str) -> Result<Option<String>> {
+        self.side_effect_payload(&refused_turn_key(id))?
             .map(serde_json::from_value)
             .transpose()
             .map_err(ArcError::from)
@@ -1143,6 +1155,10 @@ impl ArcStore {
                         }
                         // No reader can see a retired checkpoint and an unmarked history.
                         Self::refuse_in(tx, &direct.key, code, notice.as_ref(), &[], notes, now)?;
+                        tx.conn().execute(
+                            "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2)",
+                            params![refused_turn_key(id), serde_json::to_string(&direct.key)?],
+                        )?;
                     } else {
                         // A restarted sense host has a new mailbox. Keep just the IDs
                         // and their disposition here, before its recovery can run.

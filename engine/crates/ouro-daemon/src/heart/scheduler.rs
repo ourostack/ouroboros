@@ -803,6 +803,48 @@ fn build_habit_prompt(
     req
 }
 
+/// Sends `line` to a chat that another machine has, once under `key`; `None` when it is for this
+/// one to send.
+pub(super) fn send_elsewhere(
+    daemon: &Daemon,
+    session: &str,
+    trust: Trust,
+    key: &str,
+    (sense, chat, under): (&str, &str, Option<&str>),
+    line: &str,
+) -> Option<std::result::Result<String, crate::heart::copies::NoReceipt>> {
+    let mut input = json!({"sense": sense, "conversation_id": chat, "text": line});
+    if let Some(under) = under {
+        input["in_reply_to"] = under.into();
+    }
+    let host = daemon.sense_host();
+    let here = host.is_some_and(|h| h.is_connected(sense));
+    let copies = (daemon.copies()).filter(|c| c.carries(here, session, key, &input))?;
+    Some(copies.send_through_another(
+        crate::heart::copies::For::SendMessage,
+        session,
+        trust,
+        key,
+        &input,
+        &[],
+        &ouro_core::CancelToken::new(),
+    ))
+}
+
+/// The flag of a task that only says the fixed line from now on.
+fn fixed_line(task_id: &str) -> String {
+    format!("fixed-line:{task_id}")
+}
+
+/// Whether `task` tells somebody that their message was blocked, and they have waited long enough to
+/// hear it without a model.
+fn waits_too_long(task: &ScheduledTask, now_ms: u64) -> bool {
+    task.id.starts_with("refusal-")
+        && task.enabled
+        && reminder_target(task).is_some()
+        && (task.created_at_ms).is_some_and(|at| late_enough(at, now_ms))
+}
+
 fn late_enough(due_ms: u64, now_ms: u64) -> bool {
     now_ms.saturating_sub(due_ms) >= LATE_ENOUGH_MS
 }
@@ -1227,6 +1269,112 @@ impl BackgroundScheduler {
         Some(self.daemon.credentials.wait_for(unread, due, now_ms))
     }
 
+    /// Nobody is left in silence: when the agent can't tell somebody that their message was blocked,
+    /// as when that turn is blocked too, the harness says it in the one fixed line, on whichever
+    /// machine has the chat. Its key is the task's, so it goes out once, and it is tried for a day.
+    fn say_it_stopped(
+        &self,
+        arc: &ArcStore,
+        task: &ScheduledTask,
+        now_ms: u64,
+        (why, mut diagnostic): (String, String),
+    ) -> ReminderVerdict {
+        let Some((sense, chat)) = reminder_target(task) else {
+            return ReminderVerdict::Undelivered { why, diagnostic };
+        };
+        let of_task = task.id.strip_prefix(crate::left_out::TELLS_OF_TASK);
+        let lost = || of_task.map_or(Ok(()), |id| hand_off::wake_lost(arc, id, now_ms));
+        let key = format!("told:{}", task.id);
+        let session = format!("scheduled:{}", task.id);
+        // The agent's own words may have gone out, in this run or an earlier one, or still go once
+        // approved.
+        let approval = (arc.list_approvals(None))
+            .map_or(true, |all| all.iter().any(|cp| cp.session_id == session));
+        match arc.session_sent(&session) {
+            Ok(Some(true)) => return ReminderVerdict::Delivered,
+            Ok(None) if !approval => {}
+            _ => {
+                if !approval && let Err(e) = lost() {
+                    diagnostic = format!("{diagnostic} {e}");
+                }
+                return ReminderVerdict::Undelivered { why, diagnostic };
+            }
+        }
+        // The line doesn't say which job it was, so the board still does.
+        if let Err(e) = lost() {
+            diagnostic = format!("{diagnostic} {e}");
+        }
+        if of_task.is_some_and(|id| !hand_off::may_tell(arc, id, (sense, chat))) {
+            return ReminderVerdict::Undelivered { why, diagnostic };
+        }
+        let under = task.target_in_reply_to.as_deref();
+        let of_news = task.id.starts_with(ouro_sense_host::runner::OF_NEWS);
+        let line = match of_task.is_some() || of_news {
+            true => ouro_sense_host::runner::REMINDER_REFUSED,
+            false => crate::REFUSAL_REPLY,
+        };
+        let host = self.daemon.sense_host();
+        let to = (sense, chat, under);
+        let trust = resolve_task_trust(task);
+        // Why it didn't go out, and whether that is certain.
+        let there = send_elsewhere(&self.daemon, &session, trust, &key, to, line);
+        let failed = match (there, host) {
+            (Some(sent), _) => sent.err().map(|e| (e.why, e.never_sent)),
+            (None, Some(host)) => self
+                .daemon
+                .outbound_recorder("scheduler")
+                .send_through(&host, &key, None, |host| {
+                    let (message_id, replayed) =
+                        host.send_proactive_with_receipt(sense, chat, under, line, &[], &key)?;
+                    Ok(crate::outbound_record::Sent {
+                        message_id,
+                        replayed,
+                        said: line.into(),
+                    })
+                })
+                .err()
+                .map(|e| {
+                    let row = host.store().get_side_effect(&key);
+                    let cleared = ouro_arc::SideEffectStatus::Cleared;
+                    (
+                        e,
+                        row.is_ok_and(|row| row.is_none_or(|r| r.status == cleared)),
+                    )
+                }),
+            (None, None) => Some(("no sense host is running".into(), true)),
+        };
+        const MINUTE_MS: u64 = 60_000;
+        const DAY_MS: u64 = 24 * 60 * MINUTE_MS;
+        let waited = now_ms.saturating_sub(task.created_at_ms.unwrap_or(now_ms));
+        match failed {
+            None => ReminderVerdict::Delivered,
+            Some((e, true)) if waited < DAY_MS => {
+                // Its next run says only this, and asks no model again.
+                if let Err(e) = arc.set_flag(&fixed_line(&task.id), true, now_ms) {
+                    return ReminderVerdict::Undelivered {
+                        why,
+                        diagnostic: format!("{diagnostic} {e}"),
+                    };
+                }
+                ReminderVerdict::Retry {
+                    at_ms: now_ms.saturating_add((waited / 4).clamp(MINUTE_MS, 60 * MINUTE_MS)),
+                    why: format!("{why}, and the fixed notice didn't go out: {e}"),
+                }
+            }
+            Some((e, never_sent)) => ReminderVerdict::Undelivered {
+                diagnostic: format!(
+                    "{diagnostic} The fixed notice {}: {e}",
+                    if never_sent {
+                        "didn't go out"
+                    } else {
+                        "may not have arrived"
+                    }
+                ),
+                why,
+            },
+        }
+    }
+
     /// Whether a person's turn is still getting ready. A background turn that started beside it
     /// would take the processor, memory and disk it needs.
     fn person_first(&self) -> bool {
@@ -1504,7 +1652,9 @@ impl BackgroundScheduler {
         let waiting = self.held_up(due, now_ms);
         let held_up = waiting.is_some();
         self.waits(TASKS, waiting);
-        if held_up {
+        // Only the fixed line needs no model.
+        let runs_now = |t: &ScheduledTask| !held_up || waits_too_long(t, now_ms);
+        if held_up && !tasks.iter().any(runs_now) {
             return;
         }
 
@@ -1537,7 +1687,8 @@ impl BackgroundScheduler {
             }
             // Asked again before each run: the one before may have taken a while.
             let mut skipped_task_ids = seen_task_ids.clone();
-            let held = self.held_back(&tasks, now_ms);
+            let mut held = self.held_back(&tasks, now_ms);
+            held.extend((tasks.iter().filter(|t| !runs_now(t))).map(|t| t.id.clone()));
             skipped_task_ids.extend(kept_elsewhere.iter().cloned());
             let left = copies.map_or(Ok(Vec::new()), |c| {
                 c.take_in_tasks()?;
@@ -1571,6 +1722,11 @@ impl BackgroundScheduler {
             let occurrence_ms = claimed.task.next_run_ms.unwrap_or(now_ms);
             let run_key = crate::heart::copies::task_run(&claimed.task.id, occurrence_ms);
             seen_task_ids.push(claimed.task.id.clone());
+            // Made since the list was read.
+            if !runs_now(&claimed.task) {
+                let _ = arc.release_scheduled_task_claim(&claimed);
+                continue;
+            }
             // The previous daemon can still own the sender while the new one starts.
             if self.daemon.is_session_taken(&run_session) {
                 self.leave_busy(arc, &claimed, now_ms, report);
@@ -1844,7 +2000,9 @@ impl BackgroundScheduler {
                     "\nThat is only what this machine has. The chat is on another of your \
                          machines, so newer messages may be missing.",
                 );
-                if resolve_task_trust(&claimed.task) == Trust::Family {
+                if resolve_task_trust(&claimed.task) == Trust::Family
+                    && !claimed.task.id.starts_with("refusal-")
+                {
                     recent.push_str(&format!(
                         " Read it with `peek_session` on `{chat}` before you write."
                     ));
@@ -1875,20 +2033,33 @@ impl BackgroundScheduler {
         req.lane = scheduler_lane(&self.daemon);
         req.trust = resolve_task_trust(&claimed.task);
         req.transport = Some("scheduler".into());
-        req.clean_context = claimed.task.id.starts_with("refusal-");
+        // One that tells somebody goes on from what it already sent, so a restart can't tell them twice.
+        req.clean_context = claimed.task.id.starts_with("refusal-") && target.is_none();
         req.expects_result = job.is_some();
         let key = occurrence_key(arc, &run_session, occurrence_ms);
         req.inbound_key = Some(key.clone());
+
+        // Settled before as the fixed line, or with no model to ask: no turn runs for it.
+        let fixed = arc.flag(&fixed_line(&claimed.task.id)).unwrap_or(false)
+            || (waits_too_long(&claimed.task, now_ms)
+                && (self.daemon)
+                    .not_yet(req.lane, self.lanes.executor(req.lane).as_ref())
+                    .is_some());
 
         let mut no_model = false;
         // What a handed-off job wrote, whole: its receipt keeps only the start.
         let mut wrote = None;
         let mut failed = None;
         let mut no_result = false;
-        let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
-            .daemon
-            .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
-        {
+        let mut tried = Vec::new();
+        let mut stand_in = None;
+        let ran = if fixed {
+            Ok(Some(crate::report(&key, "refused", "No model was asked.")))
+        } else {
+            let model = self.lanes.executor(req.lane);
+            self.daemon.try_run_scheduled_turn_arc(&req, model)
+        };
+        let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match ran {
             Ok(Some(r)) => {
                 let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
                 let paid = report_is_paid_turn(&r);
@@ -1911,6 +2082,8 @@ impl BackgroundScheduler {
                     "duplicate" => "completed".into(),
                     _ => r.status,
                 };
+                tried = r.models_tried;
+                stand_in = r.stand_in;
                 (status, r.steps, summary, paid, r.delivered, waiting_on)
             }
             // Invariant 4: the run's own session is still in a turn.
@@ -2055,6 +2228,30 @@ impl BackgroundScheduler {
                 }
             }
         });
+        let verdict = match verdict {
+            Some(ReminderVerdict::Undelivered { why, diagnostic })
+                if claimed.task.id.starts_with("refusal-") =>
+            {
+                let why = (why, diagnostic);
+                Some(self.say_it_stopped(arc, &claimed.task, finished_ms, why))
+            }
+            verdict => verdict,
+        };
+
+        // The category its provider gave, when it blocked this turn.
+        let blocked =
+            (outcome_str == "refused" && !fixed).then(|| crate::left_out::category_of(arc, &key));
+        // Whether another task now tells its chat, and says so if it can't.
+        let mut passed_on = false;
+        if let (Some(category), Some(ReminderVerdict::Undelivered { .. })) = (&blocked, &verdict)
+            && !claimed.task.id.starts_with("refusal-")
+        {
+            let who = (category.as_str(), &tried[..]);
+            match crate::left_out::tell_chat(&self.daemon, arc, &claimed.task, &key, who, false) {
+                Ok(tells) => passed_on = tells,
+                Err(e) => report.errors.push(e.to_string()),
+            }
+        }
 
         // A reminder's state follows its delivery, not just how the turn ended.
         let task_outcome = match verdict {
@@ -2151,6 +2348,7 @@ impl BackgroundScheduler {
             }) => {
                 // One held for approval may still tell them once it is decided.
                 if waiting_on.is_none()
+                    && !passed_on
                     && let Err(e) = hand_off::wake_lost(arc, &claimed.task.id, finished_ms)
                 {
                     report.errors.push(e);
@@ -2203,9 +2401,10 @@ impl BackgroundScheduler {
                     };
                     let went = Went {
                         key: &key,
-                        text: wrote.as_deref(),
+                        text: wrote.as_deref().filter(|_| blocked.is_none()),
                         stopped,
-                        refused: outcome_str == "refused",
+                        blocked: (blocked.as_deref()).map(|category| (category, &tried[..])),
+                        by: stand_in.as_ref(),
                         again: again.is_some(),
                     };
                     report
@@ -2610,7 +2809,8 @@ impl BackgroundScheduler {
                             let again = self.held_back.load(Ordering::SeqCst)
                                 && !self.person_first()
                                 && self.held_back.swap(false, Ordering::SeqCst);
-                            if !fired.is_empty() || again {
+                            let tells = (self.daemon.sense_host()).is_some_and(|h| h.take_tells());
+                            if !fired.is_empty() || again || tells {
                                 let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
                                 kicked.store(true, Ordering::SeqCst);
                                 cvar.notify_all();

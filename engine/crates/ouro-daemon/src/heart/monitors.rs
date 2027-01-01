@@ -1530,6 +1530,7 @@ pub(crate) fn watch_look(
         one_shot: true,
         target_sense: None,
         target_conversation_id: None,
+        target_in_reply_to: None,
         created_by_session: Some(ctx.session_id.clone()),
         status: TASK_WATCHING.into(),
         claim_token: None,

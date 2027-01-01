@@ -1270,10 +1270,10 @@ mod tests {
             .unwrap()
             .messages;
         crate::resume::hide_refused(&store, &mut saved).unwrap();
-        assert_eq!(
-            ouro_core::message::sendable_messages(&saved),
-            [pending.message()]
-        );
+        let sent = ouro_core::message::sendable_messages(&saved);
+        assert!(sent[0].text().starts_with(ouro_core::message::LEFT_OUT));
+        assert!(!sent[0].text().contains("private"), "{}", sent[0].text());
+        assert_eq!(sent[1..], [pending.message()]);
     }
 
     #[test]

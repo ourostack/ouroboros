@@ -85,6 +85,9 @@ pub(crate) struct HandOff {
     /// The tasks it scheduled: a guest's task names the chat it serves, not the job that made it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     own: Vec<String>,
+    /// The key of its last turn, when the model provider blocked it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked: Option<String>,
     /// How its last turn ended, until the asker has been told.
     #[serde(skip_serializing_if = "Option::is_none")]
     ended: Option<Ended>,
@@ -135,11 +138,11 @@ struct Ended {
     /// Why it stopped before it was done; `None` when it finished.
     #[serde(skip_serializing_if = "Option::is_none")]
     stopped: Option<String>,
-    /// The model refused its turn.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    refused: bool,
     /// The last thing it wrote, whole.
     text: String,
+    /// That another model than the agent's own wrote it, and what to do with that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,9 +152,6 @@ struct News {
     /// It ended before it was done.
     #[serde(default)]
     stopped: bool,
-    /// The model refused it, so its request isn't put to a model again.
-    #[serde(default)]
-    refused: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +163,20 @@ enum Kind {
 }
 
 impl HandOff {
+    /// The job as its record holds it. A version before `blocked` kept `refused` with the ending and
+    /// the news, and the ending's words as they were; what it still has to tell is kept as careful.
+    fn read(mut body: Value) -> serde_json::Result<Self> {
+        let refused = |part: &str| body[part]["refused"] == true;
+        let (ended, news) = (refused("ended"), refused("news"));
+        if (ended || news) && body["blocked"].is_null() {
+            body["blocked"] = json!("a turn of an older version");
+        }
+        if ended {
+            body["ended"] = json!({"stopped": "the model refused its turn", "text": ""});
+        }
+        serde_json::from_value(body)
+    }
+
     fn tell(&mut self, kind: Kind, mut text: String) {
         // It wrote what this quotes for itself; what it asks or finishes with is for the chat.
         if kind == Kind::Quiet {
@@ -174,7 +188,6 @@ impl HandOff {
             kind,
             text,
             stopped: false,
-            refused: false,
         });
     }
 
@@ -213,19 +226,22 @@ impl HandOff {
 
     /// The news as the asker reads it: what happened, what was asked, and what to do now.
     fn body(&self, id: &str, trust: Trust, kind: Kind, text: &str) -> String {
-        let news = self.news.as_ref();
-        let refused = news.is_some_and(|n| n.refused);
-        let stopped = news.is_some_and(|n| n.stopped);
-        let mut body = format!("{text}\n\n");
-        if refused {
-            body.push_str(&format!("The job: `{id}`\n"));
-        } else {
-            body.push_str(&format!(
-                "The job: {}\nDone means: {}\n",
+        let stopped = self.news.as_ref().is_some_and(|n| n.stopped);
+        let mut body = match self.blocked.is_some() {
+            // The brief may be what was blocked, and would get this turn blocked as well. What the
+            // person wrote stays: their chat took it in, and it says which job this is.
+            true => format!(
+                "{text}\n\nThe job's brief is left out here, because the provider blocked a turn that held it. \
+                 Don't look it up: that would put the blocked words back in this turn. Go by the facts here and by what the person asked.\n"
+            ),
+            false => format!(
+                "{text}\n\nThe job: {}\nDone means: {}\n",
                 self.job, self.done_when
-            ));
-        }
-        if let Some(part_of) = &self.part_of {
+            ),
+        };
+        if self.blocked.is_none()
+            && let Some(part_of) = &self.part_of
+        {
             body.push_str(&format!("Part of: {part_of}\n"));
         }
         if let Some(words) = &self.words {
@@ -267,16 +283,15 @@ impl HandOff {
                      something, and `cancel_scheduled_task` stops it."
                 )
             }
-            Kind::Ended if refused && !stopped => "Give them the result above, and say it hasn't \
+            Kind::Ended if self.blocked.is_some() && !stopped => "Give them the result above, and say it hasn't \
                  been checked. Don't read the session of the try that was refused, and don't \
                  repeat, reword or retry what was refused."
                 .into(),
-            Kind::Ended if refused => {
-                "Tell them it stopped before it was done, and what is left as \
-                 far as you know. Don't read the job's session, and don't repeat, reword or retry \
-                 what was refused."
-                    .into()
-            }
+            Kind::Ended if self.blocked.is_some() => format!(
+                "Give them these facts, in your own words. `hand_off` {} has it go on from here, \
+                 and it can be blocked again, so give it only what is left and a different way to reach the goal, never the blocked work reworded.",
+                json!({"id": id, "say": "<what is still to do>"})
+            ),
             Kind::Ended => format!(
                 "Check this against what done means, then give them the result. `hand_off` {} has \
                  it go on from here, with all it has learned.",
@@ -314,7 +329,7 @@ const PREFIX: &str = "handoff-";
 /// The job kept for scheduled task `id`, if it is one that was handed off.
 pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<HandOff> {
     let rec = arc.get_record(KIND_HAND_OFFS, id).ok()??;
-    serde_json::from_value(rec.body).ok()
+    HandOff::read(rec.body).ok()
 }
 
 /// Whether job `id` set `task` up to go on by: a watch or a task that runs once, for no chat.
@@ -341,7 +356,7 @@ pub(crate) fn scheduled(arc: &ArcStore, session: &str, task_id: &str) -> Result<
 /// The job that set `task` up to go on by, if one did.
 fn owner(arc: &ArcStore, task: &ScheduledTask) -> ouro_arc::Result<Option<(String, HandOff)>> {
     Ok(arc.list(KIND_HAND_OFFS)?.into_iter().find_map(|rec| {
-        let job: HandOff = serde_json::from_value(rec.body).ok()?;
+        let job = HandOff::read(rec.body).ok()?;
         is_own(&rec.id, &job, task).then_some((rec.id, job))
     }))
 }
@@ -350,7 +365,7 @@ fn owner(arc: &ArcStore, task: &ScheduledTask) -> ouro_arc::Result<Option<(Strin
 pub(crate) fn owned(arc: &ArcStore, tasks: &[ScheduledTask]) -> ouro_arc::Result<HashSet<String>> {
     let mut owned = HashSet::new();
     for rec in arc.list(KIND_HAND_OFFS)? {
-        let Ok(job) = serde_json::from_value::<HandOff>(rec.body) else {
+        let Ok(job) = HandOff::read(rec.body) else {
             continue;
         };
         let own = tasks.iter().filter(|task| is_own(&rec.id, &job, task));
@@ -579,7 +594,7 @@ fn update<T>(
         ) else {
             return Ok(Err(missing()));
         };
-        let mut job: HandOff = serde_json::from_value(rec.body)?;
+        let mut job = HandOff::read(rec.body)?;
         let done = change(&mut job, &serde_json::from_value(task.body)?);
         if done.is_ok() {
             let body = serde_json::to_value(&job)?;
@@ -1038,8 +1053,10 @@ pub(crate) struct Went<'a> {
     pub text: Option<&'a str>,
     /// Why it stopped, `None` when it finished.
     pub stopped: Option<String>,
-    /// The model refused it.
-    pub refused: bool,
+    /// The category and who was asked, when the model provider blocked it.
+    pub blocked: Option<(&'a str, &'a [ouro_core::TriedModel])>,
+    /// Who wrote its result in place of the agent's own model.
+    pub by: Option<&'a ouro_core::ModelFallback>,
     /// It is tried again.
     pub again: bool,
 }
@@ -1055,6 +1072,10 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         .map(|(_, start, end)| &history[start..end])
         .unwrap_or_default();
     update(arc, id, |job, _| {
+        if went.blocked.is_some() && job.blocked.as_deref() == Some(went.key) {
+            // A daemon that stopped just after it kept this.
+            return Ok(());
+        }
         job.seen = seen;
         if went.again {
             job.stuck = went.stopped;
@@ -1064,7 +1085,17 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         // A turn picked up after a restart may never have shown it what it was told since, so only
         // what its history shows is dropped, and the rest starts it again.
         job.said.retain(|s| heard(&history, id, s.n) != Some(true));
-        let mut stopped = went.stopped;
+        let blocked = (went.blocked)
+            .map(|(category, tried)| crate::left_out::blocked_job(category, tried, turn));
+        let wrote = blocked
+            .is_some()
+            .then(|| crate::left_out::wrote(arc, went.key, turn));
+        job.blocked = blocked.is_some().then(|| went.key.to_string());
+        if blocked.is_some() {
+            // It went on after its chat was told that it had stopped.
+            job.done = false;
+        }
+        let mut stopped = blocked.or(went.stopped);
         let known = read.said.last().map_or(0, |s| s.n);
         // Words that came later start it again anyway, and these go with them.
         if job.said.last().is_none_or(|s| s.n <= known) {
@@ -1074,17 +1105,48 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
             if let Some(lost) = lost.filter(|l| !l.is_empty()) {
                 let why = stopped.get_or_insert_with(|| "its turn ended before it began".into());
                 for said in lost {
-                    why.push_str(&format!("; it didn't get to \"{}\"", said.text));
+                    if job.blocked.is_some() {
+                        why.push_str("; it didn't get to what it was last told");
+                    } else {
+                        why.push_str(&format!("; it didn't get to \"{}\"", said.text));
+                    }
                 }
             }
         }
         for said in job.said.iter_mut().filter(|s| s.n <= known) {
             said.tried = true;
         }
-        job.ended = Some(Ended {
-            refused: went.refused,
-            ..ending(turn, went.text, stopped)
-        });
+        let mut ended = match wrote {
+            // Even an empty write is no reason to fetch the raw text of a blocked turn.
+            Some(text) => Ended {
+                text,
+                stopped,
+                by: None,
+            },
+            None => ending(turn, went.text, stopped),
+        };
+        if ended.stopped.is_none() && !ended.text.trim().is_empty() {
+            ended.by = went.by.map(ouro_core::ModelFallback::told);
+        }
+        // News that still waits is of the stop before this one, and would be all they hear.
+        let waits = (job.news.as_ref())
+            .filter(|n| went.blocked.is_some() && n.kind == Kind::Ended)
+            .map(|n| {
+                let text = format!(
+                    "{}\n\nIt has gone on since. {}",
+                    crate::left_out::unblocked(arc, went.key, &n.text),
+                    how_it_ended(&ended)
+                );
+                // A result in it still counts.
+                (text, n.stopped)
+            });
+        job.ended = Some(ended);
+        if let Some((text, stopped)) = waits {
+            job.tell(Kind::Ended, text);
+            if let Some(news) = &mut job.news {
+                news.stopped = stopped;
+            }
+        }
         Ok(())
     })
 }
@@ -1108,8 +1170,8 @@ fn ending(history: &[Message], text: Option<&str>, stopped: Option<String>) -> E
     };
     Ended {
         stopped,
-        refused: false,
         text,
+        by: None,
     }
 }
 
@@ -1176,7 +1238,7 @@ pub(crate) fn scan(
     let elsewhere = arc.elsewhere();
     let mut rows = Vec::new();
     for rec in arc.list(KIND_HAND_OFFS)? {
-        let job: HandOff = match serde_json::from_value(rec.body) {
+        let job = match HandOff::read(rec.body) {
             Ok(job) => job,
             Err(e) => {
                 scan.errors.push(format!("job `{}`: {e}", rec.id));
@@ -1250,13 +1312,14 @@ pub(crate) fn scan(
                 )
             }
         };
-        let ends = tries.iter().filter_map(|i| rows[*i].job.ended.as_ref());
-        let refused = ends.clone().any(|e| e.refused);
+        rows[at].job.blocked = tries.iter().find_map(|i| rows[*i].job.blocked.clone());
         // One result is enough for the work to be done.
-        let stopped = !ends.clone().any(|e| e.stopped.is_none());
+        let stopped = !(tries.iter())
+            .filter_map(|i| rows[*i].job.ended.as_ref())
+            .any(|e| e.stopped.is_none());
         rows[at].job.tell(Kind::Ended, text);
         if let Some(news) = &mut rows[at].job.news {
-            (news.stopped, news.refused) = (stopped, refused);
+            news.stopped = stopped;
         }
         for i in tries {
             let ended = rows[i].job.ended.clone();
@@ -1305,10 +1368,7 @@ pub(crate) fn wrote(arc: &ArcStore, id: &str, machine: Option<&str>) -> Option<V
 
 fn how_it_ended(ended: &Ended) -> String {
     let text = ended.text.trim();
-    if ended.refused {
-        return "It stopped early: the model refused its turn.".into();
-    }
-    match (&ended.stopped, text.is_empty()) {
+    let how = match (&ended.stopped, text.is_empty()) {
         (None, false) => format!("It finished, and says:\n{text}"),
         (None, true) => "It ended without writing a result.".into(),
         (Some(why), true) => {
@@ -1319,6 +1379,10 @@ fn how_it_ended(ended: &Ended) -> String {
              wrote:\n{}",
             without_keys(text)
         ),
+    };
+    match &ended.by {
+        Some(by) => format!("{how}\n\n{by}"),
+        None => how,
     }
 }
 
@@ -1405,6 +1469,7 @@ fn step(
             task.next_run_ms = Some(now_ms.max(after_last));
             (job.began_ms, job.moved_ms) = (now_ms.max(1), now_ms);
             (job.quiet, job.stuck, job.ended) = (false, None, None);
+            job.blocked = None;
         }
         // What it waited for is gone, so it is over.
         TASK_WATCHING
@@ -1529,8 +1594,7 @@ fn wake(
     }
     let mut wake = arc.wake_task(
         format!("wake-{}-{}", row.id, row.job.news_n),
-        match news.refused {
-            // The title is the start of the job.
+        match row.job.blocked.is_some() {
             true => what.into(),
             false => format!("{what}: {}", task.body.title),
         },
@@ -1542,13 +1606,14 @@ fn wake(
     if let Some(to) = &row.job.answer_to {
         wake.target_sense = text(to, "sense").map(Into::into);
         wake.target_conversation_id = text(to, "conversation_id").map(Into::into);
+        wake.target_in_reply_to = text(to, "in_reply_to").map(Into::into);
     }
     row.job.wake = Some(Wake {
         id: wake.id.clone(),
         kind: news.kind,
         stopped: news.stopped,
         // With a result to give, there is something to read.
-        refused: news.refused && news.stopped,
+        refused: row.job.blocked.is_some() && news.stopped,
         lost_ms: 0,
     });
     row.job.told();
@@ -1578,6 +1643,21 @@ pub(crate) fn wake_lost(arc: &ArcStore, wake_id: &str, now_ms: u64) -> Result<()
     })
 }
 
+/// Whether the chat `to` may get a fixed line in place of reminder `wake_id`. News of a job goes
+/// only to the chat that asked for it, unless the job's trust reaches every chat.
+pub(crate) fn may_tell(arc: &ArcStore, wake_id: &str, to: (&str, &str)) -> bool {
+    let job = wake_id
+        .strip_prefix("wake-")
+        .and_then(|rest| rest.rsplit_once('-'))
+        .filter(|(id, _)| of(arc, id).is_some());
+    let Some((id, _)) = job else { return true };
+    let Ok(Some(task)) = arc.get_scheduled_task(id) else {
+        return false;
+    };
+    resolve_task_trust(&task.body) == Trust::Family
+        || super::asks::chat_of(arc, &task.body).is_some_and(|(s, c)| (&*s, &*c) == to)
+}
+
 /// A job whose end or question reached nobody, for the board. It holds none of the job's words:
 /// they may be what a model refused.
 pub(crate) struct Unheard {
@@ -1597,7 +1677,7 @@ pub(crate) fn unheard(arc: &ArcStore) -> Vec<Unheard> {
     let elsewhere = arc.elsewhere();
     let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
     let jobs = jobs.filter_map(|rec| {
-        let job: HandOff = serde_json::from_value(rec.body).ok()?;
+        let job = HandOff::read(rec.body).ok()?;
         // One that went quiet still works, and its end is told.
         let wake = job
             .wake
@@ -1799,7 +1879,7 @@ fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
 fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandOff)> {
     let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
     let jobs = jobs.filter_map(|rec| {
-        let job: HandOff = serde_json::from_value(rec.body).ok()?;
+        let job = HandOff::read(rec.body).ok()?;
         if job.done || job.asker != session || job.asked.is_some() {
             return None;
         }
@@ -1911,5 +1991,68 @@ mod turn_tests {
         assert_eq!(scan.fired, ["wake-job-1"]);
         let wake = arc.get_scheduled_task("wake-job-1").unwrap().unwrap();
         assert!(wake.body.prompt.contains("Which one?"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// It was refused before an update, and its chat hears of it after.
+    #[test]
+    fn what_an_older_version_kept_of_a_refusal_stays_out() {
+        let mut body = serde_json::to_value(HandOff {
+            job: "the brief".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        body["news"] = json!({"kind": "ended", "text": "", "stopped": true, "refused": true});
+        body["ended"] = json!({"stopped": "why", "refused": true, "text": "the words"});
+        let job = HandOff::read(body).unwrap();
+        let told = job.body("handoff-1", Trust::Family, Kind::Ended, "It stopped.");
+        assert!(!told.contains("the brief"), "{told}");
+        let ended = how_it_ended(job.ended.as_ref().unwrap());
+        assert!(!ended.contains("the words"), "{ended}");
+    }
+
+    /// Its chat is busy and hasn't heard yet that the job stopped for a yes, when the job goes on
+    /// and is blocked. One piece of news holds both, and keeping the block twice adds nothing.
+    #[test]
+    fn a_block_joins_news_that_still_waits() {
+        for stopped in [true, false] {
+            a_block_joins(stopped);
+        }
+    }
+
+    /// `stopped` is `false` when another try's result is in the news that waits.
+    fn a_block_joins(stopped: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let mut job = HandOff::default();
+        job.tell(Kind::Ended, "It waits for a yes.".into());
+        job.news.as_mut().unwrap().stopped = stopped;
+        let body = serde_json::to_value(&job).unwrap();
+        arc.put_record(KIND_HAND_OFFS, "handoff-1", &body).unwrap();
+        let task = arc.wake_task("handoff-1".into(), "Trams".into(), "Go".into(), "family", 1);
+        arc.create_scheduled_task(&task).unwrap();
+        for _ in 0..2 {
+            let blocked = Went {
+                key: "k",
+                text: None,
+                stopped: None,
+                blocked: Some(("cyber", &[])),
+                by: None,
+                again: false,
+            };
+            went(&arc, "handoff-1", &job, blocked).unwrap();
+            let kept = of(&arc, "handoff-1").unwrap();
+            assert_eq!(kept.news_n, 2);
+            let news = kept.news.unwrap();
+            assert_eq!(news.stopped, stopped);
+            let text = news.text;
+            assert!(text.starts_with("It waits for a yes."), "{text}");
+            assert!(text.contains("safety check blocked its turn"), "{text}");
+        }
     }
 }

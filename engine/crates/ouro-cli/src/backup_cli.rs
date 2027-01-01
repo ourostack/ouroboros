@@ -733,6 +733,7 @@ fn check(db: &Path) -> Checked {
     let opts = QueryOptions {
         max_rows: MAX_PROBLEMS,
         max_bytes: DEFAULT_QUERY_MAX_BYTES,
+        without_blocked: false,
     };
     let mut problems = Vec::new();
     let mut note = |problem: String| {

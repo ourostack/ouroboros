@@ -292,6 +292,7 @@ fn stored_task(id: &str, schedule: &str, last_run: Option<&str>, next: &str) -> 
         one_shot: schedule.ends_with('Z'),
         target_sense: None,
         target_conversation_id: None,
+        target_in_reply_to: None,
         created_by_session: None,
         status: "active".into(),
         claim_token: None,

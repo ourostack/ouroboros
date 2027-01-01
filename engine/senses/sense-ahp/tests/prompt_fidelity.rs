@@ -303,6 +303,7 @@ impl Rig {
                 QueryOptions {
                     max_rows: 1,
                     max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                    without_blocked: false,
                 },
             )
             .unwrap();

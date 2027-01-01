@@ -387,7 +387,10 @@ impl RetryingStream {
     fn wait(&mut self, error: ModelError) -> Result<(), ModelError> {
         let exec = &self.executor;
         self.tries.failed(&error, self.cancel.times_heard());
+        // A blocked request goes to the next model as it was, never with words added to it.
+        let begun = self.request.is_handed_over() && !self.emitted_text.is_empty();
         if !is_retryable(&error)
+            || begun
             || (!exec.retry_connections && matches!(error, ModelError::Unreachable(_)))
         {
             return Err(error);

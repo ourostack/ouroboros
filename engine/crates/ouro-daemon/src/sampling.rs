@@ -76,8 +76,19 @@ impl LaneSampler {
                 .and_then(ouro_core::collect_response)
         };
         let mut answer = ask(request);
-        if let Err(ouro_core::ModelError::RefusedForNow { fallback, .. }) = &answer {
-            request.fallback = Some(fallback.clone());
+        loop {
+            let next = match (&answer, request.fallback.take()) {
+                (Err(ouro_core::ModelError::RefusedForNow { fallback, .. }), _) => {
+                    Some(fallback.as_ref().clone())
+                }
+                (Err(e), Some(asked)) if e.is_outage() => asked.passed_over().1,
+                (_, asked) => {
+                    request.fallback = asked;
+                    break;
+                }
+            };
+            let Some(next) = next else { break };
+            request.fallback = Some(next);
             answer = ask(request);
         }
         answer.map_err(|e| format!("the agent's inner lane failed: {e}"))
@@ -264,13 +275,18 @@ mod tests {
         ) -> Result<ModelStream, ModelError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if request.fallback.is_none() || self.refuses_again {
-                let refusal = ModelError::RefusedForNow {
-                    category: "blocked".into(),
-                    fallback: ouro_core::ModelFallback {
-                        from: "inner-model".into(),
-                        to: "older-model".into(),
-                        answered: false,
-                    },
+                // A provider names each model once, so a refusal by the last one is final.
+                let refusal = if request.fallback.is_some() {
+                    ModelError::Refused("blocked".into())
+                } else {
+                    ModelError::RefusedForNow {
+                        category: "blocked".into(),
+                        fallback: Box::new(ouro_core::ModelFallback {
+                            from: "inner-model".into(),
+                            to: "older-model".into(),
+                            ..Default::default()
+                        }),
+                    }
                 };
                 return if self.streaming {
                     Ok(Box::new(std::iter::once(Err(refusal))))

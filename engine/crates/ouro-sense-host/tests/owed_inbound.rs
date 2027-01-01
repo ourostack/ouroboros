@@ -646,10 +646,19 @@ fn a_recovery_turns_reply_held_by_a_second_pause_goes_out_once_at_the_next_resum
 
 #[test]
 fn a_refusal_a_second_pause_held_is_kept_as_undelivered() {
-    let (d, client, rec, seen) = held_by_a_pause_on(model(|_| TurnReply::Refused {
-        reason: "declined".into(),
-        already_sent: false,
+    // The agent can't tell them itself while its sends are paused, so the fixed notice goes to
+    // whoever saw an answer begin.
+    let store = Arc::new(std::sync::OnceLock::<ArcStore>::new());
+    let pauses = store.clone();
+    let (d, client, rec, seen) = held_by_a_pause_on(model(move |_| {
+        let store = pauses.get().unwrap();
+        store.set_flag("paused", true, T15 + HOUR + 1).unwrap();
+        TurnReply::Refused {
+            reason: "declined".into(),
+            already_sent: true,
+        }
     }));
+    assert!(store.set(d.rig.store.clone()).is_ok());
     paused_during_the_next_send(&d, &rec, "paused", RpcError::paused("sense is paused"));
     resume(&d, &rec, "paused");
     let turn = seen.lock().unwrap()[0].inbound_key.clone().unwrap();
