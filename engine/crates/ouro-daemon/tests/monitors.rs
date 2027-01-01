@@ -2881,8 +2881,8 @@ fn tools_that_spend_a_turn_per_wake_point_to_a_shell_script() {
         ("schedule_task", "on_event", "`shell` wake_on: line"),
         ("schedule_task", "cron", "a model turn"),
         ("tune_habit", "cadence", "a model turn"),
-        ("shell", "wake_on", "only when something changed"),
-        ("shell", "wake_on", "started again from the top"),
+        ("shell", "wake_on", "prints only what needs your decision"),
+        ("shell", "wake_on", "starts it again from the top"),
     ] {
         let tool = tools.iter().find(|t| t.name == tool).unwrap();
         let text = tool.input_schema["properties"][param]["description"].as_str();

@@ -275,12 +275,12 @@ impl ToolExecutor for Hidden {
         tools.retain(|d| seen.insert(d.name.clone()));
         let mut search = ToolDescriptor::new(
             available_tool_name("find_tools", &tools),
-            "Your other tools, listed below. If one fits the job, load it here and use it before you try shell: shell can't see most of what these reach. Search here before you say you can't do something, too; it also knows connectors that aren't set up. Give names from the list, or need in a few words, then call what it finds.",
+            "Your other tools. If one below fits the job, load it here and use it before you try shell, which can't see most of what these reach. Search here before you say you can't do something, too; it also knows connectors that aren't set up. Give names from the list, or need in a few words, then call what it finds.",
             json!({
                 "type":"object",
                 "properties":{
-                    "need":{"type":"string","description":"What you need to do, in a few words."},
-                    "names":{"type":"array","items":{"type":"string"},"description":"Names from the list."}
+                    "need":{"type":"string"},
+                    "names":{"type":"array","items":{"type":"string"}}
                 },
                 "additionalProperties":false
             }),
@@ -295,7 +295,7 @@ impl ToolExecutor for Hidden {
             self.defer(catalog);
             if self.skills.is_some() && catalog.iter().any(|t| t.name == "load_skill") {
                 find.description
-                    .push_str(" For skills and how-tos, call load_skill by name.");
+                    .push_str(" For skills, call load_skill by name.");
             }
             find.description.push_str(&list(catalog));
         }
@@ -337,7 +337,7 @@ fn list(tools: &[ToolDescriptor]) -> String {
     }
     let mut out = String::new();
     if let Some(own) = servers.remove("") {
-        out = format!("\nbuilt in: {}", Vec::from_iter(own).join(", "));
+        out = format!("\nbuilt in: {}", Vec::from_iter(own).join(" "));
     }
     let mut lines: Vec<(Vec<&str>, BTreeSet<&str>)> = Vec::new();
     for (server, names) in servers {
@@ -350,7 +350,7 @@ fn list(tools: &[ToolDescriptor]) -> String {
         out.push_str("\nFrom MCP servers, each called mcp__<server>__<tool>:");
     }
     for (servers, names) in lines {
-        let names = Vec::from_iter(names).join(", ");
+        let names = Vec::from_iter(names).join(" ");
         out.push_str(&format!("\n{}: {names}", servers.join(", ")));
     }
     out

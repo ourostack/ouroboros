@@ -12,3 +12,6 @@ jobs:
       actions: write
       contents: read
     uses: ourostack/.github/.github/workflows/orphan-runs-reusable.yml@main
+    with:
+      # Once a group has landed, its push publishes the release this builds: engine/tools/release_ahead.py.
+      keep-landed: rust-v2-release.yml

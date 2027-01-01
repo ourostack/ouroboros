@@ -937,14 +937,13 @@ impl ToolExecutor for SkillTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "load_skill",
-                "Load one skill's full instructions by name, from built-in, bundle or plugin skills.",
+                "Load a skill's full instructions.",
                 json!({
                     "type": "object",
                     "required": ["name"],
                     "properties": {
                         "name": {
-                            "type": "string",
-                            "description": "Exact skill name, from the skills in your instructions or list_skills (for example `skill-management`)."
+                            "type": "string"
                         }
                     }
                 }),

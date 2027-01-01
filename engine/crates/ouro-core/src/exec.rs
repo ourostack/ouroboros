@@ -485,6 +485,10 @@ struct TurnSignals {
     steering: Mutex<Steering>,
     /// Whether what its next model request needs has been gathered.
     ready: AtomicBool,
+    /// Whether somebody waits on the turn and it hasn't written to them yet.
+    unheard: AtomicBool,
+    /// [`CancelToken::is_look`]
+    look: bool,
     beats: AtomicU64,
     /// How many times something came back from a model's provider.
     heard: AtomicU64,
@@ -754,6 +758,27 @@ impl CancelToken {
         handle
     }
 
+    /// A handle of its own for a call that may go on without its turn, because its tool was listed
+    /// as one that only looks. `granted` is as for [`CancelToken::for_call`].
+    pub fn for_look(granted: bool) -> Self {
+        let turn = TurnSignals {
+            look: true,
+            ..TurnSignals::default()
+        };
+        Self(
+            Arc::new(turn),
+            granted,
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    /// Whether the call may only look. It can outlive its turn and be made twice, so an executor
+    /// whose tool changes something by now must not run it.
+    pub fn is_look(&self) -> bool {
+        self.0.root().look
+    }
+
     /// Whether a standing grant covers the call this handle was made for. When it doesn't, and
     /// [`ToolContext::approved`] is false too, the policy saw a tool that needs no approval, so
     /// an executor whose tool needs it by now must not run the call.
@@ -824,6 +849,16 @@ impl CancelToken {
     /// Whether the turn is getting ready, step by step, to ask its model.
     pub fn getting_ready(&self) -> bool {
         !self.0.root().ready.load(Ordering::SeqCst)
+    }
+
+    /// Says whether somebody waits on the turn and has had no word since they wrote.
+    pub(crate) fn set_unheard(&self, unheard: bool) {
+        self.0.root().unheard.store(unheard, Ordering::SeqCst);
+    }
+
+    /// Whether somebody waits on the turn and has had no word since they wrote.
+    pub fn is_unheard(&self) -> bool {
+        self.0.root().unheard.load(Ordering::SeqCst)
     }
 
     /// Marks progress: the turn beats as each step of getting ready ends, the turn loop as each
