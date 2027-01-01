@@ -4868,6 +4868,17 @@ fn restart_in(
             continue;
         }
         let agent = status["agent"].as_str().unwrap_or_default();
+        // Another restart would stop the new daemon and have the same call to wait for.
+        if behind == ["sense-voice"]
+            && doctor_build::on_a_call(&status)
+            && launchd::restarting(&launchd::system, agent)
+        {
+            text.push_str(&format!(
+                ". {agent} is on a phone call, and its voice sense moves to this build when that ends"
+            ));
+            receipts.push(json!({"agent": agent, "behind": behind, "restart_submitted": false}));
+            continue;
+        }
         let command = format!(
             "{TOOL_NAME} restart --agent {}",
             memory_cli::shell_word(agent)
