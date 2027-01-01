@@ -29,7 +29,7 @@ export const PARSER_FLAGS: readonly string[] = [
   "--notify-session", "--number", "--oauth-token", "--observe-only", "--occasion", "--oom-score-adj", "--operation-id", "--out",
   "--output", "--output-file", "--owner-alone", "--owner-name", "--participants", "--path",
   "--payload", "--persist", "--port", "--pr", "--prefix", "--print", "--priority", "--process", "--profile", "--provider",
-  "--public-field", "--public-url", "--question", "--reason", "--replay-output", "--repo-path", "--report",
+  "--public-field", "--public-url", "--question", "--realtime-model", "--reason", "--replay-output", "--repo-path", "--report",
   "--report-title", "--request-id", "--require-sense", "--reserve-mb", "--role", "--root", "--rotate-missing-mail-keys",
   "--run-id", "--save-from", "--scope", "--secret-field", "--secret-file", "--secret-stdin", "--server", "--server-url", "--session", "--setup-token",
   "--silent-consent", "--since", "--socket", "--source", "--speech-model", "--state", "--status", "--store", "--strict", "--summary",

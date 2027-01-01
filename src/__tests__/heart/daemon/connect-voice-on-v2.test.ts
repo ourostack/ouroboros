@@ -332,15 +332,15 @@ describe("ouro connect voice on ouro-v2", () => {
   it("gives a line a speech model with the keys it has", async () => {
     setUp()
     const here = mac(["voice"], works)
-    await here.connect("voice", "--speech-model", "gpt-4o-mini-tts")
-    expect(here.handed()).toEqual([["--listen 127.0.0.1:18777 --speech-model gpt-4o-mini-tts", { was: [] }]])
+    await here.connect("voice", "--speech-model", "gpt-4o-mini-tts", "--realtime-model", "gpt-realtime-2.1")
+    expect(here.handed()).toEqual([["--listen 127.0.0.1:18777 --speech-model gpt-4o-mini-tts --realtime-model gpt-realtime-2.1", { was: [] }]])
     expect(asked(here.deps)).toBe("")
   })
 
   it("refuses its flags where they do nothing", async () => {
-    const flags = [["--account-sid", SID], ["--number", "+1"], ["--voice", "ash"], ["--speech-model", "tts-1"], ["--port", "1"], ["--public-url", URL_]] as const
-    for (const [flag, value] of flags.slice(0, 4)) {
-      expect(() => parseOuroCommand(["connect", "a2a", flag, value])).toThrow("--account-sid, --number, --voice and --speech-model require `ouro connect voice`.")
+    const flags = [["--account-sid", SID], ["--number", "+1"], ["--voice", "ash"], ["--speech-model", "tts-1"], ["--realtime-model", "r"], ["--port", "1"], ["--public-url", URL_]] as const
+    for (const [flag, value] of flags.slice(0, 5)) {
+      expect(() => parseOuroCommand(["connect", "a2a", flag, value])).toThrow("--account-sid, --number, --voice, --speech-model and --realtime-model require `ouro connect voice`.")
     }
     on("linux")
     for (const [flag, value] of flags) {

@@ -818,6 +818,10 @@ const COMMANDS: &[Command] = &[
                 "speech-model",
                 "With --connect voice: the OpenAI model that reads its replies aloud (default: the one it has; for a new line, gpt-4o-mini-tts if the key can use it); `none` for the Realtime model",
             ),
+            Flag::str_opt(
+                "realtime-model",
+                "With --connect voice: the OpenAI model that holds calls by itself, so callers don't wait for a turn (default: the one it has; for a new line, gpt-realtime-2.1 if the key can use it); `none` to have a turn write every reply",
+            ),
             Flag::bool_opt(
                 "rotate-missing-mail-keys",
                 "With --connect mail: give the mailbox a new key when the one it has is not on this Mac",
@@ -6449,6 +6453,7 @@ fn execute_for_bundle(
                     "number",
                     "voice",
                     "speech-model",
+                    "realtime-model",
                 ],
                 _ => &[],
             };
@@ -6464,6 +6469,7 @@ fn execute_for_bundle(
                 "number",
                 "voice",
                 "speech-model",
+                "realtime-model",
             ]
             .into_iter()
             .filter(|f| has(p, f));
@@ -6565,6 +6571,7 @@ fn execute_for_bundle(
                         number: flag(p, "number"),
                         voice: flag(p, "voice"),
                         speech_model: flag(p, "speech-model"),
+                        realtime_model: flag(p, "realtime-model"),
                     };
                     return Ok(sense_connect::voice(&daemon, given, &line));
                 }

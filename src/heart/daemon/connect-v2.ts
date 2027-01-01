@@ -592,7 +592,7 @@ async function connectMail(agent: string, command: ConnectCommand, deps: OuroCli
 }
 
 function voiceFlag(command: ConnectCommand): string | undefined {
-  return command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : command.speechModel !== undefined ? "--speech-model" : a2aFlag(command)
+  return command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : command.speechModel !== undefined ? "--speech-model" : command.realtimeModel !== undefined ? "--realtime-model" : a2aFlag(command)
 }
 
 /** The port `ouro-v2` takes calls on when nothing says another, as v1's setup steps named it. */
@@ -661,7 +661,7 @@ async function v1Voice(agent: string, deps: OuroCliDeps): Promise<{ had: V1Voice
 }
 
 /** Has ouro-v2 check the phone line and set up what isn't. What isn't given stays as ouro-v2 has it here. */
-function setUpVoice(agent: string, listen: string, line: { account?: string; publicUrl?: string; number?: string; voice?: string; speechModel?: string }, secrets: PhoneSecrets, v1: { was: string[]; keys?: PhoneSecrets }, deps: OuroCliDeps): Promise<string> {
+function setUpVoice(agent: string, listen: string, line: { account?: string; publicUrl?: string; number?: string; voice?: string; speechModel?: string; realtimeModel?: string }, secrets: PhoneSecrets, v1: { was: string[]; keys?: PhoneSecrets }, deps: OuroCliDeps): Promise<string> {
   return runOnV2(agent, "senses", [
     "--connect", "voice", "--listen", listen,
     ...(line.account ? ["--account-sid", line.account] : []),
@@ -669,6 +669,7 @@ function setUpVoice(agent: string, listen: string, line: { account?: string; pub
     ...(line.number ? ["--number", line.number] : []),
     ...(line.voice ? ["--voice", line.voice] : []),
     ...(line.speechModel ? ["--speech-model", line.speechModel] : []),
+    ...(line.realtimeModel ? ["--realtime-model", line.realtimeModel] : []),
   ], "nothing was changed", deps, JSON.stringify({ ...secrets, v1: v1.keys, was: v1.was }))
 }
 
@@ -732,7 +733,7 @@ async function connectVoice(agent: string, command: ConnectCommand, deps: OuroCl
     secrets = {}
     if (!now) deps.writeStdout(`Using the Twilio account and OpenAI key ${agent} had on v1. For new ones, add --api-key-file <path, or /dev/stdin>.`)
   }
-  return setUpVoice(agent, listen, { account, publicUrl, number: command.number, voice: command.voice ?? had.voice, speechModel: command.speechModel }, secrets, { was: had.was, keys: now ? undefined : kept }, deps)
+  return setUpVoice(agent, listen, { account, publicUrl, number: command.number, voice: command.voice ?? had.voice, speechModel: command.speechModel, realtimeModel: command.realtimeModel }, secrets, { was: had.was, keys: now ? undefined : kept }, deps)
 }
 
 function a2aFlag(command: ConnectCommand): string | undefined {
