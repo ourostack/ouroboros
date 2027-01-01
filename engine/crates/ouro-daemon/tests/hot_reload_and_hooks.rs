@@ -111,7 +111,8 @@ fn preparation_names_the_delayed_startup_hook_without_recording_contents() {
             assert!(phases[delayed].as_u64().unwrap() >= 100, "{measured:?}");
         }
         let stored = serde_json::to_string(&measured).unwrap();
-        assert!(!stored.contains("private-session") && !stored.contains("private-message"));
+        assert_eq!(measured.attrs["session_id"], "private-session");
+        assert!(!stored.contains("private-message"));
         println!("startup control={phase}: {stored}");
     }
 }

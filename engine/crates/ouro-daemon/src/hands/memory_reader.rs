@@ -9,7 +9,7 @@ use ouro_arc::{
     hide_secrets, warning_places,
 };
 use ouro_core::redact::SecretRedactor;
-use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn};
 use ouro_core::{Alive, CancelToken, Effort, Message, ModelExecutor, ModelRequest, ModelResponse};
 use ouro_mind::bundle::LaneName;
 use std::fmt::Write as _;
@@ -424,9 +424,11 @@ impl MemoryReader {
         let asking = cancel.child();
         let (send, answer) = mpsc::channel();
         let (asker, token) = (Arc::clone(&self.model), asking.clone());
+        let turn = Turn::current();
         std::thread::Builder::new()
             .name("memory-reader".into())
             .spawn(move || {
+                let _turn = Turn::enter(turn);
                 let _ = send.send(asker.ask(&request, &token));
             })
             .map_err(|e| format!("it couldn't start: {e}"))?;
@@ -459,6 +461,8 @@ mod tests {
     struct Model {
         answer: Option<&'static str>,
         asked: AtomicUsize,
+        /// The turn it was last asked in.
+        turn: Mutex<Option<Turn>>,
     }
 
     impl ModelExecutor for Model {
@@ -468,6 +472,7 @@ mod tests {
             stop: &CancelToken,
         ) -> Result<ModelStream, ModelError> {
             self.asked.fetch_add(1, Ordering::SeqCst);
+            *self.turn.lock().unwrap() = Turn::current();
             if let Some(answer) = self.answer {
                 let usage = ouro_core::Usage {
                     input_tokens: 70,
@@ -488,7 +493,12 @@ mod tests {
 
     fn reader(answer: Option<&'static str>) -> (MemoryReader, Arc<Model>, Arc<MemorySink>) {
         let asked = AtomicUsize::new(0);
-        let model = Arc::new(Model { answer, asked });
+        let turn = Mutex::default();
+        let model = Arc::new(Model {
+            answer,
+            asked,
+            turn,
+        });
         let lanes = LaneExecutorRegistry::new(Arc::clone(&model) as _);
         let sampler = LaneSampler::new(Arc::new(Mutex::new(Some(lanes))), "m");
         let sink = Arc::new(MemorySink::default());
@@ -604,9 +614,12 @@ mod tests {
         let (reader, model, sink) = reader(Some("[3, 2]"));
         let lines = ["exact", "b", "c"];
         let mut warned = found(Some(0), &lines);
+        let asked_in = Turn::new("cli:robin", 0);
+        let _turn = Turn::enter(Some(asked_in.clone()));
         warned.hits[0].found_as = Some(FoundAs::Warning);
         let shown = pick(&reader, warned, 2, LONG, &turn).unwrap();
         assert_eq!(shown, ["c", "exact"]);
+        assert_eq!(*model.turn.lock().unwrap(), Some(asked_in));
         let shown = pick(&reader, found(None, &lines), 2, LONG, &turn).unwrap();
         assert_eq!(shown, ["c", "b"]);
         assert_eq!(sink.events()[0].attrs["input_tokens"], 70);

@@ -1,4 +1,4 @@
-use ouro_core::telemetry::{MemorySink, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{MemorySink, TelemetryEvent, TelemetrySink, Turn};
 use ouro_core::*;
 use ouro_providers::{RecordingSleeper, RetryPolicy, RetryingExecutor};
 use std::io::{self, Read};
@@ -59,6 +59,7 @@ struct Sink {
 
 impl TelemetrySink for Sink {
     fn emit(&self, event: TelemetryEvent) {
+        let event = event.in_turn();
         if event.name == "silent_chat_discarded_usage" {
             self.discarded.send(event.clone()).unwrap();
         }
@@ -77,8 +78,10 @@ struct Asked {
 fn ask(executor: &RetryingExecutor, request: ModelRequest, cancel: &CancelToken) -> ModelStream {
     let executor = executor.clone();
     let token = cancel.clone();
+    let turn = Turn::current();
     Box::new(Asked {
         asking: Some(std::thread::spawn(move || {
+            let _turn = Turn::enter(turn);
             token.call_model(&executor, &request, None)
         })),
         stream: None,
@@ -294,6 +297,11 @@ fn what_a_request_let_go_for_a_first_word_used_is_recorded() {
     rig.usage(1);
     let turn = CancelToken::new();
     turn.set_turn_id(42);
+    let _turn = Turn::enter(Some(Turn {
+        id: 42,
+        session: "cli:robin".into(),
+        began_ms: 0,
+    }));
     rig.cancel = turn.child_until(std::time::Instant::now() + WATCHDOG / 5);
     let stream = rig.stream(true);
     rig.start();
@@ -305,6 +313,7 @@ fn what_a_request_let_go_for_a_first_word_used_is_recorded() {
     assert_eq!(discarded.attrs["output_tokens"], 7);
     assert_eq!(discarded.attrs["usage_complete"], false);
     assert_eq!(discarded.attrs["turn_id"], 42);
+    assert_eq!(discarded.attrs["session_id"], "cli:robin");
 }
 
 /// The same request, told that it goes out beside another.
