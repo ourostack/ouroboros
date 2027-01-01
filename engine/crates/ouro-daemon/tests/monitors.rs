@@ -380,11 +380,13 @@ fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss(
     w.daemon.run_turn(&req, &board).unwrap();
     let seen = board.context.into_inner().unwrap();
     assert!(
-        seen.contains(&format!("watch {id} is paused: \"Check site/build\"")),
+        seen.contains("- paused watches: 1. `list_scheduled_tasks {}`"),
         "{seen}"
     );
     assert!(
-        !seen.contains("wakes me") && !seen.contains("may cover some"),
+        !seen.contains("set to wake me: 0")
+            && !seen.contains("keeping an ask")
+            && !seen.contains("may cover some"),
         "{seen}"
     );
     let quiet = || {

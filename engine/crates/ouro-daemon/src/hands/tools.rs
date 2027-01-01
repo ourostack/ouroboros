@@ -1235,6 +1235,17 @@ impl DaemonTools {
                 out["chat"] = json!(chat);
             }
         }
+        if session.is_none() {
+            let others = running.iter().filter(|t| t.session_id != ctx.session_id);
+            let others = others.map(|t| {
+                json!({
+                    "session": t.session_id,
+                    "chat": labels.session(&t.session_id).name,
+                    "for_s": now.saturating_sub(t.started_ms) / 1000,
+                })
+            });
+            out["running"] = others.collect();
+        }
         if let Some(session) = session.as_ref().filter(|_| out_of_date.is_none()) {
             out["running"] = running
                 .iter()
@@ -2610,7 +2621,7 @@ impl ToolExecutor for DaemonTools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "session": {"type": "string", "description": "The session, by its name or its id on the now board. A name several share means the one newest on your board; the result lists the rest in `same_name`. Leave it out to read every session together."},
+                        "session": {"type": "string", "description": "The session, by its name or its id on the now board. A name several share means the one newest on your board; the result lists the rest in `same_name`. Leave it out to read every session together, with each other turn in flight under `running`."},
                         "since": {"type": "string", "description": "From here on: a time (`2026-12-22T00:13:00Z`) or a message id. From the beginning by default."},
                         "until": {"type": "string", "description": "Before here: a time or a message id. Now by default."},
                         "limit": {"type": "integer", "minimum": 1, "description": "How many; 20 by default."},

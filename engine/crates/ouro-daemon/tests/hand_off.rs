@@ -789,11 +789,9 @@ fn a_job_that_opens_with_its_step_is_seen_to_have_it() {
     job["job"] = json!("Promise-Step: trams#1\nPromise-Step: trams#2\nCompare tram A and tram B.");
     let id = w.hand_off(&job).remove(0);
 
-    let mut req = TurnRequest::new("cli:later", "Who has what?");
-    req.trust = Trust::Family;
-    let model = ScriptedModel::new(|_, _| Ok(say("The job.")));
-    w.daemon.run_turn_arc(&req, model.clone()).unwrap();
-    let read = newest_prompt(&model.requests()[0]);
+    let read = w
+        .tool(Trust::Family, "track_promise", &json!({"action": "list"}))
+        .0;
     let asked = read
         .lines()
         .find(|l| l.contains("Which tram is cheaper?"))
@@ -1596,20 +1594,15 @@ fn a_job_that_opens_with_a_promise_step_is_shown_doing_it_until_it_is_over() {
             {"step": "check times", "done": null}],
         "createdAt": "2026-12-27T16:59:00Z", "origin": {"friendId": "friend-nora"}});
     w.arc().put_record(KIND_OBLIGATIONS, "trams", &ask).unwrap();
-    let board = |session: &str| {
-        let mut req = TurnRequest::new(session, "What is open?");
-        req.trust = Trust::Family;
-        let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
-        w.daemon.run_turn_arc(&req, model).unwrap();
-        let request = w.model.requests().pop().unwrap();
-        let texts: Vec<String> = request.messages.iter().map(|m| m.text()).collect();
-        texts.join("\n")
+    let listed = || {
+        w.tool(Trust::Family, "track_promise", &json!({"action": "list"}))
+            .0
     };
     let mut job = comparison();
     job["job"] =
         json!("Promise-Step: trams#1\nPromise-Step: trams#3\nLeave Promise-Step: trams#2 alone.");
     let id = w.hand_off(&job).remove(0);
-    let seen = board("cli:during");
+    let seen = listed();
     let doing = format!("job {id}: #1 compare fares; #3 check times");
     assert!(seen.contains(&doing), "{seen}");
     assert!(seen.contains("nobody linked: #2 book seats"), "{seen}");
@@ -1625,10 +1618,10 @@ fn a_job_that_opens_with_a_promise_step_is_shown_doing_it_until_it_is_over() {
     });
     assert!(told, "no reminder was waiting to run");
     let nobody = "nobody linked: #1 compare fares; #2 book seats; #3 check times";
-    let seen = board("cli:news");
+    let seen = listed();
     assert!(seen.contains(nobody), "{seen}");
     w.settle();
-    let seen = board("cli:after");
+    let seen = listed();
     assert!(seen.contains(nobody), "{seen}");
 }
 
@@ -1654,8 +1647,15 @@ fn an_ask_that_rests_on_a_job_waiting_for_an_answer_is_not_called_idle() {
     let request = w.model.requests().pop().unwrap();
     let texts: Vec<String> = request.messages.iter().map(|m| m.text()).collect();
     let seen = texts.join("\n");
-    assert!(seen.contains(&format!("- on {id} (")), "{seen}");
+    assert!(
+        seen.contains("keeping an ask, with something running on them or set to wake me: 1."),
+        "{seen}"
+    );
     assert!(!seen.contains("nothing I can see"), "{seen}");
+    let all = w
+        .tool(Trust::Family, "track_promise", &json!({"action": "list"}))
+        .0;
+    assert!(all.contains(&format!("- on {id} (")), "{all}");
 }
 
 #[test]
