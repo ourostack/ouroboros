@@ -7558,14 +7558,7 @@ impl Daemon {
                     .saved(self.clock.now_ms());
             }
         };
-        let handed_off = InTurn::begin(
-            &shared.arc,
-            &self.redactor,
-            &req.session,
-            req.trust,
-            req.inbound_key.as_deref(),
-            heart::asks::goes_on(req.inbound_key.as_deref()),
-        );
+        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -7611,7 +7604,7 @@ impl Daemon {
             _ => None,
         };
         own_jobs.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
-        handed_off.end(&history, outcome.as_ref().ok(), self.clock.now_ms());
+        handed_off.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         if let Some(result) = refused {
             return result.map(|r| self.finish(&cfg, r));
@@ -8273,14 +8266,7 @@ impl Daemon {
         cancel.beat();
         let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
         cancel.beat();
-        let handed_off = InTurn::begin(
-            &shared.arc,
-            &self.redactor,
-            &req.session,
-            req.trust,
-            original_key.as_deref(),
-            true,
-        );
+        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -8377,7 +8363,7 @@ impl Daemon {
         };
         let finished = resume.result.as_ref().is_ok_and(answered_or_waits);
         own_jobs.end(&history, finished);
-        handed_off.end(&history, resume.result.as_ref().ok(), self.clock.now_ms());
+        handed_off.end(&history, finished);
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;

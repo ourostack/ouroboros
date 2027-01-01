@@ -7,7 +7,7 @@
 use super::{Host, InboundApprovalBinding, reply_target, unified_threads};
 use crate::identity;
 use crate::runner::ApprovalPrompt;
-use ouro_arc::{ArcStore, SideEffectStatus};
+use ouro_arc::SideEffectStatus;
 use ouro_core::exec::Trust;
 use ouro_core::policy::ApprovalCheckpoint;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
@@ -111,27 +111,6 @@ fn words_of(text: &str) -> Option<Words> {
     })
 }
 
-/// The question for `checkpoint_id` kept in `store`, if one was put.
-pub fn asked_in(store: &ArcStore, checkpoint_id: &str) -> Result<Option<Ask>, String> {
-    fact_in(store, &ask_key(checkpoint_id))
-}
-
-/// What a person answered to the question for `checkpoint_id` kept in `store`.
-pub fn answer_in(store: &ArcStore, checkpoint_id: &str) -> Result<Option<AskAnswer>, String> {
-    fact_in(store, &answer_key(checkpoint_id))
-}
-
-fn fact_in<T: serde::de::DeserializeOwned>(
-    store: &ArcStore,
-    key: &str,
-) -> Result<Option<T>, String> {
-    let found = store.side_effect_payload(key);
-    let found = found.map_err(|e| e.to_string())?;
-    found
-        .map(|body| serde_json::from_value(body).map_err(|e| e.to_string()))
-        .transpose()
-}
-
 impl Host {
     /// The question `checkpoint` puts to `conversation`: `title` names the job. Asking again
     /// gives the same one.
@@ -187,12 +166,20 @@ impl Host {
 
     /// The question already made for `checkpoint_id`, sent or not.
     pub fn asked(&self, checkpoint_id: &str) -> Result<Option<Ask>, String> {
-        asked_in(&self.inner.store, checkpoint_id)
+        self.ask_fact(&ask_key(checkpoint_id))
     }
 
     /// What a person answered the question for `checkpoint_id`.
     pub fn ask_answer(&self, checkpoint_id: &str) -> Result<Option<AskAnswer>, String> {
-        answer_in(&self.inner.store, checkpoint_id)
+        self.ask_fact(&answer_key(checkpoint_id))
+    }
+
+    fn ask_fact<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>, String> {
+        let found = self.inner.store.side_effect_payload(key);
+        let found = found.map_err(|e| e.to_string())?;
+        found
+            .map(|body| serde_json::from_value(body).map_err(|e| e.to_string()))
+            .transpose()
     }
 
     /// The questions open in `p`'s chat, each with the id of the message that asked it, or `None`
