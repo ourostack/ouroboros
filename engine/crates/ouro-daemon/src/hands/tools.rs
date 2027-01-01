@@ -2920,6 +2920,7 @@ fn kind_means(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "sent" => "yours, from the session in `by`",
         "handed" => "yours, for that chat's turn to say",
+        "answered" => "your reply to a terminal or developer tool",
         "unconfirmed" => "yours, and may have arrived",
         "not_sent" => "yours, and reached nobody",
         "rested" => "why you stayed silent",
