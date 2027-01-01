@@ -25,6 +25,37 @@ const OUTCOME_UNKNOWN: &str = "interrupted: this call was running when the turn 
      it may or may not have finished. If it changes anything, check whether it did before you call \
      it again.";
 
+/// The result of a call of `tool` that had not begun when its step was cut off.
+pub(crate) fn never_began(tool: &str) -> String {
+    format!(
+        "`{tool}` did not run: the daemon restarted before its turn came. Call it again if you still want it."
+    )
+}
+
+/// Which of `calls`, in the order they run, can't have begun when their step was cut off: those that
+/// change something, after a wait for a sub-agent that hadn't ended. Such a call runs alone once all
+/// before it have ended. A missing result alone says less, since keeping one can fail, so any other
+/// call may have begun.
+fn not_begun(
+    calls: &[(&str, &str, &serde_json::Value)],
+    kept: &[ContentBlock],
+    is_read: impl Fn(&str) -> bool,
+) -> Vec<bool> {
+    let ended = |id: &str| {
+        (kept.iter())
+            .any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id))
+    };
+    let cut = calls.iter().position(|(id, ..)| !ended(id));
+    let waits = cut.filter(|at| calls[*at].1 == WAIT);
+    // One that ended after it shows that only its result is missing.
+    let waits = waits.filter(|at| !calls[*at..].iter().any(|(id, ..)| ended(id)));
+    let behind =
+        |(at, call): (usize, &(&str, &str, _))| waits.is_some_and(|w| at > w) && !is_read(call.1);
+    calls.iter().enumerate().map(behind).collect()
+}
+
+const WAIT: &str = "subagent_wait";
+
 const MARK: &str = ouro_core::effort::TURN_MARK;
 const NOTE_MARK: &str = "note:";
 pub(crate) const REFUSED: &str = "model refused the turn";
@@ -153,19 +184,24 @@ fn tools_run(turn: &[Message]) -> Vec<String> {
                 ..
             } => {
                 let starts = |prefix: &str| *is_error && content.starts_with(prefix);
-                let ended =
-                    if starts(SKIPPED_TOOL_RESULT_PREFIX) || starts(EXPIRED_TOOL_RESULT_PREFIX) {
-                        "(not run)"
-                    // A hook can say no after the call has run.
-                    } else if starts(INTERRUPTED_TOOL_RESULT_PREFIX)
-                        || starts(HOOK_BLOCKED_TOOL_RESULT_PREFIX)
-                    {
-                        UNKNOWN
-                    } else if *is_error {
-                        "(failed)"
-                    } else {
-                        "(finished)"
-                    };
+                let waited = calls.iter().any(|(id, name, how)| {
+                    id == tool_use_id && how.is_none() && *is_error && *content == never_began(name)
+                });
+                let ended = if waited
+                    || starts(SKIPPED_TOOL_RESULT_PREFIX)
+                    || starts(EXPIRED_TOOL_RESULT_PREFIX)
+                {
+                    "(not run)"
+                // A hook can say no after the call has run.
+                } else if starts(INTERRUPTED_TOOL_RESULT_PREFIX)
+                    || starts(HOOK_BLOCKED_TOOL_RESULT_PREFIX)
+                {
+                    UNKNOWN
+                } else if *is_error {
+                    "(failed)"
+                } else {
+                    "(finished)"
+                };
                 // Calls can share an id. Their results come in the order they were made.
                 let call =
                     (calls.iter_mut()).find(|(id, _, how)| id == tool_use_id && how.is_none());
@@ -248,8 +284,8 @@ pub(crate) fn waited(history: &[Message], key: &str) -> Option<ouro_core::waitin
 
 /// Counts the calls turn `key` already made whose number matters: its iMessages, and its calls of
 /// MCP tools, so buying the same thing again on purpose is another order after a restart too. An
-/// MCP call that was cut off keeps its number for the next try. A call that was skipped or held
-/// never ran, so it had no number.
+/// MCP call that was cut off keeps its number for the next try. A call that was skipped or held,
+/// or whose turn never came, never ran, so it had no number.
 pub(crate) fn restore_calls(history: &[Message], key: &str, cfg: &ouro_core::turn::TurnConfig) {
     let Some(cause) = &cfg.cause else { return };
     let mut own = false;
@@ -278,7 +314,9 @@ pub(crate) fn restore_calls(history: &[Message], key: &str, cfg: &ouro_core::tur
                 let result = result(id);
                 let ended = result.is_some_and(|(text, _)| text != OUTCOME_UNKNOWN);
                 let never_ran = result.is_some_and(|(text, is_error)| {
-                    is_error && text.starts_with(SKIPPED_TOOL_RESULT_PREFIX)
+                    is_error
+                        && (text.starts_with(SKIPPED_TOOL_RESULT_PREFIX)
+                            || text == never_began(name))
                 });
                 if !never_ran && (imessage || (name.starts_with("mcp__") && ended)) {
                     cause.remember_call(name, input);
@@ -607,14 +645,17 @@ pub(crate) fn goes_on(history: &[Message], key: &str) -> bool {
 }
 
 /// Finds what an earlier attempt of turn `key` left in `history`, answering in place the calls
-/// it was cut off in.
+/// it was cut off in. `is_read` says which tools only read, and so can run beside each other. It
+/// only chooses what the agent is told of a call without a result.
 pub(crate) fn find(
     store: &ArcStore,
     req: &TurnRequest,
     key: &str,
     history: &mut Vec<Message>,
+    is_read: &dyn Fn(&str) -> bool,
 ) -> ouro_arc::Result<Found> {
-    find_with(store, req, key, history, || store.kept_call_results(key))
+    let kept = || store.kept_call_results(key);
+    find_with(store, req, key, history, is_read, kept)
 }
 
 /// [`find`], with the results of the calls that had ended in the step it was cut off in from `kept`.
@@ -623,6 +664,7 @@ pub(crate) fn find_with(
     req: &TurnRequest,
     key: &str,
     history: &mut Vec<Message>,
+    is_read: &dyn Fn(&str) -> bool,
     kept: impl FnOnce() -> ouro_arc::Result<Vec<serde_json::Value>>,
 ) -> ouro_arc::Result<Found> {
     // Read by every attempt, so that none finds what was noted before an earlier one. It only
@@ -645,14 +687,22 @@ pub(crate) fn find_with(
         if let Some(checkpoint) = waiting {
             return Ok(Found::Approval(Box::new(checkpoint)));
         }
-        let mut kept: Vec<ContentBlock> = kept()?
+        let kept = kept()?;
+        let all = kept.len();
+        let mut kept: Vec<ContentBlock> = kept
             .into_iter()
             .filter_map(|result| serde_json::from_value(result).ok())
+            .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
             .collect();
         let of = |b: &ContentBlock, call: &str| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == call);
         let mut results = Vec::new();
         let mut known = true;
-        for (id, name, input) in calls {
+        // One that can't be read may be of any of them.
+        let waited = match kept.len() == all {
+            true => not_begun(&calls, &kept, is_read),
+            false => vec![false; calls.len()],
+        };
+        for ((id, name, input), waited) in calls.into_iter().zip(waited) {
             // It had ended, and only a later call of its step was cut off.
             if let Some(at) = kept.iter().position(|b| of(b, id)) {
                 let result = kept.remove(at);
@@ -683,10 +733,20 @@ pub(crate) fn find_with(
                     let why = "interrupted: your effort didn't change. Call it again if you still want it to.";
                     ContentBlock::tool_result(id, why, true)
                 }
+                None if cut_off_call(input).is_some() => {
+                    known = false;
+                    let why = cut_off_call(input).unwrap_or_default();
+                    ContentBlock::tool_result(id, why, true)
+                }
+                None if waited => ContentBlock::tool_result(id, never_began(name), true),
+                // The sub-agent isn't part of this turn, so its work wasn't cut off with the wait.
+                None if name == WAIT => {
+                    let why = "`subagent_wait` did not run to its end, because the daemon restarted. Call it again with the same id to hear where the sub-agent stands.";
+                    ContentBlock::tool_result(id, why, true)
+                }
                 None => {
                     known = false;
-                    let why = cut_off_call(input).unwrap_or_else(|| OUTCOME_UNKNOWN.into());
-                    ContentBlock::tool_result(id, why, true)
+                    ContentBlock::tool_result(id, OUTCOME_UNKNOWN, true)
                 }
             });
         }
@@ -925,7 +985,83 @@ mod tests {
 
     /// What `find` leaves of a turn `k` in session `desk` whose history is `history`.
     fn found(store: &ArcStore, history: &mut Vec<Message>) -> Found {
-        find(store, &TurnRequest::new("desk", "book it"), "k", history).unwrap()
+        let req = TurnRequest::new("desk", "book it");
+        find(store, &req, "k", history, &|tool| tool.starts_with("look")).unwrap()
+    }
+
+    #[test]
+    fn a_call_that_never_began_is_told_so_and_one_that_may_have_is_not() {
+        let none = json!({});
+        let told = |calls: &[&str], kept: &[usize]| {
+            let calls: Vec<_> = calls.iter().map(|name| (*name, *name, &none)).collect();
+            let ended = |at: &usize| ContentBlock::tool_result(calls[*at].0, "ok", false);
+            let kept: Vec<_> = kept.iter().map(ended).collect();
+            not_begun(&calls, &kept, |tool| tool.starts_with("look"))
+        };
+        assert_eq!(told(&[WAIT, "send"], &[]), [false, true]);
+        assert_eq!(told(&["shell", WAIT, "send"], &[0]), [false, false, true]);
+        // Reads run beside the wait.
+        let reads = ["look", WAIT, "look_up", "send"];
+        assert_eq!(told(&reads, &[0]), [false, false, false, true]);
+        // What can't be told from a result that couldn't be kept.
+        assert_eq!(told(&["shell", "send"], &[]), [false; 2]);
+        assert_eq!(told(&["shell", WAIT, "send"], &[]), [false; 3]);
+        assert_eq!(told(&[WAIT, "send", "act"], &[1]), [false; 3]);
+    }
+
+    #[test]
+    fn a_result_that_cannot_be_read_says_that_any_call_may_have_run() {
+        let (_dir, store) = store();
+        let calls = [WAIT, "shell"].map(|name| ContentBlock::tool_use(name, name, json!({})));
+        let mut history = vec![opening("book it", "k"), Message::assistant(calls.into())];
+        let req = TurnRequest::new("desk", "book it");
+        let odd = || Ok(vec![json!("odd")]);
+        find_with(&store, &req, "k", &mut history, &|_| false, odd).unwrap();
+        let unknown = ContentBlock::tool_result("shell", OUTCOME_UNKNOWN, true);
+        assert_eq!(history[2].content[1], unknown);
+    }
+
+    #[test]
+    fn an_order_that_never_began_keeps_its_number() {
+        let pay = json!({"item": "tea"});
+        let key = |told: String| {
+            let cfg = ouro_core::turn::TurnConfig {
+                cause: Some(ouro_core::turn::Cause::new("k")),
+                ..ouro_core::turn::TurnConfig::new("b", "desk", "outward", "m")
+            };
+            let history = vec![
+                opening("book it", "k"),
+                call("t1", "mcp__shop__buy", pay.clone()),
+                Message::user(vec![ContentBlock::tool_result("t1", told, true)]),
+            ];
+            restore_calls(&history, "k", &cfg);
+            cfg.cause.unwrap().action_key("mcp__shop__buy", &pay)
+        };
+        let first = ouro_core::turn::Cause::new("k").action_key("mcp__shop__buy", &pay);
+        assert_eq!(key(never_began("mcp__shop__buy")), first);
+        assert_ne!(key("sold out".into()), first, "that one was made");
+    }
+
+    #[test]
+    fn a_call_queued_behind_a_wait_for_a_sub_agent_did_not_run() {
+        let (_dir, store) = store();
+        let calls = ["subagent_wait", "shell"]
+            .map(|name| ContentBlock::tool_use(name, name, json!({"id": "sub-1"})));
+        let mut history = vec![opening("book it", "k"), Message::assistant(calls.into())];
+        let Found::Steps { ask, .. } = found(&store, &mut history) else {
+            panic!("the turn goes on from its steps")
+        };
+        let told = history[2].content.iter().map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => content.as_str(),
+            _ => "",
+        });
+        let told: Vec<_> = told.collect();
+        assert!(
+            told[0].contains("Call it again with the same id"),
+            "{told:?}"
+        );
+        assert!(told[1].contains("`shell` did not run"), "{told:?}");
+        assert!(ask.contains(LET_GO), "nothing was lost");
     }
 
     fn store() -> (tempfile::TempDir, ArcStore) {

@@ -1,0 +1,1 @@
+After a restart, an agent is told that a call did not run when it was still queued behind a wait for a sub-agent. It used to hear that the call may or may not have finished, and then checked for nothing. The wait itself says to wait again.
