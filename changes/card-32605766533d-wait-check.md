@@ -1,0 +1,1 @@
+Internal: the TypeScript tests no longer give up on a wait before the shared 30 seconds, so a busy machine fails fewer of them, and `npm run lint` warns about a new wait that would. Nothing changes for people who use Ouroboros.
