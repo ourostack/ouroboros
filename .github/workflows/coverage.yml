@@ -169,9 +169,10 @@ jobs:
   # four like these up to 3.2.
   #
   # Nobody waits for a second machine either. The shard that finds all four results there runs the gate (`merge`) where it is and
-  # says `passed`, and then the coverage job has nothing left to do. When two find them, both run it, on the same results. When
-  # none does, or the gate fails, nothing is said and the coverage job runs it. A shard's failed tests go under another name, so
-  # they never count as a result. The shards don't wait for the pre-pass: a failed one still fails the coverage job.
+  # says `passed`, and then the coverage job has nothing left to do. When two find them, both run it, on the same results, and
+  # both must pass: a gate that fails, fails its shard. When none can run it, nothing is said and the coverage job does. A
+  # shard's failed tests go under another name, so they never count as a result. The shards don't wait for the pre-pass: a failed
+  # one still fails the coverage job.
   coverage-shard:
     if: github.event_name != 'schedule'
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
@@ -245,9 +246,8 @@ jobs:
           pattern: coverage-shard-*
           path: .coverage-shards
 
-      # On the files as they were checked out, without what the tests left behind.
-      - name: Run Coverage Gate
-        id: gate
+      - name: Put the files back as they were checked out
+        id: clean
         if: steps.arrived.outputs.all == 'true' && steps.download.outcome == 'success'
         continue-on-error: true
         run: |
@@ -256,16 +256,22 @@ jobs:
           root=$(node -p "require('path').join(require('os').tmpdir(), 'ouroboros-test-runs', 'ouroboros-agent-harness')")
           rm -rf "$root"
           echo "root=$root" >> "$GITHUB_OUTPUT"
+
+      # No continue-on-error: another gate's pass must not hide that this one failed.
+      - name: Run Coverage Gate
+        id: gate
+        if: steps.clean.outputs.root != '' && steps.clean.outcome == 'success'
+        run: |
           node .github/scripts/coverage-gate-sharded.cjs merge --shards .coverage-shards --count 4 --static-checked
           echo "verdict=passed" >> "$GITHUB_OUTPUT"
 
       - name: Upload Coverage Gate Artifacts
-        if: steps.gate.outputs.verdict == 'passed'
+        if: always() && steps.clean.outputs.root != ''
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: coverage-gate-artifacts
-          path: ${{ steps.gate.outputs.root }}
+          path: ${{ steps.clean.outputs.root }}
           if-no-files-found: ignore
           overwrite: true
 

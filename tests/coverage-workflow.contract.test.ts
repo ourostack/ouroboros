@@ -58,7 +58,7 @@ describe("coverage workflow contract", () => {
     expect(head).not.toContain("needs:")
     const afterLook = steps.split("      - *look\n")[1].split(/^ {6}- name: /m).slice(1)
     expect(afterLook.length).toBeGreaterThan(5)
-    for (const step of afterLook) expect(step).toMatch(/^ {8}if: .*(steps\.look\.outputs\.typescript == 'true'|steps\.arrived\.outputs\.all == 'true'|steps\.gate\.outputs\.verdict == 'passed')/m)
+    for (const step of afterLook) expect(step).toMatch(/^ {8}if: .*(steps\.look\.outputs\.typescript == 'true'|steps\.arrived\.outputs\.all == 'true'|steps\.clean\.outputs\.root != '')/m)
     expect(steps).toMatch(/if: steps\.look\.outputs\.typescript == 'true' && github\.event_name != 'push'\n {8}run: node \.github\/scripts\/typescript-checks\.cjs leave-out/)
   })
 
@@ -84,7 +84,10 @@ describe("coverage workflow contract", () => {
 
     expect(job.split("id: arrived\n")[1].split("\n")[0]).toContain("github.run_attempt == '1'")
     const gate = job.split("        id: gate\n")[1].split("\n\n")[0]
-    expect(gate).toContain("steps.download.outcome == 'success'")
+    expect(job.split("        id: clean\n")[1].split("\n")[0]).toContain("steps.download.outcome == 'success'")
+    expect(gate).toContain("steps.clean.outcome == 'success'")
+    // Two gates can run at once, so one that fails has to fail its shard.
+    expect(gate).not.toContain("continue-on-error")
     // It says so last: a gate that fails ends the step before.
     expect(gate.trimEnd().split("\n").slice(-2).map((line) => line.trim())).toEqual([
       `node .github/scripts/coverage-gate-sharded.cjs merge --shards .coverage-shards --count ${shards.length} --static-checked`,
@@ -108,7 +111,7 @@ describe("coverage workflow contract", () => {
     // The same files as the attempt before, so still not needed. But a pass could be that of results since replaced.
     expect(runs("not-needed", {}, "2")).toBe(false)
     expect(runs("passed", {}, "2")).toBe(true)
-    // No shard found all results, or the gate failed.
+    // No shard found all results.
     for (const verdict of [undefined, ""]) expect(runs(verdict)).toBe(true)
     for (const verdict of ["passed", "not-needed"]) for (const job of needed) for (const result of ["failure", "cancelled", "skipped"]) expect(runs(verdict, { [job]: result })).toBe(true)
     // And then it reports that failure before anything else.
