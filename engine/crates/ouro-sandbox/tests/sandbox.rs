@@ -126,12 +126,17 @@ fn a_kernel_without_landlock_says_why_only_family_has_a_shell() {
     );
     assert_eq!(without.to_json()["no_own_shell"], why);
     // Family's commands are not confined, so they still run.
-    let family = SandboxSpec::unsandboxed("owner");
     let sandbox = Sandbox::with_capabilities(without);
     let echo = CommandSpec::new("/bin/echo", &["ran"], "/");
     let run = |spec: &SandboxSpec| sandbox.run(spec, &echo, &CancelToken::new(), None);
     #[cfg(unix)]
-    assert_eq!(run(&family).unwrap().stdout.trim(), "ran");
+    assert_eq!(
+        run(&SandboxSpec::unsandboxed("owner"))
+            .unwrap()
+            .stdout
+            .trim(),
+        "ran"
+    );
     assert!(matches!(
         run(&net_deny()),
         Err(SandboxError::Unavailable { .. })
