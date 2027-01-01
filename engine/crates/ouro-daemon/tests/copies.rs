@@ -3047,6 +3047,8 @@ impl FictionalCondition {
                     Ok((mut socket, _)) => {
                         let (r, s, next) = (r.clone(), s.clone(), next.clone());
                         requests.push(std::thread::spawn(move || {
+                        // On a Mac and on Windows it is non-blocking like its listener, so an early read fails.
+                        socket.set_nonblocking(false).unwrap();
                         socket
                             .set_read_timeout(Some(crate::patience::PATIENCE))
                             .unwrap();
