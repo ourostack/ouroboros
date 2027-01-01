@@ -6,8 +6,9 @@
 //! ([`line`]) and changes nothing else.
 
 use crate::TOOL_NAME;
-use crate::auto_update::Agent;
+use crate::auto_update::{ASK_AGAIN_MS, Agent, LONGEST_GAP_MS};
 use crate::doctor_report::Line;
+use crate::updater::OuroRelease;
 use ouro_core::{Clock, SystemClock, ouro_cli};
 use ouro_daemon::heart::launchd;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,14 @@ const PASS_ENDS_WITHIN: Duration = Duration::from_secs(45 * 60);
 // updater stale, so one lost connection or slow check isn't a red line; derived from formatUpdateStatusLine.
 const TRANSIENT_IS_RED: u32 = 3;
 
+// 50 min: butler-sanctuary for #5664 12-31, a little under the hour between two jobs, so each job's
+// first failure counts and one repeated in between doesn't; derived from the hourly job.
+const COUNTS_AGAIN_AFTER_MS: u64 = 50 * 60 * 1000;
+
+// 1 min: butler-sanctuary for #5664 12-31, so urgent wrapper releases start within minutes,
+// without polling npm between hourly passes; guess, not measured.
+const LOOK_EVERY: Duration = Duration::from_secs(60);
+
 // 4 days: this session for #3238 12-23, a guess: the job is hourly, and a laptop can sleep through
 // a long weekend without its updates having stopped.
 const STOPPED_AFTER_MS: u64 = 4 * 24 * 60 * 60 * 1000;
@@ -46,10 +55,24 @@ pub(crate) struct Kept {
     pub check_timeouts: u32,
     #[serde(default, skip_serializing)]
     pub install_timeouts: u32,
+    /// When the slow-pass streak last went up.
+    #[serde(default)]
+    pub counted_ms: Option<u64>,
     /// The agent whose `autoUpdate` kept the job from running a pass. Only the job sees every
     /// agent its install starts; doctor and `ouro` read the one in another folder here.
     #[serde(default)]
     pub held: Option<String>,
+    #[serde(default)]
+    pub retry: Retry,
+}
+
+/// How long repeated passes wait, kept so that the next hourly job goes on from it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Retry {
+    /// The wait after the last pass; 0 when it left nothing to try again.
+    gap_ms: u64,
+    /// The urgent release that passes are for, until it is installed.
+    wanted: Option<String>,
 }
 
 impl Kept {
@@ -217,14 +240,174 @@ fn kept(home: &Path) -> Option<Kept> {
     serde_json::from_str(&text).ok()
 }
 
-/// Runs `ouro`'s update pass when it is ouro-v2's to run, and says what it did, for the job's log.
+/// The version of `ouro` that is installed, by the link its launcher follows.
+pub(crate) fn installed(home: &Path) -> Option<String> {
+    let version = std::fs::read_link(home.join(".ouro-cli/CurrentVersion")).ok()?;
+    Some(version.file_name()?.to_string_lossy().into_owned())
+}
+
+/// What the update job does for `ouro`; tests stand in a fake one.
+pub(crate) trait Job {
+    fn now_ms(&self) -> u64;
+    fn pause(&self, time: Duration);
+    /// Whether another pass may start. The job then lasts until that pass is over and
+    /// [`Job::keep_retry`] has kept what to do next.
+    fn begin(&self) -> bool;
+    /// Runs a pass when it is ouro-v2's to run.
+    fn pass(&self) -> Option<Kept>;
+    /// The commit of the installed `ouro`, and the releases after it, oldest first.
+    fn newer(&self) -> Result<(String, Vec<OuroRelease>), String>;
+    /// Whether a change after the commit `base`, up to `commit`, is a priority fix.
+    fn urgent(&self, base: &str, commit: &str) -> Result<bool, String>;
+    /// What the last job kept with [`Job::keep_retry`].
+    fn retry(&self) -> Retry;
+    fn keep_retry(&self, retry: &Retry);
+}
+
+/// Whether `time` has gone by since `since`. A clock set back since counts as yes, or the wait would
+/// last until the clock is back where it was.
+fn waited(since: u64, time: u64, now: u64) -> bool {
+    now.checked_sub(since).is_none_or(|gone| gone >= time)
+}
+
+/// Whether a release is urgent, asked once for each pair of commits, and again every
+/// [`ASK_AGAIN_MS`] while the check fails.
+#[derive(Default)]
+struct Asked {
+    pair: (String, String),
+    urgent: Option<bool>,
+    asked_ms: u64,
+}
+
+impl Asked {
+    fn urgent(&mut self, job: &dyn Job, base: String, commit: &str) -> bool {
+        let pair = (base, commit.to_owned());
+        let again = || waited(self.asked_ms, ASK_AGAIN_MS, job.now_ms());
+        if self.pair != pair || (self.urgent.is_none() && again()) {
+            self.urgent = job.urgent(&pair.0, &pair.1).ok();
+            self.pair = pair;
+            self.asked_ms = job.now_ms();
+        }
+        self.urgent == Some(true)
+    }
+}
+
+/// A release's number, the last one in its version.
+fn number(version: &str) -> Option<u64> {
+    version
+        .rsplit(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The number of the release a pass refused, which its result names first.
+fn refused_release(says: &str) -> Option<u64> {
+    let (kind, why) = says.split_once(": ")?;
+    if !matches!(kind, "rejected" | "rolled-back") {
+        return None;
+    }
+    let why = why.strip_prefix("latest ").unwrap_or(why);
+    number(why.split_whitespace().next()?)
+}
+
+/// Runs a pass, then looks every minute for a reason to run another before launchd starts the job
+/// again: an urgent release, or a pass that failed. An ordinary release waits for the next job.
+pub(crate) fn watch(job: &dyn Job) {
+    let first_gap = u64::try_from(LOOK_EVERY.as_millis()).unwrap_or(LONGEST_GAP_MS);
+    let mut asked = Asked::default();
+    // The number of the release a pass refused. Only a priority fix after it is a reason to hurry.
+    let mut refused: Option<u64> = None;
+    let mut retry = job.retry();
+    loop {
+        if !job.begin() {
+            return;
+        }
+        let Some(did) = job.pass().filter(|did| did.held.is_none()) else {
+            return;
+        };
+        let kind = did.says.split(':').next().unwrap_or_default();
+        let ahead = job.newer().ok().map(|(_, ahead)| ahead);
+        let refuses = matches!(kind, "pinned" | "rejected" | "rolled-back");
+        if refuses {
+            // A pin names no release: it holds all that are out.
+            let newest = || number(&ahead.as_ref()?.last()?.version);
+            refused = refused_release(&did.says).or_else(newest).max(refused);
+        }
+        if let Some(ahead) = &ahead {
+            retry.wanted = retry
+                .wanted
+                .filter(|v| ahead.iter().any(|r| r.version == *v));
+        }
+        let failed = !refuses && (!did.ok || matches!(kind, "deferred" | "busy"));
+        retry.gap_ms = if failed || retry.wanted.is_some() {
+            retry
+                .gap_ms
+                .saturating_mul(2)
+                .clamp(first_gap, LONGEST_GAP_MS)
+        } else {
+            0
+        };
+        job.keep_retry(&retry);
+        let since = job.now_ms();
+        loop {
+            job.pause(LOOK_EVERY);
+            let due = waited(since, retry.gap_ms, job.now_ms());
+            if failed && due {
+                break;
+            }
+            let Ok((installed, ahead)) = job.newer() else {
+                continue;
+            };
+            let (over, open): (Vec<_>, Vec<_>) = ahead
+                .into_iter()
+                .partition(|r| number(&r.version) <= refused);
+            let wanted = open
+                .iter()
+                .find(|r| retry.wanted.as_ref() == Some(&r.version))
+                .map(|r| r.commit.clone());
+            let Some(newest) = open.into_iter().next_back() else {
+                continue;
+            };
+            if wanted.is_some() && due {
+                break;
+            }
+            // An ordinary release after the wanted one is no reason to try sooner.
+            let base = wanted
+                .or(over.last().map(|r| r.commit.clone()))
+                .unwrap_or(installed);
+            if base != newest.commit && asked.urgent(job, base, &newest.commit) {
+                retry = Retry {
+                    gap_ms: 0,
+                    wanted: Some(newest.version),
+                };
+                break;
+            }
+        }
+    }
+}
+
+/// What the last job kept about its repeats.
+pub(crate) fn retry(home: &Path) -> Retry {
+    kept(home).map(|last| last.retry).unwrap_or_default()
+}
+
+/// Keeps `retry` with the last pass's result.
+pub(crate) fn keep_retry(home: &Path, retry: &Retry) {
+    if let Some(last) = kept(home) {
+        let retry = retry.clone();
+        keep(home, &Kept { retry, ..last });
+    }
+}
+
+/// Runs `ouro`'s update pass when it is ouro-v2's to run, and keeps what it did for doctor.
 /// `agents` are those the job's install starts.
 pub(crate) fn run(
     home: &Path,
     agents: &[Agent],
     launchctl: launchd::Runner<'_>,
     now_ms: u64,
-) -> Option<String> {
+) -> Option<Kept> {
     run_within(home, agents, launchctl, now_ms, PASS_ENDS_WITHIN)
 }
 
@@ -234,7 +417,7 @@ fn run_within(
     launchctl: launchd::Runner<'_>,
     now_ms: u64,
     time: Duration,
-) -> Option<String> {
+) -> Option<Kept> {
     let ouro = match keeper(home, agents, launchctl) {
         Keeper::Us(ouro) => ouro,
         Keeper::Held(agent) => {
@@ -246,7 +429,7 @@ fn run_within(
                 ..Kept::default()
             };
             keep(home, &kept);
-            return Some(kept.says);
+            return Some(kept);
         }
         Keeper::V1 | Keeper::NoOuro | Keeper::Native => return None,
     };
@@ -271,7 +454,7 @@ fn record_pass(
     time: Duration,
     output: std::io::Result<std::process::Output>,
     partial: Option<std::process::Output>,
-) -> String {
+) -> Kept {
     let (ok, says, slow) = match output {
         Ok(out) => {
             let says = said(&out);
@@ -306,23 +489,41 @@ fn record_pass(
         }
         Err(e) => (false, format!("`ouro` could not start: {e}"), false),
     };
+    let last = kept(home).unwrap_or_default();
+    let count = slow
+        && (last.streak() == 0
+            || last
+                .counted_ms
+                .is_none_or(|at| waited(at, COUNTS_AGAIN_AFTER_MS, now_ms)));
     let pass = Kept {
         at_ms: now_ms,
         ok,
         says,
         slow_passes: if slow {
-            kept(home).map_or(0, |last| last.streak()).saturating_add(1)
+            last.streak().saturating_add(u32::from(count))
         } else {
             0
+        },
+        counted_ms: if slow {
+            if count { Some(now_ms) } else { last.counted_ms }
+        } else {
+            None
         },
         ..Kept::default()
     };
     keep(home, &pass);
-    pass.says
+    pass
 }
 
 fn keep(home: &Path, kept: &Kept) {
-    let _ = serde_json::to_vec_pretty(kept).map(|text| std::fs::write(kept_file(home), text));
+    // Renamed into place, since a file cut short by a full disk would lose the last result.
+    let (file, part) = (
+        kept_file(home),
+        home.join(".ouro-cli/auto-update-ouro.json.part"),
+    );
+    if let Ok(text) = serde_json::to_vec_pretty(kept) {
+        let _ = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, file));
+    }
 }
 
 fn held(agent: &str) -> String {
@@ -461,6 +662,7 @@ fn red(fix: String) -> Line {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::cell::{Cell, RefCell};
     use std::os::unix::fs::PermissionsExt;
 
     /// A home with an `ouro` that runs `script` for `self-update`, and the given bundles.
@@ -506,7 +708,7 @@ mod tests {
             std::fs::read_to_string(self.path().join(".ouro-cli").join(file)).unwrap_or_default()
         }
         fn run(&self) -> Option<String> {
-            run(self.path(), &[], &no_job, 1_000)
+            run(self.path(), &[], &no_job, 1_000).map(|did| did.says)
         }
         fn red(&self) -> bool {
             !says(kept(self.path()).as_ref(), 0, 2_000).ok
@@ -582,7 +784,7 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             auto_update: false,
         };
         assert_eq!(
-            run(home.path(), &[elsewhere], &no_job, 1_000),
+            run(home.path(), &[elsewhere], &no_job, 1_000).map(|did| did.says),
             says_held("boss")
         );
         assert_eq!(home.read("version"), "");
@@ -670,6 +872,324 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         assert!(!never.ok && never.fix.unwrap().contains("update --at-lull"));
     }
 
+    /// A job on a Mac with `ouro` 1, for an hour. Each look finds what `newest` says at that
+    /// minute, and each pass ends as `ends` says.
+    struct Hour<'a> {
+        now: Cell<u64>,
+        newest: &'a dyn Fn(u64) -> Result<u64, String>,
+        ends: &'a dyn Fn(u64) -> &'static str,
+        /// The releases that add a priority fix.
+        fixes: &'a [u64],
+        installed: Cell<u64>,
+        passes: RefCell<Vec<u64>>,
+        asked: Cell<u32>,
+        retry: RefCell<Retry>,
+        /// Whether the clock is yet to be set back from minute 20 to minute 5.
+        clock_goes_back: Cell<bool>,
+    }
+
+    impl<'a> Hour<'a> {
+        fn new(
+            retry: Retry,
+            newest: &'a dyn Fn(u64) -> Result<u64, String>,
+            ends: &'a dyn Fn(u64) -> &'static str,
+            fixes: &'a [u64],
+        ) -> Self {
+            Hour {
+                now: Cell::new(0),
+                newest,
+                ends,
+                fixes,
+                installed: Cell::new(1),
+                passes: RefCell::default(),
+                asked: Cell::new(0),
+                retry: RefCell::new(retry),
+                clock_goes_back: Cell::new(false),
+            }
+        }
+        fn minute(&self) -> u64 {
+            self.now.get() / 60_000
+        }
+    }
+
+    impl Job for Hour<'_> {
+        fn now_ms(&self) -> u64 {
+            self.now.get()
+        }
+        fn pause(&self, time: Duration) {
+            self.now
+                .set(self.now.get() + u64::try_from(time.as_millis()).unwrap());
+            assert!(self.minute() < 200, "the job never ended");
+            if self.minute() == 20 && self.clock_goes_back.take() {
+                self.now.set(5 * 60_000);
+            }
+        }
+        fn begin(&self) -> bool {
+            self.minute() < 60
+        }
+        fn pass(&self) -> Option<Kept> {
+            self.passes.borrow_mut().push(self.minute());
+            let says = (self.ends)(self.minute());
+            if let Some(version) = says.strip_prefix("updated: v") {
+                self.installed.set(version.parse().unwrap());
+            }
+            let ok = ["updated", "current", "deferred", "pinned", "busy"];
+            Some(Kept {
+                ok: ok.iter().any(|kind| says.starts_with(kind)),
+                says: says.into(),
+                ..Kept::default()
+            })
+        }
+        fn newer(&self) -> Result<(String, Vec<OuroRelease>), String> {
+            // The hour is over: something urgent ends the wait, so that `begin` can say so.
+            if self.minute() >= 60 {
+                return Ok(("0".into(), vec![release(self.minute() + 1_000)]));
+            }
+            let newest = (self.newest)(self.minute())?;
+            let installed = self.installed.get();
+            let newer = (installed + 1..=newest).map(release).collect();
+            Ok((installed.to_string(), newer))
+        }
+        fn urgent(&self, base: &str, commit: &str) -> Result<bool, String> {
+            if self.minute() >= 60 {
+                return Ok(true);
+            }
+            self.asked.set(self.asked.get() + 1);
+            let [base, commit] = [base, commit].map(|c| c.parse::<u64>().unwrap());
+            Ok(self
+                .fixes
+                .iter()
+                .any(|fix| (base + 1..=commit).contains(fix)))
+        }
+        fn retry(&self) -> Retry {
+            self.retry.borrow().clone()
+        }
+        fn keep_retry(&self, retry: &Retry) {
+            self.retry.replace(retry.clone());
+        }
+    }
+
+    fn release(n: u64) -> OuroRelease {
+        OuroRelease {
+            version: format!("v{n}"),
+            commit: n.to_string(),
+        }
+    }
+
+    /// The minutes at which an hour's job runs a pass, and how often it asks about priority.
+    fn hour(
+        newest: &dyn Fn(u64) -> Result<u64, String>,
+        ends: &dyn Fn(u64) -> &'static str,
+        fixes: &[u64],
+    ) -> (Vec<u64>, u32) {
+        let (passes, asked, _) = hour_after(Retry::default(), newest, ends, fixes);
+        (passes, asked)
+    }
+
+    /// [`hour`] after a job that kept `retry`, with what this one keeps.
+    fn hour_after(
+        retry: Retry,
+        newest: &dyn Fn(u64) -> Result<u64, String>,
+        ends: &dyn Fn(u64) -> &'static str,
+        fixes: &[u64],
+    ) -> (Vec<u64>, u32, Retry) {
+        let job = Hour::new(retry, newest, ends, fixes);
+        watch(&job);
+        let (passes, retry) = (job.passes.into_inner(), job.retry.into_inner());
+        (passes, job.asked.get(), retry)
+    }
+
+    #[test]
+    fn an_urgent_ouro_release_starts_a_pass_within_a_minute_and_an_ordinary_one_waits() {
+        let out_at_20 = |minute| Ok(if minute < 20 { 1 } else { 2 });
+        let ends = |minute| {
+            if minute < 20 {
+                "current: v1"
+            } else {
+                "updated: v2"
+            }
+        };
+        assert_eq!(hour(&out_at_20, &ends, &[2]), (vec![0, 20], 1));
+        assert_eq!(hour(&out_at_20, &ends, &[]), (vec![0], 1));
+
+        // The tag is there before any source lists the release.
+        let late = |minute| match minute {
+            0..23 => "current: v1",
+            _ => "updated: v2",
+        };
+        assert_eq!(hour(&out_at_20, &late, &[2]).0, [0, 20, 21, 23]);
+    }
+
+    #[test]
+    fn a_failed_ouro_pass_is_repeated_in_minutes() {
+        let offline = |minute| {
+            if minute < 10 {
+                Err("offline".into())
+            } else {
+                Ok(1)
+            }
+        };
+        let ends = |minute| match minute {
+            0..10 => "unreachable: no source answered",
+            _ => "current: v1",
+        };
+        assert_eq!(hour(&offline, &ends, &[]).0, [0, 1, 3, 7, 15]);
+        // One that keeps failing doesn't download a release every minute.
+        let broken = |_| "install-failed: the disk is full";
+        assert_eq!(hour(&|_| Ok(2), &broken, &[]).0, [0, 1, 3, 7, 15, 31]);
+        let not_yet = |minute| match minute {
+            0 => "deferred: v2 is listed but its tarball is not served yet",
+            _ => "updated: v2",
+        };
+        assert_eq!(hour(&|_| Ok(2), &not_yet, &[]).0, [0, 1]);
+        // Somebody runs `ouro update` by hand just then, which says nothing about how it ends.
+        let by_hand = |minute| match minute {
+            0 => "install-failed: npm said no",
+            1 => "busy: another ouro self-update is already running",
+            _ => "updated: v2",
+        };
+        assert_eq!(hour(&|_| Ok(2), &by_hand, &[]).0, [0, 1, 3]);
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_hold_up_a_failed_ouro_pass() {
+        let broken = |_| "install-failed: the disk is full";
+        let job = Hour::new(Retry::default(), &|_| Ok(2), &broken, &[]);
+        job.clock_goes_back.set(true);
+        watch(&job);
+        assert_eq!(job.passes.into_inner(), [0, 1, 3, 7, 15, 5, 35]);
+    }
+
+    #[test]
+    fn a_refused_ouro_release_waits_for_a_newer_fix() {
+        let refused = |_| "rejected: v2 failed its check";
+        assert_eq!(hour(&|_| Ok(2), &refused, &[2]).0, [0]);
+        // The urgent one is refused, and an ordinary one follows it.
+        let newest = |minute| {
+            Ok(match minute {
+                0..10 => 1,
+                10..30 => 2,
+                30..40 => 3,
+                _ => 4,
+            })
+        };
+        let ends = |minute| match minute {
+            0..10 => "current: v1",
+            10..40 => "rolled-back: v2 did not come up healthy",
+            _ => "updated: v4",
+        };
+        assert_eq!(hour(&newest, &ends, &[2]).0, [0, 10]);
+        assert_eq!(hour(&newest, &ends, &[2, 4]).0, [0, 10, 40]);
+        // The sources still list only an older release that was refused.
+        let behind = |minute| match minute {
+            0..10 => "current: v1",
+            10..12 => "rejected: v0 failed its check",
+            _ => "updated: v2",
+        };
+        assert_eq!(hour(&newest, &behind, &[2]).0[..4], [0, 10, 11, 13]);
+        assert_eq!(hour(&|_| Ok(2), &|_| "pinned: to v1", &[2]).0, [0]);
+    }
+
+    #[test]
+    fn a_refusal_counts_for_the_ouro_release_it_names() {
+        // An urgent one is out before the job's first pass, whose sources still list an older one.
+        let older = |minute| match minute {
+            0 => "rejected: latest v2 failed its checks on this machine earlier",
+            _ => "updated: v3",
+        };
+        assert_eq!(hour(&|_| Ok(3), &older, &[3]).0, [0, 1]);
+        // The urgent one's pass finds a newer one, whose tag comes later.
+        let newest = |minute| {
+            Ok(match minute {
+                0..5 => 1,
+                5..10 => 2,
+                _ => 3,
+            })
+        };
+        let newer = |minute| match minute {
+            0..5 => "current: v1",
+            _ => "rejected: v3 failed its pre-activation check: no detail",
+        };
+        assert_eq!(hour(&newest, &newer, &[2]).0, [0, 5]);
+    }
+
+    #[test]
+    fn ordinary_ouro_releases_do_not_hurry_an_urgent_one_that_keeps_failing() {
+        let every_5 = |minute| Ok(2 + minute / 5);
+        let broken = |_| "install-failed: the disk is full";
+        let passes = hour(&every_5, &broken, &[2]).0;
+        assert_eq!(passes, [0, 1, 2, 3, 5, 9, 17, 33]);
+    }
+
+    #[test]
+    fn the_next_job_goes_on_from_the_gap_the_last_one_reached() {
+        let broken = |_| "install-failed: the disk is full";
+        for fixes in [&[][..], &[2]] {
+            let (_, _, kept) = hour_after(Retry::default(), &|_| Ok(2), &broken, fixes);
+            let (passes, _, kept) = hour_after(kept, &|_| Ok(2), &broken, fixes);
+            assert_eq!(passes, [0, 30], "{fixes:?}");
+            // A newer fix starts again from a minute.
+            let newest = |minute| Ok(if minute < 5 { 2 } else { 3 });
+            let (passes, ..) = hour_after(kept, &newest, &broken, &[fixes, &[3]].concat());
+            assert_eq!(passes, [0, 5, 6, 8, 12, 20, 36], "{fixes:?}");
+        }
+        let failing = Retry {
+            gap_ms: LONGEST_GAP_MS,
+            wanted: Some("v2".into()),
+        };
+        let (_, _, kept) = hour_after(failing, &|_| Ok(2), &|_| "updated: v2", &[2]);
+        assert_eq!(kept, Retry::default());
+    }
+
+    #[test]
+    fn the_gap_is_kept_beside_what_the_pass_did() {
+        let home = Home::new("echo 'self-update: current: a'", &[v2(json!({}))]);
+        home.run().unwrap();
+        let gap = Retry {
+            gap_ms: 120_000,
+            wanted: Some("v2".into()),
+        };
+        keep_retry(home.path(), &gap);
+        assert_eq!(retry(home.path()), gap);
+        assert_eq!(kept(home.path()).unwrap().says, "current: a");
+    }
+
+    #[test]
+    fn a_result_that_cannot_be_written_leaves_the_last_one() {
+        let home = Home::new("echo 'self-update: current: a'", &[v2(json!({}))]);
+        home.run().unwrap();
+        std::fs::create_dir(home.path().join(".ouro-cli/auto-update-ouro.json.part")).unwrap();
+        home.install("echo 'self-update: install-failed: disk full'; exit 1");
+        home.run().unwrap();
+        assert_eq!(kept(home.path()).unwrap().says, "current: a");
+    }
+
+    #[test]
+    fn failures_within_the_hour_do_not_count_towards_the_three_hours() {
+        for result in [
+            "unreachable: offline",
+            "check-timed-out: --version",
+            "install-timed-out: every source timed out",
+        ] {
+            let red_after = |minutes: &[u64]| {
+                let failing = format!("echo 'self-update: {result}'; exit 1");
+                let home = Home::new(&failing, &[v2(json!({}))]);
+                for minute in minutes {
+                    run(home.path(), &[], &no_job, minute * 60_000).unwrap();
+                }
+                home.red()
+            };
+            let two_jobs = [60, 61, 63, 67, 75, 91, 120, 121, 123, 127, 135, 151];
+            assert!(!red_after(&two_jobs), "{result}");
+            assert!(red_after(&[&two_jobs[..], &[180]].concat()), "{result}");
+            // An urgent release's pass just before the next job, or a job that an install ended.
+            assert!(!red_after(&[118, 120, 180]), "{result}");
+            assert!(!red_after(&[60, 70, 80]), "{result}");
+            assert!(!red_after(&[0, 1, 3]), "{result}");
+            assert!(red_after(&[0, 1, 50, 51, 100]), "{result}");
+        }
+    }
+
     #[test]
     fn a_start_failure_is_red_even_if_it_mentions_a_timeout() {
         let agents = [v2(json!({}))];
@@ -699,8 +1219,8 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             let detail =
                 run_within(home.path(), &[], &no_job, 1_000, Duration::from_secs(2)).unwrap();
             assert!(
-                home.red() && detail.contains(expected) && detail.contains("was stopped"),
-                "{detail}"
+                home.red() && detail.says.contains(expected) && detail.says.contains("was stopped"),
+                "{detail:?}"
             );
         }
         home.install(&format!(
@@ -720,7 +1240,7 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             let now = hour * 3_600_000;
             let detail =
                 run_within(home.path(), &[], &no_job, now, Duration::from_millis(200)).unwrap();
-            assert!(detail.contains("was stopped"), "{detail}");
+            assert!(detail.says.contains("was stopped"), "{detail:?}");
             !says(kept(home.path()).as_ref(), 0, now).ok
         });
         assert_eq!(red, [false, false, true]);
@@ -912,8 +1432,8 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         let offline = "echo 'self-update: unreachable: no source answered'; exit 1";
         let home = Home::new(offline, &[v2(json!({}))]);
         let red: Vec<bool> = (0..4)
-            .map(|_| {
-                home.run();
+            .map(|hour| {
+                run(home.path(), &[], &no_job, hour * 3_600_000);
                 home.red()
             })
             .collect();

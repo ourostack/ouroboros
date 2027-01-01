@@ -1,7 +1,7 @@
 //! Priority comes from GitHub's merged PRs and closing-issue links, not release-note prose.
 
 use super::{
-    DEFAULT_REPO, HttpsReleaseTransport, MAX_API_BYTES, PAGE, ReleaseTransport, validate_tag,
+    DEFAULT_REPO, HttpsReleaseTransport, MAX_API_BYTES, PAGE, ReleaseTransport, validate_release,
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -73,7 +73,7 @@ pub(super) fn check(
     ordinary: &RefCell<BTreeSet<String>>,
 ) -> Result<Option<String>, String> {
     sha(&json!(base))?;
-    validate_tag(tag)?;
+    validate_release(tag)?;
     let commits = added(transport, base, tag)?;
     let candidate = commits.last().ok_or(INCOMPLETE)?.clone();
     let commits: BTreeSet<&str> = commits.iter().map(String::as_str).collect();
