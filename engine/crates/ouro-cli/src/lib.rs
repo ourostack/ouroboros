@@ -3743,6 +3743,8 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     let Some(desc) = read_descriptor(root) else {
         let (heard, other_machines) = tell_other_machines(daemon, None);
         let stays = stays + &heard;
+        // A daemon that is gone may have left these, and none comes to wait for them.
+        ouro_daemon::end_commands(root);
         let mut out = OutcomeBuilder::done(
             "down",
             format!("Daemon for `{agent}` is not running.{stays}"),
@@ -3831,6 +3833,8 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     }
     #[cfg(not(windows))]
     ouro_daemon::remove_descriptor(root, desc.pid);
+    // As above.
+    ouro_daemon::end_commands(root);
     // One that was gone before may have left its process id to another program.
     let ending = (shut_ok || by_service).then_some(&desc);
     let (heard, other_machines) = tell_other_machines(daemon, ending);

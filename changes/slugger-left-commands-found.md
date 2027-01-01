@@ -1,0 +1,1 @@
+`ouro-v2` can wait for a command that outlived the daemon that started it: the turn goes on with the command's own result, and nothing is run again. `ouro-v2 down` ends such a command. None outlives its daemon yet: a later version starts them that way, and this is the one it can be put back to.

@@ -2265,6 +2265,114 @@ fn quiet(root: &Path) -> (Arc<Daemon>, Arc<NoteModel>, ArcStore) {
     (daemon, Arc::new(NoteModel(stuck, Mutex::default())), store)
 }
 
+#[cfg(unix)]
+/// A command of turn `turn` that runs apart from the daemon, asked for by the call of [`call`].
+fn apart(root: &Path, turn: &str, command: &str) -> ouro_sandbox::Apart {
+    let asked = ouro_sandbox::Asked {
+        turn: turn.into(),
+        session: "desk".into(),
+        call: "call_0".into(),
+        spec: ouro_sandbox::SandboxSpec::unsandboxed("owner"),
+        command: ouro_sandbox::CommandSpec::new("/bin/sh", &["-c", command], root),
+        capabilities: ouro_sandbox::Capabilities {
+            os: ouro_sandbox::HostOs::current(),
+            native: None,
+            containers: Vec::new(),
+        },
+        overflow_dir: None,
+    };
+    let folder = root.join("state/commands").join(turn.replace(':', "-"));
+    ouro_sandbox::Apart::ask(&folder, &asked).unwrap()
+}
+
+#[cfg(unix)]
+/// Re-entered by the test below: the process of the command whose folder arrives on stdin.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn command_apart() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if !line.trim().is_empty() {
+        ouro_sandbox::Apart::at(line.trim()).run().unwrap();
+    }
+}
+
+#[cfg(unix)]
+/// Starts `command`'s process.
+fn run_apart(command: &ouro_sandbox::Apart) -> std::process::Child {
+    let mut runs = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "restart_resumes_turns::command_apart",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    writeln!(runs.stdin.take().unwrap(), "{}", command.folder().display()).unwrap();
+    runs
+}
+
+/// A command that outlived its daemon is waited for by the next one, and never started again. One
+/// whose turn is given up is ended.
+#[cfg(unix)]
+#[test]
+fn a_turn_waits_for_the_command_that_outlived_its_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let shell = json!({"command": "echo ran >> notes.txt"});
+    save(&store, "desk", &[asked(AFTER_CALL), call("shell", shell)]);
+    cut_off(&store, "desk", AFTER_CALL, 1, false);
+    let wanted = apart(
+        &root,
+        AFTER_CALL,
+        "echo ran >> notes.txt; until [ -e go ]; do sleep 0.05; done; echo made it",
+    );
+    // Its turn was cut off too often, so this start gives it up.
+    let given_up = "mcp-v1:old:1";
+    cut_off(&store, "old", given_up, 3, false);
+    let unwanted = apart(&root, given_up, "sleep 300");
+    let [mut runs, mut unwanted_runs] = [&wanted, &unwanted].map(run_apart);
+    let give_up = Instant::now() + PATIENCE;
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(Instant::now() < give_up, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let begun = || root.join("notes.txt").exists();
+    until("the commands never started", &|| {
+        begun() && unwanted.stands() == ouro_sandbox::Stands::Runs
+    });
+
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let model = Arc::new(NoteModel(Arc::new(Stuck(None)), Mutex::default()));
+    let config = ControlConfig::default();
+    let _server = ControlServer::start(daemon, model.clone(), None, config).unwrap();
+    unwanted_runs.wait().unwrap();
+    let turn = || store.poll_turn_attempt(AFTER_CALL).unwrap().unwrap();
+    until("the turn was never taken up", &|| turn().attempts == 2);
+    // So that restarts while it waits don't count towards giving it up.
+    let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+    until("the turn never waited", &|| {
+        store.find_payload(sql, &[AFTER_CALL]).unwrap().unwrap()["stepped"] == 2
+    });
+    assert!(model.1.lock().unwrap().is_empty(), "it waits first");
+    std::fs::write(root.join("go"), "").unwrap();
+    until("the turn never ended", &|| {
+        turn().status == TurnStatus::Completed
+    });
+    assert!(runs.wait().unwrap().success());
+    let saved = store.session_history_blob("desk").unwrap().unwrap();
+    assert!(saved.contains("made it"), "{saved}");
+    assert!(!saved.contains("may or may not have finished"), "{saved}");
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    assert_eq!(notes, "ran\n", "it ran once");
+    assert!(ouro_sandbox::Apart::all(&root.join("state/commands")).is_empty());
+}
+
 #[test]
 fn a_turn_every_restart_cut_off_is_given_up_and_told() {
     let dir = tempfile::tempdir().unwrap();

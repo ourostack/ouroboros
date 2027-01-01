@@ -1091,3 +1091,73 @@ fn a_daemon_started_in_the_background_outlives_its_terminal() {
     assert!(still.is_some_and(|health| health.is_ok()));
     assert!(down.success());
 }
+
+#[cfg(unix)]
+fn command_apart(folder: &Path, root: &Path, command: &str) -> ouro_sandbox::Apart {
+    use ouro_sandbox::{Apart, Asked, Capabilities, CommandSpec, HostOs, SandboxSpec};
+    let asked = Asked {
+        turn: "turn".into(),
+        session: "desk".into(),
+        call: "call".into(),
+        spec: SandboxSpec::unsandboxed("owner"),
+        command: CommandSpec::new("/bin/sh", &["-c", command], root),
+        capabilities: Capabilities {
+            os: HostOs::current(),
+            native: None,
+            containers: Vec::new(),
+        },
+        overflow_dir: None,
+    };
+    Apart::ask(folder, &asked).unwrap()
+}
+
+/// A version this one replaces, or is put back over, can start it for a command.
+#[cfg(unix)]
+#[test]
+fn run_command_runs_what_its_folder_asks_for() {
+    use ouro_sandbox::Stands;
+    let dir = tempfile::tempdir().unwrap();
+    let command = command_apart(&dir.path().join("command"), dir.path(), "echo made it");
+    let run = |folder: &Path| {
+        let mut ouro = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+        ouro.arg("run-command").arg(folder).output().unwrap()
+    };
+    assert!(run(command.folder()).status.success());
+    let Stands::Ended(Ok(out)) = command.stands() else {
+        panic!("{:?}", command.stands())
+    };
+    assert_eq!(out.stdout, "made it\n");
+    let none = run(&dir.path().join("none"));
+    assert!(!none.status.success() && !none.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn down_ends_a_command_that_outlived_its_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let folder = root.join("state/commands/one");
+    let command = command_apart(
+        &folder,
+        &root,
+        "echo $$ > pid.tmp; mv pid.tmp pid; sleep 300",
+    );
+    let mut runs = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .arg("run-command")
+        .arg(command.folder())
+        .spawn()
+        .unwrap();
+    let pid = wait_for("the command runs", || {
+        std::fs::read_to_string(root.join("pid")).ok()
+    });
+    let down = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["down", "--bundle"])
+        .arg(&root)
+        .env("HOME", dir.path())
+        .env_remove("OURO_AGENT_HOME")
+        .output()
+        .unwrap();
+    assert!(down.status.success(), "{down:?}");
+    assert!(runs.wait().unwrap().success());
+    assert!(!signal("-0", pid.trim()) && !folder.exists());
+}

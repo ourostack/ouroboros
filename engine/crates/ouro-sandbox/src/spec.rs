@@ -210,7 +210,7 @@ impl SandboxSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
@@ -219,6 +219,7 @@ pub struct CommandSpec {
     pub env: Vec<(String, String)>,
     /// The Windows foreground turn's deadline, including AppContainer admission.
     #[cfg(windows)]
+    #[serde(skip)]
     pub deadline: Option<std::time::Instant>,
     /// Stable container name so a later process can kill the container; ignored natively.
     pub container_name: Option<String>,

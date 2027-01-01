@@ -7,16 +7,19 @@ use crate::alarms::{Names, Wakes};
 use crate::fs::{Access, Place, contain, reach};
 use crate::jobs::{JobError, JobManager, mode};
 use ouro_arc::JobRecord;
-use ouro_core::exec::MAX_SHELL_TIMEOUT_MS;
+use ouro_core::exec::{Alive, MAX_SHELL_TIMEOUT_MS};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust,
 };
-use ouro_sandbox::{GUEST_PROGRAMS, Limits, Sandbox, SandboxSpec};
+use ouro_sandbox::{
+    Apart, Asked, Ended, GUEST_PROGRAMS, Limits, RunOutput, Sandbox, SandboxSpec, Stands,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The most `timeout_ms` can ask for in a sandbox that otherwise stops a command at `default_ms`.
 fn cap_ms(default_ms: u64) -> u64 {
@@ -37,6 +40,14 @@ pub fn held_ms(input: &Value) -> u64 {
 
 /// The lines that open stdout and stderr in a saved full output.
 const STDERR_HEADER: &str = "--- stderr ---";
+
+/// How long a command that was asked for may wait for its process.
+// 10 s: slugger-mini, 2026-12-31, an estimate; a process starts in well under one on an idle Mac.
+const TAKEN_UP_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long one may take to end once its time is up or it was told to stop.
+// 10 s: slugger-mini, 2026-12-31, an estimate; stopping takes about two at most.
+const ENDED_WITHIN: Duration = Duration::from_secs(10);
 
 /// A saved full output after scrubbing: how many lines it has and where stderr starts.
 struct SavedOutput {
@@ -305,93 +316,8 @@ impl ShellTools {
             .sandbox
             .run(&spec, &cmd, cancel, saved)
             .map_err(|e| format!("{}: {e}", e.code()))?;
-        let stdout = self.redactor.redact(&out.stdout);
-        let stderr = self.redactor.redact(&out.stderr);
-        let full_output_note = out
-            .overflow_artifact
-            .as_deref()
-            .and_then(|path| self.settle_overflow(path, &out.cut_streams));
-        let mut body = json!({
-            "exit_code": out.exit_code,
-            "stdout": stdout,
-            "stderr": stderr,
-            "timed_out": out.timed_out,
-            "cancelled": out.cancelled,
-            "output_truncated": out.stdout_truncated || out.stderr_truncated,
-            "full_output": out.overflow_artifact.map(|p| p.to_string_lossy().into_owned()),
-            "sandbox": mode(&out.backend),
-        });
-        if !spec.unsandboxed && out.exit_code != Some(0) {
-            body["if_blocked"] = if_blocked(spec.guest, self.place.is_editors());
-        }
-        if out.timed_out {
-            let more = if out.backend == "windows" {
-                ""
-            } else {
-                " or run it with background: true"
-            };
-            body["note"] = json!(format!(
-                "stopped at the {} ms time limit; raise timeout_ms (up to {MAX_SHELL_TIMEOUT_MS}){more}",
-                spec.limits.timeout_ms
-            ));
-        } else if out.cancelled {
-            body["note"] = json!("stopped because the turn was cancelled");
-        }
-        if out.backend == "windows" && body["output_truncated"] == true {
-            body["full_output_note"] = json!("the rest wasn't kept; narrow the command's output");
-        } else if ctx.trust.is_guest() && body["output_truncated"] == true {
-            body["full_output_note"] = json!(
-                "the rest wasn't kept; send long output to a file in $TMPDIR and read it in parts"
-            );
-        }
-        if let Some(note) = full_output_note {
-            body["full_output_note"] = json!(note);
-        }
-        Ok(ToolOutcome {
-            content: body.to_string(),
-            is_error: out.timed_out || out.cancelled || out.exit_code != Some(0),
-            media: Vec::new(),
-        })
-    }
-
-    /// Scrubs the full output the sandbox saved raw, so a secret the inline output hides is not
-    /// kept on disk or shown by a later read_file range that splits it, and returns how to page
-    /// it when the file tools can reach it. The ends of `cut_streams` were not kept.
-    fn settle_overflow(&self, path: &Path, cut_streams: &[&str]) -> Option<String> {
-        let text = std::fs::read_to_string(path).ok()?;
-        let cap = self.spec.limits.max_capture_bytes;
-        let clean = self.redactor.redact(&text);
-        if clean != text {
-            std::fs::write(path, clean.as_bytes()).ok()?;
-        }
-        let saved = measure_saved_output(&clean);
-        let resolved = contain(&self.place.root, &path.to_string_lossy()).ok()?;
-        let root = self.place.root.canonicalize().ok()?;
-        let rel = resolved
-            .strip_prefix(&root)
-            .ok()?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let stderr = saved
-            .stderr_from
-            .map(|line| format!(" and stderr from line {line}"))
-            .unwrap_or_default();
-        let (all, cut) = if cut_streams.is_empty() {
-            ("All ", String::new())
-        } else {
-            (
-                "",
-                format!(
-                    " Only the first {} of {} was kept.",
-                    size(cap),
-                    cut_streams.join(" and ")
-                ),
-            )
-        };
-        Some(format!(
-            "{all}{} lines of output are saved in `{rel}`, stdout from line 2{stderr}.{cut} Page through them with read_file (start_line -100 shows the last 100 lines) or search them with grep, path `{rel}`, rather than running the command again.",
-            saved.lines
-        ))
+        let guest = ctx.trust.is_guest();
+        Ok(told(out, &spec, guest, &self.place, &self.redactor))
     }
 
     /// The sandbox a job just started in. The job runs even when this can't be read, so its id is
@@ -430,6 +356,173 @@ impl ShellTools {
         }
         Ok(job)
     }
+}
+
+/// What the agent reads when nobody can say how far a command came.
+const UNKNOWN: &str = "interrupted: what ran this command was ended, so it may or may not have finished. If it changes anything, check whether it did before you call it again.";
+
+/// Waits for `command`, which a daemon that is gone started for a call of this turn, and answers
+/// with what came of it. It never starts one. Cancelling the turn stops it. One whose end nobody
+/// can read is discarded, so that what it printed doesn't stay unscrubbed.
+pub fn wait_for(
+    command: &Apart,
+    asked: &Asked,
+    guest: bool,
+    cancel: &CancelToken,
+    place: &Place,
+    redactor: &SecretRedactor,
+) -> ToolOutcome {
+    match end_of(command, asked, cancel) {
+        // One that was stopped for being late was not stopped by the turn.
+        Ok(Ok(out)) if !out.cancelled || cancel.is_cancelled() => {
+            told(out, &asked.spec, guest, place, redactor)
+        }
+        Ok(Err(why)) => ToolOutcome::error(why),
+        unknown => {
+            let _ = command.discard();
+            ToolOutcome::error(unknown.err().unwrap_or_else(|| UNKNOWN.into()))
+        }
+    }
+}
+
+/// Waits for the end of `command`, or for the point where there is none to come, and then says why.
+fn end_of(command: &Apart, asked: &Asked, cancel: &CancelToken) -> Result<Ended, String> {
+    let limit = Duration::from_millis(asked.spec.limits.timeout_ms);
+    // As long as the two waits below and the clean-up after them can take.
+    let most = limit.max(TAKEN_UP_WITHIN) + 3 * ENDED_WITHIN;
+    let _within = cancel.within(most, Alive::Command);
+    let since = Instant::now();
+    let (mut stopped, mut stopped_at) = (false, since);
+    loop {
+        let stands = command.stands();
+        let late = match stands {
+            Stands::Ended(ended) => return Ok(ended),
+            Stands::Lost => {
+                command.stop_rest();
+                return Err(UNKNOWN.into());
+            }
+            Stands::Waits => since.elapsed() >= TAKEN_UP_WITHIN,
+            // It keeps its own time, so this is only for one that has stopped working.
+            Stands::Runs => since.elapsed() >= limit + ENDED_WITHIN,
+        };
+        if !stopped && (late || cancel.is_cancelled()) {
+            // From here on, what takes up a command that waits runs nothing.
+            if let Err(e) = command.stop() {
+                return Err(format!("{UNKNOWN} It couldn't be stopped: {e}"));
+            }
+            (stopped, stopped_at) = (true, Instant::now());
+        } else if stopped && stopped_at.elapsed() >= ENDED_WITHIN {
+            command.stop_rest();
+            return Err(if stands == Stands::Waits {
+                "interrupted: this command never started, so nothing of it ran. Call it again if you still want it.".into()
+            } else {
+                UNKNOWN.into()
+            });
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What the agent reads of a command that ran under `spec`.
+fn told(
+    out: RunOutput,
+    spec: &SandboxSpec,
+    guest: bool,
+    place: &Place,
+    redactor: &SecretRedactor,
+) -> ToolOutcome {
+    let stdout = redactor.redact(&out.stdout);
+    let stderr = redactor.redact(&out.stderr);
+    let full_output_note = out.overflow_artifact.as_deref().and_then(|path| {
+        let cap = spec.limits.max_capture_bytes;
+        settle_overflow(path, cap, &out.cut_streams, place, redactor)
+    });
+    let mut body = json!({
+        "exit_code": out.exit_code,
+        "stdout": stdout,
+        "stderr": stderr,
+        "timed_out": out.timed_out,
+        "cancelled": out.cancelled,
+        "output_truncated": out.stdout_truncated || out.stderr_truncated,
+        "full_output": out.overflow_artifact.map(|p| p.to_string_lossy().into_owned()),
+        "sandbox": mode(&out.backend),
+    });
+    if !spec.unsandboxed && out.exit_code != Some(0) {
+        body["if_blocked"] = if_blocked(spec.guest, place.is_editors());
+    }
+    if out.timed_out {
+        let more = if out.backend == "windows" {
+            ""
+        } else {
+            " or run it with background: true"
+        };
+        body["note"] = json!(format!(
+            "stopped at the {} ms time limit; raise timeout_ms (up to {MAX_SHELL_TIMEOUT_MS}){more}",
+            spec.limits.timeout_ms
+        ));
+    } else if out.cancelled {
+        body["note"] = json!("stopped because the turn was cancelled");
+    }
+    if out.backend == "windows" && body["output_truncated"] == true {
+        body["full_output_note"] = json!("the rest wasn't kept; narrow the command's output");
+    } else if guest && body["output_truncated"] == true {
+        body["full_output_note"] = json!(
+            "the rest wasn't kept; send long output to a file in $TMPDIR and read it in parts"
+        );
+    }
+    if let Some(note) = full_output_note {
+        body["full_output_note"] = json!(note);
+    }
+    ToolOutcome {
+        content: body.to_string(),
+        is_error: out.timed_out || out.cancelled || out.exit_code != Some(0),
+        media: Vec::new(),
+    }
+}
+
+/// Scrubs the full output the sandbox saved raw, so a secret the inline output hides is not
+/// kept on disk or shown by a later read_file range that splits it, and returns how to page
+/// it when the file tools can reach it. The ends of `cut_streams` were not kept.
+fn settle_overflow(
+    path: &Path,
+    cap: usize,
+    cut_streams: &[String],
+    place: &Place,
+    redactor: &SecretRedactor,
+) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let clean = redactor.redact(&text);
+    if clean != text {
+        std::fs::write(path, clean.as_bytes()).ok()?;
+    }
+    let saved = measure_saved_output(&clean);
+    let resolved = contain(&place.root, &path.to_string_lossy()).ok()?;
+    let root = place.root.canonicalize().ok()?;
+    let rel = resolved
+        .strip_prefix(&root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let stderr = saved
+        .stderr_from
+        .map(|line| format!(" and stderr from line {line}"))
+        .unwrap_or_default();
+    let (all, cut) = if cut_streams.is_empty() {
+        ("All ", String::new())
+    } else {
+        (
+            "",
+            format!(
+                " Only the first {} of {} was kept.",
+                size(cap),
+                cut_streams.join(" and ")
+            ),
+        )
+    };
+    Some(format!(
+        "{all}{} lines of output are saved in `{rel}`, stdout from line 2{stderr}.{cut} Page through them with read_file (start_line -100 shows the last 100 lines) or search them with grep, path `{rel}`, rather than running the command again.",
+        saved.lines
+    ))
 }
 
 /// Measures a saved full output: its scrubbed lines and where stderr starts (the line after the

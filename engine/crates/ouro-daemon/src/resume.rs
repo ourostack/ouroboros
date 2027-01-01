@@ -308,6 +308,31 @@ pub(crate) fn every_attempt(history: &[Message], key: &str) -> Vec<Message> {
     of_turn.cloned().collect()
 }
 
+/// The last message of turn `key`'s latest attempt that is its own.
+fn last_step<'h>(req: &TurnRequest, key: &str, history: &'h [Message]) -> Option<&'h Message> {
+    // A clean turn leaves its earlier steps out ([`find`]).
+    let (_, latest, end) = span(history, key).filter(|_| !req.clean_context)?;
+    let own = |m: &&Message| !m.proactive_outbound;
+    history[latest + 1..end].iter().rev().find(own)
+}
+
+/// The ids of the calls in the step turn `key` was cut off in.
+pub(crate) fn cut_calls(req: &TurnRequest, key: &str, history: &[Message]) -> Vec<String> {
+    let calls = last_step(req, key, history).map(Message::tool_uses);
+    let ids = calls.into_iter().flatten();
+    ids.map(|(id, ..)| id.to_string()).collect()
+}
+
+/// The ids of the calls of turn `key` that have a result in `history`.
+pub(crate) fn results_of(history: &[Message], key: &str) -> Vec<String> {
+    let blocks = own(history, key).flat_map(|m| &m.content);
+    let ids = blocks.filter_map(|b| match b {
+        ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+        _ => None,
+    });
+    ids.collect()
+}
+
 /// Only the interrupted step's own send can keep this turn waiting. A previous
 /// turn with the same call id or a different session must not delay it.
 pub(crate) fn interrupted_sends(
@@ -315,17 +340,10 @@ pub(crate) fn interrupted_sends(
     req: &TurnRequest,
     history: &[Message],
 ) -> ouro_arc::Result<Vec<String>> {
-    let Some(key) = req.inbound_key.as_deref().filter(|_| !req.clean_context) else {
+    let Some(key) = req.inbound_key.as_deref() else {
         return Ok(Vec::new());
     };
-    let Some((_, latest, end)) = span(history, key) else {
-        return Ok(Vec::new());
-    };
-    let Some(last) = history[latest + 1..end]
-        .iter()
-        .rev()
-        .find(|m| !m.proactive_outbound)
-    else {
+    let Some(last) = last_step(req, key, history) else {
         return Ok(Vec::new());
     };
     let Some(step) = last.id.as_deref() else {
