@@ -41,7 +41,7 @@ struct Args {
     listen: Option<String>,
     webhook_secret_file: Option<PathBuf>,
     offset_file: Option<PathBuf>,
-    /// Where how far each message with files got is kept. Beside the offset file without it.
+    /// Where how far each message got is kept. Beside the offset file without it.
     sent_file: Option<PathBuf>,
     /// Where files people send are kept. Beside the offset file without it.
     staging_dir: Option<PathBuf>,

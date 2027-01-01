@@ -139,7 +139,7 @@ impl TelegramSense {
                 )
                 .attr(
                     "fix",
-                    "pass --sent-file, or a restart can send a file twice",
+                    "pass --sent-file, or a restart can send a message twice",
                 ),
             );
         }

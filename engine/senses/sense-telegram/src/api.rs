@@ -361,8 +361,7 @@ impl TelegramApi {
                 },
             },
         };
-        let error = RpcError::new(c, format!("telegram {method_name}: {why}"));
-        Err(self.without_token(error))
+        Err(self.without_token(refused(c, method_name, &why)))
     }
 
     pub fn edit_message_text(

@@ -41,9 +41,9 @@ pub struct OutboundConfig {
     pub throttle: StreamThrottle,
     pub typing_refresh_ms: u64,
     pub typing_max_ms: u64,
-    /// How long each step of a message with files gets.
+    /// How long each step of a message gets.
     pub times: UploadTimes,
-    /// Where how far each message with files got is kept; in memory only without it.
+    /// Where how far each message got is kept; in memory only without it.
     pub sent_file: Option<PathBuf>,
 }
 
@@ -130,8 +130,10 @@ struct Stream {
     session: StreamSession,
     on_screen: String,
     latest: String,
-    /// The parts sent after the first.
-    extra: Vec<String>,
+    /// The parts sent after the first: each one's message and the words it shows.
+    extra: Vec<(String, String)>,
+    /// Why nobody knows whether the part after those is there.
+    unanswered: Option<String>,
     /// The final text landed.
     settled: bool,
     touched_ms: u64,
@@ -150,7 +152,7 @@ pub struct TelegramHandler {
     paused: AtomicBool,
     receipts: Mutex<BoundedMap<DeliveryReceipt>>,
     sent: Sent,
-    /// The keys of the messages with files being sent, so a repeat waits and finds the record.
+    /// The keys of the messages being sent, so a repeat waits and finds the record.
     in_flight: Mutex<HashSet<String>>,
     landed: Condvar,
     callbacks: Mutex<BoundedMap<(Decision, String, String)>>,
@@ -219,17 +221,22 @@ impl TelegramHandler {
     }
 
     fn send_message(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        if p.attachments.is_empty() {
-            self.send_words(p)
+        if p.composed_ui.is_some() && p.attachments.is_empty() {
+            self.send_card(p)
         } else {
-            self.send_with_files(p)
+            self.send_in_parts(p, Instant::now())
         }
     }
 
-    /// Sends the words, then each file under them as a message of its own. A file Telegram
-    /// refuses doesn't hold up the next one. When something doesn't arrive the answer is an error
-    /// that says what became of each, and the same send asked again goes on from there.
-    fn send_with_files(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+    /// Sends the words, in as many messages as they need, then each file under them as a message
+    /// of its own. A file Telegram refuses doesn't hold up the next one. When something doesn't
+    /// arrive the answer is an error that says what became of each, and the same send asked again
+    /// goes on from there. The host has been waiting since `asked`.
+    fn send_in_parts(
+        &self,
+        p: &OutboundParams,
+        asked: Instant,
+    ) -> Result<DeliveryReceipt, RpcError> {
         let key = &p.idempotency_key;
         let (parts, mut keyboard) = self.words_of(p);
         let parts = if parts.iter().all(|s| s.trim().is_empty()) {
@@ -240,8 +247,7 @@ impl TelegramHandler {
         let times = &self.cfg.times;
         // Nothing is started that the host may not wait for: it would arrive after the agent was
         // told that it didn't.
-        let host_waits =
-            Instant::now() + times.whole_message(p.attachments.iter().map(|a| a.bytes));
+        let host_waits = asked + times.whole_message(p.attachments.iter().map(|a| a.bytes));
         let fits = |words: Duration, files: &[AttachmentRef]| {
             let needs = words + times.files(files.iter().map(|a| a.bytes)) + times.spare / 2;
             Instant::now() + needs <= host_waits
@@ -249,14 +255,36 @@ impl TelegramHandler {
         let no_time = || RpcError::new(code::RETRYABLE, "there was no time left to send it");
         let _turn = self.turn(key);
         let mut at = self.sent.get(key);
+        if parts.is_empty() && p.attachments.is_empty() && at.words.is_empty() {
+            return Err(RpcError::new(code::TERMINAL, "message has no text"));
+        }
+        // A pause lets a reply that is already on screen finish.
+        let finishing = p.kind == OutboundKind::StreamFinal;
         let mut failed = None;
         let words_by = Instant::now() + times.words * 2;
-        if at.words.len() < parts.len() && !fits(times.words * 2, &p.attachments) {
+        while failed.is_none()
+            && let Some(&i) = at.short.first()
+        {
+            if Instant::now() + times.words > words_by {
+                failed = Some(no_time());
+            } else if let (Some(id), Some(part)) = (at.words.get(i), parts.get(i))
+                && let Err(e) = self.edit(&p.conversation_id, id, part)
+            {
+                failed = Some(e);
+            } else {
+                at.short.remove(0);
+                self.sent.save(key, &at);
+            }
+        }
+        if failed.is_none()
+            && at.words.len() < parts.len()
+            && !fits(times.words * 2, &p.attachments)
+        {
             failed = Some(no_time());
         }
         while at.unanswered.is_none() && failed.is_none() {
             let left_to_send = at.words.len() < parts.len() || at.files.len() < p.attachments.len();
-            if left_to_send && self.holds(p) {
+            if left_to_send && !finishing && self.holds(p) {
                 failed = Some(RpcError::new(code::RETRYABLE, "sense is paused"));
                 break;
             }
@@ -339,16 +367,24 @@ impl TelegramHandler {
         at: &Progress,
         failed: Option<RpcError>,
     ) -> RpcError {
+        let data = failed.as_ref().and_then(|e| e.data.clone());
         let (code, next) = match (&at.unanswered, failed) {
             (Some(why), _) => (code::UNCONFIRMED, FileEnd::Unanswered(why.clone())),
             (None, Some(e)) => (e.code, FileEnd::Refused(e.message)),
             (None, None) => (code::TERMINAL, FileEnd::NotTried),
         };
+        let (arrived, next) = match (at.short.first(), next) {
+            (Some(&i), FileEnd::Refused(why)) => {
+                let why = format!("only its first words did ({why})");
+                (i, FileEnd::Refused(why))
+            }
+            (_, next) => (at.words.len(), next),
+        };
         let words = Words {
-            arrived: at.words.len(),
+            arrived,
             of: parts.len(),
             next: next.clone(),
-            next_text: parts.get(at.words.len()).cloned().unwrap_or_default(),
+            next_text: parts.get(arrived).cloned().unwrap_or_default(),
         };
         let in_files = words.arrived >= parts.len();
         let files: Vec<(String, FileEnd)> = (p.attachments.iter().enumerate())
@@ -363,30 +399,35 @@ impl TelegramHandler {
             })
             .collect();
         let missing = files.iter().filter(|(_, e)| *e != FileEnd::Arrived).count();
-        self.telemetry.emit(
-            TelemetryEvent::new(
-                "sense_telegram",
-                "attachments_not_delivered",
-                Level::Warn,
-                now_ms(),
+        let (event, count) = if files.is_empty() {
+            (
+                "text_not_delivered",
+                parts.len().saturating_sub(words.arrived),
             )
-            .attr("count", missing)
-            .attr("code", code),
+        } else {
+            ("attachments_not_delivered", missing)
+        };
+        self.telemetry.emit(
+            TelemetryEvent::new("sense_telegram", event, Level::Warn, now_ms())
+                .attr("count", count)
+                .attr("code", code),
         );
         let partial = words.arrived > 0 || at.unanswered.is_some() || missing < files.len();
         let mut e = RpcError::new(code, report((!parts.is_empty()).then_some(&words), &files));
-        if partial {
-            e.data = Some(json!({"partial": true}));
-        }
+        e.data = if partial {
+            Some(json!({"partial": true}))
+        } else {
+            data
+        };
         e
     }
 
-    /// One file as a message of its own: a picture as a photo, anything else as a document.
     /// Whether a pause keeps `p` from going out now.
     fn holds(&self, p: &OutboundParams) -> bool {
         p.waits_for_resume() && self.paused.load(Ordering::SeqCst)
     }
 
+    /// One file as a message of its own: a picture as a photo, anything else as a document.
     fn send_file(
         &self,
         p: &OutboundParams,
@@ -433,7 +474,9 @@ impl TelegramHandler {
         (self.render(&text), keyboard)
     }
 
-    fn send_words(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+    /// Sends a card. How far it got isn't kept, so one whose answer was lost goes out again: an
+    /// approval shown twice does less harm than one nobody sees.
+    fn send_card(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let (parts, keyboard) = self.words_of(p);
         if parts.iter().all(|s| s.trim().is_empty()) {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
@@ -495,6 +538,7 @@ impl TelegramHandler {
             on_screen: first,
             latest: p.text.clone(),
             extra: vec![],
+            unanswered: None,
             settled: false,
             touched_ms: now,
         };
@@ -535,6 +579,7 @@ impl TelegramHandler {
     }
 
     fn stream_final(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let asked = Instant::now();
         let Some(sid) = p.stream_id.as_deref() else {
             return self.send_message(p);
         };
@@ -546,61 +591,103 @@ impl TelegramHandler {
         s.touched_ms = now;
         s.latest = p.text.clone();
         let _ = s.session.finalize(&p.text);
-        // The host owns the retry budget, and sends the text whole as a new message if this
-        // edit never lands.
-        if let Err(e) = self.settle(&mut s, now) {
-            // The host has it now: it retries, or sends the text whole as a new message, so
-            // no later flush (at shutdown) may edit this stream to the full text as well.
-            s.settled = true;
-            return Err(e);
+        let edited = self.show_first(&mut s);
+        self.report_flush(&edited, now);
+        // The host has it now: it retries, or sends the text whole as a new message, so no later
+        // flush (at shutdown) may edit this stream to the full text as well.
+        s.settled = true;
+        edited?;
+        // What is on screen is the start of this message, so the rest goes on from there, also
+        // when a restart has forgotten the stream.
+        let mut at = self.sent.get(&p.idempotency_key);
+        if at.words.is_empty() {
+            at.words.push(s.message_id.clone());
+            at.words.extend(s.extra.iter().map(|(id, _)| id.clone()));
+            let (parts, _) = self.words_of(p);
+            let shown = s.extra.iter().map(|(_, shown)| shown);
+            at.short = (parts.iter().enumerate().skip(1).zip(shown))
+                .filter_map(|((i, part), shown)| (part != shown).then_some(i))
+                .collect();
+            at.unanswered = s.unanswered.clone();
+            self.sent.save(&p.idempotency_key, &at);
         }
-        let (id, others) = (s.message_id.clone(), s.extra.clone());
         drop(s);
+        let receipt = self.send_in_parts(p, asked)?;
         lock(&self.streams).remove(sid);
-        Ok(self.record_receipts(&p.idempotency_key, &id, others))
+        Ok(receipt)
     }
 
-    /// One attempt to make a finished stream's final text land. A failure goes back to the
-    /// caller; the host retries it.
-    fn settle(&self, s: &mut Stream, now: u64) -> Result<(), RpcError> {
-        let result = self.reconcile(s);
-        match &result {
-            Ok(()) => {
-                s.settled = true;
-            }
-            Err(e) => self.telemetry.emit(
+    /// One attempt to make everything a stream has so far land.
+    fn flush(&self, s: &mut Stream, now: u64) {
+        let result = (self.show_first(s))
+            .and_then(|()| self.show_extra(s))
+            .and_then(|()| self.post_rest(s));
+        s.settled = result.is_ok();
+        self.report_flush(&result, now);
+    }
+
+    fn report_flush(&self, result: &Result<(), RpcError>, now: u64) {
+        if let Err(e) = result {
+            self.telemetry.emit(
                 TelemetryEvent::new("sense_telegram", "stream_flush_failed", Level::Warn, now)
                     .attr("code", e.code)
                     .attr("error", e.message.clone()),
-            ),
+            );
         }
-        result
     }
 
-    fn reconcile(&self, s: &mut Stream) -> Result<(), RpcError> {
-        let parts = self.render(&s.latest);
-        let Some(first) = parts.first() else {
-            return Ok(());
-        };
-        if !first.trim().is_empty() && *first != s.on_screen {
-            match self.api.edit_message_text(&s.chat_id, &s.message_id, first) {
-                Ok(()) => {}
-                // An earlier edit landed even though its answer was lost.
-                Err(e) if e.code == code::TERMINAL && e.message.contains(NOT_MODIFIED) => {}
-                Err(e) => return Err(e),
-            }
-            s.on_screen = first.clone();
+    /// Edits a stream's first message to the first part of its text.
+    fn show_first(&self, s: &mut Stream) -> Result<(), RpcError> {
+        let first = self.render(&s.latest).swap_remove(0);
+        if !first.trim().is_empty() && first != s.on_screen {
+            self.edit(&s.chat_id, &s.message_id, &first)?;
+            s.on_screen = first;
         }
-        while s.extra.len() + 1 < parts.len() {
-            let idx = s.extra.len() + 1;
-            let id = self.api.send_message(
-                &s.chat_id,
-                s.thread_id.as_deref(),
-                &parts[idx],
-                None,
-                None,
-            )?;
-            s.extra.push(id);
+        Ok(())
+    }
+
+    /// Edits the parts posted while the text was still growing to what they say now.
+    fn show_extra(&self, s: &mut Stream) -> Result<(), RpcError> {
+        let parts = self.render(&s.latest);
+        for (i, part) in parts.into_iter().enumerate().skip(1) {
+            let Some((id, shown)) = s.extra.get_mut(i - 1) else {
+                break;
+            };
+            if part != *shown {
+                self.edit(&s.chat_id, id, &part)?;
+                *shown = part;
+            }
+        }
+        Ok(())
+    }
+
+    fn edit(&self, chat_id: &str, message_id: &str, text: &str) -> Result<(), RpcError> {
+        match self.api.edit_message_text(chat_id, message_id, text) {
+            // An earlier edit landed even though its answer was lost.
+            Err(e) if e.code == code::TERMINAL && e.message.contains(NOT_MODIFIED) => Ok(()),
+            done => done,
+        }
+    }
+
+    /// Posts the parts of a stream's text after the first, up to one nobody knows the end of.
+    fn post_rest(&self, s: &mut Stream) -> Result<(), RpcError> {
+        let parts = self.render(&s.latest);
+        while s.unanswered.is_none() && s.extra.len() + 1 < parts.len() {
+            let place = Place {
+                chat_id: &s.chat_id,
+                thread: s.thread_id.as_deref(),
+                reply_to: None,
+            };
+            let part = &parts[s.extra.len() + 1];
+            match (self.api).send_text(place, part, None, self.cfg.times.words / 2) {
+                Ok(id) => s.extra.push((id, part.clone())),
+                Err(e) => {
+                    if e.code == code::UNCONFIRMED {
+                        s.unanswered = Some(e.message.clone());
+                    }
+                    return Err(e);
+                }
+            }
         }
         Ok(())
     }
@@ -619,7 +706,7 @@ impl TelegramHandler {
             if !s.session.is_finalized() {
                 let _ = s.session.flush_stalled(now);
                 if s.session.is_finalized() {
-                    let _ = self.settle(&mut s, now);
+                    self.flush(&mut s, now);
                 } else if let Some(text) = s.session.held_back(now) {
                     let _ = self.show(&mut s, &text);
                 }
@@ -658,7 +745,7 @@ impl TelegramHandler {
             let latest = s.latest.clone();
             let _ = s.session.finalize(&latest);
             if !s.settled {
-                let _ = self.settle(&mut s, now_ms());
+                self.flush(&mut s, now_ms());
             }
         }
     }
@@ -1714,6 +1801,162 @@ mod tests {
         assert_eq!(receipt.external_message_id, "7");
         assert_eq!(receipt.other_message_ids, ["41", "42"]);
         assert_eq!(api.count("sendMessage"), 3);
+    }
+
+    /// A handler that cuts texts at 40 characters and keeps its record in `dir`, as if the sense
+    /// had just started.
+    fn restarted(url: &str, dir: &tempfile::TempDir) -> TelegramHandler {
+        let cfg = OutboundConfig {
+            max_chars: 40,
+            sent_file: Some(dir.path().join("offset-sent.json")),
+            ..OutboundConfig::default()
+        };
+        handler_with(url, cfg).0
+    }
+
+    /// Fourteen words: two parts at 40 characters.
+    fn long_text(kind: OutboundKind, key: &str) -> OutboundParams {
+        params(kind, key, "s", &"word ".repeat(14))
+    }
+
+    fn accepted(id: u64) -> (u16, Value) {
+        (200, json!({"ok": true, "result": {"message_id": id}}))
+    }
+
+    fn refused(status: u16, why: &str) -> (u16, Value) {
+        (status, json!({"ok": false, "description": why}))
+    }
+
+    #[test]
+    fn a_long_text_alone_goes_on_from_the_part_it_stopped_at_also_after_a_restart() {
+        for restarts in [false, true] {
+            let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+            let mut h = restarted(&api.url, &dir);
+            let p = long_text(OutboundKind::Message, "long");
+            lock(&api.text_script).extend([accepted(7), refused(429, "Too Many Requests")]);
+            let e = h.outbound(p.clone()).unwrap_err();
+            assert_eq!(e.code, code::RETRYABLE);
+            assert_eq!(e.data, Some(json!({"partial": true})));
+            assert_eq!(
+                e.message,
+                "Only the first 1 of the text's 2 parts arrived. Part 2 of the text, which \
+                 starts `word word word word word word word`, didn't arrive: telegram \
+                 sendMessage: Too Many Requests. Don't send again what arrived."
+            );
+            for _ in 0..2 {
+                if restarts {
+                    h = restarted(&api.url, &dir);
+                }
+                let receipt = h.outbound(p.clone()).unwrap();
+                assert_eq!(receipt.external_message_id, "7");
+                assert_eq!(receipt.other_message_ids, ["41"]);
+            }
+            assert_eq!(api.count("sendMessage"), 3);
+        }
+    }
+
+    #[test]
+    fn a_text_whose_answer_was_lost_is_never_sent_again() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let p = long_text(OutboundKind::Message, "lost");
+        lock(&api.text_script).extend([accepted(7), refused(502, "Bad Gateway")]);
+        for _ in 0..2 {
+            let e = restarted(&api.url, &dir).outbound(p.clone()).unwrap_err();
+            assert_eq!(e.code, code::UNCONFIRMED);
+            assert!(e.message.contains("may have arrived"), "{}", e.message);
+        }
+        assert_eq!(api.count("sendMessage"), 2);
+    }
+
+    #[test]
+    fn a_streamed_reply_goes_on_after_the_part_on_screen_also_after_a_restart() {
+        for restarts in [false, true] {
+            let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+            let mut h = restarted(&api.url, &dir);
+            lock(&api.text_script).extend([accepted(7), refused(429, "Too Many Requests")]);
+            h.outbound(params(OutboundKind::StreamStart, "s-0", "s", "word"))
+                .unwrap();
+            let p = long_text(OutboundKind::StreamFinal, "s-f");
+            let e = h.outbound(p.clone()).unwrap_err();
+            assert_eq!(e.code, code::RETRYABLE);
+            assert_eq!(e.data, Some(json!({"partial": true})));
+            if restarts {
+                h = restarted(&api.url, &dir);
+            }
+            // A pause doesn't cut off a reply that is partly on screen.
+            h.pause(true);
+            let receipt = h.outbound(p).unwrap();
+            assert_eq!(receipt.external_message_id, "7");
+            assert_eq!(receipt.other_message_ids, ["41"]);
+            assert_eq!(api.count("editMessageText"), 1);
+            assert_eq!(api.count("sendMessage"), 3);
+        }
+    }
+
+    #[test]
+    fn a_part_a_flush_got_no_answer_for_is_not_sent_again_by_the_final() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let h = restarted(&api.url, &dir);
+        lock(&api.text_script).extend([accepted(7), refused(502, "Bad Gateway")]);
+        h.outbound(params(OutboundKind::StreamStart, "s-0", "s", "word"))
+            .unwrap();
+        h.outbound(long_text(OutboundKind::StreamUpdate, "s-1"))
+            .unwrap();
+        h.tick(now_ms() + 60_000);
+        h.flush_all();
+        let e = h
+            .outbound(long_text(OutboundKind::StreamFinal, "s-f"))
+            .unwrap_err();
+        assert_eq!(e.code, code::UNCONFIRMED);
+        assert_eq!(api.count("sendMessage"), 2);
+    }
+
+    #[test]
+    fn a_part_a_flush_posted_short_is_finished_by_the_final() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let h = restarted(&api.url, &dir);
+        h.outbound(params(OutboundKind::StreamStart, "s-0", "s", "word"))
+            .unwrap();
+        let so_far = "word ".repeat(10);
+        h.outbound(params(OutboundKind::StreamUpdate, "s-1", "s", &so_far))
+            .unwrap();
+        h.tick(now_ms() + 60_000);
+        assert_eq!(api.count("sendMessage"), 2);
+        let before = api.count("editMessageText");
+        h.outbound(long_text(OutboundKind::StreamFinal, "s-f"))
+            .unwrap();
+        assert_eq!(api.count("sendMessage"), 2);
+        assert_eq!(api.count("editMessageText"), before + 1);
+    }
+
+    #[test]
+    fn a_short_part_that_could_not_be_finished_is_finished_after_a_restart() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let h = restarted(&api.url, &dir);
+        h.outbound(params(OutboundKind::StreamStart, "s-0", "s", "word"))
+            .unwrap();
+        let so_far = "word ".repeat(10);
+        h.outbound(params(OutboundKind::StreamUpdate, "s-1", "s", &so_far))
+            .unwrap();
+        h.tick(now_ms() + 60_000);
+        assert_eq!(api.count("sendMessage"), 2);
+        let edits = api.count("editMessageText");
+        lock(&api.edit_script).push_back(refused(429, "Too Many Requests"));
+        let p = params(OutboundKind::StreamFinal, "s-f", "s", &"word ".repeat(20));
+        let e = h.outbound(p.clone()).unwrap_err();
+        assert_eq!(e.code, code::RETRYABLE);
+        assert_eq!(e.data, Some(json!({"partial": true})));
+        assert_eq!(
+            e.message,
+            "Only the first 1 of the text's 3 parts arrived. Part 2 of the text, which starts \
+             `word word word word word word word`, didn't arrive: only its first words did \
+             (telegram editMessageText: Too Many Requests). Don't send again what arrived."
+        );
+        assert_eq!(api.count("sendMessage"), 2);
+        let receipt = restarted(&api.url, &dir).outbound(p).unwrap();
+        assert_eq!(receipt.other_message_ids.len(), 2);
+        assert_eq!(api.count("sendMessage"), 3, "only the third part is new");
+        assert_eq!(api.count("editMessageText"), edits + 2);
     }
 
     #[test]
