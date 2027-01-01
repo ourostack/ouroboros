@@ -1720,7 +1720,7 @@ fn an_imessage_approval_continuation_does_not_echo_an_unconfirmed_tool_send() {
     let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
     let outbox = Arc::new(Outbox::default());
     let client = connect(&host, "imessage", &token, outbox.clone());
-    for (id, text) in [("ask", "Book it."), ("decision", "1")] {
+    for (id, text) in [("ask", "Book it."), ("decision", "approve")] {
         let message = json!({"idempotency_key":id,"transport":"imessage","conversation_id":"table",
             "sender_external_id":FAMILY_PHONE,"sent_at":1000,
             "content_blocks":[{"kind":"text","text":text}],"attachments":[]});
@@ -1752,7 +1752,7 @@ fn a_turn_an_approval_resumes_still_has_one_voice() {
     assert_eq!(sent[0].1, UPDATE_TEXT);
     let host = world.daemon.sense_host().unwrap();
     assert!(host.wait_idle(WAIT));
-    world.deliver_from(FAMILY_PHONE, "chat-10", "1");
+    world.deliver_from(FAMILY_PHONE, "chat-10", "approve");
     assert!(host.wait_idle(WAIT));
     // It went on, and its text came back to it instead of following the update into the chat.
     let history = world.history("imessage:chat-10");
@@ -1873,7 +1873,7 @@ fn check_stopped_approval(case: StopCase) {
          BEGIN INSERT INTO at_decision SELECT inbound_key, status FROM turn_attempts; END;",
     )
     .unwrap();
-    send("decision", "1");
+    send("decision", "approve");
     for (step, key, words) in [
         (1, "first", "first question"),
         (3, "later", "later question"),
@@ -3013,8 +3013,24 @@ fn jobs_made_in(
 }
 
 impl World {
+    /// `text` with the numbers the requests really have: 101 stands for the first's, 102 for the
+    /// second's.
+    fn numbered(&self, text: &str) -> String {
+        let store = rusqlite::Connection::open(ouro_arc::bundle_db_path(&self.root)).unwrap();
+        let sql = "SELECT json_extract(payload, '$.number') FROM side_effect_payloads \
+                   WHERE idempotency_key GLOB 'decisions:ask:*' ORDER BY rowid";
+        let mut asks = store.prepare(sql).unwrap();
+        let numbers = asks.query_map([], |r| r.get::<_, u64>(0)).unwrap();
+        (101..)
+            .zip(numbers)
+            .fold(text.into(), |text: String, (stands, number)| {
+                text.replace(&format!("{stands}"), &number.unwrap().to_string())
+            })
+    }
+
     /// Ari writes `text`, and the turn that answers it ends. Returns what the model was shown.
     fn ari_says(&self, text: &str) -> String {
+        let text = &self.numbered(text);
         let before = self.outbox.sent().len();
         assert!(self.deliver_from(FAMILY_PHONE, "ari", text));
         self.outbox.wait_for(before + 1);
@@ -3067,7 +3083,7 @@ fn an_approved_call_runs_in_its_job_while_the_chat_answers() {
         "deny 101",
         "15 min",
     ] {
-        assert!(asked.contains(part), "{part} in {asked}");
+        assert!(asked.contains(&world.numbered(part)), "{part} in {asked}");
     }
     // The chat's own history holds the question, so its next turn knows what was asked.
     assert_eq!(world.records("imessage:ari").len(), 1);
@@ -3077,7 +3093,7 @@ fn an_approved_call_runs_in_its_job_while_the_chat_answers() {
 
     let shown = world.ari_says("approve");
     assert!(
-        shown.contains("[This approved request 101 (Run `book`)."),
+        shown.contains("[This approved the request (Run `book`)."),
         "{shown}"
     );
     assert_eq!(world.waiting(), 1, "the chat's turn ran nothing");
@@ -3092,18 +3108,19 @@ fn two_jobs_can_each_wait_for_a_yes() {
     let (world, _, scheduler) = waiting_jobs(&["lunch", "supper"]);
     let shown = world.ari_says("approve");
     assert!(shown.contains("approved and denied nothing"), "{shown}");
-    assert!(shown.contains("101") && shown.contains("102"), "{shown}");
+    let waiting = shown.matches("a job's request (Run `book`)").count();
+    assert_eq!(waiting, 2, "{shown}");
     scheduler.tick();
     assert_eq!(world.waiting(), 2);
 
     assert!(
         world
             .ari_says("deny 102")
-            .contains("[This denied request 102")
+            .contains("[This denied the request")
     );
     scheduler.tick();
     assert_eq!(world.waiting(), 1, "only the one it names");
-    assert!(world.ari_says("101").contains("[This approved request 101"));
+    assert!(world.ari_says("101").contains("[This approved the request"));
     scheduler.tick();
     assert_eq!(world.waiting(), 0);
 }
@@ -3118,7 +3135,7 @@ fn a_bare_yes_in_the_talk_approves_nothing() {
     );
     // Nor does a stranger to the job, whatever they write.
     let before = world.outbox.sent().len();
-    assert!(world.deliver_from(GUEST_PHONE, "ari", "approve 101"));
+    assert!(world.deliver_from(GUEST_PHONE, "ari", &world.numbered("approve 101")));
     world.outbox.wait_for(before + 1);
     scheduler.tick();
     assert_eq!(world.waiting(), 1);
@@ -3151,7 +3168,7 @@ fn an_answer_too_late_to_use_is_not_taken_for_a_call_that_ran() {
     scheduler.tick();
     let job = world.job_said("dinner");
     assert!(
-        job.contains("The answer came too late to use, so request 101"),
+        job.contains("The answer came too late to use, so the request"),
         "{job}"
     );
     assert!(!job.contains("A person approved"), "{job}");
@@ -3170,7 +3187,7 @@ fn a_question_nothing_confirmed_is_answered_by_its_number() {
     let shown = world.ari_says("approve");
     assert!(shown.contains("approved and denied nothing"), "{shown}");
     let shown = world.ari_says("approve 101");
-    assert!(shown.contains("[This approved request 101"), "{shown}");
+    assert!(shown.contains("[This approved the request"), "{shown}");
     scheduler.tick();
     assert_eq!(world.waiting(), 0);
 }
@@ -3189,7 +3206,7 @@ fn a_yes_from_before_its_request_was_out_approves_nothing() {
     let shown = world.ari_says("approve");
     assert!(shown.contains("one that may not have arrived"), "{shown}");
     assert!(
-        !shown.contains("101"),
+        !shown.contains(&world.numbered("101")),
         "only the request shows its number: {shown}"
     );
     assert!(world.ari_says("approve 101").contains("[This approved"));
@@ -3207,8 +3224,8 @@ fn a_long_request_is_shown_whole_before_a_yes_counts() {
     assert!(parts.len() > 1, "{asked:?}");
     let would_run = json!({"for": "nine", "note": party_note()});
     assert_eq!(shown_in(parts.iter()), would_run);
-    assert!(last.contains("approve 101"), "{last}");
-    assert!(!parts.iter().any(|part| part.contains("101)")), "{parts:?}");
+    assert!(last.contains(&world.numbered("approve 101")), "{last}");
+    assert!(!parts.iter().any(|part| part.contains("Send \"approve")));
 
     // Without one of its parts no yes counts.
     world.request_is("cleared", ":1");
@@ -3302,9 +3319,9 @@ fn in_a_group_only_the_person_who_asked_for_the_job_answers_for_it() {
         let (_, text) = (asked.iter())
             .find(|(_, text)| text.contains(&format!("\"{job}\" is waiting for a yes")))
             .unwrap();
-        ["101", "102"]
+        [world.numbered("101"), world.numbered("102")]
             .into_iter()
-            .find(|n| text.contains(n))
+            .find(|n| text.contains(&**n))
             .unwrap()
     };
     let (dinner, lunch) = (number("Book dinner"), number("Book lunch"));
@@ -3685,7 +3702,7 @@ fn a_second_yes_counts_after_a_crash_that_left_the_first_question_owed() {
             .last()
             .unwrap()
             .1
-            .contains("approve 102")
+            .contains(&world.numbered("approve 102"))
     );
     store
         .incr_counter(&format!("asks_owed:{first}"), 1)
@@ -3963,7 +3980,7 @@ fn a_handed_off_job_that_never_goes_on_is_told_of_once() {
         job.clock.advance(60 * 60 * 1000);
     }
     job.look(2);
-    assert_eq!(job.told_of("every try to go on after request 101"), 1);
+    assert_eq!(job.told_of("every try to go on after a request"), 1);
     assert_eq!(job.told_of("may already have run"), 1);
     assert_eq!(job.told_of("is over"), 1);
     let sent = job.world.outbox.sent();
@@ -4278,14 +4295,14 @@ fn a_family_review_shows_the_owner_all_of_it_and_takes_a_yes_from_nobody_else() 
     let sent = world.outbox.sent();
     let (last, parts) = sent[2..].split_last().unwrap();
     assert_eq!(shown_in(parts.iter().map(|(_, text)| text)), what);
-    assert!(last.1.contains("approve 101"), "{last:?}");
+    assert!(last.1.contains(&world.numbered("approve 101")), "{last:?}");
 
     world.request_is("cleared", ":1");
     let shown = world.ari_says("approve 101");
     assert!(shown.contains("approved and denied nothing"), "{shown}");
     world.request_is("receipt", ":1");
 
-    world.inbound("guest", "approve 101");
+    world.inbound("guest", &world.numbered("approve 101"));
     // Her chat has become a group since.
     let in_a_group = InboundParams {
         idempotency_key: world.next_key("inbound"),
@@ -4295,7 +4312,7 @@ fn a_family_review_shows_the_owner_all_of_it_and_takes_a_yes_from_nobody_else() 
         sender_external_id: FAMILY_PHONE.into(),
         sent_at: 1_000,
         content_blocks: vec![ContentBlock::Text {
-            text: "approve 101".into(),
+            text: world.numbered("approve 101"),
         }],
         attachments: vec![],
         transport_meta: json!({"is_group": true}),
@@ -4387,7 +4404,9 @@ fn a_review_that_breaks_after_its_yes_goes_on_only_when_nothing_was_recorded() {
     assert_eq!(receipt["status"], "done");
     assert_eq!(reviewer.booked.load(Ordering::SeqCst), 1);
     let sent = world.outbox.sent();
-    let again = sent.iter().any(|(_, t)| t.contains("approve 102"));
+    let again = sent
+        .iter()
+        .any(|(_, t)| t.contains(&world.numbered("approve 102")));
     assert!(!again, "{sent:?}");
 }
 

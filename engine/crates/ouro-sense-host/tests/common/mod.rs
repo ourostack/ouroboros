@@ -32,6 +32,8 @@ pub struct Recorder {
     pub during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub outbound: Mutex<Vec<OutboundParams>>,
     pub refusal: Mutex<Option<RpcError>>,
+    /// Takes messages without saying that they arrived, while it is set.
+    pub unconfirmed: Mutex<bool>,
     /// Refuses what a paused sense holds, while it is set.
     pub holding: Mutex<bool>,
     pub typing: Mutex<Vec<TypingState>>,
@@ -64,7 +66,7 @@ impl SenseHandler for Recorder {
         }
         Ok(DeliveryReceipt {
             external_message_id: "ext-1".into(),
-            delivered_at: 1,
+            delivered_at: u64::from(!*self.unconfirmed.lock().unwrap()),
             other_message_ids: vec![],
         })
     }
@@ -206,6 +208,7 @@ pub fn paused_mid_write(rig: &Rig, at_ms: u64, work: impl FnOnce() + Send) {
 
 pub fn config(dir: &std::path::Path) -> HostConfig {
     let mut c = HostConfig::new("testagent", MediaPolicy::new(&dir.join("staging")));
+    c.numbers_in_order = true;
     c.senses = vec![
         SenseBinding::new(
             "chat",

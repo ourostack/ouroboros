@@ -5,20 +5,23 @@
 //! (`decisions.rs`). The scheduler asks, and resumes the job on the answer or on silence.
 
 use super::{
-    Host, IngressApprovalContext, PendingApproval, conv_key, reply_target, unified_threads,
-    whole_arguments,
+    Host, IngressApprovalContext, conv_key, reply_target, unified_threads, whole_arguments,
 };
 use crate::runner::ApprovalPrompt;
 use crate::{compose, identity};
 use ouro_arc::{ArcStore, SideEffectStatus, TurnStatus};
-use ouro_core::exec::Trust;
+use ouro_core::exec::{OsRng, Rng, Trust};
 use ouro_core::policy::ApprovalCheckpoint;
-use ouro_sense_sdk::{ContentBlock, InboundParams};
+use ouro_sense_sdk::{ContentBlock, DELIVERY_UNCONFIRMED, InboundParams};
 use serde::{Deserialize, Serialize};
 
 /// Questions are numbered from 101, so low numbers stay the chat cards' own Approve and Deny.
 /// Chosen with this feature on 2026-12-29, to keep the two apart; nothing depends on the size.
 pub(super) const NUMBERED_AFTER: u64 = 100;
+
+/// From here up a number is random, so whoever sends it has seen its message. Four digits are quick
+/// to type and not met by chance; this lane chose them on 2027-01-01, a guess.
+pub(super) const SEEN_FROM: u64 = 1000;
 
 fn ask_key(checkpoint_id: &str) -> String {
     format!("decisions:ask:{checkpoint_id}")
@@ -46,7 +49,7 @@ pub fn asked_by(store: &ArcStore, checkpoint_id: &str) -> ouro_arc::Result<Optio
 
 /// Whether the message sent under `key` is out: its sense took it, or may have without saying so.
 /// One still on its way isn't, nor one that is known not to have arrived whole.
-pub fn is_out(store: &ArcStore, key: &str) -> Result<bool, String> {
+fn is_out(store: &ArcStore, key: &str) -> Result<bool, String> {
     let sent = store.get_side_effect(key).map_err(|e| e.to_string())?;
     match sent.map(|r| r.status) {
         Some(SideEffectStatus::Receipt) => Ok(true),
@@ -56,6 +59,15 @@ pub fn is_out(store: &ArcStore, key: &str) -> Result<bool, String> {
         }
         _ => Ok(false),
     }
+}
+
+/// Whether the message sent under `key` is known to have arrived: its chat said so.
+pub fn arrived(store: &ArcStore, key: &str) -> Result<bool, String> {
+    let sent = store.get_side_effect(key).map_err(|e| e.to_string())?;
+    Ok(sent.is_some_and(|r| {
+        let unconfirmed = |r: &serde_json::Value| r["delivered_at"] == DELIVERY_UNCONFIRMED;
+        r.status == SideEffectStatus::Receipt && !r.receipt.as_ref().is_some_and(unconfirmed)
+    }))
 }
 
 /// A job's question, as its chat was asked it.
@@ -92,10 +104,16 @@ impl Ask {
         before.chain([(last, &*self.text)])
     }
 
-    /// Whether all of it is out, as [`is_out`] has it.
+    /// Whether all of it is out: every part before the last is known to have arrived, and the last
+    /// is out as [`is_out`] has it.
     pub fn is_out(&self, store: &ArcStore) -> Result<bool, String> {
+        let last = ask_send_key(&self.checkpoint_id);
         for (key, _) in self.messages() {
-            if !is_out(store, &key)? {
+            let there = match key == last {
+                true => is_out(store, &key)?,
+                false => arrived(store, &key)?,
+            };
+            if !there {
                 return Ok(false);
             }
         }
@@ -246,13 +264,15 @@ impl Host {
             .saturating_sub(self.now())
             .div_ceil(60_000);
         let store = &self.inner.store;
-        let count = store.incr_counter("decisions:asked", 1);
-        let number = count.map_err(|e| e.to_string())? + NUMBERED_AFTER;
+        let asked = self.asks_of(conversation)?;
+        let number = self.free_number(NUMBERED_AFTER + 1, |n| {
+            asked.iter().any(|ask| ask.number == n) || self.names_a_card(n)
+        });
         let (before, text) = match self.stored_arguments(&prompt) {
             Some(arguments) => {
                 let (before, arguments) = whole_arguments(&arguments);
                 let text = format!(
-                    "\"{title}\" is waiting for a yes. Request {number}: {}\n\n{arguments}\n\n\
+                    "\"{title}\" is waiting for a yes: {}\n\n{arguments}\n\n\
                      Send \"approve {number}\" or \"deny {number}\" within {minutes} min. Without \
                      an answer it won't run.",
                     prompt.summary,
@@ -382,16 +402,39 @@ impl Host {
 
     /// Every question `p`'s chat was ever asked.
     fn asks_in(&self, sense: &str, p: &InboundParams) -> Result<Vec<Ask>, String> {
-        let asks = (self.inner.store).side_effect_payloads_with(
-            &ask_key(""),
-            "$.conversation",
-            &p.conversation_id,
-        );
-        let asks = asks.map_err(|e| e.to_string())?.into_iter();
-        let asks = asks.map(|body| serde_json::from_value::<Ask>(body).map_err(|e| e.to_string()));
-        let mut asks = asks.collect::<Result<Vec<_>, _>>()?;
+        let mut asks = self.asks_of(&p.conversation_id)?;
         asks.retain(|ask| ask.is_in(sense, p));
         Ok(asks)
+    }
+
+    /// Every question ever put to a chat called `conversation`, on any sense.
+    fn asks_of(&self, conversation: &str) -> Result<Vec<Ask>, String> {
+        let store = &self.inner.store;
+        let asks = store.side_effect_payloads_with(&ask_key(""), "$.conversation", conversation);
+        let asks = asks.map_err(|e| e.to_string())?.into_iter();
+        asks.map(|body| serde_json::from_value(body).map_err(|e| e.to_string()))
+            .collect()
+    }
+
+    /// The numbers of the questions put to `conversation` that may still be answered. One that
+    /// can't be read has none to give.
+    pub(super) fn numbers_asked(&self, conversation: &str) -> Vec<u64> {
+        let asks = self.asks_of(conversation).unwrap_or_default();
+        let waits = |ask: &Ask| self.still_waits(&ask.checkpoint_id).unwrap_or(true);
+        asks.iter().filter(|a| waits(a)).map(|a| a.number).collect()
+    }
+
+    /// A number for a request: the first from a random one up that isn't `taken`. Nobody can name
+    /// it who hasn't seen the message it is in. Tests count from `low`.
+    pub(super) fn free_number(&self, low: u64, taken: impl Fn(u64) -> bool) -> u64 {
+        let start = if self.inner.config.numbers_in_order {
+            low
+        } else {
+            let mut random = [0; 8];
+            OsRng.fill(&mut random);
+            SEEN_FROM + u64::from_le_bytes(random) % (10 * SEEN_FROM - SEEN_FROM)
+        };
+        (start..).find(|n| !taken(*n)).unwrap_or(start)
     }
 
     /// Whether the turn that says a question or card ended has reached the chat, or is over.
@@ -438,6 +481,12 @@ impl Host {
         self.read_words(sense, p, cards, &words)
             .unwrap_or_else(|e| {
                 self.alert("asks_unread", &p.idempotency_key, &e);
+                if words
+                    .number
+                    .is_some_and(|n| n >= SEEN_FROM && self.names_a_card(n))
+                {
+                    return None;
+                }
                 // It may be for a question, so it can't be left to answer a card either. A low
                 // number is never a question's.
                 let answers = match words.number {
@@ -510,27 +559,8 @@ impl Host {
                     }
                 };
         }
-        // With about fifty cards waiting, one reaches a question's number. Then it answers neither.
-        let names_card = words.number.is_some_and(|n| {
-            let numbers = |card: &PendingApproval| card.first as u64..card.next() as u64;
-            live.iter()
-                .chain(&ran_out)
-                .any(|card| numbers(card).contains(&n))
-        });
-        if names_card && let Some(number) = words.number.filter(|n| *n > NUMBERED_AFTER) {
-            for ask in self.asks_in(sense, p)? {
-                if ask.number == number
-                    && self.still_waits(&ask.checkpoint_id)?
-                    && self.ask_answer(&ask.checkpoint_id)?.is_none()
-                {
-                    return Ok(Some(AskReading::nothing(
-                        "[This approved and denied nothing: that number names both a card and a \
-                         job's request. Ask which they mean; the job's whole request must arrive \
-                         before they can answer it.]",
-                    )));
-                }
-            }
-        }
+        let names_card =
+            (words.number).is_some_and(|n| live.iter().chain(&ran_out).any(|card| card.has(n)));
         let chosen = match (words.number, words.says) {
             (Some(_), _) if names_card => None,
             (Some(n), _) => open.iter().find(|o| o.ask.number == n),
@@ -557,16 +587,12 @@ impl Host {
             return Ok(None);
         }
         let asks = open.iter().map(|o| match o.sent {
-            Some(_) => format!("{} ({})", o.ask.number, o.ask.summary),
+            Some(_) => format!("a job's request ({})", o.ask.summary),
             None => format!("one that may not have arrived ({})", o.ask.summary),
         });
         let waiting: Vec<_> = asks
             .chain(live.iter().map(|card| match card.delivered {
-                true => format!(
-                    "the card in this chat (reply {} or {})",
-                    card.first,
-                    card.first + 1
-                ),
+                true => format!("the card in this chat ({})", card.prompt.summary),
                 false => "a card that may not have reached this chat yet".into(),
             }))
             .collect();
@@ -587,12 +613,7 @@ impl Host {
         if !waiting.is_empty() {
             note += &format!(" Waiting for an answer here: {}.", waiting.join("; "));
         }
-        let asks = ended.into_iter().map(|ask| {
-            (
-                ask.checkpoint_id,
-                format!("{} ({})", ask.number, ask.summary),
-            )
-        });
+        let asks = (ended.into_iter()).map(|ask| (ask.checkpoint_id, format!("({})", ask.summary)));
         let cards = ran_out.into_iter().filter(|_| bare);
         let cards = cards.map(|card| {
             let summary = format!("on a card ({})", card.prompt.summary);
@@ -600,16 +621,14 @@ impl Host {
         });
         let mut ended = Vec::new();
         for (id, request) in asks.chain(cards) {
-            note += &format!(" They may mean request {request}, which ended without an answer.");
+            note +=
+                &format!(" They may mean the request {request}, which ended without an answer.");
             ended.push(id);
         }
         if !open.is_empty() {
-            let number = open
-                .iter()
-                .find(|o| o.sent.is_some())
-                .map_or("<number>".into(), |o| o.ask.number.to_string());
             note += &format!(
-                " An answer needs the number in the request, such as \"approve {number}\"{}.",
+                " An answer needs \"approve\" or \"deny\" with the number at the end of that \
+                 request, which only they see{}.",
                 match exact && !has_card {
                     true => ", or a reply to that very message",
                     false => "",
@@ -651,14 +670,14 @@ impl Host {
     }
 
     fn answer_to(&self, sense: &str, p: &InboundParams, ask: &Ask, approved: bool) -> AskReading {
-        let (number, summary) = (ask.number, &ask.summary);
+        let summary = &ask.summary;
         // A sense's word for a stranger lets them talk, never approve.
         let sender = (self.inner.config.binding(sense))
             .and_then(|b| identity::bind_inbound(b, &self.inner.friends, p, || false).ok());
         let trust = (sender.as_ref()).map_or(Trust::Stranger, |sender| sender.effective);
         if trust < ask.min_trust {
             return AskReading::nothing(format!(
-                "[This didn't answer request {number} ({summary}), which still waits: only \
+                "[This didn't answer the request ({summary}), which still waits: only \
                  someone with {:?} trust or higher can.]",
                 ask.min_trust
             ));
@@ -676,7 +695,7 @@ impl Host {
                     }
                 };
                 return AskReading::nothing(format!(
-                    "[This didn't answer request {number} ({summary}), which still waits: \
+                    "[This didn't answer the request ({summary}), which still waits: \
                          {who}.]"
                 ));
             }
@@ -688,7 +707,7 @@ impl Host {
         AskReading {
             answers: Some((ask.checkpoint_id.clone(), AskAnswer { approved, trust })),
             note: format!(
-                "[This {did} request {number} ({summary}). The job that asked has the answer and \
+                "[This {did} the request ({summary}). The job that asked has the answer and \
                  goes on in its own session, so don't do it here.]"
             ),
             ended: Vec::new(),

@@ -45,9 +45,20 @@ const OUTAGE_NOTICE: &str = "My answer couldn't reach my model (model unreachabl
 /// A host on the bundle in `dir`, as a daemon starts one: a fresh store handle on the same
 /// database, a manual clock, and replays only when the test polls.
 fn host_on(dir: &Path, clock: &Arc<ManualClock>, runner: Arc<dyn TurnRunner>) -> Rig {
+    host_numbering(true, dir, clock, runner)
+}
+
+/// [`host_on`], whose requests are numbered `in_order` or, as in use, at random.
+fn host_numbering(
+    in_order: bool,
+    dir: &Path,
+    clock: &Arc<ManualClock>,
+    runner: Arc<dyn TurnRunner>,
+) -> Rig {
     std::fs::create_dir_all(dir.join("staging")).unwrap();
     let store = ArcStore::open_bundle(dir).unwrap();
     let mut cfg = config(dir);
+    cfg.numbers_in_order = in_order;
     cfg.outage_replay.tick = None;
     let sink = Arc::new(MemorySink::default());
     let probe = Arc::new(Probe::new());
@@ -1224,10 +1235,6 @@ fn an_approve_sent_again_between_two_attempts_never_answers_the_other_request() 
 /// A scheduled job's call `id`, which waits for a yes and was asked about in Alice's chat, as
 /// request 101 and up.
 fn job_asks(rig: &Rig, clock: &Arc<ManualClock>, id: &str) -> String {
-    job_asks_with_partial(rig, clock, id, false)
-}
-
-fn job_asks_with_partial(rig: &Rig, clock: &Arc<ManualClock>, id: &str, partial: bool) -> String {
     let call = ToolCall {
         id: "call-1".into(),
         name: id.into(),
@@ -1242,27 +1249,9 @@ fn job_asks_with_partial(rig: &Rig, clock: &Arc<ManualClock>, id: &str, partial:
     let chat = dm("unused", "").conversation_id;
     let ask = rig.host.put_question(&cp, id, "chat", &chat).unwrap();
     let key = ask_send_key(&cp.id);
-    if partial {
-        rig.store
-            .begin_side_effect(
-                &SideEffectAttempt {
-                    idempotency_key: &key,
-                    action: method::OUTBOUND,
-                    digest: "partially-shown-request",
-                    supports_idempotency: false,
-                    can_reconcile: false,
-                },
-                clock.now_ms(),
-            )
-            .unwrap();
-        rig.store
-            .unconfirmed_send(&key, "only part arrived", true, clock.now_ms())
-            .unwrap();
-    } else {
-        (rig.host)
-            .send_proactive("chat", &chat, &ask.text, &key)
-            .unwrap();
-    }
+    (rig.host)
+        .send_proactive("chat", &chat, &ask.text, &key)
+        .unwrap();
     cp.id
 }
 
@@ -1289,9 +1278,9 @@ fn a_job_and_two_cards_waiting_in_one_chat_are_each_answered_by_their_own_number
     let told = said("m3", "approve");
     for part in [
         "approved and denied nothing",
-        "101 (Run `book`)",
-        "(reply 1 or 2)",
-        "(reply 3 or 4)",
+        "a job's request (Run `book`)",
+        "the card in this chat (Run `deploy`)",
+        "the card in this chat (Run `publish`)",
     ] {
         assert!(told.contains(part), "{part} in {told}");
     }
@@ -1299,7 +1288,7 @@ fn a_job_and_two_cards_waiting_in_one_chat_are_each_answered_by_their_own_number
     assert_eq!(said("m4", "3"), "cp-publish approved=true");
     assert_eq!(job_approved(&rig, &job), None);
     let told = said("m5", "deny 101");
-    assert!(told.contains("[This denied request 101"), "{told}");
+    assert!(told.contains("[This denied the request"), "{told}");
     assert_eq!(job_approved(&rig, &job), Some(false));
     // With only the one card left, the word can only mean that.
     assert_eq!(said("m6", "approve"), "cp-deploy approved=true");
@@ -1326,7 +1315,7 @@ fn the_word_with_a_cards_number_answers_that_card_only() {
     assert_eq!(said("m4", "deny #2"), "cp-deploy approved=false");
     assert_eq!(job_approved(&rig, &job), None);
     let told = said("m5", "approve 101");
-    assert!(told.contains("[This approved request 101"), "{told}");
+    assert!(told.contains("[This approved the request"), "{told}");
     assert_eq!(job_approved(&rig, &job), Some(true));
     stop(rig, client);
 }
@@ -1389,7 +1378,7 @@ fn a_word_that_disagrees_with_its_number_mid_turn_gets_its_own_answer() {
 }
 
 #[test]
-fn a_card_takes_a_low_number_again_before_it_reaches_a_jobs() {
+fn a_card_and_a_job_never_share_a_number() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));
     let rig = host_on(dir.path(), &clock, asking_runner(&clock));
@@ -1399,58 +1388,18 @@ fn a_card_takes_a_low_number_again_before_it_reaches_a_jobs() {
         assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
         rec.texts().last().unwrap().clone()
     };
-    // One always waits while the next opens, so the numbers climb.
-    said("ask-0", "/ask step-0");
-    for n in 1..50 {
+    let job = job_asks(&rig, &clock, "book");
+    // Each card takes two numbers, so the last of these would be 101 and 102.
+    for n in 0..50 {
         said(&format!("ask-{n}"), &format!("/ask step-{n}"));
-        said(&format!("answer-{n}"), &format!("approve {}", 2 * n - 1));
     }
     let card = said("ask-50", "/ask step-50");
-    assert!(card.contains("Reply 1 to Approve"), "{card}");
-    assert_eq!(said("m1", "approve 99"), "cp-step-49 approved=true");
-    assert_eq!(said("m2", "approve 1"), "cp-step-50 approved=true");
-    stop(rig, client);
-}
-
-#[test]
-fn a_number_that_a_card_and_a_job_share_answers_neither() {
-    check_shared_card_and_job_number(false);
-}
-
-#[test]
-fn a_partially_received_job_number_colliding_with_a_card_answers_neither() {
-    check_shared_card_and_job_number(true);
-}
-
-fn check_shared_card_and_job_number(partial: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let clock = Arc::new(ManualClock::new(START_MS));
-    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
-    let (client, rec) = connected(&rig);
-    let said = |key: &str, text: &str| {
-        client.send_inbound(&dm(key, text)).unwrap();
-        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
-        rec.texts().last().unwrap().clone()
-    };
-    // Each card takes two numbers, so the last of these is 101 to approve and 102 to deny.
-    for n in 0..=50 {
-        said(&format!("ask-{n}"), &format!("/ask step-{n}"));
-    }
-    assert!(said("m0", "deny 101").contains("reply 101 to approve or 102 to deny"));
-    let job = job_asks_with_partial(&rig, &clock, "book", partial);
-    for (key, text) in [
-        ("m1", "approve 101"),
-        ("m2", "deny 101"),
-        ("m3", "101"),
-        ("m4", "yes 101"),
-    ] {
-        let told = said(key, text);
-        assert!(told.contains("approved and denied nothing"), "{told}");
-        assert_eq!(job_approved(&rig, &job), None, "{text}");
-    }
-    // The card is still open under its other number.
-    assert_eq!(said("m5", "deny 102"), "cp-step-50 approved=false");
-    assert_eq!(job_approved(&rig, &job), None);
+    assert!(card.contains("Reply 102 to Approve"), "{card}");
+    let next = job_asks(&rig, &clock, "pay");
+    assert_eq!(rig.host.asked(&next).unwrap().unwrap().number, 104);
+    said("m1", "approve 101");
+    assert_eq!(job_approved(&rig, &job), Some(true));
+    assert_eq!(said("m2", "deny 103"), "cp-step-50 approved=false");
     stop(rig, client);
 }
 
@@ -1511,7 +1460,7 @@ fn an_approve_sent_again_after_a_jobs_answer_never_answers_a_card() {
     let rig = host_on(
         dir.path(),
         &clock,
-        holding("[This approved request", &clock, &gate),
+        holding("[This approved the request", &clock, &gate),
     );
     let (client, rec) = connected(&rig);
     client.send_inbound(&dm("m1", "/ask deploy")).unwrap();
@@ -1549,7 +1498,7 @@ fn an_approve_sent_again_after_a_jobs_answer_never_answers_the_next_job() {
     let rig = host_on(
         dir.path(),
         &clock,
-        holding("[This approved request", &clock, &gate),
+        holding("[This approved the request", &clock, &gate),
     );
     let (client, _rec) = connected(&rig);
     let first = job_asks(&rig, &clock, "book");
@@ -1617,7 +1566,7 @@ fn a_word_for_a_job_that_ran_out_never_answers_the_card_still_waiting() {
         client.send_inbound(&dm("m1", "/ask deploy")).unwrap();
         assert!(rig.host.wait_idle(T), "{}", idle_report(rig));
     });
-    for part in ["request 101 (Run `book`), which ended", "(reply 1 or 2)"] {
+    for part in ["the request (Run `book`), which ended", "(Run `deploy`)"] {
         assert!(first.contains(part), "{part} in {first}");
     }
     // Told so, they can only mean the one that waits.
@@ -1632,10 +1581,10 @@ fn a_word_for_a_job_that_ran_out_never_answers_the_next_job() {
         job_asks(rig, &clock, "pay");
     });
     assert!(
-        first.contains("request 101 (Run `book`), which ended"),
+        first.contains("the request (Run `book`), which ended"),
         "{first}"
     );
-    assert!(second.contains("[This approved request 102"), "{second}");
+    assert!(second.contains("[This approved the request"), "{second}");
     rig.host.shutdown();
 }
 
@@ -7703,7 +7652,10 @@ fn asks_to_deploy(
         digest: cp.digest.clone(),
         ..deploy_prompt()
     };
-    let mut runner = FnRunner::new(move |_, _| TurnReply::NeedsApproval(prompt.clone()));
+    let mut runner = FnRunner::new(move |req, _| match req.text.contains("[brought here by") {
+        true => TurnReply::Text(format!("told: {}", req.text)),
+        false => TurnReply::NeedsApproval(prompt.clone()),
+    });
     Arc::get_mut(&mut runner).unwrap().resume =
         Box::new(|d: &ApprovalDecision| TurnReply::Text(format!("approved={}", d.approved)));
     let rig = host_on(dir, &Arc::new(ManualClock::new(START_MS)), runner);
@@ -7758,17 +7710,90 @@ fn a_long_card_is_shown_whole_before_a_yes_counts() {
 }
 
 #[test]
-fn a_part_the_chat_refused_was_not_shown() {
+fn a_card_with_a_part_that_may_be_missing_never_shows_its_number() {
+    for (code, parts_sent) in [(code::TERMINAL, 1), (code::UNCONFIRMED, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let release: String = (0..900).map(|n| format!("step{n} ")).collect();
+        let error = RpcError::new(code, "no word on that one");
+        let asks = dm("a1", "deploy it");
+        let (rig, client, rec) = asks_to_deploy(dir.path(), &release, &asks, Some(error));
+        let texts = rec.texts();
+        let (told, parts) = texts.split_last().unwrap();
+        assert_eq!(parts.len(), parts_sent, "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("to Approve")), "{texts:?}");
+        assert!(told.starts_with("told: "), "{told}");
+        for said in ["part 1 of ", "nobody was asked, and it didn't run"] {
+            assert!(told.contains(said), "{told}");
+        }
+        assert!(rig.store.list_approvals(None).unwrap().is_empty());
+        stop(rig, client);
+    }
+}
+
+/// The number that `text` answers a card with to approve it.
+fn number_in(text: &str) -> u64 {
+    let (_, reply) = text.split_once("Reply ").unwrap();
+    reply.split(' ').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn a_cards_number_shows_it_was_seen_though_nothing_confirmed_it() {
     let dir = tempfile::tempdir().unwrap();
-    let release: String = (0..900).map(|n| format!("step{n} ")).collect();
-    let error = RpcError::new(code::TERMINAL, "that text can't be sent here");
-    let asks = dm("a1", "deploy it");
-    let (rig, client, rec) = asks_to_deploy(dir.path(), &release, &asks, Some(error));
-    assert!(rec.texts().last().unwrap().contains("Reply 1 to Approve"));
-    client.send_inbound(&dm("a2", "1")).unwrap();
-    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
-    let said = rec.texts().pop().unwrap();
-    assert!(said.contains("hasn't been delivered yet"), "{said}");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_numbering(false, dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let said = |key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    };
+    *rec.refusal.lock().unwrap() = Some(RpcError::new(code::UNCONFIRMED, "no word on it"));
+    let first = number_in(&said("m1", "/ask deploy"));
+    let second = number_in(&said("m2", "/ask publish"));
+    *rec.refusal.lock().unwrap() = None;
+    assert!(first >= 1_000 && second >= 1_000, "{first} {second}");
+
+    let told = said("m3", "approve");
+    assert!(!told.contains("approved="), "{told}");
+    let told = said("m4", &format!("deny {second}"));
+    assert!(told.contains("don't match"), "{told}");
+    let yes = said("m5", &format!("approve {second}"));
+    assert_eq!(yes, "cp-publish approved=true");
+    let no = said("m6", &(first + 1).to_string());
+    assert_eq!(no, "cp-deploy approved=false");
+    stop(rig, client);
+}
+
+#[test]
+fn the_agent_is_never_told_the_number_that_answers_a_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_numbering(false, dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let said = |key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    };
+    let card = number_in(&said("m1", "/ask deploy"));
+    let job = job_asks(&rig, &clock, "book");
+    let asked = rig.host.asked(&job).unwrap().unwrap();
+    assert!(asked.text.contains(&format!("approve {}", asked.number)));
+
+    let mut read = vec![said("m2", "approve")];
+    let moments = rig.store.timeline(&ouro_arc::Span::default()).unwrap();
+    let asks = moments.iter().filter(|m| m.text.contains("Run `"));
+    assert!(asks.count() >= 2, "{moments:?}");
+    read.extend(moments.into_iter().map(|m| m.text));
+    for sql in ["text", "payload"] {
+        let sql = format!("SELECT {sql} AS it FROM side_effect_journal");
+        let rows = rig.store.query_readonly(&sql, Default::default()).unwrap();
+        read.push(format!("{:?}", rows.rows));
+    }
+    for number in [card, card + 1, asked.number] {
+        let told = read.iter().find(|t| t.contains(&number.to_string()));
+        assert_eq!(told, None, "{number}");
+    }
     stop(rig, client);
 }
 

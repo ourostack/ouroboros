@@ -41,7 +41,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
-use ouro_core::policy::ApprovalStage;
+use ouro_core::policy::{ApprovalDisposition, ApprovalStage};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
@@ -69,7 +69,7 @@ pub use copies::{Copies, Say};
 
 #[path = "asks.rs"]
 mod asks;
-pub use asks::{Ask, AskAnswer, answer_in, ask_send_key, asked_by, asked_in, is_out};
+pub use asks::{Ask, AskAnswer, answer_in, arrived, ask_send_key, asked_by, asked_in};
 
 #[path = "decisions.rs"]
 mod decisions;
@@ -1247,8 +1247,19 @@ impl PendingApproval {
             || compose::disagrees(&self.ui, self.first, text)
     }
 
+    /// Whether one of its replies is `number`.
+    fn has(&self, number: u64) -> bool {
+        (self.first as u64..self.next() as u64).contains(&number)
+    }
+
     fn shares_numbers(&self, other: &Self) -> bool {
         self.first < other.next() && other.first < self.next()
+    }
+
+    /// Whether `text` answers it with a number that only its own message could have shown.
+    fn was_seen_by(&self, text: &str) -> bool {
+        self.first as u64 >= asks::SEEN_FROM
+            && compose::reply_number(text).is_some_and(|n| self.has(n as u64))
     }
 
     fn expired(&self, now_ms: u64) -> bool {
@@ -4110,10 +4121,16 @@ impl Host {
                 .is_none_or(|answers| !answers.is_empty())
     }
 
-    /// Whether all that goes before the card is out.
+    /// Whether `number` answers a card that waits in any chat.
+    fn names_a_card(&self, number: u64) -> bool {
+        let cards = lock(&self.inner.approvals);
+        cards.values().flatten().any(|card| card.has(number))
+    }
+
+    /// Whether all that goes before the card is known to have arrived.
     fn before_is_out(&self, pending: &PendingApproval) -> bool {
         let store = &self.inner.store;
-        let out = |key: &str| asks::is_out(store, key).unwrap_or(false);
+        let out = |key: &str| asks::arrived(store, key).unwrap_or(false);
         // One that couldn't go under the message it answers went out again whole ([`Self::give_up`]).
         (pending.before.iter()).all(|key| out(key) || out(&format!("{key}:whole")))
     }
@@ -5711,22 +5728,12 @@ impl Host {
                     .waiting_cards(ck)
                     .into_iter()
                     .partition(|p| pending.replaces(p) || p.expired(now));
-                if let Some(next) = waiting.iter().map(PendingApproval::next).max() {
-                    pending.first = next;
-                    // A job's questions are numbered after these, so go back to the lowest free.
-                    if pending.next() as u64 > asks::NUMBERED_AFTER + 1 {
-                        let mut free: Vec<_> = waiting.iter().map(PendingApproval::next).collect();
-                        free.push(decisions::first_reply());
-                        free.sort_unstable();
-                        for first in free {
-                            pending.first = first;
-                            if !waiting.iter().any(|p| pending.shares_numbers(p)) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let first = pending.first;
+                let asked = self.numbers_asked(&ctx.job.params.conversation_id);
+                let replies = pending.ui.actions.len() as u64;
+                let first = self.free_number(decisions::first_reply() as u64, |n| {
+                    (n..n + replies).any(|n| asked.contains(&n) || waiting.iter().any(|p| p.has(n)))
+                }) as usize;
+                pending.first = first;
                 // Kept before the card goes out so digest-bound button replies and post-receipt
                 // recovery still find it, while typed replies remain ineligible until outbound
                 // delivery confirms success.
@@ -5738,6 +5745,7 @@ impl Host {
                     let expired = old.expired(now);
                     self.let_card_go(ck, old.id, if expired { "expired" } else { "replaced" });
                 }
+                let (id, summary) = (pending.id, pending.prompt.summary.clone());
                 lock(&self.inner.approvals)
                     .entry(ck.to_string())
                     .or_default()
@@ -5747,10 +5755,17 @@ impl Host {
                 } else {
                     OutboundKind::Message
                 };
-                // One that fails is tried again like any message, and no yes counts until it's out.
+                // The number goes out only after everything it answers for.
                 let mut all_settled = true;
-                for part in &before {
+                for (nth, part) in before.iter().enumerate() {
                     all_settled &= self.deliver(ctx, OutboundKind::Message, None, part, None);
+                    let key = answer_key(&ctx.job.key, ctx.sent);
+                    if !asks::arrived(&self.inner.store, &key).unwrap_or(false) {
+                        let part = format!("part {} of {}", nth + 1, before.len());
+                        let asked = (id, &*identity.checkpoint_id, &*summary);
+                        return self.card_not_shown(ctx, ck, asked, &part, stream_id)
+                            && all_settled;
+                    }
                 }
                 let delivered = self.deliver_approval(
                     ctx,
@@ -5777,6 +5792,41 @@ impl Host {
                 self.on_failure(ctx, retryable, outage, &detail)
             }
         }
+    }
+
+    /// Ends the request `(id, checkpoint, summary)` whose `part` isn't known to have arrived, before
+    /// anybody is asked, and tells the chat's next turn.
+    fn card_not_shown(
+        &self,
+        ctx: &mut Ctx<'_>,
+        ck: &str,
+        (id, checkpoint, summary): (u64, &str, &str),
+        part: &str,
+        stream_id: Option<String>,
+    ) -> bool {
+        if let Some(id) = stream_id {
+            self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
+        }
+        let text = format!(
+            "Your request for a yes ({summary}) was too long for one message, and {part} isn't \
+             known to have arrived here. So nobody was asked, and it didn't run. If it is still \
+             needed, ask again, with less in it if you can."
+        );
+        let store = &self.inner.store;
+        let told = store
+            .retire_approval_with_disposition(checkpoint, ApprovalDisposition::Expired)
+            .map_err(|e| e.to_string())
+            .and_then(|_| {
+                let (from, trust) = (&ctx.session_id, ctx.sender.effective);
+                let key = format!("card_not_shown:{checkpoint}");
+                self.put_in_chat(&ctx.job.sense_id, &ctx.job.params, from, trust, &key, &text)
+            });
+        if let Err(e) = told {
+            self.alert("card_not_shown", &ctx.job.key, &e);
+            return false;
+        }
+        self.let_card_go(ck, id, "not shown");
+        true
     }
 
     fn on_failure(&self, ctx: &mut Ctx<'_>, retryable: bool, outage: bool, detail: &str) -> bool {
@@ -6193,10 +6243,10 @@ impl Host {
              AND json_extract(p.payload, '$.conversation_id') = {conversation} \
              AND {words} IS NOT NULL \
              ORDER BY j.attempted_at_ms DESC LIMIT {limit}",
-            words = "CASE WHEN trim(coalesce(json_extract(p.payload, '$.text'), '')) <> '' \
-                     THEN json_extract(p.payload, '$.text') \
+            words = "CASE WHEN trim(coalesce($SAID$, '')) <> '' THEN $SAID$ \
                      WHEN json_array_length(p.payload, '$.attachments') > 0 \
-                     THEN '(a file, with no words)' END",
+                     THEN '(a file, with no words)' END"
+                .replace("$SAID$", ouro_arc::SAID_SQL),
             action = sql_text(method::OUTBOUND),
             transport = sql_text(transport),
             conversation = sql_text(conversation_id),
@@ -6741,7 +6791,13 @@ impl Host {
             .filter(|p| meant.iter().any(|b| b.is(p)))
             .collect();
         let known = meant.iter().all(|b| b.delivered) && waiting.iter().all(|p| p.delivered);
-        if let ([pending], false, true) = (waiting.as_slice(), several, known) {
+        let answers = |p: &&PendingApproval| compose::match_reply(&p.ui, p.first, text).is_some();
+        let seen = (open.iter()).find(|p| p.was_seen_by(text) && answers(p));
+        let only = match waiting.as_slice() {
+            [only] if !several && known => Some(*only),
+            _ => None,
+        };
+        if let Some(pending) = seen.or(only) {
             let action = compose::match_reply(&pending.ui, pending.first, text)?;
             let decision = if action.id == "approve" {
                 Decision::Granted
@@ -7403,7 +7459,7 @@ impl Host {
         let answers_card = self
             .waiting_cards(&ck)
             .iter()
-            .any(|p| p.delivered && p.is_named_by(&words));
+            .any(|p| p.is_named_by(&words) && (p.delivered || p.was_seen_by(&words)));
         if answers_card {
             return None;
         }

@@ -140,11 +140,11 @@ WITH moments AS (
                    THEN '[Only the text arrived; files were not delivered]' || char(10)
                    ELSE coalesce((SELECT group_concat('[' || json_extract(a.value, '$.name') || ']', char(10))
                                   FROM json_each(p.payload, '$.attachments') a) || char(10), '') END ||
-              coalesce(json_extract(p.payload, '$.text'), '')
+              coalesce($SAID$, '')
               WHEN j.action = 'steer' AND NOT ?9 AND EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name = 'steer-read:' || j.idempotency_key)
               THEN '[guidance for a refused turn]'
-              ELSE coalesce(json_extract(p.payload, '$.text'), json_extract(j.receipt, '$.reason'),
+              ELSE coalesce($SAID$, json_extract(j.receipt, '$.reason'),
                   json_extract(j.receipt, '$.text')) END AS text,
          json_array_length(p.payload, '$.attachments') AS files,
          iif(check_note.key IS NULL, coalesce(j.resolved_at_ms, j.attempted_at_ms), j.attempted_at_ms) AS at
@@ -189,6 +189,30 @@ WITH moments AS (
     AND (at, key) >= (?2, ?3) AND (at, key) < (?4, ?5)
 )
 ";
+
+/// What the message in the `side_effect_payloads` row `p` said, as the agent may read it. A request
+/// for a yes ends with the number that answers it. That number shows whoever sends it has seen the
+/// request, so the agent isn't told it.
+pub const SAID_SQL: &str = "\
+CASE WHEN p.approval_digest IS NOT NULL
+     THEN '**Approval needed** ' || json_extract(p.payload, '$.composed_ui.body')
+     WHEN p.idempotency_key GLOB 'ask:*'
+     THEN substr(json_extract(p.payload, '$.text'), 1,
+                 instr(json_extract(p.payload, '$.text') || char(10, 10) || 'Send \"approve ',
+                       char(10, 10) || 'Send \"approve ') - 1)
+     ELSE json_extract(p.payload, '$.text') END";
+
+/// [`SAID_SQL`] for a job's request that is not sent yet.
+pub fn without_number(request: &str) -> &str {
+    request
+        .split("\n\nSend \"approve ")
+        .next()
+        .unwrap_or(request)
+}
+
+fn moments_sql() -> String {
+    MOMENTS_SQL.replace("$SAID$", SAID_SQL)
+}
 
 const RUNNING_SQL: &str = "\
 SELECT i.transport, i.payload, t.last_started_ms
@@ -414,7 +438,7 @@ impl ArcStore {
             .unwrap_or_else(|| Mark::at(i64::MAX as u64));
         let unified = serde_json::json!(UNIFIED_THREAD_TRANSPORTS).to_string();
         self.read_transaction(|tx| {
-            let mut stmt = tx.conn().prepare(&format!("{MOMENTS_SQL}{tail}"))?;
+            let mut stmt = tx.conn().prepare(&format!("{}{tail}", moments_sql()))?;
             let rows = stmt.query_map(
                 params![
                     span.session,
@@ -781,7 +805,7 @@ mod tests {
         assert!(since(&store, 1).is_err(), "an old one can't be opened");
         let plan: Vec<String> = store
             .read_transaction(|tx| {
-                let sql = format!("EXPLAIN QUERY PLAN {MOMENTS_SQL}SELECT * FROM spanned ORDER BY at DESC, key DESC LIMIT ?7");
+                let sql = format!("EXPLAIN QUERY PLAN {}SELECT * FROM spanned ORDER BY at DESC, key DESC LIMIT ?7", moments_sql());
                 let mut stmt = tx.conn().prepare(&sql)?;
                 let steps = stmt
                     .query_map(params![None::<&str>, 4, "", 9, "", true, -1, "[]", false], |r| {
