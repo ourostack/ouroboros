@@ -9,7 +9,8 @@
 //!
 //! Some moments are in a Teams or iMessage chat, whose turn holds no tool that writes: the change
 //! has to go through `hand_off` to a job of its own. Those go through the sense host and the
-//! scheduler, with that sense's own capabilities, until nothing is left to run.
+//! scheduler, with that sense's own capabilities, until nothing is left to run. A round that met a
+//! model error, never told the person, or set something for much later is listed as not counted.
 //!
 //! `ONLY` in the environment plays just the moments whose name starts with it, such as `in `.
 //!
@@ -242,8 +243,8 @@ impl ModelExecutor for StandIn {
 }
 
 /// The model, waiting out a rate limit, since a round played again from the start meets the same one.
-/// It keeps the last call's error: the sense host and the scheduler try again by themselves, which
-/// would leave a round half played.
+/// It keeps the first error until the round looks: the sense host and the scheduler try again by
+/// themselves, so a later answer would hide that the round isn't what the model first did.
 struct Heard {
     model: Model,
     error: Arc<Mutex<Option<String>>>,
@@ -260,7 +261,10 @@ impl ModelExecutor for Heard {
                 std::thread::sleep(Duration::from_secs(30));
                 continue;
             }
-            *self.error.lock().unwrap() = events.as_ref().err().map(ToString::to_string);
+            if let Err(e) = &events {
+                let mut first = self.error.lock().unwrap();
+                first.get_or_insert_with(|| e.to_string());
+            }
             return Ok(Box::new(events?.into_iter().map(Ok)));
         }
     }
@@ -343,7 +347,6 @@ fn in_chat(
         if !plugin.wait_connected(Duration::from_secs(20)) {
             return Err("the stand-in chat never connected".to_string());
         }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let text = moment.says.to_string();
         plugin
             .send_inbound(&InboundParams {
@@ -352,7 +355,7 @@ fn in_chat(
                 conversation_id: "a-chat".into(),
                 thread_id: None,
                 sender_external_id: address(moment.who).into(),
-                sent_at: now.map_or(0, |d| d.as_millis() as u64),
+                sent_at: now_ms(),
                 content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text }],
                 attachments: vec![],
                 transport_meta: json!({"message_id": "in-1"}),
@@ -389,10 +392,16 @@ fn in_chat(
             }
             // A wake that told nobody is due again later. A job that asked something is over here.
             let tasks = store.list_scheduled_tasks().map_err(|e| e.to_string())?;
-            let waits = tasks.iter().any(|t| {
-                (t.id.starts_with("handoff-") || t.id.starts_with("wake-handoff-"))
-                    && matches!(t.status.as_str(), "active" | "running")
-            });
+            // A job that waits on a command or a later look is watching, and not over.
+            let live = |t: &&ouro_arc::ScheduledTask| {
+                matches!(t.status.as_str(), "active" | "running" | "watching")
+            };
+            let waits = tasks.iter().any(|t| live(&t));
+            let too_late = now_ms() + TURN.as_millis() as u64;
+            let mut due = tasks.iter().filter(live).filter_map(|t| t.next_run_ms);
+            if due.any(|at| at > too_late) {
+                return Err("it set something to run later, so this isn't all it did".into());
+            }
             let idle =
                 quiet && look.tasks_ran.is_empty() && look.monitors_fired.is_empty() && !waits;
             still = if idle { still + 1 } else { 0 };
@@ -406,6 +415,11 @@ fn in_chat(
     played?;
     let sent = std::mem::take(&mut *chat.sent.lock().unwrap());
     Ok(sent)
+}
+
+fn now_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| d.as_millis() as u64)
 }
 
 fn address(who: Who) -> &'static str {
@@ -649,7 +663,10 @@ fn main() -> ExitCode {
                 }
             }
             table.live(moment.name, &|provider, model, then| {
-                play(moment, provider, model, then).map(row)
+                // Every call has waited for the limit already, so the table needn't play it again.
+                play(moment, provider, model, then)
+                    .map(row)
+                    .map_err(|e| e.replace("rate limited", "still limited after the wait"))
             });
         }
         Ok(table)
