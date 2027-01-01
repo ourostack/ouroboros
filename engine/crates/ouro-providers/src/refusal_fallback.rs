@@ -122,10 +122,13 @@ fn is_of_family(id: &str, family: &str) -> bool {
     words.eq(family.split('-'))
 }
 
-/// The refusal that stands, with what the model that gave it said.
-fn in_its_words(category: String, by: Option<&TriedModel>) -> ModelError {
-    let said = by.and_then(|t| t.said.as_deref()).unwrap_or_default();
-    ModelError::Refused(ouro_core::Refusal::from(category).saying(said))
+/// The refusal that stands, with the words that came with it.
+fn with_its_words(category: String, by: Option<&TriedModel>) -> ModelError {
+    let why = ouro_core::Refusal::from(category);
+    ModelError::Refused(match by.and_then(|t| t.said.clone()) {
+        Some(said) => why.with(said),
+        None => why,
+    })
 }
 
 /// `answer` to `request`, whose refusal names the next model that may take it over. `offered` is
@@ -145,7 +148,7 @@ pub(crate) fn naming_fallback(
         let mut tried = before.as_ref().map_or_else(Vec::new, |f| f.tried.clone());
         let first = tried.first().map(|t| t.outcome.clone());
         let (outcome, said) = match (&error, &first) {
-            (ModelError::Refused(why), _) => (why.to_string(), why.said().map(str::to_owned)),
+            (ModelError::Refused(why), _) => (why.to_string(), why.said().cloned()),
             (
                 ModelError::UnsupportedModel(_)
                 | ModelError::InvalidRequest(_)
@@ -170,7 +173,7 @@ pub(crate) fn naming_fallback(
         });
         cancel.set_models_tried(tried.clone());
         if refused && !may_go_on(&outcome) && !(others_turn && names_no_category(&outcome)) {
-            return in_its_words(outcome, tried.last());
+            return with_its_words(outcome, tried.last());
         }
         let is_new = |id: &str| !tried.iter().any(|t| plain(&t.model) == plain(id));
         let barred = |id: &str| never.contains(&plain(id));
@@ -217,7 +220,7 @@ pub(crate) fn naming_fallback(
                     then,
                 }),
             },
-            true => in_its_words(category, tried.first()),
+            true => with_its_words(category, tried.first()),
         }
     };
     match answer {

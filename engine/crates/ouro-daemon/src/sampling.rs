@@ -134,7 +134,7 @@ impl LaneSampler {
                 tried.push(TriedModel {
                     model: model.clone(),
                     outcome: category.to_string(),
-                    said: category.said().map(str::to_owned),
+                    said: category.said().cloned(),
                 });
             }
         }

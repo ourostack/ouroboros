@@ -1172,10 +1172,10 @@ pub(crate) struct Refusal {
     pub tried: Vec<TriedModel>,
 }
 
-/// `tried` with secrets hidden in what each model said.
+/// `tried` with secrets hidden in the words that came with each refusal.
 pub(crate) fn redacted(mut tried: Vec<TriedModel>, redactor: &SecretRedactor) -> Vec<TriedModel> {
     for asked in &mut tried {
-        asked.said = asked.said.take().map(|said| redactor.redact(&said));
+        asked.said = (asked.said.take()).map(|said| said.map(|words| redactor.redact(&words)));
     }
     tried
 }
@@ -1194,7 +1194,7 @@ impl Refusal {
             Some(category) => format!("The reason it gave is its category `{category}`."),
         };
         let tried: Vec<_> = (self.tried.iter().filter(|t| t.was_listed()))
-            .map(TriedModel::describe)
+            .map(TriedModel::describe_with_notice)
             .collect();
         let asked = match tried.is_empty() {
             true => format!(

@@ -1,0 +1,1 @@
+- When a safety check blocks a model and another one answers, the line in your chat is short again: "Answered by X, because a safety check stopped Y." It had begun to quote the provider's stock notice, with its link, as if the blocked model had said it. A reason that a model wrote itself is still shown. Your agent still gets the provider's notice, marked as the provider's.

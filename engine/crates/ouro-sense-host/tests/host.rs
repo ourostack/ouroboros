@@ -423,7 +423,11 @@ fn a_peer_refusal_receipt_cannot_start_a_reply_loop() {
     records.iter_mut().find(|f| f.id == "butler").unwrap().name = "Équipe Test".into();
     let rig = rig_with_friends(
         FnRunner::new(|_, _| TurnReply::Refused {
-            reason: ouro_core::Refusal::from("safety").saying("Asked: A, which said why."),
+            reason: ouro_core::Refusal::from("safety").of_all(&[ouro_core::TriedModel {
+                model: "a".into(),
+                outcome: "safety".into(),
+                said: Some(ouro_core::Said::Model("Whose is it?".into())),
+            }]),
             already_sent: false,
         }),
         |c| {
@@ -443,7 +447,7 @@ fn a_peer_refusal_receipt_cannot_start_a_reply_loop() {
     assert!(client.wait_connected(T));
     let peer = "did:key:butler";
     let answer = format!(
-        "{}\n\nAsked: A, which said why.",
+        "{}\n\nAsked: A: blocked, category safety, in its own words: “Whose is it?”.",
         ouro_sense_host::runner::REFUSAL_REPLY
     );
     for (id, text) in [

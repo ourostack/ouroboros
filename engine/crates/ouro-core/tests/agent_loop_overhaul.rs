@@ -1337,12 +1337,18 @@ const MODELS: [&str; 4] = [
 /// Why the second model refused, in its own words.
 const REASON: &str = "I can't tell whose sign-in this is.";
 
+/// What the first one's provider sends with its block, which that model never said.
+const NOTICE: &str = "This request was declined. See https://provider.example/safety.";
+
 /// The `n`th model's block, which names the one after it.
 fn blocked_at(n: usize) -> Reply {
     let tried = |model: &&str| ouro_core::TriedModel {
         model: (*model).into(),
         outcome: "cyber".into(),
-        said: (*model == MODELS[1]).then(|| REASON.into()),
+        said: Some(match *model == MODELS[1] {
+            true => ouro_core::Said::Model(REASON.into()),
+            false => ouro_core::Said::Provider(NOTICE.into()),
+        }),
     };
     Err(ModelError::RefusedForNow {
         category: "cyber".into(),
@@ -1365,6 +1371,48 @@ fn blocked() -> Reply {
 fn told(request: &ModelRequest) -> String {
     let all: Vec<_> = request.system.iter().map(|s| s.text.as_str()).collect();
     all.join("\n")
+}
+
+/// A person is shown what a model said, never the notice its provider sent; the next model gets both.
+#[test]
+fn a_persons_line_has_only_a_models_own_reason() {
+    let line = |said: &[Option<ouro_core::Said>]| {
+        let fallback = ouro_core::ModelFallback {
+            from: MODELS[0].into(),
+            to: MODELS[said.len()].into(),
+            answered: true,
+            tried: (MODELS.iter().zip(said))
+                .map(|(model, said)| ouro_core::TriedModel {
+                    model: (*model).into(),
+                    outcome: "cyber".into(),
+                    said: said.clone(),
+                })
+                .collect(),
+            then: Vec::new(),
+        };
+        (fallback.label(), fallback.note())
+    };
+    let notice = || Some(ouro_core::Said::Provider(NOTICE.into()));
+    let own = || Some(ouro_core::Said::Model(REASON.into()));
+
+    assert_eq!(line(&[notice()]).0, LABEL);
+    let short = LABEL.replacen("Claude Opus 5,", "Gpt 6.3 Astra,", 1);
+    let (label, note) = line(&[notice(), notice()]);
+    assert_eq!(label, short);
+    assert_eq!(note.matches(NOTICE).count(), 2, "{note}");
+
+    let (label, note) = line(&[own()]);
+    let reason = format!(" It said, in its own words: “{REASON}”.]");
+    assert_eq!(label, LABEL.replace(']', &reason));
+    assert!(
+        note.contains(&format!("in its own words: “{REASON}”")),
+        "{note}"
+    );
+    let (label, _) = line(&[own(), notice()]);
+    assert!(
+        label.ends_with(" Also asked: Claude Opus 5: blocked, category cyber.]"),
+        "{label}"
+    );
 }
 
 #[test]
@@ -1423,7 +1471,10 @@ fn a_blocked_turn_goes_whole_to_the_next_model_which_is_told_what_happened() {
         "{second}"
     );
     assert!(
-        second.contains("Tried so far: Claude Opus 5.6: blocked, category cyber."),
+        second.contains(&format!(
+            "Tried so far: Claude Opus 5.6: blocked, category cyber, with this notice from its \
+             provider, which isn't the model's own words: “{NOTICE}”."
+        )),
         "{second}"
     );
     assert!(

@@ -129,9 +129,9 @@ pub enum TurnReply {
 /// it claims neither.
 pub const REFUSAL_REPLY: &str = "The AI model I run on refused to continue, so I stopped before finishing with your message, and I won’t try it again by myself. Anything I’d already said, done or started still stands.";
 
-/// [`REFUSAL_REPLY`], with what each model answered when any of them said why.
+/// [`REFUSAL_REPLY`], with what each model answered when any of them gave its own reason.
 pub fn refusal_reply(why: &ouro_core::Refusal) -> String {
-    match why.said() {
+    match why.asked() {
         Some(asked) => format!("{REFUSAL_REPLY}\n\n{asked}"),
         None => REFUSAL_REPLY.to_string(),
     }

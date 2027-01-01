@@ -648,8 +648,8 @@ impl AgentDriver for AcpDriver {
 /// What stopped a turn, with what the models said when they refused it.
 fn why(daemon: &Daemon, e: &DaemonError) -> String {
     match e {
-        DaemonError::Turn(TurnError::Model(ModelError::Refused(why))) => match why.said() {
-            Some(said) => format!("{e}\n\n{}", daemon.redactor().redact(said)),
+        DaemonError::Turn(TurnError::Model(ModelError::Refused(why))) => match why.asked() {
+            Some(asked) => format!("{e}\n\n{}", daemon.redactor().redact(asked)),
             None => e.to_string(),
         },
         _ => e.to_string(),

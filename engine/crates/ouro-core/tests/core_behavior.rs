@@ -12926,7 +12926,10 @@ fn a_block_type_this_version_does_not_know_still_loads_and_is_never_sent() {
 fn half_a_models_reason_never_reads_as_all_of_it() {
     let said = |words: &str| {
         let why = ouro_core::Refusal::from("cyber").saying(words);
-        why.said().unwrap().to_string()
+        match why.said() {
+            Some(ouro_core::Said::Model(said)) => said.clone(),
+            other => panic!("{other:?}"),
+        }
     };
     let whole = "a".repeat(600);
     assert_eq!(said(&whole), whole);
