@@ -950,3 +950,125 @@ fn a_records_fields_hide_a_token_that_only_shows_on_its_line() {
         }
     }
 }
+
+#[test]
+fn a_key_found_without_its_label_is_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "Zq7".repeat(13) + "Z";
+    write(
+        dir.path(),
+        "desk/_record/notes/attic.md",
+        &format!("# Attic\naws_secret_access_key =\n{key}\nlantern stays here\n"),
+    );
+    let redactor = ouro_core::redact::SecretRedactor::new();
+    let (raw, hit) = before_and_after(dir.path(), KIND_NOTES, Some("Zq7"), &redactor);
+    assert!(raw.snippet.contains(&key), "{raw:?}");
+    assert!(!hit.snippet.contains("Zq7"), "{hit:?}");
+    assert!(hit.snippet.contains("[REDACTED:aws]"), "{hit:?}");
+    let (raw, hit) = before_and_after(dir.path(), KIND_NOTES, Some("lantern"), &redactor);
+    assert_eq!(texts(&raw), texts(&hit));
+}
+
+#[test]
+fn a_saved_secret_with_literal_left_out_marks_is_hidden() {
+    for secret in [
+        "[...] zebra quartz",
+        "zebra [...] quartz",
+        "zebra quartz [...]",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "desk/_record/notes/attic.md",
+            &format!("# Attic\nlantern {secret} stays here\n"),
+        );
+        let redactor = ouro_core::redact::SecretRedactor::new();
+        redactor.add_vault_value(secret);
+        for query in [Some("lantern"), None] {
+            let (raw, hit) = before_and_after(dir.path(), KIND_NOTES, query, &redactor);
+            assert!(raw.snippet.contains(secret), "{raw:?}");
+            assert!(!hit.snippet.contains("zebra"), "{hit:?}");
+            assert!(!hit.snippet.contains("quartz"), "{hit:?}");
+            assert!(!hit.snippet.contains("[...]"), "{hit:?}");
+            assert!(hit.snippet.contains("[REDACTED:vault]"), "{hit:?}");
+        }
+    }
+}
+
+#[test]
+fn a_saved_secret_used_as_a_long_record_id_is_hidden_before_the_title_is_cut() {
+    let id = format!("zebra {} quartz", "kelp ".repeat(40));
+    let redactor = ouro_core::redact::SecretRedactor::new();
+    redactor.add_vault_value(&id);
+    redactor.add_vault_value("inert-vaulttoy");
+    for value in ["ordinary", "inert-vaulttoy"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        store
+            .put_record(
+                KIND_OBLIGATIONS,
+                &id,
+                &json!({"zz": format!("lantern {value}")}),
+            )
+            .unwrap();
+        store.sync_memory_index(None, 0).unwrap();
+        for query in [Some("lantern"), Some("zebra"), None] {
+            let mut hits = store
+                .look_up(query, &MemorySearchOptions::default(), &|_| true)
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            let raw = hits[0].clone();
+            assert!(raw.title.contains("zebra"), "{raw:?}");
+            ouro_arc::hide_secrets(&mut hits, &redactor);
+            assert_eq!(hits[0].id, id);
+            assert_eq!(hits[0].score, raw.score);
+            for text in texts(&hits[0]) {
+                assert!(!text.contains("zebra"), "{value} {query:?}: {text}");
+                assert!(!text.contains("kelp"), "{value} {query:?}: {text}");
+                assert!(!text.contains("quartz"), "{value} {query:?}: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn hiding_secrets_keeps_the_same_ranked_filtered_records_and_benign_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+    for (id, title, status) in [
+        ("ordinary", "lantern [...] ordinary", "pending"),
+        ("label", "lantern label:\nordinary", "pending"),
+        ("secret", "lantern zebra [...] quartz", "pending"),
+        ("closed", "lantern zebra [...] quartz", "done"),
+    ] {
+        store
+            .put_record(
+                KIND_OBLIGATIONS,
+                id,
+                &json!({"title": title, "status": status}),
+            )
+            .unwrap();
+    }
+    store.sync_memory_index(None, 0).unwrap();
+    let redactor = ouro_core::redact::SecretRedactor::new();
+    redactor.add_vault_value("zebra [...] quartz");
+    let options = MemorySearchOptions::default();
+    let mut hits = store
+        .look_up(Some("lantern"), &options, &|hit| hit.open == Some(true))
+        .unwrap();
+    let raw = hits.clone();
+    assert_eq!(hits.len(), 3);
+    ouro_arc::hide_secrets(&mut hits, &redactor);
+    for (raw, hit) in raw.iter().zip(&hits) {
+        assert_eq!(
+            (&raw.kind, &raw.id, raw.score, raw.updated_at_ms, raw.open),
+            (&hit.kind, &hit.id, hit.score, hit.updated_at_ms, hit.open)
+        );
+        if hit.id != "secret" {
+            assert_eq!(
+                serde_json::to_value(raw).unwrap(),
+                serde_json::to_value(hit).unwrap()
+            );
+        }
+    }
+}
