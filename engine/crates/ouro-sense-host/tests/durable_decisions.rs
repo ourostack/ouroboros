@@ -1150,7 +1150,7 @@ fn a_turn_that_takes_over_from_an_approved_one_says_which_request_it_carries_on(
     let ran = ran.lock().unwrap().clone();
     let (first, key) = (&ran[0].1.0, &ran[1].1.0);
     assert!(ran[1].0 && first.is_some() && first != key, "{ran:?}");
-    assert_eq!(&ran[1].1.1, first);
+    assert_eq!(ran[1].1.1, [first.clone().unwrap()]);
     stop(rig, client);
 }
 

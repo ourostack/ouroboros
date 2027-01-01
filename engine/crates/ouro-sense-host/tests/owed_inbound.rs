@@ -2119,7 +2119,7 @@ fn an_owed_turn_that_fails_again_gets_a_recovery_turn() {
 #[test]
 fn messages_a_failed_turn_took_in_stay_owed_with_it() {
     // The first turn waits for a second message to steer into it, takes it in, then fails.
-    let (runner, _) = model(|req| {
+    let (runner, seen) = model(|req| {
         if !req.session_id.contains(GROUP) {
             return TurnReply::Text("ok".into());
         }
@@ -2150,6 +2150,64 @@ fn messages_a_failed_turn_took_in_stay_owed_with_it() {
     });
     send(&d, &client, &in_group("e2", "juno-ext", "second"));
     assert_eq!(owed(&d), [(GROUP.to_string(), 2)], "both stay owed");
+    let keys: Vec<_> = d.rig.store.owed_inbound(0).unwrap()[0]
+        .messages
+        .iter()
+        .map(|m| m.inbound_key.clone())
+        .collect();
+    let turns = seen.lock().unwrap().clone();
+    let recovery = turns.iter().find(|req| req.clean_context).unwrap();
+    assert_eq!(recovery.answers, keys);
+    stop(d, client);
+}
+
+/// Whatever such a turn's own key is, an order is looked up by the message it was placed for.
+#[test]
+fn a_turn_that_answers_owed_messages_says_which() {
+    let (runner, seen) = poisoned_build();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "first"));
+    send(&d, &client, &in_group("e2", "juno-ext", "second"));
+    let answers = |seen: &Seen| {
+        let mut turns = Vec::new();
+        for req in seen.lock().unwrap().iter() {
+            let mut answers = req.answers.clone();
+            answers[1..].sort();
+            turns.push((req.clean_context, answers));
+        }
+        turns
+    };
+    let keys: Vec<_> = d.rig.store.owed_inbound(0).unwrap()[0]
+        .messages
+        .iter()
+        .map(|m| m.inbound_key.clone())
+        .collect();
+    let (one, two) = (
+        vec![keys[0].clone()],
+        vec![keys[1].clone(), keys[0].clone()],
+    );
+    let told = [
+        (false, one.clone()),
+        (true, one),
+        (false, two.clone()),
+        (true, two.clone()),
+    ];
+    assert_eq!(answers(&seen), told);
+    let dir = stop(d, client);
+
+    let (runner, seen) = poisoned_build();
+    let d = start(Some(dir), "v2", runner, T15 + HOUR);
+    let (client, _) = connected(&d);
+    wait_for("the owed turn", || seen.lock().unwrap().len() == 2);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(answers(&seen), [(false, two.clone()), (true, two)]);
+    let turns = seen.lock().unwrap().clone();
+    assert!(
+        turns
+            .iter()
+            .all(|r| r.inbound_key.as_ref().unwrap().starts_with("owed:"))
+    );
     stop(d, client);
 }
 
@@ -2468,6 +2526,113 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
         "a proactive send alone does not confirm which question was answered"
     );
     stop(d, client);
+}
+
+/// A turn that starts afresh knows only its brief, so that says what a reply that may not have
+/// arrived said: it may have said something was bought.
+#[test]
+fn a_recovery_turn_is_told_what_a_reply_that_may_not_have_arrived_said() {
+    let failed = || TurnReply::Failed {
+        retryable: false,
+        outage: false,
+        detail: POISONED.into(),
+    };
+    let (runner, _) = model(|_| TurnReply::Text("Ordered the lamp, #1.".into()));
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.senses[0].idempotent_outbound = false;
+    });
+    let (client, rec) = connected(&d);
+    *rec.refusal.lock().unwrap() = Some(RpcError::new(code::INTERNAL_ERROR, "closed"));
+    send(&d, &client, &in_group("e1", "juno-ext", "A lamp, please"));
+    let dir = stop(d, client);
+
+    // The turn that wakes for it fails, so another one starts afresh.
+    let (runner, seen) = model(move |req| {
+        if req.clean_context {
+            return TurnReply::Silent;
+        }
+        failed()
+    });
+    let d = start(Some(dir), "v2", runner, T15 + HOUR);
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    let briefs: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.text.clone())
+        .collect();
+    assert!(!briefs.is_empty());
+    for brief in briefs {
+        let told = "> A lamp, please\n  Your reply was:\n  > Ordered the lamp, #1.\n";
+        assert!(brief.contains(told), "{brief}");
+    }
+    stop(d, client);
+}
+
+/// The reply that was lost can be one to an owed message, and as long as replies get. What it bought
+/// may be in its last words.
+#[test]
+fn a_recovery_turn_is_told_all_of_what_a_lost_reply_to_an_owed_message_said() {
+    let once = |c: &mut HostConfig| c.senses[0].idempotent_outbound = false;
+    let (runner, _) = poisoned_build();
+    let d = start_with(None, "v1", runner, T15, once);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "A lamp, please"));
+    let dir = stop(d, client);
+
+    let gate = Arc::new(Gate::default());
+    let held = gate.clone();
+    let (runner, _) = model(move |_| {
+        held.pass();
+        TurnReply::Text(format!("{}Ordered the lamp, #1.", "Well. ".repeat(200)))
+    });
+    let d = start_with(Some(dir), "v2", runner, T15 + HOUR, once);
+    let (client, rec) = connected(&d);
+    gate.wait_reached(1);
+    *rec.refusal.lock().unwrap() = Some(RpcError::new(code::INTERNAL_ERROR, "closed"));
+    (0..9).for_each(|_| gate.release());
+    assert!(d.rig.host.wait_idle(T));
+    let dir = stop(d, client);
+
+    let (runner, seen) = model(|req| {
+        if req.clean_context {
+            return TurnReply::Silent;
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start_with(Some(dir), "v3", runner, T15 + 2 * HOUR, once);
+    let (client, _) = connected(&d);
+    wait_for("both turns", || seen.lock().unwrap().len() == 2);
+    assert!(d.rig.host.wait_idle(T));
+    for req in seen.lock().unwrap().iter() {
+        assert!(req.text.contains("Ordered the lamp, #1."), "{}", req.text);
+    }
+    stop(d, client);
+}
+
+/// An order placed for messages of several people isn't one person's.
+#[test]
+fn a_turn_says_who_wrote_the_messages_it_answers_when_that_is_several_people() {
+    for (second, others) in [
+        ("juno-ext", &[][..]),
+        ("alice-ext", &["alice-ext", "juno-ext"][..]),
+    ] {
+        let (runner, seen) = poisoned_build();
+        let d = start(None, "v1", runner, T15);
+        let (client, _) = connected(&d);
+        send(&d, &client, &in_group("e1", "juno-ext", "first"));
+        send(&d, &client, &in_group("e2", second, "second"));
+        let turns = seen.lock().unwrap();
+        let said: Vec<_> = turns.iter().map(|req| req.askers.clone()).collect();
+        assert_eq!(said, [&[][..], &[], others, others], "{second}");
+        drop(turns);
+        stop(d, client);
+    }
 }
 
 /// The agent is asked once whether to repeat a reply that may not have arrived. Resting means it

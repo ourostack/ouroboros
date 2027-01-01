@@ -314,6 +314,13 @@ impl Host {
                     "  Your turn on it sent them this before it failed: {words}\n"
                 ));
             }
+            // What it says was done was done, even if nobody read it.
+            for reply in self.unconfirmed_reply(m) {
+                out.push_str("  Your reply was:\n");
+                for line in reply.lines() {
+                    out.push_str(&format!("  > {line}\n"));
+                }
+            }
             out.push_str(&self.told_of_side(m));
         }
         out
@@ -347,6 +354,29 @@ impl Host {
             ));
         }
         out
+    }
+
+    /// The words of a reply to `m` that may not have arrived, oldest first.
+    fn unconfirmed_reply(&self, m: &OwedMessage) -> Vec<String> {
+        let p = &m.payload["params"];
+        let key = "j.idempotency_key";
+        let its_own = super::sql_text(&format!("out:{}:", m.inbound_key));
+        // Of a turn that answered it later, with a key of its own.
+        let later = super::sql_text(&format!("out:{OWED_REPLAY_PREFIX}"));
+        let about = super::sql_text(&format!(":{}:", m.inbound_key));
+        let sent = self.recent_sends(
+            &format!(
+                "j.receipt IS NULL AND (instr({key}, {its_own}) = 1 \
+                 OR (instr({key}, {later}) = 1 AND instr({key}, {about}) > 0))"
+            ),
+            p["transport"].as_str().unwrap_or_default(),
+            p["conversation_id"].as_str().unwrap_or_default(),
+            0,
+            super::DEFAULT_QUERY_MAX_ROWS,
+        );
+        let mut words: Vec<String> = sent.into_iter().rev().map(|(_, text)| text).collect();
+        words.dedup();
+        words
     }
 
     /// Who sent a message: their friend record's name, else their id on the transport.
@@ -548,7 +578,8 @@ impl Host {
     }
 
     /// For a recovery turn: the message that failed and the chat's other owed messages. A
-    /// replay of owed messages has no message of its own, so the one it answers stands in.
+    /// replay of owed messages has no message of its own, so the one it answers stands in. If
+    /// that had a reply, it stays among the owed ones too, which are quoted with theirs.
     pub(super) fn recovery_owed(&self, ctx: &Ctx<'_>) -> (String, Vec<OwedMessage>, bool) {
         let mut owed = if is_owed_replay(&ctx.job.key) {
             self.owed_to_answer(&ctx.job.params, &ctx.job.key)
@@ -564,7 +595,9 @@ impl Host {
         {
             let notes = self.take_notes(ctx, &conv_key(&p.transport, &p.conversation_id), &owed);
             let asked = notes + &message_text(&newest.payload);
-            owed.pop();
+            if self.unconfirmed_reply(newest).is_empty() {
+                owed.pop();
+            }
             return (asked, owed, check_first);
         }
         (ctx.asked.clone(), owed, check_first)

@@ -38,6 +38,13 @@ pub(super) fn answered_beside(key: &str) -> Option<&str> {
     Some(again.map_or(first, |(first, _)| first))
 }
 
+/// The message whose request a turn on `key` carries on: one that answers an owed message, or takes
+/// back what a side turn had, has a key of its own.
+pub(super) fn asked_in(key: &str) -> &str {
+    let key = ouro_arc::answers(key);
+    key.strip_prefix(BACK).unwrap_or(key)
+}
+
 /// The session a chat's side turns run in.
 pub(super) fn session(ck: &str) -> String {
     format!("{ck}{BESIDE}")
