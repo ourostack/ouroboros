@@ -1196,8 +1196,9 @@ pub struct Daemon {
     session_locks: SessionLocks,
     /// Habit workers, from admission through saving their receipt and heartbeat followup.
     habit_runs: Mutex<BTreeMap<String, &'static str>>,
-    /// Due habits the scheduler has held back while a person's turn got ready, until they ran.
-    habits_after_person: Mutex<BTreeSet<String>>,
+    /// Due habits the scheduler has held back while a person's turn got ready, until they ran, and
+    /// since when.
+    habits_after_person: Mutex<BTreeMap<String, u64>>,
     scheduler_tick_ms: AtomicU64,
     /// The turns running now, and how to steer one: [`Daemon::steer_turn`] and the
     /// `steer_session` tool share it.
@@ -3827,7 +3828,8 @@ impl Daemon {
             "mcp_servers": self.mcp_tools.status_snapshot(),
             "active_turns": self.active_turns(effective_host),
             "habit_workers": self.habit_runs.lock().unwrap_or_else(PoisonError::into_inner).clone(),
-            "habits_after_person": self.habits_after_person.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+            "habits_after_person": self.habits_after_person.lock().unwrap_or_else(PoisonError::into_inner).keys().collect::<Vec<_>>(),
+            "habits_held_since_ms": self.habits_after_person.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             "running_habits": running_habits,
             "running_habits_elsewhere": self.copies().map(|c| c.running_habits()).unwrap_or_default(),
             "habit_process_waits": habit_process_waits,
