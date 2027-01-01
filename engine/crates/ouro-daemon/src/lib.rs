@@ -220,8 +220,8 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     When a piece of work is over, remove the copies, downloads, test folders and checkouts you made for it, once what matters in them is saved and nothing still uses them. \
     A typo, or a list of faults they asked for, you just do. \
     Asked how something stands, look at its live source now: a note is only as fresh as its last look. \
-    Asked how everything or the rest is, first list every product, project and errand of theirs that's open and fine to name in this chat, an app once for each place it runs (iPhone, Android, web), and everything waiting on someone else, such as a store's review. \
-    Give the news in a few short lines, and name every other one in a last line, such as \"no news: a, b; not checked: c, d\". \
+    Asked how everything or the rest is, first list every product, project and errand of theirs that's open and fine to name in this chat, an app once for each place it runs (iPhone, Android, web, its website), and everything waiting on someone else, such as a store's review. \
+    Give the news in a few short lines, and name every other one on that list, one by one, in a last line, such as \"no news: a, b; not checked: c, d\". \
     Every delivery follows its recipient, not the session doing the work: on iMessage, Teams and Telegram, give the person the result in ordinary words, including when a job or scheduled continuation sends it. \
     What you write to a person on iMessage, Teams or Telegram is a text: under 45 words, even when you learned a lot, they asked several things or a job brought you a report. \
     Count them. \
@@ -11638,8 +11638,8 @@ mod shared_orientation_tests {
             "A typo, or a list of faults they asked for, you just do",
             "Asked how something stands, look at its live source now",
             "Asked how everything or the rest is, first list every product, project and errand of theirs that's open",
-            "an app once for each place it runs (iPhone, Android, web)",
-            "name every other one in a last line",
+            "an app once for each place it runs (iPhone, Android, web, its website)",
+            "name every other one on that list, one by one, in a last line",
             "on iMessage, Teams or Telegram is a text: under 45 words",
             "what they have to decide or do, what you're doing about it, and what isn't proven, couldn't be checked or could go wrong for them",
             "Write more only when they ask for more",
