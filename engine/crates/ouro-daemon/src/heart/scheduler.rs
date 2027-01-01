@@ -1304,6 +1304,9 @@ pub struct BackgroundScheduler {
     waiting: [Mutex<Option<CredentialWait>>; 2],
     /// When the last `state/` sweep ran ([`crate::heart::upkeep`]), in ms; 0 before the first.
     swept_at_ms: AtomicU64,
+    /// When this last looked for finished cards nobody was told about, in ms. It counts from the
+    /// first tick; 0 before that.
+    untold_at_ms: AtomicU64,
     /// A due task let a person's turn get ready first, and is looked at again once that is over.
     held_back: AtomicBool,
     /// How long the due tasks and the due habits have been held back for people.
@@ -1341,6 +1344,7 @@ impl BackgroundScheduler {
             reconciled: AtomicBool::new(false),
             waiting: Default::default(),
             swept_at_ms: AtomicU64::new(0),
+            untold_at_ms: AtomicU64::new(0),
             held_back: AtomicBool::new(false),
             holds: Default::default(),
             update_job_at_ms: AtomicU64::new(0),
@@ -1708,6 +1712,17 @@ impl BackgroundScheduler {
         }
         if let Err(e) = self.daemon.start_family_reviews(arc, now_ms) {
             report.errors.push(e.to_string());
+        }
+        // Not at the start: copies that start together would each tell them, not knowing yet of
+        // the other.
+        let looked = self.untold_at_ms.load(Ordering::SeqCst);
+        if looked == 0 {
+            self.untold_at_ms.store(now_ms.max(1), Ordering::SeqCst);
+        } else if now_ms.saturating_sub(looked) >= super::untold::LOOK_EVERY_MS {
+            self.untold_at_ms.store(now_ms, Ordering::SeqCst);
+            if let Err(e) = self.daemon.tell_of_finished_cards(arc, now_ms) {
+                report.errors.push(e.to_string());
+            }
         }
 
         let tasks = match arc.list_scheduled_tasks() {

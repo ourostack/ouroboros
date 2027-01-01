@@ -1686,7 +1686,9 @@ impl Copies {
             // One that ended or was cancelled is told while another copy still has it open.
             tasks.retain(|t| {
                 let mut theirs = state.peers.values().flat_map(|p| &p.note.tasks);
+                let ran = t.last_run_ms.or(t.created_at_ms).unwrap_or_default();
                 matches!(t.status.as_str(), "active" | "running")
+                    || crate::heart::untold::is_turn(&t.id) && now.saturating_sub(ran) < FORGOTTEN
                     || t.status != "interrupted"
                         && theirs.any(|o| o.id == t.id && how_far(o) < how_far(t))
             });

@@ -1,0 +1,1 @@
+When something you asked for is finished but nobody told you, your agent now notices on its own and gets a turn to tell you. It looks for work on its desk that is done except for that last step, checks first whether you already know, and doesn't do the work again. If it still couldn't tell you, it tries again on each of the next two days, or at the time it wrote down.

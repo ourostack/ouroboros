@@ -34,9 +34,9 @@ const ENDED: &str = "How it ended";
 const TOLD: &str = "Told them";
 const CAME_OF_IT: &str = "What came of it";
 /// The step that is only to tell them. Desk's starter knows it by this name and opens no worker.
-const TELL: &str = "tell-the-person";
+pub(super) const TELL: &str = "tell-the-person";
 /// Why a part that another card has isn't to be started from this one.
-const NOT_HERE: &str = "do it there, not here";
+pub(super) const NOT_HERE: &str = "do it there, not here";
 const HEADER: &str = "| Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n";
 /// Desk's row names go up to this.
 const NAME_CHARS: usize = 40;
