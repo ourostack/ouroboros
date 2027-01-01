@@ -114,7 +114,7 @@ pub(crate) fn stop_leftover(run: Runner<'_>, bundle: &Path, limit: Duration, pau
         let _ = match named(pid) {
             Some(desc) => ControlClient::from_descriptor(desc)
                 .with_read_timeout(limit)
-                .shutdown()
+                .shutdown_for_another()
                 .map(drop),
             None => run("kill", &["-TERM", pid]).map(drop),
         };

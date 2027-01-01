@@ -140,7 +140,7 @@ pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
 pub use ouro_sandbox::{
-    booted_at, holds_lock, stop_foreground, stop_if_told, stop_self, watch_for_stop,
+    booted_at, holds_lock, stop_foreground, stop_if_told, stop_self, told_by_hand, watch_for_stop,
 };
 #[cfg(windows)]
 pub use ouro_sandbox::{install_windows_shell, observe_foreground_exit, uninstall_windows_shell};
@@ -867,8 +867,80 @@ fn said_in(send: &Value, receipt: &Value) -> String {
 /// Where in the bundle the folders of commands that run apart from the daemon are.
 const APART: &str = "state/commands";
 
+/// The turns whose commands run apart from the daemon, and how.
+struct CommandsApart {
+    /// What starts them ([`Daemon::start_commands_with`]).
+    program: OnceLock<PathBuf>,
+    /// The key of the turn that runs in each session.
+    turns: Mutex<HashMap<String, Arc<str>>>,
+    asks: Arc<ouro_hands::AsksApart>,
+    /// Another process goes on with the turns though this one was asked to stop.
+    replaced: CancelToken,
+}
+
+impl CommandsApart {
+    /// A process that is `stopping` ends its commands itself. One that is `leaving`, was told to
+    /// stop by a signal or is replaced leaves them to the next.
+    fn new(leaving: CancelToken, stopping: CancelToken) -> Self {
+        let replaced = CancelToken::new();
+        let another = replaced.clone();
+        let leaves = move || {
+            let leaves = leaving.is_cancelled() || ouro_sandbox::told_to_stop();
+            another.is_cancelled() || leaves && !stopping.is_cancelled()
+        };
+        Self {
+            program: OnceLock::new(),
+            turns: Mutex::default(),
+            asks: Arc::new(ouro_hands::AsksApart::new(leaves)),
+            replaced,
+        }
+    }
+
+    fn for_tools(self: &Arc<Self>, bundle: &Path, arc: Arc<ArcStore>) -> ouro_hands::ApartFor {
+        let (this, dir) = (Arc::clone(self), bundle.join(APART));
+        Arc::new(move |ctx| {
+            let program = this.program.get()?.clone();
+            let turn = this.turns().get(&ctx.session_id)?.to_string();
+            // A restart while it runs isn't an attempt that failed. Unnoted, it only counts as one.
+            let _ = arc.note_turn_waits(&turn);
+            Some(ouro_hands::RunsApart {
+                program,
+                dir: dir.clone(),
+                turn,
+                asks: Arc::clone(&this.asks),
+            })
+        })
+    }
+
+    fn turns(&self) -> MutexGuard<'_, HashMap<String, Arc<str>>> {
+        self.turns.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has the commands of turn `key` in `session` run apart until the answer is dropped.
+    fn of_turn<'a>(&'a self, session: &'a str, key: &str) -> TurnApart<'a> {
+        let key: Arc<str> = key.into();
+        self.turns().insert(session.into(), Arc::clone(&key));
+        TurnApart(self, session, key)
+    }
+}
+
+struct TurnApart<'a>(&'a CommandsApart, &'a str, Arc<str>);
+
+impl Drop for TurnApart<'_> {
+    fn drop(&mut self) {
+        // An attempt that was given up can end after the next one has begun.
+        let mut turns = self.0.turns();
+        if turns
+            .get(self.1)
+            .is_some_and(|key| Arc::ptr_eq(key, &self.2))
+        {
+            turns.remove(self.1);
+        }
+    }
+}
+
 /// Ends every command that runs apart from the daemon of the agent in `bundle`, once that daemon is
-/// gone and none comes to wait for them.
+/// gone and none comes to wait for them. A daemon ends its own with [`Daemon::end_commands`].
 pub fn end_commands(bundle: &Path) {
     Apart::discard_all(&bundle.join(APART));
 }
@@ -1360,6 +1432,7 @@ pub struct Daemon {
     looks_soon: std::time::Duration,
     /// Whether a [`BackgroundScheduler`] of this process wakes its sessions.
     wakes: Arc<AtomicBool>,
+    commands_apart: Arc<CommandsApart>,
     policy: PolicyEngine,
     /// Lazily opened so pure read operations (`inspect`, `status`, `doctor`) never create `state/`.
     state: OnceLock<Arc<SharedState>>,
@@ -3027,6 +3100,7 @@ impl Daemon {
             .with_startup_log(Arc::new(EchoSink::stderr(sink.clone(), Level::Info))),
         );
         let sense_host = Arc::new(Mutex::new(None));
+        let (stopping, leaving) = (CancelToken::new(), CancelToken::new());
         Ok(Self {
             live_lanes,
             watcher: Arc::new(Mutex::new(BundleWatcher::new(bundle.clone()))),
@@ -3045,6 +3119,7 @@ impl Daemon {
             custom_tools: None,
             extra_tools: Vec::new(),
             looks_soon: heart::looks::SOON,
+            commands_apart: Arc::new(CommandsApart::new(leaving.clone(), stopping.clone())),
             messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
             wakes: Arc::default(),
             policy: PolicyEngine::default(),
@@ -3067,8 +3142,8 @@ impl Daemon {
             progress: heart::progress::Progress::default(),
             serves: AtomicBool::new(false),
             foreground: None,
-            stopping: CancelToken::new(),
-            leaving: CancelToken::new(),
+            stopping,
+            leaving,
             unsettled: AtomicUsize::new(0),
             silent_restarts: Mutex::default(),
             logs_providers: AtomicBool::new(false),
@@ -3553,6 +3628,10 @@ impl Daemon {
                 extra: self.extra_tools.clone(),
                 messages_home: self.messages_home.clone(),
                 wakes: Arc::clone(&self.wakes),
+                apart: Some(
+                    self.commands_apart
+                        .for_tools(self.bundle().root(), Arc::clone(&arc)),
+                ),
             },
             Some(Arc::clone(&self.credentials)),
         );
@@ -3718,6 +3797,12 @@ impl Daemon {
 
     /// Tells the scheduler about the agent's other copies.
     pub fn set_copies(&self, copies: Arc<heart::copies::Copies>) {
+        let told = Arc::downgrade(&copies);
+        self.mcp_tools.on_desk_change(Box::new(move || {
+            if let Some(copies) = told.upgrade().filter(|copies| copies.cards_news()) {
+                copies.kick();
+            }
+        }));
         let _ = self.copies.set(copies);
     }
 
@@ -3737,6 +3822,7 @@ impl Daemon {
         session: &str,
         trust: Trust,
         call: &ouro_core::ToolCall,
+        action_key: Option<String>,
     ) -> Result<ouro_core::ToolOutcome> {
         let granted = match self.clears_unattended(trust, call)? {
             Ok(granted) => granted,
@@ -3749,7 +3835,7 @@ impl Daemon {
             trust,
             approved: false,
             subagent_depth: 0,
-            action_key: None,
+            action_key,
         };
         let handle = CancelToken::new().for_call(granted);
         Ok(tools.execute_cancellable(call, &ctx, &handle))
@@ -4757,7 +4843,8 @@ impl Daemon {
         else {
             return Ok(());
         };
-        let mut open = resume::cut_calls(req, key, history);
+        let calls = resume::cut_calls(req, key, history);
+        let mut open: Vec<String> = calls.iter().map(|(id, _)| id.clone()).collect();
         // An earlier attempt may have been cut off between keeping a result and what comes after.
         let mut told = resume::results_of(history, key);
         for kept in shared.arc.kept_call_results(key)? {
@@ -4782,7 +4869,8 @@ impl Daemon {
             }
             let guest = req.trust.is_guest();
             let (place, redactor) = (&shared.files, &self.redactor);
-            let out = ouro_hands::wait_for(command, asked, guest, cancel, place, redactor);
+            let asks = &self.commands_apart.asks;
+            let out = ouro_hands::wait_for(command, asked, asks, guest, cancel, place, redactor);
             if req.clean_context {
                 let _ = command.discard();
                 continue;
@@ -4793,6 +4881,19 @@ impl Daemon {
             }
             let result = ContentBlock::tool_result(&asked.call, out.content, out.is_error);
             let result = serde_json::to_value(&result).map_err(ArcError::from)?;
+            // A step's calls run in order, so those after this one never began. Kept
+            // before its result: until that is kept, the next attempt comes by here again.
+            let after = calls.iter().skip_while(|(id, _)| *id != asked.call).skip(1);
+            // Unless their own folder shows that they did.
+            let began = |id: &String| left.iter().any(|(_, asked)| asked.call == *id);
+            for (id, name) in after.filter(|(id, _)| open.contains(id) && !began(id)) {
+                let why = format!(
+                    "`{name}` did not run: the daemon restarted before its turn came. Call it again if you still want it."
+                );
+                let result = ContentBlock::tool_result(id, why, true);
+                let result = serde_json::to_value(&result).map_err(ArcError::from)?;
+                shared.arc.keep_call_result(key, attempt, &result)?;
+            }
             shared.arc.keep_call_result(key, attempt, &result)?;
             let _ = command.remove();
         }
@@ -5131,6 +5232,33 @@ impl Daemon {
     /// run on, since nothing could go on with those.
     pub(crate) fn let_turns_go(&self) {
         self.leaving.cancel();
+    }
+
+    /// Has the foreground commands of turns run apart from this process, started by `program`, so
+    /// that they go on when this process ends. The next daemon waits for them.
+    pub fn start_commands_with(&self, program: PathBuf) {
+        let _ = self.commands_apart.program.set(program);
+    }
+
+    /// Has this process leave its commands to the one that replaces it, though it is asked to stop.
+    pub(crate) fn is_replaced(&self) {
+        self.commands_apart.replaced.cancel();
+    }
+
+    /// How many turns only wait for a command that goes on without this process.
+    pub(crate) fn turns_waiting_apart(&self) -> usize {
+        self.commands_apart.asks.waiting()
+    }
+
+    /// Ends the commands of turns that run apart from this process, which stops for good. None
+    /// starts after that, and no turn goes on with what came of one. One that is replaced leaves
+    /// them to the next process.
+    pub fn end_commands(&self) {
+        if self.commands_apart.replaced.is_cancelled() {
+            return;
+        }
+        let dir = self.bundle().root().join(APART);
+        self.commands_apart.asks.end_all(&dir);
     }
 
     /// How many turns this process runs or hasn't settled yet, the sense host's among them.
@@ -7098,11 +7226,20 @@ impl Daemon {
         let room = friends_living::room_of(req)?;
         self.tell_roster(req, &room);
         let args = json!({ "room": room, "self": self.bundle().agent.name });
+        // Before the call: read after a slow one, a refused message would seem newer than its refusal.
+        let now_ms = self.clock.now_ms();
         let result = self
             .mcp_tools
             .call(friends_living::FRIENDS_SERVER, "perceive", args)?
             .ok()?;
-        friends_living::picture(&result)
+        let reply = req.reply_to.as_ref()?;
+        let transport = req.transport.as_deref().unwrap_or(&reply.sense);
+        let arc = self.arc_store().ok();
+        // With no answer from the records, any message may be the refused one.
+        let refused = arc
+            .and_then(|arc| arc.last_refusal(transport, &reply.conversation_id).ok())
+            .unwrap_or(Some(now_ms));
+        friends_living::picture(&result, refused, now_ms)
     }
 
     /// Tells friends everyone who is in the group `req` came from, so its picture has the people who
@@ -7997,9 +8134,15 @@ impl Daemon {
 
     /// What was said in the chat of `req` on the agent's other copies, and whether any of it may
     /// be missing.
-    fn quotes(&self, req: &TurnRequest, history: &[Message]) -> Option<String> {
-        let words = self.copies()?.conversation(req, history)?;
-        Some(self.redactor.redact(&words))
+    /// With `whole`, when only Family reads the chat, also which cards changed there.
+    fn quotes(&self, req: &TurnRequest, history: &[Message], whole: bool) -> Option<String> {
+        let copies = self.copies()?;
+        // The chat first: it reads the newest notes.
+        let mut missed = false;
+        let words = copies.conversation(req, history, whole, &mut missed);
+        let cards = whole.then(|| copies.cards_elsewhere(missed)).flatten();
+        let words: Vec<_> = words.into_iter().chain(cards).collect();
+        (!words.is_empty()).then(|| self.redactor.redact(&words.join("\n")))
     }
 
     fn build_user_message(&self, req: &TurnRequest) -> Message {
@@ -8157,6 +8300,7 @@ impl Daemon {
             mailbox = TurnMailbox::Caller(cancel.clone());
             listed = Some((cancel, listing));
         }
+        let _apart = self.commands_apart.of_turn(&req.session, key);
         // The results a restart just added are in no saved history yet.
         let mut unsaved = None;
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
@@ -8221,7 +8365,11 @@ impl Daemon {
         preparation.next(Phase::Evidence);
         // First, because it reads the other copies' notes, and the rest of the evidence tells what
         // they hold too.
-        let quotes = self.quotes(req, &history);
+        let whole = self
+            .view(req, &shared.arc, &req.session)
+            .for_board(req)
+            .whole;
+        let quotes = self.quotes(req, &history, whole);
         mailbox.beat();
         let mut evidence = if private_notice {
             self.volatile_context(req)
@@ -8639,6 +8787,12 @@ impl Daemon {
                 let since = history.get(turn_start..).unwrap_or_default();
                 let stepped = since.iter().any(|m| m.role == Role::Assistant)
                     && !since.last().is_some_and(Message::has_tool_use);
+                if stepped {
+                    // Their results are saved with it.
+                    for (command, _) in self.left_commands(key) {
+                        let _ = command.remove();
+                    }
+                }
                 let noted = if stepped {
                     shared.arc.note_turn_step(key, crate::ENGINE_VERSION)
                 } else {
@@ -8707,6 +8861,10 @@ impl Daemon {
         let running = running.filter(|_| !cancel.is_abandoned());
         let mut keep_result = |result: &ContentBlock| {
             let Some(attempt) = running else { return };
+            let call = match result {
+                ContentBlock::ToolResult { tool_use_id, .. } => tool_use_id.clone(),
+                _ => String::new(),
+            };
             let result = [Message::user(vec![result.clone()])];
             let result = prepare_media_compacted_history(
                 self.bundle().root(),
@@ -8731,6 +8889,12 @@ impl Daemon {
                     .attr("inbound_key", key)
                     .attr("error", error.to_string()),
                 );
+            }
+            // Its end has been read, kept or not. Left there, it would say that no later call began.
+            for (command, asked) in self.left_commands(key) {
+                if asked.call == call {
+                    let _ = command.remove();
+                }
             }
         };
         let observer = TurnObserver {
@@ -9328,6 +9492,8 @@ impl Daemon {
             },
             ..self.view(req, &shared.arc, &req.session)
         };
+        // Outside a group `whole` is from before the approval was asked for.
+        let only_family = view.whole && req.trust == Trust::Family;
         let history_trust = if group {
             view.history_trust(req.trust)
         } else {
@@ -9444,7 +9610,7 @@ impl Daemon {
                 .or_else(|| Some(req.session.split_once(':')?.0.into())),
             ..req.clone()
         };
-        if let Some(quotes) = self.quotes(&asked, &history) {
+        if let Some(quotes) = self.quotes(&asked, &history, only_family) {
             looped.only_in_requests(opened, quotes);
         }
         let rng = OsRng;
@@ -10174,7 +10340,7 @@ mod approval_durability_tests {
                     input: json!({"session": session, "guidance": "LIVE_BEFORE_APPROVAL"}),
                 };
                 let result = helper
-                    .run_tool_unattended("helper", Trust::Family, &steer)
+                    .run_tool_unattended("helper", Trust::Family, &steer, None)
                     .unwrap();
                 assert!(!result.is_error, "{}", result.content);
                 let receipt: Value = serde_json::from_str(&result.content).unwrap();
@@ -10251,6 +10417,7 @@ mod approval_durability_tests {
                     name: "peek_session".into(),
                     input: json!({"session":session}),
                 },
+                None,
             )
             .unwrap();
         assert!(
@@ -11983,7 +12150,7 @@ mod skill_usage_tests {
                 input: json!({}),
             };
             let out = daemon
-                .run_tool_unattended("s1", Trust::Family, &call)
+                .run_tool_unattended("s1", Trust::Family, &call, None)
                 .unwrap();
             let answer: Value = serde_json::from_str(&out.content).unwrap();
             let why = answer
@@ -11995,7 +12162,7 @@ mod skill_usage_tests {
                 "{answer}"
             );
             let told = daemon
-                .run_tool_unattended("s1", Trust::Friend, &call)
+                .run_tool_unattended("s1", Trust::Friend, &call, None)
                 .unwrap();
             assert!(!told.is_error, "{}", told.content);
             assert!(!told.content.contains("No Such"), "{}", told.content);

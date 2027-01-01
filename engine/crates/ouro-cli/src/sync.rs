@@ -102,6 +102,19 @@ fn may_pass(why: &str) -> bool {
         || why.contains(" changed on the remote while being changed here. ")
 }
 
+/// What a step says that a stopping daemon didn't let begin.
+const STOPPED: &str = "the daemon stopped before this was done";
+
+/// Whether a step was ended before it was done, by its own limit or by a daemon that stops, or the
+/// remote took too long to answer. It says nothing of what the step would have come to.
+fn cut_off(why: &str) -> bool {
+    why == STOPPED
+        || why == "git: stopped"
+        || why.starts_with("git: no answer in ")
+        || why.contains("Connection timed out")
+        || why.contains("Operation timed out")
+}
+
 /// Starts the marker of an index that lacks what commits after the one it names changed.
 const BEHIND: &str = "behind ";
 
@@ -264,6 +277,27 @@ fn habit_without_last_run(text: &str) -> Option<(Value, Option<u64>)> {
     Some((body, last))
 }
 
+/// What a first-due record says besides when its copy first saw the habit, and that time.
+fn first_due_without_time(text: &str) -> Option<(Value, u64)> {
+    let mut body: Value = serde_json::from_str(text).ok()?;
+    let at_ms = body.as_object_mut()?.remove("at_ms")?.as_u64()?;
+    Some((body, at_ms))
+}
+
+/// Whether ours is the one to keep of two habit records that differ only in a time each copy
+/// wrote for itself: the later last run, or the earlier first sight. None when anything else does.
+fn keeps_ours(path: &str, ours: &str, theirs: &str) -> Option<bool> {
+    if path.starts_with("arc/habit_first_due/") {
+        let (ours, our_time) = first_due_without_time(ours)?;
+        let (theirs, their_time) = first_due_without_time(theirs)?;
+        return (ours == theirs).then_some(our_time <= their_time);
+    }
+    let (ours, our_time) = habit_without_last_run(ours)?;
+    let (theirs, their_time) = habit_without_last_run(theirs)?;
+    (ours == theirs && (our_time.is_some() || their_time.is_some()))
+        .then_some(our_time >= their_time)
+}
+
 struct Repo<'a> {
     root: &'a Path,
     to: &'a Settings,
@@ -310,7 +344,7 @@ impl Repo<'_> {
 
     fn command(&self, env: &[(&str, &str)], args: &[&str]) -> Result<Command, String> {
         if self.stopped.load(Ordering::SeqCst) {
-            return Err("the daemon stopped before this was done".into());
+            return Err(STOPPED.into());
         }
         let mut c: Command = git_in(self.root);
         // The owner's own settings must not sign, stash or watch here.
@@ -1195,7 +1229,7 @@ impl Repo<'_> {
         )))
     }
 
-    /// Resolve only snapshots whose entire difference is a valid last-run time.
+    /// Resolve only records whose entire difference is a time each copy wrote for itself.
     fn habit_entries(
         &self,
         ours: &str,
@@ -1204,10 +1238,10 @@ impl Repo<'_> {
     ) -> Result<Vec<(String, String)>, String> {
         let mut entries = Vec::new();
         for (path, what) in clashes {
-            let Some(name) = path.strip_prefix("arc/habits/") else {
-                continue;
-            };
-            if *what != CHANGED_BOTH || !name.ends_with(".json") {
+            let habit = ["arc/habits/", "arc/habit_first_due/"]
+                .iter()
+                .any(|folder| path.starts_with(folder));
+            if !habit || *what != CHANGED_BOTH || !path.ends_with(".json") {
                 continue;
             }
             let (Some(here), Some(there)) = (self.entry(ours, path)?, self.entry(theirs, path)?)
@@ -1224,17 +1258,8 @@ impl Repo<'_> {
             }
             let left = self.git(&["cat-file", "blob", left])?;
             let right = self.git(&["cat-file", "blob", right])?;
-            let (Some((left, left_time)), Some((right, right_time))) = (
-                habit_without_last_run(&left),
-                habit_without_last_run(&right),
-            ) else {
-                continue;
-            };
-            if left == right && (left_time.is_some() || right_time.is_some()) {
-                entries.push((
-                    path.clone(),
-                    if left_time >= right_time { here } else { there },
-                ));
+            if let Some(ours) = keeps_ours(path, &left, &right) {
+                entries.push((path.clone(), if ours { here } else { there }));
             }
         }
         Ok(entries)
@@ -1992,6 +2017,7 @@ fn cycle(
     stopped: &AtomicBool,
     unfinished: &RefCell<Unfinished>,
     now: Option<&SyncNow>,
+    push_failed: &Cell<bool>,
     mut again: u8,
 ) -> Result<Value, String> {
     let (remote, branch) = (to.remote.as_str(), to.branch.as_str());
@@ -2087,8 +2113,9 @@ fn cycle(
                 .long(&["ls-remote", remote, &head])
                 .is_ok_and(|now| !now.starts_with(&fetched));
             if moved && again > 0 {
-                return cycle(root, to, stopped, unfinished, now, again - 1);
+                return cycle(root, to, stopped, unfinished, now, push_failed, again - 1);
             }
+            push_failed.set(!cut_off(&why));
             return Err(why);
         }
         pushed = json!({"commit": commit, "commits": commits, "bytes": bytes, "at_ms": SystemClock.now_ms()});
@@ -2133,7 +2160,16 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
             crate::printing::say_err!("bundle sync: could not record that it is running: {e}");
         })
         .ok();
-    let done = cycle(root, to, stopped, &unfinished, going.as_ref(), 3);
+    let push_failed = Cell::new(false);
+    let done = cycle(
+        root,
+        to,
+        stopped,
+        &unfinished,
+        going.as_ref(),
+        &push_failed,
+        3,
+    );
     if stopped.load(Ordering::SeqCst) {
         // Cut short, not failed: the next daemon says how it stands.
         return false;
@@ -2155,6 +2191,8 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     // Also after a failure: a deletion waits from when it was first seen.
     now["unfinished"] = json!(unfinished.into_inner());
     now["at_ms"] = json!(SystemClock.now_ms());
+    // For the updater: whether this try pushed and failed, other than by being cut off.
+    now["push_failed"] = json!(push_failed.get());
     let pending = record_path(root).with_extension("json.new");
     if let Err(e) = fs::write(&pending, format!("{now:#}\n"))
         .and_then(|()| fs::rename(&pending, record_path(root)))
@@ -3110,6 +3148,7 @@ exec cat
                 &AtomicBool::new(false),
                 &RefCell::default(),
                 None,
+                &Cell::default(),
                 0
             )
             .is_err()
@@ -4233,6 +4272,40 @@ esac"#
     }
 
     #[test]
+    fn a_step_that_ran_out_of_time_is_told_from_one_that_was_refused() {
+        // What git's own runner says, so that a change of its words shows here.
+        let mut c = Command::new("sleep");
+        c.arg("600");
+        let limit = Duration::from_millis(50);
+        let why = ouro_daemon::heart::git::run_until(c, None, limit, &AtomicBool::new(false));
+        assert!(cut_off(&why.unwrap_err().replace("sleep: ", "git: ")));
+        assert!(cut_off(
+            "git: ssh: connect to host example.test port 22: Operation timed out"
+        ));
+
+        assert!(!cut_off("git: remote: refused"));
+    }
+
+    #[test]
+    fn only_a_push_that_was_tried_is_recorded_as_failed() {
+        let w = World::new();
+        let failed = || report(&w.bundle(), SystemClock.now_ms()).unwrap()["push_failed"].clone();
+        assert!(w.sync());
+        assert_eq!(failed(), false);
+
+        w.sh("echo new > twin.ouro/new.md
+              printf '%s\\n' '#!/bin/sh' 'echo refused >&2' 'exit 1' > remote.git/hooks/pre-receive
+              chmod +x remote.git/hooks/pre-receive");
+        assert!(!w.sync());
+        assert_eq!(failed(), true);
+
+        // Out of reach before there was anything to push to.
+        w.sh("mv remote.git away.git");
+        assert!(!w.sync());
+        assert_eq!(failed(), false);
+    }
+
+    #[test]
     fn changes_reach_the_remote_and_state_stays_here() {
         let w = World::new();
         assert!(!w.line().0, "sync that never ran is red");
@@ -4329,6 +4402,51 @@ esac"#
         let remote = w.sh("git -C remote.git show main:arc/habits/heartbeat.json");
         let record: Value = serde_json::from_str(&remote).unwrap();
         assert_eq!(record["lastRun"], "2026-01-01T00:00:05Z");
+    }
+
+    fn first_due(w: &World, copy: &str, at_ms: u64, cadence: &str) {
+        let dir = w.dir.path().join(copy).join("arc/habit_first_due");
+        fs::create_dir_all(&dir).unwrap();
+        let body = json!({"at_ms": at_ms, "cadence": cadence});
+        fs::write(
+            dir.join("heartbeat.json"),
+            format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn two_copies_that_each_noted_when_they_first_saw_a_habit_keep_the_earlier_time() {
+        // Whether or not they shared one before, and whichever copy syncs last.
+        for (shared, twin, other) in [(None, 5, 4), (None, 4, 5), (Some(1), 5, 4), (Some(1), 4, 5)]
+        {
+            let w = World::new();
+            if let Some(at_ms) = shared {
+                first_due(&w, "twin.ouro", at_ms, "30m");
+                assert!(w.sync());
+                assert!(sync_other(&w));
+            }
+            first_due(&w, "twin.ouro", twin, "30m");
+            first_due(&w, "other", other, "30m");
+            assert!(w.sync());
+            assert!(
+                sync_other(&w),
+                "{:?}",
+                report(&w.dir.path().join("other"), SystemClock.now_ms())
+            );
+            assert!(w.sync(), "{:?}", w.line());
+            let kept = w.sh("cat twin.ouro/arc/habit_first_due/heartbeat.json");
+            assert_eq!(serde_json::from_str::<Value>(&kept).unwrap()["at_ms"], 4);
+        }
+    }
+
+    #[test]
+    fn a_first_due_time_for_another_cadence_still_waits_for_somebody() {
+        let w = World::new();
+        first_due(&w, "twin.ouro", 5, "30m");
+        first_due(&w, "other", 4, "weekly");
+        assert!(w.sync());
+        assert!(!sync_other(&w));
     }
 
     #[test]

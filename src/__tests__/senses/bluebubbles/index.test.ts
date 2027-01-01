@@ -10165,7 +10165,6 @@ describe("BlueBubbles sense runtime", () => {
     })
 
     const bluebubbles = await import("../../../senses/bluebubbles")
-    const latestTurns = await import("../../../senses/bluebubbles/latest-turn")
     const live = bluebubbles.handleBlueBubblesEvent(dmTopLevelPayload)
     await waitFor(() => mocks.handleInboundTurn.mock.calls.length === 1)
     const recovery = bluebubbles.recoverCapturedBlueBubblesInboundMessages()
@@ -10173,27 +10172,13 @@ describe("BlueBubbles sense runtime", () => {
     await waitFor(() => mocks.listPendingSemanticCaptures.mock.calls.length === 2)
 
     releaseTurn.resolve()
-    let exceededBound = false
-    const terminal = Promise.all([live, recovery, duplicateRecovery])
-    await Promise.race([
-      terminal,
-      new Promise<void>((resolve) => setTimeout(() => {
-        exceededBound = true
-        resolve()
-      }, 50)),
-    ])
-    if (exceededBound) {
-      latestTurns.__resetBlueBubblesLatestTurnsForTests()
-      await terminal
-    }
-
-    expect(exceededBound).toBe(false)
-    expect(mocks.sendText).toHaveBeenCalledWith(expect.objectContaining({ text: "one visible answer" }))
-    await expect(terminal).resolves.toEqual([
+    // If recovery blocked the delivery it joins, none of these would settle.
+    expect(await Promise.all([live, recovery, duplicateRecovery])).toEqual([
       expect.objectContaining({ notifiedAgent: true }),
       { recovered: 0, skipped: 1, failed: 0 },
       { recovered: 0, skipped: 1, failed: 0 },
     ])
+    expect(mocks.sendText).toHaveBeenCalledWith(expect.objectContaining({ text: "one visible answer" }))
   })
 
   it("lets a same-key recovery take over after the active semantic handler fails", async () => {
@@ -13233,7 +13218,7 @@ describe("BlueBubbles sense runtime", () => {
       recordProcessed: () => callOrder.push("promote-processed"),
       withSessionTurnLease,
     } as any)
-    await Promise.race([leaseEntered.promise, new Promise((_, reject) => setTimeout(() => reject(new Error("lease was not acquired")), 100))])
+    await Promise.race([leaseEntered.promise, running])
     expect(mocks.loadSession).not.toHaveBeenCalled()
     expect(mocks.saveSession).not.toHaveBeenCalled()
     expect(mocks.runAgent).not.toHaveBeenCalled()

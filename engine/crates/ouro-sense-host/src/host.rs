@@ -1631,6 +1631,9 @@ fn under(line: Option<&str>, words: String) -> String {
 /// Ends the key of a message that is read again, once, without what it was refused together with.
 const ALONE: &str = "#alone";
 
+/// Stands for the words of a message that a model refused, which would have a later turn refused.
+const WORDS_LEFT_OUT: &str = "[words left out: the model refused the turn on this message]";
+
 /// Ends the key of the turn that tells a chat a model refused what was there ([`Host::tell_refused`]).
 const TELLS: &str = "#refused";
 
@@ -7717,9 +7720,9 @@ impl Host {
             }
             match quote {
                 Some(q) => format!(
-                    "replying to {}: \"{}\" (message {id})",
+                    "replying to {}: {} (message {id})",
                     self.quote_author(p, &q.author),
-                    q.text
+                    self.quoted_words(p, &q, &id)
                 ),
                 None => format!("replying to message {id}"),
             }
@@ -7887,7 +7890,27 @@ impl Host {
             QuoteAuthor::Sender(who) if *who == p.sender_external_id => "them".into(),
             author => self.quote_author(p, author),
         };
-        format!(", from {from}: \"{}\" (message {id})", q.text)
+        let words = self.quoted_words(p, q, id);
+        format!(", from {from}: {words} (message {id})")
+    }
+
+    /// What message `id` of the chat `p` came in said, unless a model refused the turn on it: its
+    /// words would have this turn refused too. One that was then answered alone is quoted.
+    fn quoted_words(&self, p: &InboundParams, q: &Quote, id: &str) -> String {
+        // From the few refusals, since a chat can have tens of thousands of messages.
+        let sql = "SELECT 'true' FROM control_flags f \
+             CROSS JOIN inbound_journal i ON i.idempotency_key = substr(f.name, 14) \
+             WHERE f.name > 'turn-refused:' AND f.name < 'turn-refused;' AND f.value = 1 \
+             AND i.transport = ?1 AND json_extract(i.payload, '$.params.conversation_id') = ?2 \
+             AND (json_extract(i.payload, '$.params.transport_meta.message_guid') = ?3 \
+             OR CAST(json_extract(i.payload, '$.params.transport_meta.message_id') AS TEXT) = ?3) \
+             AND NOT EXISTS (SELECT 1 FROM turn_attempts t \
+             WHERE t.inbound_key = i.idempotency_key || ?4 AND t.status = 'completed') \
+             LIMIT 1";
+        match self.recall_payload(sql, &[&p.transport, &p.conversation_id, id, ALONE]) {
+            Some(_) => WORDS_LEFT_OUT.into(),
+            None => format!("\"{}\"", q.text),
+        }
     }
 
     /// The payload a one-row lookup in the journals finds.

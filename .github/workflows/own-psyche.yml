@@ -11,6 +11,9 @@ on:
       rounds:
         description: "How many times each model meets each moment"
         default: "3"
+      only:
+        description: "Play just the moments whose name starts with this; \"in \" is those in a chat"
+        default: ""
   pull_request:
     paths:
       - .github/workflows/own-psyche.yml
@@ -25,9 +28,9 @@ jobs:
   own-psyche:
     name: own psyche, ${{ matrix.version }}
     runs-on: ubuntu-latest
-    # Chosen 2026-12-30 by Ouroboros: a cold engine build plus two live turns a round in six
-    # moments, with room for a slow model. A guess, not measured.
-    timeout-minutes: 90
+    # Chosen 2026-12-30 by Ouroboros: six moments took about 20 minutes a version, and the five in
+    # a chat run a job and its answer too. A guess, not measured.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       # One at a time: together they hit the model account's rate limit, as in moments.yml.
@@ -41,6 +44,7 @@ jobs:
       RUSTFLAGS: "-C debuginfo=0"
       LABEL: ${{ matrix.version }}
       ROUNDS: ${{ inputs.rounds }}
+      ONLY: ${{ inputs.only }}
     steps:
       - uses: actions/checkout@v6
         with:

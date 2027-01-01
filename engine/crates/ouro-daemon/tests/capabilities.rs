@@ -979,6 +979,7 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
     let (tools, _jobs) =
         ouro_daemon::hands::tools::build_base_tools(ouro_daemon::hands::tools::BaseToolsSpec {
             messages_home: None,
+            apart: None,
             desk_home: None,
             bundle_root: d.bundle().root(),
             workspace_root: d.bundle().root(),

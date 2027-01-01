@@ -13,7 +13,7 @@ import { SAMPLE_PRODUCT_PATH, useSampleProduct } from "../../test-helpers/sample
 /** Scans as a daemon that runs the sample product's agent, unless the test says otherwise. */
 const scanPrivilegedEventSpool = (options: Parameters<typeof scanSpool>[0]) => scanSpool({ agent: "caretaker", ...options })
 
-const spoolMock = vi.hoisted(() => ({ root: "", readOnly: false, mountInfo: null as string | null, mountReadError: false, replaceLockOwner: false, failReplayLockMkdir: false, changeOpenedFile: false, preserveReplayLock: false, oversizedFdRead: false, skipDurabilityFsync: false, vanishLockOnStat: false, raceInitRename: false }))
+const spoolMock = vi.hoisted(() => ({ root: "", readOnly: false, mountInfo: null as string | null, mountReadError: false, replaceLockOwner: false, failReplayLockMkdir: false, changeOpenedFile: false, preserveReplayLock: false, oversizedFdRead: false, skipDurabilityFsync: false, vanishLockOnStat: false, raceInitRename: false, replayLockAttempts: 0 }))
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>()
   return {
@@ -35,6 +35,7 @@ vi.mock("node:fs", async (importOriginal) => {
       return actual.readFileSync(target, options as never)
     },
     mkdirSync(target: fs.PathLike, options?: unknown) {
+      if (String(target).endsWith("/.privileged-replay.lock")) spoolMock.replayLockAttempts += 1
       if (spoolMock.failReplayLockMkdir && String(target).endsWith("/.privileged-replay.lock")) throw Object.assign(new Error("denied"), { code: "EACCES" })
       return actual.mkdirSync(target, options as never)
     },
@@ -591,30 +592,30 @@ describe("privileged external-event spool", () => {
       spoolRoot: holderRoot,
       eventRoot,
       resultPath,
-      lockBarrier: { dir: barrierDir, inLockPrefix: "ready", releasePrefixes: ["release"], inLockReleaseCount: 0, waitMs: 10_000 },
+      lockBarrier: { dir: barrierDir, inLockPrefix: "ready", releasePrefixes: ["release"], inLockReleaseCount: 0, waitMs: 120_000 }, // twice the test's limit: only the release below lets go
     })
     let earlyExit: ScannerProcessOutcome | null = null
     void holder.completion.then((outcome) => { earlyExit = outcome })
-    const readyPath = async (): Promise<string> => {
-      const deadline = Date.now() + 10_000
-      while (Date.now() < deadline) {
-        const found = fs.readdirSync(barrierDir).find((name) => name.startsWith("ready."))
-        if (found) return path.join(barrierDir, found)
-        if (earlyExit) throw new Error(`scanner child exited before acquiring its replay lease: ${formatScannerOutcomes([earlyExit])}`)
-        await new Promise((resolve) => setTimeout(resolve, 10))
-      }
-      throw new Error("scanner child did not acquire its replay lease")
-    }
     try {
-      await readyPath()
+      await vi.waitUntil(() => {
+        if (earlyExit) throw new Error(`scanner child exited before acquiring its replay lease: ${formatScannerOutcomes([earlyExit])}`)
+        return fs.readdirSync(barrierDir).some((name) => name.startsWith("ready."))
+      })
       const lockPath = path.join(eventRoot, "caretaker", "house-watch", ".privileged-replay.lock")
       const owner = JSON.parse(fs.readFileSync(path.join(lockPath, "owner.json"), "utf8"))
       expect(owner).toMatchObject({ token: expect.any(String), pid: holder.pid, processStart: expect.any(String), leaseUntil: expect.any(String) })
       fs.utimesSync(lockPath, new Date(0), new Date(0))
       spoofRootOwnership(contenderRoot)
-      const started = Date.now()
-      expect(scanPrivilegedEventSpool({ spoolRoot: contenderRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 0 })
-      expect(Date.now() - started).toBeLessThan(1_000)
+      spoolMock.replayLockAttempts = 0
+      const wait = vi.spyOn(Atomics, "wait")
+      try {
+        expect(scanPrivilegedEventSpool({ spoolRoot: contenderRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 0 })
+        // It tries once and gives way, instead of waiting for its turn.
+        expect(spoolMock.replayLockAttempts).toBe(1)
+        expect(wait).not.toHaveBeenCalled()
+      } finally {
+        wait.mockRestore()
+      }
       expect(JSON.parse(fs.readFileSync(path.join(lockPath, "owner.json"), "utf8")).token).toBe(owner.token)
     } finally {
       fs.writeFileSync(path.join(barrierDir, "release"), "release")

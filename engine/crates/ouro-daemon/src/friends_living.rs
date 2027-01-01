@@ -351,9 +351,25 @@ pub fn roster(req: &TurnRequest, room: &str, friends: &[FriendRecord]) -> Option
     Some(json!({ "groupExternalId": room, "participants": people, "replaceMembers": true }))
 }
 
-/// `perceive`'s picture, as the lines that go into the turn's context.
-pub fn picture(result: &Value) -> Option<String> {
-    let text = result.get("text").and_then(Value::as_str)?.trim();
+/// Stands where friends would quote a message from before the chat's latest refused turn.
+const NOT_QUOTED: &str = "(words left out: the model refused a turn here)";
+
+/// `perceive`'s picture, as the lines that go into the turn's context. friends isn't told that a
+/// model `refused` a turn, so it still counts that message as owed and quotes it. Its words would
+/// have this turn refused too, and every one after it, so nothing owed from before then is quoted.
+pub fn picture(result: &Value, refused: Option<u64>, now_ms: u64) -> Option<String> {
+    let mut text = result.get("text").and_then(Value::as_str)?.to_string();
+    for owed in result["now"]["owed"].as_array().into_iter().flatten() {
+        let (Some(refused), Some(quote)) = (refused, owed["quote"].as_str()) else {
+            continue;
+        };
+        // friends rounds the age to a second. One with no age may be the refused one.
+        let age_ms = owed["ageSeconds"].as_u64().map(|s| s.saturating_mul(1_000));
+        if age_ms.is_none_or(|age| now_ms.saturating_sub(age) <= refused.saturating_add(1_000)) {
+            text = text.replace(&format!("(\"{quote}\")"), NOT_QUOTED);
+        }
+    }
+    let text = text.trim();
     (!text.is_empty()).then(|| format!("social picture (friends, private to you):\n{text}"))
 }
 
@@ -704,10 +720,33 @@ mod tests {
     #[test]
     fn the_picture_is_perceives_text() {
         assert_eq!(
-            picture(&json!({ "ok": true, "text": "Room: X (group, 2 people).\nAri (family), 4:02pm Sun, usually awake" })).unwrap(),
+            picture(&json!({ "ok": true, "text": "Room: X (group, 2 people).\nAri (family), 4:02pm Sun, usually awake" }), None, NOW).unwrap(),
             "social picture (friends, private to you):\nRoom: X (group, 2 people).\nAri (family), 4:02pm Sun, usually awake"
         );
-        assert!(picture(&json!({ "text": "  " })).is_none());
-        assert!(picture(&json!({ "status": "not_found" })).is_none());
+        assert!(picture(&json!({ "text": "  " }), None, NOW).is_none());
+        assert!(picture(&json!({ "status": "not_found" }), None, NOW).is_none());
+    }
+
+    #[test]
+    fn a_refused_message_is_owed_without_its_words() {
+        let owed = |words: &str, age: Option<u64>| json!({ "quote": words, "ageSeconds": age });
+        let seen = json!({
+            "text": "Now: owed by you: Sam asked you 5 min ago (\"SECRET?\"); Sam wrote to you just now (\"lunch\"). Answer.",
+            "now": { "owed": [owed("SECRET?", Some(300)), owed("lunch", Some(2))] },
+        });
+        // Refused four minutes ago, on a message from a minute before that.
+        assert_eq!(
+            picture(&seen, Some(NOW - 240_000), NOW).unwrap(),
+            "social picture (friends, private to you):\nNow: owed by you: Sam asked you 5 min ago \
+             (words left out: the model refused a turn here); Sam wrote to you just now (\"lunch\"). Answer."
+        );
+        // With no refusal here, or one from before it was sent, nothing changes.
+        for refused in [None, Some(NOW - 600_000)] {
+            assert!(picture(&seen, refused, NOW).unwrap().contains("SECRET"));
+        }
+        let mut ageless = seen.clone();
+        ageless["now"]["owed"][0] = owed("SECRET?", None);
+        let told = picture(&ageless, Some(NOW - 600_000), NOW).unwrap();
+        assert!(!told.contains("SECRET"), "{told}");
     }
 }

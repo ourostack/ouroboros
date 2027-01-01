@@ -81,8 +81,8 @@ pub use seccomp::{
 };
 pub use spec::*;
 pub use stop::{
-    note_foreground, stop_foreground, stop_if_told, stop_left_behind, stop_self, told_to_stop,
-    watch_for_stop,
+    note_foreground, stop_foreground, stop_if_told, stop_left_behind, stop_self, told_by_hand,
+    told_to_stop, watch_for_stop,
 };
 #[cfg(windows)]
 pub use winfile::{
@@ -301,6 +301,6 @@ impl Sandbox {
         log: &Path,
     ) -> Result<Detached, SandboxError> {
         let (launch, fell_back) = self.launch(spec, cmd, None)?;
-        exec::spawn_detached(launch, fell_back, log)
+        exec::spawn_detached(launch, fell_back, log, cmd.held)
     }
 }

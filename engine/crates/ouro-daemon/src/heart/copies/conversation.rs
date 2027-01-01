@@ -39,6 +39,25 @@ pub(super) struct Snapshot {
     /// Some chats, not heard from this week, aren't told of at all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cut: bool,
+    /// What [`cards`] tells.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cards: Vec<cards::Told>,
+    /// Its changed cards couldn't be read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cards_unread: bool,
+}
+
+impl Snapshot {
+    /// Whether it quotes the turn `key` or names it as left out.
+    fn tells_of(&self, key: &str) -> bool {
+        self.omitted.iter().any(|(_, k)| k == key)
+            || (self.exchanges.iter()).any(|e| e.key == key || e.joined.iter().any(|k| k == key))
+    }
+
+    /// The cards it tells of, and whether it couldn't read them.
+    pub(super) fn cards(&self) -> (&[cards::Told], bool) {
+        (&self.cards, self.cards_unread)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -501,18 +520,22 @@ impl Copies {
     }
 
     /// Keeps what was said in the chats here as one encrypted blob under [`WORDS`], and returns
-    /// its id for the note. A failed projection must not stop the heartbeat.
-    pub(super) fn keep_words(&self, now: u64, key: &XChaCha20Poly1305) -> Option<String> {
+    /// what the note says of it. A failed projection must not stop the heartbeat.
+    pub(super) fn keep_words(&self, now: u64, key: &XChaCha20Poly1305) -> Option<remote::Kept> {
         let daemon = self.calls.daemon()?;
         match self.conversation_blob(&daemon, key) {
-            Ok(id) => Some(id),
+            Ok(kept) => Some(kept),
             Err(reason) => {
                 self.log.emit(
                     TelemetryEvent::new("copies", "conversation_unavailable", Level::Warn, now)
                         .attr("reason", reason),
                 );
+                lock(&self.state).told_cards = self.cards_seen();
                 // No blob has this id, so the others say that something may be missing.
-                Some(String::new())
+                Some(remote::Kept {
+                    id: String::new(),
+                    commit: None,
+                })
             }
         }
     }
@@ -521,44 +544,64 @@ impl Copies {
         &self,
         daemon: &Daemon,
         key: &XChaCha20Poly1305,
-    ) -> Result<String, &'static str> {
-        let words = self
+    ) -> Result<remote::Kept, &'static str> {
+        let mut words = self
             .snapshot(daemon)
             .map_err(|_| "can't read chat history")?;
+        let (cards, seen) = self.cards_to_tell(daemon);
+        words.cards_unread = cards.is_none();
+        words.cards = cards.unwrap_or_default();
         let bytes = serde_json::to_vec(&words).map_err(|_| "can't encode chat history")?;
         let previous = lock(&self.state).sealed_conversation.take();
         let sealed = previous
             .filter(|s| unseal_bytes(s, key).as_ref() == Some(&bytes))
             .or_else(|| seal_bytes(&bytes, key))
             .ok_or("can't encrypt chat history")?;
-        let id = self
+        let kept = self
             .commit_words(&sealed)
             .map_err(|_| "can't store encrypted chat history")?;
-        lock(&self.state).sealed_conversation = Some(sealed);
-        Ok(id)
+        let mut state = lock(&self.state);
+        state.sealed_conversation = Some(sealed);
+        state.told_cards = seen;
+        drop(state);
+        Ok(kept)
     }
 
-    /// The id of `sealed`, once this machine's ref under [`WORDS`] holds it. A read may have put
+    /// `sealed` as it is kept, once this machine's ref under [`WORDS`] holds it. A read may have put
     /// back what an earlier push left on the remote.
-    fn commit_words(&self, sealed: &str) -> Result<String, String> {
+    fn commit_words(&self, sealed: &str) -> Result<remote::Kept, String> {
         if let Some(handed) = &self.handed {
             let id = format!("{:x}", Sha256::digest(sealed));
             lock(handed).insert(format!("{WORDS}{id}"), (0, sealed.to_owned()));
-            return Ok(id);
+            return Ok(remote::Kept { id, commit: None });
         }
         let id = self.git(&["hash-object", "-w", "--stdin"], Some(sealed))?;
         let at = self.words_ref();
-        let kept = self.git(
-            &["rev-parse", "-q", "--verify", &format!("{at}:words")],
-            None,
-        );
-        if kept.as_ref() != Ok(&id) {
+        let kept = self.git(&["rev-parse", "-q", &at, &format!("{at}:words")], None);
+        let kept = kept.ok().and_then(|kept| {
+            let (commit, has) = kept.split_once('\n')?;
+            (has == id).then(|| commit.to_string())
+        });
+        let commit = if let Some(commit) = kept {
+            commit
+        } else {
             let entry = format!("100644 blob {id}\twords\n");
             let tree = self.git(&["mktree"], Some(&entry))?;
             let commit = self.git(&["commit-tree", &tree, "-m", "words"], None)?;
             self.git(&["update-ref", &at, &commit], None)?;
+            commit
+        };
+        Ok(remote::Kept {
+            id,
+            commit: Some(commit),
+        })
+    }
+
+    pub(super) fn words_at(&self, id: &str) -> Option<String> {
+        match &self.handed {
+            Some(handed) => Some(lock(handed).get(&format!("{WORDS}{id}"))?.1.clone()),
+            None => self.git(&["cat-file", "blob", id], None).ok(),
         }
-        Ok(id)
     }
 
     pub(super) fn read_conversations(&self, notes: &mut [Note]) {
@@ -578,34 +621,47 @@ impl Copies {
                 if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return None;
                 }
-                let sealed = match &self.handed {
-                    Some(handed) => lock(handed).get(&format!("{WORDS}{id}"))?.1.clone(),
-                    None => self.git(&["cat-file", "blob", id], None).ok()?,
-                };
+                let sealed = self.words_at(id)?;
                 unseal(&sealed, &key).map(Arc::new)
             });
         }
     }
 
-    /// Reads the notes for someone who waits. A beat may be using them, and may have fetched
-    /// before the newest reply came, so its read doesn't do.
+    /// Reads the notes for someone who waits. A beat may be on its way with them, but may have
+    /// begun before the newest reply came, so its read doesn't do.
     fn read_for_chat(&self) -> bool {
         let until = Instant::now() + CHAT_READ_LIMIT;
         self.chats_waiting.fetch_add(1, Ordering::SeqCst);
-        let git = loop {
+        let read = self.read_until(until);
+        self.chats_waiting.fetch_sub(1, Ordering::SeqCst);
+        read.is_some_and(|read| read.is_ok())
+    }
+
+    /// `None` when something else had the repository for too long.
+    fn read_until(&self, until: Instant) -> Option<Result<(), String>> {
+        let read = {
+            let _git = self.git_until(until)?;
+            // Before this machine's very first beat there is nowhere to read them into.
+            if let Err(why) = self.make_repo() {
+                return Some(Err(why));
+            }
+            self.begin_read()
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        let fetched = self.fetch_notes(&read, remote::Time::new(left, left), &|_| {});
+        Some(self.take_in(self.git_until(until)?, &read, fetched, Reader::Chat))
+    }
+
+    /// The lock on git, if it is free by `until`.
+    fn git_until(&self, until: Instant) -> Option<MutexGuard<'_, ()>> {
+        loop {
             match self.git.try_lock() {
-                Ok(git) => break Some(git),
-                Err(TryLockError::Poisoned(git)) => break Some(git.into_inner()),
-                Err(_) if Instant::now() >= until => break None,
+                Ok(git) => return Some(git),
+                Err(TryLockError::Poisoned(git)) => return Some(git.into_inner()),
+                Err(_) if Instant::now() >= until => return None,
                 Err(_) => std::thread::sleep(Duration::from_millis(5)),
             }
-        };
-        self.chats_waiting.fetch_sub(1, Ordering::SeqCst);
-        git.is_some_and(|git| {
-            let left = until.saturating_duration_since(Instant::now());
-            // Before this machine's very first beat there is nowhere to read them into.
-            self.make_repo().is_ok() && self.read_under(git, &[], left).is_ok()
-        })
+        }
     }
 
     /// Whether the notes last read here, before this start or since, were this copy's own only.
@@ -673,14 +729,29 @@ impl Copies {
 
     /// Only this request gets the quote. In particular it cannot be quoted again to a different
     /// audience from an earlier turn's saved evidence, even in a session with the same name.
-    pub(crate) fn conversation(&self, req: &TurnRequest, history: &[Message]) -> Option<String> {
-        let key = req.inbound_key.as_deref()?;
-        let transport = req.transport.as_deref()?;
-        if req.clean_context
+    /// `missed` is set when the newest notes couldn't be read, for the cards told from them, which
+    /// are only for a turn that is `whole`.
+    pub(crate) fn conversation(
+        &self,
+        req: &TurnRequest,
+        history: &[Message],
+        whole: bool,
+        missed: &mut bool,
+    ) -> Option<String> {
+        let key = req.inbound_key.as_deref();
+        let transport = req.transport.as_deref().unwrap_or_default();
+        let unquoted = key.is_none()
+            || transport.is_empty()
+            || req.clean_context
             || req.trust == Trust::Stranger
             || (req.reply_to.is_none() && req.group.is_none() && !QUOTED.contains(&transport))
-            || !req.session.starts_with(&format!("{transport}:"))
-        {
+            || !req.session.starts_with(&format!("{transport}:"));
+        // Started a moment ago, it may not have read a note yet, nor know whom it hasn't heard.
+        let unmet = || lock(&self.state).read_ms == 0 && !self.was_alone();
+        if unquoted {
+            // Work that isn't a chat, and a chat that is never quoted, don't wait for the remote:
+            // cards as of the last beat do.
+            *missed = whole && unmet();
             return None;
         }
         let now = self.clock.now_ms();
@@ -691,8 +762,9 @@ impl Copies {
         // A reply can have been published since the last beat. Don't keep trying an offline
         // remote here once a beat has found it so.
         let unread = refresh && !self.read_for_chat();
-        // Started a moment ago, it may not have read a note yet, nor know whom it hasn't heard.
-        let unmet = lock(&self.state).read_ms == 0 && !self.was_alone();
+        let unmet = unmet();
+        *missed = unmet || unread && lock(&self.state).heard_within(now, FORGOTTEN);
+        let key = key?;
         let opening = opening(&self.store, key).ok().flatten();
         let opening = opening
             .as_ref()
@@ -721,7 +793,12 @@ impl Copies {
                     let open = p.note.turns.iter().filter(|t| {
                         chat_id(&t.chat) == chat
                             && (t.state != "done"
-                                || p.note.words.is_none() && t.started_ms.is_some())
+                                || t.started_ms.is_some()
+                                    && p.note.words.as_ref().is_none_or(|words| {
+                                        // Of a daemon that a signal ended, the words are from
+                                        // before its last turns.
+                                        p.note.stopped && !words.tells_of(&t.key)
+                                    }))
                     });
                     let open: Vec<_> = open.map(|t| t.key.clone()).collect();
                     let unreadable = p.note.words.is_none() && p.note.conversation.is_some();

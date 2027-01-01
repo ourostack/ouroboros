@@ -400,6 +400,7 @@ pub fn spawn_detached(
     launch: Launch,
     fell_back: bool,
     log: &Path,
+    held: bool,
 ) -> Result<Detached, SandboxError> {
     if launch.backend == BackendKind::Windows {
         return Err(crate::windows::unavailable(
@@ -417,7 +418,7 @@ pub fn spawn_detached(
         .map_err(|e| SandboxError::Spawn(e.to_string()))?;
     launch
         .command
-        .stdin(Stdio::null())
+        .stdin(if held { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::from(file))
         .stderr(Stdio::from(again));
     let child = start(&mut launch.command).map_err(|e| SandboxError::Spawn(e.to_string()))?;
