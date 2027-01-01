@@ -1,7 +1,8 @@
 //! Gives a card that is finished, except that nobody told the person, a turn to tell them.
 //! Desk opens no worker for that step: it belongs to the agent that talks to them.
 
-use super::asks_to_cards::{NOT_HERE, TELL, slashed};
+use super::asks_to_cards::{NOT_HERE, slashed};
+use super::cards::{CardStep as Step, steps};
 use ouro_arc::{ArcStore, ScheduledTask, parse_iso8601_utc_ms};
 use ouro_core::Trust;
 use serde_json::json;
@@ -23,61 +24,6 @@ const TASK: &str = "tell-";
 /// so that one that was away counts them too.
 pub(super) fn is_turn(id: &str) -> bool {
     id.starts_with(TASK)
-}
-
-struct Step {
-    name: String,
-    depends_on: Vec<String>,
-    state: String,
-    evidence: String,
-}
-
-impl Step {
-    fn settled(&self) -> bool {
-        matches!(&*self.state, "delivered" | "dropped")
-    }
-
-    fn tells(&self) -> bool {
-        let more = self.name.strip_prefix(TELL);
-        more.is_some_and(|more| {
-            more.is_empty()
-                || more
-                    .strip_prefix('-')
-                    .is_some_and(|n| n.parse::<u32>().is_ok())
-        })
-    }
-}
-
-fn cells(row: &str) -> Option<Vec<String>> {
-    let row = row.trim().strip_prefix('|')?.replace("\\|", "\0");
-    let row = row.strip_suffix('|').unwrap_or(&row);
-    let cells = row.split('|').map(|c| c.trim().replace('\0', "|"));
-    Some(cells.collect())
-}
-
-/// The rows of the card's `## Steps` table. None when one can't be read, as it may be open work.
-fn steps(card: &str) -> Option<Vec<Step>> {
-    let mut rows = card
-        .lines()
-        .skip_while(|l| l.trim_end() != "## Steps")
-        .skip(1)
-        .take_while(|l| !l.starts_with("## "))
-        .filter_map(cells);
-    let heading = rows.next()?;
-    let column = |name: &str| heading.iter().position(|c| c.eq_ignore_ascii_case(name));
-    let (name, depends_on) = (column("step")?, column("depends on")?);
-    let (state, evidence) = (column("state")?, column("evidence")?);
-    let plain = |s: &str| s.trim().trim_matches('`').to_string();
-    rows.skip(1)
-        .map(|row| {
-            (row.len() == heading.len()).then(|| Step {
-                name: plain(&row[name]),
-                depends_on: row[depends_on].split(',').map(plain).collect(),
-                state: row[state].to_lowercase(),
-                evidence: row[evidence].clone(),
-            })
-        })
-        .collect()
 }
 
 /// Whether all that `step` tells about is done: what it depends on or, when it names none of the
@@ -287,6 +233,7 @@ impl crate::Daemon {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::heart::asks_to_cards::TELL;
 
     #[test]
     fn a_step_waits_until_the_last_date_it_names() {

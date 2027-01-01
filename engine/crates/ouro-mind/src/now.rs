@@ -46,6 +46,17 @@ pub struct Working {
     pub running_ms: u64,
 }
 
+/// A card row that needs a look. Its state comes only from the card, never a second ask list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardPart {
+    pub id: String,
+    /// None when the card's own reference names a missing row.
+    pub state: Option<String>,
+    pub evidence: String,
+    /// None when work could not be read, or when ownership does not affect a delivered row.
+    pub held: Option<bool>,
+}
+
 /// A message delivered to a chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sent {
@@ -185,6 +196,8 @@ pub struct NowBoard {
     pub unheard: Vec<Unheard>,
     /// Where only Family reads: how many open cards have nothing live on them.
     pub idle: usize,
+    pub card_parts: Vec<CardPart>,
+    pub card_steps_unknown: Vec<String>,
     pub problems: Problems,
     /// Keep lower-trust words off the board. A reviewer can inspect a request by its id.
     pub family_requests: Vec<FamilyAsk>,
@@ -229,6 +242,7 @@ impl NowBoard {
             self.show_unheard(&mut out);
             self.count_family_requests(&mut out);
             self.show_unknown(&mut out);
+            self.show_card_parts(&mut out);
             self.count_backlog(&mut out);
             out.extend(self.people.iter().map(|p| format!("- {}", clean(p))));
         } else {
@@ -351,6 +365,75 @@ impl NowBoard {
                 "- watches on other machines are unknown: I couldn't confirm their latest notes"
                     .into(),
             );
+        }
+    }
+
+    fn show_card_parts(&self, out: &mut Vec<String>) {
+        for part in self.card_parts.iter().take(SHOWN) {
+            let state = match part.state.as_deref() {
+                Some("delivered") => {
+                    "delivered; check the result and whether whoever asked already knows; tell them if not"
+                }
+                Some(state) => {
+                    let evidence = if part.evidence.is_empty() || part.evidence == "—" {
+                        String::new()
+                    } else {
+                        format!("; evidence: {}", gist(&part.evidence))
+                    };
+                    out.push(format!(
+                        "- card part {}: {}; nobody linked{}{evidence}. Read the card before taking it.",
+                        clean(&part.id),
+                        clean(state),
+                        if self.remote_unknown {
+                            " here; watches on other machines are unknown"
+                        } else {
+                            ""
+                        },
+                    ));
+                    continue;
+                }
+                None => match part.held {
+                    Some(false) if self.remote_unknown => {
+                        "row missing; nobody linked here; remote watches are unknown; read the card and add its missing row"
+                    }
+                    Some(false) => {
+                        "row missing; nobody linked; read the card and add its missing row"
+                    }
+                    Some(true) => {
+                        "row missing; live work names it; read the card and add its missing row"
+                    }
+                    None => {
+                        "row missing; work on it is unknown; read the card and add its missing row"
+                    }
+                },
+            };
+            let evidence = if part.evidence.is_empty() || part.evidence == "—" {
+                String::new()
+            } else {
+                format!("; evidence: {}", gist(&part.evidence))
+            };
+            out.push(format!(
+                "- card part {}: {state}{evidence}.",
+                clean(&part.id)
+            ));
+        }
+        if self.card_parts.len() > SHOWN {
+            out.push(format!(
+                "- {} more card parts need a look; read the open cards' Steps tables on Desk.",
+                self.card_parts.len() - SHOWN
+            ));
+        }
+        for card in self.card_steps_unknown.iter().take(SHOWN) {
+            out.push(format!(
+                "- card {}: steps unknown; read its task.md and add any missing rows.",
+                clean(card)
+            ));
+        }
+        if self.card_steps_unknown.len() > SHOWN {
+            out.push(format!(
+                "- {} more cards have unreadable steps.",
+                self.card_steps_unknown.len() - SHOWN
+            ));
         }
     }
 

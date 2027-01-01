@@ -2,6 +2,91 @@
 
 use std::path::{Path, PathBuf};
 
+pub(crate) struct CardStep {
+    pub name: String,
+    pub depends_on: Vec<String>,
+    pub state: String,
+    pub evidence: String,
+}
+
+impl CardStep {
+    pub(super) fn settled(&self) -> bool {
+        matches!(&*self.state, "delivered" | "dropped")
+    }
+
+    pub(super) fn tells(&self) -> bool {
+        let more = self.name.strip_prefix(super::asks_to_cards::TELL);
+        more.is_some_and(|more| {
+            more.is_empty()
+                || more
+                    .strip_prefix('-')
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+        })
+    }
+}
+
+fn cells(row: &str) -> Option<Vec<String>> {
+    let row = row.trim();
+    if !row.contains('|') {
+        return None;
+    }
+    let row = row.strip_prefix('|').unwrap_or(row).replace("\\|", "\0");
+    let row = row.strip_suffix('|').unwrap_or(&row);
+    let cells = row.split('|').map(|c| c.trim().replace('\0', "|"));
+    Some(cells.collect())
+}
+
+/// The rows of the card's `## Steps` table. None when one can't be read, as it may be open work.
+pub(crate) fn steps(card: &str) -> Option<Vec<CardStep>> {
+    use pulldown_cmark::{Event, HeadingLevel, Parser, Tag};
+    let heading = Parser::new(card)
+        .into_offset_iter()
+        .find_map(|(event, at)| {
+            let steps = matches!(
+                event,
+                Event::Start(Tag::Heading {
+                    level: HeadingLevel::H2,
+                    ..
+                })
+            ) && card[at.clone()].trim().eq_ignore_ascii_case("## Steps");
+            steps.then_some(at)
+        })?;
+    let mut lines = card[heading.end..]
+        .lines()
+        .skip_while(|l| l.trim().is_empty());
+    let heading = cells(lines.next()?)?;
+    let column = |name: &str| heading.iter().position(|c| c.eq_ignore_ascii_case(name));
+    let (name, depends_on) = (column("step")?, column("depends on")?);
+    let (state, evidence) = (column("state")?, column("evidence")?);
+    let separator = cells(lines.next()?)?;
+    if separator.len() != heading.len()
+        || separator.iter().any(|cell| {
+            let dashes = cell.trim_matches(':');
+            dashes.is_empty() || !dashes.chars().all(|c| c == '-')
+        })
+    {
+        return None;
+    }
+    let plain = |s: &str| s.trim().trim_matches('`').to_string();
+    let mut names = std::collections::HashSet::new();
+    lines
+        .take_while(|line| !line.trim().is_empty() && !line.trim().starts_with('#'))
+        .map(|line| {
+            let row = cells(line)?;
+            (row.len() == heading.len()
+                && !plain(&row[name]).is_empty()
+                && !row[state].is_empty()
+                && names.insert(plain(&row[name])))
+            .then(|| CardStep {
+                name: plain(&row[name]),
+                depends_on: row[depends_on].split(',').map(plain).collect(),
+                state: row[state].to_lowercase(),
+                evidence: row[evidence].clone(),
+            })
+        })
+        .collect()
+}
+
 /// What a desk card's frontmatter gives for `name`, or nothing.
 pub(crate) fn card_field(card: &str, name: &str) -> String {
     let lines = card.lines().skip(1).take_while(|l| l.trim_end() != "---");
