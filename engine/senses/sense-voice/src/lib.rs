@@ -167,6 +167,8 @@ impl VoiceSense {
         if let Some(greeting) = &cfg.greeting {
             handler.get_ready(greeting);
         }
+        // Before any call can come in, so that none of its words are only in memory.
+        let left = handler.keep_in(unreached);
         let server = VoiceHttpServer::start(
             cfg,
             Arc::clone(&pending),
@@ -174,7 +176,7 @@ impl VoiceSense {
             Arc::clone(&client),
             Arc::clone(&telemetry),
         )?;
-        handler.resume(&client, unreached);
+        handler.resume(&client, left);
         let health_upkeep = (!media_live).then(|| {
             let (status, detail) = handler.down_health();
             telemetry.emit(

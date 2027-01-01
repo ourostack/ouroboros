@@ -4634,6 +4634,23 @@ fn a_call_that_ended_while_the_host_was_away_is_told_of_before_the_voice_stops()
     assert!(said[1].contains("Tell Sam I'm late."), "{said:?}");
 }
 
+#[test]
+fn what_is_still_held_for_the_agent_goes_to_it_when_the_sense_stops() {
+    let (cloud, host, sense, _audio) = phone_line();
+    let _callee = they_pick_up(&host, &sense);
+    cloud.has_read(3);
+    cloud.they_say("hello", "Good evening, the Harbour Cafe.");
+    // The sense has it, and waits for the opening to be over.
+    no_inbound(&host, Duration::from_millis(200));
+    sense.stop();
+    let (_, said) = texts(&host);
+    let said = said.join(" ");
+    assert!(
+        said.contains("Good evening, the Harbour Cafe.") && said.contains("The line has ended"),
+        "{said}"
+    );
+}
+
 /// The daemon is stopped while the voice may hold calls: a caller is greeted, then told, and the
 /// agent still gets each call from its start to its end, though an update stops the voice too.
 #[test]

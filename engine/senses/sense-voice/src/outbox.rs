@@ -28,10 +28,10 @@ pub(crate) struct Outbox {
     waiting: Mutex<HashMap<String, VecDeque<Waiting>>>,
     /// The first message of each call the host hasn't taken, and when it was given to us.
     untaken: Mutex<HashMap<String, (Instant, InboundParams)>>,
-    /// Where a call that was given up on waits, because an update that keeps the host away starts
-    /// the sense again too.
+    /// Where messages wait until the host has answered for them, in a file for each call, because an
+    /// update that keeps the host away starts the sense again too.
     folder: OnceLock<PathBuf>,
-    /// What is kept there for each call. Once the host has answered for the last, the file goes.
+    /// What is kept there, by call, oldest first.
     kept: Mutex<HashMap<String, Vec<InboundParams>>>,
     /// Woken when a call has nothing left to send.
     settled: Condvar,
@@ -78,10 +78,7 @@ impl Outbox {
         if opens_call(&params) {
             lock(&self.untaken).insert(call_id.clone(), (Instant::now(), params.clone()));
         }
-        // What follows a kept message is no use without it, nor it without what follows.
-        if lock(&self.kept).contains_key(call_id) {
-            self.keep(&[&params]);
-        }
+        self.keep(&params);
         self.queue(client, (params, accepts));
     }
 
@@ -111,7 +108,7 @@ impl Outbox {
         let Some((_, first)) = first else {
             return false;
         };
-        let mut told = first.clone();
+        let mut told = first;
         told.idempotency_key = format!("voice:unreached:{call_id}");
         told.sent_at = now_ms();
         if let Some(meta) = told.transport_meta.as_object_mut() {
@@ -123,55 +120,103 @@ impl Outbox {
                  \"{CANT_TALK_LINE}\" and the line ended. Nobody hears a reply on it.]"
             ),
         }];
-        self.keep(&[&first, &told]);
+        self.keep(&told);
         self.queue(client, (told, None));
         true
     }
 
     /// The call is over. If the host hasn't taken it, nobody is waiting any more, so there is no
-    /// hurry; it is kept, so the agent still learns that they rang.
+    /// hurry.
     pub(crate) fn over(&self, call_id: &str) {
-        let mut untaken = lock(&self.untaken);
-        if let Some((_, first)) = untaken.remove(call_id) {
-            self.keep(&[&first]);
-        }
+        lock(&self.untaken).remove(call_id);
     }
 
-    /// Keeps these messages of one call after what is kept of it already.
-    fn keep(&self, more: &[&InboundParams]) {
-        let Some(last) = more.last() else {
-            return;
-        };
-        let Some(file) = self.file(&last.conversation_id) else {
-            return;
-        };
+    /// Keeps a message until the host has answered for it.
+    fn keep(&self, params: &InboundParams) {
         let mut kept = lock(&self.kept);
-        let messages = kept.entry(last.conversation_id.clone()).or_default();
-        messages.extend(more.iter().copied().cloned());
-        if let Err(e) = save(&file, messages) {
-            self.log("unreached_not_saved", Level::Error, last, &e.to_string());
+        let messages = kept.entry(params.conversation_id.clone()).or_default();
+        messages.push(params.clone());
+        self.save(params, messages);
+    }
+
+    /// The host has answered for this message.
+    fn settle(&self, params: &InboundParams) {
+        let mut kept = lock(&self.kept);
+        let Some(messages) = kept.get_mut(&params.conversation_id) else {
+            return;
+        };
+        messages.retain(|m| m.idempotency_key != params.idempotency_key);
+        self.save(params, messages);
+        if messages.is_empty() {
+            kept.remove(&params.conversation_id);
         }
     }
 
-    /// Sends what an earlier run of the sense couldn't, and keeps what this one can't in `folder`.
-    pub(crate) fn resume(self: &Arc<Self>, client: &Arc<SenseClient>, folder: PathBuf) {
-        let folder = self.folder.get_or_init(|| folder);
-        let mut again = vec![];
-        let saved = std::fs::read_dir(folder).into_iter().flatten().flatten();
-        for file in saved {
-            let messages = std::fs::read(file.path()).ok();
-            let messages: Option<Vec<InboundParams>> =
-                messages.and_then(|m| serde_json::from_slice(&m).ok());
-            let messages = messages.unwrap_or_default();
-            if let Some(last) = messages.last() {
-                lock(&self.kept).insert(last.conversation_id.clone(), messages.clone());
-            }
-            again.extend(messages);
+    /// Brings the file of the call that `params` is part of up to date.
+    fn save(&self, params: &InboundParams, messages: &[InboundParams]) {
+        let Some(file) = self.file(&params.conversation_id) else {
+            return;
+        };
+        let saved = match messages {
+            [] => std::fs::remove_file(file),
+            _ => replace(&file, messages),
+        };
+        if let Err(e) = saved {
+            self.log("unreached_not_saved", Level::Error, params, &e.to_string());
         }
-        // Nothing is sent until all is known, or an early answer would leave its file here.
-        for message in again {
+    }
+
+    /// Keeps messages in `folder` from now on, and brings what an earlier run of the sense left
+    /// there, for [`Self::resume`].
+    pub(crate) fn keep_in(&self, folder: PathBuf) -> Vec<InboundParams> {
+        let folder = self.folder.get_or_init(|| folder);
+        let mut left = vec![];
+        for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let file = file.path();
+            if file.extension().is_none_or(|kind| kind != "json") {
+                // Half of a file that was being written when the sense was killed.
+                let _ = std::fs::remove_file(file);
+                continue;
+            }
+            let messages = std::fs::read(&file)
+                .and_then(|m| Ok(serde_json::from_slice::<Vec<InboundParams>>(&m)?));
+            match messages {
+                Ok(messages) => {
+                    if let Some(first) = messages.first() {
+                        lock(&self.kept).insert(first.conversation_id.clone(), messages.clone());
+                    }
+                    left.extend(messages);
+                }
+                Err(error) => self.telemetry.emit(
+                    TelemetryEvent::new(
+                        "sense_voice",
+                        "unreached_not_read",
+                        Level::Error,
+                        now_ms(),
+                    )
+                    .attr("file", file.display().to_string())
+                    .attr("error", error.to_string()),
+                ),
+            }
+        }
+        left
+    }
+
+    /// Sends what an earlier run of the sense couldn't.
+    pub(crate) fn resume(self: &Arc<Self>, client: &Arc<SenseClient>, left: Vec<InboundParams>) {
+        for message in left {
             self.queue(client, (message, None));
         }
+    }
+
+    /// Whether the sense stopped before the host had an earlier message of this call. The next start
+    /// sends them in order.
+    fn comes_too_early(&self, params: &InboundParams) -> bool {
+        self.shutdown.wait(Duration::ZERO)
+            && lock(&self.kept)
+                .get(&params.conversation_id)
+                .and_then(|messages| messages.first())
+                .is_some_and(|first| first.idempotency_key != params.idempotency_key)
     }
 
     fn file(&self, call_id: &str) -> Option<PathBuf> {
@@ -181,19 +226,6 @@ impl Outbox {
             .collect();
         name.push_str(".json");
         Some(self.folder.get()?.join(name))
-    }
-
-    /// The host has answered for this message. If it is the last one kept for its call, the file
-    /// goes.
-    fn settle(&self, params: &InboundParams) {
-        let mut kept = lock(&self.kept);
-        let last = kept.get(&params.conversation_id).and_then(|m| m.last());
-        if last.is_some_and(|last| last.idempotency_key == params.idempotency_key)
-            && let Some(file) = self.file(&params.conversation_id)
-        {
-            kept.remove(&params.conversation_id);
-            let _ = std::fs::remove_file(file);
-        }
     }
 
     /// Waits until nothing is left to send. After a shutdown, that is once it is all logged.
@@ -225,6 +257,11 @@ impl Outbox {
             let Some((params, accepts)) = next else {
                 return;
             };
+            if self.comes_too_early(&params) {
+                let why = "an earlier message of this call waits too";
+                self.log("inbound_left", Level::Warn, &params, why);
+                continue;
+            }
             match self.send_until_taken(client, &params) {
                 Ok(ack) => {
                     let _ = accepts.map(|accepts| accepts.send(ack.accepted));
@@ -234,7 +271,11 @@ impl Outbox {
                     if accepts.is_some() && !is_passing(&error) {
                         lock(&self.untaken).remove(call_id);
                     }
-                    self.log("inbound_refused", Level::Error, &params, &error.to_string());
+                    let (event, level) = match is_passing(&error) {
+                        true => ("inbound_left", Level::Warn),
+                        false => ("inbound_refused", Level::Error),
+                    };
+                    self.log(event, level, &params, &error.to_string());
                 }
             }
         }
@@ -302,11 +343,14 @@ fn is_passing(error: &ClientError) -> bool {
     }
 }
 
-/// Only the person who runs the agent can read it: it has a caller's number in it.
-fn save(file: &Path, messages: &[InboundParams]) -> std::io::Result<()> {
+/// Puts `messages` in `file` in one step, so a kill leaves the old ones or the new. Only the person
+/// who runs the agent can read it: it has a caller's number in it. Not synced, because a call's
+/// threads wait for this and a sync can take long enough to hear; a power cut can lose the newest.
+fn replace(file: &Path, messages: &[InboundParams]) -> std::io::Result<()> {
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder)?;
     }
+    let new = file.with_extension("new");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -315,8 +359,9 @@ fn save(file: &Path, messages: &[InboundParams]) -> std::io::Result<()> {
         options.mode(0o600);
     }
     options
-        .open(file)?
-        .write_all(&serde_json::to_vec(messages)?)
+        .open(&new)?
+        .write_all(&serde_json::to_vec(messages)?)?;
+    std::fs::rename(new, file)
 }
 
 /// Whether this is a call's first message, the only one that says which way the call went.
