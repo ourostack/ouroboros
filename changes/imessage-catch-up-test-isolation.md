@@ -1,0 +1,1 @@
+Keep background catch-up requests out of iMessage tests that count calls to the BlueBubbles stand-in, so slow runners do not consume test responses or add unexpected calls. Production catch-up behavior is unchanged.
