@@ -2127,7 +2127,9 @@ fn asked_about_itself_the_agent_reads_live_settings_and_a_guest_gets_nothing_pri
             goes["model_providers"]["names"],
             json!(["anthropic", "synthetic"])
         );
-        assert_eq!(now["lanes"]["inner"]["model"], "synthetic-2");
+        for of_others in ["lanes", "mcp_servers", "friction", "database", "extensions"] {
+            assert_eq!(now[of_others], Value::Null, "{of_others}");
+        }
         assert_eq!(goes["sync"]["to"], "GitHub");
         assert_eq!(goes["sync"]["last_pushed"], "2027-01-15T07:26:40Z");
         assert_eq!(goes["sync"]["problem"], "the last try failed");
@@ -2148,6 +2150,8 @@ fn asked_about_itself_the_agent_reads_live_settings_and_a_guest_gets_nothing_pri
     let (said, own) = status(Trust::Own);
     assert!(said.contains("quillfeather"), "{said}");
     assert_eq!(own["session"]["session_id"], SAM);
+    assert_eq!(own["lanes"]["inner"]["model"], "synthetic-2");
+    assert!(own["database"]["size_bytes"].is_u64() && own["extensions"].is_object());
 
     write(&w.root, "state/bundle-sync.json", r#"{"at_ms": 1000}"#);
     let (_, late) = status(Trust::Friend);

@@ -1066,6 +1066,12 @@ impl ToolDescriptor {
         self
     }
 
+    /// Whether a turn at `trust` is a stranger's and may not call this. Such a turn is given what it
+    /// needs, so it reads nothing, of the agent or of anything else. It may still end in silence.
+    pub fn refuses_strangers(&self, trust: crate::Trust) -> bool {
+        trust == crate::Trust::Stranger && !self.checks_trust && self.name != "rest"
+    }
+
     pub fn refusing_guests(mut self) -> Self {
         self.refuses_guests = true;
         self

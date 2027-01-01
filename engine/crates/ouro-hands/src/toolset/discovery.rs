@@ -305,7 +305,8 @@ impl ToolExecutor for Hidden {
     }
 
     fn describe_offered(&self, tools: &mut [ToolDescriptor], trust: Trust) {
-        if let Some((find, catalog)) = tools.split_last_mut() {
+        // A stranger's turn has no search, so none of its tools waits to be found.
+        if let Some((find, catalog)) = tools.split_last_mut().filter(|(d, _)| d.is_tool_search) {
             self.defer(catalog, trust);
             if self.skills.is_some() && catalog.iter().any(|t| t.name == "load_skill") {
                 find.description

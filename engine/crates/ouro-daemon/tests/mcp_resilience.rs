@@ -615,7 +615,8 @@ fn a_guests_turn_and_its_sub_agent_are_never_sent_a_tool_servers_name() {
 
         let (asked, child) = (model.requests(), child.requests());
         let sent = format!("{asked:?} {child:?}");
-        assert!(sent.contains("call subagent_wait with this id"), "{sent}");
+        let started = sent.contains("call subagent_wait with this id");
+        assert_eq!(started, trust > Trust::Stranger, "{sent}");
         if trust.is_guest() {
             assert!(!sent.contains(SERVER), "{trust:?}: {sent}");
         } else {

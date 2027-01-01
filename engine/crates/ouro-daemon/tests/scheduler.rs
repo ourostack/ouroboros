@@ -896,7 +896,7 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
     let model = Arc::new(RecordingModel::new());
 
-    // 1. Trust gates: Stranger cannot write/cancel/trigger, but can list its own chat's tasks.
+    // 1. Trust gates: Stranger cannot write/cancel/trigger, but reads no task either.
     let mut stranger_sched = TurnRequest::new(
         "stranger-sess",
         r#"/tool schedule_task {"title":"Bad","prompt":"Nope","in_minutes":5}"#,
@@ -919,10 +919,7 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
         .run_turn_arc(&stranger_list, Arc::clone(&model) as Arc<dyn ModelExecutor>)
         .unwrap();
     let (l_out, l_err) = last_tool_result_for_session(&root, "stranger-sess");
-    assert!(!l_err, "{l_out}");
-    let listed: Value = serde_json::from_str(&l_out).unwrap();
-    assert_eq!(listed["budget"], Value::Null);
-    assert!(listed["habits"].as_array().unwrap().is_empty(), "{listed}");
+    assert!(l_err && l_out.contains("from a stranger"), "{l_out}");
 
     // 2. Validation errors on `schedule_task` (multiple selectors, past timestamp, impossible cron, half target).
     for bad_call in [

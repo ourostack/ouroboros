@@ -1129,6 +1129,12 @@ impl PolicyEngine {
                 desc.name, trust
             ));
         }
+        if desc.refuses_strangers(trust) {
+            return PolicyDecision::Deny(format!(
+                "`{}` isn't for a turn whose words come from a stranger; it has only what it was given",
+                desc.name
+            ));
+        }
         if desc.effect == Effect::Consequential && desc.confirm {
             if self.grants.iter().any(|g| g.covers(desc, call, now_ms)) {
                 return PolicyDecision::Allow;

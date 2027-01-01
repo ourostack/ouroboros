@@ -588,7 +588,7 @@ fn mcp_tool_effect_classification_and_per_server_require_approval() {
         search(json!({"need":"tabs"})),
         ["mcp__browser__browser_tabs", "mcp__payments__browser_tabs"]
     );
-    for trust in Trust::ALL {
+    for trust in Trust::ALL.into_iter().filter(|t| *t > Trust::Stranger) {
         let tools = ouro_core::offered_tools(&catalog, trust);
         let listing = &tools
             .iter()
@@ -878,16 +878,14 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
 
     // 4. sense_status reports live session sense, trust, lanes, MCP diagnostics, skills, and DB stats!
     clock.advance(10);
-    d.run_turn(
-        &TurnRequest::new("teams:conv-1", r#"/tool sense_status {}"#),
-        &SyntheticModel,
-    )
-    .unwrap();
+    let mut ask = TurnRequest::new("teams:conv-1", r#"/tool sense_status {}"#);
+    ask.trust = Trust::Family;
+    d.run_turn(&ask, &SyntheticModel).unwrap();
     let (status_raw, status_err) = last_tool_result_from_sessions(&root);
     assert!(!status_err, "{status_raw}");
     let status_json: Value = serde_json::from_str(&status_raw).unwrap();
     assert_eq!(status_json["session"]["sense"], "teams");
-    assert_eq!(status_json["session"]["effective_trust"], "friend");
+    assert_eq!(status_json["session"]["effective_trust"], "family");
     assert_eq!(status_json["lanes"]["outward"]["provider"], "synthetic");
     assert_eq!(status_json["extensions"]["skills_count"], 4);
     assert_eq!(status_json["mcp_servers"]["configured"], 1);
@@ -945,17 +943,12 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
     let parsed_disk: Value = serde_json::from_str(&on_disk).unwrap();
     assert_eq!(parsed_disk["occurrences"], 2);
     assert_eq!(parsed_disk["severity"], "high");
-    // 5b. Low trust (Stranger) is refused for arc_query and report_friction, but allowed for
-    // sense_status and list_skills.
+    // 5b. Low trust (Stranger) is refused for arc_query and report_friction.
     clock.advance(10);
     let mut low_req = TurnRequest::new("stranger-s", r#"/tool arc_query {"table":"habits"}"#);
     low_req.trust = Trust::Stranger;
     let low_arc = d.run_turn(&low_req, &SyntheticModel).unwrap();
-    assert!(
-        low_arc.text.contains("needs Own or Family trust"),
-        "{}",
-        low_arc.text
-    );
+    assert!(low_arc.text.contains("from a stranger"), "{}", low_arc.text);
 
     let mut low_fric = TurnRequest::new(
         "stranger-s2",

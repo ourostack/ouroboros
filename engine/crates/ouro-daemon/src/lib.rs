@@ -1181,7 +1181,7 @@ impl LiveSkills {
         mut out: ouro_core::ToolOutcome,
     ) -> ouro_core::ToolOutcome {
         let (key, value) = match tool {
-            "sense_status" => ("extensions", self.extensions.report(ctx.trust.is_guest())),
+            "sense_status" if !ctx.trust.is_guest() => ("extensions", self.extensions.report()),
             "list_skills" => match self.extensions.plugin_problems() {
                 none if none.is_empty() => return out,
                 // A problem can name a plugin and where it is kept.

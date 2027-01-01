@@ -330,3 +330,22 @@ fn a_friend_hears_of_a_family_only_tool_when_its_call_can_be_approved() {
     assert_eq!(heard(Trust::Friend), ["asks"]);
     assert_eq!(heard(Trust::Family), ["asks", "refuses"]);
 }
+
+/// It is given what it needs, so it reads nothing, and a search would name what it can't have.
+#[test]
+fn a_strangers_turn_holds_only_rest_and_the_call_it_may_be_handed() {
+    let reads = ToolDescriptor::new("sense_status", "What the agent is doing.", json!({}));
+    let calls = ToolDescriptor::new("voice_call", "Phone someone.", json!({}))
+        .with_effect(Effect::Write, false)
+        .checking_trust();
+    let rest = ToolDescriptor::new("rest", "End the turn without a message.", json!({}));
+    let tools = Hidden::new(Arc::new(Listed(vec![reads, calls, rest])), None);
+    let held = offered_tools(&tools, Trust::Stranger);
+    let names: Vec<_> = held.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["voice_call", "rest"]);
+    assert!(
+        held.iter().all(|t| !t.defer_loading),
+        "nothing could load one"
+    );
+    assert_eq!(offered_tools(&tools, Trust::Acquaintance).len(), 4);
+}
