@@ -7716,9 +7716,9 @@ impl Host {
             }
             match quote {
                 Some(q) => format!(
-                    "replying to {}: \"{}\" (message {id})",
+                    "replying to {}: {} (message {id})",
                     self.quote_author(p, &q.author),
-                    q.text
+                    self.quoted_words(p, &q, &id)
                 ),
                 None => format!("replying to message {id}"),
             }
@@ -7886,7 +7886,23 @@ impl Host {
             QuoteAuthor::Sender(who) if *who == p.sender_external_id => "them".into(),
             author => self.quote_author(p, author),
         };
-        format!(", from {from}: \"{}\" (message {id})", q.text)
+        let words = self.quoted_words(p, q, id);
+        format!(", from {from}: {words} (message {id})")
+    }
+
+    /// What message `id` of the chat `p` came in said, unless a model refused the turn on it: its
+    /// words would have this turn refused too.
+    fn quoted_words(&self, p: &InboundParams, q: &Quote, id: &str) -> String {
+        let sql = "SELECT 'true' FROM inbound_journal i JOIN control_flags f \
+             ON f.name = 'turn-refused:' || i.idempotency_key AND f.value = 1 \
+             WHERE i.transport = ?1 AND json_extract(i.payload, '$.params.conversation_id') = ?2 \
+             AND (json_extract(i.payload, '$.params.transport_meta.message_guid') = ?3 \
+             OR CAST(json_extract(i.payload, '$.params.transport_meta.message_id') AS TEXT) = ?3) \
+             LIMIT 1";
+        match self.recall_payload(sql, &[&p.transport, &p.conversation_id, id]) {
+            Some(_) => "[words left out: the model refused the turn on this message]".into(),
+            None => format!("\"{}\"", q.text),
+        }
     }
 
     /// The payload a one-row lookup in the journals finds.

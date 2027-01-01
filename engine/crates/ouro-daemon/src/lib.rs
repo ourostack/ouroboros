@@ -6993,7 +6993,15 @@ impl Daemon {
             .mcp_tools
             .call(friends_living::FRIENDS_SERVER, "perceive", args)?
             .ok()?;
-        friends_living::picture(&result)
+        let reply = req.reply_to.as_ref()?;
+        let transport = req.transport.as_deref().unwrap_or(&reply.sense);
+        let now_ms = self.clock.now_ms();
+        let arc = self.arc_store().ok();
+        // With no answer from the records, any message may be the refused one.
+        let refused = arc
+            .and_then(|arc| arc.last_refusal(transport, &reply.conversation_id).ok())
+            .unwrap_or(Some(now_ms));
+        friends_living::picture(&result, refused, now_ms)
     }
 
     /// Tells friends everyone who is in the group `req` came from, so its picture has the people who
