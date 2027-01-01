@@ -2578,6 +2578,7 @@ impl<'a> TrimmingExecutor<'a> {
                 sent.max_tokens = request.max_tokens;
                 sent.thinking = request.thinking.clone();
                 sent.effort = request.effort;
+                sent.never_stand_in.clone_from(&request.never_stand_in);
                 sent.fallback = request.fallback.clone();
                 sent.silent_chat = request.silent_chat.clone();
                 sent.ends_turn = request.ends_turn;
@@ -2742,7 +2743,9 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
 fn lane_sampler(
     live: &Arc<Mutex<Arc<providers::LiveLanes>>>,
     lanes: &Arc<Mutex<Option<LaneExecutorRegistry>>>,
+    sink: Arc<dyn TelemetrySink>,
 ) -> Arc<sampling::LaneSampler> {
+    let live_for_list = Arc::clone(live);
     let live = Arc::clone(live);
     let model = move || {
         let live = Arc::clone(&live.lock().unwrap_or_else(PoisonError::into_inner));
@@ -2751,7 +2754,16 @@ fn lane_sampler(
             .find_map(|lane| live.agent.lane(lane).model.clone())
             .unwrap_or_default()
     };
-    Arc::new(sampling::LaneSampler::following(Arc::clone(lanes), model))
+    let now = Arc::clone(&live_for_list);
+    let never = move || {
+        let live = Arc::clone(&*now.lock().unwrap_or_else(PoisonError::into_inner));
+        live.agent.never_stand_in.clone()
+    };
+    Arc::new(
+        sampling::LaneSampler::following(Arc::clone(lanes), model)
+            .with_telemetry(sink)
+            .never_asking(never),
+    )
 }
 
 impl Daemon {
@@ -2777,7 +2789,7 @@ impl Daemon {
                 Arc::clone(&credentials),
                 Arc::clone(&redactor),
             )
-            .with_sampler(lane_sampler(&live_lanes, &lanes))
+            .with_sampler(lane_sampler(&live_lanes, &lanes, sink.clone()))
             .with_startup_log(Arc::new(EchoSink::stderr(sink.clone(), Level::Info))),
         );
         let sense_host = Arc::new(Mutex::new(None));
@@ -3063,7 +3075,11 @@ impl Daemon {
             Arc::clone(&self.credentials),
             Arc::clone(&self.redactor),
         )
-        .with_sampler(lane_sampler(&self.live_lanes, &lanes))
+        .with_sampler(lane_sampler(
+            &self.live_lanes,
+            &lanes,
+            self.telemetry_sink(),
+        ))
         .with_before_start(self.desk_restorer())
         .without_stderr_files()
     }
@@ -3105,7 +3121,11 @@ impl Daemon {
                 Arc::clone(&self.credentials),
                 Arc::clone(&self.redactor),
             )
-            .with_sampler(lane_sampler(&self.live_lanes, &self.lanes))
+            .with_sampler(lane_sampler(
+                &self.live_lanes,
+                &self.lanes,
+                self.telemetry_sink(),
+            ))
             .with_before_start(self.desk_restorer())
             .with_startup_log(Arc::new(EchoSink::stderr(
                 self.telemetry_sink(),
@@ -3277,7 +3297,7 @@ impl Daemon {
                 mcp_tools: Arc::clone(&self.mcp_tools),
                 event_relay: senses::events::Relay::of(self),
                 reader: Some(Arc::new(hands::memory_reader::MemoryReader::new(
-                    lane_sampler(&self.live_lanes, &self.lanes),
+                    lane_sampler(&self.live_lanes, &self.lanes, self.telemetry_sink()),
                     self.telemetry_sink(),
                 ))),
                 runtime_info: self.runtime_introspection(),
@@ -6756,7 +6776,9 @@ impl Daemon {
         );
         cfg.trust = req.trust;
         cfg.cause = req.inbound_key.as_deref().map(ouro_core::turn::Cause::new);
-        let lane_cfg = self.live_lanes().agent.lane(req.lane).clone();
+        let live = self.live_lanes();
+        let lane_cfg = live.agent.lane(req.lane).clone();
+        cfg.never_stand_in.clone_from(&live.agent.never_stand_in);
         cfg.max_tokens = lane_cfg.max_tokens;
         cfg.effort = lane_cfg.effort;
         cfg.thinking = lane_cfg.thinking.clone();
@@ -10967,7 +10989,11 @@ mod lane_sampler_tests {
         let live =
             |agent: &ouro_mind::AgentConfig| Arc::new(providers::LiveLanes::new(agent.clone()));
         let lanes = Arc::new(Mutex::new(live(&agent)));
-        let sampler = lane_sampler(&lanes, &Arc::new(Mutex::new(None)));
+        let sampler = lane_sampler(
+            &lanes,
+            &Arc::new(Mutex::new(None)),
+            Arc::new(ouro_core::telemetry::NullSink),
+        );
         assert_eq!(sampler.model(), "inner-1");
         agent.inner.model = Some("inner-2".into());
         *lanes.lock().unwrap() = live(&agent);

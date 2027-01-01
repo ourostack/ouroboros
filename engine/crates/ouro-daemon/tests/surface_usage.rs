@@ -281,6 +281,59 @@ fn preparation_persists_only_fixed_numeric_phases_and_flags() {
     assert!(!stored.contains("private"), "{stored}");
 }
 
+/// The ring of events is gone within hours, and a block has to be countable weeks later.
+#[test]
+fn each_block_is_kept_after_the_ring_forgets_it_and_without_what_was_said() {
+    let (_dir, store) = store();
+    let sink = LedgerSink::default();
+    sink.attach(UsageLedger::new(Arc::clone(&store)));
+    let asked = |model: &str, outcome: &str| ouro_core::TriedModel {
+        model: model.into(),
+        outcome: outcome.into(),
+    };
+    let blocked = |at, tried: &[_], by| {
+        sink.emit(
+            TelemetryEvent::model_blocked("engine", at, "outward", tried, by)
+                .attr("session_id", "private chat")
+                .attr("message", "private words"),
+        );
+    };
+    let first = asked("claude-opus-5.6", "cyber");
+    blocked(T0, std::slice::from_ref(&first), Some("claude-opus-4.8"));
+    blocked(T0, &[first, asked("grok-4.7", "private reason")], None);
+    for at in 0..600 {
+        sink.emit(TelemetryEvent::new("daemon", "other", Level::Warn, T0 + at));
+    }
+    let ring = store
+        .query_readonly(
+            "SELECT kind FROM daemon_events WHERE kind = 'model_blocked'",
+            QueryOptions::default(),
+        )
+        .unwrap();
+    assert!(ring.rows.is_empty(), "the ring kept them: {ring:?}");
+    let kept: Vec<_> = (store.list(ouro_arc::KIND_MODEL_BLOCKS).unwrap().into_iter())
+        .map(|record| record.body)
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            json!({
+                "at_ms": T0, "lane": "outward", "category": "cyber",
+                "tried": [{"model": "claude-opus-5.6", "outcome": "cyber"}],
+                "answered_by": "claude-opus-4.8",
+            }),
+            json!({
+                "at_ms": T0, "lane": "outward", "category": "cyber",
+                "tried": [
+                    {"model": "claude-opus-5.6", "outcome": "cyber"},
+                    {"model": "grok-4.7", "outcome": "unlisted_category"},
+                ],
+                "answered_by": null,
+            }),
+        ]
+    );
+}
+
 /// An agent's database from before the timings gains their column, keeps its rows, and still takes
 /// those an older build writes.
 #[test]

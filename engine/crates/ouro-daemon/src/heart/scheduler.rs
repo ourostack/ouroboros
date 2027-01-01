@@ -3110,6 +3110,7 @@ impl HabitRunner for LiveHabitRunner {
         cfg.max_tokens = lane_cfg.max_tokens;
         cfg.effort = lane_cfg.effort;
         cfg.thinking = lane_cfg.thinking.clone();
+        cfg.never_stand_in.clone_from(&bundle.agent.never_stand_in);
 
         let budget = crate::context_budget(&model_name, cfg.max_tokens, &bundle.agent.context);
         let mut evidence = format!(

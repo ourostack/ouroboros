@@ -6,9 +6,10 @@
 //! Servers without the key are still refused, as before.
 
 use crate::providers::LaneExecutorRegistry;
+use ouro_core::telemetry::{NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
-    CancelToken, Effort, Message, ModelExecutor, ModelRequest, ModelResponse, StopReason,
-    SystemBlock,
+    CancelToken, Clock, Effort, Message, ModelExecutor, ModelRequest, ModelResponse, StopReason,
+    SystemBlock, SystemClock, TriedModel,
 };
 use ouro_mcp::{ClientHandler, RpcError};
 use ouro_mind::bundle::LaneName;
@@ -18,6 +19,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub struct LaneSampler {
     lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
     model: Box<dyn Fn() -> String + Send + Sync>,
+    telemetry: Arc<dyn TelemetrySink>,
+    never_stand_in: Box<dyn Fn() -> Vec<String> + Send + Sync>,
 }
 
 impl LaneSampler {
@@ -37,7 +40,23 @@ impl LaneSampler {
         Self {
             lanes,
             model: Box::new(model),
+            telemetry: Arc::new(NullSink),
+            never_stand_in: Box::new(Vec::new),
         }
+    }
+
+    /// Never asks the models that `never` gives at that moment in place of one that was blocked.
+    #[must_use]
+    pub fn never_asking(mut self, never: impl Fn() -> Vec<String> + Send + Sync + 'static) -> Self {
+        self.never_stand_in = Box::new(never);
+        self
+    }
+
+    /// Tells `sink` of a request that a model's provider blocked.
+    #[must_use]
+    pub fn with_telemetry(mut self, sink: Arc<dyn TelemetrySink>) -> Self {
+        self.telemetry = sink;
+        self
     }
 
     pub fn model(&self) -> String {
@@ -70,15 +89,57 @@ impl LaneSampler {
         let executor = self
             .executor()
             .ok_or("the agent's model is not ready yet; ask again shortly")?;
+        request.never_stand_in = (self.never_stand_in)();
         let ask = |request: &ModelRequest| {
             executor
                 .complete(request, cancel)
                 .and_then(ouro_core::collect_response)
         };
+        // What an earlier request of this turn left there is not this one's.
+        cancel.set_models_tried(Vec::new());
         let mut answer = ask(request);
-        if let Err(ouro_core::ModelError::RefusedForNow { fallback, .. }) = &answer {
-            request.fallback = Some(fallback.clone());
+        let mut tried = Vec::new();
+        loop {
+            let next = match (&answer, request.fallback.take()) {
+                (Err(ouro_core::ModelError::RefusedForNow { fallback, .. }), _) => {
+                    tried.clone_from(&fallback.tried);
+                    Some(fallback.as_ref().clone())
+                }
+                (Err(e), Some(asked)) if e.passes_over_a_stand_in() => {
+                    let (passed, next) = asked.passed_over();
+                    tried = passed;
+                    next
+                }
+                (_, asked) => {
+                    request.fallback = asked;
+                    break;
+                }
+            };
+            let Some(next) = next else { break };
+            request.fallback = Some(next);
             answer = ask(request);
+        }
+        if let Err(ouro_core::ModelError::Refused(category)) = &answer {
+            let asked = cancel.models_tried();
+            if asked.len() > tried.len() {
+                tried = asked;
+            } else {
+                let model = (request.fallback.as_ref()).map_or(&request.model, |f| &f.to);
+                tried.push(TriedModel {
+                    model: model.clone(),
+                    outcome: category.clone(),
+                });
+            }
+        }
+        if !tried.is_empty() {
+            let by = request.fallback.as_ref().filter(|_| answer.is_ok());
+            self.telemetry.emit(TelemetryEvent::model_blocked(
+                "daemon",
+                SystemClock.now_ms(),
+                LaneName::Inner.as_str(),
+                &tried,
+                by.map(|f| f.to.as_str()),
+            ));
         }
         answer.map_err(|e| format!("the agent's inner lane failed: {e}"))
     }
@@ -264,13 +325,18 @@ mod tests {
         ) -> Result<ModelStream, ModelError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if request.fallback.is_none() || self.refuses_again {
-                let refusal = ModelError::RefusedForNow {
-                    category: "blocked".into(),
-                    fallback: ouro_core::ModelFallback {
-                        from: "inner-model".into(),
-                        to: "older-model".into(),
-                        answered: false,
-                    },
+                // A provider names each model once, so a refusal by the last one is final.
+                let refusal = if request.fallback.is_some() {
+                    ModelError::Refused("blocked".into())
+                } else {
+                    ModelError::RefusedForNow {
+                        category: "blocked".into(),
+                        fallback: Box::new(ouro_core::ModelFallback {
+                            from: "inner-model".into(),
+                            to: "older-model".into(),
+                            ..Default::default()
+                        }),
+                    }
                 };
                 return if self.streaming {
                     Ok(Box::new(std::iter::once(Err(refusal))))
@@ -320,9 +386,62 @@ mod tests {
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
         let lanes = LaneExecutorRegistry::new(executor.clone());
-        let sampler = LaneSampler::new(Arc::new(Mutex::new(Some(lanes))), "inner-model");
+        let sink = Arc::new(ouro_core::telemetry::MemorySink::default());
+        let sampler = LaneSampler::new(Arc::new(Mutex::new(Some(lanes))), "inner-model")
+            .with_telemetry(sink.clone());
         assert!(sampler.create_message(&ask(0.2)).is_err());
+        assert_eq!(sink.names(), ["model_blocked"], "one for the whole request");
+        assert_eq!(sink.events()[0].attrs["answered_by"], Value::Null);
         assert_eq!(executor.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// The account may not use the first stand-in, and the second's provider has the last word.
+    #[test]
+    fn a_stand_in_that_may_not_be_used_is_passed_over_and_the_record_says_so() {
+        struct TwoStandIns;
+        impl ModelExecutor for TwoStandIns {
+            fn complete(
+                &self,
+                request: &ModelRequest,
+                _: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                match request.fallback.as_ref().map(|f| f.to.as_str()) {
+                    None => Err(ModelError::RefusedForNow {
+                        category: "cyber".into(),
+                        fallback: Box::new(ouro_core::ModelFallback {
+                            from: "inner-model".into(),
+                            to: "not-allowed".into(),
+                            tried: vec![TriedModel {
+                                model: "inner-model".into(),
+                                outcome: "cyber".into(),
+                            }],
+                            then: vec!["older-model".into()],
+                            ..Default::default()
+                        }),
+                    }),
+                    Some("not-allowed") => Err(ModelError::Invalid("403".into())),
+                    _ => Ok(Box::new(
+                        [
+                            Ok(ModelEvent::TextDelta("PICKS [1]".into())),
+                            Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                        ]
+                        .into_iter(),
+                    )),
+                }
+            }
+        }
+        let lanes = LaneExecutorRegistry::new(Arc::new(TwoStandIns));
+        let sink = Arc::new(ouro_core::telemetry::MemorySink::default());
+        let sampler = LaneSampler::new(Arc::new(Mutex::new(Some(lanes))), "inner-model")
+            .with_telemetry(sink.clone());
+        let reply = sampler.create_message(&ask(0.2)).unwrap();
+        assert_eq!(reply["model"], "older-model");
+        let record = &sink.events()[0].attrs;
+        assert_eq!(record["answered_by"], "older-model");
+        assert!(
+            record["tried"].to_string().contains("not-allowed"),
+            "{record:?}"
+        );
     }
 
     #[test]

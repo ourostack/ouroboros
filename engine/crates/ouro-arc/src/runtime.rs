@@ -2,7 +2,7 @@
 
 use crate::error::{ArcError, Result};
 use crate::retention::{Custody, history_saved};
-use crate::store::{ArcStore, SQLITE_BUSY_TIMEOUT, Tx};
+use crate::store::{ArcStore, KIND_MODEL_BLOCKS, SQLITE_BUSY_TIMEOUT, Tx};
 use crate::util::{from_i64, to_i64};
 use ouro_core::policy::{
     ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStore, StoredApproval,
@@ -1453,7 +1453,8 @@ impl ArcStore {
     }
 
     /// Records the events `take` gives, in order: only their diagnostic metadata, never their
-    /// arbitrary attribute maps. Startup measurements pass the core's content-free schema.
+    /// arbitrary attribute maps. Startup measurements and blocks pass the core's content-free
+    /// schema. A block is also kept for good, as a [`KIND_MODEL_BLOCKS`] record.
     /// An event can come from inside a transaction of this store, so while the
     /// connection is in use, or another process is writing, this neither waits nor calls `take`.
     pub fn record_daemon_events(&self, take: impl FnOnce() -> Vec<TelemetryEvent>) -> Result<()> {
@@ -1491,6 +1492,21 @@ impl ArcStore {
                 turn_id,
                 preparation
             ])?;
+            // The ring above forgets within hours, and blocks are counted over weeks.
+            if let Some(block) = event.block_summary() {
+                let mut body = serde_json::to_value(&block.attrs)?;
+                body["at_ms"] = event.ts_ms.into();
+                let seq = tx.last_insert_rowid();
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO arc_records (kind, path, id, body, generation) \
+                     VALUES (?1, ?1 || '/' || ?2 || '.json', ?2, ?3, 1)",
+                )?
+                .execute(params![
+                    KIND_MODEL_BLOCKS,
+                    format!("{:013}-{seq}", event.ts_ms),
+                    body.to_string()
+                ])?;
+            }
         }
         tx.commit()?;
         Ok(())

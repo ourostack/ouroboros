@@ -36,6 +36,8 @@ pub const KIND_SCHEDULED_TASKS: &str = "scheduled_tasks";
 pub const KIND_PRESENCE: &str = "presence";
 pub const KIND_EVOLUTION_CASES: &str = "evolution_cases";
 pub const KIND_HABIT_RECEIPTS: &str = "habit_receipts";
+/// One for each turn a model provider blocked ([`ArcStore::record_daemon_events`]).
+pub const KIND_MODEL_BLOCKS: &str = "model_blocks";
 pub const KIND_CONTEXT_LOSS_SENTINEL: &str = "context_loss_sentinel";
 
 /// Kinds with their own table. Any other kind string lands in `arc_records`.

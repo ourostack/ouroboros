@@ -294,14 +294,14 @@ impl Race {
 
     /// Whether the turn mends a request that ended this way by itself: it asks again after most
     /// responses with no answer, changes a request that was too long or that the provider can't
-    /// read, and hands one that was blocked to an older model, once and as it is.
+    /// read, and hands one that was blocked to the next model its refusal names, as it is.
     fn can_mend(&self, request: &Asked<'_>) -> bool {
         let ends_turn = self.request.ends_turn;
         match &request.ended {
             Some(Err(ModelError::ContextOverflow(_) | ModelError::InvalidRequest(_))) => {
                 !self.request.is_handed_over()
             }
-            Some(Err(ModelError::RefusedForNow { .. })) => self.request.fallback.is_none(),
+            Some(Err(ModelError::RefusedForNow { .. })) => true,
             Some(Err(_)) => false,
             _ if request
                 .held
@@ -315,11 +315,7 @@ impl Race {
 
     /// Whose end the turn gets when neither answered. Nothing gets around a policy's refusal.
     fn which_end(&self, first: &Asked<'_>, second: &Asked<'_>) -> usize {
-        let refused = |asked: &Asked<'_>| match asked.ended {
-            Some(Err(ModelError::Refused(_))) => true,
-            Some(Err(ModelError::RefusedForNow { .. })) => !self.can_mend(asked),
-            _ => false,
-        };
+        let refused = |asked: &Asked<'_>| matches!(asked.ended, Some(Err(ModelError::Refused(_))));
         usize::from(
             !refused(first) && (refused(second) || !self.can_mend(first) && self.can_mend(second)),
         )

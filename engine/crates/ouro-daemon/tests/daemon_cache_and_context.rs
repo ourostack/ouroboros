@@ -702,11 +702,16 @@ fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() 
 fn blocked() -> ModelError {
     ModelError::RefusedForNow {
         category: "cyber".into(),
-        fallback: ouro_core::ModelFallback {
+        fallback: Box::new(ouro_core::ModelFallback {
             from: "claude-opus-5.6".into(),
             to: "claude-opus-5".into(),
             answered: false,
-        },
+            tried: vec![ouro_core::TriedModel {
+                model: "claude-opus-5.6".into(),
+                outcome: "cyber".into(),
+            }],
+            then: Vec::new(),
+        }),
     }
 }
 

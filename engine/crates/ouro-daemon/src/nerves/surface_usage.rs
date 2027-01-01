@@ -536,6 +536,9 @@ impl TelemetrySink for LedgerSink {
         if let Some(preparation) = preparation {
             summary = preparation;
         }
+        if let Some(block) = event.block_summary() {
+            summary = block;
+        }
         {
             let mut capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
             #[cfg(feature = "test-telemetry")]
