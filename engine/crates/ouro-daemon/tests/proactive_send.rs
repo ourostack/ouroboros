@@ -3310,6 +3310,7 @@ fn a_yes_after_more_talk_runs_only_if_the_chat_says_it_still_goes() {
         (Brought::HoldsBack, "the person", false),
         (Brought::HoldsBack, "another session", false),
         (Brought::HoldsBack, "the turn that asked", false),
+        (Brought::HoldsBack, "a message sent again", false),
     ] {
         let (world, _, scheduler) = match since {
             "the turn that asked" => brought(Brought::Asks("Hold off, the price went up.")),
@@ -3327,6 +3328,11 @@ fn a_yes_after_more_talk_runs_only_if_the_chat_says_it_still_goes() {
             recorder
                 .send(&host, "imessage", chat, line, key, Some("cli:desk"))
                 .unwrap();
+        } else if since == "a message sent again" {
+            world.in_store(
+                "UPDATE side_effect_journal SET attempted_at_ms = attempted_at_ms + 1 \
+                 WHERE rowid = (SELECT min(rowid) FROM side_effect_journal)",
+            );
         } else if since == "the person" {
             world.ari_says("Only if it's under 80 a head.");
         }
