@@ -3236,6 +3236,24 @@ fn a_returning_running_watch_turn_is_not_overwritten_by_an_older_takeover_snapsh
 }
 
 #[test]
+fn a_cancelled_source_keeps_its_owner_after_takeover() {
+    let (w, first, second) = watch_before_loss(false);
+    w.pass(5 * MINUTE, &[&second]);
+    for copy in [&first, &second] {
+        tool_on(copy, "cancel_scheduled_task", json!({"id": "orphan-watch"})).unwrap();
+    }
+    w.pass(MINUTE, &[&first, &second]);
+    let task = first
+        .store
+        .get_scheduled_task("orphan-watch")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(task.machine_id.as_deref(), Some("mini"));
+    assert_eq!(task.status, "cancelled");
+}
+
+#[test]
 fn a_pause_not_yet_published_survives_takeover_and_return_until_explicit_resume() {
     let (w, first, second) = watch_before_loss(true);
     let rec = first
@@ -7998,6 +8016,10 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
     // Its machine goes quiet.
     let (id, job) = watch_on(&first, "sleep 600");
     w.pass(MINUTE, &up);
+    second
+        .store
+        .set_flag("paused", true, w.clock.now_ms())
+        .unwrap();
     w.pass(5 * MINUTE, &[&second]);
     assert_eq!(listed(&second, &id).0, "unknown");
     let list = tool_on(&second, "list_scheduled_tasks", json!({"id": id})).unwrap();
