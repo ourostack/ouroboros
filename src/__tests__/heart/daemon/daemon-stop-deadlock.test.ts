@@ -74,16 +74,10 @@ function makeDaemon(socketPath: string) {
 async function sendDaemonCommandOverRealSocket(
   socketPath: string,
   command: Record<string, unknown>,
-  timeoutMs: number,
-): Promise<{ raw: string; endedAt: number }> {
+): Promise<{ raw: string }> {
   return new Promise((resolve, reject) => {
-    const startedAt = Date.now()
     const client = net.createConnection(socketPath)
     let raw = ""
-    const timer = setTimeout(() => {
-      client.destroy()
-      reject(new Error(`daemon.stop did not respond within ${timeoutMs}ms — DEADLOCK regression`))
-    }, timeoutMs)
 
     client.on("connect", () => {
       client.write(JSON.stringify(command) + "\n")
@@ -92,18 +86,14 @@ async function sendDaemonCommandOverRealSocket(
       raw += chunk.toString("utf-8")
     })
     client.on("end", () => {
-      clearTimeout(timer)
-      resolve({ raw, endedAt: Date.now() - startedAt })
+      resolve({ raw })
     })
-    client.on("error", (err) => {
-      clearTimeout(timer)
-      reject(err)
-    })
+    client.on("error", reject)
   })
 }
 
-async function sendDaemonStopOverRealSocket(socketPath: string, timeoutMs: number): Promise<{ raw: string; endedAt: number }> {
-  return sendDaemonCommandOverRealSocket(socketPath, { kind: "daemon.stop" }, timeoutMs)
+async function sendDaemonStopOverRealSocket(socketPath: string): Promise<{ raw: string }> {
+  return sendDaemonCommandOverRealSocket(socketPath, { kind: "daemon.stop" })
 }
 
 describe("daemon.stop deadlock regression", () => {
@@ -119,7 +109,7 @@ describe("daemon.stop deadlock regression", () => {
     daemons = []
   })
 
-  it("daemon.stop sent over a real socket completes within 2s and does not deadlock", async () => {
+  it("daemon.stop sent over a real socket does not deadlock", async () => {
     socketPath = tmpSocketPath("daemon-stop-deadlock")
     const daemon = makeDaemon(socketPath)
     daemons.push(daemon)
@@ -129,13 +119,10 @@ describe("daemon.stop deadlock regression", () => {
     // With the deadlock present, the server is stuck in `await server.close()`
     // (which is waiting for THIS connection to close), so flushResponse
     // never runs `connection.end(response)`, so the client never sees `end`,
-    // so this promise hangs until the timeout fires.
-    const result = await sendDaemonStopOverRealSocket(socketPath, 2_000)
-
-    // The connection should have closed cleanly (response may be either an
-    // empty close or a valid JSON response — the socket-client treats both
-    // as success for daemon.stop).
-    expect(result.endedAt).toBeLessThan(2_000)
+    // so this promise hangs until the test's own limit.
+    // The response may be either an empty close or a valid JSON response: the
+    // socket-client treats both as success for daemon.stop.
+    await sendDaemonStopOverRealSocket(socketPath)
   })
 
   it("daemon.stop responds to back-to-back daemon.status + daemon.stop without hanging", async () => {
@@ -147,20 +134,11 @@ describe("daemon.stop deadlock regression", () => {
     await daemon.start()
 
     // First: status request, completes normally.
-    const statusResult = await new Promise<string>((resolve, reject) => {
-      const client = net.createConnection(socketPath)
-      let raw = ""
-      const timer = setTimeout(() => { client.destroy(); reject(new Error("status timeout")) }, 2_000)
-      client.on("connect", () => client.write(JSON.stringify({ kind: "daemon.status" }) + "\n"))
-      client.on("data", (chunk) => { raw += chunk.toString("utf-8") })
-      client.on("end", () => { clearTimeout(timer); resolve(raw) })
-      client.on("error", (err) => { clearTimeout(timer); reject(err) })
-    })
-    expect(statusResult.length).toBeGreaterThan(0)
+    const statusResult = await sendDaemonCommandOverRealSocket(socketPath, { kind: "daemon.status" })
+    expect(statusResult.raw.length).toBeGreaterThan(0)
 
     // Then: stop request, must not deadlock.
-    const stopResult = await sendDaemonStopOverRealSocket(socketPath, 2_000)
-    expect(stopResult.endedAt).toBeLessThan(2_000)
+    await sendDaemonStopOverRealSocket(socketPath)
   })
 
   it("removes the socket path when this daemon still owns it during stop", async () => {
@@ -247,7 +225,7 @@ describe("daemon.stop deadlock regression", () => {
 
     await daemon.start()
 
-    const statusResult = await sendDaemonCommandOverRealSocket(socketPath, { kind: "daemon.status" }, 2_000)
+    const statusResult = await sendDaemonCommandOverRealSocket(socketPath, { kind: "daemon.status" })
     expect(statusResult.raw).toContain('"ok":true')
   })
 })

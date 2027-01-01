@@ -4,6 +4,7 @@ import { parseLinkCode } from "../../mind/friend-link-codes"
 import { htmlToText } from "../../repertoire/tools-web"
 import { parseTeamsQuotedReply } from "../../senses/teams"
 import { htmlBodyText } from "../../util/html-text"
+import { expectLinearTime } from "../test-helpers/linear-time"
 
 describe("the words in HTML", () => {
   it("reads what a browser would show", () => {
@@ -14,12 +15,12 @@ describe("the words in HTML", () => {
   })
 
   it("reads long text in linear time, wherever it comes from", () => {
-    const started = performance.now()
-    for (const part of ["<", "<p ", "<!--", "<script>", "<title", "<nav>", "\r", "\u00a0"]) htmlToText(part.repeat(200_000))
-    expect(parseLinkCode("<".repeat(200_000))).toBeNull()
-    expect(shieldDelegatedBanner("[".repeat(200_000))).toBe("[".repeat(200_000))
-    const quote = `<blockquote itemtype="http://schema.skype.com/Reply">${"<p itemprop=\"preview\"".repeat(2_000)}</blockquote>`
-    expect(parseTeamsQuotedReply([{ contentType: "text/html", content: quote }], {})).toBeUndefined()
-    expect(performance.now() - started).toBeLessThan(5_000)
+    for (const part of ["<", "<p ", "<!--", "<script>", "<title", "<nav>", "\r", "\u00a0"]) expectLinearTime((length) => { htmlToText(part.repeat(length)) }, 100_000)
+    expectLinearTime((length) => expect(parseLinkCode("<".repeat(length))).toBeNull(), 100_000)
+    expectLinearTime((length) => expect(shieldDelegatedBanner("[".repeat(length))).toBe("[".repeat(length)), 100_000)
+    expectLinearTime((length) => {
+      const quote = `<blockquote itemtype="http://schema.skype.com/Reply">${"<p itemprop=\"preview\"".repeat(length)}</blockquote>`
+      expect(parseTeamsQuotedReply([{ contentType: "text/html", content: quote }], {})).toBeUndefined()
+    }, 2_000)
   })
 })

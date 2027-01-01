@@ -156,16 +156,16 @@ describe("startApprovalRelaySocket", () => {
   }
 
   /** Streams `total` bytes with no newline and resolves when the server closes the connection, whatever the client saw. */
-  function flood(socketPath: string, total: number): Promise<string> {
+  function flood(socketPath: string, total: number): Promise<{ seen: string; sent: number }> {
     return new Promise((resolve) => {
       const socket = net.createConnection(socketPath)
       let data = ""
       socket.setEncoding("utf8")
       socket.on("data", (chunk: string) => { data += chunk })
       socket.on("error", () => undefined)
-      socket.on("close", () => resolve(data))
       const chunk = "x".repeat(64 * 1024)
       let sent = 0
+      socket.on("close", () => resolve({ seen: data, sent }))
       const pump = (): void => {
         while (sent < total && !socket.destroyed) {
           sent += chunk.length
@@ -221,7 +221,7 @@ describe("startApprovalRelaySocket", () => {
   it("refuses a request over 256 KiB", async () => {
     const handle = vi.fn(async () => "denied" as const)
     const socketPath = await listen(handle)
-    const seen = await flood(socketPath, 300 * 1024)
+    const { seen } = await flood(socketPath, 300 * 1024)
     expect(seen === "" || seen === '{"reply":"refused:malformed_request"}\n').toBe(true)
     expect(handle).not.toHaveBeenCalled()
   })
@@ -229,9 +229,9 @@ describe("startApprovalRelaySocket", () => {
   it("stops reading and drops a client that keeps streaming past the limit, without stalling", async () => {
     const handle = vi.fn(async () => "denied" as const)
     const socketPath = await listen(handle)
-    const started = Date.now()
-    const seen = await flood(socketPath, 16 * 1024 * 1024)
-    expect(Date.now() - started).toBeLessThan(5_000)
+    const total = 16 * 1024 * 1024
+    const { seen, sent } = await flood(socketPath, total)
+    expect(sent).toBeLessThan(total)
     expect(seen === "" || seen === '{"reply":"refused:malformed_request"}\n').toBe(true)
     expect(handle).not.toHaveBeenCalled()
     // The server still answers the next client at once.
