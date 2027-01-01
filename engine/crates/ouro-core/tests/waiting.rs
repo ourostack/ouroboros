@@ -624,6 +624,10 @@ struct Thinker {
     turn: CancelToken,
     words_asked: AtomicUsize,
     words_begun: Arc<AtomicUsize>,
+    /// Whether a word is asked for only after a request that had said nothing.
+    word_follows: bool,
+    /// What each request but those for a word was sent.
+    stepped: Mutex<Vec<Vec<ContentBlock>>>,
 }
 
 const ASKED: &str = "you haven't written to them since they wrote";
@@ -698,11 +702,28 @@ impl Thinker {
 
 impl ModelExecutor for Thinker {
     fn complete(&self, req: &ModelRequest, token: &CancelToken) -> Result<ModelStream, ModelError> {
+        assert!(Turn::current().is_some(), "asked outside its turn");
         let asked = req.messages.last().unwrap().text().contains(ASKED);
+        let sent = req.messages.iter().flat_map(|m| m.content.clone());
+        let mut sent: Vec<_> = sent.collect();
+        if asked && self.word_follows {
+            // The thread of the request before it may start late, and would then take the answer
+            // meant for the step after.
+            sent.pop();
+            let came = |before: &[Vec<ContentBlock>]| match req.beside_another {
+                true => before.contains(&sent),
+                false => !before.is_empty(),
+            };
+            while !came(&self.stepped.lock().unwrap()) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         let answers = if asked { &self.words } else { &self.steps };
         let answer = answers.lock().unwrap().pop_front();
         if asked {
             self.words_asked.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.stepped.lock().unwrap().push(sent);
         }
         self.answer(answer.expect("no answer left"), asked, req, token)
     }
@@ -783,6 +804,8 @@ fn speak_on(
         turn: cancel.clone(),
         words_asked: AtomicUsize::default(),
         words_begun: Arc::default(),
+        word_follows: !within.is_zero(),
+        stepped: Mutex::default(),
     };
     let tools = Kept(Mutex::default(), cancel.clone());
     let (hooks, policy, approvals, sink) = (
@@ -1413,7 +1436,9 @@ fn what_they_write_after_the_word_is_answered_after_the_promised_answer() {
     let word = Says(words_with_more(false).remove(0));
     let late = OnceWordBegan(Box::new(TakenAsTheyWrite(says("At 4."))));
     let again = calls("", &[self::word("again", false), ("r1", "rest", json!({}))]);
-    let ran = speak(ari(false), SOON, vec![word], vec![late, Says(again)]);
+    // What they wrote is owed a word too, if the step after it takes this long.
+    let within = Duration::from_millis(500);
+    let ran = speak(ari(false), within, vec![word], vec![late, Says(again)]);
     assert!(format!("{:?}", ran.history).contains("and this"));
     assert_eq!(ran.answered, [WORD, STEP, STEP]);
     assert_eq!(reached(&ran)[1..], ["At 4.", "on it"]);
