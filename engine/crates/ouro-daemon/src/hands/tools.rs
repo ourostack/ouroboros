@@ -2975,7 +2975,7 @@ impl ToolExecutor for DaemonTools {
             .refusing_guests(),
             ToolDescriptor::new(
                 "arc_query",
-                "Query your memory, `state/ouro.db`, read-only with secrets redacted. Row JSON fields and names like `ts`, `sense` and `session_id` work as columns: `SELECT received_at, sense, conversation_id, text, answer FROM inbound_journal` (what people wrote and your terminal/MCP answer). An unrecorded `answer` is null, not proof of no reply; older answers aren't backfilled. `read_as` says where each came from. To search by words, use `look_up`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`. Needs Own or Family trust.",
+                "Query `state/ouro.db`, read-only, secrets redacted. JSON fields and aliases `ts`, `sense`, `session_id` are columns: `SELECT received_at, sense, conversation_id, text, answer FROM inbound_journal`. Null `answer` means unrecorded, not proof of no reply; older answers aren't backfilled. `read_as` says where rows came from. For word search use `look_up`. Before reporting app state, check newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, or `appstore <app> build` for TestFlight. Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
