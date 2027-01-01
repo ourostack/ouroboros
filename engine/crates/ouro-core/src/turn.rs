@@ -6077,6 +6077,11 @@ fn record_block(
     );
 }
 
+/// How long a turn that has read news holds its answer back for people who keep writing.
+/// 8 s: this change's author 01-01, so news is said within 15 s in a room that never pauses when
+/// an answer takes 2 s; a guess, not measured.
+const NEWS_GIVES_WAY_MS: u64 = 8_000;
+
 /// Runs the turn's steps. Once the model is blocked, `fallback` holds who answers the rest of the
 /// turn, and the category it was for.
 fn drive_on(
@@ -6108,8 +6113,8 @@ fn drive_on(
     // Whether nobody has been shown the start of a reply the output limit cut: one that has read
     // news is shown whole.
     let mut kept_back = deps.cancel.read_news();
-    // Whether the last answer was held back because somebody wrote while it was written.
-    let mut overtaken = false;
+    // When it first held back an answer because somebody had written meanwhile, in a run of them.
+    let mut held_since = None;
     // A resumed reply is streamed again from its start.
     if let (false, Some(so_far), Some(cb)) = (
         wrote || kept_back,
@@ -6224,10 +6229,14 @@ fn drive_on(
         deps.cancel.set_ready(true);
         // A continuation streams straight on from the cut-off text, with no step separator.
         let mut separate = emitted_prior_step && (!continuing || kept_back);
-        // What a turn says once it has read news is shown when nobody has written meanwhile. Only
-        // once in a row: where somebody always has, the news would never be said. Words that come
-        // during the second answer get a turn of their own.
-        let held = deps.cancel.read_news() && steps_left && !overtaken;
+        // What a turn says once it has read news is shown when nobody has written meanwhile: they
+        // may have said to stop. Where somebody always has, the news would never be said, so an
+        // answer begun this long after the first goes out, and words that come during it get a
+        // turn of their own. Counted to its start, so a slow model's second answer still waits.
+        let now_ms = deps.clock.now_ms();
+        let held = deps.cancel.read_news()
+            && steps_left
+            && held_since.is_none_or(|since| now_ms.saturating_sub(since) < NEWS_GIVES_WAY_MS);
         // The start of a reply is kept until the rest of it is there, unless its readers have some
         // of it already, or it won't be gone on with.
         let keeps = |resp: &crate::ModelResponse| {
@@ -6239,6 +6248,7 @@ fn drive_on(
                 && (continuing || text.trim().is_empty() || !crate::is_silent_reply(&text))
                 && !breaker.is_last_cut(&text)
         };
+        let mut overtaken;
         let mut response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.
@@ -6402,8 +6412,10 @@ fn drive_on(
         if overtaken {
             deps.telemetry
                 .emit(event(deps, cfg, "news_reply_overtaken", Level::Info));
+            held_since.get_or_insert_with(|| deps.clock.now_ms());
             continue;
         }
+        held_since = None;
         crate::message::keep_only_said(&mut response.blocks, continuing);
         let first = response.blocks.iter_mut().find_map(|b| match b {
             ContentBlock::Text { text, .. } => Some(text),
