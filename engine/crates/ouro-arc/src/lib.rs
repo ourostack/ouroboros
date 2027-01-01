@@ -15,6 +15,7 @@
 mod backoff;
 mod backup;
 mod bundle;
+mod chat_secrets;
 mod error;
 mod export;
 mod family_requests;
@@ -49,6 +50,7 @@ pub use backup::{
 pub use bundle::{
     ENGINE_V2, RollbackReceipt, assert_state_ignored, rollback_to_v1, update_bundle_runtime_version,
 };
+pub use chat_secrets::with_hidden_history;
 pub use error::{ArcError, Result};
 pub use export::{
     DebouncedSnapshotExporter, ExportOptions, ExportReceipt, SUMMARY_FILE, export_snapshots,
