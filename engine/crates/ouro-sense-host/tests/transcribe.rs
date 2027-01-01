@@ -315,13 +315,14 @@ fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
     std::fs::write(&model, "another").unwrap();
     let err = w.set_up().unwrap_err();
     assert!(
-        err.ends_with("what came is not the file it should be"),
+        err.contains("what came is not the file it should be; not downloaded again for a day"),
         "{err}"
     );
-    // Only why it failed is left, for doctor.
+    // Only why it failed is left, for doctor and for the day until the next download.
     let why = models.join("ggml-large-v3-turbo-q5_0.why");
     assert_eq!(std::fs::read_to_string(why).unwrap(), err);
-    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 1);
+    assert!(models.join(format!("{}.held", w.model.sha256)).exists());
+    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 2);
     assert_eq!(w.waiting_for_model(), Some(Waiting::Failed(err)));
 
     // Tools someone installs by hand while the daemon runs are found by the next voice note.

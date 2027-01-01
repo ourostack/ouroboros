@@ -102,7 +102,7 @@ impl Ffmpeg {
         }
     }
 
-    /// Removes what an unfinished download left, for an agent nobody sends photos to. Only Linux
+    /// Removes what an unfinished download left, for an agent that needs none. Only Linux
     /// keeps a lock that says whether another agent is at it.
     pub fn clear_download() {
         #[cfg(target_os = "linux")]

@@ -171,6 +171,13 @@ mod tests {
         );
     }
 
+    /// Makes `file` look an hour old.
+    fn age(file: &Path) {
+        let then = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(then).unwrap();
+    }
+
     fn fixture(home: &Path, version: &str) -> Linux {
         let bin = home.join("release/bin");
         program(&bin, "ffmpeg", "n9.1-7-gb19b76de55-20261130");
@@ -295,19 +302,22 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let linux = fixture(home.path(), "9.1");
         let (build, to) = linux.install.as_ref().unwrap();
-        let why = build
-            .unpack_checked(to, |_| Err("cannot start ffprobe".into()))
-            .unwrap_err();
+        let failed = || {
+            build
+                .unpack_checked(to, |_| Err("cannot start ffprobe".into()))
+                .unwrap_err()
+        };
+        failed();
+        age(&to.with_extension("tar.xz"));
+        let why = failed();
         assert_eq!(
             linux.missing().unwrap().1,
             Some(Waiting::Failed(why.clone()))
         );
         assert!(!to.with_extension("tar.xz").exists());
         // Gone from where it comes from, so a download would fail in other words.
-        let source = home.path().join("pair-9.1.tar.xz");
-        std::fs::rename(&source, to.with_extension("tar.xz")).unwrap();
+        std::fs::remove_file(home.path().join("pair-9.1.tar.xz")).unwrap();
         assert_eq!(linux.get().unwrap_err(), why);
-        assert!(!to.with_extension("tar.xz").exists());
 
         let linux = fixture(home.path(), "9.2");
         let (_, to) = linux.install.as_ref().unwrap();
@@ -333,6 +343,7 @@ mod tests {
         let (archive, why) = (to.with_extension("tar.xz"), to.with_extension("why"));
         std::fs::write(&archive, "bytes").unwrap();
         std::fs::write(&why, "could not unpack").unwrap();
+        age(&archive);
         let other = lock_file(to).unwrap();
         other.lock().unwrap();
         linux.clear();

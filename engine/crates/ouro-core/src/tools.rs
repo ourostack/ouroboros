@@ -32,6 +32,15 @@ fn node() -> Download {
     }
 }
 
+/// Whether `file` has been here for an hour, so nobody is still bringing it or about to get past a
+/// passing fault with it, such as a full disk.
+fn stale(file: &Path) -> bool {
+    // 1 h: Claude 2027-01-01, longer than a download or a busy spell, short enough for a small disk; guess.
+    const KEEP: Duration = Duration::from_secs(60 * 60);
+    (std::fs::metadata(file).and_then(|f| f.modified()))
+        .is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago >= KEEP))
+}
+
 fn why_file(to: &Path) -> PathBuf {
     to.with_extension("why")
 }
@@ -62,8 +71,9 @@ impl Unpacker {
     }
 
     /// Whichever way opens a small `.tar.xz` here. Busybox's tar often can't read one by itself.
+    /// The sample asks for a 256 MiB dictionary, as FFmpeg's builds do: BusyBox's own xz stops at 64.
     fn for_xz(tar: PathBuf, xz: PathBuf) -> Result<Self, String> {
-        let io = |e: std::io::Error| e.to_string();
+        let io = |e| format!("could not try to open a .tar.xz in the temporary folder: {e}");
         let scratch = tempfile::tempdir().map_err(io)?;
         let sample = scratch.path().join("sample.tar.xz");
         std::fs::write(&sample, include_bytes!("sample.tar.xz")).map_err(io)?;
@@ -81,8 +91,8 @@ impl Unpacker {
             }
         }
         Err(format!(
-            "cannot open a .tar.xz on this computer, so nothing was downloaded; install xz \
-             (tar alone: {}; with xz: {})",
+            "this computer cannot open the .tar.xz it needs, so it was not downloaded; install \
+             XZ Utils (BusyBox's own xz is not enough) (tar alone: {}; with xz: {})",
             why[0], why[1]
         ))
     }
@@ -263,8 +273,8 @@ impl Download {
         to.with_file_name(format!("{}.held", self.sha256))
     }
 
-    /// Why all of it came and was no use, if that was lately. The same bytes would fail the same
-    /// way, and each try costs the whole download.
+    /// Why all of it came and was no use, if that was lately. Each new try would cost the whole
+    /// download.
     fn held(&self, to: &Path) -> Option<String> {
         // 24 h: Claude 2027-01-01, one wasted download of 50 MB a day, not one a minute; guess, not measured.
         const HOLD: Duration = Duration::from_secs(24 * 60 * 60);
@@ -272,7 +282,8 @@ impl Download {
         let since = std::fs::metadata(&file).ok()?.modified().ok()?;
         // A time still to come is from before the clock was set right, so it holds nothing.
         since.elapsed().ok().filter(|ago| *ago < HOLD)?;
-        std::fs::read_to_string(file).ok()
+        // A full disk can leave it empty.
+        (std::fs::read_to_string(file).ok()).filter(|why| !why.is_empty())
     }
 
     fn hold(&self, to: &Path, why: String) -> String {
@@ -287,8 +298,13 @@ impl Download {
 
     /// Removes what an unfinished download for `to` left. The caller holds the lock its installs take.
     pub fn clear(&self, to: &Path) {
-        for file in [self.archive(to), self.part(to)] {
+        let files = [self.archive(to), self.part(to)];
+        for file in files.iter().filter(|file| stale(file)) {
             let _ = std::fs::remove_file(file);
+        }
+        // Another agent rests between its tries without the lock, and goes on with what it has.
+        if files.iter().any(|file| file.exists()) {
+            return;
         }
         // Another agent may still want it, so the day it waits goes on.
         if self.held(to).is_none() {
@@ -419,7 +435,9 @@ impl Download {
         std::fs::rename(&part, to).or_else(|e| match to.is_file() {
             true => Ok(()),
             false => Err(fail(e.to_string())),
-        })
+        })?;
+        let _ = std::fs::remove_file(self.hold_file(to));
+        Ok(())
     }
 
     /// Downloads an archive and puts the one folder in it at `to`, whole or not at all.
@@ -435,13 +453,14 @@ impl Download {
     fn download_and_unpack(&self, to: &Path, check: Option<CheckPrograms>) -> Result<(), String> {
         let archive = self.archive(to);
         if let Some(why) = self.held(to) {
-            let _ = std::fs::remove_file(&archive);
             return Err(why);
         }
         // Before the download, which is no use to a computer that can't open it.
         let unpacker = if self.url.ends_with(".tar.xz") {
             Unpacker::for_xz(Unpacker::tar(), program("xz")).inspect_err(|_| {
-                let _ = std::fs::remove_file(&archive);
+                if stale(&archive) {
+                    let _ = std::fs::remove_file(&archive);
+                }
             })?
         } else {
             Unpacker {
@@ -449,10 +468,20 @@ impl Download {
                 xz: None,
             }
         };
-        // One that is here was left by a try that was cut off, or by an older build.
+        // An earlier try may have left it here.
         if !self.is(&archive) {
-            let _ = std::fs::remove_file(&archive);
+            if let Err(e) = std::fs::remove_file(&archive)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("could not remove {}: {e}", archive.display()));
+            }
             self.download(&archive)?;
+            if !self.is(&archive) {
+                return Err(format!(
+                    "{} is not the file it should be",
+                    archive.display()
+                ));
+            }
         }
         let unpacked = (|| {
             let io = |e: std::io::Error| e.to_string();
@@ -484,17 +513,18 @@ impl Download {
             }
             std::fs::rename(made, to).map_err(io)
         })();
-        let _ = std::fs::remove_file(&archive);
         if unpacked.is_ok() {
+            let _ = std::fs::remove_file(&archive);
             let _ = std::fs::remove_file(self.hold_file(to));
         }
         unpacked.map_err(|e| {
             let why = format!("could not unpack {}: {e}", archive.display());
-            // Another agent's daemon may have put it there and removed the archive meanwhile.
-            if check.is_none() && to.is_dir() {
-                why
-            } else {
+            // The next tries use the same archive, for an hour. What fails for that long won't pass.
+            if stale(&archive) {
+                let _ = std::fs::remove_file(&archive);
                 self.hold(to, why)
+            } else {
+                why
             }
         })
     }
@@ -549,8 +579,7 @@ mod tests {
         assert!(why.contains("could not unpack"), "{why}");
         let mut files = left();
         files.sort();
-        assert_eq!(files, [format!("{}.held", sum(&broken)), "node.why".into()]);
-        std::fs::remove_file(home.join("tools").join(&files[0])).unwrap();
+        assert_eq!(files, ["node.tar.gz", "node.why"]);
         assert_eq!(tools(&broken).waiting("node"), Some(Waiting::Failed(why)));
 
         let tools = tools(&archive);
@@ -608,9 +637,17 @@ mod tests {
     fn an_archive_that_cannot_be_used_leaves_the_disk_and_is_not_downloaded_again_for_a_day() {
         let home = tempfile::tempdir().unwrap();
         let (build, to) = packed(home.path());
-        let why = build
-            .unpack_checked(&to, |_| Err("cannot start ffprobe".into()))
-            .unwrap_err();
+        let failed = || {
+            build
+                .unpack_checked(&to, |_| Err("cannot start ffprobe".into()))
+                .unwrap_err()
+        };
+        // Within the hour it may pass, as on a full disk, so the next try has the archive.
+        let why = failed();
+        assert_eq!(left(&to), ["pair.tar.gz", "pair.why"]);
+        assert!(!why.contains(".held"), "{why}");
+        age(&build.archive(&to), 3600);
+        let why = failed();
         let held = format!("{}.held", build.sha256);
         assert!(why.contains("cannot start ffprobe"), "{why}");
         assert!(why.contains(&held), "says how to try sooner: {why}");
@@ -630,11 +667,36 @@ mod tests {
             std::time::SystemTime::now() + day,
         ] {
             let _ = std::fs::remove_dir_all(&to);
-            let file = std::fs::File::create(home.path().join("tools").join(&held)).unwrap();
+            build.hold(&to, "no use".into());
+            let file = std::fs::File::options()
+                .write(true)
+                .open(home.path().join("tools").join(&held))
+                .unwrap();
             file.set_modified(at).unwrap();
             build.unpack_checked(&to, |_| Ok(())).unwrap();
             assert_eq!(left(&to), ["pair"]);
         }
+        // One that a full disk left empty gives no reason, so it holds nothing.
+        std::fs::remove_dir_all(&to).unwrap();
+        std::fs::write(home.path().join("tools").join(&held), "").unwrap();
+        build.unpack_checked(&to, |_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_archive_that_cannot_be_removed_is_never_unpacked() {
+        let home = tempfile::tempdir().unwrap();
+        let (build, to) = packed(home.path());
+        std::fs::create_dir_all(build.archive(&to)).unwrap();
+        let why = build.unpack(&to).unwrap_err();
+        assert!(why.contains("could not remove"), "{why}");
+        assert!(!to.exists());
+    }
+
+    /// Makes `file` look as if it was last written `secs` ago.
+    fn age(file: &Path, secs: u64) {
+        let then = std::time::SystemTime::now() - Duration::from_secs(secs);
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(then).unwrap();
     }
 
     #[test]
@@ -689,7 +751,11 @@ mod tests {
 
         let why = |tar: &Path, xz: &Path| Unpacker::for_xz(tar.into(), xz.into()).err().unwrap();
         let said = why(&plain, Path::new("/no/xz"));
-        for words in ["invalid tar magic", "xz could not start", "install xz"] {
+        for words in [
+            "invalid tar magic",
+            "xz could not start",
+            "install XZ Utils",
+        ] {
             assert!(said.contains(words), "{said}");
         }
         let broken = script(home.path(), "broken", "echo corrupt >&2; exit 1");
@@ -710,8 +776,14 @@ mod tests {
         assert!(!build.left_over(&to));
         let held = build.hold(&to, "no use".into());
         build.note(&to, Err(held)).unwrap_err();
-        for file in [build.part(&to), build.archive(&to)] {
+        let files = [build.part(&to), build.archive(&to)];
+        for file in &files {
             std::fs::write(file, "bytes").unwrap();
+        }
+        build.clear(&to);
+        assert_eq!(left(&to).len(), 4, "another agent may be at it");
+        for file in &files {
+            age(file, 3600);
         }
         build.clear(&to);
         let hold = format!("{}.held", build.sha256);
