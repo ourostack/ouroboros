@@ -135,7 +135,8 @@ class Copy:
     def ready(self) -> bool:
         if self.daemon.poll() is not None:
             raise RuntimeError(f"{self.label}: released daemon exited during startup")
-        if self.descriptor() is None:
+        desc = self.descriptor()
+        if desc is None or desc.get("pid") != self.daemon.pid:
             return False
         try:
             status, body = self.control("GET", "/v1/health")
