@@ -107,7 +107,7 @@ struct Passage {
     said: Option<String>,
     /// It is from the log, or from what a peer's board says people said: the newest comes first.
     dated: bool,
-    /// It is the last a person said there, which may have changed what they said before.
+    /// It is among the last people said there, which may have changed what they said before.
     newest: bool,
 }
 
@@ -301,6 +301,8 @@ struct Line {
     start: String,
     /// What comes under `start`.
     under: Option<String>,
+    /// It quotes a person.
+    quotes: bool,
     /// The file it is from, unless a peer has it.
     file: Option<String>,
     shown: bool,
@@ -915,20 +917,20 @@ impl Card {
         mut passages: Vec<Passage>,
         people: &[String],
     ) -> Self {
-        // Two words in quotes are seldom an instruction, but the last ones may be "stop": they count
-        // beside the last that are longer.
-        let (mut short, mut long) = (false, false);
+        // The last [`RULINGS`] of the log, from the newest back. Two words in quotes are seldom an
+        // instruction, but one may be "stop": those between count beside them.
+        let mut heard: Vec<String> = Vec::new();
+        let mut left = RULINGS;
         for p in &mut passages {
-            p.said = quote(&p.text, people, 3);
-            if !p.dated || long {
-                continue;
+            let recent = p.dated && left > 0;
+            p.said = quote(&p.text, people, if recent { 1 } else { 3 });
+            if let Some(said) = p.said.as_ref().filter(|_| recent)
+                && !heard.iter().any(|h| h.contains(said))
+            {
+                p.newest = true;
+                left -= usize::from(said.split_whitespace().count() > 2);
+                heard.push(said.clone());
             }
-            long = p.said.is_some();
-            if !long && !short {
-                p.said = quote(&p.text, people, 1);
-                short = p.said.is_some();
-            }
-            p.newest = p.said.is_some();
         }
         passages.retain(|p| p.newest || p.text.split_whitespace().count() > 3);
         // The card's passages share one copy of each word.
@@ -1107,11 +1109,16 @@ impl Desk {
         let mut order = turn(&excerpt, Rank::Newest);
         let said = turn(&excerpt, Rank::Said);
         // A person's newest words, and the first that fit, are shown however long they are.
-        let always: Vec<usize> = order.iter().chain(said.first()).copied().collect();
+        // told: the excerpt says how many lines had no room, and where they are
+        let always: Vec<usize> = order.iter().take(2).chain(said.first()).copied().collect();
+        let newest = order.clone();
         order.extend(said);
         order.extend(turn(&excerpt, Rank::Next));
         order.extend((0..changed.len()).map(|at| lines + at));
         order.extend(turn(&excerpt, Rank::Rest));
+        let quotes: Vec<bool> = (excerpt.iter().flat_map(|e| &e.lines))
+            .map(|l| l.quotes && l.rank != Rank::Next)
+            .collect();
         let own = changed.iter().position(|c| c.own);
         let mut show = |at: usize, shown: bool| {
             match &mut excerpt {
@@ -1126,9 +1133,15 @@ impl Desk {
             show(lines + own, false);
             over
         });
+        // Older words don't show without the newer ones that may have changed them.
+        let mut left_out = false;
         for at in order {
+            if left_out && quotes.get(at) == Some(&true) {
+                continue;
+            }
             if show(at, true) > CARD_TOKENS && !always.contains(&at) {
                 show(at, false);
+                left_out |= newest.contains(&at);
             }
         }
         // Nobody here can open a peer's card, so each turn shows one even over the budget.
@@ -1161,21 +1174,27 @@ impl Desk {
     ) -> Option<Excerpt> {
         let card = self.best(topic)?;
         let clean = |text: &str| neutralize_turn_context_tags(&redactor.redact(text)).into_owned();
-        // The newest words always stay, in the line they came in. An older line that quotes them too
-        // may say something else.
-        let newest = card.passages.iter().filter(|p| p.newest);
-        let mut heard: Vec<&str> = newest.filter_map(|p| p.said.as_deref()).collect();
-        let mut shown: Vec<(usize, &Passage)> = Vec::new();
-        for (at, p) in card.passages.iter().enumerate() {
-            let Some(said) = &p.said else { continue };
-            // The log and the card often quote the same words.
-            if p.newest || !heard.iter().any(|h| h.contains(said.as_str())) {
-                heard.push(said);
-                shown.push((at, p));
-            }
-        }
-        shown.sort_by_key(|(_, p)| (!p.newest, self.fits(p, topic) <= 0.0));
-        let past = shown.split_off(shown.len().min(RULINGS));
+        // The newest in the log come first, then what fits best before the rest: an older line that
+        // quotes them too may say something else.
+        let (newest, rest): (Vec<_>, Vec<_>) = (card.passages.iter().enumerate())
+            .filter(|(_, p)| p.said.is_some())
+            .partition(|(_, p)| p.newest);
+        // The log and the card often quote the same words.
+        let said = |p: &'_ Passage| p.said.clone().unwrap_or_default();
+        let mut heard: Vec<String> = newest.iter().map(|(_, p)| said(p)).collect();
+        let mut rest: Vec<(usize, &Passage)> = rest
+            .into_iter()
+            .filter(|(_, p)| {
+                let new = !heard.iter().any(|h| h.contains(&said(p)));
+                heard.extend(new.then(|| said(p)));
+                new
+            })
+            .collect();
+        rest.sort_by_key(|(_, p)| self.fits(p, topic) <= 0.0);
+        let room = RULINGS.saturating_sub(newest.len()).max(1);
+        let past = rest.split_off(rest.len().min(room));
+        let mut shown = newest;
+        shown.extend(rest);
         shown.sort_by_key(|(at, _)| *at);
         let mut shown: Vec<&Passage> = shown.into_iter().map(|(_, p)| p).collect();
         let seen_line = |line: &str| {
@@ -1244,6 +1263,7 @@ impl Desk {
                 },
                 start,
                 under,
+                quotes: p.said.is_some(),
                 file: file_of(p),
                 shown: false,
             }
@@ -1350,7 +1370,16 @@ impl Desk {
             return news;
         }
         let had = plain(&format!("{named}{held}"));
-        news.retain(|c| !had.contains(&plain(&c.news)));
+        // Two cards can have the same step, and then one of them having been shown says nothing of
+        // the other.
+        let steps: Vec<String> = news.iter().map(|c| plain(&c.news)).collect();
+        news.retain(|c| {
+            let step = plain(&c.news);
+            match steps.iter().filter(|s| **s == step).count() {
+                1 => !had.contains(&step),
+                _ => !had.contains(&plain(&format!("{}{}", c.start, c.news))),
+            }
+        });
         news.sort_by_key(|c| std::cmp::Reverse(c.at));
         news
     }

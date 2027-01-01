@@ -123,13 +123,14 @@ fn shared(friends: &[FriendRecord], serves: &[String]) -> Vec<String> {
     names.filter(|name| !others.contains(name)).collect()
 }
 
-/// What `line` quotes one of `people` saying, and nothing else on it. The sentence up to the quote
-/// must name them and nobody else, so that no one else's words go out as theirs.
-fn words(line: &str, people: &[String]) -> Option<String> {
+/// What `line` quotes `people` saying, in order, and nothing else on it. The sentence up to a quote
+/// must name one of them and nobody else, so that no one else's words go out as theirs.
+fn words(line: &str, people: &[String]) -> Vec<String> {
     let pieces: Vec<&str> = line.split(['"', '\u{201c}', '\u{201d}']).collect();
     // Each with the quote after it, if that closes on this line.
     let closed = &pieces[..(pieces.len() - 1) / 2 * 2];
-    closed.as_chunks().0.iter().find_map(|[before, said]| {
+    let closed = closed.as_chunks().0.iter();
+    let said = closed.filter_map(|[before, said]| {
         let sentence = before.rsplit(". ").next()?;
         let mut names = sentence
             .split(|c: char| !c.is_alphanumeric())
@@ -137,7 +138,8 @@ fn words(line: &str, people: &[String]) -> Option<String> {
         let name = names.next().filter(|_| names.next().is_none())?;
         let theirs = people.iter().any(|p| p == name) && said.split_whitespace().count() > 2;
         theirs.then(|| format!("{name}: \"{said}\""))
-    })
+    });
+    said.collect()
 }
 
 /// Retain only what a peer could see, not every log in the look-back window. Which
@@ -197,7 +199,7 @@ fn lesson(line: &str, friends: &[FriendRecord], people: &[String]) -> Option<Str
     if names_others(line, friends, people) {
         return None;
     }
-    let theirs = words(line, people).unwrap_or_default();
+    let theirs = words(line, people).into_iter().next().unwrap_or_default();
     let pieces = line.split(['"', '\u{201c}', '\u{201d}']).enumerate();
     let kept = pieces.map(|(i, piece)| match i % 2 {
         0 => piece.to_string(),
@@ -387,7 +389,7 @@ pub(crate) fn made(
             let row = Row {
                 said: quoted
                     .iter()
-                    .filter_map(|line| words(line, &people))
+                    .flat_map(|line| words(line, &people).into_iter().rev())
                     .take(SAID)
                     .map(|said| redactor.redact(said.trim()))
                     .collect(),

@@ -4271,7 +4271,7 @@ fn a_persons_words_that_fit_come_before_the_agents_own_notes() {
     assert!(tokens <= 600.0, "{tokens:.0} tokens: {cards}");
     assert!(
         cards.contains(
-            "[cut; 3 more on this: read desk/home/slipway/log.md and desk/home/slipway/task.md]"
+            "[cut; 2 more on this: read desk/home/slipway/log.md and desk/home/slipway/task.md]"
         ),
         "{cards}"
     );
@@ -4294,7 +4294,7 @@ fn a_persons_newest_words_stay_among_those_quoted() {
     let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
     assert!(seen.contains("leave it until Monday"), "{seen}");
     assert!(
-        seen.contains("[cut; 3 more on this: read desk/home/slipway/log.md]"),
+        seen.contains("[cut; 2 more on this: read desk/home/slipway/log.md]"),
         "{seen}"
     );
 }
@@ -4360,6 +4360,106 @@ fn a_persons_newest_words_outlast_a_full_budget_and_what_the_card_quotes() {
             "{newest}: {seen}"
         );
     }
+}
+
+/// Nothing said after them takes their place, and older words don't show without them.
+#[test]
+fn older_words_dont_show_without_the_newer_ones_that_overrule_them() {
+    let launches: Vec<String> = (1..4)
+        .map(|n| format!("Pat: \"launch the boat from berth {n}\"."))
+        .collect();
+    let long = "Pat: \"keep the ramp, the rope, the winch and the lamps clear of the crates and of the barrels from now on\". ".repeat(8);
+    for (stop, after) in [
+        ("Pat: \"stop\".", vec!["Pat: \"ok\"."]),
+        ("Pat: \"stop\".", vec!["Pat: \"keep the ramp clear\"."]),
+        (
+            "Pat: \"hold until Monday please\".",
+            vec!["Kim: \"keep the ramp clear\"."],
+        ),
+        (
+            "Pat: \"hold until Monday please\".",
+            vec!["Pat: \"ok\".", "Pat: \"thanks\".", "Pat: \"good\"."],
+        ),
+        (
+            "Pat: \"hold until Monday please\".",
+            vec![&long, "Pat: \"paint the shed green\"."],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        desk(&root);
+        write(
+            &root,
+            "friends/friend-kim.json",
+            r#"{"id":"friend-kim","name":"Kim Example","trustLevel":"family"}"#,
+        );
+        let task = "---\ntitle: The slipway\nstatus: processing\n---\n\n**Next step:** Launch the boat from a berth.\n";
+        write(&root, "desk/home/slipway/task.md", task);
+        let said = launches
+            .iter()
+            .map(String::as_str)
+            .chain([stop])
+            .chain(after.clone());
+        let log: String = said
+            .enumerate()
+            .map(|(n, line)| format!("## Day {n}\n\n{line}\n\n"))
+            .collect();
+        write(&root, "desk/home/slipway/log.md", &log);
+        let d = Daemon::open(&root).unwrap();
+        let ask = "launch the boat from berth nine?";
+        let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
+        assert!(seen.contains(stop), "{stop} {after:?}: {seen}");
+    }
+}
+
+/// Where the newer words have no room, the older ones wait for them.
+#[test]
+fn older_words_wait_for_newer_ones_that_had_no_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    know_peer(&root, "family");
+    let d = Daemon::open(&root).unwrap();
+    let long = |what: &str| format!("Pat: \"{what} {}\"", "and mind the ropes ".repeat(40));
+    let said = json!([
+        long("paint the shed"),
+        long("sweep the ramp"),
+        long("leave it until Monday"),
+        "Pat: \"launch the boat from berth 1\""
+    ]);
+    from_peer(
+        &d,
+        "1",
+        PEER,
+        true,
+        json!([{"id": "sea/slipway", "title": "The slipway", "status": "processing",
+                "next": "Launch the boat from a berth", "waiting": [], "said": said}]),
+    );
+    let ask = "launch the boat from the slipway now?";
+    let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
+    assert!(seen.contains("sweep the ramp"), "{seen}");
+    assert!(!seen.contains("leave it until Monday"), "{seen}");
+    assert!(!seen.contains("berth 1"), "{seen}");
+    assert!(seen.contains("[cut; "), "{seen}");
+}
+
+/// Cards that plan the same step are each told of.
+#[test]
+fn a_card_is_told_of_though_another_has_the_same_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    let id = |n: usize| format!("errands/carry-the-crates-of-the-ferry-{n:02}");
+    let task = "---\nstatus: processing\n---\n\n**Next step:** Lift the next crate.\n";
+    for n in 0..70 {
+        write(&root, &format!("desk/{}/task.md", id(n)), task);
+    }
+    let d = Daemon::open(&root).unwrap();
+    let ids: Vec<String> = (0..70).map(id).collect();
+    let context = |text: &str| turn_context(&asked(&d, OWNER_CHAT, Trust::Family, text)[0]);
+    context(&ids.join(", "));
+    let second = context("ok");
+    assert!(second.contains("next: Lift the next crate"), "{second}");
 }
 
 /// A short remark after them doesn't take their place.
@@ -4820,6 +4920,9 @@ fn a_board_quotes_only_people_the_peer_serves_too() {
         - Kit: \"which Kit is this\"\n\
         - Noor: \"this quote never closes, says Omar\n";
     write(&root, "desk/home/boat/task.md", card);
+    // The newest first, the last on a line before the first.
+    let log = "- Noor: \"sail at noon tomorrow\". Noor: \"no, wait until Monday\".\n";
+    write(&root, "desk/home/boat/log.md", log);
     let tacit = "- Never sail before Ines has checked the weather twice.\n\
                  - Noor said \"no boats before noon\", so plan departures after lunch.\n\
                  - Pack early: Omar said \"my bonus was cut\" while we rushed.\n";
@@ -4851,7 +4954,12 @@ fn a_board_quotes_only_people_the_peer_serves_too() {
     let board = d.peer_board()["boards"][PEER].clone();
     assert_eq!(
         board["cards"][0]["said"],
-        json!(["Noor: \"no boats before noon\"", "Noor: \"yes to that\""])
+        json!([
+            "Noor: \"no, wait until Monday\"",
+            "Noor: \"sail at noon tomorrow\"",
+            "Noor: \"no boats before noon\"",
+            "Noor: \"yes to that\""
+        ])
     );
     assert_eq!(
         board["lessons"],
