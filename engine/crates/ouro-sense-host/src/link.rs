@@ -205,6 +205,24 @@ impl SenseLink {
         self.open.load(Ordering::SeqCst)
     }
 
+    /// Stands in for the connection of a sense that is away: what goes through it is left for the
+    /// sense's next one.
+    pub(crate) fn gone(sense_id: &str) -> Self {
+        let out = FrameWriter::new(Box::new(std::io::sink()));
+        let (can, limits) = (Capabilities::default(), Limits::default());
+        let link = Self::new(
+            sense_id,
+            can,
+            limits,
+            String::new(),
+            out,
+            Arc::new(|| {}),
+            false,
+        );
+        link.close();
+        link
+    }
+
     /// An unstamped placeholder for typed params; the real nonce and sequence are written on
     /// the wire by [`SenseLink::request`] and [`SenseLink::notify`].
     pub fn blank_meta() -> HostMeta {

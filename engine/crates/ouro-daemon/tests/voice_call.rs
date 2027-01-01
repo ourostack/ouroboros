@@ -20,7 +20,7 @@ use ouro_sense_sdk::{
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -189,6 +189,11 @@ impl World {
     }
 
     fn with_model(actions: &[ActionName], model: Arc<dyn ModelExecutor>) -> World {
+        let senses = json!({"cli": {"enabled": true}, "voice": {"enabled": true}});
+        World::with_senses(senses, actions, model)
+    }
+
+    fn with_senses(senses: Value, actions: &[ActionName], model: Arc<dyn ModelExecutor>) -> World {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("companion.ouro");
         write(&root, ".gitignore", "state/\n");
@@ -199,7 +204,7 @@ impl World {
                 "name": "companion",
                 "outward": {"provider": "synthetic", "model": "synthetic-1"},
                 "inner": {"provider": "synthetic", "model": "synthetic-1"},
-                "senses": {"cli": {"enabled": true}, "voice": {"enabled": true}},
+                "senses": senses,
             })
             .to_string(),
         );
@@ -1033,4 +1038,360 @@ fn a_call_nobody_answered_meanwhile_says_so_and_is_settled() {
         assert_eq!(text.contains("replayed"), replayed, "{text}");
     }
     assert_eq!(w.asked().len(), 1, "it rang once");
+}
+
+const NORA: &str = "+15550147";
+
+/// Everything Nora is sent in her chats, and whether a send that was cut off is given up.
+#[derive(Default)]
+struct Texts(Mutex<Vec<String>>, AtomicBool);
+
+impl SenseHandler for Texts {
+    fn outbound(&self, message: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let mut sent = self.0.lock().unwrap();
+        sent.push(message.text);
+        Ok(DeliveryReceipt {
+            external_message_id: format!("text-{}", sent.len()),
+            delivered_at: 1_000,
+            other_message_ids: vec![],
+        })
+    }
+
+    fn recover_outbound(&self, message: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        match self.1.load(Ordering::SeqCst) {
+            true => Err(RpcError::new(code::UNSUPPORTED, "it may have gone")),
+            false => self.outbound(message),
+        }
+    }
+}
+
+/// Keeps what is brought to a chat, and makes these calls once it has read it: Nora, by default.
+#[derive(Default)]
+struct RingsHer(Mutex<Vec<String>>, Mutex<Vec<Value>>);
+
+impl ModelExecutor for RingsHer {
+    fn complete(&self, req: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        let last = req.messages.last().map(|m| m.text()).unwrap_or_default();
+        if !last.contains("[brought here by your session ") {
+            return SyntheticModel.complete(req, c);
+        }
+        self.0.lock().unwrap().push(last);
+        let mut rings = self.1.lock().unwrap().clone();
+        if rings.is_empty() {
+            rings.push(json!({"to": NORA, "opening": "Hi Nora, it's me."}));
+        }
+        let calls = rings.into_iter().enumerate().map(|(n, ring)| {
+            let id = format!("ring-{n}");
+            ModelEvent::Block(ModelBlock::tool_use(&id, "voice_call", ring))
+        });
+        let mut events: Vec<_> = calls.collect();
+        events.push(ModelEvent::Stop(StopReason::ToolUse));
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// An agent that phones and texts, and knows Nora at `trust`.
+struct Known {
+    w: World,
+    model: Arc<RingsHer>,
+    texts: Arc<Texts>,
+    line: SenseClient,
+}
+
+impl Known {
+    fn new(trust: &str) -> Known {
+        let model = Arc::new(RingsHer::default());
+        let executor = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let senses = json!({"imessage": {"enabled": true}, "voice": {"enabled": true}});
+        let w = World::with_senses(senses, &[ActionName::VoicePlaceCall], executor);
+        let nora = json!({
+            "id": "friend-nora",
+            "name": "Nora",
+            "trustLevel": trust,
+            "externalIds": [{"provider": "imessage", "externalId": NORA}],
+        });
+        write(&w.root, "friends/friend-nora.json", &nora.to_string());
+        w.answers(Ok(
+            json!({"call_id": "CA1", "to": NORA, "outcome": "answered"}),
+        ));
+        let texts = Arc::new(Texts::default());
+        let line = Known::line(&w, &texts);
+        Known {
+            w,
+            model,
+            texts,
+            line,
+        }
+    }
+
+    fn line(w: &World, texts: &Arc<Texts>) -> SenseClient {
+        let (_, token) = ensure_sense_token(&w.root, "imessage").unwrap();
+        let host = w.daemon.sense_host().unwrap();
+        let connector = move || -> std::io::Result<Connection> {
+            let (plugin_end, host_end) = duplex();
+            let host = host.clone();
+            std::thread::spawn(move || host.serve_connection(host_end));
+            Ok(plugin_end)
+        };
+        let line = SenseClient::start(
+            ClientConfig::new("imessage", &token, Capabilities::default()),
+            Arc::new(connector),
+            Arc::clone(texts) as Arc<dyn SenseHandler>,
+            Arc::new(NullSink),
+        );
+        assert!(line.wait_connected(WAIT));
+        line
+    }
+
+    /// Nora's app goes away, and the host sees it go.
+    fn hangs_up(&self) {
+        self.line.shutdown();
+        let host = self.w.daemon.sense_host().unwrap();
+        let since = std::time::Instant::now();
+        while host.is_connected("imessage") {
+            assert!(since.elapsed() < WAIT, "the line never closed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Nora writes `text` in `chat`, a group or her own, and its turn ends.
+    fn writes(&self, chat: &str, group: bool, text: &str) {
+        self.sends(chat, text, json!({"is_group": group}));
+    }
+
+    fn sends(&self, chat: &str, text: &str, transport_meta: Value) {
+        self.sends_as(NORA, chat, text, transport_meta);
+    }
+
+    fn sends_as(&self, who: &str, chat: &str, text: &str, transport_meta: Value) {
+        let n = self.w.turns.fetch_add(1, Ordering::SeqCst);
+        let text = InboundParams {
+            idempotency_key: format!("text-{n}"),
+            transport: "imessage".into(),
+            conversation_id: chat.into(),
+            thread_id: None,
+            sender_external_id: who.into(),
+            sent_at: 1_000,
+            content_blocks: vec![ContentBlock::Text { text: text.into() }],
+            attachments: vec![],
+            transport_meta,
+        };
+        self.line.send_inbound(&text).unwrap();
+        self.idle();
+    }
+
+    fn idle(&self) {
+        assert!(self.w.daemon.sense_host().unwrap().wait_idle(WAIT));
+    }
+
+    /// Another session rings `to`: the result, once whatever it started is over.
+    fn rung_from_elsewhere(&self, to: &str) -> Value {
+        let call = json!({"to": to, "opening": "Is Friday fine?", "purpose": "to settle dinner"});
+        let (error, text) = self.w.call(Trust::Family, call);
+        assert!(!error, "{text}");
+        self.idle();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn brought(&self) -> Vec<String> {
+        self.model.0.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Known {
+    fn drop(&mut self) {
+        self.line.shutdown();
+    }
+}
+
+#[test]
+fn a_call_to_somebody_with_a_chat_goes_in_it_and_its_turn_rings() {
+    let k = Known::new("family");
+    k.writes("nora", false, "hello");
+    let said = k.rung_from_elsewhere(NORA);
+    assert_eq!(
+        (&said["handed"], &said["sense"], &said["conversation_id"]),
+        (&json!(true), &json!("imessage"), &json!("nora")),
+        "{said}"
+    );
+    let brought = k.brought();
+    assert_eq!(brought.len(), 1);
+    for part in ["session owner", NORA, "Is Friday fine?", "to settle dinner"] {
+        assert!(brought[0].contains(part), "{part} in {brought:?}");
+    }
+    // Only the chat's own turn rang, in its own words.
+    let rung = k.w.asked();
+    assert_eq!(rung.len(), 1, "{rung:?}");
+    assert_eq!(rung[0]["opening"], "Hi Nora, it's me.");
+    assert_eq!(k.texts.0.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_chats_own_turn_rings_the_person_in_it() {
+    let k = Known::new("family");
+    k.writes("nora", false, "hello");
+    let ring = json!({"to": NORA, "opening": "Hi!"});
+    k.writes("nora", false, &format!("/tool voice_call {ring}"));
+    assert_eq!(k.w.asked().len(), 1);
+    assert!(k.brought().is_empty());
+}
+
+#[test]
+fn whoever_has_no_chat_of_their_own_is_rung_from_any_session() {
+    let k = Known::new("family");
+    k.writes("everyone", true, "hello");
+    assert_eq!(k.rung_from_elsewhere(NORA)["outcome"], "answered");
+    k.writes("nora", false, "hello");
+    assert_eq!(k.rung_from_elsewhere("+15550148")["outcome"], "answered");
+    assert_eq!(k.w.asked().len(), 2);
+    assert!(k.brought().is_empty());
+}
+
+/// Ringing needs Family, so her chat's turn may make the call brought to it and no other.
+#[test]
+fn somebody_trusted_less_is_rung_from_their_chat_for_that_one_call() {
+    for trust in ["friend", "acquaintance"] {
+        let k = Known::new(trust);
+        k.writes("nora", false, "hello");
+        let ring = |to: &str, opening: &str| json!({"to": to, "opening": opening});
+        *k.model.1.lock().unwrap() = vec![
+            ring("+15550148", "Somebody else"),
+            ring(NORA, "Hi!"),
+            ring(NORA, "Hi again!"),
+        ];
+        assert_eq!(k.rung_from_elsewhere(NORA)["handed"], true, "{trust}");
+        assert_eq!(k.brought().len(), 1, "{trust}");
+        let hers = ring(NORA, "Call me.");
+        k.writes("nora", false, &format!("/tool voice_call {hers}"));
+        // Nor does her app get to say that a call was brought.
+        let brought =
+            json!({"relay": {"from": "session owner", "rings": {"to": NORA, "purpose": ""}}});
+        k.sends("nora", &format!("/tool voice_call {hers}"), brought);
+        let rung = k.w.asked();
+        assert_eq!(rung.len(), 1, "{trust}: {rung:?}");
+        assert_eq!(
+            (&rung[0]["to"], &rung[0]["opening"]),
+            (&json!(NORA), &json!("Hi!"))
+        );
+    }
+}
+
+/// Her number may be saved for calls alone, and is the same one however it's written.
+#[test]
+fn a_number_written_another_way_is_still_the_call_put_there() {
+    for trust in ["family", "friend"] {
+        let k = Known::new(trust);
+        let record = k.w.root.join("friends/friend-nora.json");
+        let mut nora: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        nora["externalIds"] = json!([
+            {"provider": "imessage", "externalId": "nora@example.com"},
+            {"provider": "voice_pstn", "externalId": NORA},
+        ]);
+        std::fs::write(&record, nora.to_string()).unwrap();
+        k.sends_as("nora@example.com", "nora", "hello", json!({}));
+        let spaced = format!("{} {}", &NORA[..5], &NORA[5..]);
+        let ring = |to: &str| json!({"to": to, "opening": "Hi!"});
+        *k.model.1.lock().unwrap() = vec![ring(&spaced), ring(NORA)];
+        assert_eq!(k.rung_from_elsewhere(NORA)["handed"], true, "{trust}");
+        let rung = k.w.asked();
+        assert_eq!(rung.len(), 1, "{trust}: {rung:?}");
+        assert_eq!(rung[0]["to"], NORA);
+    }
+}
+
+#[test]
+fn a_call_put_there_that_never_rang_can_be_made_in_other_words() {
+    let k = Known::new("friend");
+    k.writes("nora", false, "hello");
+    k.w.answers(Err(RpcError::new(code::INVALID_PARAMS, "no line is free")));
+    let ring = |why: &str| json!({"to": NORA, "opening": "Hi!", "purpose": why});
+    *k.model.1.lock().unwrap() = vec![ring("dinner"), ring("the table on Friday")];
+    k.rung_from_elsewhere(NORA);
+    let why: Vec<_> = k.w.asked().iter().map(|c| c["purpose"].clone()).collect();
+    assert_eq!(why, ["dinner", "the table on Friday"]);
+}
+
+/// It may have been rung already, by a version that rang from anywhere.
+#[test]
+fn a_call_that_began_before_the_chat_did_is_not_brought_there() {
+    let k = Known::new("family");
+    let ring = json!({"to": NORA, "opening": "Hi!"});
+    assert!(!k.w.repeats(&ring).0);
+    k.writes("nora", false, "hello");
+    let (_, again) = k.w.repeats(&ring);
+    assert!(again.contains("\"replayed\":true"), "{again}");
+    assert_eq!(k.w.asked().len(), 1);
+    assert!(k.brought().is_empty());
+}
+
+#[test]
+fn a_call_for_a_paused_chat_waits_there_and_says_so() {
+    for connected in [true, false] {
+        let k = Known::new("family");
+        k.writes("nora", false, "hello");
+        let host = k.w.daemon.sense_host().unwrap();
+        host.notices().set_paused(true, 1).unwrap();
+        if !connected {
+            k.hangs_up();
+        }
+        let said = k.rung_from_elsewhere(NORA);
+        assert_eq!(said["handed"], true, "{said}");
+        assert!(said["note"].as_str().unwrap().contains("paused"), "{said}");
+        assert!(k.brought().is_empty() && k.w.asked().is_empty());
+        host.notices().set_paused(false, 2).unwrap();
+        host.poll_outage_replays();
+        k.idle();
+        assert_eq!(
+            (k.brought().len(), k.w.asked().len()),
+            (1, 1),
+            "{connected}"
+        );
+    }
+}
+
+/// Only her app is down: its turn can think and ring, and what it writes her goes when it is back.
+#[test]
+fn a_chat_whose_app_is_down_still_rings() {
+    for (trust, lost) in [
+        ("family", false),
+        ("friend", false),
+        ("family", true),
+        ("friend", true),
+    ] {
+        let mut k = Known::new(trust);
+        k.texts.1.store(lost, Ordering::SeqCst);
+        k.writes("nora", false, "hello");
+        let before = k.texts.0.lock().unwrap().len();
+        k.hangs_up();
+        let said = k.rung_from_elsewhere(NORA);
+        assert_eq!(said["handed"], true, "{said}");
+        assert_eq!((k.brought().len(), k.w.asked().len()), (1, 1), "{trust}");
+        let host = k.w.daemon.sense_host().unwrap();
+        host.poll_outage_replays();
+        k.idle();
+        k.line = Known::line(&k.w, &k.texts);
+        k.idle();
+        // When what it wrote is given up as lost, it writes again, and doesn't ring again.
+        assert_eq!(k.brought().len(), 1 + usize::from(lost), "{trust} {lost}");
+        assert_eq!(k.w.asked().len(), 1, "{trust} {lost}");
+        assert_eq!(
+            k.texts.0.lock().unwrap().len(),
+            before + 1,
+            "{trust} {lost}"
+        );
+    }
+}
+
+#[test]
+fn a_call_brought_to_a_chat_that_shut_since_is_not_rung_as_well() {
+    let k = Known::new("family");
+    k.writes("nora", false, "hello");
+    let ring = json!({"to": NORA, "opening": "Hi!"});
+    assert!(k.w.repeats(&ring).1.contains("handed"));
+    k.idle();
+    let host = k.w.daemon.sense_host().unwrap();
+    host.notices().set_paused(true, 1).unwrap();
+    let (_, again) = k.w.repeats(&ring);
+    assert!(again.contains("handed"), "{again}");
+    assert_eq!(k.w.asked().len(), 1, "only her chat's turn rang");
 }

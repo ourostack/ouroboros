@@ -911,6 +911,9 @@ pub struct ToolDescriptor {
     /// It changes something and is still quick enough for the turn that talks with a person.
     #[serde(default)]
     pub in_chat: bool,
+    /// Though it changes something, it says itself who below [`crate::Trust::Friend`] may call it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checks_trust: bool,
 }
 
 /// The argument a call sets when running it twice does no harm.
@@ -979,6 +982,7 @@ impl ToolDescriptor {
             takes_repeatable: false,
             refuses_guests: false,
             in_chat: false,
+            checks_trust: false,
         }
     }
 
@@ -1013,6 +1017,11 @@ impl ToolDescriptor {
     /// Lets the turn in a chat hold this tool though it changes something.
     pub fn in_chat(mut self) -> Self {
         self.in_chat = true;
+        self
+    }
+
+    pub fn checking_trust(mut self) -> Self {
+        self.checks_trust = true;
         self
     }
 
