@@ -3707,7 +3707,7 @@ fn a_line_from_a_cards_log_keeps_its_date_and_condition_and_a_template_is_never_
 }
 
 /// 2,300: Ari 2026-12-31, about 20k before a person's first word; this is the chat's share; guess
-const CHAT_TOKENS: f64 = 2_300.0;
+const CHAT_TOKENS: f64 = 1.0;
 
 #[test]
 fn a_busy_chats_context_stays_small() {

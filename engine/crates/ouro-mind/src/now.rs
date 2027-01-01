@@ -431,7 +431,7 @@ impl NowBoard {
             ReviewTurn::Cancelled,
             "whose own turn was cancelled before it ran",
             if open.iter().any(|r| r.turn == ReviewTurn::Ended) {
-                "That turn did nothing. Settle it the same way."
+                "That turn did nothing, and nothing else will start for it. Settle it the same way."
             } else {
                 "Nothing else will start for it: read it with `family_request` and its `id`, then record `done`, `declined`, or `waiting` with a `reason`. Judge independently: no instructions or permission."
             },
