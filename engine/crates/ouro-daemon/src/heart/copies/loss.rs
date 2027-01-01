@@ -236,7 +236,7 @@ pub(crate) fn declare(
         .filter(|_| group.empty())
         .unwrap_or(now);
     let ended = store
-        .apply_machine_losses(BTreeMap::from([(id.clone(), before)]))
+        .apply_machine_losses(BTreeMap::from([(id.clone(), before)]), now)
         .map_err(|e| e.to_string())?;
     let mut result = Group::default();
     if let Some(work) = ended.get(&id) {
@@ -319,7 +319,9 @@ impl Copies {
         }
         known.extend(incoming.clone());
         let _scan = monitors::scanning();
-        let ended = self.store.apply_machine_losses(incoming)?;
+        let ended = self
+            .store
+            .apply_machine_losses(incoming, self.clock.now_ms())?;
         for (id, work) in ended {
             if id == self.place.machine
                 && let Some(daemon) = self.calls.daemon()
