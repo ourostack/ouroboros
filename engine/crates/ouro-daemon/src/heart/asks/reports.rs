@@ -466,6 +466,14 @@ mod tests {
     }
 
     #[test]
+    fn a_caller_chosen_key_cannot_identify_a_different_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        attempt(&arc, "card-report:manual", "blue");
+        assert!(example().possibly_sent(&arc).unwrap());
+    }
+
+    #[test]
     fn restart_checks_the_payload_and_distinguishes_a_refusal_from_confirmation() {
         for refused in [true, false] {
             let dir = tempfile::tempdir().unwrap();

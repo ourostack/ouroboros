@@ -280,6 +280,7 @@ fn imported_results_reach_only_their_own_chats_without_another_work_turn() {
         ("private", "lee", "red", "A private note is not a result."),
         ("prior", "pat", "blue", "Reported earlier."),
         ("changed", "pat", "new-group", "The audience changed."),
+        ("count", "pat", "count-conflict", "Audience conflict."),
         ("told", "pat", "blue", "Confirmed by the original record."),
     ] {
         let sender = format!("aad-{person}");
@@ -303,6 +304,9 @@ fn imported_results_reach_only_their_own_chats_without_another_work_turn() {
                 "content_blocks":[{"kind":"text","text":words}]
             }),
         );
+        let heard = format!("heard:{}", w.clock.now_ms());
+        arc.begin_turn(&heard, 3, w.clock.now_ms()).unwrap();
+        arc.complete_turn(&heard).unwrap();
         let source = ouro_arc::Source {
             place: ouro_arc::Place::Chat(format!("teams:{chat}")),
             said_by: (id != "missing").then(|| person.into()),
@@ -333,15 +337,21 @@ fn imported_results_reach_only_their_own_chats_without_another_work_turn() {
         arc.transaction(|tx| tx.put_record_from(KIND_OBLIGATIONS, id, &body, &source))
             .unwrap();
     }
-    w.heard(
-        "teams",
-        "teams",
-        json!({
-            "idempotency_key":"group", "sent_at":w.clock.now_ms(), "content_blocks":[],
-            "conversation_id":"new-group", "sender_external_id":"aad-pat",
-            "transport_meta":{"is_group":true,"tenant_id":"tenant"}
-        }),
-    );
+    for (chat, group) in [("new-group", true), ("count-conflict", false)] {
+        w.heard(
+            "teams",
+            "teams",
+            json!({
+                "idempotency_key":chat, "sent_at":w.clock.now_ms(), "content_blocks":[],
+                "conversation_id":chat, "sender_external_id":"aad-pat",
+                "transport_meta":{"is_group":group,"tenant_id":"tenant",
+                    "participants":[], "participant_count":2}
+            }),
+        );
+        let heard = format!("heard:{}", w.clock.now_ms());
+        arc.begin_turn(&heard, 3, w.clock.now_ms()).unwrap();
+        arc.complete_turn(&heard).unwrap();
+    }
     w.daemon
         .outbound_recorder("a previous turn")
         .send(
@@ -355,7 +365,8 @@ fn imported_results_reach_only_their_own_chats_without_another_work_turn() {
         .unwrap();
     w.run_on();
     let sent = w.teams.as_ref().unwrap().sent();
-    assert_eq!(sent.len(), 5, "{sent:?}");
+    let unexpected = sent.iter().any(|p| p.conversation_id == "count-conflict");
+    assert_eq!(sent.len(), 5 + usize::from(unexpected), "{sent:?}");
     assert_eq!(sent[0].idempotency_key, "prior-send");
     let keys: std::collections::HashSet<_> = sent.iter().map(|p| &p.idempotency_key).collect();
     assert_eq!(keys.len(), sent.len());
@@ -390,8 +401,10 @@ fn imported_results_reach_only_their_own_chats_without_another_work_turn() {
     (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
     w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
     w.run_on();
-    assert!(w.teams.as_ref().unwrap().sent().is_empty());
+    let after = w.teams.as_ref().unwrap().sent();
+    assert!(after.is_empty(), "{after:?}");
     assert!(w.model.requests().is_empty());
+    assert!(!unexpected, "a group received a private report");
 }
 
 #[test]
