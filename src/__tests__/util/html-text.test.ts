@@ -21,6 +21,6 @@ describe("the words in HTML", () => {
     expectLinearTime((length) => {
       const quote = `<blockquote itemtype="http://schema.skype.com/Reply">${"<p itemprop=\"preview\"".repeat(length)}</blockquote>`
       expect(parseTeamsQuotedReply([{ contentType: "text/html", content: quote }], {})).toBeUndefined()
-    }, 2_000)
+    }, 5_000)
   })
 })
