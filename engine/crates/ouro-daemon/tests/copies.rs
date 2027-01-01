@@ -2087,20 +2087,22 @@ fn a_run_that_waits_for_a_sign_in_is_not_taken_over() {
         }
         // Longer than a run may stand still. The waiting turn gives a sign of life every 5 real
         // seconds, so each part of it waits for a new one, however long a busy machine takes.
+        let mut errors = Vec::new();
         let alive = (0..5).all(|_| {
             let heard = a.beats();
             for _ in 0..3 {
                 w.clock.advance(15 * SECOND);
                 a.copies.beat();
                 b.copies.beat();
-                assert!(b.scheduler.tick().errors.is_empty());
+                errors.extend(b.scheduler.tick().errors);
             }
             crate::patience::eventually(|| a.beats() > heard)
         });
         let waits = !ticking.is_finished();
-        // Before anything can fail, or the run would wait for good.
+        // Before any check can fail, or the run would wait for good.
         a.daemon.reload_credential("synthetic");
         assert!(ticking.join().unwrap().errors.is_empty());
+        assert!(errors.is_empty(), "{errors:?}");
         assert!(alive, "the waiting run gave no sign of life");
         assert!(waits, "it still waits");
     });
