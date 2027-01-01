@@ -5482,7 +5482,7 @@ fn a_refused_sign_in_shows_in_teams_health_on_its_own_copy_until_the_wait_is_ans
         }
     };
     let doctor = |copy: &Copy| {
-        let live = copy.daemon.senses_snapshot(Some(&copy.host));
+        let live = json!({"senses": copy.daemon.senses_snapshot(Some(&copy.host))});
         let mut all = check_senses(&copy.daemon, Some(&live)).into_iter();
         all.find(|s| s.sense == "teams").unwrap()
     };
