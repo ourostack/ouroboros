@@ -188,6 +188,9 @@ struct PendingApproval {
     options: Vec<ApprovalOption>,
     /// A client's choice, until the host takes it. Clients see the card as pending meanwhile.
     answer: Option<(ChatToolCallConfirmedAction, ActionOrigin)>,
+    /// How many answers the host refused. Each new answer gets a key of its own, or the host
+    /// would take it for the refused one come again.
+    refused: u32,
 }
 
 pub(crate) struct Waiter {
@@ -1104,6 +1107,7 @@ impl State {
                 turn_id,
                 options,
                 answer: None,
+                refused: 0,
             });
         }
         true
@@ -2058,6 +2062,7 @@ impl Hub {
         else {
             return;
         };
+        st.dirty = true;
         st.publish(
             chat,
             json!({"type": "chat/pendingMessageRemoved", "kind": "steering", "id": id}),
@@ -2175,6 +2180,7 @@ impl Hub {
     }
 
     /// The host refused the answer to approval `request_id`, so a client can answer it again.
+    /// The client that gave it has shown it already, and takes it back on this rejection.
     pub(crate) fn answer_refused(&self, chat_uri: &str, request_id: &str, reason: &str) {
         self.note_answer(
             chat_uri,
@@ -2193,10 +2199,25 @@ impl Hub {
         else {
             return;
         };
-        if refused {
-            pending.answer = None;
-        }
         let turn = pending.turn_id.clone();
+        if refused && let Some((action, origin)) = pending.answer.take() {
+            pending.refused += 1;
+            let conns: Vec<u64> = st
+                .conns
+                .iter()
+                .filter(|(_, c)| c.client_id.as_deref() == Some(origin.client_id.as_str()))
+                .map(|(id, _)| *id)
+                .collect();
+            for conn in conns {
+                st.reject(
+                    conn,
+                    chat_uri,
+                    StateAction::ChatToolCallConfirmed(action.clone()),
+                    origin.clone(),
+                    content.into(),
+                );
+            }
+        }
         st.push_part(
             chat_uri,
             &turn,
@@ -2571,8 +2592,12 @@ impl State {
             Decision::Denied
         };
         let request_id = pending.request_id.clone();
+        let mut idempotency_key = format!("ahp:{chat_uri}:input:{request_id}");
+        if pending.refused > 0 {
+            idempotency_key.push_str(&format!(":{}", pending.refused));
+        }
         let params = InboundParams {
-            idempotency_key: format!("ahp:{chat_uri}:input:{request_id}"),
+            idempotency_key,
             transport: crate::TRANSPORT.into(),
             conversation_id: chat_uri.into(),
             thread_id: None,
