@@ -40,21 +40,6 @@ pub(crate) fn goes_on(key: &str) -> bool {
     key.starts_with(OWED)
 }
 
-/// The checkpoints whose jobs this module still has to go on with.
-pub(crate) fn owed(arc: &ArcStore) -> ouro_arc::Result<Vec<String>> {
-    let owed = arc.counters_with_prefix(OWED)?;
-    Ok((owed.into_iter())
-        .filter_map(|(name, _)| Some(name.strip_prefix(OWED)?.to_string()))
-        .collect())
-}
-
-/// Whether turn `key` belongs to a job that is among those `owed`.
-pub(crate) fn still_goes_on(key: &str, owed: &[String]) -> bool {
-    key.strip_prefix(OWED)
-        .and_then(|rest| rest.rsplit_once(':'))
-        .is_some_and(|(id, _)| owed.iter().any(|o| o == id))
-}
-
 /// Marks a job cancelled from outside its own session, by task id. Without it the question is still
 /// asked, and nothing runs without a yes.
 const DROPPED: &str = "asks_dropped:";
@@ -149,8 +134,10 @@ impl Asks {
                 return Vec::new();
             }
         };
-        let owed: Vec<_> = match owed(arc) {
-            Ok(owed) => owed,
+        let owed: Vec<_> = match arc.counters_with_prefix(OWED) {
+            Ok(owed) => (owed.into_iter())
+                .filter_map(|(name, _)| Some(name.strip_prefix(OWED)?.to_string()))
+                .collect(),
             Err(e) => {
                 emit(daemon, "asks_unread", "", &e.to_string());
                 return Vec::new();
