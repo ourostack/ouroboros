@@ -395,6 +395,44 @@ fn only_a_key_that_can_use_it_gets_a_model_that_holds_calls() {
 }
 
 #[test]
+fn a_model_the_sense_cannot_use_says_how_to_do_without() {
+    let phones = Phones::new(vec![number(1, json!({}))]);
+    *phones.mac.says.borrow_mut() = vec![broken()];
+    let listen = free();
+    let (state, said) = phones.connect(&both(), &line(&listen));
+    assert_eq!(state, "failed", "{said}");
+    assert!(
+        said.contains("run `ouro connect voice --agent ada --realtime-model none`"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_line_with_half_of_what_holds_calls_is_someones_own() {
+    for cut in [1, 3] {
+        let phones = Phones::new(vec![number(1, json!({}))]);
+        let listen = free();
+        assert_eq!(phones.connect(&both(), &line(&listen)).0, "done");
+        let job = phones
+            .mac
+            .dir
+            .path()
+            .join("agents/bot.ouro.v2.ada.voice.plist");
+        let mut now: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
+        let args = now["ProgramArguments"].as_array_mut().unwrap();
+        // `--talks` alone goes first, then the model with its name.
+        match cut {
+            1 => args.truncate(args.len() - 1),
+            _ => drop(args.drain(args.len() - 3..args.len() - 1)),
+        }
+        std::fs::write(&job, now.to_string()).unwrap();
+        let (state, said) = phones.connect("", &line(&listen));
+        assert_eq!(state, "failed", "{said}");
+        assert!(said.contains("set up by hand"), "{said}");
+    }
+}
+
+#[test]
 fn a_number_that_rings_elsewhere_is_only_taken_when_named() {
     let shop = json!({"voice_url": "https://me:hunter2@shop.example.com/ring?key=hunter2"});
     let app = json!({"voice_application_sid": "AP1", "voice_url": ANSWER,
