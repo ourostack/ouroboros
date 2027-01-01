@@ -1,1 +1,1 @@
-- An agent that sets one up for somebody with GitHub Copilot is now told how to keep the sign-in waiting until they have typed their code. Before, it could end the sign-in as soon as it had the code, so they had to do it twice.
+- An agent that sets one up for somebody with GitHub Copilot is now told how to keep the sign-in waiting until they have typed their code, to ask for a token that doesn't run out, and to put the computer's own GitHub account back afterwards. Before, it could end the sign-in as soon as it had the code, so they had to do it twice.
