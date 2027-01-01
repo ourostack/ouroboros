@@ -3305,14 +3305,18 @@ fn two_jobs_can_each_wait_for_a_yes() {
 /// still goes, and the job hears when it didn't.
 #[test]
 fn a_yes_after_more_talk_runs_only_if_the_chat_says_it_still_goes() {
-    for (brought, elsewhere, ran) in [
-        (Brought::Asks("NO_REPLY"), false, true),
-        (Brought::HoldsBack, false, false),
-        (Brought::HoldsBack, true, false),
+    for (next, since, ran) in [
+        (Brought::Asks("NO_REPLY"), "the person", true),
+        (Brought::HoldsBack, "the person", false),
+        (Brought::HoldsBack, "another session", false),
+        (Brought::HoldsBack, "the turn that asked", false),
     ] {
-        let (world, _, scheduler) = waiting_jobs(&["dinner"]);
-        *world.model.brought.lock().unwrap() = Some(brought);
-        if elsewhere {
+        let (world, _, scheduler) = match since {
+            "the turn that asked" => brought(Brought::Asks("Hold off, the price went up.")),
+            _ => waiting_jobs(&["dinner"]),
+        };
+        *world.model.brought.lock().unwrap() = Some(next);
+        if since == "another session" {
             let (host, chat) = (world.daemon.sense_host().unwrap(), &CHAT["imessage:".len()..]);
             let line = "They have closed for good.";
             let key = "tool:send_message:cli:desk:call:digest";
@@ -3320,7 +3324,7 @@ fn a_yes_after_more_talk_runs_only_if_the_chat_says_it_still_goes() {
             recorder
                 .send(&host, "imessage", chat, line, key, Some("cli:desk"))
                 .unwrap();
-        } else {
+        } else if since == "the person" {
             world.ari_says("Only if it's under 80 a head.");
         }
         let shown = world.ari_says("approve 101");
@@ -3377,6 +3381,29 @@ fn a_yes_after_more_talk_waits_for_the_turn_that_reads_it() {
     assert_eq!(world.waiting(), 0);
     let job = world.job_said("dinner");
     assert!(job.contains("came too late to use"), "{job}");
+}
+
+/// A yes that comes while a turn runs gets one of its own, which is told who objected.
+#[test]
+fn a_yes_after_more_talk_never_joins_a_turn_that_would_miss_an_objection() {
+    let (world, _, scheduler) = waiting_jobs(&["dinner"]);
+    *world.model.brought.lock().unwrap() = Some(Brought::HoldsBack);
+    assert!(world.deliver_from(FAMILY_PHONE, "ari", &format!("{HOLD} Is it far?")));
+    world.model.wait_until_held();
+    assert!(world.deliver_from(FAMILY_PHONE, "ari", &world.numbered("approve 101")));
+    assert!(world.deliver_from(GUEST_PHONE, "ari", "Don't, they have closed."));
+    world.model.release();
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+    let requests = world.model.requests.lock().unwrap();
+    let told = requests.iter().any(|r| {
+        let read = r.messages.iter().map(ouro_core::Message::text);
+        let read = read.collect::<Vec<_>>().join("\n");
+        read.contains("more was said here since") && read.contains("wrote this in the chat meanwhile")
+    });
+    assert!(told);
+    drop(requests);
+    scheduler.tick();
+    assert!(world.job_said("dinner").contains("held it back"));
 }
 
 /// A try that failed before the answer came holds nothing back once it has.

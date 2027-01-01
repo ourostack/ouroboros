@@ -4377,7 +4377,8 @@ impl Host {
             self.keep_answer(&key, ask);
         }
         let waited = ask.as_ref().map(|ask| ask.note.clone());
-        let steer = self.steer_guidance(sense_id, &p);
+        let alone = ask.as_ref().is_some_and(asks::AskReading::looks_again);
+        let steer = self.steer_guidance(sense_id, &p).filter(|_| !alone);
         let steer = steer.map(|words| under(waited.as_deref(), words));
         self.enqueue(Job {
             sense_id: sense_id.to_string(),
@@ -11042,7 +11043,8 @@ impl Host {
             (Some(ask), None) => Some(ask.note.clone()),
             (None, waited) => waited,
         };
-        let steer = joins
+        let alone = ask.as_ref().is_some_and(asks::AskReading::looks_again);
+        let steer = (joins && !alone)
             .then(|| self.steer_guidance(sense_id, &params))
             .flatten();
         let steer = steer.map(|words| under(waited.as_deref(), words));

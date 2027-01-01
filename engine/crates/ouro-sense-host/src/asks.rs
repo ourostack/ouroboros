@@ -5,7 +5,7 @@
 //! (`decisions.rs`). The scheduler asks, and resumes the job on the answer or on silence.
 
 use super::{
-    Host, IngressApprovalContext, OWN_SEND, conv_key, reply_target, unified_threads, whole_arguments,
+    Host, IngressApprovalContext, conv_key, reply_target, unified_threads, whole_arguments,
 };
 use crate::runner::ApprovalPrompt;
 use crate::{compose, identity};
@@ -199,6 +199,13 @@ impl AskReading {
             note: note.into(),
             ended: Vec::new(),
         }
+    }
+
+    /// Whether it is a yes that the chat has to look at again. Like an answer to a card, it gets a
+    /// turn of its own, which is told what anybody writes meanwhile.
+    pub(super) fn looks_again(&self) -> bool {
+        let answers = self.answers.as_ref();
+        answers.is_some_and(|(_, answer)| answer.after_talk.is_some())
     }
 }
 
@@ -415,7 +422,7 @@ impl Host {
     }
 
     /// Whether anything but the message `key` came to `p`'s chat, or was first read there, since it
-    /// was told of the request for `checkpoint_id`, or the agent wrote there from another session.
+    /// was told of the request for `checkpoint_id`, or the agent wrote there after the request.
     fn talked_since(
         &self,
         p: &InboundParams,
@@ -433,20 +440,20 @@ impl Host {
              UNION ALL \
              SELECT p.payload FROM side_effect_journal j \
              JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
-             JOIN inbound_journal told ON told.idempotency_key = ?4 \
-             WHERE j.attempted_at_ms >= told.received_at_ms \
-             AND instr(j.idempotency_key, ?6) = 1 AND instr(j.idempotency_key, ?7) = 0 \
+             JOIN side_effect_journal asked ON asked.idempotency_key = ?6 \
+             WHERE j.attempted_at_ms >= asked.attempted_at_ms \
+             AND instr(j.idempotency_key, ?7) != 1 \
              AND json_extract(p.payload, '$.transport') = ?1 \
              AND replace(json_extract(p.payload, '$.conversation_id'), 'any;-;', 'iMessage;-;') \
                  = replace(?2, 'any;-;', 'iMessage;-;') LIMIT 1";
         let store = &self.inner.store;
-        let told = self.put_as(&ask_send_key(checkpoint_id));
+        let asked = ask_send_key(checkpoint_id);
+        let told = self.put_as(&asked);
         let told = told.map_err(|e| e.to_string())?;
         let told = told.map_or(String::new(), |(row, ..)| row);
         let alone = told.clone() + super::ALONE;
-        let own = format!("{OWN_SEND}{}:{}", p.transport, p.conversation_id);
         let (transport, chat) = (&p.transport, &p.conversation_id);
-        let bind = [transport, chat, key, &told, &alone, OWN_SEND, &own];
+        let bind = [transport, chat, key, &told, &alone, &asked, ASK];
         let talk = store.find_payload(TALK, &bind);
         Ok(talk.map_err(|e| e.to_string())?.is_some())
     }
