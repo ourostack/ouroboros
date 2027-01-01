@@ -471,6 +471,27 @@ fn a_turn_cut_off_by_several_updates_still_knows_the_version_it_last_acted_on() 
     assert_eq!(s.turn_ran_on("k").unwrap(), None);
 }
 
+/// The next start gets its number, and may be on a version that doesn't note what it is.
+#[test]
+fn a_start_that_is_put_back_leaves_no_version_to_the_next_one() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.record_inbound(&inbound("k", &json!({})), 1).unwrap();
+    s.begin_turn("k", 9, 10).unwrap();
+    s.note_turn_runs("k", "v2-0.0.2").unwrap();
+    s.defer_waiting_turn("k", 1).unwrap();
+    assert_eq!(s.turn_ran_on("k").unwrap().as_deref(), Some("v2-0.0.2"));
+    s.begin_turn("k", 9, 10).unwrap();
+    rusqlite::Connection::open(bundle_db_path(b.path()))
+        .unwrap()
+        .execute(
+            "UPDATE inbound_journal SET payload = json_set(payload, '$.stepped', 1)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(s.turn_ran_on("k").unwrap(), None);
+}
+
 /// The next start gets the number of one that was put back.
 #[test]
 fn a_spared_start_that_is_put_back_spares_no_other() {
