@@ -43,7 +43,7 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
 use ouro_core::redact::SecretRedactor;
-use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn};
 use ouro_core::turn::{
     Remind, TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, run_turn_observed,
 };
@@ -3239,6 +3239,7 @@ impl HabitRunner for LiveHabitRunner {
         let tools = self.versions.live_tools(tools, &self.sink, &self.clock);
 
         let session = format!("habit:{habit_id}");
+        let _turn = Turn::enter(Some(Turn::new(&session, self.clock.now_ms())));
         let tools = match &self.files {
             Some(files) => writing_for(Some(ouro_arc::HabitOrigin::SelfMade), files, tools),
             None => tools,

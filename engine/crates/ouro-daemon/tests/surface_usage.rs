@@ -1,5 +1,5 @@
 use ouro_arc::{ArcStore, QueryOptions, TableLookupFilter};
-use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn};
 use ouro_daemon::nerves::surface_usage::{
     DroppedUsage, LedgerSink, StepTimes, Surface, UsageLedger, dropped_usage, ledger_since,
     step_times, usage_from_counters, usage_report,
@@ -145,6 +145,14 @@ fn store() -> (tempfile::TempDir, Arc<ArcStore>) {
     std::fs::write(dir.path().join(".gitignore"), "state/\n").unwrap();
     let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
     (dir, store)
+}
+
+fn turn_42() -> Turn {
+    Turn {
+        id: 42,
+        session: "cli:robin".into(),
+        began_ms: T0,
+    }
 }
 
 fn surface(kind: &str, name: &str) -> Surface {
@@ -322,6 +330,7 @@ fn each_block_is_kept_after_the_ring_forgets_it_and_without_what_was_said() {
                 "at_ms": T0, "lane": "outward", "category": "cyber",
                 "tried": [{"model": "claude-opus-5.6", "outcome": "cyber"}],
                 "answered_by": "claude-opus-4.8",
+                "turn_id": null, "session_id": null, "turn_ms": null,
             }),
             json!({
                 "at_ms": T0, "lane": "outward", "category": "cyber",
@@ -330,6 +339,7 @@ fn each_block_is_kept_after_the_ring_forgets_it_and_without_what_was_said() {
                     {"model": "grok-4.7", "outcome": "unlisted_category"},
                 ],
                 "answered_by": null,
+                "turn_id": null, "session_id": null, "turn_ms": null,
             }),
         ]
     );
@@ -341,8 +351,12 @@ fn each_block_is_kept_after_the_ring_forgets_it_and_without_what_was_said() {
 fn a_database_from_before_the_timings_keeps_its_rows_and_takes_new_ones() {
     let (dir, store) = store();
     let db = rusqlite::Connection::open(store.path()).unwrap();
-    db.execute_batch("ALTER TABLE daemon_events DROP COLUMN preparation")
-        .unwrap();
+    db.execute_batch(
+        "ALTER TABLE daemon_events DROP COLUMN preparation; \
+         ALTER TABLE daemon_events DROP COLUMN session_id; \
+         ALTER TABLE daemon_events DROP COLUMN turn_ms",
+    )
+    .unwrap();
     let before = "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id) \
                   VALUES (1, 'warn', 'daemon', 'older', NULL)";
     db.execute_batch(before).unwrap();
@@ -391,14 +405,15 @@ fn startup_warnings_and_turns_are_searchable_without_payloads_after_reopen() {
     assert_eq!(recent[0].ts_ms, T0 + 745);
     assert_eq!(recent[255].ts_ms, T0 + 1_000);
     sink.attach(UsageLedger::new(store));
+    let turn = Turn::enter(Some(turn_42()));
     for name in ["turn_start", "turn_end"] {
         sink.emit(
             TelemetryEvent::new("engine", name, Level::Info, T0 + 1_001)
-                .attr("turn_id", 42)
                 .attr("session_id", "private session")
                 .attr("text", "private text"),
         );
     }
+    drop(turn);
     sink.emit(TelemetryEvent::new("other", "turn_start", Level::Info, T0));
     sink.emit(
         TelemetryEvent::new("private\ncomponent", &"a".repeat(1_000), Level::Error, T0)
@@ -408,7 +423,7 @@ fn startup_warnings_and_turns_are_searchable_without_payloads_after_reopen() {
     assert!(
         recent
             .iter()
-            .all(|e| e.attrs.keys().all(|k| k == "turn_id"))
+            .all(|e| e.attrs.is_empty() || e.attrs.keys().eq(["session_id", "turn_id", "turn_ms"]))
     );
     assert!(!format!("{recent:?}").contains("private"));
     drop(sink);
@@ -423,10 +438,10 @@ fn startup_warnings_and_turns_are_searchable_without_payloads_after_reopen() {
     assert_eq!(
         found.rows,
         [
-            json!({"seq":4, "ts_ms":T0, "level":"error", "component":"unknown", "kind":"unknown", "turn_id":null, "preparation":null}),
-            json!({"seq":3, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_end", "turn_id":42, "preparation":null}),
-            json!({"seq":2, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_start", "turn_id":42, "preparation":null}),
-            json!({"seq":1, "ts_ms":T0, "level":"warn", "component":"daemon", "kind":"bundle_unreadable", "turn_id":null, "preparation":null}),
+            json!({"seq":4, "ts_ms":T0, "level":"error", "component":"unknown", "kind":"unknown", "turn_id":null, "preparation":null, "session_id":null, "turn_ms":null}),
+            json!({"seq":3, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_end", "turn_id":42, "preparation":null, "session_id":"cli:robin", "turn_ms":1_001}),
+            json!({"seq":2, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_start", "turn_id":42, "preparation":null, "session_id":"cli:robin", "turn_ms":1_001}),
+            json!({"seq":1, "ts_ms":T0, "level":"warn", "component":"daemon", "kind":"bundle_unreadable", "turn_id":null, "preparation":null, "session_id":null, "turn_ms":null}),
         ]
     );
 }
@@ -612,6 +627,89 @@ fn a_restarted_daemon_can_find_a_warning_and_pair_a_real_turn_with_arc_query() {
     );
 }
 
+/// Two chats' turns run at once and a provider stops the model of one. Which one, and when in it,
+/// is in the records themselves, also once the ring has forgotten the turn's start.
+#[test]
+fn a_block_says_which_turn_and_chat_it_was_in_and_when() {
+    use ouro_core::{ModelError, ModelExecutor, ModelFallback, ModelRequest, TriedModel};
+    use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+
+    /// Blocks the turn about the gate once both turns are asking, and lets another model answer it.
+    struct Gate(std::sync::Barrier);
+    impl ModelExecutor for Gate {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &ouro_core::CancelToken,
+        ) -> Result<ouro_core::ModelStream, ModelError> {
+            if request.fallback.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                return SyntheticModel.complete(request, cancel);
+            }
+            self.0.wait();
+            if !format!("{:?}", request.messages).contains("gate") {
+                return SyntheticModel.complete(request, cancel);
+            }
+            Err(ModelError::RefusedForNow {
+                category: "cyber".into(),
+                fallback: Box::new(ModelFallback {
+                    from: "model-a".into(),
+                    to: "model-b".into(),
+                    tried: vec![TriedModel {
+                        model: "model-a".into(),
+                        outcome: "cyber".into(),
+                        said: None,
+                    }],
+                    ..ModelFallback::default()
+                }),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let daemon = Daemon::open(&root).unwrap().with_machine("synthetic");
+    let model = Gate(std::sync::Barrier::new(2));
+    std::thread::scope(|scope| {
+        for (chat, text) in [("cli:robin", "Open the gate"), ("habit:water-plants", "Go")] {
+            let (daemon, model) = (&daemon, &model);
+            scope.spawn(move || {
+                daemon
+                    .run_turn(&TurnRequest::new(chat, text), model)
+                    .unwrap()
+            });
+        }
+    });
+    let store = daemon.arc_store().unwrap();
+    let rows = |sql: &str| (store.query_readonly(sql, QueryOptions::default()).unwrap()).rows;
+    let took = rows(
+        "SELECT f.turn_id, f.session_id, f.turn_ms FROM daemon_events f \
+         JOIN daemon_events s USING (turn_id, session_id) \
+         WHERE f.kind = 'refusal_fallback' AND s.kind = 'turn_start'",
+    );
+    assert_eq!(took.len(), 1, "{took:?}");
+    assert_eq!(took[0]["session_id"], "cli:robin");
+    assert!(took[0]["turn_ms"].as_u64().is_some(), "{took:?}");
+    let each = rows(
+        "SELECT session_id, count(DISTINCT turn_id) AS turns, count(*) > 2 AS rows \
+         FROM daemon_events WHERE turn_id IS NOT NULL GROUP BY session_id ORDER BY session_id",
+    );
+    assert_eq!(
+        each,
+        ["cli:robin", "habit:water-plants"]
+            .map(|chat| json!({"session_id": chat, "turns": 1, "rows": 1}))
+    );
+
+    for at in 0..600 {
+        let other = TelemetryEvent::new("daemon", "other", Level::Warn, T0 + at);
+        daemon.telemetry_sink().emit(other);
+    }
+    // When it was blocked, not when the turn ended.
+    let kept =
+        rows("SELECT turn_id, session_id, turn_ms FROM arc_records WHERE kind = 'model_blocks'");
+    assert_eq!(kept, took);
+}
+
 /// A word that was asked for can be looked up afterwards, by the turn it was for.
 #[test]
 fn how_a_first_word_ended_is_kept_with_its_turn_and_nothing_else() {
@@ -623,12 +721,9 @@ fn how_a_first_word_ended_is_kept_with_its_turn_and_nothing_else() {
         ("providers", "silent_chat_discarded_usage", Level::Warn),
         ("engine", "first_word_from_word_step", Level::Info),
     ];
+    let _turn = Turn::enter(Some(turn_42()));
     for (component, name, level) in kept {
-        sink.emit(
-            TelemetryEvent::new(component, name, level, T0)
-                .attr("turn_id", 42)
-                .attr("session_id", "private session"),
-        );
+        sink.emit(TelemetryEvent::new(component, name, level, T0));
     }
     let sql = "SELECT kind, turn_id FROM daemon_events ORDER BY seq";
     let found = (store.query_readonly(sql, QueryOptions::default())).unwrap();

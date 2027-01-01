@@ -7,7 +7,7 @@
 //! sooner than waiting.
 
 use crate::retry::{RetryingExecutor, Tries};
-use ouro_core::telemetry::{Level, TelemetryEvent};
+use ouro_core::telemetry::{Level, TelemetryEvent, Turn};
 use ouro_core::{
     CancelToken, ContentBlock, ModelError, ModelEvent, ModelRequest, ModelStream, StopReason, Usage,
 };
@@ -81,8 +81,12 @@ fn start_on(
     });
     let (out, received) = mpsc::channel();
     let running = Arc::clone(&race);
+    let turn = Turn::current();
     // It outlives the turn while a dropped request's read is still blocked.
-    match threads("ouro-chat-race").spawn(move || running.run(out)) {
+    match threads("ouro-chat-race").spawn(move || {
+        let _turn = Turn::enter(turn);
+        running.run(out);
+    }) {
         Ok(_) => Ok(Box::new(Answer {
             received,
             cancel: race.cancel.clone(),
@@ -166,7 +170,9 @@ impl Race {
         request.beside_another = id > 0;
         let worker = {
             let (cancel, tries, replies) = (cancel.clone(), Arc::clone(&tries), replies.clone());
+            let turn = Turn::current();
             let work = move || {
+                let _turn = Turn::enter(turn);
                 let mut ended = Ended::default();
                 let ran = ouro_core::panics::catch(|| {
                     let stream = match self.model.stream(&request, &cancel, tries) {

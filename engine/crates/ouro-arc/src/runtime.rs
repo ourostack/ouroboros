@@ -1503,27 +1503,33 @@ impl ArcStore {
                 Level::Warn => "warn",
                 Level::Error => "error",
             };
-            let turn_id = event.attrs.get("turn_id").and_then(|id| id.as_i64());
+            let number = |key| event.attrs.get(key).and_then(|n| n.as_i64());
+            let session = event.attrs.get("session_id").and_then(|id| id.as_str());
             let preparation = event
                 .preparation_summary()
                 .map(|safe| serde_json::to_string(&safe.attrs))
                 .transpose()?;
             tx.prepare_cached(
-                "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id, preparation) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id, preparation, session_id, turn_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?
             .execute(params![
                 to_i64(event.ts_ms, "ts_ms")?,
                 level,
                 event.component,
                 event.name,
-                turn_id,
-                preparation
+                number("turn_id"),
+                preparation,
+                session,
+                number("turn_ms")
             ])?;
             // The ring above forgets within hours, and blocks are counted over weeks.
             if let Some(block) = event.block_summary() {
                 let mut body = serde_json::to_value(&block.attrs)?;
                 body["at_ms"] = event.ts_ms.into();
+                for key in ["turn_id", "session_id", "turn_ms"] {
+                    body[key] = serde_json::json!(event.attrs.get(key));
+                }
                 let seq = tx.last_insert_rowid();
                 tx.prepare_cached(
                     "INSERT OR IGNORE INTO arc_records (kind, path, id, body, generation) \

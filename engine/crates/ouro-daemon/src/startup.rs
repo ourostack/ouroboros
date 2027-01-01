@@ -9,8 +9,6 @@ use std::time::{Duration, Instant};
 
 pub(crate) struct Preparation<'a> {
     daemon: &'a Daemon,
-    /// The turn these rows and its `turn_start` share.
-    turn_id: i64,
     began: Instant,
     phase: Phase,
     since: Instant,
@@ -45,7 +43,6 @@ impl<'a> Preparation<'a> {
         }
         Self {
             daemon,
-            turn_id: ouro_core::turn::new_turn_id(),
             began,
             phase: Phase::Refresh,
             since: now,
@@ -53,10 +50,6 @@ impl<'a> Preparation<'a> {
             finished: false,
             discarded: false,
         }
-    }
-
-    pub(crate) fn turn_id(&self) -> i64 {
-        self.turn_id
     }
 
     pub(crate) fn next(&mut self, phase: Phase) {
@@ -89,10 +82,10 @@ impl Drop for Preparation<'_> {
                 Level::Info,
                 self.daemon.clock.now_ms(),
             )
-            .attr("turn_id", self.turn_id)
             .attr("finished", self.finished)
             .attr("elapsed_ms", millis(self.began.elapsed()))
-            .attr("phases_ms", serde_json::json!(self.elapsed)),
+            .attr("phases_ms", serde_json::json!(self.elapsed))
+            .in_turn(),
         );
     }
 }

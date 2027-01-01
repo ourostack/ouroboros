@@ -25,7 +25,7 @@ use crate::policy::{
     StoredApproval, validate_answer_against_checkpoint,
 };
 use crate::redact::SecretRedactor;
-use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use crate::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn, TurnScope};
 use crate::waiting::{NOT_SENT, StillGoes, Wait, Waiting, go_ahead, is_rest, still_goes};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -260,9 +260,6 @@ pub struct TurnObserver<'a> {
     /// Asked before each model step, with the history the step goes on from, for what the turn
     /// should know that happened since the last one. It joins the history with the step's results; it never skips a tool call or waits.
     pub news: Option<News<'a>>,
-    /// What its `turn_start` and `turn_end` records carry, for a host whose own records point to
-    /// them. `None` for a new one.
-    pub turn_id: Option<i64>,
 }
 
 impl TurnObserver<'_> {
@@ -834,20 +831,24 @@ pub fn new_turn_id() -> i64 {
     i64::from_ne_bytes(bytes)
 }
 
-// Pair overlapping turns without putting a session identifier in the diagnostic store.
-fn begin_turn_trace(deps: &TurnDeps, cfg: &TurnConfig, id: Option<i64>) -> i64 {
-    let id = id.unwrap_or_else(new_turn_id);
+/// Begins the turn's records. It is the turn its host began on this thread for the same session,
+/// or a new one.
+fn begin_turn_trace(deps: &TurnDeps, cfg: &TurnConfig) -> TurnScope {
+    let turn = Turn::current()
+        .filter(|turn| *turn.session == *cfg.session_id)
+        .unwrap_or_else(|| Turn::new(&cfg.session_id, deps.clock.now_ms()));
+    deps.cancel.set_turn_id(turn.id);
+    let scope = Turn::enter(Some(turn));
     deps.telemetry
-        .emit(event(deps, cfg, "turn_start", Level::Info).attr("turn_id", id));
-    deps.cancel.set_turn_id(id);
+        .emit(event(deps, cfg, "turn_start", Level::Info).in_turn());
     deps.cancel.set_ready(true);
-    id
+    scope
 }
 
-fn end_turn_trace(deps: &TurnDeps, cfg: &TurnConfig, id: i64, failed: bool) {
+fn end_turn_trace(deps: &TurnDeps, cfg: &TurnConfig, failed: bool) {
     let level = if failed { Level::Warn } else { Level::Info };
     deps.telemetry
-        .emit(event(deps, cfg, "turn_end", level).attr("turn_id", id));
+        .emit(event(deps, cfg, "turn_end", level).in_turn());
 }
 
 /// Times one step: the model's reply, then the calls it asked for. It says so when dropped, which
@@ -1036,7 +1037,7 @@ pub fn run_turn_observed(
     user: Message,
     mut observer: TurnObserver<'_>,
 ) -> Result<TurnOutcome, TurnError> {
-    let trace = begin_turn_trace(deps, cfg, observer.turn_id);
+    let _turn = begin_turn_trace(deps, cfg);
     let turn_start = history.len();
     history.push(user);
     let mut usage = Usage::default();
@@ -1052,7 +1053,7 @@ pub fn run_turn_observed(
         suspended_successor_generation: None,
     };
     let outcome = drive(deps, cfg, history, &mut usage, &mut dctx);
-    end_turn_trace(deps, cfg, trace, outcome.is_err());
+    end_turn_trace(deps, cfg, outcome.is_err());
     outcome
 }
 
@@ -1112,7 +1113,7 @@ pub fn resume_turn_durable(
     observer: TurnObserver<'_>,
     commit_history: Option<OnHistoryCommit<'_>>,
 ) -> ResumeReport {
-    let trace = begin_turn_trace(deps, cfg, None);
+    let _turn = begin_turn_trace(deps, cfg);
     let report = resume_turn_durable_with_liveness(
         deps,
         cfg,
@@ -1122,7 +1123,7 @@ pub fn resume_turn_durable(
         commit_history,
         &is_os_pid_alive,
     );
-    end_turn_trace(deps, cfg, trace, report.result.is_err());
+    end_turn_trace(deps, cfg, report.result.is_err());
     report
 }
 
@@ -6147,15 +6148,25 @@ fn drive(
         &mut first_word,
     );
     first_word.record(deps, cfg, "first_word_none");
-    record_block(deps, cfg, fallback.map(|(to, _)| to), &outcome);
+    record_block(deps, cfg, fallback, &outcome);
     outcome
 }
 
-/// Emits how a turn's block ended, once for the turn.
+/// Who answers the rest of a turn whose model was blocked.
+type StandIn = Option<(crate::exec::ModelFallback, Blocked)>;
+
+/// Why a turn's model was blocked, and when.
+#[derive(Clone)]
+struct Blocked {
+    category: String,
+    at_ms: u64,
+}
+
+/// Emits how a turn's block ended, once for the turn, as of when it came.
 fn record_block(
     deps: &TurnDeps,
     cfg: &TurnConfig,
-    fallback: Option<crate::exec::ModelFallback>,
+    fallback: StandIn,
     outcome: &Result<TurnOutcome, TurnError>,
 ) {
     let refused = match outcome {
@@ -6165,6 +6176,7 @@ fn record_block(
     if refused.is_none() && fallback.is_none() {
         return;
     }
+    let (fallback, blocked) = fallback.unzip();
     let by = (fallback.as_ref()).filter(|f| refused.is_none() && f.answered);
     let by = by.map(|f| f.to.clone());
     let mut tried = fallback.map(|f| f.tried).unwrap_or_default();
@@ -6181,9 +6193,9 @@ fn record_block(
             });
         }
     }
-    let now = deps.clock.now_ms();
+    let at = blocked.map_or_else(|| deps.clock.now_ms(), |b| b.at_ms);
     deps.telemetry.emit(
-        TelemetryEvent::model_blocked("engine", now, cfg.lane.as_str(), &tried, by.as_deref())
+        TelemetryEvent::model_blocked("engine", at, cfg.lane.as_str(), &tried, by.as_deref())
             .attr("session_id", cfg.session_id.as_str()),
     );
 }
@@ -6196,7 +6208,7 @@ fn drive_on(
     history: &mut Vec<Message>,
     usage: &mut Usage,
     dctx: &mut DriveContext<'_, '_, '_>,
-    fallback: &mut Option<(crate::exec::ModelFallback, String)>,
+    fallback: &mut StandIn,
     first_word: &mut FirstWord,
 ) -> Result<TurnOutcome, TurnError> {
     let mut breaker = LoopBreaker::default();
@@ -7207,11 +7219,11 @@ fn send_text(message: &mut Message, input: serde_json::Value, id: String) {
 fn after_a_stand_in(
     deps: &TurnDeps,
     cfg: &TurnConfig,
-    fallback: &mut Option<(crate::exec::ModelFallback, String)>,
+    fallback: &mut StandIn,
     request: &ModelRequest,
     err: ModelError,
 ) -> Result<crate::exec::ModelFallback, TurnError> {
-    let Some((to, category)) = fallback.clone() else {
+    let Some((to, Blocked { category, .. })) = fallback.clone() else {
         return Err(err.into());
     };
     if !request.is_handed_over() || !err.passes_over_a_stand_in() {
@@ -7230,7 +7242,7 @@ fn after_a_stand_in(
 fn take_over(
     deps: &TurnDeps,
     cfg: &TurnConfig,
-    fallback: &mut Option<(crate::exec::ModelFallback, String)>,
+    fallback: &mut StandIn,
     category: String,
     to: crate::exec::ModelFallback,
 ) -> Result<crate::exec::ModelFallback, TurnError> {
@@ -7238,13 +7250,14 @@ fn take_over(
     if (fallback.as_ref()).is_some_and(|(last, _)| to.tried.len() <= last.tried.len()) {
         return Err(ModelError::Refused(category.into()).into());
     }
+    let now = event(deps, cfg, "refusal_fallback", Level::Warn);
+    let at_ms = (fallback.as_ref()).map_or(now.ts_ms, |(_, first)| first.at_ms);
     deps.telemetry.emit(
-        event(deps, cfg, "refusal_fallback", Level::Warn)
-            .attr("from", to.from.as_str())
+        now.attr("from", to.from.as_str())
             .attr("to", to.to.as_str())
             .attr("category", category.as_str()),
     );
-    *fallback = Some((to.clone(), category));
+    *fallback = Some((to.clone(), Blocked { category, at_ms }));
     Ok(to)
 }
 
@@ -7645,7 +7658,9 @@ fn execute_group(
     let slots: Vec<Mutex<Ran>> = group.iter().map(|_| Mutex::default()).collect();
     let fence_err: Mutex<Option<TurnError>> = Mutex::new(None);
     let next = AtomicUsize::new(0);
+    let turn = Turn::current();
     let worker = || {
+        let _turn = Turn::enter(turn.clone());
         loop {
             let k = next.fetch_add(1, Ordering::SeqCst);
             let (Some(member), Some(slot)) = (group.get(k), slots.get(k)) else {
