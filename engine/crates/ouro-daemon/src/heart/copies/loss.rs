@@ -237,7 +237,11 @@ pub(crate) fn declare(
     let before = previous
         .get(&id)
         .copied()
-        .filter(|_| group.empty())
+        .filter(|at| {
+            // Heard from since, it had come back: this is a new loss, work or not.
+            let back = group.ago.is_some_and(|ago| now.saturating_sub(ago) > *at);
+            group.empty() && !back
+        })
         .unwrap_or(now);
     let ended = store
         .apply_machine_losses(BTreeMap::from([(id.clone(), before)]))
