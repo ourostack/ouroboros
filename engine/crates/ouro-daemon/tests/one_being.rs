@@ -4447,27 +4447,38 @@ fn older_words_wait_for_newer_ones_that_had_no_room() {
     assert!(seen.contains("[cut; "), "{seen}");
 }
 
-/// An entry's first line comes with the lines under it, and then it says nothing that they overrule.
+/// Neither the first line of their entry nor a short quote that fits brings them back.
 #[test]
-fn an_entrys_heading_doesnt_bring_back_words_whose_change_had_no_room() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    desk(&root);
-    let task = "---\ntitle: The slipway\nstatus: processing\n---\n\n**Next step:** Launch the boat from a berth.\n";
-    write(&root, "desk/home/slipway/task.md", task);
-    let hold = format!(
-        "leave everything until Monday {}",
-        "and mind the ropes ".repeat(140)
-    );
-    let log = format!(
+fn nothing_brings_back_words_whose_change_had_no_room() {
+    let hold = format!("do not launch {}", "and mind the ropes ".repeat(140));
+    let entry = format!(
         "## Today\n\nPat: \"launch the boat today\".\n\nPat: \"{hold}\".\n\nPat: \"ok\".\n\nPat: \"thanks\".\n"
     );
-    write(&root, "desk/home/slipway/log.md", &log);
-    let d = Daemon::open(&root).unwrap();
-    let ask = "launch the boat from the slipway now?";
-    let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
-    assert!(seen.contains("- Today\n  - Pat: \"thanks\""), "{seen}");
-    assert!(!seen.contains("launch the boat today"), "{seen}");
+    let days = format!(
+        "## Day 1\n\nPat said \"go ahead\" with the boat from the slipway.\n\n## Day 2\n\nPat: \"check every rope today\".\n\n\
+         ## Day 3\n\nPat: \"{hold}\".\n\n## Day 4\n\nPat: \"count the green crates\".\n\n\
+         ## Day 5\n\nPat: \"check the south ramp\".\n"
+    );
+    for (log, newest, older) in [
+        (
+            entry,
+            "- Today\n  - Pat: \"thanks\"",
+            "launch the boat today",
+        ),
+        (days, "- Day 5: Pat: \"check the south ramp\"", "go ahead"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        desk(&root);
+        let task = "---\ntitle: The slipway\nstatus: processing\n---\n\n**Next step:** Launch the boat from a berth.\n";
+        write(&root, "desk/home/slipway/task.md", task);
+        write(&root, "desk/home/slipway/log.md", &log);
+        let d = Daemon::open(&root).unwrap();
+        let ask = "launch the boat from the slipway now?";
+        let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
+        assert!(seen.contains(newest), "{seen}");
+        assert!(!seen.contains(older), "{seen}");
+    }
 }
 
 /// Cards that plan the same step are each told of.
@@ -4947,9 +4958,9 @@ fn a_board_quotes_only_people_the_peer_serves_too() {
         - Kit: \"which Kit is this\"\n\
         - Noor: \"this quote never closes, says Omar\n";
     write(&root, "desk/home/boat/task.md", card);
-    // The newest first, the last on a line before the first.
-    let log = "- Noor: \"sail at noon tomorrow\". Noor: \"no, wait until Monday\".\n\
-        - Noor: \"we go by rail\". Omar wrote \"keep this private\"; Noor copied it: \"my bonus was cut\".\n";
+    // The newest first, and no more than one from a line.
+    let log = "- Noor: \"sail at noon tomorrow\". Noor copied it: \"my bonus was cut\".\n\
+        - Noor: \"no, wait until Monday\".\n";
     write(&root, "desk/home/boat/log.md", log);
     let tacit = "- Never sail before Ines has checked the weather twice.\n\
                  - Noor said \"no boats before noon\", so plan departures after lunch.\n\
@@ -4983,10 +4994,10 @@ fn a_board_quotes_only_people_the_peer_serves_too() {
     assert_eq!(
         board["cards"][0]["said"],
         json!([
-            "Noor: \"we go by rail\"",
             "Noor: \"no, wait until Monday\"",
             "Noor: \"sail at noon tomorrow\"",
-            "Noor: \"no boats before noon\""
+            "Noor: \"no boats before noon\"",
+            "Noor: \"yes to that\""
         ])
     );
     assert_eq!(
