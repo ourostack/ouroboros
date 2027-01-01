@@ -888,8 +888,8 @@ fn repair_senses(daemon: &Daemon) -> Vec<Value> {
 /// One that has dropped off the daemon has its launchd job restarted (`restart`) and is given
 /// time to reconnect (`back`). When it is the daemon that has no socket for them, the daemon is
 /// restarted once for them all (`anew`), since restarting a sense changes nothing then. Each connected one is asked to put right its own wiring (`ask`,
-/// `sense.repair`: a BlueBubbles webhook for iMessage). One that runs on another machine is left
-/// alone. One receipt per sense that said or did something.
+/// `sense.repair`: a BlueBubbles webhook for iMessage). One that runs on another machine, or may,
+/// is left alone. One receipt per sense that said or did something.
 fn repairs(
     verdicts: &[ouro_daemon::nerves::sense_checks::SenseVerdict],
     ask: impl Fn(&str) -> Result<Value, String>,
@@ -902,7 +902,10 @@ fn repairs(
         |sense: &str, ok: bool, did: String| json!({"sense": sense, "ok": ok, "did": did});
     let mut out = Vec::new();
     let anew = std::cell::LazyCell::new(anew);
-    for v in verdicts.iter().filter(|v| v.runs_on.is_none()) {
+    for v in verdicts
+        .iter()
+        .filter(|v| v.runs_on.is_none() && !v.may_run_elsewhere)
+    {
         let code = v.problem.as_ref().map(|p| p.code);
         let restarted = match code {
             Some(codes::SENSE_DISCONNECTED) => Some(restart(&v.sense)),
@@ -1269,6 +1272,7 @@ mod tests {
             }),
             activity: Default::default(),
             runs_on: None,
+            may_run_elsewhere: false,
         };
         let moved = SenseVerdict {
             runs_on: Some("new-mac".into()),
@@ -1284,6 +1288,10 @@ mod tests {
             v("old", None),
             v("quiet", Some(codes::SENSE_PAUSED)),
             moved,
+            SenseVerdict {
+                may_run_elsewhere: true,
+                ..v("unsure", Some(codes::SENSE_DISCONNECTED))
+            },
         ];
         let got = super::repairs(
             &verdicts,
@@ -1327,6 +1335,7 @@ mod tests {
             }),
             activity: Default::default(),
             runs_on: None,
+            may_run_elsewhere: false,
         });
         let restarts = std::cell::Cell::new(0);
         let fix = |result: Result<&str, &str>| {

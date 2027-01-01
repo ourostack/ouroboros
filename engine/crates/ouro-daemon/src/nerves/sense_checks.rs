@@ -215,6 +215,9 @@ pub struct SenseVerdict {
     /// The machine of another copy that had it last, when it isn't on here. Nothing here is to
     /// be asked, repaired or started: two copies could then answer the same person.
     pub runs_on: Option<String>,
+    /// It is off here, and the other machines' notes couldn't be read, so one of them may have it.
+    /// Nothing here is to be started then either.
+    pub may_run_elsewhere: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,6 +351,28 @@ pub fn check(
                 let entry = live_entry(live, id).unwrap_or(&Value::Null);
                 live["daemon_silent"] != true && entry["connected"] != true
             });
+            let disconnected =
+                matches!(&found.problem, Some(p) if p.code == codes::SENSE_DISCONNECTED);
+            if off_here
+                && disconnected
+                && let Some(why) = copies["unread"].as_str()
+            {
+                return SenseVerdict {
+                    says: format!(
+                        "{}, and the notes that say whether another machine runs it can't be read from here ({why})",
+                        found.says
+                    ),
+                    problem: Some(Problem {
+                        code: codes::SENSE_DISCONNECTED,
+                        fix: format!(
+                            "do what the `copies` line says, then run doctor again: it may be fine on another machine. Start sense-{id} here only once you know no other machine runs it, or two copies could answer the same person"
+                        ),
+                        actor: RepairActor::AgentRunnable,
+                    }),
+                    may_run_elsewhere: true,
+                    ..found
+                };
+            }
             match off_here.then(|| copy_with(&copies, id)).flatten() {
                 None => found,
                 Some((machine, true)) => SenseVerdict {
@@ -472,6 +497,7 @@ fn verdict(
         problem: Some(Problem { code, fix, actor }),
         activity: activity.clone(),
         runs_on: None,
+        may_run_elsewhere: false,
     };
     let Some(live) = live else {
         return red(
@@ -709,6 +735,7 @@ fn verdict(
         problem: None,
         activity,
         runs_on: None,
+        may_run_elsewhere: false,
     }
 }
 
@@ -2492,12 +2519,23 @@ mod tests {
         assert!(!unheard[0].ok());
         assert_eq!(unheard[0].runs_on.as_deref(), Some("new-mac"));
 
+        // Notes that couldn't be read are not word that no other machine has it.
+        let unsure = |live: &Value| {
+            let unread = json!({"unread": "git: gone", "no_git": true});
+            let (none, clean) = (Value::Null, SecretRedactor::new());
+            check(&b, Some(live), &none, &db, NOW, &clean, &|| unread.clone()).remove(0)
+        };
+        let unread = unsure(&off);
+        assert!(unread.says.contains("can't be read from here (git: gone)"));
+        assert!(unread.may_run_elsewhere && !unread.ok());
+
         // Connected here, or with no daemon here, it is judged as before.
         let on = live(json!([connected("imessage")]), false);
         assert_eq!(
             run(Some(&on), false, true, json!(["imessage"])).runs_on,
             None
         );
+        assert!(!unsure(&on).may_run_elsewhere && !unsure(&on).says.contains("notes"));
         let down = run(None, false, true, json!(["imessage"]));
         assert_eq!(down.problem.unwrap().code, codes::DAEMON_NOT_RUNNING);
     }

@@ -395,6 +395,8 @@ pub struct Elsewhere {
     pub lost_here: bool,
     /// Why no machine leaves notes ([`report`]).
     pub off: Option<String>,
+    /// Why the notes couldn't be read, so that nothing is known of any other machine.
+    pub unread: Option<String>,
 }
 
 impl Elsewhere {
@@ -1212,12 +1214,32 @@ pub type HandedNotes = Arc<Mutex<BTreeMap<String, (u64, String)>>>;
 /// Every copy's note as last fetched, and the machines whose note can't be read, with when it
 /// was written.
 fn read_notes(place: &Place) -> Option<(Vec<Note>, Unread)> {
+    list_notes(place).ok()
+}
+
+/// [`read_notes`], or why they can't be read.
+fn list_notes(place: &Place) -> Result<(Vec<Note>, Unread), String> {
     let mut c = git_in(&place.repo());
     c.args(["--git-dir=.", "for-each-ref"]);
     c.arg("--format=%(refname) %(committerdate:unix) %(contents:subject)");
     c.arg(REFS);
-    let said = run_until(c, None, GIT_LIMIT, &AtomicBool::new(false)).ok()?;
+    let said = run_until(c, None, GIT_LIMIT, &AtomicBool::new(false))?;
     unseal_notes(place, &said)
+}
+
+/// [`list_notes`] for what may run where no daemon ever did: a machine that never kept the notes
+/// has none, and that is no failure to read them.
+fn kept_notes(place: &Place) -> Result<(Vec<Note>, Unread), String> {
+    match place.repo().try_exists() {
+        Ok(false) => Ok(Default::default()),
+        _ => list_notes(place),
+    }
+}
+
+/// Whether this process can't start git at all: whoever started it may have a `PATH` without it.
+fn no_git() -> bool {
+    let ran = std::process::Command::new("git").arg("--version").output();
+    ran.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// The time by the machine's own clock, in seconds since 1970, for a commit.
@@ -1227,20 +1249,23 @@ fn wall_s() -> u64 {
 }
 
 /// The notes in `said`, a line each: where it is kept, when it was written, and its text.
-fn unseal_notes(place: &Place, said: &str) -> Option<(Vec<Note>, Unread)> {
+/// Otherwise which ref there is no note.
+fn unseal_notes(place: &Place, said: &str) -> Result<(Vec<Note>, Unread), String> {
     let key = key(&place.bundle);
     let (mut notes, mut unread) = (Vec::new(), Vec::new());
     for line in said.lines() {
         let mut parts = line.splitn(3, ' ');
-        let machine = parts.next()?.trim_start_matches(REFS);
-        let at: u64 = parts.next()?.parse().ok()?;
+        let kept = parts.next().unwrap_or_default();
+        let machine = kept.trim_start_matches(REFS);
+        let at = parts.next().and_then(|at| at.parse::<u64>().ok());
+        let at = at.ok_or_else(|| format!("git lists `{kept}`, which is no note"))?;
         let note: Option<Note> = key.as_ref().and_then(|k| unseal(parts.next()?, k));
         match note.filter(|n| n.machine == machine) {
             Some(note) => notes.push(note),
             None => unread.push((machine.to_string(), at * 1_000)),
         }
     }
-    Some((notes, unread))
+    Ok((notes, unread))
 }
 
 impl Copies {
@@ -1929,7 +1954,7 @@ impl Copies {
             .iter()
             .filter(|(kept, _)| !kept.starts_with(WORDS))
             .map(|(machine, (at, text))| format!("{REFS}{machine} {at} {text}\n"));
-        unseal_notes(&self.place, &lines.collect::<String>())
+        unseal_notes(&self.place, &lines.collect::<String>()).ok()
     }
 
     /// Reads the other copies' notes, and takes in the runs they tell of.
@@ -2414,6 +2439,15 @@ impl Copies {
         let now = self.clock.now_ms();
         let state = lock(&self.state);
         !state.unsure(now) && now.saturating_sub(state.read_ms) < SILENT
+    }
+
+    /// Whether this copy read the others' notes lately. `None` when it hasn't yet and is
+    /// still settling after a start: that says nothing of whether it can.
+    pub fn reads_notes(&self) -> Option<bool> {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        let read = now.saturating_sub(state.read_ms) < SILENT;
+        (read || now >= state.settle_until).then_some(read)
     }
 
     /// Where this copy stands, as far as it knows, in doing `what` once for all of them.
@@ -3233,9 +3267,13 @@ pub fn report(bundle: &Path, now: u64) -> Value {
 }
 
 /// [`report`]'s list for a place given by hand, as a test or the simulator makes one. Empty when
-/// this machine has never kept the notes.
+/// this machine has never kept the notes, and `{"unread": <why>, "no_git": <bool>}` when they
+/// can't be read from here.
 pub fn report_at(place: &Place, now: u64) -> Value {
-    let (mut notes, mut unread) = read_notes(place).unwrap_or_default();
+    let (mut notes, mut unread) = match kept_notes(place) {
+        Ok(read) => read,
+        Err(why) => return json!({"unread": why, "no_git": no_git()}),
+    };
     unread.retain(|(m, at)| *m != place.machine && now.saturating_sub(*at) < FORGOTTEN);
     notes.retain(|n| n.machine == place.machine || now.saturating_sub(n.at_ms) < FORGOTTEN);
     let ago = |at: u64| now.saturating_sub(at) / 1000;
@@ -3325,7 +3363,15 @@ pub fn had_elsewhere(bundle: &Path, now: u64) -> Elsewhere {
 
 /// [`had_elsewhere`] for a place given by hand, as [`report_at`].
 pub fn had_elsewhere_at(place: &Place, now: u64) -> Elsewhere {
-    let (mut notes, mut unread) = read_notes(place).unwrap_or_default();
+    let (mut notes, mut unread) = match kept_notes(place) {
+        Ok(read) => read,
+        Err(why) => {
+            return Elsewhere {
+                unread: Some(why),
+                ..Elsewhere::default()
+            };
+        }
+    };
     let mine = unread.iter().any(|(m, _)| *m == place.machine);
     unread.retain(|(m, _)| *m != place.machine);
     let own = notes.iter().position(|n| n.machine == place.machine);
@@ -3375,22 +3421,26 @@ pub fn had_elsewhere_at(place: &Place, now: u64) -> Elsewhere {
         lost_here: mine,
         machines: others.iter().map(|(n, _)| n.name.clone()).collect(),
         unreadable: unread.len(),
-        off: None,
+        ..Elsewhere::default()
     }
 }
 
-/// The machines the agent in `bundle` is known to run on, by id and name, this one first.
-pub fn machines(bundle: &Path) -> Vec<(String, String)> {
+/// The machines the agent in `bundle` is known to run on, by id and name, this one first, and why
+/// the others' notes couldn't be read, when there may be more.
+pub fn machines(bundle: &Path) -> (Vec<(String, String)>, Option<String>) {
     let Some(here) = ouro_core::turn::read_local_machine_id() else {
-        return Vec::new();
+        return Default::default();
     };
     let name = ouro_core::turn::read_local_machine_name().unwrap_or_else(|| here.clone());
-    let notes = Place::of(bundle).and_then(|place| read_notes(&place));
-    let others = notes.into_iter().flat_map(|(notes, _)| notes);
-    let others = others.filter(|n| n.machine != here);
+    let read = Place::of(bundle).map_or_else(|| Ok(Default::default()), |p| kept_notes(&p));
+    let (notes, unread) = match read {
+        Ok((notes, _)) => (notes, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
+    let others = notes.into_iter().filter(|n| n.machine != here);
     let mut all = vec![(here.clone(), name)];
     all.extend(others.map(|n| (n.machine, n.name)));
-    all
+    (all, unread)
 }
 
 /// The name of the machine that `home` names by id or name, if one of `machines` is it.
@@ -3401,6 +3451,8 @@ pub fn home_name<'a>(home: &str, machines: &'a [(String, String)]) -> Option<&'a
         .map(|(_, name)| name.as_str())
 }
 
+/// The notes kept here can't be read at all, so nothing is known of any copy.
+pub const NOTES_UNREAD: &str = "notes_unread";
 /// Another copy's note can't be read with this machine's key.
 pub const COPY_UNREADABLE: &str = "copy_unreadable";
 /// The other copies' notes can't be fetched from the bundle's remote.
@@ -3427,8 +3479,8 @@ pub struct Health {
     /// Why no other copy could hear of this one, when none could: [`SYNC_OFF`], [`NO_REMOTE`]
     /// or [`NO_MACHINE_ID`].
     pub off: Option<String>,
-    /// What is wrong, the most pressing first: [`COPY_UNREADABLE`], [`COPY_NOT_HEARD`],
-    /// [`COPIES_TOO_FEW`] or [`COPIES_ONE_MACHINE`]. `None` only for two live copies on two
+    /// What is wrong, the most pressing first: [`NOTES_UNREAD`], [`COPY_UNREADABLE`],
+    /// [`COPY_NOT_HEARD`], [`COPIES_TOO_FEW`] or [`COPIES_ONE_MACHINE`]. `None` only for two live copies on two
     /// machines that say so.
     pub problem: Option<&'static str>,
 }
@@ -3443,6 +3495,12 @@ pub fn health(copies: &Value) -> Health {
         return Health {
             off: Some(why.into()),
             problem: Some(problem),
+            ..Health::default()
+        };
+    }
+    if copies["unread"].is_string() {
+        return Health {
+            problem: Some(NOTES_UNREAD),
             ..Health::default()
         };
     }

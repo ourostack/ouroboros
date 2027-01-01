@@ -347,9 +347,10 @@ impl ScheduleTools {
             .is_none_or(|chat| task.created_by_session.as_ref() == Some(&chat))
     }
 
-    /// The machines the agent runs on, by id and name.
-    fn machines(&self) -> Vec<(String, String)> {
-        self.bundle_root.as_deref().map_or(Vec::new(), machines)
+    /// [`machines`] of this agent.
+    fn machines(&self) -> (Vec<(String, String)>, Option<String>) {
+        let bundle = self.bundle_root.as_deref();
+        bundle.map_or_else(Default::default, machines)
     }
 
     fn schedule_task(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -559,7 +560,7 @@ impl ScheduleTools {
         all_tasks.retain(|task| self.is_shown(task, ctx));
         all_tasks.retain(|task| hand_off::is_shown(task, ctx.trust));
         let woken = hand_off::woken(&self.store, &all_tasks).map_err(|e| e.to_string())?;
-        let machines = self.machines();
+        let (machines, _) = self.machines();
         // One no copy goes by is shown as it was given.
         let machine = |home: &str| home_name(home, &machines).unwrap_or(home).to_string();
         let mut scheduled_tasks = Vec::new();
@@ -1330,8 +1331,15 @@ impl ScheduleTools {
                     ));
                 }
                 "machine" if !v.is_empty() => {
-                    let known = self.machines();
+                    let (known, unread) = self.machines();
                     if home_name(&v, &known).is_none() {
+                        if let Some(why) = unread {
+                            return Err(format!(
+                                "can't tell whether `machine` `{v}` is one of the machines you run on, \
+                                 because their notes can't be read here ({why}). Nothing was changed; \
+                                 `ouro-v2 doctor` says more on its `copies` line"
+                            ));
+                        }
                         let names: Vec<&str> = known.iter().map(|(_, name)| &**name).collect();
                         return Err(format!(
                             "`machine` `{v}` is none of the machines you run on: {}",

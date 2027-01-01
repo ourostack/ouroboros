@@ -1077,6 +1077,22 @@ impl Connect<'_> {
     fn elsewhere(&self) -> Result<Option<Holder>, Stop> {
         let word = agent_word(self.bundle);
         let copies = (self.copies)();
+        let unknown = |why: &str, fix: String| {
+            Err((
+                format!(
+                    "`{}` {why}, so another machine may have it on {}; nothing was changed",
+                    self.agent, self.channel.name
+                ),
+                fix,
+            ))
+        };
+        let doctor = format!(
+            "run `ouro doctor --agent {word}`, fix what it says about its copies, then run this again"
+        );
+        if let Some(why) = copies["unread"].as_str() {
+            let why = format!("can't read its other machines' notes ({why})");
+            return unknown(&why, doctor);
+        }
         if !copies.is_array() {
             // Nobody asked for this one channel, so nobody vouched that no other machine has it.
             return match self.bringing {
@@ -1100,58 +1116,56 @@ impl Connect<'_> {
                 )),
             };
         }
-        let unknown = |why: &str, fix: String| {
-            Err((
-                format!(
-                    "`{}` {why}, so another machine may have it on {}; nothing was changed",
-                    self.agent, self.channel.name
-                ),
-                fix,
-            ))
-        };
         if (self.started)() == 0 {
             return unknown(
                 "isn't running here",
                 format!("run `ouro up --agent {word}`, then this again"),
             );
         }
-        let lately = || -> Vec<Value> {
-            let mut all = (self.copies)().as_array().cloned().unwrap_or_default();
+        let recent = |copies: &Value| -> Vec<Value> {
+            let mut all = copies.as_array().cloned().unwrap_or_default();
             all.retain(|c| c["seen_s_ago"].as_u64().is_some_and(|s| s < LATELY_S));
             all
         };
-        let other = || holder(&lately(), self.channel.id);
         // One that stopped just now may only be restarting, and then has it again.
-        let may_return = || {
-            lately().iter().any(|c| {
+        let may_return = |all: &[Value]| {
+            all.iter().any(|c| {
                 c["here"] != true
                     && c["stopped"] == true
                     && c["seen_s_ago"].as_u64() < Some(copies::SILENT / 1000)
             })
         };
-        let hears = || (self.hears)() && !may_return();
-        let mut heard = hears();
-        if !heard && other().is_none() {
+        let known = || {
+            let all = recent(&(self.copies)());
+            ((self.hears)() && !may_return(&all)) || holder(&all, self.channel.id).is_some()
+        };
+        if !known() {
             crate::printing::say_err!(
                 "Checking whether another machine has `{}` on {}; this can take a few minutes.",
                 self.agent,
                 self.channel.name
             );
-            wait(self.hears_limit, self.pause, || {
-                hears() || other().is_some()
-            });
-            heard = hears();
+            wait(self.hears_limit, self.pause, known);
         }
-        if let Some(holder) = other() {
+        // One last look answers everything: one of several that failed would pass for nobody
+        // having it.
+        // Asked again when no: one call that failed would refuse what the wait just found well.
+        let hears = (self.hears)() || (self.hears)();
+        let last = (self.copies)();
+        if let Some(why) = last["unread"].as_str() {
+            return unknown(
+                &format!("can't read its other machines' notes ({why})"),
+                doctor,
+            );
+        }
+        let last = recent(&last);
+        if let Some(holder) = holder(&last, self.channel.id) {
             return Ok(Some(holder));
         }
-        let doctor = format!(
-            "run `ouro doctor --agent {word}`, fix what it says about its copies, then run this again"
-        );
-        if !heard {
+        if !hears || may_return(&last) {
             return unknown("can't hear its copies on other machines", doctor);
         }
-        if lately().iter().any(|c| c["unreadable"] == true) {
+        if last.iter().any(|c| c["unreadable"] == true) {
             return unknown("can't read what another copy of it says", doctor);
         }
         Ok(None)
@@ -1781,6 +1795,8 @@ mod tests {
         comes_back: bool,
         /// What the agent's copies say, and whether the daemon hears them.
         copies: Value,
+        /// How many looks at them work before one that fails.
+        blind_after: Cell<Option<usize>>,
         hears: bool,
         /// The daemon that runs is its LaunchAgent's.
         is_the_job: bool,
@@ -1856,6 +1872,7 @@ mod tests {
                 says: RefCell::new(vec![json!({"id": "telegram"}), working()]),
                 comes_back: true,
                 copies: json!({"off": "sync_off"}),
+                blind_after: Cell::default(),
                 hears: true,
                 is_the_job: true,
                 fails: Cell::default(),
@@ -2013,7 +2030,14 @@ mod tests {
                 },
                 hears: &|| self.hears,
                 hears_limit: Duration::from_millis(5),
-                copies: &|| self.copies.clone(),
+                copies: &|| {
+                    let left = self.blind_after.get();
+                    self.blind_after.set(left.and_then(|n| n.checked_sub(1)));
+                    match left {
+                        Some(0) => json!({"unread": "git: timed out"}),
+                        _ => self.copies.clone(),
+                    }
+                },
                 senses: &|| {
                     let mut says = self.says.borrow_mut();
                     let mut now = if says.len() > 1 {
@@ -2891,6 +2915,12 @@ mod tests {
             (copy(7200), 0, false, "isn't running here"),
             (copy(7200), 100, false, "can't hear its copies"),
             (unreadable, 100, true, "can't read"),
+            (
+                json!({"unread": "git: gone"}),
+                100,
+                true,
+                "machines' notes (git: gone)",
+            ),
         ] {
             let mut mac = Mac::new();
             (mac.copies, mac.hears) = (copies, hears);
@@ -2898,6 +2928,15 @@ mod tests {
             let (state, said) = mac.connect(TOKEN);
             assert_eq!(state, "failed");
             assert!(said.contains(says), "{said}");
+            mac.untouched();
+        }
+        // A look that fails at any point is no word that nobody has it.
+        for after in 0..5 {
+            let mut mac = Mac::new();
+            mac.copies = copy(100);
+            mac.blind_after.set(Some(after));
+            let (state, said) = mac.connect(TOKEN);
+            assert_eq!(state, "failed", "look {after}: {said}");
             mac.untouched();
         }
         for gone in [copy(7200), stopped(200)] {

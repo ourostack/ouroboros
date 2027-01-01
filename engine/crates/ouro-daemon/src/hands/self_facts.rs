@@ -179,7 +179,7 @@ pub(crate) fn where_it_goes(
         "kept_here": "the agent's own record of its chats is a database on this machine; that doesn't keep a chat from the companies here",
         "backups": backups(bundle),
         "sync": sync(bundle, now_ms, guest),
-        "other_machines": other_machines(bundle, now_ms),
+        "other_machines": other_machines(&crate::heart::copies::report(bundle, now_ms), now_ms),
         "not_known": [
             "what each provider and messaging service keeps beyond what is said here, for how long, and which other companies they use",
             "what the other people in a chat keep or pass on",
@@ -304,8 +304,10 @@ fn git_host(url: &str) -> &'static str {
 }
 
 /// How many other machines keep notes of running this agent, and when the last of them was heard from.
-fn other_machines(bundle: &Path, now_ms: u64) -> Value {
-    let report = crate::heart::copies::report(bundle, now_ms);
+fn other_machines(report: &Value, now_ms: u64) -> Value {
+    if report["unread"].is_string() {
+        return json!({"count": null, "note": "not known: the notes its machines leave each other can't be read here now"});
+    }
     let Some(copies) = report.as_array() else {
         return json!({"count": null, "note": "not known: machines hear of each other only through sync"});
     };
@@ -327,6 +329,15 @@ fn other_machines(bundle: &Path, now_ms: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_that_cannot_be_read_are_not_taken_for_sync_that_is_off() {
+        let unread = other_machines(&json!({"unread": "git: gone"}), 0);
+        let off = other_machines(&json!({"off": "sync is off"}), 0);
+        assert!(unread["count"].is_null() && off["count"].is_null());
+        assert!(unread["note"].as_str().unwrap().contains("can't be read"));
+        assert!(off["note"].as_str().unwrap().contains("only through sync"));
+    }
 
     #[test]
     fn every_id_of_one_company_counts_once() {

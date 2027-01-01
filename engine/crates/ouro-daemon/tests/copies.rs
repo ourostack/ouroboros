@@ -3022,12 +3022,18 @@ fn a_copy_that_dies_loses_nothing_and_repeats_nothing_when_it_returns() {
 fn copies_that_slept_and_wake_together_run_what_fell_due_once() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
-    let hears = || a.daemon.senses_snapshot(None)["hears_copies"].clone();
+    let says = |what: &str| a.daemon.senses_snapshot(None)[what].clone();
+    let hears = || says("hears_copies");
     assert_eq!(hears(), false);
+    // Just started, it isn't said to have failed at reading them.
+    assert_ne!(says("reads_copies"), false);
     w.pass(5 * MINUTE, &[&a, &b]);
-    assert_eq!(hears(), true);
+    assert_eq!((hears(), says("reads_copies")), (json!(true), json!(true)));
     w.clock.advance(8 * 60 * MINUTE);
-    assert_eq!(hears(), false);
+    assert_eq!(
+        (hears(), says("reads_copies")),
+        (json!(false), json!(false))
+    );
     w.pass(6 * MINUTE, &[&a, &b]);
     assert_eq!(hears(), true);
     assert_eq!(total(&[&a, &b], "Take the pulse"), 2);
@@ -5504,7 +5510,7 @@ fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {
     assert_eq!(studio["stopped"], true, "{studio}");
 }
 
-use ouro_daemon::heart::copies::{Kind, had_elsewhere_at};
+use ouro_daemon::heart::copies::{Elsewhere, Kind, NOTES_UNREAD, had_elsewhere_at};
 
 /// A daemon that stops has closed its senses, and the machine an agent left may be gone for good.
 #[test]
@@ -5541,6 +5547,28 @@ fn a_machine_gone_for_weeks_still_says_what_last_worked_there() {
     // Every machine lists its own tasks, so a move can't lose that.
     let tasks = For::ListScheduledTasks.tool();
     assert!(found.had.iter().all(|h| h.name != tasks), "{found:?}");
+}
+
+/// Nothing heard and nothing readable are two things: only the first says there are no others.
+#[test]
+fn notes_git_cannot_list_are_not_taken_for_none() {
+    let w = World::with_remote();
+    w.start("studio").copies.beat();
+    let place = w.place("studio", "studio", "host-studio");
+    let now = w.clock.now_ms();
+    let new = w.place("new", "new", "host-new");
+    assert_eq!(report_at(&new, now), json!([]), "it never kept any");
+    assert_eq!(had_elsewhere_at(&new, now), Elsewhere::default());
+
+    std::fs::write(w.root("studio").join("state/copies.git/HEAD"), "damaged").unwrap();
+    let report = report_at(&place, now);
+    let why = report["unread"].as_str().unwrap_or_default();
+    assert!(why.contains("git"), "{report}");
+    assert_eq!(report["no_git"], false, "{report}");
+    let found = health(&report);
+    assert_eq!(found.problem, Some(NOTES_UNREAD));
+    let had = had_elsewhere_at(&place, now);
+    assert_eq!(had.unread.as_deref(), Some(why), "{had:?}");
 }
 
 /// The network may come up between the first look at the notes and this copy's own.

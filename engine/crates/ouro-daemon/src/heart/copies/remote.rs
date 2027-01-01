@@ -231,7 +231,7 @@ impl Copies {
                 notes += &format!("{REFS}{machine} {}\n", parts.next().unwrap_or_default());
             }
         }
-        let notes = unseal_notes(&self.place, &notes);
+        let notes = unseal_notes(&self.place, &notes).ok();
         let words = notes.as_ref().map(|(notes, _)| self.words_of(notes));
         Ok(Some(Came {
             refs,
