@@ -9,7 +9,8 @@
 //! The new daemon goes on with the turns the restart cuts off. An agent on its way back from
 //! a restart holds it either way, for up to [`BACK_MS`]. Then it restarts each agent the old
 //! build ran, checks the new build answers and that every doctor line that was green still is, and
-//! puts the old binaries back when not.
+//! puts the old binaries back when not, unless the red has another cause than the build
+//! ([`crate::passing_reds`]).
 //!
 //! Beside that the job keeps v1's `ouro` up to date where nothing else does
 //! ([`crate::ouro_update`]).
@@ -19,6 +20,7 @@
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState};
 use crate::doctor_report::Line;
 use crate::launchd_check::UpdateJob;
+use crate::passing_reds::{Cause, cause};
 use crate::previous::{self, Hold};
 use crate::{ExecResult, TOOL_NAME, failure, updater};
 use ouro_core::{Clock, SystemClock};
@@ -82,6 +84,9 @@ const SETTLE_LOOKS: u32 = 72;
 // 10 s between checks of a restarted agent: coordinating session for #2979 12-22, so 72 of them
 // make the 12 minutes above; guess, not measured.
 const SETTLE_EVERY: Duration = Duration::from_secs(10);
+// 3 looks: worker for #6384 1-1, so that the half minute in which a busy Mac can miss a look isn't
+// taken for a build that stopped answering; guess, not measured.
+const MISSED_LOOKS: u32 = 3;
 // 12 min: worker for #4279 12-28, the same 12 minutes SETTLE_LOOKS gives a restarted agent; derived
 // from it. After that the update goes ahead, since a newer build may be what a daemon that can't
 // start needs, and the agent is checked once the others are.
@@ -295,6 +300,14 @@ impl State {
     }
 }
 
+/// One answer of doctor's.
+pub(crate) struct Doctor {
+    /// Each line's area, and whether it is green.
+    pub lines: Vec<(String, bool)>,
+    /// The facts the lines were made from.
+    pub data: Value,
+}
+
 /// The machine the job runs on; tests stand in a fake one.
 pub(crate) trait Host {
     fn now_ms(&self) -> u64;
@@ -330,8 +343,12 @@ pub(crate) trait Host {
     fn restarting(&self, agent: &Agent) -> bool;
     /// Whether `agent`'s daemon and its senses all run `commit`.
     fn runs(&self, agent: &Agent, commit: &str) -> bool;
-    /// Doctor's lines for `agent`, by area and whether each is green, from the installed build.
-    fn lines(&self, agent: &Agent) -> Option<Vec<(String, bool)>>;
+    /// What doctor says of `agent`, from the installed build.
+    fn lines(&self, agent: &Agent) -> Option<Doctor>;
+    /// Writes `what` in the job's log.
+    fn say(&self, what: &str) {
+        crate::printing::say_err!("{what}");
+    }
     fn state(&self) -> State;
     fn save(&self, state: &State);
 }
@@ -558,7 +575,8 @@ struct Move {
 }
 
 /// Restarts each of `agents` onto `commit` once it is on no call, and waits until it runs that build
-/// with every area of `before` still green. Without `cut`, running turns first get what is left of
+/// with every area of `before` still green, or red for a cause other than the build
+/// ([`crate::passing_reds`]). Without `cut`, running turns first get what is left of
 /// the release's own [`FALLBACK_MS`] to end. Answers the names of those it saw run well, which
 /// leaves out any that someone stopped. While it waits, `watch` looks for an urgent release.
 fn restart_onto(
@@ -622,6 +640,7 @@ fn restart_one(
     };
     let mut why = String::new();
     let mut cut_turns = false;
+    let mut passed = None;
     'restart: for again in [false, true] {
         let mut busy = false;
         let mut began = host.now_ms();
@@ -690,7 +709,11 @@ fn restart_one(
             // A failed restart may have stopped the daemon, so it counts as restarted.
             return Err(halt(1, format!("{} did not restart: {e}", agent.name)));
         }
+        // The last look at which every red had a cause other than this build, and those causes.
+        let mut passing: Option<(u32, String)> = None;
+        let mut looked = 0;
         for look in 0..SETTLE_LOOKS {
+            looked = look;
             if look > 0 {
                 host.pause(SETTLE_EVERY);
             }
@@ -703,13 +726,26 @@ fn restart_one(
                 continue;
             }
             let now = host.lines(agent);
-            let mut lost = lost(before, now.as_deref());
+            let mut lost = lost(before, now.as_ref().map(|d| d.lines.as_slice()));
             // A turn this restart cut off can leave `work` red for a while.
             if cut_turns && now.is_some() {
                 lost.retain(|area| *area != "work");
             }
             if lost.is_empty() {
                 return Ok(true);
+            }
+            if let Some(now) = &now {
+                let causes: Vec<_> = lost.iter().map(|a| (*a, cause(a, now))).collect();
+                let whys = causes.iter().filter_map(|(area, cause)| match cause {
+                    Cause::Never(why) | Cause::NotYet(why) => Some(format!("`{area}`: {why}")),
+                    Cause::Counts => None,
+                });
+                let whys: Vec<String> = whys.collect();
+                passing = (whys.len() == lost.len()).then(|| (look, whys.join("; ")));
+                // The others get all the looks, in case one shows a cause that counts.
+                if causes.iter().all(|(_, c)| matches!(c, Cause::Never(_))) {
+                    break;
+                }
             }
             let lost: Vec<&str> = lost.iter().map(|a| a.as_str()).collect();
             why = format!(
@@ -718,10 +754,17 @@ fn restart_one(
                 agent.name
             );
         }
+        passed = passing.filter(|(look, _)| looked - look <= MISSED_LOOKS);
         break;
     }
     if stopped() {
         Ok(false)
+    } else if let Some((_, whys)) = passed {
+        host.say(&format!(
+            "{} stays on the new build, which isn't why these lines turned red: {whys}",
+            agent.name
+        ));
+        Ok(true)
     } else {
         Err(halt(1, why))
     }
@@ -1176,7 +1219,7 @@ fn begin(
     let running: Vec<(Agent, BTreeSet<String>)> = running
         .into_iter()
         .map(|a| {
-            let mut before = host.lines(&a).map(|l| green(&l)).unwrap_or_default();
+            let mut before = host.lines(&a).map(|d| green(&d.lines)).unwrap_or_default();
             // `ouro` is another program: how it does says nothing about this build.
             before.remove(crate::ouro_update::AREA);
             // This job's own line says how long a release has waited, not how this one runs.
@@ -1945,20 +1988,20 @@ impl Host for Mac {
             && crate::doctor_build::behind(&status, commit).is_empty()
     }
 
-    fn lines(&self, agent: &Agent) -> Option<Vec<(String, bool)>> {
+    fn lines(&self, agent: &Agent) -> Option<Doctor> {
         let root = agent.root.to_string_lossy();
         let out = std::process::Command::new(self.main_binary())
             .args(["doctor", "--bundle", &root, "--json"])
             .output()
             .ok()?;
-        let report: Value = serde_json::from_slice(&out.stdout).ok()?;
-        let lines = report["data"]["lines"].as_array()?;
-        Some(
-            lines
-                .iter()
-                .filter_map(|l| Some((l["area"].as_str()?.to_string(), l["ok"] == true)))
-                .collect(),
-        )
+        let mut report: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let data = report["data"].take();
+        let lines = data["lines"].as_array()?;
+        let lines = lines
+            .iter()
+            .filter_map(|l| Some((l["area"].as_str()?.to_string(), l["ok"] == true)))
+            .collect();
+        Some(Doctor { lines, data })
     }
 
     fn state(&self) -> State {
@@ -2460,6 +2503,11 @@ mod tests {
         hold_during_checks: RefCell<Option<Hold>>,
         /// Doctor's lines on the old release and on the new one, instead of the usual ones.
         line_change: RefCell<Option<[Areas; 2]>>,
+        /// Doctor's facts at each look at the new build beside those lines, the last one from then
+        /// on, or "no answer".
+        facts: RefCell<Vec<Value>>,
+        /// What the job wrote in its log.
+        log: RefCell<Vec<String>>,
         steps: RefCell<Vec<String>>,
         /// Each change of the build the first agent runs and whether that is on trial.
         trials: RefCell<Vec<(String, bool)>>,
@@ -2529,6 +2577,8 @@ mod tests {
                 hold: RefCell::default(),
                 hold_during_checks: RefCell::default(),
                 line_change: RefCell::default(),
+                facts: RefCell::default(),
+                log: RefCell::default(),
                 steps: RefCell::default(),
                 trials: RefCell::default(),
             }
@@ -2793,15 +2843,28 @@ mod tests {
             }
             commit == self.on(agent)
         }
-        fn lines(&self, agent: &Agent) -> Option<Vec<(String, bool)>> {
+        fn say(&self, what: &str) {
+            self.log.borrow_mut().push(what.into());
+        }
+        fn lines(&self, agent: &Agent) -> Option<Doctor> {
             if let Some(hold) = self.hold_during_checks.take() {
                 *self.hold.borrow_mut() = Some(hold);
             }
             if let Some([before, after]) = self.line_change.borrow().as_ref() {
-                return Some(if *self.installed.borrow() == OLD {
-                    before.clone()
-                } else {
-                    after.clone()
+                let new = *self.installed.borrow() != OLD;
+                let looks = &mut *self.facts.borrow_mut();
+                let data = match looks.len() {
+                    _ if !new => Value::Null,
+                    0 => Value::Null,
+                    1 => looks[0].clone(),
+                    _ => looks.remove(0),
+                };
+                if new && data == "no answer" {
+                    return None;
+                }
+                return Some(Doctor {
+                    lines: if new { after.clone() } else { before.clone() },
+                    data,
                 });
             }
             if agent.name == "slugger" && self.minute() < self.doctor_from {
@@ -2833,7 +2896,10 @@ mod tests {
             if !new {
                 lines.push((crate::launchd_check::MACOS_KILLS.into(), true));
             }
-            Some(lines)
+            Some(Doctor {
+                lines,
+                data: Value::Null,
+            })
         }
         fn state(&self) -> State {
             self.state.borrow().clone()
@@ -3480,7 +3546,7 @@ mod tests {
         fn runs(&self, a: &Agent, c: &str) -> bool {
             self.world.runs(a, c)
         }
-        fn lines(&self, a: &Agent) -> Option<Vec<(String, bool)>> {
+        fn lines(&self, a: &Agent) -> Option<Doctor> {
             self.world.lines(a)
         }
         fn state(&self) -> State {
@@ -3559,6 +3625,150 @@ mod tests {
             assert!(matches!(done, Done::RolledBack { .. }), "{area}: {done:?}");
             assert!(world.state().failed.unwrap().why.contains(area));
         }
+    }
+
+    /// What doctor knows on a busy Mac where the new build, up since ms 1000, runs well: it wrote a
+    /// note that isn't out yet, its first sync was cut off, and the other copy is late too.
+    fn slow() -> Value {
+        json!({
+            "started_ms": 1_000,
+            "sync": {"problem": "slow", "at_ms": 2_000, "cut_off": true},
+            "copies": [
+                {"machine": "m1", "name": "mini", "host": "h1", "here": true, "alive": false,
+                    "stopped": true, "teams": {"why": "sense_unhealthy"}},
+                {"machine": "m2", "name": "studio", "host": "h2", "here": false, "alive": false,
+                    "stopped": false, "teams": {"offers": "b"}},
+            ],
+            "own_note": {"at_ms": 2_000, "sent": false,
+                "teams": {"offers": "a", "verdict": {"kind": "here"}}},
+        })
+    }
+
+    /// An update after which `red` are red, with what doctor knows at each look.
+    fn turned_red(red: &[&str], facts: Vec<Value>) -> (World, Done) {
+        let all = ["lanes", "teams", "opening", "sync", "copies", "teams bot"];
+        let world = World::new(true);
+        let lines = |red: &[&str]| all.map(|a| (a.to_string(), !red.contains(&a))).to_vec();
+        *world.line_change.borrow_mut() = Some([lines(&[]), lines(red)]);
+        *world.facts.borrow_mut() = facts;
+        let done = run(&world);
+        (world, done)
+    }
+
+    fn stays(red: &[&str], facts: Value) -> World {
+        let (world, done) = turned_red(red, vec![facts.clone()]);
+        assert_eq!(done, onto(NEW), "{red:?} {facts}");
+        assert_eq!(*world.installed.borrow(), NEW);
+        assert_eq!(world.steps.borrow().len(), 2, "one restart");
+        world
+    }
+
+    fn goes_back(red: &[&str], facts: Value) {
+        let (world, done) = turned_red(red, vec![facts.clone()]);
+        assert!(matches!(done, Done::RolledBack { .. }), "{red:?} {facts}");
+        assert_eq!(*world.installed.borrow(), OLD);
+        // As long as a check has always taken.
+        assert_eq!(world.minute(), 11, "{red:?} {facts}");
+    }
+
+    #[test]
+    fn a_release_stays_through_reds_it_did_not_cause_and_the_log_says_why() {
+        let world = stays(&["opening"], Value::Null);
+        assert_eq!(world.minute(), 0, "nothing to wait for");
+        assert!(world.log.borrow()[0].contains("opening"));
+
+        let world = stays(&["copies", "opening", "teams bot"], slow());
+        let log = world.log.borrow().join("\n");
+        for area in ["copies", "opening", "teams bot"] {
+            assert!(log.contains(&format!("`{area}`")), "{log}");
+        }
+        assert!(log.contains("not out yet"), "{log}");
+
+        stays(&["sync"], slow());
+        // No try of the new build's has ended yet: what is there is from the one before it.
+        let mut before = slow();
+        before["sync"] = json!({"problem": "git: refused", "at_ms": 999});
+        stays(&["sync"], before.clone());
+        before["sync"] = json!({"problem": "its first sync hasn't finished yet"});
+        stays(&["sync"], before);
+        // Its own note is out, and only the other copy's is late.
+        let mut other = slow();
+        other["copies"][0] = json!({"machine": "m1", "name": "mini", "host": "h1", "here": true,
+            "alive": true});
+        other["own_note"]["sent"] = json!(true);
+        other["own_note"]["teams"]["verdict"] =
+            json!({"kind": "held", "holder_machine": "m2", "answers": true, "proves": false});
+        stays(&["copies", "teams bot"], other);
+    }
+
+    #[test]
+    fn a_release_goes_back_when_the_new_build_is_why_a_line_is_red() {
+        let all = ["opening", "sync", "copies", "teams bot"];
+        // Beside a line that is really broken, and with no facts to go by.
+        for area in all {
+            goes_back(&[area, "lanes"], slow());
+            goes_back(&[area, "teams"], slow());
+        }
+        for area in ["sync", "copies", "teams bot"] {
+            goes_back(&[area], Value::Null);
+        }
+        let with = |at: &str, value: Value| {
+            let mut facts = slow();
+            *facts.pointer_mut(at).unwrap() = value;
+            facts
+        };
+        goes_back(&["sync"], with("/sync/cut_off", json!(false)));
+        goes_back(&["sync"], with("/sync/cut_off", Value::Null));
+
+        // The new build wrote no note, can't read one, or can't tell its copies or machine.
+        for area in ["copies", "teams bot"] {
+            goes_back(&[area], with("/own_note", Value::Null));
+            goes_back(&[area], with("/own_note/at_ms", json!(999)));
+            goes_back(&[area], with("/copies/1", json!({"unreadable": true})));
+            goes_back(&[area], with("/copies", json!({"off": "no_remote"})));
+        }
+        // All notes are in.
+        let mut heard = slow();
+        for copy in heard["copies"].as_array_mut().unwrap() {
+            copy["alive"] = json!(true);
+        }
+        heard["own_note"]["sent"] = json!(true);
+        goes_back(&["copies"], heard.clone());
+        goes_back(&["teams bot"], heard);
+        let mut unplaced = slow();
+        unplaced["copies"][0] = json!({"name": "mini", "host": null, "here": true, "alive": true});
+        goes_back(&["copies"], unplaced);
+
+        // What the new build itself says of Teams is bad, however late the notes are.
+        for word in [
+            Value::Null,
+            json!({"offers": "a", "why": "sense_unhealthy", "verdict": {"kind": "here"}}),
+            json!({"offers": "a", "proved": false, "verdict": {"kind": "here"}}),
+            json!({"offers": "a", "unread": true, "verdict": {"kind": "here"}}),
+            json!({"offers": "a", "model_login_rejected": true, "verdict": {"kind": "here"}}),
+            json!({"offers": "a", "verdict": {"kind": "lost"}}),
+            json!({"offers": "a", "verdict": {"kind": "held", "holder_machine": "m2",
+                "answers": false, "proves": true}}),
+        ] {
+            goes_back(&["teams bot"], with("/own_note/teams", word));
+        }
+    }
+
+    #[test]
+    fn a_cause_that_only_shows_later_in_the_check_still_puts_the_release_back() {
+        let mut refused = slow();
+        refused["sync"]["cut_off"] = json!(false);
+        let (_, done) = turned_red(&["sync"], vec![slow(), slow(), refused]);
+        assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
+
+        // A busy Mac misses a look, also the last. A build that stopped answering misses more.
+        let missed = |looks: usize| {
+            let mut facts = vec![slow(); SETTLE_LOOKS as usize - looks];
+            facts.extend(vec![json!("no answer"); looks]);
+            turned_red(&["sync"], facts).1
+        };
+        assert_eq!(missed(1), onto(NEW));
+        assert!(matches!(missed(4), Done::RolledBack { .. }));
     }
 
     /// The new build installed with the one agent not running.
@@ -4361,7 +4571,7 @@ mod tests {
             fn runs(&self, a: &Agent, c: &str) -> bool {
                 self.0.runs(a, c)
             }
-            fn lines(&self, a: &Agent) -> Option<Vec<(String, bool)>> {
+            fn lines(&self, a: &Agent) -> Option<Doctor> {
                 self.0.lines(a)
             }
             fn state(&self) -> State {
@@ -4422,7 +4632,7 @@ mod tests {
             fn runs(&self, a: &Agent, c: &str) -> bool {
                 self.0.runs(a, c)
             }
-            fn lines(&self, a: &Agent) -> Option<Vec<(String, bool)>> {
+            fn lines(&self, a: &Agent) -> Option<Doctor> {
                 self.0.lines(a)
             }
             fn state(&self) -> State {
@@ -4490,7 +4700,7 @@ mod tests {
             fn runs(&self, a: &Agent, c: &str) -> bool {
                 self.0.runs(a, c)
             }
-            fn lines(&self, a: &Agent) -> Option<Vec<(String, bool)>> {
+            fn lines(&self, a: &Agent) -> Option<Doctor> {
                 self.0.lines(a)
             }
             fn state(&self) -> State {
@@ -4634,7 +4844,7 @@ mod tests {
             fn runs(&self, a: &Agent, c: &str) -> bool {
                 self.0.runs(a, c)
             }
-            fn lines(&self, a: &Agent) -> Option<Vec<(String, bool)>> {
+            fn lines(&self, a: &Agent) -> Option<Doctor> {
                 self.0.lines(a)
             }
             fn state(&self) -> State {
@@ -4922,11 +5132,11 @@ mod tests {
             self.step(&format!("runs {commit}: {runs}"));
             runs
         }
-        fn lines(&self, agent: &Agent) -> Option<Vec<(String, bool)>> {
-            let lines = self.mac.lines(agent)?;
+        fn lines(&self, agent: &Agent) -> Option<Doctor> {
+            let mut seen = self.mac.lines(agent)?;
             self.step("doctor has looked");
             if self.good || !self.runs_build(&self.new) {
-                return Some(lines);
+                return Some(seen);
             }
             // The new build works, takes messages, and one of doctor's lines turns red.
             if self.mac.state().seen_ms == 1 {
@@ -4937,7 +5147,10 @@ mod tests {
                 };
                 self.mac.save(&state);
             }
-            Some(lines.into_iter().map(|(area, _)| (area, false)).collect())
+            for (_, ok) in &mut seen.lines {
+                *ok = false;
+            }
+            Some(seen)
         }
         fn state(&self) -> State {
             self.mac.state()

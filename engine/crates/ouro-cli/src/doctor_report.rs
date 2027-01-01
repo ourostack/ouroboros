@@ -314,8 +314,21 @@ pub(super) fn report_with(
     } else if !copies_line(&copies).ok {
         data["ok"] = json!(false);
     }
-    if teams_bot_line(&copies).is_some_and(|line| !line.ok) {
+    let bot_red = teams_bot_line(&copies).is_some_and(|line| !line.ok);
+    if bot_red {
         data["ok"] = json!(false);
+    }
+    // What tells a red of this build's from one that was there before it or only takes long
+    // ([`crate::passing_reds`]).
+    if (status.is_some() || silent.is_some())
+        && let Some(desc) = crate::read_descriptor(daemon.bundle().root())
+    {
+        data["started_ms"] = json!(desc.started_at_ms);
+        if (bot_red || !copies_line(&copies).ok)
+            && let Some(place) = ouro_daemon::heart::copies::Place::of(daemon.bundle().root())
+        {
+            data["own_note"] = place.own_note(desc.started_at_ms);
+        }
     }
     data["copies"] = copies;
     // An agent on the stand-in model has no work to be missing anything for.
