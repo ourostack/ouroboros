@@ -216,7 +216,13 @@ impl VoiceSense {
     /// Runs until the host shuts the sense down, or whatever started this process ends it with a
     /// signal, as a restart does. Either way it stops as [`Self::stop`] does.
     pub fn run(self) {
+        self.run_and_say(|| {});
+    }
+
+    /// [`Self::run`], calling `listening` as soon as a signal would stop it that way.
+    pub fn run_and_say(self, listening: impl FnOnce()) {
         let told = signals::watch();
+        listening();
         while !self.shutdown.wait(Duration::from_millis(100)) {
             if told.load(Ordering::SeqCst) != 0 {
                 break;

@@ -4723,7 +4723,6 @@ fn a_call_until_a_signal() {
     });
     cloud.they_say("late", "Tell Sam I'm late.");
     std::thread::sleep(Duration::from_millis(200));
-    println!("the call is on");
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let (id, message) = next_message(&host);
@@ -4736,7 +4735,8 @@ fn a_call_until_a_signal() {
             std::thread::sleep(4 * WAIT);
             ouro_sense_sdk::SenseHandler::shutdown(&*shutdown, "test");
         });
-        sense.run();
+        // Before it listens, the signal would end it with nothing said.
+        sense.run_and_say(|| println!("the call is on"));
     });
     drop(caller);
 }

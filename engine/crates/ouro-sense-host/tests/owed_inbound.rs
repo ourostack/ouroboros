@@ -804,6 +804,8 @@ fn a_pause_during_the_write_before_an_owed_turn_holds_it_through_a_restart_until
     let (runner, seen) = fixed_build();
     let d = start(Some(dir), "v2", runner, T15 + HOUR);
     let (client, _) = connected(&d);
+    // The connect looks for owed messages by itself, and has to find the pause.
+    assert!(d.rig.host.wait_idle(T));
     let store = &d.rig.store;
     store.set_flag("paused", false, T15 + HOUR).unwrap();
     paused_mid_write(&d.rig, T15 + HOUR + 1, || {
