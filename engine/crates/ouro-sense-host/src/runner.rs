@@ -462,6 +462,17 @@ pub trait TurnRunner: Send + Sync {
     ) -> TurnReply {
         self.run(req, on_delta)
     }
+    /// What the agent is to read in a second look at what `sender` wrote in `session` since its last
+    /// one, or since the message `after` when it had none. `None` when nothing calls for one.
+    fn second_look(
+        &self,
+        _session: &str,
+        _sense: &str,
+        _sender: &BoundSender,
+        _after: &str,
+    ) -> Option<String> {
+        None
+    }
     /// The tool calls the side turn `key`, from a version that ran those, made in `session`, for
     /// whoever takes over what it left. `None` when that can't be known.
     fn did_beside(&self, _session: &str, _key: &str) -> Option<Vec<String>> {

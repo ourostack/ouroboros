@@ -920,6 +920,12 @@ class ModelRequest:
             tail.pop()
         return tail[-1] if tail else {}
 
+    def is_second_look(self) -> bool:
+        """Whether this turn is the agent's second look at what a person wrote
+        (`ouro_core::waiting::look_again`): it quotes them, but they said nothing new."""
+        final = self.final_message()
+        return final.get("role") == "user" and SECOND_LOOK in message_text(final)
+
     def final_role(self) -> str:
         return str(self.final_message().get("role", ""))
 
@@ -959,6 +965,9 @@ class Rule:
 
 # The harness's line under a batch of tool results (`ouro_core::waiting::Waiting::line`).
 WAITING_LINE = re.compile(r"\[.+ has waited \d+ (?:s|min) for your reply; .+\.\]")
+
+# How an agent's second look at what a person wrote starts (`ouro_core::waiting::LOOK_AGAIN`).
+SECOND_LOOK = "[Your turn here is over. Read once more what "
 
 
 def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
@@ -1070,13 +1079,16 @@ class ModelMock:
     """Loopback OpenAI-compatible model (`/models`, `/chat/completions`) the Copilot provider
     reaches through a loopback `base_url`. Records every request; replies by the first matching
     rule, else `default`. The quick question asked before a chat's turn is answered at once and
-    kept in `quick_questions`, so `requests` holds turns only."""
+    kept in `quick_questions`, so `requests` holds turns only. An agent's second look at a chat is
+    kept apart too, in `second_looks`, and finds nothing missing, as most do: it is answered with a
+    `rest`."""
 
     def __init__(self, default: Optional[Reply] = None) -> None:
         self.default = default or Reply(text="Noted.")
         self.rules: List[Rule] = []
         self.requests: List[ModelRequest] = []
         self.quick_questions: List[ModelRequest] = []
+        self.second_looks: List[ModelRequest] = []
         self.lock = threading.Lock()
         self.server = LoopbackServer(self)
 
@@ -1146,10 +1158,19 @@ class ModelMock:
             return h.send_json(400, {"error": {"message": "body is not JSON"}})
         headers = {k.lower(): v for k, v in h.headers.items() if k.lower() != "authorization"}
         with self.lock:
-            request = ModelRequest(len(self.requests) + 1, path, body, headers, raw=raw)
+            seen = len(self.requests) + len(self.second_looks)
+            request = ModelRequest(seen + 1, path, body, headers, raw=raw)
             quick = request.is_quick_question()
-            (self.quick_questions if quick else self.requests).append(request)
-        reply = Reply(text="A") if quick else self._pick(request)
+            look = not quick and request.is_second_look()
+            kept = self.quick_questions if quick else self.second_looks if look else self.requests
+            kept.append(request)
+        if quick:
+            reply = Reply(text="A")
+        elif look:
+            request.rule = "second-look"
+            reply = Reply(tool_name="rest", tool_args={"reason": "nothing is missing"})
+        else:
+            reply = self._pick(request)
         if reply.hold is not None:
             reply.hold.wait(HOLD_LIMIT_SECONDS if reply.hold_s is None else reply.hold_s)
         request.answered = True
@@ -1997,7 +2018,7 @@ class World:
             "teams": self.teams.calls,
             "model_requests": [{"seq": r.seq, "rule": r.rule, "headers": r.headers,
                                 "body": r.body, "status": r.status, "cut": r.cut}
-                               for r in self.model.requests],
+                               for r in self.model.requests + self.model.second_looks],
             "quick_questions": [r.body for r in self.model.quick_questions],
         }, indent=2))
         if self.ctx.artifacts_dir:
@@ -4497,7 +4518,7 @@ def scenario_s(ctx: Context) -> ScenarioResult:
         # 1. The friend asks, with a key pasted in by mistake, and the agent promises.
         w.deliver("li-s-1", ask)
         replied = w.wait_reply("li-s-1", PROMISE)
-        settled = w.wait_turn_settled(turn_key)
+        settled = w.wait_turn_settled(turn_key) and w.wait_turn_settled(turn_key + "#look")
         bubbles = [b.text for b in w.bb.agent_bubbles_after("li-s-1")]
 
         def owner(name: str, *args: str) -> Dict[str, Any]:
@@ -4515,7 +4536,8 @@ def scenario_s(ctx: Context) -> ScenarioResult:
         transcript = (w.logs / "ouro-v2-cli.log").read_text(encoding="utf-8", errors="replace")
         sessions = dicts(listed["data"].get("sessions"))
         session = sessions[0] if len(sessions) == 1 else {}
-        messages = [(m.get("role"), m.get("text")) for m in dicts(shown["data"].get("messages"))]
+        messages = [(m.get("role"), m.get("text")) for m in dicts(shown["data"].get("messages"))
+                    if m.get("text")]
         obligations = dicts(promised["data"].get("obligations"))
         r.metrics.update({
             "cli_exit": {name: run["exit"] for name, run in runs.items()},
@@ -4527,7 +4549,7 @@ def scenario_s(ctx: Context) -> ScenarioResult:
                 "once, and the turn completed" if replied and settled and bubbles == [PROMISE]
                 else f"the friend got {bubbles!r}; the turn is {w.turn_status(turn_key)!r}")
         listed_ok = listed["exit"] == 0 and session.get("id") == IMESSAGE_SESSION \
-            and is_count(session.get("message_count"), 2) \
+            and is_count(session.get("message_count"), 5) \
             and session.get("last_role") == "assistant" and session.get("last_message") == PROMISE
         shown_ok = shown["exit"] == 0 and shown["data"].get("session") == IMESSAGE_SESSION \
             and len(messages) == 2 and messages[0][0] == "user" \
@@ -4535,8 +4557,8 @@ def scenario_s(ctx: Context) -> ScenarioResult:
             and messages[1] == ("assistant", PROMISE)
         r.check("sessions_lists_the_conversation", listed_ok and shown_ok,
                 f"sessions --json listed one session, `{IMESSAGE_SESSION}` (its canonical id, "
-                "not its file's stand-in), with 2 messages ending in the promise; sessions --show "
-                f"showed the friend's message with the key as {REDACTED_KEY}"
+                "not its file's stand-in), with the promise as its last words, past the second look; sessions --show "
+                f"showed the friend's message with the key as {REDACTED_KEY}, and no look"
                 if listed_ok and shown_ok
                 else f"sessions --json exited {listed['exit']} listing "
                      f"{json.dumps(sessions)[:400]}; sessions --show exited {shown['exit']} "

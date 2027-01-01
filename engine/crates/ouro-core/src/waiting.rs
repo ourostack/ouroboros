@@ -40,6 +40,30 @@ pub fn after_unsent(text: &str) -> Option<&str> {
     marks.find_map(|mark| text.strip_prefix(mark))
 }
 
+/// How a second look starts ([`look_again`]).
+pub const LOOK_AGAIN: &str = "[Your turn here is over. Read once more what ";
+
+/// What the agent is told in the turn that follows its answer to one person, so that a question in
+/// a burst or an ask in passing isn't missed (#4111). `who` wrote `words`, each on one line.
+pub fn look_again(who: &str, words: &[String]) -> String {
+    let words: String = words.iter().map(|w| format!("- \"{w}\"\n")).collect();
+    format!(
+        "{LOOK_AGAIN}{who} wrote:\n{words}What you sent them has reached them, so don't say any of \
+         it again. If a question there has no answer yet, write only that answer. If there is \
+         something for you to do or see to that isn't finished, handed off or saved, start it with \
+         hand_off if it can be done now, or save it on a desk card in their words (schedule_task \
+         where you have no desk). A bare yes or no answers only what it was written under. Thinking \
+         aloud, jokes, news and what they're doing themselves need nothing. If nothing is missing, \
+         call rest.]"
+    )
+}
+
+/// Whether `text` is a second look, below any heading of its own.
+pub fn is_look(text: &str) -> bool {
+    let line = (text.lines()).find(|l| !l.starts_with('[') || l.starts_with(LOOK_AGAIN));
+    line.is_some_and(|l| l.starts_with(LOOK_AGAIN))
+}
+
 /// Comes before the messages that have had no word in the thread, or main chat, they were written
 /// in.
 pub const NO_WORD_YET: &str = "No word yet where they wrote it";
@@ -254,9 +278,10 @@ impl Waiting {
     }
 }
 
-/// Whether `text` is a line [`Waiting::line`] wrote, not something a person said.
+/// Whether `text` is a line [`Waiting::line`] wrote, or a second look, not something a person said.
 pub fn is_line(text: &str) -> bool {
     text.starts_with('[') && text.contains(" has waited ") && text.contains(" for your reply; ")
+        || is_look(text)
 }
 
 fn span(ms: u64) -> String {

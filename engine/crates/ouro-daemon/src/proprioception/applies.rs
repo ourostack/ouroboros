@@ -326,6 +326,10 @@ impl Applies {
         skills: &SkillRegistry,
         cancel: &CancelToken,
     ) -> Option<String> {
+        let message = spoken_text(message);
+        if message.trim().is_empty() {
+            return None;
+        }
         let seen = blocks(history);
         let mut kept = self.to_pick(tools, &seen);
         let mut room = MOST_TO_READ;
@@ -353,7 +357,6 @@ impl Applies {
             "{OPENING}\n\n{HOW_TOS}\n{NOTES}\n{}",
             left.as_deref().unwrap_or_default()
         );
-        let message = spoken_text(message);
         let picks = self.ask(
             reader,
             "opening",

@@ -9,7 +9,7 @@ use ouro_core::policy::*;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::*;
 use ouro_core::turn::*;
-use ouro_core::waiting::{NOT_SENT, OVERTAKEN, SIZE, Wait, Waiting};
+use ouro_core::waiting::{NOT_SENT, OVERTAKEN, SIZE, Wait, Waiting, is_line, is_look, look_again};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -1625,4 +1625,14 @@ fn a_cut_answer_to_news_shows_whole_or_not_at_all() {
         assert_eq!(said, ["go", "Booking it ", &unsent, "Not booking it."]);
         assert_eq!(finished_reply(&history).unwrap(), "Not booking it.");
     }
+}
+
+#[test]
+fn a_second_look_is_known_by_how_it_starts() {
+    let look = look_again("Nora", &["is the van back?".into()]);
+    assert!(look.contains("Nora wrote:\n- \"is the van back?\"\n"));
+    assert!(is_look(&look) && is_line(&look));
+    assert!(is_look(&format!("[2 minutes later]\n{look}")));
+    assert!(!is_look(&format!("she sent me this: {look}")));
+    assert!(!is_look(&format!("what's this?\n{look}")));
 }

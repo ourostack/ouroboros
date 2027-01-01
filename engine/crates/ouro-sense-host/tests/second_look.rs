@@ -1,0 +1,199 @@
+//! After it answered one person, the agent reads once more what they wrote (ouroboros#4111). The
+//! answer doesn't wait for it, and nobody hears of a look that comes to nothing.
+
+use crate::common::*;
+use ouro_core::exec::Trust;
+use ouro_sense_host::runner::{TurnReply, TurnRequest};
+use ouro_sense_sdk::{Capabilities, ContentBlock, InboundParams, SenseClient, TypingState, method};
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+
+const LOOK: &str = "look again after ";
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn dm(key: &str, text: &str) -> InboundParams {
+    inbound("chat-dm", "c1", "alice-ext", key, text)
+}
+
+/// A turn that reads "wait" stands at the gate, and then reads what has come by then.
+fn runner(gate: &Arc<Gate>, look: fn() -> TurnReply) -> (Arc<FnRunner>, Log) {
+    let (log, gate) = (Log::default(), gate.clone());
+    let kept = log.clone();
+    let run = FnRunner::new(move |req: &TurnRequest, _| {
+        let mut asked = req.text.clone();
+        kept.lock().unwrap().push(asked.clone());
+        if asked.contains("wait") {
+            gate.pass();
+            let more = req.cancel.take_steering().join("\n");
+            kept.lock().unwrap().push(more.clone());
+            asked += &more;
+        }
+        match asked.starts_with(LOOK) {
+            true => look(),
+            false => TurnReply::Text(format!("re: {asked}")),
+        }
+    });
+    *run.look.lock().unwrap() = Some(|after| Some(format!("{LOOK}{after}")));
+    (run, log)
+}
+
+fn open(rig: &Rig) -> (SenseClient, Arc<Recorder>) {
+    let caps = Capabilities {
+        typing: true,
+        ..text_caps()
+    };
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    (client, rec)
+}
+
+fn came(rig: &Rig, key: &str) {
+    wait_for("it to come in", || {
+        let key = format!("chat:chat-dm:{key}");
+        rig.store.turn_attempt(&key).unwrap().is_some()
+    });
+}
+
+fn idle(rig: &Rig) {
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rig.host.idle_counts(), (0, 0));
+}
+
+#[test]
+fn a_look_follows_the_answer_and_only_what_it_finds_is_sent() {
+    for (look, sent) in [
+        ((|| TurnReply::Text("and milk, yes".into())) as fn() -> _, 2),
+        (|| TurnReply::Rested, 1),
+        (|| TurnReply::Silent, 1),
+        (
+            || TurnReply::Failed {
+                retryable: true,
+                outage: true,
+                detail: "the model is out".into(),
+            },
+            1,
+        ),
+    ] {
+        let (run, log) = runner(&Arc::default(), look);
+        let rig = rig_with(run, |_| {});
+        let (client, rec) = open(&rig);
+        client.send_inbound(&dm("k1", "bread? milk?")).unwrap();
+        idle(&rig);
+        let looks = format!("{LOOK}chat:chat-dm:k1");
+        assert_eq!(*log.lock().unwrap(), ["bread? milk?", &looks]);
+        assert_eq!(
+            rec.texts(),
+            ["re: bread? milk?", "and milk, yes"][..sent],
+            "a look gets no look, and what came to nothing isn't told"
+        );
+        client.shutdown();
+    }
+}
+
+#[test]
+fn nobody_sees_typing_while_a_look_finds_nothing() {
+    let gate = Arc::<Gate>::default();
+    let (run, _) = runner(&gate, || TurnReply::Rested);
+    *run.look.lock().unwrap() = Some(|_| Some(format!("{LOOK}wait")));
+    let rig = rig_with(run, |_| {});
+    let (client, rec) = open(&rig);
+    client.send_inbound(&dm("k1", "hi")).unwrap();
+    gate.wait_reached(1);
+    let starts = || {
+        // The sense reads in order, so a round trip brings what was sent before it.
+        *rec.probe.lock().unwrap() = Some(Ok("here".into()));
+        assert!(rig.host.ask("chat", method::PROBE).is_ok());
+        let typing = rec.typing.lock().unwrap();
+        typing.iter().filter(|t| **t == TypingState::Start).count()
+    };
+    let before = starts();
+    gate.release();
+    idle(&rig);
+    assert_eq!((before, starts()), (1, 1), "only its answer showed any");
+    client.shutdown();
+}
+
+#[test]
+fn a_group_and_news_get_no_look() {
+    let (run, log) = runner(&Arc::default(), || TurnReply::Rested);
+    let rig = rig_with(run, |_| {});
+    let (client, _) = open(&rig);
+    let mut group = inbound("chat-dm", "room", "alice-ext", "g1", "all: hi");
+    group.transport_meta = json!({"is_group": true, "admitted": true});
+    client.send_inbound(&group).unwrap();
+    idle(&rig);
+    let news = (("scheduled:job-1", Trust::Family), None, "job:1", "done");
+    let (from, about, key, text) = news;
+    (rig.host
+        .put_in_chat("chat", &dm("k0", ""), from, about, key, text))
+    .unwrap();
+    idle(&rig);
+    let log = log.lock().unwrap();
+    assert!(log.iter().any(|asked| asked.contains("all: hi")));
+    assert!(log.iter().any(|asked| asked.contains("done")));
+    assert!(log.iter().all(|asked| !asked.starts_with(LOOK)), "{log:?}");
+    client.shutdown();
+}
+
+#[test]
+fn a_heart_alone_starts_nothing() {
+    let (run, log) = runner(&Arc::default(), || TurnReply::Rested);
+    let rig = rig_with(run, |_| {});
+    let (client, _) = open(&rig);
+    let mut heart = dm("h1", "");
+    heart.content_blocks = vec![ContentBlock::Reaction {
+        target_external_id: "m1".into(),
+        name: "heart".into(),
+    }];
+    client.send_inbound(&heart).unwrap();
+    idle(&rig);
+    let log = log.lock().unwrap();
+    assert!(log.iter().all(|asked| !asked.starts_with(LOOK)), "{log:?}");
+    client.shutdown();
+}
+
+/// A message that comes while the agent looks is read there, and is looked at again itself.
+#[test]
+fn what_they_write_during_a_look_is_answered_and_gets_a_look() {
+    let gate = Arc::<Gate>::default();
+    let (run, log) = runner(&gate, || TurnReply::Text("and eggs".into()));
+    *run.look.lock().unwrap() = Some(|after| match after.ends_with("k1") {
+        true => Some(format!("{LOOK}wait")),
+        false => Some(format!("{LOOK}{after}")),
+    });
+    let rig = rig_with(run, |_| {});
+    let (client, rec) = open(&rig);
+    client.send_inbound(&dm("k1", "bread?")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&dm("k2", "eggs?")).unwrap();
+    came(&rig, "k2");
+    gate.release();
+    idle(&rig);
+    let log = log.lock().unwrap();
+    assert!(log[2].contains("eggs?"), "{log:?}");
+    assert_eq!(
+        log.iter().filter(|l| l.starts_with(LOOK)).count(),
+        2,
+        "{log:?}"
+    );
+    assert_eq!(rec.texts()[..2], ["re: bread?", "and eggs"]);
+    client.shutdown();
+}
+
+#[test]
+fn a_pause_holds_no_look() {
+    let (run, log) = runner(&Arc::default(), || TurnReply::Rested);
+    let rig = rig_with(run, |_| {});
+    let (client, _) = open(&rig);
+    rig.host.notices().set_paused(true, 1).unwrap();
+    client.send_inbound(&dm("k1", "hi")).unwrap();
+    idle(&rig);
+    let log = log.lock().unwrap();
+    assert_eq!(
+        log.iter().filter(|l| l.starts_with(LOOK)).count(),
+        1,
+        "{log:?}"
+    );
+    client.shutdown();
+}

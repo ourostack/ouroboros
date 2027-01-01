@@ -4,7 +4,7 @@ use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
 use ouro_sense_host::host::{Host, HostParts, Said};
-use ouro_sense_host::identity::GroupChat;
+use ouro_sense_host::identity::{BoundSender, GroupChat};
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::runner::{
     ApprovalDecision, FrictionNote, ReplyTo, TurnReply, TurnRequest, TurnRunner, Unplaced, Wrote,
@@ -416,6 +416,8 @@ pub struct FnRunner {
     pub sends_arrive: Mutex<Vec<bool>>,
     /// Whether its model's provider refuses the sign-in.
     pub refused: std::sync::atomic::AtomicBool,
+    /// What its second look reads, given the message the look follows.
+    pub look: Mutex<Option<fn(&str) -> Option<String>>>,
 }
 
 impl FnRunner {
@@ -441,11 +443,15 @@ impl FnRunner {
             sent_by: Mutex::default(),
             sends_arrive: Mutex::new(vec![true]),
             refused: false.into(),
+            look: Mutex::default(),
         })
     }
 }
 
 impl TurnRunner for FnRunner {
+    fn second_look(&self, _: &str, _: &str, _: &BoundSender, after: &str) -> Option<String> {
+        self.look.lock().unwrap().and_then(|look| look(after))
+    }
     fn goes_on(&self, _: &str, _: &str) -> Result<bool, String> {
         Ok(self.goes_on.load(std::sync::atomic::Ordering::SeqCst))
     }

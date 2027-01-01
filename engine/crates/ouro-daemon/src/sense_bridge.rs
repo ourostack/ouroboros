@@ -24,7 +24,7 @@ use ouro_mind::LaneName;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Said, Told};
-use ouro_sense_host::identity::GroupChat;
+use ouro_sense_host::identity::{BoundSender, GroupChat};
 pub use ouro_sense_host::media::{MediaPolicy, brings_files};
 pub use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
@@ -675,6 +675,24 @@ impl TurnRunner for DaemonTurnRunner {
     ) -> TurnReply {
         ahead_for_a_person(&req.sender.transport);
         self.answer(self.turn(req), key, req, on_delta)
+    }
+
+    fn second_look(
+        &self,
+        session: &str,
+        sense: &str,
+        sender: &BoundSender,
+        after: &str,
+    ) -> Option<String> {
+        if !crate::HANDS_OFF_IN.contains(&sense) || sender.effective < Trust::Friend {
+            return None;
+        }
+        // Only a look is lost when the chat can't be read, and its next turn says so.
+        let history = self.daemon.load_history(session).ok()?;
+        let words = crate::recent_exchange::their_words(&history, after);
+        let who = sender.display_name.as_deref().map(str::trim);
+        let who = who.filter(|w| !w.is_empty()).unwrap_or("the person here");
+        (!words.is_empty()).then(|| ouro_core::waiting::look_again(who, &words))
     }
 
     fn did_beside(&self, session: &str, key: &str) -> Option<Vec<String>> {

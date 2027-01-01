@@ -1,0 +1,233 @@
+//! A question in a burst, or an ask in passing, is caught by a second look at what somebody wrote,
+//! in a turn that follows the answer (ouroboros#4111).
+
+use crate::lanes_reminders_checkpoints::{
+    Reply, ScriptedModel, TeamsSense, call, make_bundle, say,
+};
+use ouro_core::waiting::LOOK_AGAIN;
+use ouro_core::{ContentBlock, Message, ModelError, ModelExecutor, ModelRequest, Role};
+use ouro_daemon::Daemon;
+use serde_json::json;
+use std::sync::Arc;
+
+struct World {
+    teams: Option<TeamsSense>,
+    daemon: Arc<Daemon>,
+    model: Arc<ScriptedModel>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if let Some(teams) = self.teams.take() {
+            teams.close(&self.daemon);
+        }
+    }
+}
+
+/// What the newest turn of `request` opened with.
+fn newest(request: &ModelRequest) -> String {
+    let result = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { .. });
+    let mut asked = request.messages.iter().rev();
+    asked
+        .find(|m| m.role == Role::User && !m.content.iter().any(result))
+        .map(Message::text)
+        .unwrap_or_default()
+}
+
+/// Nora, a friend, in a chat whose answers `answer` gives and whose second looks `look` takes.
+fn world(
+    answer: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
+    look: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
+) -> World {
+    world_at("friend", answer, look)
+}
+
+fn world_at(
+    trust: &str,
+    answer: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
+    look: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
+) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "handy", json!({}));
+    std::fs::create_dir_all(root.join("friends")).unwrap();
+    let nora = json!({
+        "id": "friend-nora", "name": "Nora", "kind": "human", "trustLevel": trust,
+        "externalIds": [{"provider": "teams", "externalId": "nora-ext"}],
+    });
+    std::fs::write(root.join("friends/friend-nora.json"), nora.to_string()).unwrap();
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let model = ScriptedModel::new(
+        move |_, request| match newest(request).contains(LOOK_AGAIN) {
+            true => look(request),
+            false => answer(request),
+        },
+    );
+    let chat = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let teams = Some(TeamsSense::connect_with(&daemon, &root, chat));
+    World {
+        teams,
+        daemon,
+        model,
+        _dir: dir,
+    }
+}
+
+fn called(request: &ModelRequest, tool: &str) -> usize {
+    let blocks = request.messages.iter().flat_map(|m| &m.content);
+    blocks
+        .filter(|b| matches!(b, ContentBlock::ToolUse { name, .. } if name == tool))
+        .count()
+}
+
+fn rest() -> Reply {
+    Ok(call("r", "rest", json!({"reason": "nothing is missing"})))
+}
+
+fn save(id: &str) -> Reply {
+    let task = json!({
+        "title": "Plumber", "prompt": "Nora asked: remind me to call the plumber.",
+        "in_minutes": 60, "target_sense": "teams", "target_conversation_id": "conv-nora",
+    });
+    Ok(call(id, "schedule_task", task))
+}
+
+impl World {
+    fn writes(&self, id: &str, text: &str) {
+        self.teams.as_ref().unwrap().nora_writes(id, text);
+    }
+
+    fn sent(&self) -> Vec<String> {
+        let sent = self.teams.as_ref().unwrap().sent();
+        sent.into_iter().map(|p| p.text).collect()
+    }
+
+    /// What each second look read.
+    fn looks(&self) -> Vec<String> {
+        let texts = self.model.requests().iter().map(newest).collect::<Vec<_>>();
+        let mut looks: Vec<_> = texts
+            .into_iter()
+            .filter_map(|t| Some(t[t.find(LOOK_AGAIN)?..].to_string()))
+            .collect();
+        looks.dedup();
+        looks
+    }
+
+    fn saved(&self) -> usize {
+        let arc = self.daemon.arc_store().unwrap();
+        arc.list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .filter(|t| t.title == "Plumber")
+            .count()
+    }
+}
+
+#[test]
+fn two_questions_in_a_burst_both_get_answers() {
+    let w = world(|_| Ok(say("The van is back.")), |_| Ok(say("Milk too.")));
+    w.writes("m1", "is the van back?\nand did we get milk?");
+    assert_eq!(w.sent(), ["The van is back.", "Milk too."]);
+    let looks = w.looks();
+    assert_eq!(looks.len(), 1, "{looks:#?}");
+    assert!(
+        looks[0].contains("Nora wrote:\n- \"is the van back? and did we get milk?\"\n"),
+        "{}",
+        looks[0]
+    );
+    // The next look is at what came after it only.
+    w.writes("m2", "great");
+    let looks = w.looks();
+    assert_eq!(looks.len(), 2);
+    assert!(
+        looks[1].contains("- \"great\"") && !looks[1].contains("van"),
+        "{}",
+        looks[1]
+    );
+}
+
+#[test]
+fn a_thing_already_saved_is_not_saved_twice() {
+    let w = world(
+        |r| match called(r, "schedule_task") {
+            0 => save("s1"),
+            _ => Ok(say("Saved.")),
+        },
+        // The look sees the call its turn made, so it has nothing to do.
+        |r| match called(r, "schedule_task") {
+            0 => save("s2"),
+            _ => rest(),
+        },
+    );
+    w.writes("m1", "morning! remind me to call the plumber");
+    assert_eq!((w.saved(), w.looks().len()), (1, 1));
+    assert_eq!(w.sent(), ["Saved."]);
+}
+
+#[test]
+fn an_ask_in_passing_is_saved_after_the_answer() {
+    let w = world(
+        |_| Ok(say("Morning!")),
+        |r| match called(r, "schedule_task") {
+            0 => save("s1"),
+            _ => rest(),
+        },
+    );
+    w.writes("m1", "morning! remind me to call the plumber");
+    assert_eq!((w.saved(), w.sent()), (1, vec!["Morning!".to_string()]));
+}
+
+#[test]
+fn thinking_aloud_saves_nothing() {
+    let w = world(|_| Ok(say("Could be fun.")), |_| rest());
+    w.writes("m1", "maybe I'll repaint the shed one day");
+    assert_eq!((w.saved(), w.looks().len()), (0, 1));
+    assert!(w.looks()[0].contains("Thinking aloud, jokes, news"));
+    assert_eq!(w.sent(), ["Could be fun."]);
+    // The owner's list of chats still shows the last thing said.
+    let chats = w.daemon.conversation_summaries(1).unwrap().sessions;
+    assert_eq!(chats[0].last_role, Some(Role::Assistant));
+    assert_eq!(chats[0].last_preview, "Could be fun.");
+}
+
+#[test]
+fn a_bare_yes_belongs_to_the_question_it_was_written_under() {
+    let w = world(|_| Ok(say("On it.")), |_| rest());
+    let asked = json!({"message_id": "q1", "text": "Shall I book Marek?", "from_me": true});
+    let teams = w.teams.as_ref().unwrap();
+    teams.nora_sends_with("yes", json!({"message_id": "m1", "reply_to": asked}));
+    teams.idle();
+    let looks = w.looks();
+    assert_eq!(looks.len(), 1, "{looks:#?}");
+    assert!(looks[0].contains("wrote:\n- \"yes\"\n"), "{}", looks[0]);
+    assert!(looks[0].contains("A bare yes or no answers only what it was written under"));
+    // What it was written under is above the look, where the agent reads both.
+    let requests = w.model.requests();
+    let above = requests.last().unwrap().messages.iter().map(Message::text);
+    let above = above.collect::<Vec<_>>().join("\n");
+    let question = above.find("Shall I book Marek?");
+    assert!(
+        question.is_some() && question < above.find(LOOK_AGAIN),
+        "{above}"
+    );
+}
+
+#[test]
+fn a_failed_check_changes_nothing() {
+    let w = world(
+        |_| Ok(say("Morning!")),
+        |_| Err(ModelError::Invalid("made up".into())),
+    );
+    w.writes("m1", "morning!");
+    assert_eq!((w.saved(), w.looks().len()), (0, 1));
+    assert_eq!(w.sent(), ["Morning!"]);
+    w.writes("m2", "you there?");
+    assert_eq!(w.sent(), ["Morning!", "Morning!"]);
+}
+
+#[test]
+fn a_person_who_is_no_friend_gets_no_look() {
+    let w = world_at("acquaintance", |_| Ok(say("Hello.")), |_| rest());
+    w.writes("m1", "hi");
+    assert_eq!(w.model.requests().len(), 1);
+}

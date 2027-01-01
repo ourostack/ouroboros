@@ -334,6 +334,16 @@ class ModelMockTests(unittest.TestCase):
                 "messages": [{"role": "system", "content": "be brief"},
                              {"role": "user", "content": text}], **extra}
 
+    def test_a_second_look_is_kept_apart_and_finds_nothing_missing(self) -> None:
+        model = self.start()
+        model.add_rule("van", li.when_user_says("van"), li.Reply(text="At ten."))
+        look = "[2 minutes later]\n" + li.SECOND_LOOK + 'Alex wrote:\n- "is the van back?"]'
+        for text in ("is the van back?", look):
+            read_sse(f"{model.url}/chat/completions", self.ask(text))
+        self.assertEqual([r.rule for r in model.requests], ["van"])
+        self.assertEqual([(r.seq, r.rule) for r in model.second_looks], [(2, "second-look")])
+        self.assertIn(b'"name": "rest"', model.second_looks[0].streamed)
+
     def test_catalog_routes_the_model_to_chat_completions_with_vision(self) -> None:
         model = self.start()
         status, body = li.http_request("GET", f"{model.url}/models")

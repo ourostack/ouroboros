@@ -15,6 +15,7 @@ mod put_in_chat;
 mod ready_early;
 mod relay;
 mod reply_context;
+mod second_look;
 mod side;
 mod telling;
 mod transcribe;
