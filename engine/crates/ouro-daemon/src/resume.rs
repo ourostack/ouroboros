@@ -179,6 +179,16 @@ pub(crate) fn span(history: &[Message], key: &str) -> Option<(usize, usize, usiz
     Some((start, latest, later.map_or(history.len(), |n| latest + n)))
 }
 
+/// Turn `key`'s messages from every attempt, without the turns that ran in between.
+pub(crate) fn every_attempt(history: &[Message], key: &str) -> Vec<Message> {
+    let mut own = false;
+    let of_turn = history.iter().filter(|m| {
+        own = turn_key(m).map_or(own, |turn| turn == key);
+        own
+    });
+    of_turn.cloned().collect()
+}
+
 /// Only the interrupted step's own send can keep this turn waiting. A previous
 /// turn with the same call id or a different session must not delay it.
 pub(crate) fn interrupted_sends(

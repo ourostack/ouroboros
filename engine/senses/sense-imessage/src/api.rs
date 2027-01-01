@@ -48,6 +48,9 @@ pub struct ChatInfo {
 
 /// 2 s: Claude 12-24, other messages wait while BlueBubbles names the account; guess, not measured.
 const OWN_HANDLES_LIMIT: Duration = Duration::from_secs(2);
+/// 5 s: Ouroboros 2026-12-31, #3899, as long as a turn waits to hear what the chat shows, since the
+/// answer waits behind this read; guess, not measured.
+const SENT_AFTER_LIMIT: Duration = Duration::from_secs(5);
 /// 15 s: Claude 12-24, so a BlueBubbles still starting is soon asked again; guess, not measured.
 const OWN_HANDLES_RETRY_MS: u64 = 15 * 1000;
 /// 5 min: Claude 12-24, as long as a chat's members are kept; guess, not measured.
@@ -820,21 +823,36 @@ impl BlueBubblesApi {
         })
     }
 
-    /// Whether the chat has a message sent from this account after `after_ms`, by any of its
-    /// machines (`GET api/v1/chat/<guid>/message`).
-    pub fn sent_after(&self, chat_guid: &str, after_ms: u64) -> Result<bool, RpcError> {
+    /// The words of each message sent from this account to the chat after `after_ms`, by any of its
+    /// machines, oldest first (`GET api/v1/chat/<guid>/message`).
+    pub fn sent_after(&self, chat_guid: &str, after_ms: u64) -> Result<Vec<String>, RpcError> {
         let path = format!("api/v1/chat/{}/message", encode_segment(chat_guid));
         let url = format!(
             "{}&after={after_ms}&sort=DESC&limit=50",
             self.endpoint(&path)?
         );
-        let body = handle_json_response(&path, self.agent.get(&url).call(), &self.password)?;
-        // A tapback names the message it is on: it is no answer.
-        Ok(body["data"].as_array().into_iter().flatten().any(|m| {
+        let body = self.get_json(&path, &url, Some(SENT_AFTER_LIMIT.min(self.timeout)))?;
+        // A tapback names the message it is on: it is no answer. Nor is one that never went out.
+        let sent = body["data"].as_array().into_iter().flatten().filter(|m| {
             m["isFromMe"] == true
                 && m["associatedMessageGuid"].is_null()
                 && m["dateCreated"].as_u64().is_some_and(|at| at > after_ms)
-        }))
+                && !matches!(verdict_of(m), Some(Err(_)))
+        });
+        let words = |m: &Value| {
+            // Messages puts this character where a picture or file is.
+            let text = m["text"]
+                .as_str()
+                .unwrap_or_default()
+                .replace('\u{fffc}', "");
+            match text.trim() {
+                "" => "(a picture, a file or words that can't be read)".to_string(),
+                text => text.to_string(),
+            }
+        };
+        let mut sent: Vec<String> = sent.map(words).collect();
+        sent.reverse();
+        Ok(sent)
     }
 
     /// A full page cannot establish that the match is unique. Keep the same read bound
