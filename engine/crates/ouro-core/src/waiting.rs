@@ -57,7 +57,7 @@ pub(crate) fn may_open_with_more(text: &str) -> bool {
 
 /// What the model is told of a message it sent beside its next work, when they had just been told
 /// that the answer is still to come.
-pub(crate) const TOLD_ALREADY: &str = "they were told just before this that you're on it and the answer is still to come. If this says more than that, send it again";
+pub(crate) const TOLD_ALREADY: &str = "this message was not sent, because a moment ago they were sent a line saying that you're on it. If it says more than that, they don't have it yet: send it again";
 
 /// What follows [`NOT_SENT`] or [`OVERTAKEN`] in `text`, when it opens with one: the words before it
 /// reached no one.
