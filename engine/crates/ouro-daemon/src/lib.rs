@@ -4515,6 +4515,12 @@ impl Daemon {
         providers::renew_sign_ins(&self.credentials, &ctx, take)
     }
 
+    /// Saves a working sign-in over a refused vault copy of it ([`providers::mend_vault_copies`]).
+    pub fn mend_vault_copies(&self, save: bool) -> Vec<Value> {
+        let ctx = self.asking_github(self.telemetry_sink());
+        providers::mend_vault_copies(&self.credentials, &ctx, save)
+    }
+
     /// The same short timeouts for doctor's active and backup sign-ins.
     pub fn sign_in_context(&self) -> ouro_providers::BuildContext {
         self.asking_github(Arc::new(ouro_core::telemetry::NullSink))

@@ -252,6 +252,21 @@ fn an_item_changed_elsewhere_since_it_was_read_is_not_overwritten() {
 }
 
 #[test]
+fn only_the_dead_copilot_token_is_replaced_and_none_is_made() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "dead"));
+    let vault = server.vault(home.path(), "ada");
+    let replace = |dead| vault.replace_copilot_credential(COPILOT, dead, "gho_working");
+    assert!(!replace("gho_dead").unwrap());
+    assert!(password(&vault, COPILOT).is_none());
+    vault.save_copilot_credential(COPILOT, "gho_newer").unwrap();
+    let newer = password(&vault, COPILOT);
+    assert!(!replace("gho_dead").unwrap());
+    assert_eq!(password(&vault, COPILOT), newer);
+    assert!(replace("gho_newer").unwrap());
+    assert!(password(&vault, COPILOT).unwrap().contains("gho_working"));
+}
+
+#[test]
 fn the_copies_key_is_the_vaults_then_this_machines_then_a_new_one() {
     let (home, server) = (home(), StandIn::start(EMAIL, "copies"));
     let vault = server.vault(home.path(), "ada");

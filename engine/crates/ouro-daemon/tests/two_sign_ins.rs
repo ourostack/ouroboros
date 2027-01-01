@@ -7,7 +7,8 @@ use ouro_core::{
 };
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
 use ouro_daemon::providers::{
-    CheckedSignIns, build_lane_executor, check_sign_ins, renew_sign_ins, test_second_sign_in,
+    CheckedSignIns, build_lane_executor, check_sign_ins, mend_vault_copies, renew_sign_ins,
+    test_second_sign_in,
 };
 use ouro_daemon::{MemoryKeychain, VaultSecretBackend};
 use ouro_mind::{AgentConfig, Bundle, LaneName};
@@ -67,6 +68,8 @@ struct GitHub {
     newer_end: Mutex<Option<Result<&'static str, u16>>>,
     /// The only integration id whose model listing [`NEWER`] gets.
     newer_id: Option<&'static str>,
+    /// A token whose next model listing GitHub refuses by mistake.
+    wrongly_refused: Mutex<Option<&'static str>>,
     /// Holds every refused model call until as many have come.
     together: Option<Barrier>,
 }
@@ -118,9 +121,18 @@ impl HttpTransport for GitHub {
         } else if req.url.ends_with("/models") {
             let model = json!({"id": "new-model", "supported_endpoints": ["/chat/completions"]});
             let id = req.header("copilot-integration-id");
+            let mistaken = self
+                .wrongly_refused
+                .lock()
+                .unwrap()
+                .take_if(|wrong| *wrong == token)
+                .is_some();
             let wrong_id = token == NEWER && self.newer_id.is_some() && self.newer_id != id;
             (
-                takes.listing.or(wrong_id.then_some(REVOKED)),
+                takes
+                    .listing
+                    .or(wrong_id.then_some(REVOKED))
+                    .or(mistaken.then_some(REVOKED)),
                 FakeResponse::json(200, &json!({"data": [model]})),
             )
         } else {
@@ -751,4 +763,167 @@ fn the_same_token_is_not_a_second_sign_in() {
     agent.creds.delete(SECOND_COPILOT).unwrap();
     assert!(!agent.creds.status(SECOND_COPILOT, false).configured);
     assert!(agent.creds.status("github-copilot", false).configured);
+}
+
+/// An agent whose own vault is on a server here.
+struct WithVault {
+    agent: Agent,
+    server: ouro_vault::stand_in::StandIn,
+    vault: ouro_vault::AgentVault,
+    _home: tempfile::TempDir,
+}
+
+impl WithVault {
+    /// Keeps `here` on this machine, and `there` in the vault.
+    fn new(here: &[(&str, &str)], there: &[(&str, &str)]) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let server = ouro_vault::stand_in::StandIn::start("two@example.com", "open sesame");
+        let vault = server.vault(home.path(), "two");
+        for (name, text) in there {
+            let item = format!("providers/{name}");
+            vault.save_copilot_credential(&item, text).unwrap();
+        }
+        let creds = CredentialManager::new("two", Arc::new(SecretRedactor::new()))
+            .with_keychain(Arc::new(MemoryKeychain::new()))
+            .with_agent_vault(vault.clone());
+        for (name, text) in here {
+            creds.store(name, text).unwrap();
+        }
+        let mut agent = holding(here, GitHub::default());
+        agent.creds = Arc::new(creds);
+        Self {
+            agent,
+            server,
+            vault,
+            _home: home,
+        }
+    }
+
+    /// [`FIRST`] here, and a copy in the vault that GitHub answers with `takes`.
+    fn with_copy(takes: Takes) -> Self {
+        let with = Self::new(&[("github-copilot", FIRST)], &[("github-copilot", SECOND)]);
+        with.agent.github.set(SECOND, takes);
+        with
+    }
+
+    fn mend(&self, save: bool) -> Vec<Value> {
+        let said = mend_vault_copies(&self.agent.creds, &context(&self.agent), save);
+        for token in [FIRST, SECOND, NEWER] {
+            assert!(!json!(said).to_string().contains(token), "{said:?}");
+        }
+        said
+    }
+
+    fn kept(&self, name: &str) -> String {
+        let item = format!("providers/{name}");
+        let kept = self.vault.copilot_credential(&item).unwrap().unwrap();
+        kept.to_string()
+    }
+}
+
+#[test]
+fn a_working_sign_in_is_saved_over_the_vault_copy_that_github_refuses() {
+    let with_id = json!({"token": FIRST, "integration_id": "mine"}).to_string();
+    for here in [FIRST, &with_id] {
+        let with = WithVault::new(&[("github-copilot", here)], &[("github-copilot", SECOND)]);
+        with.agent.github.set(SECOND, Takes::all(REVOKED));
+        let planned = with.mend(false);
+        assert!(
+            planned[0]["did"].as_str().unwrap().contains("would save"),
+            "{planned:?}"
+        );
+        assert!(with.kept("github-copilot").contains(SECOND));
+        assert_eq!(with.mend(true)[0]["ok"], true);
+        // The record `ouro` shares has no place for the integration id.
+        assert_eq!(
+            with.kept("github-copilot"),
+            json!({"githubToken": FIRST}).to_string()
+        );
+        assert!(with.mend(true).is_empty());
+    }
+}
+
+#[test]
+fn each_sign_in_mends_only_its_own_copy() {
+    let with = WithVault::new(
+        &[("github-copilot", FIRST), (SECOND_COPILOT, SECOND)],
+        &[("github-copilot", FIRST), (SECOND_COPILOT, NEWER)],
+    );
+    with.agent.github.set(NEWER, Takes::all(REVOKED));
+    let first = with.kept("github-copilot");
+    let mended = with.mend(true);
+    assert_eq!(mended.len(), 1, "{mended:?}");
+    assert_eq!(mended[0]["credential"], SECOND_COPILOT);
+    assert!(with.kept(SECOND_COPILOT).contains(SECOND));
+    assert_eq!(with.kept("github-copilot"), first);
+}
+
+#[test]
+fn a_vault_copy_stays_unless_it_is_refused_and_the_one_here_works() {
+    let down = Takes {
+        listing: Some((503, "down")),
+        ..Takes::default()
+    };
+    let dead = Takes::all(REVOKED);
+    for (there, here) in [
+        // It works, so it may be the newer one.
+        (Takes::default(), Takes::default()),
+        // Nothing clear was said about it.
+        (down, Takes::default()),
+        // The one here is refused, or unproven.
+        (dead, dead),
+        (dead, down),
+    ] {
+        let with = WithVault::with_copy(there);
+        with.agent.github.set(FIRST, here);
+        assert!(with.mend(true).is_empty());
+        assert!(with.kept("github-copilot").contains(SECOND));
+    }
+    // GitHub refuses it once and takes it when asked again.
+    let with = WithVault::with_copy(Takes::default());
+    *with.agent.github.wrongly_refused.lock().unwrap() = Some(SECOND);
+    assert!(with.mend(true).is_empty());
+    assert_eq!(*with.agent.github.wrongly_refused.lock().unwrap(), None);
+    assert!(with.kept("github-copilot").contains(SECOND));
+    // GitHub takes it, but not with the integration id kept here.
+    let with_id = json!({"token": FIRST, "integration_id": "mine"}).to_string();
+    let mut with = WithVault::new(
+        &[("github-copilot", &with_id)],
+        &[("github-copilot", NEWER)],
+    );
+    with.agent.github = Arc::new(GitHub {
+        newer_id: Some(ouro_providers::DEFAULT_COPILOT_INTEGRATION_ID),
+        ..GitHub::default()
+    });
+    assert!(with.mend(true).is_empty());
+    assert!(with.kept("github-copilot").contains(NEWER));
+    // The vault has none.
+    let with = WithVault::new(&[("github-copilot", FIRST)], &[]);
+    assert!(with.mend(true).is_empty());
+    let none = with.vault.copilot_credential("providers/github-copilot");
+    assert!(none.unwrap().is_none());
+}
+
+/// Someone signs in on another machine while this one is still looking at the old copy.
+#[test]
+fn a_newer_vault_copy_saved_at_the_same_moment_survives() {
+    let newer = json!({
+        "schemaVersion": 1, "kind": "provider-credential", "provider": "github-copilot",
+        "credentials": {"githubToken": NEWER}, "config": {}
+    })
+    .to_string();
+    // After GitHub was asked about the old one: the look at the vault is shared for 30 s.
+    let with = WithVault::with_copy(Takes::all(REVOKED));
+    assert_eq!(with.mend(false).len(), 1);
+    with.server.account().resave(0, &newer);
+    assert!(with.mend(true).is_empty());
+    assert!(with.kept("github-copilot").contains(NEWER));
+
+    // After the vault was read again for the save.
+    let with = WithVault::with_copy(Takes::all(REVOKED));
+    with.server.account().before_save = Some(Box::new(move |account| account.resave(0, &newer)));
+    let said = with.mend(true);
+    assert_eq!(said[0]["ok"], false, "{said:?}");
+    assert!(with.server.account().before_save.is_none());
+    assert!(with.kept("github-copilot").contains(NEWER));
 }

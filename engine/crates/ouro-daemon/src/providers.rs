@@ -1090,11 +1090,45 @@ pub fn renew_sign_ins(
         model_catalog(settings.clone(), ctx)?.offered()?;
         Ok(())
     });
-    for one in renewed.iter().filter(|_| take) {
+    if take {
+        tell_receipts(ctx, &renewed, ["sign_in_renewed", "sign_in_not_renewed"]);
+    }
+    renewed
+}
+
+/// Saves a Copilot sign-in that GitHub answers over the copy in the agent's vault that it refuses.
+/// Without `save` it only says which it would.
+pub fn mend_vault_copies(
+    creds: &Arc<CredentialManager>,
+    ctx: &BuildContext,
+    save: bool,
+) -> Vec<Value> {
+    let Ok(signed_in) = asked_with("github-copilot", creds, ctx) else {
+        return Vec::new();
+    };
+    let mended = signed_in.mend_vault_copies(save, |settings| {
+        match model_catalog(settings.clone(), ctx)?.lists_models()? {
+            true => Ok(()),
+            false => Err(ModelError::Unavailable("GitHub listed no models".into())),
+        }
+    });
+    if save {
+        tell_receipts(
+            ctx,
+            &mended,
+            ["vault_copy_replaced", "vault_copy_not_replaced"],
+        );
+    }
+    mended
+}
+
+/// Emits `done` or `failed` for each receipt.
+fn tell_receipts(ctx: &BuildContext, receipts: &[Value], [done, failed]: [&'static str; 2]) {
+    for one in receipts {
         let (event, level) = if one["ok"] == json!(true) {
-            ("sign_in_renewed", Level::Info)
+            (done, Level::Info)
         } else {
-            ("sign_in_not_renewed", Level::Warn)
+            (failed, Level::Warn)
         };
         ctx.sink.emit(
             TelemetryEvent::new("daemon", event, level, ctx.clock.now_ms())
@@ -1102,7 +1136,6 @@ pub fn renew_sign_ins(
                 .attr("did", one["did"].as_str().unwrap_or_default()),
         );
     }
-    renewed
 }
 
 /// The providers other than Copilot that `agent`'s models use, as [`CheckedSignIns::undated`].
