@@ -2753,6 +2753,381 @@ fn a_spawn_without_allowed_tools_grants_the_parents_read_only_tools() {
     }
 }
 
+/// A read, a note and the two web lookups.
+struct WebLab;
+
+impl ToolExecutor for WebLab {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new("read", "read", json!({})),
+            ToolDescriptor::new("write_note", "note", json!({})).with_effect(Effect::Write, false),
+            ToolDescriptor::new("web_search", "search", json!({})).for_web_lookup(),
+            ToolDescriptor::new("fetch_url", "open", json!({})).for_web_lookup(),
+        ]
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        ToolOutcome::ok("found")
+    }
+}
+
+#[test]
+fn a_child_can_use_the_web_unless_its_trust_or_its_parent_says_otherwise() {
+    let model = Arc::new(Scripted::new(vec![
+        calls(&[("c1", "fetch_url", json!({"url": "https://example.com"}))]),
+        say("read it"),
+    ]));
+    let lab: Arc<dyn ToolExecutor> = Arc::new(WebLab);
+    let spawner = Arc::new(LoopSubagentSpawner::new(runtime(model, lab.clone())));
+    let tools = SubagentTools::new(lab, spawner.clone());
+
+    let given = json_of(&tool(&tools, "subagent_spawn", json!({"task": "look"})));
+    assert_eq!(given["tools"], json!(["fetch_url", "read", "web_search"]));
+    assert_eq!(given["note"], Value::Null);
+    let id = given["id"].as_str().unwrap().to_string();
+    let done = spawner.wait(&SubagentHandle { id }).unwrap();
+    assert_eq!(done.summary, "read it");
+    assert_eq!(done.evidence_refs, ["c1"], "the page was opened");
+
+    // Named tools are all it gets, and the reply says so before it has run.
+    let named = json!({"task": "look", "allowed_tools": ["read", "web_search"]});
+    let named = json_of(&tool(&tools, "subagent_spawn", named));
+    let note = named["note"].as_str().unwrap();
+    assert!(note.contains("does not have fetch_url."), "{note}");
+
+    // The web needs Friend trust in any turn, so a stranger's child isn't offered it.
+    let ctx = ToolContext {
+        trust: Trust::Acquaintance,
+        ..parent()
+    };
+    let spawn = ToolCall {
+        id: "p1".into(),
+        name: "subagent_spawn".into(),
+        input: json!({"task": "look"}),
+    };
+    let stranger = json_of(&tools.execute(&spawn, &ctx));
+    assert_eq!(stranger["tools"], json!(["read"]));
+    let note = stranger["note"].as_str().unwrap();
+    assert!(note.contains("needs Friend trust"), "{note}");
+
+    let all = tools.descriptors();
+    let spawn = all.iter().find(|d| d.name == "subagent_spawn").unwrap();
+    let omit = spawn.input_schema["properties"]["allowed_tools"]["description"].as_str();
+    for says in [Some(spawn.description.as_str()), omit] {
+        assert!(
+            says.unwrap().contains("web_search and fetch_url"),
+            "{says:?}"
+        );
+    }
+}
+
+fn child_of(replies: Vec<Reply>) -> (SubagentResult, usize) {
+    let model = Arc::new(Scripted::with_replies(replies));
+    let lab = Arc::new(Lab::new(CancelToken::new()));
+    let spawner = LoopSubagentSpawner::new(runtime(model.clone(), lab));
+    let mut asked = spec("look");
+    asked.allowed_tools = vec!["read".into()];
+    let child = spawner.spawn(asked, &parent()).unwrap();
+    (spawner.wait(&child).unwrap(), model.requests().len())
+}
+
+#[test]
+fn web_defaults_do_not_bypass_a_childs_trust_or_explicit_tool_list() {
+    for (trust, allowed) in [
+        (Trust::Acquaintance, None),
+        (Trust::Friend, Some(json!(["read", "web_search"]))),
+    ] {
+        let model = Arc::new(Scripted::new(vec![
+            calls(&[("page", "fetch_url", json!({"url": "https://example.com"}))]),
+            say("No page opened."),
+        ]));
+        let lab: Arc<dyn ToolExecutor> = Arc::new(WebLab);
+        let spawner = Arc::new(LoopSubagentSpawner::new(runtime(
+            model.clone(),
+            lab.clone(),
+        )));
+        let tools = SubagentTools::new(lab, spawner.clone());
+        let mut input = json!({"task": "look"});
+        if let Some(allowed) = allowed {
+            input["allowed_tools"] = allowed;
+        }
+        let reply = json_of(&tools.execute(
+            &ToolCall {
+                id: "spawn".into(),
+                name: "subagent_spawn".into(),
+                input,
+            },
+            &ToolContext { trust, ..parent() },
+        ));
+        assert!(reply["note"].is_string(), "{reply}");
+        let id = reply["id"].as_str().unwrap().to_string();
+        let done = spawner.wait(&SubagentHandle { id }).unwrap();
+        assert!(done.evidence_refs.is_empty(), "{done:?}");
+        let requests = model.requests();
+        assert!(requests[0].tools.iter().all(|t| t.name != "fetch_url"));
+        let refused = requests[1].messages.iter().flat_map(|m| &m.content);
+        assert!(refused.into_iter().any(|b| matches!(
+            b,
+            ContentBlock::ToolResult { tool_use_id, is_error: true, .. } if tool_use_id == "page"
+        )));
+    }
+}
+
+#[test]
+fn a_child_that_says_nothing_fails_with_why_it_stopped() {
+    let paused = || vec![ModelEvent::Stop(StopReason::Other("pause_turn".into()))];
+    let (blank, asked) = child_of(vec![Ok(say("")), Ok(paused())]);
+    assert_eq!((blank.status, asked), (SubagentStatus::Failed, 2));
+    assert!(blank.summary.contains("pause_turn"), "{}", blank.summary);
+    assert!(!blank.summary.contains("after using"), "{}", blank.summary);
+}
+
+#[test]
+fn cancelling_a_child_during_its_blank_retry_stays_cancelled_and_keeps_usage() {
+    let mut blank = vec![ModelEvent::Usage(Usage {
+        input_tokens: 7,
+        output_tokens: 2,
+        ..Usage::default()
+    })];
+    blank.extend(say(""));
+    let model = Arc::new(
+        Scripted::with_replies(vec![Ok(blank), Err(ModelError::Cancelled)]).on_request(
+            |n, cancel| {
+                if n == 2 {
+                    cancel.cancel();
+                }
+            },
+        ),
+    );
+    let lab = Arc::new(Lab::new(CancelToken::new()));
+    let spawner = LoopSubagentSpawner::new(runtime(model.clone(), lab));
+    let child = spawner.spawn(spec("look"), &parent()).unwrap();
+    let result = spawner.wait(&child).unwrap();
+    assert_eq!(result.status, SubagentStatus::Cancelled);
+    assert_eq!(result.summary, "cancelled");
+    assert_eq!(
+        (result.usage.input_tokens, result.usage.output_tokens),
+        (7, 2)
+    );
+    assert_eq!(model.requests().len(), 2);
+}
+
+#[test]
+fn a_child_that_goes_blank_after_working_says_what_it_had_done() {
+    let read = |id| ("read", json!({"tag": id}), id);
+    let step = |said: &str, ids: &[&'static str]| {
+        let list: Vec<_> = ids.iter().map(|id| read(*id)).collect();
+        let list: Vec<_> = list.iter().map(|(n, i, id)| (*id, *n, i.clone())).collect();
+        let mut events = calls(&list);
+        events.insert(0, ModelEvent::TextDelta(said.into()));
+        Ok(events)
+    };
+    let worked = || step("Two pages read.", &["a", "b"]);
+    let (blank, asked) = child_of(vec![worked(), Ok(say("")), Ok(say(""))]);
+    assert_eq!((blank.status, asked), (SubagentStatus::Failed, 3));
+    assert_eq!(blank.evidence_refs, ["a", "b"]);
+    for says in ["EndTurn", "after using read (2 times)", "Two pages read."] {
+        assert!(blank.summary.contains(says), "{}", blank.summary);
+    }
+
+    // Out of tokens it isn't asked again, and still says why, and what it spent.
+    let model = Arc::new(Scripted::new(vec![vec![
+        ModelEvent::Usage(Usage {
+            input_tokens: 20_000,
+            ..Usage::default()
+        }),
+        ModelEvent::Stop(StopReason::EndTurn),
+    ]]));
+    let lab = Arc::new(Lab::new(CancelToken::new()));
+    let spawner = LoopSubagentSpawner::new(runtime(model.clone(), lab));
+    let child = spawner.spawn(spec("look"), &parent()).unwrap();
+    let spent = spawner.wait(&child).unwrap();
+    assert_eq!(spent.status, SubagentStatus::Failed);
+    assert!(spent.summary.contains("EndTurn"), "{}", spent.summary);
+    assert_eq!(spent.usage.input_tokens, 20_000);
+    assert_eq!(model.requests().len(), 1);
+
+    // Asked again, it may still answer.
+    let (answered, _) = child_of(vec![worked(), Ok(say("")), Ok(say("Both agree."))]);
+    assert_eq!(answered.status, SubagentStatus::Completed);
+    assert_eq!(answered.summary, "Both agree.");
+}
+
+#[test]
+fn a_failed_child_counts_only_successful_calls_when_steps_reuse_ids() {
+    let mut history = Vec::new();
+    for (tool, failed) in [
+        ("web_search", false),
+        ("fetch_url", true),
+        ("web_search", true),
+        ("web_search", false),
+    ] {
+        history.push(Message::assistant(vec![ContentBlock::tool_use(
+            "call_0",
+            tool,
+            json!({}),
+        )]));
+        history.push(Message::user(vec![ContentBlock::tool_result(
+            "call_0", "result", failed,
+        )]));
+    }
+    let result = child_result(
+        Err(TurnError::NoResult(StopReason::EndTurn)),
+        &history,
+        None,
+        Usage::default(),
+        false,
+    );
+    assert_eq!(result.status, SubagentStatus::Failed);
+    assert_eq!(
+        result.summary,
+        "the model gave no result (it stopped with EndTurn), after using web_search (2 times)"
+    );
+}
+
+#[test]
+fn a_failed_child_says_which_model_wrote_the_words_it_quotes() {
+    let looks = |said: &str, tag: &str| {
+        let mut events = vec![ModelEvent::TextDelta(said.into())];
+        events.extend(calls(&[(tag, "read", json!({"tag": tag}))]));
+        Ok(events)
+    };
+    let gone = || Err(ModelError::Invalid("gone".into()));
+    let (older, _) = child_of(vec![blocked(), looks("Reading a.", "a"), gone()]);
+    assert_eq!(older.status, SubagentStatus::Failed);
+    let quoted = format!("The last thing it said:\n\nReading a.\n\n{LABEL}");
+    assert!(older.summary.ends_with(&quoted), "{}", older.summary);
+
+    // Its own model said this, before the older one took over and said nothing.
+    let silent = Ok(calls(&[("b", "read", json!({"tag": "b"}))]));
+    let (own, _) = child_of(vec![looks("Reading a.", "a"), blocked(), silent, gone()]);
+    assert!(own.summary.ends_with("Reading a."), "{}", own.summary);
+
+    let (blank, asked) = child_of(vec![
+        blocked(),
+        looks("Reading a.", "a"),
+        Ok(say("")),
+        Ok(say("")),
+    ]);
+    assert_eq!((blank.status, asked), (SubagentStatus::Failed, 4));
+    assert!(blank.summary.ends_with(&quoted), "{}", blank.summary);
+}
+
+#[test]
+fn a_prompt_too_long_for_the_older_model_is_explained_in_the_log() {
+    let replies = std::iter::once(blocked()).chain(
+        MODELS[1..]
+            .iter()
+            .map(|_| Err(ModelError::ContextOverflow("too long".into()))),
+    );
+    let rig = Rig::new(Scripted::with_replies(replies.collect()));
+    let user = Message::user_text("How long is this?");
+    let error = run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user).unwrap_err();
+    assert!(matches!(error, TurnError::Model(ModelError::Refused(_))));
+    assert_eq!(rig.events("context_overflow").len(), MODELS.len() - 1);
+    let logged = format!("{:?}", rig.events("context_overflow"));
+    assert!(logged.contains("messages ~5 tokens"), "{logged}");
+}
+
+#[test]
+fn a_prompt_that_was_too_long_names_its_largest_parts_and_none_of_their_words() {
+    let too_long = || {
+        Err(ModelError::ContextOverflow(
+            "1000606 tokens > 1000000".into(),
+        ))
+    };
+    let secret = "orchard ".repeat(10_000);
+    let (failed, _) = child_of(vec![
+        Ok(calls(&[("a", "read", json!({"tag": secret}))])),
+        too_long(),
+    ]);
+    assert_eq!(failed.status, SubagentStatus::Failed);
+    let why = &failed.summary;
+    assert!(why.contains("context window exceeded: largest: "), "{why}");
+    assert!(why.contains("read results ~20k tokens"), "{why}");
+    assert!(why.contains("read calls ~20k tokens"), "{why}");
+    assert!(why.contains("; 1000606 tokens > 1000000"), "{why}");
+    assert!(!why.contains("orchard"), "{why}");
+
+    // The turn's own log has it too, also when the stream says so.
+    let rig = Rig::new(Scripted::with_replies(vec![too_long()]));
+    let user = Message::user_text("How long is this?");
+    run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user).unwrap_err();
+    let logged = format!("{:?}", rig.sink.events());
+    assert!(logged.contains("context_overflow"), "{logged}");
+    assert!(logged.contains("messages ~5 tokens"), "{logged}");
+}
+
+#[test]
+fn an_overflow_names_the_right_tool_when_steps_reuse_ids() {
+    let sent = [
+        Message::assistant(vec![ContentBlock::tool_use("call_0", "read", json!({}))]),
+        Message::user(vec![ContentBlock::tool_result(
+            "call_0",
+            "x".repeat(80_000),
+            false,
+        )]),
+        Message::assistant(vec![ContentBlock::tool_use(
+            "call_0",
+            "fetch_url",
+            json!({}),
+        )]),
+        Message::user(vec![ContentBlock::tool_result("call_0", "small", false)]),
+    ];
+    let request = ModelRequest::new("outward", "m", Vec::new());
+    let why = request
+        .explain_overflow(&sent, ModelError::ContextOverflow("too long".into()))
+        .to_string();
+    assert!(why.contains("read results ~20k tokens"), "{why}");
+    assert!(!why.contains("fetch_url results ~20k"), "{why}");
+}
+
+#[test]
+fn an_overflow_is_explained_once_and_counts_images_by_their_tool() {
+    let picture = ContentBlock::Media {
+        handle: "media/shot.png".into(),
+        mime_type: "image/png".into(),
+        alt_text: None,
+    };
+    let sent = [
+        Message {
+            role: Role::Assistant,
+            ..Message::user(vec![ContentBlock::tool_use("s", "screenshot", json!({}))])
+        },
+        Message::user(vec![
+            ContentBlock::ToolResult {
+                tool_use_id: "s".into(),
+                content: String::new(),
+                is_error: false,
+                cache_control: None,
+                media: vec![picture.clone(), picture.clone()],
+                tool_search: false,
+            },
+            picture,
+            ContentBlock::Thinking {
+                provider: "p".into(),
+                thinking: "hm".into(),
+                signature: None,
+            },
+        ]),
+        // Never sent, so never counted.
+        Message {
+            removed: Some("too big".into()),
+            ..Message::user_text("x".repeat(90_000))
+        },
+    ];
+    let mut request = ModelRequest::new("outward", "m", Vec::new());
+    request.tools = vec![ToolDescriptor::new("screenshot", "look", json!({}))];
+    let explain = |error| request.explain_overflow(&sent, error).to_string();
+    let once = request.explain_overflow(&sent, ModelError::ContextOverflow("too long".into()));
+    assert_eq!(
+        once.to_string(),
+        "context window exceeded: largest: screenshot images and files ~3k tokens, images and files ~1k tokens, tool definitions ~4 tokens; too long"
+    );
+    assert_eq!(explain(once.clone()), once.to_string());
+    assert_eq!(explain(ModelError::Cancelled), "cancelled");
+}
+
 #[test]
 pub(crate) fn a_child_that_dies_reports_interrupted_instead_of_running_forever() {
     let spawner = LoopSubagentSpawner::new(runtime(

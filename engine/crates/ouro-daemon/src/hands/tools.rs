@@ -59,9 +59,9 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::subagent::{NarrowedTools, stopped_short};
+use ouro_core::subagent::{NarrowedTools, child_result};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
-use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
+use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, run_turn_observed};
 use ouro_core::{
     AS_SAID, AS_SEEN, Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError,
     ModelExecutor, OsRng, Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner,
@@ -4614,6 +4614,7 @@ fn run_child(
     // One started late in a long turn has that turn's old time from its first request, and one that
     // goes on after a restart has the time it was last given.
     let mut first = true;
+    let mut taken_over = None;
     let result = run_turn_observed(
         &deps,
         &cfg,
@@ -4633,43 +4634,18 @@ fn run_child(
                 );
                 Ok(time.into_iter().chain(own_jobs.news(history)).collect())
             }),
+            taken_over: Some(&mut taken_over),
             ..TurnObserver::default()
         },
     );
     own_jobs.end(&history);
-    let evidence_refs = successful_tool_ids(&history);
-    let (status, summary) = match result {
-        Ok(TurnOutcome::Completed { text, .. }) => (SubagentStatus::Completed, text),
-        Ok(TurnOutcome::AwaitingApproval(cp)) => (
-            SubagentStatus::BlockedOnApproval,
-            format!(
-                "blocked: `{}` needs an approval a sub-agent cannot give",
-                cp.tool_call.name
-            ),
-        ),
-        Ok(TurnOutcome::LoopBroken { reason, .. }) => {
-            (SubagentStatus::BudgetExceeded, format!("stopped: {reason}"))
-        }
-        Ok(TurnOutcome::BudgetExceeded { .. }) => (
-            SubagentStatus::BudgetExceeded,
-            stopped_short("step or token budget exhausted", &history),
-        ),
-        Ok(TurnOutcome::TimedOut { .. }) => (
-            SubagentStatus::TimedOut,
-            stopped_short("timed out", &history),
-        ),
-        // A provider call cut short by this child's own cancel is a cancellation, not a fault.
-        Ok(TurnOutcome::Cancelled) => (SubagentStatus::Cancelled, "cancelled".into()),
-        Err(_) if cancel.is_cancelled() => (SubagentStatus::Cancelled, "cancelled".into()),
-        Err(e) => (SubagentStatus::Failed, e.to_string()),
-    };
-    SubagentResult {
-        status,
-        summary,
-        artifacts: Vec::new(),
-        evidence_refs,
-        usage: used().usage,
-    }
+    child_result(
+        result,
+        &history,
+        taken_over,
+        used().usage,
+        cancel.is_cancelled(),
+    )
 }
 
 impl SubagentSpawner for DaemonSubagentSpawner {

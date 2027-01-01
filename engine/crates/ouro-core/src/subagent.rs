@@ -8,11 +8,11 @@ use crate::exec::{
     ToolExecutor, ToolOutcome, Trust, Usage, offered_tools,
 };
 use crate::hooks::Hooks;
-use crate::message::{ContentBlock, Effect, Message, ToolDescriptor};
+use crate::message::{ContentBlock, Effect, Message, Role, ToolDescriptor};
 use crate::policy::{MemoryApprovalStore, PolicyEngine};
 use crate::redact::SecretRedactor;
 use crate::telemetry::TelemetrySink;
-use crate::turn::{TurnConfig, TurnDeps, TurnOutcome, run_turn};
+use crate::turn::{TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, run_turn_counted};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -223,65 +223,115 @@ fn run_child(
         cancel,
     };
     let mut history: Vec<Message> = spec.context_slice.clone();
-    let result = run_turn(
+    let mut usage = Usage::default();
+    let mut taken_over = None;
+    let result = run_turn_counted(
         &deps,
         &cfg,
         &mut history,
         Message::user_text(spec.task.clone()),
+        TurnObserver {
+            taken_over: Some(&mut taken_over),
+            ..TurnObserver::default()
+        },
+        &mut usage,
     );
-    let evidence_refs = successful_tool_ids(&history);
-    let (status, summary, usage) = match result {
-        Ok(TurnOutcome::Completed { text, usage, .. }) => (SubagentStatus::Completed, text, usage),
+    child_result(result, &history, taken_over, usage, cancel.is_cancelled())
+}
+
+/// What a child's parent is told of the turn it ran: `history` is the child's own,
+/// `taken_over` what its [`TurnObserver`] was told, `usage` what it spent, and `cancelled` says
+/// its parent stopped it.
+pub fn child_result(
+    ran: Result<TurnOutcome, TurnError>,
+    history: &[Message],
+    taken_over: Option<String>,
+    usage: Usage,
+    cancelled: bool,
+) -> SubagentResult {
+    let stopped_short = |why: &str| stopped_short(why, history, taken_over.as_deref());
+    let (status, summary) = match ran {
+        Ok(TurnOutcome::Completed { text, .. }) => (SubagentStatus::Completed, text),
         Ok(TurnOutcome::AwaitingApproval(cp)) => (
             SubagentStatus::BlockedOnApproval,
             format!(
                 "blocked: `{}` needs an approval a sub-agent cannot give",
                 cp.tool_call.name
             ),
-            Usage::default(),
         ),
-        Ok(TurnOutcome::LoopBroken { reason, usage }) => (
+        Ok(TurnOutcome::LoopBroken { reason, .. }) => (
             SubagentStatus::BudgetExceeded,
-            format!("stopped: {reason}"),
-            usage,
+            stopped_short(&format!("stopped: {reason}")),
         ),
-        Ok(TurnOutcome::BudgetExceeded { usage }) => (
+        Ok(TurnOutcome::BudgetExceeded { .. }) => (
             SubagentStatus::BudgetExceeded,
-            stopped_short("step or token budget exhausted", &history),
-            usage,
+            stopped_short("step or token budget exhausted"),
         ),
-        Ok(TurnOutcome::TimedOut { usage }) => (
-            SubagentStatus::TimedOut,
-            stopped_short("timed out", &history),
-            usage,
-        ),
-        Ok(TurnOutcome::Cancelled) => (
-            SubagentStatus::Cancelled,
-            "cancelled".into(),
-            Usage::default(),
-        ),
+        Ok(TurnOutcome::TimedOut { .. }) => (SubagentStatus::TimedOut, stopped_short("timed out")),
+        Ok(TurnOutcome::Cancelled) => (SubagentStatus::Cancelled, "cancelled".into()),
         // A provider call cut short by this child's own cancel is a cancellation, not a fault.
-        Err(_) if cancel.is_cancelled() => (
-            SubagentStatus::Cancelled,
-            "cancelled".into(),
-            Usage::default(),
-        ),
-        Err(e) => (SubagentStatus::Failed, e.to_string(), Usage::default()),
+        Err(_) if cancelled => (SubagentStatus::Cancelled, "cancelled".into()),
+        Err(e) => (SubagentStatus::Failed, stopped_short(&e.to_string())),
     };
     SubagentResult {
         status,
         summary,
         artifacts: Vec::new(),
-        evidence_refs,
+        evidence_refs: successful_tool_ids(history),
         usage,
     }
 }
 
-/// `why` a child's own bounds stopped it, with the reply it was in the middle of, if any.
-pub fn stopped_short(why: &str, history: &[Message]) -> String {
-    match crate::turn::mid_reply(history).0 {
-        Some(said) => format!("{why}, in the middle of this reply:\n\n{said}"),
-        None => why.into(),
+/// `why` a child stopped before its answer, the tools that had worked for it, in the order it
+/// first used them, and the reply it was in the middle of or else the last thing it said, with
+/// the label of the older model that wrote it if one did.
+fn stopped_short(why: &str, history: &[Message], taken_over: Option<&str>) -> String {
+    let label = taken_over.map_or_else(String::new, |label| format!("\n\n{label}"));
+    let mut pending = HashMap::new();
+    let mut used: Vec<(&str, usize)> = Vec::new();
+    for block in history.iter().flat_map(|m| &m.content) {
+        match block {
+            ContentBlock::ToolUse { id, name, .. } => {
+                pending.insert(id.as_str(), name.as_str());
+                if !used.iter().any(|(tool, _)| *tool == name) {
+                    used.push((name, 0));
+                }
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                is_error,
+                ..
+            } => {
+                if let Some(name) = pending.remove(tool_use_id.as_str())
+                    && !is_error
+                    && let Some((_, times)) = used.iter_mut().find(|(tool, _)| *tool == name)
+                {
+                    *times += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let used: Vec<String> = used
+        .into_iter()
+        .filter(|(_, times)| *times > 0)
+        .map(|(tool, times)| match times {
+            1 => tool.to_string(),
+            _ => format!("{tool} ({times} times)"),
+        })
+        .collect();
+    let mut told = why.to_string();
+    if !used.is_empty() {
+        told += &format!(", after using {}", used.join(", "));
+    }
+    if let Some(said) = crate::turn::mid_reply(history).0 {
+        return told + &format!(", in the middle of this reply:\n\n{said}{label}");
+    }
+    let said = history.iter().filter(|m| m.role == Role::Assistant);
+    let mut said = said.map(Message::text).filter(|t| !t.trim().is_empty());
+    match said.next_back() {
+        Some(said) => told + &format!(". The last thing it said:\n\n{said}{label}"),
+        None => told,
     }
 }
 
@@ -408,11 +458,12 @@ impl SubagentTools {
         Self { inner, spawner }
     }
 
-    /// The read-only tools a turn at `trust` holds: what a child gets when the call names none.
-    fn read_tools(&self, trust: Trust) -> Vec<String> {
+    /// What a child gets when the call names no tools: the read-only ones a turn at `trust` holds,
+    /// and its web lookups where that trust lets it use them.
+    fn default_tools(&self, trust: Trust) -> Vec<String> {
         let mut names: Vec<String> = offered_tools(self.inner.as_ref(), trust)
             .into_iter()
-            .filter(|d| d.effect == Effect::Read)
+            .filter(|d| d.effect == Effect::Read || (d.looks_up_web && trust >= Trust::Friend))
             .map(|d| d.name)
             .collect();
         names.sort();
@@ -420,12 +471,18 @@ impl SubagentTools {
         names
     }
 
+    /// The tools of the wrapped set that look things up on the web.
+    fn web_tools(&self) -> Vec<String> {
+        let all = self.inner.descriptors().into_iter();
+        all.filter(|d| d.looks_up_web).map(|d| d.name).collect()
+    }
+
     fn spawn(&self, a: &Value, ctx: &ToolContext) -> ToolOutcome {
         let Some(task) = a.get("task").and_then(Value::as_str) else {
             return ToolOutcome::error("`task` is required");
         };
         let allowed = match a.get("allowed_tools") {
-            None | Some(Value::Null) => self.read_tools(ctx.trust),
+            None | Some(Value::Null) => self.default_tools(ctx.trust),
             // Some models fill every field, so a list of blanks names no tools.
             Some(Value::Array(names))
                 if !names.is_empty()
@@ -433,7 +490,7 @@ impl SubagentTools {
                         .iter()
                         .all(|n| n.as_str().is_some_and(|n| n.trim().is_empty())) =>
             {
-                self.read_tools(ctx.trust)
+                self.default_tools(ctx.trust)
             }
             Some(Value::Array(names)) => {
                 let Some(names) = names
@@ -472,10 +529,26 @@ impl SubagentTools {
                     "tools": allowed,
                     "next": "call subagent_wait with this id to get the result",
                 });
+                let mut notes = Vec::new();
                 if allowed.is_empty() {
-                    reply["note"] = json!(
-                        "`allowed_tools` was empty, so this child has no tools. If it needs any, cancel it and start it again: leave `allowed_tools` out for all your read-only tools, or name the ones it needs."
+                    notes.push(
+                        "`allowed_tools` was empty, so this child has no tools. If it needs any, cancel it and start it again: leave `allowed_tools` out for all your read-only tools and Friend-trusted web lookups, or name the ones it needs.".to_string()
                     );
+                }
+                let mut missing = self.web_tools();
+                missing.retain(|t| !allowed.contains(t));
+                if !missing.is_empty() && ctx.trust < Trust::Friend {
+                    notes.push(
+                        "the child can't search or open web pages: that needs Friend trust, in your turn too".to_string()
+                    );
+                } else if !missing.is_empty() {
+                    notes.push(format!(
+                        "the child does not have {}. If its task needs the web, cancel it and spawn it again with them in allowed_tools",
+                        missing.join(" or ")
+                    ));
+                }
+                if !notes.is_empty() {
+                    reply["note"] = json!(notes.join(" "));
                 }
                 ToolOutcome::ok(reply.to_string())
             }
@@ -557,16 +630,20 @@ impl ToolExecutor for SubagentTools {
             "required": ["id"],
             "properties": {"id": {"type": "string", "description": "Id returned by subagent_spawn."}}
         });
+        let web = match self.web_tools() {
+            web if web.is_empty() => String::new(),
+            web => format!(" and, with Friend trust or more, {}", web.join(" and ")),
+        };
         let mut all = self.inner.descriptors();
         all.push(ToolDescriptor::new(
             "subagent_spawn",
-            "Start a child agent on a self-contained task, with its own history. It runs until it is done, however long that takes, and is stopped only if it stands still or goes round in circles. It can use your read-only tools, or exactly the tools allowed_tools names, which must be tools you hold. Returns the child's id at once; pass it to subagent_wait for the result.",
+            format!("Start a child agent on a self-contained task, with its own history. It runs until it is done, however long that takes, and is stopped only if it stands still or goes round in circles. It can use your read-only tools{web}, or exactly the tools allowed_tools names, which must be tools you hold. Returns the child's id at once; pass it to subagent_wait for the result."),
             json!({
                 "type": "object",
                 "required": ["task"],
                 "properties": {
                     "task": {"type": "string", "description": "Self-contained objective for the sub-agent."},
-                    "allowed_tools": {"type": "array", "items": {"type": "string"}, "description": "Names of your tools the child may use. Omit to grant all your read-only tools; an empty list grants none."},
+                    "allowed_tools": {"type": "array", "items": {"type": "string"}, "description": format!("Names of your tools the child may use. Omit to grant all your read-only tools{web}; an empty list grants none.")},
                     "max_steps": {"type": "integer", "description": "Most model steps it may take. Omit for no limit."},
                     "max_tokens": {"type": "integer", "description": "Most input and output tokens it may use together. Omit for no limit."},
                     "timeout_ms": {"type": "integer", "description": "Milliseconds it may run. Omit for no limit."},

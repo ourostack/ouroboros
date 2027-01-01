@@ -1955,6 +1955,70 @@ fn an_overflow_with_nothing_to_trim_fails_with_the_provider_error() {
     assert!(events(&d, "context_overflow_retry").is_empty());
 }
 
+#[test]
+fn a_tool_result_that_overfills_the_prompt_is_named_in_the_error_the_log_and_the_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    seed_history(&root, "ledger", &earlier_turns(6_000));
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ReportTool { len: 800_000 }));
+    let model = Scripted::new(|n, _| match n {
+        0 => tool_call("call-1", "fetch_report", Usage::default()),
+        1 => Err(overflow()),
+        _ => stream(vec![
+            Ok(ModelEvent::ThinkingDelta("Checking.".into())),
+            Err(overflow()),
+        ]),
+    });
+
+    let error = d
+        .run_turn(&turn("ledger", "check batch 7", "k1"), model.as_ref())
+        .unwrap_err()
+        .to_string();
+
+    let named = "largest: fetch_report results ~199k tokens, ";
+    assert!(error.contains(named), "{error}");
+    assert!(!error.contains("Batch 7 row"), "{error}");
+    // The oldest messages were dropped and the step sent again: both the log and the failure
+    // that outlives the turn say what filled it.
+    let retries = events(&d, "context_overflow_retry");
+    assert_eq!(retries.len(), 1);
+    let logged = attr(&retries[0], "error").to_string();
+    assert!(logged.contains(named), "{logged}");
+    assert!(!logged.contains("Batch 7 row"), "{logged}");
+    let failures = &d.status().unwrap()["recent_turn_failures"]["latest"];
+    let said = failures[0]["error"].as_str().unwrap();
+    assert!(said.contains(named), "{failures}");
+    assert!(!said.contains("Batch 7 row"), "{failures}");
+}
+
+/// Runs itself again to read what a daemon writes to its log, which is stderr.
+#[test]
+fn an_overflow_with_nothing_to_trim_is_logged_for_a_turn_and_for_a_child() {
+    const INNER: &str = "OURO_TEST_OVERFLOW_LOG";
+    if std::env::var_os(INNER).is_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = daemon(&bundle(dir.path(), json!({})));
+        d.log_provider_events();
+        let model = Scripted::new(|_, _| Err(overflow()));
+        d.run_turn(&turn("fresh", "hello", "k1"), model.as_ref())
+            .unwrap_err();
+        d.delegate_subagent("fresh", "look", LaneName::Inner, Trust::Family, model)
+            .unwrap();
+        return;
+    }
+    let name = std::thread::current().name().unwrap().to_string();
+    let ran = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture"])
+        .env(INNER, "1")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{log}");
+    let named = |l: &&str| l.contains("context_overflow") && l.contains("largest: ");
+    assert_eq!(log.lines().filter(named).count(), 2, "{log}");
+}
+
 /// Takes screenshots of about 1.7 MB of base64 each, no two alike; the one after the first
 /// [`SCREENSHOTS`] is `last` bytes.
 struct ScreenshotTool {
@@ -2120,6 +2184,36 @@ fn a_provider_that_takes_less_costs_a_turn_images_and_never_messages() {
     assert_eq!(events(&d, "request_images_refused").len(), refused);
     // The turn remembers what fits: the step after the refused one isn't refused.
     assert!(image_bytes(&calls[calls.len() - 2].messages) <= 10_000_000);
+}
+
+#[test]
+fn an_overflow_is_not_blamed_on_images_that_had_already_been_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, _) = daemon(&bundle(dir.path(), json!({})));
+    let d = d.with_tools(screenshots(SCREENSHOT_BYTES));
+    let looks = looks_at_screenshots(usize::MAX);
+    let model = Scripted::new(move |_, request| {
+        if request.messages.iter().any(Message::has_tool_use) {
+            if image_bytes(&request.messages) == 0 {
+                return stream(vec![
+                    Ok(ModelEvent::ThinkingDelta("Checking.".into())),
+                    Err(overflow()),
+                ]);
+            }
+            return Err(overflow());
+        }
+        looks.complete(request, &CancelToken::new())
+    });
+
+    let error = d
+        .run_turn(&turn("screens", "Is it clear?", "k1"), model.as_ref())
+        .unwrap_err()
+        .to_string();
+
+    let calls = model.requests(Call::Loop);
+    assert_eq!(image_bytes(&calls.last().unwrap().messages), 0);
+    assert!(error.contains("largest: "), "{error}");
+    assert!(!error.contains("images and files"), "{error}");
 }
 
 #[test]
