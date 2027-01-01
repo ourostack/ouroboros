@@ -215,7 +215,8 @@ pub struct RecentTurn {
     #[serde(default)]
     pub limit_ms: u64,
     /// Whether an answer of its may have reached the chat: `false` when each certainly never left
-    /// ([`ArcStore::mark_unsent`]), `None` when it gave none or its build doesn't say.
+    /// ([`ArcStore::mark_unsent`]), `None` when it gave none or its build doesn't say. For a line
+    /// handed to the chat, `true` once the person has it ([`ArcStore::confirm_relay`]).
     #[serde(default)]
     pub went_out: Option<bool>,
 }
@@ -238,12 +239,14 @@ SELECT i.idempotency_key,
        END,
        coalesce((SELECT b.generation FROM runtime_blobs b WHERE b.key =
                  'session_history:' || json_extract(i.payload, '$.session')), 0),
+       coalesce((SELECT 1 FROM control_flags
+                 WHERE name = 'relay-sent:' || i.idempotency_key AND value = 1),
        (SELECT max(NOT (j.receipt IS NULL AND j.attempts = 1
                         AND EXISTS (SELECT 1 FROM control_flags f
                                     WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
         FROM side_effect_journal j
         WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
-        AND j.idempotency_key < 'out:' || i.idempotency_key || ';')
+        AND j.idempotency_key < 'out:' || i.idempotency_key || ';'))
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE i.received_at_ms >= ?1
 ORDER BY i.seq DESC LIMIT ?2"
@@ -602,7 +605,7 @@ impl ArcStore {
         })
     }
 
-    /// The chat said the handed words in its own answer, under a different send key.
+    /// The person has the handed words, whether from the host or in the chat's own answer.
     pub fn confirm_relay(&self, key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&format!("relay-sent:{key}"), true, now_ms)
     }
