@@ -378,8 +378,15 @@ impl ChildRegistry {
 
     /// Takes over each child that a process which is gone left in the middle, with what it saved.
     /// Of two processes that try, one gets it. One that was taken over `most` times in a row
-    /// without getting a step further may be what stops the daemon, so it is given up.
-    pub(crate) fn take_over(&self, most: u64) -> Vec<Left> {
+    /// without getting a step further may be what stops the daemon, so it is given up. `over`
+    /// hears of each that can't go on, and why. A child's record keeps when each took it over and
+    /// how many steps it had taken by then, also once it is over.
+    pub(crate) fn take_over(
+        &self,
+        most: u64,
+        now_ms: u64,
+        mut over: impl FnMut(&str, &str),
+    ) -> Vec<Left> {
         let mut left = Vec::new();
         for record in self.running() {
             let Some(session) = record.body["parent_session"].as_str() else {
@@ -400,22 +407,30 @@ impl ChildRegistry {
             let mut children = self.lock();
             let taken = self.store.transaction(|tx| {
                 let Some(steps) = tx.get_record(STEPS, &id)? else {
-                    return Ok(None);
+                    return Ok(Err("it saved no steps to go on from"));
                 };
                 let mut steps = steps.body;
                 let tries = steps["tries"].as_u64().unwrap_or(0) + 1;
                 if tries > most {
-                    return Ok(None);
+                    return Ok(Err("it got no further each time it was taken over"));
                 }
                 steps["tries"] = json!(tries);
                 put(tx, STEPS, &id, &steps)?;
+                let taken = json!({
+                    "at_ms": now_ms,
+                    "after_steps": steps["steps"]["used"]["steps"],
+                });
+                match body["taken_over"].as_array_mut() {
+                    Some(before) => before.push(taken),
+                    None => body["taken_over"] = json!([taken]),
+                }
                 tx.cas_update(SUBAGENT_ARC_KIND, &id, record.generation, &body)?;
                 let kept = tx.get_record(ENDED_CALLS, &id)?;
                 let kept = kept.and_then(|kept| kept.body["results"].as_array().cloned());
-                Ok(Some((steps["steps"].take(), kept.unwrap_or_default())))
+                Ok(Ok((steps["steps"].take(), kept.unwrap_or_default())))
             });
             match taken {
-                Ok(Some((steps, kept))) => {
+                Ok(Ok((steps, kept))) => {
                     let child = Child::new(session, cancel.clone(), body);
                     children.insert(id.clone(), child);
                     let session = session.to_string();
@@ -427,9 +442,11 @@ impl ChildRegistry {
                         kept,
                     });
                 }
-                Ok(None) => {
+                Ok(Err(why)) => {
                     drop(children);
-                    self.interrupt_unheld(&record);
+                    if self.interrupt_unheld(&record) {
+                        over(&id, why);
+                    }
                 }
                 // Another process was quicker, or it can't be read now: the next look finds it.
                 Err(_) => {}
@@ -777,25 +794,32 @@ mod tests {
         );
 
         let second = daemon();
-        let left = second.take_over(3);
+        let left = second.take_over(3, 7, |_, _| {});
         assert_eq!((left.len(), &left[0].kept), (1, &vec![json!("of step 1")]));
         // The next step's calls may have the same ids.
         assert!(second.save_steps("sub-1", json!({"at": 2}), false));
         orphan(&store, "sub-1");
         let third = daemon();
-        let left = third.take_over(3);
+        let left = third.take_over(3, 7, |_, _| {});
         assert_eq!((&left[0].steps["at"], left[0].kept.len()), (&json!(2), 0));
         // Restarts on purpose don't count, and neither do those before a whole step.
         third.let_go();
         orphan(&store, "sub-1");
         for tried in 1..=3 {
             let next = daemon();
-            assert_eq!(next.take_over(3).len(), 1, "{tried}");
+            assert_eq!(next.take_over(3, 7, |_, _| {}).len(), 1, "{tried}");
             next.save_steps("sub-1", json!({"at": 2}), false);
             orphan(&store, "sub-1");
         }
-        assert!(daemon().take_over(3).is_empty());
+        let mut over = Vec::new();
+        let note = |id: &str, why: &str| over.push((id.to_string(), why.to_string()));
+        assert!(daemon().take_over(3, 7, note).is_empty());
+        assert!(over.len() == 1 && over[0].0 == "sub-1" && over[0].1.contains("no further"));
         assert_eq!(saved_state_of(&store, "sub-1"), "interrupted");
+        let record = store.get_record(SUBAGENT_ARC_KIND, "sub-1").unwrap();
+        let taken = record.unwrap().body["taken_over"].clone();
+        assert_eq!(taken.as_array().unwrap().len(), 5, "{taken}");
+        assert_eq!(taken[4]["at_ms"], 7);
     }
 
     #[test]

@@ -1,0 +1,1 @@
+The record of a sub-agent in `state/ouro.db` keeps each time a daemon took it over after a restart, and after how many steps (`taken_over`), also once it has reported. One that can't go on is now named in the daemon's log, with the reason.
