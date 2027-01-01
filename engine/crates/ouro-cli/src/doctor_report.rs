@@ -343,7 +343,7 @@ pub(super) fn report_with(
     }
     data["copies"] = copies;
     // An agent on the stand-in model has no work to be missing anything for.
-    if cfg!(target_os = "linux") && real && agent_cfg.senses.values().any(|s| s.enabled) {
+    if cfg!(target_os = "linux") && real && crate::doctor_tools::gets_files(&agent_cfg.senses) {
         use ouro_daemon::sense_bridge::Ffmpeg;
         let (tools, missing) = crate::doctor_tools::photo_report(
             status.as_ref(),

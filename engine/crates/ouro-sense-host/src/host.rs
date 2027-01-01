@@ -3550,18 +3550,27 @@ impl Host {
 
     /// Gets what seeing videos needs before the first one comes. What hears them is about 590 MB, so
     /// it waits for the first voice note or video, unless an earlier download is still to finish.
+    /// An agent that no sense brings files to needs nothing to see them with.
     pub fn get_ready_for_files(&self) {
+        let (senses, policy) = (&self.inner.config.senses, &self.inner.config.media);
         // A video takes all of it: something to hear with and something to see with.
-        const ALL: &str = media::ALL_PREVIEWS;
-        let all = StagedMedia::of_type(ALL);
-        let ear = self.inner.config.media.transcriber.as_ref();
+        let kind = if senses.iter().any(|s| media::brings_files(&s.sense_id)) {
+            media::ALL_PREVIEWS
+        } else {
+            if let Some(clear) = policy.clear_ffmpeg {
+                clear();
+            }
+            "audio/*"
+        };
+        let all = StagedMedia::of_type(kind);
+        let ear = policy.transcriber.as_ref();
         let hear = ear.is_some_and(|t| t.begun()) && self.no_ear_yet(&all);
-        if self.inner.config.senses.is_empty() || !(self.no_ffmpeg_yet(&all) || hear) {
+        if senses.is_empty() || !(self.no_ffmpeg_yet(&all) || hear) {
             return;
         }
         let host = self.clone();
         std::thread::spawn(move || {
-            if host.wait_for(ALL, hear) {
+            if host.wait_for(kind, hear) {
                 host.emit("files_ready", Level::Info, &[]);
             }
         });
