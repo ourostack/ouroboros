@@ -16,7 +16,7 @@ use url::Url;
 
 const MAX_ERROR_BODY_BYTES: u64 = 4_096;
 /// Keeps one catch-up answer small, whatever piled up; the next pass reads on.
-const ROWS_PER_READ: usize = 200;
+pub(crate) const ROWS_PER_READ: usize = 200;
 // 2^53 - 1: Ouroboros 2026-12-25, BlueBubbles sends ROWIDs as JavaScript numbers;
 // derived from Number.MAX_SAFE_INTEGER, beyond which distinct rows can round to the same value.
 const MAX_EXACT_ROW: u64 = 9_007_199_254_740_991;
