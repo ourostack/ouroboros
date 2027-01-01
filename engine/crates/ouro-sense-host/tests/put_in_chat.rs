@@ -430,6 +430,58 @@ fn news_of_a_stopped_job_that_no_model_tells_is_still_told_once() {
     client.shutdown();
 }
 
+/// Somebody in the group said stop to what the refused turn was about. The turn that reads the facts
+/// may leave it at that, and a restart adds no line. One that ends with nothing decided nothing.
+#[test]
+fn a_group_hears_no_fixed_line_when_the_agent_chose_to_leave_refused_news() {
+    for (ending, line) in [("NO_REPLY", false), ("", true)] {
+        let gate = Arc::<Gate>::default();
+        let (run, log) = runner(&gate, |ran| match ran.all().contains("the news") {
+            true => TurnReply::Refused {
+                reason: "cyber".into(),
+                already_sent: false,
+            },
+            false => TurnReply::Rested,
+        });
+        let run = FnRunner::new(move |req: &TurnRequest, on_delta| {
+            let reply = (run.run)(req, on_delta);
+            match req.text.contains("something your session") {
+                true => TurnReply::from_text(ending.into()),
+                false => reply,
+            }
+        });
+        let rig = rig_with(run, |_| {});
+        let (client, rec) = open(&rig);
+        let mut stop = dm("k1", "stop, we changed our minds");
+        stop.transport_meta = json!({"is_group": true});
+        put(&rig, &stop, Trust::Family, "job:1:1", "wait: the news");
+        gate.wait_reached(1);
+        client.send_inbound(&stop).unwrap();
+        wait_for("the stop to come in", || {
+            rig.store.turn_attempt("chat:chat-dm:k1").unwrap().is_some()
+        });
+        gate.release();
+        gate.wait_reached(2);
+        gate.release();
+        idle(&rig);
+        let asked = ran(&log);
+        let told = |ran: &&Ran| ran.asked.contains("something your session");
+        assert_eq!(asked.iter().filter(told).count(), 1, "{asked:?}");
+        let texts = rec.texts();
+        assert_eq!(texts.len(), usize::from(line), "{ending:?}: {texts:?}");
+        assert!(texts.iter().all(|t| t.contains("couldn’t pass on")));
+        client.shutdown();
+        let (run, log) = runner(&Arc::default(), ok);
+        let rig = reopen(rig, run);
+        let (client, rec) = open(&rig);
+        rig.host.replay_owed("chat");
+        idle(&rig);
+        assert!(ran(&log).is_empty(), "{:?}", ran(&log));
+        assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+        client.shutdown();
+    }
+}
+
 /// The host stopped after it wrote down what to read again and before it wrote down the refusal.
 #[test]
 fn a_message_to_be_read_again_alone_is_read_once_after_a_crash() {

@@ -1,0 +1,2 @@
+- When a model provider's safety check blocks news of a job, and the agent then reads what happened and chooses to say nothing, its chat no longer gets the fixed line about it. Before, somebody who had already said stop still got "I couldn't pass on news of the job". The line still goes out when no model would tell them, and to a person whose own message was blocked.
+- When the turn that was to tell a chat about a blocked message or blocked news fails for good, the chat now gets the fixed line. Before, only the owner heard of the failure.

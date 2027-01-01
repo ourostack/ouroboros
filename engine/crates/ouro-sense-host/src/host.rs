@@ -319,13 +319,18 @@ impl Job {
         self.params.transport_meta[relay::RELAY_META]["refused"].is_object()
     }
 
+    /// Whether what it tells was refused is what another session had for the chat.
+    fn tells_news_refused(&self) -> bool {
+        self.params.transport_meta[relay::RELAY_META]["refused"]["news"] == true
+    }
+
     /// What the chat is told when no model will: of news as that, and of a person's message as
     /// theirs. `asked` is what each model answered when it was this that they refused.
     fn refusal_line(&self, now_ms: u64, asked: Option<&str>) -> String {
         let meta = &self.params.transport_meta;
         let refused = &meta[relay::RELAY_META]["refused"];
         let (news, asked) = match self.tells_refused() {
-            true => (refused["news"] == true, refused["said"].as_str()),
+            true => (self.tells_news_refused(), refused["said"].as_str()),
             false => (self.is_news(), asked),
         };
         // An agent on an older build knows only the other line for one that wants no answer.
@@ -5479,7 +5484,7 @@ impl Host {
         } else {
             reply
         };
-        let sent = reply == TurnReply::Sent;
+        let (sent, chose) = (reply == TurnReply::Sent, reply == TurnReply::Rested);
         match reply {
             TurnReply::Deferred => {
                 if let Err(error) = self
@@ -5623,7 +5628,7 @@ impl Host {
                 .then_some(p);
                 self.deliver(ctx, kind, stream_id, &t, type_in)
             }
-            TurnReply::Silent | TurnReply::Sent => {
+            TurnReply::Silent | TurnReply::Rested | TurnReply::Sent => {
                 if let (Some(id), Some(started)) = (stream_id, stream) {
                     // Finish the display only. A failed edit must never resend it as a message.
                     let _ = self.send_outbound_unjournaled(
@@ -5666,7 +5671,10 @@ impl Host {
                     self.note_tried(&ctx.job.key, &ctx.job.sense_id, false);
                     return true;
                 }
-                if ctx.job.tells_refused() {
+                // It read what became of the news and chose to leave it, as any turn may. A person
+                // whose own message was refused waits, and the turn that tells them doesn't have
+                // their words, so it can't know that they want no answer.
+                if ctx.job.tells_refused() && !(chose && ctx.job.tells_news_refused()) {
                     let text = ctx.job.refusal_line(self.now(), None);
                     return self.deliver(ctx, OutboundKind::Message, None, &text, None);
                 }
@@ -5769,6 +5777,7 @@ impl Host {
             self.note_tried(&ctx.job.key, &ctx.job.sense_id, false);
             let owner = self.inner.friends.owner();
             self.tell_owner_of_failure(ctx, owner.as_ref(), outage, false, &detail);
+            self.say_refused_after_failure(ctx);
             return true;
         }
         let max = self.inner.config.max_turn_attempts;
@@ -5848,7 +5857,17 @@ impl Host {
         if !self.told_earlier(&ctx.job.key, ctx.attempt) {
             self.tell_owner_of_failure(ctx, owner.as_ref(), true, false, &detail);
         }
+        self.say_refused_after_failure(ctx);
         finished
+    }
+
+    /// The turn that was to tell the chat of a refusal failed for good, so the fixed line does,
+    /// unless it had written there already.
+    fn say_refused_after_failure(&self, ctx: &mut Ctx<'_>) {
+        if ctx.job.tells_refused() && ctx.sent == 0 && !ctx.wrote {
+            let text = ctx.job.refusal_line(self.now(), None);
+            self.deliver(ctx, OutboundKind::Message, None, &text, None);
+        }
     }
 
     /// Whether the turn wrote to the chat it answers, with `send_message`, before it failed.
