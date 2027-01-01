@@ -25,6 +25,6 @@ Call `ouro_delegate` with a complete, standalone `task` string containing:
 ## Checking & Verifying Results
 
 - Inspect the returned `session`, `status`, `text`, and `approval` fields.
-- If `approval` is non-null, surface the `checkpoint_id` and `digest` to the human operator so they can approve or deny it on their Ouroboros approval surface (`ouro-v2 approve`). Never self-approve.
+- If `approval` is non-null, surface the `checkpoint_id` and `digest` to the human operator so they can approve or deny it on their Ouroboros approval surface (`ouro approvals decide`). Never self-approve.
 - For follow-up questions about a delegated run, call `send_message` and name the returned `session` id.
 - Never relay an unverified completion claim to the user as verified fact: distinguish between what the agent reported and what you directly verified.

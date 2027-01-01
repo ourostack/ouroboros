@@ -23,7 +23,7 @@ In Ouroboros v2, core `engine/` contains zero RSVP or AislePlanner code. Bundles
 
 ## v1 to v2 Cutover Steps
 
-1. Run `ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json` and confirm `rsvp/config.json` is detected as requiring the extracted `rsvp` plugin.
+1. Run `ouro doctor --agent <agent> --json` and confirm `rsvp/config.json` is detected as requiring the extracted `rsvp` plugin.
 2. Add the pinned `rsvp` entry from `plugins/marketplace.json` (commit SHA + `ouro-plugin-tree/1` SHA-256) to `plugins.lock.json` and enable `rsvp` in `agent.json`.
 3. Verify `rsvp_doctor(strict=true)` passes all five checks (`rsvp.native_config`, `rsvp.aisleplanner_source`, `rsvp.aisleplanner_credentials`, `rsvp.bluebubbles_route`, `rsvp.bluebubbles_attachment`).
 4. Run a no-send `rsvp_refresh` and verify `rsvp_snapshot_read(mode="summary")` and `rsvp_snapshot_read(mode="query", status="pending")` return expected deterministic results before enabling any live delivery.

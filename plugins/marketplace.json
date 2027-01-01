@@ -42,7 +42,7 @@
       "description": "Consult or delegate work to an Ouroboros v2 agent persona from Copilot CLI, Claude Code, Codex, or ACP clients over MCP 2025-11-25.",
       "integrity": {
         "treeDigestFormat": "ouro-plugin-tree/1",
-        "sha256": "9c32067a594927d7356fd648bf0cdeba04d9fd4d0d82b84bdef5bb55df8d6d0e",
+        "sha256": "31a95cd854dff24b685f3cf1b4eba96093b44304a124bc1f996e5703ed4e3055",
         "fileCount": 7
       }
     },
@@ -58,7 +58,7 @@
       "description": "Standalone Agent Plugins 1.0 contract, triage skill, and migration guide for event RSVP snapshot querying, shadow refresh, and cutover-safe updates, extracted from Ouroboros core.",
       "integrity": {
         "treeDigestFormat": "ouro-plugin-tree/1",
-        "sha256": "cd2e6d96536c55b1337187ff6464826208a0d2f72ae62ae7cdf12eee2313f02b",
+        "sha256": "90a973e0b58f3915a70853f3cfefc99975dc3361f30da423bbf2bd88c547c908",
         "fileCount": 6
       }
     },
@@ -74,7 +74,7 @@
       "description": "Standalone Agent Plugins 1.0 contract, travel-ledger skill, and migration guide for encrypted trip records aligned with ouro-work-substrate trip-control, extracted from Ouroboros core.",
       "integrity": {
         "treeDigestFormat": "ouro-plugin-tree/1",
-        "sha256": "872dc5ae4eed822784c6acafcf612b31c8d359023c3bec924c184a061567254b",
+        "sha256": "515cadbf3474a06d6411a599862353c60e0b2773f72639fe256a354b541a621a",
         "fileCount": 6
       }
     },
@@ -90,7 +90,7 @@
       "description": "Standalone Agent Plugins 1.0 contract, mandate skill, and migration guide for digest-bound purchase mandates, Stripe Issuing virtual cards, and travel bookings with Ouro Actions consequential and person-only consent classes.",
       "integrity": {
         "treeDigestFormat": "ouro-plugin-tree/1",
-        "sha256": "72359a906f95269924ac7abbd027b6dfe5e556ae940b6e3af5bab001c1db899c",
+        "sha256": "07fdc0e8f646e5c2f8781baa77b7bd56f557e1e2f64b6eb7a2d7a8ec6e709d30",
         "fileCount": 6
       }
     },
@@ -114,7 +114,7 @@
       },
       "integrity": {
         "treeDigestFormat": "ouro-plugin-tree/1",
-        "sha256": "e684e95261265544730758da93c0c712877e938e58429da523042b4f59b57a67",
+        "sha256": "7125101ea04ee1dab1d3b0e79ab0b6ed4f12f5ced7dd917fc0158823267b8b29",
         "fileCount": 6
       }
     }
