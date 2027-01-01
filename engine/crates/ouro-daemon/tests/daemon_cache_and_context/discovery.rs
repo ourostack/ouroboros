@@ -129,7 +129,11 @@ fn a_friends_chat_starts_with_the_way_to_get_what_it_cant_open() {
     for settings in [json!({"desk":false}), json!({"desk":false,"frontTools":[]})] {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon(&bundle(dir.path(), settings)).0;
-        for (trust, deferred) in [(Trust::Friend, false), (Trust::Family, true)] {
+        for (trust, deferred) in [
+            (Trust::Friend, false),
+            (Trust::Acquaintance, false),
+            (Trust::Family, true),
+        ] {
             let model = Scripted::new(|_, _| reply("finished", Usage::default()));
             let key = trust.as_str();
             let mut req = turn(key, "send me the research", key);
