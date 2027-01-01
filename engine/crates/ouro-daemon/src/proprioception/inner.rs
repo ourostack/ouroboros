@@ -13,6 +13,7 @@ use ouro_arc::{
     lifecycle_open, record_due_ms, record_time_ms,
 };
 use ouro_core::ModelExecutor;
+use ouro_core::cut::cut;
 use ouro_core::exec::OutputOnceEnded;
 use ouro_core::redact::SecretRedactor;
 use ouro_mind::prompt::neutralize_turn_context_tags;
@@ -215,10 +216,8 @@ fn promise_tag(at: u64, kind: &str, id: &str, unkept: bool, now: u64) -> String 
 }
 
 fn label(text: &str) -> String {
-    neutralize_turn_context_tags(&text.split_whitespace().collect::<Vec<_>>().join(" "))
-        .chars()
-        .take(96)
-        .collect()
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    cut(&neutralize_turn_context_tags(&flat), 96)
 }
 
 #[derive(Default)]

@@ -235,6 +235,17 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
     );
     let arc_hits = daemon.search("Follow up");
     assert_eq!(arc_hits["matches"].as_array().unwrap().len(), 1);
+    assert!(arc_hits.get("could_not_read").is_none());
+
+    // What can't be read isn't "no matches".
+    let diary = record.join("diary");
+    std::fs::rename(&diary, record.join("diary-away")).unwrap();
+    std::fs::write(&diary, "a file where the folder was").unwrap();
+    let partly = daemon.search("Gatefold is live");
+    assert_eq!(partly["matches"], json!([]));
+    assert_eq!(partly["could_not_read"], json!(["desk/diary"]), "{partly}");
+    std::fs::remove_file(&diary).unwrap();
+    std::fs::rename(record.join("diary-away"), &diary).unwrap();
 
     // Real in-process SubagentRuntime spawns, executes, persists to arc, and reconciles!
     let delegated = daemon
