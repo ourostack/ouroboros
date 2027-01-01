@@ -76,7 +76,9 @@ use ouro_core::message::{PendingTrim, media_note};
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::NarrowedTools;
-use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{
+    EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink, Turn, TurnScope,
+};
 use ouro_core::turn::{
     ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, Remind, TurnConfig, TurnDeps,
     TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
@@ -6255,6 +6257,12 @@ impl Daemon {
         }
     }
 
+    /// What this thread reports until the scope is dropped is of a new turn of `req`'s chat.
+    fn begin_turn(&self, req: &TurnRequest) -> TurnScope {
+        let session = self.canonical_session(&req.session);
+        Turn::enter(Some(Turn::new(&session, self.clock.now_ms())))
+    }
+
     /// Sends proactive messages that are recorded in the conversations they go to, naming how
     /// they went out with `via` (see [`outbound_record`]).
     pub fn outbound_recorder(&self, via: &str) -> OutboundRecorder {
@@ -7811,6 +7819,7 @@ impl Daemon {
         cancel: CancelToken,
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
+        let _turn = self.begin_turn(req);
         let mut preparation = Preparation::hosted(self, &cancel);
         self.refresh_bundle();
         preparation.next(Phase::Ready);
@@ -7874,6 +7883,7 @@ impl Daemon {
         child_model: Option<Arc<dyn ModelExecutor>>,
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
+        let _turn = self.begin_turn(req);
         let mut preparation = Preparation::new(self);
         self.refresh_bundle();
         preparation.next(Phase::Ready);
@@ -8296,6 +8306,7 @@ impl Daemon {
         req: &TurnRequest,
         model: Arc<dyn ModelExecutor>,
     ) -> Result<Option<TurnReport>> {
+        let _turn = self.begin_turn(req);
         let mut preparation = Preparation::new(self);
         self.refresh_bundle();
         preparation.next(Phase::Ready);
@@ -9184,7 +9195,6 @@ impl Daemon {
             on_step_complete: Some(&mut checkpoint),
             on_call_end: Some(&mut keep_result),
             news: Some(&mut news),
-            turn_id: Some(preparation.turn_id()),
         };
         account_idle_notes(&cancel, &history[..mine]);
         resume::restore_read_notes(&history[mine..], key, &cancel);
@@ -9710,6 +9720,7 @@ impl Daemon {
             checkpoint_retired: false,
             result: Err(err),
         };
+        let _turn = self.begin_turn(req);
         self.refresh_bundle();
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
