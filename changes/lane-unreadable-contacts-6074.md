@@ -1,0 +1,1 @@
+The unreadable-contacts regression now controls when its fictional address book answers instead of relying on a five-second sleep. It checks both messages before releasing a late response and separately proves that a response before the second message identifies the friend, without changing contact lookup behavior.
