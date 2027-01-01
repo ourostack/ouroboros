@@ -191,4 +191,4 @@ Write `scenario_<id>(ctx) -> ScenarioResult` with a `World`: script the model wi
 - **Simulator** (`.github/workflows/rust-v2-sim.yml`): the `lived-in` job runs the self-tests and the strict gate on Linux debug builds for every pull request that touches `engine/`, the merge queue and `main`.
 - **Merge queue, on a Mac** (`engine/tools/queue_macos_tests.sh`, by `rust-v2-macos.yml`): the last piece of a build's Mac tests runs the strict gate on debug programs, signed under a release's rules with nobody's name. A change that fails it there doesn't land. The check on the commit names what failed, and the scorecard is in the run's log.
 
-Each of the others writes the scorecard to the job's summary page. The release jobs upload it, with each scenario's bundle, logs and recorded traffic, as a `lived-in-…` artifact; the simulator job uploads them only when the gate fails.
+The release and simulator workflows also write the scorecard to the job's summary page. The release jobs upload it, with each scenario's bundle, logs and recorded traffic, as a `lived-in-…` artifact; the simulator job uploads them only when the gate fails.
