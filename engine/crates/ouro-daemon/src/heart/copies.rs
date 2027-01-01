@@ -1464,7 +1464,9 @@ impl Copies {
             self.heard()
                 .map(|(notes, unread)| self.own_of(&notes, &unread))
         };
-        let Some((own, lost)) = found.filter(|_| !fetched).or_else(listed) else {
+        // One that couldn't be read may be readable by now: the vault can have given the key since.
+        let found = found.filter(|(_, lost)| !fetched && !lost);
+        let Some((own, lost)) = found.or_else(listed) else {
             // They are there, but git couldn't list them: nothing was taken over yet.
             return;
         };
@@ -3060,7 +3062,7 @@ pub fn say_stopped_from(
     let copies = Copies::new(place, store, clock, Box::new(Here::default), log);
     // Word goes out also when no other machine is known: the agent may be moving to its first.
     copies.read(&[], copies.git_limit)?;
-    let looked = copies.look_first(NoteFor::Goodbye)?;
+    let looked = copies.look_first(NoteFor::Goodbye);
     let git = lock(&copies.git);
     let now = copies.clock.now_ms();
     let (notes, unread) =
@@ -3097,7 +3099,7 @@ pub fn say_stopped_from(
     if !gone() {
         return Ok(false);
     }
-    let note = copies.make_ready(note, now, Vec::new(), &looked)?;
+    let note = copies.make_ready(note, now, Vec::new(), &looked?)?;
     drop(git);
     copies.send(note, remote::Time::new(copies.git_limit, copies.git_limit))?;
     Ok(true)

@@ -689,7 +689,7 @@ impl Copies {
         // Held while git lists what came, too: a chat that gets it can be sure of its answer.
         let git = self.git_until(until)?;
         if self.overtaken(&read) {
-            return Some(Ok(()));
+            return Some(fetched);
         }
         let came = fetched.and_then(|()| self.look_over(&read));
         Some(self.take_in(git, &read, came, Reader::Chat))
