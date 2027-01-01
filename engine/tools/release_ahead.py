@@ -255,6 +255,8 @@ def make_room(commit, user, number):
         sudo("dscl", ".", "-create", f"/Users/{user}", key, value)
     sudo("mkdir", "-p", f"{home}/tmp")
     for what in ".rustup", ".cargo":
+        # A new Mac has no ~/.cargo until main's cache brings one, and GitHub may have thrown that cache away.
+        os.makedirs(os.path.expanduser(f"~/{what}"), exist_ok=True)
         sudo("cp", "-cRp", os.path.expanduser(f"~/{what}"), f"{home}/{what}")
     sudo("cp", "-cRp", os.getcwd(), f"{home}/ouroboros")
     sudo("rm", "-rf", f"{home}/ouroboros/engine/target")
@@ -345,6 +347,10 @@ def round_(target, folder, idle, tried):
             print(f"::group::{commit}, {version}", flush=True)
             passed = build(commit, target, version, folder, len(tried))
             said = ("cancelled", "The build left the queue") if passed is None else ("success", "Built") if passed else said
+        except Exception as error:
+            # This run goes on for hours, and its log can't be read before it ends.
+            said = ("neutral", "The Mac couldn't start on it, so this one is built after it lands", f"{type(error).__name__}: {error}"[:2000])
+            raise
         finally:
             print(f"::endgroup::\n{commit[:9]}: {said[1]}", flush=True)
             queue.post(commit, check_name(target), "completed", *said, job=job, check=check)

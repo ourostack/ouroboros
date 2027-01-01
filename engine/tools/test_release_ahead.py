@@ -277,6 +277,7 @@ class Round(unittest.TestCase):
 
         def post(commit, name, status, conclusion=None, title="", summary="", job=None, check=None):
             self.said.append((commit, conclusion or status))
+            self.why = summary
             return 1
         queued = [{"commit": "main", "new": False, "tested": False, "out": False}] + [{"commit": c, "new": True, "tested": False, "out": False} for c in builds]
         with mock.patch.multiple(r, read=lambda: queued, build=build, from_a_mac=lambda commit, _: (1, True) if commit in elsewhere else None), \
@@ -302,9 +303,21 @@ class Round(unittest.TestCase):
 
     def test_a_build_that_breaks_the_tool_isnt_left_looking_as_if_it_still_goes(self):
         with self.assertRaises(OSError):
-            self.round("a", {"a": OSError()})
+            self.round("a", {"a": OSError("no room")})
         self.assertEqual(self.said, [("a", "in_progress"), ("a", "neutral")])
         self.assertIn("a", self.tried)
+        self.assertIn("no room", self.why)  # the run's log can't be read for hours
+
+    def test_a_mac_that_got_no_cache_builds_all_the_same(self):
+        """GitHub drops a cache when there are too many, and a new Mac has no ~/.cargo of its own."""
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as temp:
+            os.makedirs(os.path.join(temp, "main-target"))
+
+            def sudo(*command, check=True):
+                if command[0] == "cp":
+                    self.assertTrue(os.path.exists(command[-2]), command[-2])
+            with mock.patch.object(r, "sudo", sudo), mock.patch.object(r, "git"), mock.patch.dict(os.environ, HOME=home, RUNNER_TEMP=temp):
+                self.assertEqual(r.make_room("c", "builder1", 7001), "/Users/builder1")
 
 
 class Workflow(unittest.TestCase):
