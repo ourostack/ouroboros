@@ -2,7 +2,7 @@
 
 Documentation index for `ourostack/ouroboros` covering both the **Rust v2 engine** (`engine/`) and the **TypeScript v1 runtime** (`src/`). [Which one to pick, and what state each is in](../README.md#two-engines-one-bundle-format).
 
-Start at the [repository README](../README.md) or visit [ouroboros.bot](https://ouroboros.bot/).
+Start at the [repository README](../README.md) or visit [ouroboros.bot](https://ouroboros.bot/). [Living with an agent](living-with-it.md) is the short guide to what it's like, for people and for the agent.
 
 ## Ouroboros v2 (Rust Engine & Cutover)
 

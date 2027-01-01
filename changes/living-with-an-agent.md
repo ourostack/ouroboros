@@ -1,0 +1,1 @@
+A two-page guide, [Living with an agent](https://github.com/ourostack/ouroboros/blob/main/docs/living-with-it.md), says what wakes an agent, what it remembers, how to ask it for things, where to look and how to change it, for people and for an agent on its first day. Each point names the test that shows it, and the build fails when that test goes away or is renamed.
