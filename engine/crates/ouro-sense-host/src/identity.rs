@@ -68,7 +68,8 @@ pub fn bind_in_tenant(
 /// - they call from a number a known friend has. Caller ID can be faked, so the call is answered
 ///   but not bound to that friend;
 /// - `vouched`, asked only of someone who would otherwise stay a stranger, says so: the agent
-///   phoned them lately, or the sense knows them.
+///   phoned them lately, the sense knows them, or a friend brought them into this group or said
+///   they're with them (`vouches.rs`), which never holds in a direct chat.
 ///
 /// Someone known only from a group ([`FriendRecord::only_from_a_group`]) is a stranger too, except
 /// in a group with a family member in it. A friend record that was revoked is never raised.
@@ -148,7 +149,7 @@ pub fn let_in(sense_id: &str, vouches: bool) -> String {
     if sense_id == "mail" {
         return "only addresses that were let in (`mail_sender` does that), as an acquaintance at most when the agent has no friend record for them. Mail from any other address waits, a friend's included. A sender's address can be faked".into();
     }
-    let known = "people the agent has a friend record for, at acquaintance or above; someone it knows only from a group, just in a group with a family member";
+    let known = "people the agent has a friend record for, at acquaintance or above; someone it knows only from a group, just in a group with a family member; and, as an acquaintance and only in a group a friend is in too, whoever that friend says is with them (`vouch_for`)";
     let also = match sense_id {
         "voice" => {
             "and, as an acquaintance at most, whoever answers a call the agent placed, or calls from a number it phoned in the last week or a known friend's number. Caller ID can be faked"
@@ -157,7 +158,8 @@ pub fn let_in(sense_id: &str, vouches: bool) -> String {
             "those not in its peers file as a friend at most; and, as an acquaintance at most, agents in its peers file"
         }
         "ahp" => "and, as an acquaintance at most, a program that has this sense's access token",
-        "imessage" | "telegram" | "cli" | "mcp" => "",
+        "imessage" => "or added to it",
+        "telegram" | "cli" | "mcp" => "",
         _ if vouches => {
             "and, as an acquaintance at most, people this sense says belong, such as colleagues"
         }

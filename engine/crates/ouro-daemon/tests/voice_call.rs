@@ -1549,3 +1549,68 @@ fn a_call_brought_to_a_chat_that_shut_since_is_not_rung_as_well() {
     assert!(again.contains("handed"), "{again}");
     assert_eq!(k.w.asked().len(), 1, "only her chat's turn rang");
 }
+
+#[test]
+fn a_vouched_stranger_can_talk_and_sees_nothing_else() {
+    const PIP: &str = "+15550100007";
+    let k = Known::new("friend");
+    let texts = || k.texts.0.lock().unwrap().clone();
+    let group = || json!({"is_group": true, "participants": [NORA, PIP]});
+    k.writes("nora", false, "The surprise is a red canoe");
+    k.sends_as(PIP, "dinner", "What time is dinner?", group());
+    assert_eq!(texts().len(), 1, "a stranger starts nothing: {:?}", texts());
+
+    // Pip can't vouch for himself, and Nora can.
+    let word = format!("/tool vouch_for {}", json!({"address": PIP}));
+    k.sends_as(PIP, "dinner", &word, group());
+    assert_eq!(texts().len(), 1, "{:?}", texts());
+    k.sends("dinner", &word, group());
+    assert_eq!(texts().len(), 2);
+    k.sends_as(PIP, "dinner", "What time is dinner?", group());
+    assert_eq!(texts().len(), 3, "{:?}", texts());
+
+    // Nothing from Nora's own chat reaches him, by any way of reading other chats.
+    for tool in [
+        "peek_session {\"session\": \"imessage:nora\"}",
+        "desk_search {\"query\": \"canoe\"}",
+        "arc_query {\"table\": \"sessions\"}",
+    ] {
+        let before = results(&k.w.root).len();
+        k.sends_as(PIP, "dinner", &format!("/tool {tool}"), group());
+        let made = results(&k.w.root);
+        assert!(made.len() > before, "{tool} was never called");
+        let refused = made.iter().filter(|(error, _)| *error).count();
+        assert!(refused >= made.len() - before, "{tool}: {made:?}");
+    }
+    assert!(
+        !texts()[1..].iter().any(|t| t.contains("canoe")),
+        "{:?}",
+        texts()
+    );
+
+    // Writing directly from the same number, he is a stranger still.
+    let before = texts().len();
+    k.sends_as(PIP, "pip", "And where?", Value::Null);
+    assert_eq!(texts().len(), before);
+
+    // Once Nora takes it back, he is one in the group too.
+    let back = json!({"address": PIP, "take_back": true});
+    k.sends("dinner", &format!("/tool vouch_for {back}"), group());
+    let before = texts().len();
+    k.sends_as(PIP, "dinner", "Hello?", group());
+    assert_eq!(texts().len(), before);
+}
+
+/// What every tool call in the group at dinner came to.
+fn results(root: &Path) -> Vec<(bool, String)> {
+    let mut all = Vec::new();
+    for file in std::fs::read_dir(root.join("state/sessions")).unwrap() {
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name.contains("dinner") && name.ends_with(".history.json") {
+            let history = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            tool_results(&history, &mut all);
+        }
+    }
+    all
+}

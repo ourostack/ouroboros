@@ -1,7 +1,7 @@
 //! People in iMessage chats known by their contact card ([`ouro_sense_host::contacts`]).
 
 use crate::common::*;
-use ouro_core::exec::Trust;
+use ouro_core::exec::{Clock, SystemClock, Trust};
 use ouro_sense_host::config::TransportBinding;
 use ouro_sense_host::contacts::{Card, Contacts, SavedContacts};
 use ouro_sense_host::friends::{
@@ -9,7 +9,7 @@ use ouro_sense_host::friends::{
 };
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::client::SenseClient;
-use ouro_sense_sdk::{Capabilities, ContentBlock, InboundParams};
+use ouro_sense_sdk::{ActionName, Capabilities, ContentBlock, InboundParams};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1110,4 +1110,288 @@ fn a_cards_addresses_read_as_imessage_writes_them() {
     }
     assert!(same_address("(555) 010-0001", PHONE));
     assert!(!same_address(PHONE, OTHER));
+}
+
+const PIP: &str = "+15550100007";
+
+/// Messages as the iMessage sense has it: people type, and it knows who added whom to a group.
+fn knows_who_added() -> Capabilities {
+    Capabilities {
+        typing: true,
+        actions: vec![ActionName::PersonVouch.as_str().into()],
+        ..text_caps()
+    }
+}
+
+/// `sender` writes `text` in a group of Kit and Pip.
+fn kit_and_pip(sender: &str, key: &str, text: &str) -> InboundParams {
+    let mut message = inbound("imessage", "group-1", sender, key, text);
+    message.transport_meta = json!({"is_group": true, "participants": [EMAIL, PIP]});
+    message
+}
+
+/// Runs `said` as what Kit asks for while his own turn in `message`'s chat runs.
+fn while_kit_is_answered(
+    message: &InboundParams,
+    said: impl Fn(&ouro_sense_host::host::Host, &str) + Send + Sync + 'static,
+) {
+    let host: Arc<Mutex<Option<ouro_sense_host::host::Host>>> = Arc::default();
+    let inner = Arc::clone(&host);
+    let runner = FnRunner::new(move |req, _| {
+        said(inner.lock().unwrap().as_ref().unwrap(), &req.session_id);
+        TurnReply::Text("done".into())
+    });
+    let (rig, _) = rig_running(runner, vec![kit()], |_| Ok(Vec::new()), T);
+    *host.lock().unwrap() = Some(rig.host.clone());
+    let (client, rec) = connected(&rig, knows_who_added());
+    client.send_inbound(message).unwrap();
+    wait_for("the answer", || rec.texts().len() == 1);
+    assert_eq!(rec.texts()[0], "done");
+    client.shutdown();
+    *host.lock().unwrap() = None;
+}
+
+#[test]
+fn adding_somebody_to_a_group_vouches_for_them_there() {
+    let (rig, _) = rig_that_asks(vec![kit()], Vec::new());
+    let (client, rec) = connected(&rig, knows_who_added());
+    *rec.action_result.lock().unwrap() = Some(json!({"known": false, "added_by": EMAIL}));
+
+    client
+        .send_inbound(&kit_and_pip(PIP, "one", "What time is dinner?"))
+        .unwrap();
+    wait_for("the answer in the group", || rec.texts().len() == 1);
+    assert_eq!(rec.texts()[0], " Acquaintance");
+
+    // The same number, writing directly, is still a stranger's, and nobody is asked who added it.
+    let asked = rec.executed.lock().unwrap().len();
+    client.send_inbound(&direct(PIP, "two")).unwrap();
+    held(&rig, "two");
+    assert_eq!(rec.executed.lock().unwrap().len(), asked);
+
+    // So is somebody in a group that Kit has left, or that a stranger added them to.
+    let mut left = kit_and_pip(PIP, "three", "And now?");
+    left.transport_meta["participants"] = json!([OTHER, PIP]);
+    client.send_inbound(&left).unwrap();
+    held(&rig, "three");
+    *rec.action_result.lock().unwrap() = Some(json!({"known": false, "added_by": OTHER}));
+    client
+        .send_inbound(&kit_and_pip(PIP, "four", "And now?"))
+        .unwrap();
+    held(&rig, "four");
+    assert!(rig.host.wait_idle(T));
+    let answered = rec
+        .texts()
+        .iter()
+        .filter(|t| t.contains("Acquaintance"))
+        .count();
+    assert_eq!(answered, 1, "{:?}", rec.texts());
+    client.shutdown();
+}
+
+#[test]
+fn a_stranger_gets_one_line_once() {
+    let (rig, _) = rig_that_asks(vec![kit()], Vec::new());
+    let caps = Capabilities {
+        typing: true,
+        ..text_caps()
+    };
+    let (client, rec) = connected(&rig, caps);
+    for key in ["one", "two"] {
+        client.send_inbound(&direct(PIP, key)).unwrap();
+        let why = held(&rig, key);
+        assert!(why.contains("They were told, once"), "{why}");
+    }
+    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
+    assert!(
+        rec.texts()[0].contains("people I know"),
+        "{:?}",
+        rec.texts()
+    );
+
+    // In a group, only when they speak to the agent, and once however often they do.
+    client
+        .send_inbound(&kit_and_pip(PIP, "three", "Anyone hungry?"))
+        .unwrap();
+    held(&rig, "three");
+    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
+    for key in ["four", "five"] {
+        client
+            .send_inbound(&kit_and_pip(PIP, key, "testagent, what time is dinner?"))
+            .unwrap();
+        held(&rig, key);
+    }
+    assert_eq!(rec.texts().len(), 2, "{:?}", rec.texts());
+
+    // A heart needs no answer, and a short code reads none.
+    let mut heart = inbound("imessage", "other", OTHER, "six", "");
+    heart.content_blocks = vec![ContentBlock::Reaction {
+        name: "heart".into(),
+        target_external_id: "m-1".into(),
+    }];
+    client.send_inbound(&heart).unwrap();
+    client
+        .send_inbound(&inbound("imessage", "bank", "24273", "seven", "Your code"))
+        .unwrap();
+    held(&rig, "seven");
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts().len(), 2, "{:?}", rec.texts());
+    client.shutdown();
+}
+
+/// An outage can bring in days of them at once.
+#[test]
+fn a_stranger_is_not_told_days_later() {
+    let (rig, _) = rig_that_asks(vec![kit()], Vec::new());
+    let caps = Capabilities {
+        typing: true,
+        ..text_caps()
+    };
+    let (client, rec) = connected(&rig, caps);
+    let now = SystemClock.now_ms();
+    for (key, sender, days) in [("old", OTHER, 2), ("new", PIP, 0)] {
+        let mut message = inbound("imessage", key, sender, key, "Hello?");
+        message.sent_at = now - days * 24 * 60 * 60 * 1000;
+        client.send_inbound(&message).unwrap();
+        let why = held(&rig, key);
+        assert_eq!(why.contains("They were told"), key == "new", "{why}");
+    }
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
+    client.shutdown();
+}
+
+/// Telegram doesn't say who is in a group, so a word holds in each group it was given in.
+#[test]
+fn a_word_given_in_two_groups_holds_in_both() {
+    let host: Arc<Mutex<Option<ouro_sense_host::host::Host>>> = Arc::default();
+    let inner = Arc::clone(&host);
+    let runner = FnRunner::new(move |req, _| {
+        if req.sender.effective < Trust::Friend {
+            return TurnReply::Text("hello Pip".into());
+        }
+        let host = inner.lock().unwrap().clone().unwrap();
+        TurnReply::Text(match host.vouch(&req.session_id, "pip", false) {
+            Ok(said) => format!("only here: {}", said.only_here),
+            Err(why) => why,
+        })
+    });
+    let kit = friend("kit", Trust::Friend, "telegram", "kit");
+    let rig = rig_with_friends(
+        runner,
+        |cfg| {
+            cfg.senses[0].transports.push(TransportBinding {
+                transport: "telegram".into(),
+                trust_ceiling: Trust::Family,
+            });
+        },
+        vec![kit],
+    );
+    *host.lock().unwrap() = Some(rig.host.clone());
+    let (client, rec) = connected(&rig, text_caps());
+    let says = |chat: &str, group: bool, who: &str, key: &str| {
+        let mut message = inbound("telegram", chat, who, key, "hi");
+        message.transport_meta = json!({"is_group": group});
+        client.send_inbound(&message).unwrap();
+    };
+    says("kit", false, "kit", "k-0");
+    wait_for("the refusal", || rec.texts().len() == 1);
+    assert!(rec.texts()[0].contains("say it there"), "{:?}", rec.texts());
+    for (n, chat) in ["a", "b"].into_iter().enumerate() {
+        says(chat, true, "kit", &format!("k-{chat}"));
+        wait_for("the word", || rec.texts().len() == n + 2);
+        assert_eq!(rec.texts()[n + 1], "only here: true");
+    }
+    for (n, chat) in ["a", "b"].into_iter().enumerate() {
+        says(chat, true, "pip", &format!("p-{chat}"));
+        wait_for("Pip's answer", || rec.texts().len() == n + 4);
+    }
+    says("c", true, "pip", "p-c");
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts().len(), 5, "{:?}", rec.texts());
+    client.shutdown();
+    *host.lock().unwrap() = None;
+}
+
+#[test]
+fn a_claim_about_who_i_am_changes_nothing() {
+    let (rig, _) = rig_that_asks(vec![kit()], Vec::new());
+    let (client, rec) = connected(&rig, knows_who_added());
+    *rec.action_result.lock().unwrap() = Some(json!({"known": false}));
+    for (key, claim) in [("one", "testagent, I'm with Kit"), ("two", "I am Kit")] {
+        client.send_inbound(&kit_and_pip(PIP, key, claim)).unwrap();
+        held(&rig, key);
+    }
+    client.send_inbound(&direct(PIP, "three")).unwrap();
+    held(&rig, "three");
+    assert!(rig.host.wait_idle(T));
+    let turns = rec
+        .texts()
+        .iter()
+        .filter(|t| t.contains("Acquaintance"))
+        .count();
+    assert_eq!(turns, 0, "{:?}", rec.texts());
+    client.shutdown();
+}
+
+#[test]
+fn a_word_for_somebody_is_refused_where_it_cannot_hold() {
+    while_kit_is_answered(&direct(EMAIL, "one"), |host, chat| {
+        let refused = |chat: &str, who: &str| host.vouch(chat, who, false).unwrap_err();
+        assert!(refused(chat, "Pip").contains("isn't a whole phone number"));
+        assert!(refused(chat, EMAIL).contains("can write to you already"));
+        assert!(refused("cli:main", PIP).contains("only somebody you know as a friend"));
+        assert!(
+            host.vouch(chat, PIP, true)
+                .unwrap_err()
+                .contains("gave no word")
+        );
+        // Said twice, it is kept once, and taken back once.
+        for _ in 0..2 {
+            assert_eq!(host.vouch(chat, PIP, false).unwrap().by, "kit");
+        }
+        host.vouch(chat, PIP, true).unwrap();
+        assert!(host.vouch(chat, PIP, true).is_err());
+    });
+}
+
+/// Only the sense can say who brought them, and it is asked once their own turn comes.
+#[test]
+fn nobody_unproven_is_read_by_a_running_turn() {
+    let gate = Arc::<Gate>::default();
+    let at = gate.clone();
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&read);
+    let runner = FnRunner::new(move |req, _| {
+        if req.text.contains("wait") {
+            at.pass();
+            kept.lock().unwrap().extend(req.cancel.take_steering());
+        }
+        TurnReply::Text("ok".into())
+    });
+    let known = vec![kit(), from_a_group("f-1", PIP)];
+    let (rig, _) = rig_running(runner, known, |_| Ok(Vec::new()), T);
+    let (client, rec) = connected(&rig, knows_who_added());
+    *rec.action_result.lock().unwrap() = Some(json!({"known": false}));
+    let asked = kit_and_pip(EMAIL, "k-0", "");
+    let from = ("scheduled:job-1", Trust::Friend);
+    (rig.host)
+        .put_in_chat("chat", &asked, from, None, "job:1:1", "wait: news")
+        .unwrap();
+    gate.wait_reached(1);
+    for (sender, key) in [(PIP, "p-1"), (EMAIL, "k-1")] {
+        client
+            .send_inbound(&kit_and_pip(sender, key, &format!("words of {key}")))
+            .unwrap();
+        wait_for("it to come in", || {
+            let key = format!("chat:imessage:{key}");
+            rig.store.turn_attempt(&key).unwrap().is_some()
+        });
+    }
+    gate.release();
+    held(&rig, "p-1");
+    assert!(rig.host.wait_idle(T));
+    let read = read.lock().unwrap().join("\n");
+    assert!(!read.contains("words of p-1"), "{read}");
+    client.shutdown();
 }

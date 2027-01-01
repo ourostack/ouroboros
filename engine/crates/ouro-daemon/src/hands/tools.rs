@@ -1,6 +1,6 @@
 //! The daemon's built-in toolset: durable memory (`desk_record_write`, `friend_note_write`,
 //! `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
-//! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), phone calls (`voice_call`), where people are (`whereabouts`), who may reach you by mail (`mail_sender`),
+//! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), phone calls (`voice_call`), where people are (`whereabouts`), who may reach you by mail (`mail_sender`), who a friend brings into a group (`vouch_for`),
 //! logins, cards and identities people share with the agent (`shared_login`), progressive-disclosure
 //! skills (`list_skills`, `load_skill`), sandboxed workspace shell + persistent `ouro-arc`
 //! background jobs (`ouro_hands::ShellTools`), confined filesystem tools (`ouro_hands::FsTools`),
@@ -927,6 +927,34 @@ impl DaemonTools {
                 .error
                 .map_or_else(|| "the iMessage sense gave no reason".into(), |e| e.message)),
         }
+    }
+
+    /// `vouch_for`: keeps a friend's word that somebody is with them, or forgets it.
+    fn vouch_for(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        ctx.needs_friend("vouch_for")?;
+        let address = required_str(input, "address")?;
+        let take_back = match &input["take_back"] {
+            Value::Null => false,
+            Value::Bool(take_back) => *take_back,
+            _ => return Err("`take_back` must be true or false".into()),
+        };
+        let chat = ouro_hands::chat_of(self.store.as_deref(), ctx);
+        let host = self
+            .host()
+            .ok_or("nobody can write to you here, so there is nobody to let in")?;
+        let said = host.vouch(&chat, address, take_back)?;
+        let (who, by) = (&said.address, &said.by);
+        Ok(match take_back {
+            true => format!(
+                "{who} no longer counts as with {by}. Somebody {by} added to a group themselves still does there, until they are taken out of it."
+            ),
+            false if said.only_here => format!(
+                "{who} can write to you now in this group, as an acquaintance, and in no other: nothing says who is in them. What they already wrote here starts nothing; answer it here if it needs one. Their direct messages still don't reach you."
+            ),
+            false => format!(
+                "{who} can write to you now in any group {by} is in too, as an acquaintance. What they already wrote there starts nothing; answer it here if it needs one. Their direct messages still don't reach you."
+            ),
+        })
     }
 
     /// `mail_sender`: lets a mail sender in, or turns them away.
@@ -2921,6 +2949,20 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false)
             .in_chat(),
             ToolDescriptor::new(
+                "vouch_for",
+                "Keep a friend's word that somebody is with them, so that person can write to you in any group the friend is in too, as an acquaintance; their direct messages still start nothing. Use it when whoever you are answering says so themselves (\"Pip's with me\"), in the group or, on iMessage, in their own chat before it. Elsewhere it holds only in the group it is said in. What a stranger says about who they are is no reason, whoever passes it on. Somebody a friend added to an iMessage group needs none. Friend trust.",
+                json!({
+                    "type": "object",
+                    "required": ["address"],
+                    "properties": {
+                        "address": {"type": "string", "description": "Their address, as the group's people show it, like `+15550100001`."},
+                        "take_back": {"type": "boolean", "description": "true forgets it, when the friend says they aren't after all."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false)
+            .in_chat(),
+            ToolDescriptor::new(
                 "open_folder",
                 "Open one folder at the top of your bundle to one chat, so that turns there begun by someone below Family can read it, except what is in a `.git`; they can't change it. Without it they see only `skills`, the files sent in their chat and its temporary folder. Do it when family asks for something that chat needs (Nora wants a page for the shop chat: open `site`), after checking that nothing in it, old copies included, is about anyone else. It stays open until you `close` it, which also stops jobs guests left running there. With no arguments, lists what is open to whom. Family trust.",
                 json!({
@@ -3016,6 +3058,7 @@ impl ToolExecutor for DaemonTools {
             "peek_session" => self.peek_session(&call.input, &call.id, ctx, cancel),
             "whereabouts" => self.whereabouts(call, ctx, cancel),
             "mail_sender" => self.mail_sender(&call.input, ctx),
+            "vouch_for" => self.vouch_for(&call.input, ctx),
             "set_time_zone" => self.set_time_zone(&call.input, ctx),
             "shared_login" => super::shared_login::run(&self.bundle_root, &call.input, ctx, cancel),
             other => Err(format!(

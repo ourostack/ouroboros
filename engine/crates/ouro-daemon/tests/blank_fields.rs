@@ -30,6 +30,7 @@ fn calls() -> Vec<(&'static str, Value)> {
             "mail_sender",
             json!({"sender": "pat@example.com", "decision": "let_in"}),
         ),
+        ("vouch_for", json!({"address": "+15550100009"})),
         ("look_up", json!({})),
         ("look_up", json!({"query": "boat", "kinds": [""]})),
         ("open_folder", json!({})),
