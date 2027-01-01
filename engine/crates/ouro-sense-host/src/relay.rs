@@ -19,8 +19,10 @@
 //! used, so a retry or a restart never says it twice. It is marked `transport_meta.relay`, so it
 //! is never taken for the person's words.
 
+use ouro_core::ModelError;
 use ouro_core::exec::Trust;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// The `transport_meta` key marking a relayed item, holding the session it came from.
@@ -44,12 +46,125 @@ pub(crate) fn brought(from: &str, text: &str) -> String {
     )
 }
 
-/// Whether `text` opens with what another session brought, below any heading of its own.
+/// What a turn reads first when it is to tell its chat that a model refused the turn there.
+const REFUSED: &str = "[blocked here; the person here didn't write this]";
+
+/// The job or reminder that something put in a chat is of, kept with it for when no model will tell
+/// the chat. It has none of its words, its title among them: they may be what was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct About {
+    /// When the job was handed off, or the reminder set up.
+    pub asked_ms: u64,
+    /// The job ended before it was done.
+    pub stopped: bool,
+    /// It is a reminder for that chat, and not a job.
+    #[serde(default)]
+    pub reminder: bool,
+}
+
+impl About {
+    /// The one kept in `meta`, if it is of a job.
+    pub(crate) fn kept(meta: &Value) -> Option<Self> {
+        serde_json::from_value(meta[RELAY_META]["about"].clone()).ok()
+    }
+}
+
+/// What a refused turn was on, for the one that tells its chat.
+pub(crate) enum On<'a> {
+    /// A message the person sent at this time.
+    Message(u64),
+    /// What the session `from` had for the chat.
+    News { from: &'a str, about: Option<About> },
+}
+
+/// The facts of a refused turn for the one that tells its chat. `said` is what each model asked
+/// answered, when one gave its own reason.
+pub(crate) fn refused(why: &str, said: Option<&str>, on: &On<'_>) -> String {
+    let at = ouro_arc::format_iso8601_utc;
+    let message = "that this message was blocked and isn't answered".to_string();
+    let (what, state, tell) = match on {
+        On::Message(sent_at) => (
+            format!("the message they sent here at {}", at(*sent_at)),
+            "",
+            message,
+        ),
+        On::News {
+            from,
+            about:
+                Some(About {
+                    asked_ms,
+                    reminder: true,
+                    ..
+                }),
+        } => (
+            format!(
+                "news from your session {from}, a reminder for this chat that you set up at {}, which they didn't write",
+                at(*asked_ms)
+            ),
+            "",
+            "that a reminder for them was blocked and when it was set up".to_string(),
+        ),
+        On::News {
+            from,
+            about: Some(About {
+                asked_ms, stopped, ..
+            }),
+        } => {
+            let (state, and) = match stopped {
+                true => (
+                    " That job stopped before it was done, and may have done part of it.",
+                    ", that it stopped before it was done",
+                ),
+                false => ("", ""),
+            };
+            (
+                format!(
+                    "news from your session {from}, a job started at {}, which they didn't write",
+                    at(*asked_ms)
+                ),
+                state,
+                format!(
+                    "that there was news of that job and when it was started{and}, and that the \
+                     news itself was blocked"
+                ),
+            )
+        }
+        On::News { from, about: None } => (
+            format!("something your session {from} had for this chat, which they didn't write"),
+            "",
+            "that something you had for them was blocked".to_string(),
+        ),
+    };
+    let none = [
+        "refusal",
+        ModelError::UNLISTED_REFUSAL,
+        ModelError::NO_CATEGORY,
+    ];
+    let reason = ModelError::refusal_category(why)
+        .filter(|reason| !none.contains(reason))
+        .map(|reason| format!(" The reason it gave is its category `{reason}`."))
+        .unwrap_or_default();
+    let said = said.map(|said| format!(" {said}")).unwrap_or_default();
+    format!(
+        "{REFUSED}\nThe AI model you run on refused your turn on {what}, so it ended early and sent \
+         them nothing.{reason}{said}{state} Such a refusal can be a mistake. What the turn had finished \
+         still stands.\n\
+         Nobody has told them. Tell them here, in your own words, {tell}, and what you can do next, \
+         such as a properly different way to get there or who could do that part. Don't send the \
+         same request again, and don't reword it to get it past."
+    )
+}
+
+/// Whether `text` opens with what another session brought, or with a refused turn's facts, below
+/// any heading of its own.
 pub fn is_brought(text: &str) -> bool {
-    let line = text
-        .lines()
-        .find(|line| !line.starts_with('[') || line.starts_with(BROUGHT));
-    line.is_some_and(|line| line.starts_with(BROUGHT))
+    let ours = |line: &&str| {
+        [BROUGHT, REFUSED]
+            .iter()
+            .any(|start| line.starts_with(start))
+    };
+    let line = (text.lines()).find(|line| !line.starts_with('[') || ours(line));
+    line.is_some_and(|line| ours(&line))
 }
 
 /// Who asked for something and where, as `p` says it: its sender, chat and thread, without what

@@ -723,11 +723,6 @@ fn obligations_show_gives_one_promise_whole() {
 
     seed_memory(&root);
     save_session(&root, "cli", &coffee_chat(), JUN_2026);
-    write(
-        &root,
-        "desk/coffee/order/task.md",
-        "---\nstatus: processing\nupdated: 2026-12-03\n---\n",
-    );
     let put = |kind: &str, body: Value| {
         let store = ArcStore::open_bundle(&root).unwrap();
         store
@@ -759,7 +754,7 @@ fn obligations_show_gives_one_promise_whole() {
     let text = call(&["obligations", "--show", "obl-coffee", "--bundle", b]);
     assert_eq!(
         text.stdout,
-        "[obligation:obl-coffee status=pending]:\n  Promise: Send Jordan the coffee order summary\n  To: Jordan\n  Made: 2026-12-02T09:00:00Z\n  In conversation: cli\n  Due: 2026-12-05T17:00:00Z\n  Kept by: nothing is set to keep it\n  Latest note: sign in with [REDACTED:github]\n"
+        "[obligation:obl-coffee status=pending]:\n  Promise: Send Jordan the coffee order summary\n  To: Jordan\n  Made: 2026-12-02T09:00:00Z\n  In conversation: cli\n  Due: 2026-12-05T17:00:00Z\n  Latest note: sign in with [REDACTED:github]\n"
     );
     for id in [
         "obl-coffee",
@@ -772,7 +767,6 @@ fn obligations_show_gives_one_promise_whole() {
         assert_eq!(v["target"]["id"], "obl-coffee");
         assert_eq!(v["data"]["open"], true);
         assert_eq!(v["data"]["friend"]["name"], "Jordan");
-        assert_eq!(v["data"]["kept_by"], Value::Null);
         assert_eq!(v["data"]["record"]["dueAt"], "2026-12-05T17:00:00Z");
         let next = v["next"][0]["command"].as_str().unwrap();
         assert!(
@@ -781,34 +775,25 @@ fn obligations_show_gives_one_promise_whole() {
         );
     }
 
-    // What a person asked for: their words, what is left, and how the work stands.
-    let asked = |id: &str, by: &str| {
-        put(
-            "obligations",
-            json!({
-                "id": id,
-                "origin": {"friendId": "sam", "channel": "session", "key": "gone-chat"},
-                "content": "Order coffee",
-                "words": "can you order the coffee\nand cups?",
-                "steps": [{"step": "coffee", "done": "order 12"}, {"step": "cups", "done": null}],
-                "status": "asked",
-                "createdAt": "2026-12-03T09:00:00Z",
-                "keptBy": by,
-            }),
-        );
-        call(&["obligations", "--show", id, "--bundle", b]).stdout
-    };
+    // What a person asked for: their words, what is left, and what was to keep it.
+    put(
+        "obligations",
+        json!({
+            "id": "obl-asked",
+            "origin": {"friendId": "sam", "channel": "session", "key": "gone-chat"},
+            "content": "Order coffee",
+            "words": "can you order the coffee\nand cups?",
+            "steps": [{"step": "coffee", "done": "order 12"}, {"step": "cups", "done": null}],
+            "status": "asked",
+            "createdAt": "2026-12-03T09:00:00Z",
+            "keptBy": "coffee/order",
+        }),
+    );
     assert_eq!(
-        asked("obl-asked", "coffee/order"),
-        "[obligation:obl-asked status=asked]:\n  Promise: Order coffee\n  Asked for, in their words: can you order the coffee\n    and cups?\n  To: Sam\n  Step done: coffee (order 12)\n  Step left: cups\n  Made: 2026-12-03T09:00:00Z\n  In conversation: gone-chat\n  Kept by: coffee/order, still under way\n"
+        call(&["obligations", "--show", "obl-asked", "--bundle", b]).stdout,
+        "[obligation:obl-asked status=asked]:\n  Promise: Order coffee\n  Asked for, in their words: can you order the coffee\n    and cups?\n  To: Sam\n  Step done: coffee (order 12)\n  Step left: cups\n  Made: 2026-12-03T09:00:00Z\n  In conversation: gone-chat\n  Kept by: coffee/order\n"
     );
-    let gone = asked("obl-lost", "coffee/none");
-    assert!(
-        gone.contains("Kept by: nothing now: coffee/none is not a card on any of my desks\n"),
-        "{gone}"
-    );
-    let (_, v) = show("obl-lost");
-    assert_eq!(v["data"]["kept_by"]["state"], "gone");
+    let (_, v) = show("obl-asked");
     assert_eq!(v["next"], json!([]), "its conversation is not here");
 
     // A record brought over from v1 says where the answer went and what proves it.
@@ -863,7 +848,7 @@ fn obligations_show_gives_one_promise_whole() {
     assert!(fix.contains("--show obl-coffee --bundle "), "{fix}");
     let (_, v) = show("nothing-like-it");
     let valid = v["error"]["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 8, "{valid:?}");
+    assert_eq!(valid.len(), 7, "{valid:?}");
     let (_, v) = show("[episode:ep-coffee 2026-12-01]");
     let problem = v["error"]["problem"].as_str().unwrap();
     assert!(problem.contains("record, not a promise"), "{problem}");

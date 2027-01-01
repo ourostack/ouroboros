@@ -4,7 +4,7 @@
 //! the daemon was restarting.
 
 use ouro_sense_sdk::telemetry::TelemetrySink;
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{
     ClientError, Frame, HostMeta, InboundAck, InboundParams, Limits, MemorySink, NullSink,
     SenseHandler, TypingParams, TypingState, method,
@@ -814,7 +814,7 @@ fn serve(
 
 /// The next heartbeat with this `status` whose detail, if any, contains `says`. None may show the password.
 fn health(host: &MockHost, status: &str, says: &str) -> Value {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + PATIENCE;
     let mut last = Value::Null;
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -850,7 +850,7 @@ fn running(addr: std::net::SocketAddr, dir: &std::path::Path) -> (MockHost, IMes
     // A request can reach a stand-in BlueBubbles just as it stops, and then nothing answers it.
     cfg.request_timeout = Duration::from_millis(500);
     let sense = IMessageSense::start(cfg, "tok", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(5)));
+    assert!(sense.client().wait_connected(PATIENCE));
     (host, sense)
 }
 
@@ -861,14 +861,9 @@ fn sense_reports_bluebubbles_down_and_recovers_when_it_returns() {
     let (stop, thread) = serve(server, false, Arc::default());
     let dir = tempfile::tempdir().unwrap();
     let (host, sense) = running(addr, dir.path());
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !dir.path().join("catch-up.json").exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "catch-up did not start"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    crate::patience::until("catch-up starts", || {
+        dir.path().join("catch-up.json").exists()
+    });
 
     stop.store(true, Ordering::SeqCst);
     thread.join().unwrap();
@@ -943,7 +938,7 @@ fn a_running_sense_delivers_a_message_no_webhook_announced() {
     );
     cfg.catch_up_every = Duration::from_millis(50);
     let sense = IMessageSense::start(cfg, "tok", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(10)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let place = dir.path().join("catch-up.json");
     while !place.exists() {
         std::thread::sleep(Duration::from_millis(10));
@@ -951,7 +946,7 @@ fn a_running_sense_delivers_a_message_no_webhook_announced() {
     rows.lock()
         .unwrap()
         .push(row(1, 1_000, "no webhook for this one"));
-    let frame = host.recv_method(method::INBOUND, Duration::from_secs(10));
+    let frame = host.next_method(method::INBOUND);
     assert!(format!("{frame:?}").contains("no webhook for this one"));
     sense.stop();
 }
@@ -977,7 +972,7 @@ fn a_three_minute_late_eventless_text_reaches_the_host_within_two_seconds() {
         dir.path().to_path_buf(),
     );
     let sense = IMessageSense::start(cfg, "tok", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(10)));
+    assert!(sense.client().wait_connected(PATIENCE));
     // Allow the old 10 s default its first empty pass, so only post-insertion delay is measured.
     let ready_by = Instant::now() + Duration::from_secs(15);
     while bb.requests.load(Ordering::SeqCst) < 4 && Instant::now() < ready_by {

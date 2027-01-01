@@ -37,6 +37,10 @@ webpki-roots = "0.26"
 signal-hook = { version = "0.3", default-features = false }
 
 [dev-dependencies]
+# A pause goes from the real host to a call. Test-only, as in sense-teams.
+ouro-sense-host.workspace = true
+ouro-core.workspace = true
+ouro-arc.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -33,9 +33,17 @@ pub const BROWSER: &str = "desk-web";
 /// What runs [`BROWSER`], from Desk's folder.
 const BROWSER_PROGRAM: &str = "mcp/web.cjs";
 /// The record, friend notes and friction have tools of their own that write to the same folder,
-/// so this says what Desk's are for and rules nothing out.
-const CARDS: &str =
-    "Track work that outlives a turn as cards on your desk through its `mcp__desk` tools.";
+/// so this says what Desk's are for and rules nothing out. An ask gets its card before the task or
+/// job that does it: told only to use a card, live models scheduled the work and made none.
+const CARDS: &str = "Track work that outlives a turn as cards on your desk through its `mcp__desk` tools. \
+    When someone asks for something that outlasts this turn, put it on a card yourself, in their own words, before you answer; a yes to something you suggested counts like an ask. \
+    A card is `processing` once they've asked for it or said yes, so the work starts; while it's still being talked about it's `drafting`, and nothing starts. \
+    schedule_task and hand_off get the work done but don't keep the ask, so make the card first and name it in their prompt. \
+    Give it a step for each thing they asked: something you can finish and tell them about by itself, so two things that could finish on different days are two steps. \
+    When it's asked again, go back to that card. `task_create`'s answer shows the closest cards: you judge whether one is the same ask, and if so its `task_update` folds yours into it. \
+    A question about how something is going is answered by looking; it makes no card and changes none. \
+    When you look into why something failed, put what you found on its card, at the part it's about, before you start work on it; a diary note isn't enough. A job you start for it names that card. \
+    Use the desk in the asker's name if you have access to it, otherwise the desk of whoever they're asking through.";
 /// Names the tree a copy holds.
 const STAMP: &str = ".ouro-desk.json";
 /// Written beside a release's plugins when a daemon starts with it, so its age says how long ago
@@ -370,10 +378,10 @@ pub(crate) fn is_browser(entry: &McpServerEntry) -> bool {
     }
 }
 
-/// An agent's instructions: with how to use Desk only when Desk serves its own desk, since an
+/// An agent's instructions: with how to use Desk only when Desk serves it a desk, since an
 /// agent told to use tools it doesn't have goes looking for them.
 pub(crate) fn instructions(servers: &[McpServerEntry]) -> Arc<str> {
-    if servers.iter().any(|s| s.name == SERVER) {
+    if !servers.iter().all(is_browser) {
         format!("{STATIC_INSTRUCTIONS} {CARDS}").into()
     } else {
         STATIC_INSTRUCTIONS.into()
@@ -462,6 +470,13 @@ mod tests {
             args[1..],
             ["--root".to_string(), ari.path().display().to_string()]
         );
+
+        // Somebody else's desk takes cards too.
+        fs::remove_dir(bundle.path().join("desk")).unwrap();
+        let daemon = Daemon::open(bundle.path()).unwrap();
+        let daemon = daemon.with_desk(Some(home.path().into()));
+        assert_eq!(server_names(&daemon), ["desk-ari", "desk-web"]);
+        assert!(told_of_desk(&daemon));
 
         let bundle = agent(json!({"name": "a", "desk": false}));
         let daemon = Daemon::open(bundle.path()).unwrap();

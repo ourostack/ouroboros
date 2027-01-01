@@ -84,6 +84,38 @@ describe("ouro a2a identity for an agent on ouro-v2", () => {
   })
 })
 
+describe("ouro a2a relay", () => {
+  const relay = (code: number | null) => {
+    const runA2AProgram = vi.fn(async () => code)
+    const setExitCode = vi.fn()
+    const deps = { socketPath: "/tmp/ouro-test.sock", bundlesRoot: path.join(dir, "AgentBundles"), homeDir: dir, writeStdout: vi.fn(), setExitCode, runA2AProgram } as unknown as OuroCliDeps
+    return { runA2AProgram, setExitCode, run: (...words: string[]) => runOuroCli(["a2a", "relay", ...words], deps) }
+  }
+
+  it("joins and leaves for the agent named or the only one", async () => {
+    const ok = relay(0)
+    await ok.run("join", "https://relay.example", "--agent", "ada")
+    await ok.run("leave", "--identity-id", "old", "--plaintext-key-dir", "/keys")
+    expect(ok.runA2AProgram.mock.calls).toEqual([[["join-relay", "https://relay.example", "--bundle", root]], [["leave-relay", "--bundle", root, "--identity-id", "old", "--plaintext-key-dir", "/keys"]]])
+    expect(ok.setExitCode).not.toHaveBeenCalled()
+    const refused = relay(1)
+    await refused.run("leave")
+    expect(refused.setExitCode).toHaveBeenCalledWith(1)
+  })
+
+  it("says what is missing, and refuses an agent on v1", async () => {
+    await expect(relay(null).run("leave")).rejects.toMatchObject({ code: "v2-missing" })
+    fs.writeFileSync(path.join(root, "bundle-meta.json"), JSON.stringify({ runtimeVersion: "1.0.0" }))
+    const v1 = relay(0)
+    await expect(v1.run("leave", "--agent", "ada")).rejects.toMatchObject({ code: "needs-v2" })
+    expect(v1.runA2AProgram).not.toHaveBeenCalled()
+  })
+
+  it.each([[[]], [["join"]], [["join", "--identity-id", "old"]], [["leave", "https://relay.example"]], [["leave", "--identity-id"]], [["join", "https://a.example", "https://b.example"]], [["leave", "--force"]]])("refuses %j", async (words) => {
+    await expect(relay(0).run(...words)).rejects.toThrow("Usage: ouro a2a relay join <url>")
+  })
+})
+
 it.each([
   [["escalation", "grant", "--friend", "f1", "--did", "did:key:z2", "--why", "Ari asked"], "friend list"],
   [["delegated-commands", "revoke", "--friend", "f1"], "friend list"],

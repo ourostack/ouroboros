@@ -92,17 +92,26 @@ fn connect_scripted(rig: &Rig, handler: Arc<Scripted>) -> SenseClient {
 }
 
 fn connect_as(rig: &Rig, sense: &str, handler: Arc<dyn SenseHandler>) -> SenseClient {
+    let caps = Capabilities {
+        streaming_edits: sense == "chat",
+        media_upload: sense == "imessage",
+        ..Capabilities::default()
+    };
+    connect_with(rig, sense, caps, handler)
+}
+
+fn connect_with(
+    rig: &Rig,
+    sense: &str,
+    caps: Capabilities,
+    handler: Arc<dyn SenseHandler>,
+) -> SenseClient {
     let h = rig.host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
         let h = h.clone();
         std::thread::spawn(move || h.serve_connection(host_end));
         Ok(plugin_end)
-    };
-    let caps = Capabilities {
-        streaming_edits: sense == "chat",
-        media_upload: sense == "imessage",
-        ..Capabilities::default()
     };
     let cfg = ClientConfig::new(sense, &format!("tok-{sense}"), caps);
     let client = SenseClient::start(
@@ -112,7 +121,17 @@ fn connect_as(rig: &Rig, sense: &str, handler: Arc<dyn SenseHandler>) -> SenseCl
         Arc::new(ouro_core::telemetry::MemorySink::default()),
     );
     assert!(client.wait_connected(T));
+    wait_for("the host to have the sense", || {
+        rig.host.is_connected(sense)
+    });
     client
+}
+
+/// An error from a sense that says one thing more about the send.
+fn refusal(code: i64, says: &str, also: &str) -> RpcError {
+    let mut e = RpcError::new(code, says);
+    e.data = Some(serde_json::json!({also: true}));
+    e
 }
 
 fn dm(key: &str, text: &str) -> InboundParams {
@@ -447,13 +466,115 @@ fn a_second_copy_that_is_refused_is_not_followed_by_a_third() {
     client.shutdown();
 }
 
+#[test]
+fn a_streamed_answer_partly_there_is_not_sent_whole_and_the_agent_hears_how_much() {
+    let (rig, turns) = rig_and_turns();
+    let sense = Scripted::new(|p, _| match p.kind {
+        OutboundKind::StreamFinal if p.idempotency_key.contains(":t1:") => {
+            let mut e = RpcError::new(code::RETRYABLE, "Only the first 1 of 2 parts arrived.");
+            e.data = Some(serde_json::json!({"partial": true}));
+            Err(e)
+        }
+        _ => Ok(()),
+    });
+    let client = connect_scripted(&rig, sense.clone());
+    // Or the end of connecting could answer t1 again, and that turn hear it instead of t2's.
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("t1", "tell me")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(sense.whole(OutboundKind::Message), 0, "{:?}", sense.kinds());
+    client.send_inbound(&dm("t2", "thanks")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let turns = turns.lock().unwrap();
+    assert!(
+        turns[1..].iter().any(
+            |t| t.contains("Only the first 1 of") && t.contains("send only what didn't arrive")
+        ),
+        "{turns:#?}"
+    );
+    assert!(
+        !turns.iter().any(|t| t.contains("say it again")),
+        "{turns:#?}"
+    );
+    client.shutdown();
+}
+
+/// The last retry can be one that never began, which says nothing of the part that is there.
+#[test]
+fn a_streamed_answer_partly_there_is_not_sent_whole_when_a_later_try_never_began() {
+    let (rig, turns) = rig_and_turns();
+    let tries = std::sync::atomic::AtomicUsize::new(0);
+    let sense = Scripted::new(move |p, _| {
+        if p.kind != OutboundKind::StreamFinal || !p.idempotency_key.contains(":t1:") {
+            return Ok(());
+        }
+        Err(if tries.fetch_add(1, Ordering::SeqCst) == 0 {
+            let says = "Only the first 1 of 2 parts arrived.";
+            refusal(code::RETRYABLE, says, "partial")
+        } else {
+            refusal(code::RETRYABLE, "It waited too long.", "nothing_sent")
+        })
+    });
+    let client = connect_scripted(&rig, sense.clone());
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("t1", "tell me")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(sense.whole(OutboundKind::Message), 0, "{:?}", sense.kinds());
+    client.send_inbound(&dm("t2", "thanks")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let turns = turns.lock().unwrap();
+    assert!(
+        turns[1..].iter().any(|t| t.contains("Only the first 1 of")),
+        "{turns:#?}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn the_agent_hears_that_its_words_before_a_tool_call_only_partly_arrived() {
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let kept = turns.clone();
+    let runner = FnRunner::new(move |req, on_delta| {
+        kept.lock().unwrap().push(req.text.clone());
+        on_delta("I'll check ");
+        on_delta("the calendar.");
+        on_delta(ouro_core::turn::STEP_END);
+        on_delta("You're free at noon.");
+        TurnReply::Text("You're free at noon.".into())
+    });
+    let rig = rig_with(runner, |c| c.outbound_retry_ms = vec![0]);
+    let sense = Scripted::new(|p, n| match p.kind {
+        OutboundKind::StreamFinal if n == 1 => {
+            let says = "Only the first 1 of 2 parts arrived.";
+            Err(refusal(code::TERMINAL, says, "partial"))
+        }
+        _ => Ok(()),
+    });
+    let client = connect_with(&rig, "chat", chat_caps(), sense);
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("t1", "am I free?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("t2", "thanks")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let turns = turns.lock().unwrap();
+    assert!(
+        turns[1..]
+            .iter()
+            .any(|t| t.contains("Only the first 1 of") && t.contains("It began: \"I'll check the")),
+        "{turns:#?}"
+    );
+    client.shutdown();
+}
+
 /// A sense that restarted while sending cannot tell whether the answer landed.
 #[test]
 fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so() {
     let (rig, turns) = rig_and_turns();
     let sense = Scripted::new(|p, _| match p.kind {
         OutboundKind::StreamFinal if p.idempotency_key.contains(":t1:") => {
-            Err(RpcError::new(code::UNCONFIRMED, "stopped while sending"))
+            // As Telegram says it: part or all of it may be there.
+            let says = "Only the first 1 of 3 parts arrived. Part 2 may have.";
+            Err(refusal(code::UNCONFIRMED, says, "partial"))
         }
         _ => Ok(()),
     });
@@ -466,7 +587,8 @@ fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so(
         let (_, sends) = rig.store.failures_since(0).unwrap();
         assert_eq!(sends.len(), 1);
         assert_eq!(sends[0].recipient.as_deref(), Some("chat-dm:c1"));
-        assert_eq!(sends[0].reason.as_deref(), Some("stopped while sending"));
+        let reason = sends[0].reason.as_deref();
+        assert!(reason.is_some_and(|r| r.starts_with("Only the first 1 of 3")));
     }
     assert_eq!(sense.whole(OutboundKind::StreamFinal), 1);
     assert_eq!(sense.whole(OutboundKind::Message), 0, "{:?}", sense.kinds());
@@ -475,7 +597,11 @@ fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so(
     assert!(rig.host.wait_idle(T));
     let turns = turns.lock().unwrap();
     assert!(
-        turns[1..].iter().any(|t| t.contains("may not have")),
+        turns[1..].iter().any(|t| {
+            t.contains("may not have fully arrived (Only the first 1 of 3")
+                && t.contains("Check the chat, then send only what isn't there")
+                && !t.contains("say it again")
+        }),
         "{turns:#?}"
     );
     client.shutdown();
@@ -632,7 +758,7 @@ fn an_answer_a_crash_left_unconfirmable_wakes_the_agent_once_however_often_it_re
     }
     let brief = turns.lock().unwrap()[0].clone();
     assert!(
-        brief.contains("(you replied, but it may not have arrived; if it still matters, say it again):\n  > is it safe?"),
+        brief.contains("(you replied, but it may not have arrived; if it still matters, say again what didn't):\n  > is it safe?"),
         "{brief}"
     );
     let first = rig.store.get_side_effect("out:chat:chat-dm:t1:1").unwrap();
@@ -701,7 +827,7 @@ fn a_lost_answer_wakes_the_agent_once_for_its_message_and_the_one_added_to_it() 
 }
 
 /// Journals an answer as `attempted` at `at_ms`, as a send that timed out leaves it.
-fn stuck_answer(rig: &Rig, key: &str, at_ms: u64) {
+pub fn stuck_answer(rig: &Rig, key: &str, at_ms: u64) {
     stuck_on(rig, "chat-dm", key, at_ms);
 }
 
@@ -710,8 +836,12 @@ fn stuck_on(rig: &Rig, transport: &str, key: &str, at_ms: u64) {
 }
 
 fn stuck_sending(rig: &Rig, transport: &str, key: &str, at_ms: u64, supports_idempotency: bool) {
-    use sha2::{Digest, Sha256};
-    let payload = serde_json::to_value(OutboundParams {
+    let params = stuck_params(transport, key);
+    stuck(rig, &params, at_ms, supports_idempotency);
+}
+
+fn stuck_params(transport: &str, key: &str) -> OutboundParams {
+    OutboundParams {
         in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),
@@ -726,8 +856,13 @@ fn stuck_sending(rig: &Rig, transport: &str, key: &str, at_ms: u64, supports_ide
         text: ANSWER.into(),
         composed_ui: None,
         attachments: vec![],
-    })
-    .unwrap();
+    }
+}
+
+fn stuck(rig: &Rig, params: &OutboundParams, at_ms: u64, supports_idempotency: bool) {
+    use sha2::{Digest, Sha256};
+    let key = params.idempotency_key.as_str();
+    let payload = serde_json::to_value(params).unwrap();
     let digest: String = Sha256::digest(canonical_json(&payload).as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -2022,6 +2157,88 @@ fn the_sweep_leaves_a_send_that_is_still_waiting_for_its_answer() {
     client.shutdown();
 }
 
+/// A failed turn's stream is closed with nothing in it, so there is no reply to say again.
+#[test]
+fn the_agent_hears_nothing_of_an_empty_stream_end_that_never_got_an_answer() {
+    let (rig, turns) = rig_and_turns();
+    let client = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
+    assert!(rig.host.wait_idle(T));
+    let key = "notice:chat:chat-dm:t0:1:1";
+    let end = OutboundParams {
+        kind: OutboundKind::StreamFinal,
+        stream_id: Some("s".into()),
+        text: String::new(),
+        ..stuck_params("chat-dm", key)
+    };
+    stuck(&rig, &end, now_ms() - 3_600_000, true);
+    assert_eq!(rig.host.sweep_stuck_outbound(), 1);
+    let row = rig.store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(row.status, SideEffectStatus::Unknown);
+    client.send_inbound(&dm("t1", "hi")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turns.lock().unwrap()[0], "hi");
+    client.shutdown();
+}
+
+/// Part of it may have arrived the first time, so the whole of it again could be a second copy.
+#[test]
+fn a_recovered_answer_that_is_only_ever_too_late_is_not_sent_whole() {
+    let (rig, turns) = rig_and_turns();
+    let sense = Scripted::new(|p, _| match p.kind {
+        OutboundKind::StreamFinal if p.idempotency_key.contains(":t0:") => {
+            Err(RpcError::too_late())
+        }
+        _ => Ok(()),
+    });
+    let client = connect_scripted(&rig, sense.clone());
+    assert!(rig.host.wait_idle(T));
+    let answer = OutboundParams {
+        kind: OutboundKind::StreamFinal,
+        ..stuck_params("chat-dm", "out:chat-dm:t0:1")
+    };
+    stuck(&rig, &answer, now_ms() - 3_600_000, true);
+    assert_eq!(rig.host.sweep_stuck_outbound(), 1);
+    assert_eq!(sense.whole(OutboundKind::Message), 0, "{:?}", sense.kinds());
+    client.send_inbound(&dm("t1", "hi")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let turns = turns.lock().unwrap();
+    assert!(
+        turns[0].contains("may not have fully arrived"),
+        "{turns:#?}"
+    );
+    client.shutdown();
+}
+
+/// What a turn wrote before a tool call and a notice of the host's share a kind of key, and the
+/// second copy of either goes as a message.
+#[test]
+fn the_agent_hears_of_a_lost_second_copy_only_when_it_wrote_the_words() {
+    for (kind, heard) in [
+        (OutboundKind::StreamFinal, true),
+        (OutboundKind::Message, false),
+    ] {
+        let (rig, turns) = rig_and_turns();
+        let client = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
+        assert!(rig.host.wait_idle(T));
+        let hour_ago = now_ms() - 3_600_000;
+        let key = "notice:chat:chat-dm:t0:1:1";
+        let first = OutboundParams {
+            kind,
+            ..stuck_params("chat-dm", key)
+        };
+        stuck(&rig, &first, hour_ago, true);
+        rig.store.quarantine_side_effect(key, hour_ago).unwrap();
+        let second = stuck_params("chat-dm", &format!("{key}:whole"));
+        stuck(&rig, &second, hour_ago, true);
+        assert_eq!(rig.host.sweep_stuck_outbound(), 1);
+        client.send_inbound(&dm("t1", "hi")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let turn = turns.lock().unwrap()[0].clone();
+        assert_eq!(turn.contains("your earlier reply here"), heard, "{turn}");
+        client.shutdown();
+    }
+}
+
 /// A host whose voice sense can be sent the same reply twice, as in production.
 fn call_rig() -> Rig {
     rig_with(streaming_runner(Arc::default()), |c| {
@@ -2411,6 +2628,264 @@ fn a_resume_noticed_at_a_heartbeat_lets_a_held_reply_go() {
     ouro_arc::save_pause_beside_db(rig.dir.path(), false, 200).unwrap();
     wait_for("the reply went out", || {
         *sense.sent.lock().unwrap() == [ANSWER]
+    });
+    client.shutdown();
+}
+
+/// Says hello in alice's chat `conv` until the agent's turn there reads `words`, and returns that
+/// turn. The note is left just after the send settles, so the first hello can come before it.
+fn hears(
+    rig: &Rig,
+    client: &SenseClient,
+    turns: &Mutex<Vec<String>>,
+    conv: &str,
+    words: &str,
+) -> String {
+    let heard = Mutex::new((0, String::new()));
+    wait_for(&format!("a turn in {conv} reads {words:?}"), || {
+        let (n, turn) = &mut *heard.lock().unwrap();
+        *n += 1;
+        let key = format!("hello-{conv}-{n}");
+        let hello = inbound("chat-dm", conv, "alice-ext", &key, "hello");
+        client.send_inbound(&hello).unwrap();
+        assert!(rig.host.wait_idle(T));
+        *turn = turns.lock().unwrap().last().unwrap().clone();
+        turn.contains(words)
+    });
+    heard.into_inner().unwrap().1
+}
+
+type HangUp = Arc<dyn Fn() + Send + Sync>;
+
+/// A chat sense whose connection drops in the middle of the first message it is given.
+fn cut_off_once(rig: &Rig) -> (SenseClient, Arc<Scripted>) {
+    let hang_up: Arc<Mutex<Vec<HangUp>>> = Arc::default();
+    let (dialed, host) = (hang_up.clone(), rig.host.clone());
+    let sense = Scripted::new(move |p, n| {
+        if p.kind == OutboundKind::Message && n == 1 {
+            let first = dialed.lock().unwrap()[0].clone();
+            first();
+            // An answer before the host notices would still reach it.
+            wait_for("the connection to end", || {
+                !host.is_connected("chat") || dialed.lock().unwrap().len() > 1
+            });
+        }
+        Ok(())
+    });
+    let host = rig.host.clone();
+    let connector = move || -> std::io::Result<Connection> {
+        let (plugin_end, host_end) = duplex();
+        hang_up.lock().unwrap().push(host_end.closer.clone());
+        let host = host.clone();
+        std::thread::spawn(move || host.serve_connection(host_end));
+        Ok(plugin_end)
+    };
+    let client = SenseClient::start(
+        ClientConfig::new("chat", "tok-chat", Capabilities::default()),
+        Arc::new(connector),
+        sense.clone(),
+        Arc::new(ouro_core::telemetry::MemorySink::default()),
+    );
+    assert!(client.wait_connected(T));
+    wait_for("the host to have the sense", || {
+        rig.host.is_connected("chat")
+    });
+    (client, sense)
+}
+
+fn message_keys(sense: &Scripted) -> Vec<String> {
+    let seen = sense.seen.lock().unwrap();
+    let messages = seen.iter().filter(|p| p.kind == OutboundKind::Message);
+    messages.map(|p| p.idempotency_key.clone()).collect()
+}
+
+#[test]
+fn a_send_cut_off_by_its_sense_is_finished_and_the_agent_hears_how_it_ended() {
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let rig = rig_with(streaming_runner(turns.clone()), |c| {
+        c.senses[0].remembers_sends = true;
+    });
+    let (client, sense) = cut_off_once(&rig);
+    let key = "tool:send_message:chat-dm:home:1:d";
+    let told = rig.host.send_proactive("chat", "c1", ANSWER, key);
+    let told = told.unwrap_err();
+    assert!(told.contains("Don't send it again"), "{told}");
+
+    wait_for("the sense was asked again", || {
+        let sent = rig.store.get_side_effect(key).unwrap().unwrap();
+        sent.status == SideEffectStatus::Receipt
+    });
+    assert_eq!(message_keys(&sense), [key, key]);
+    let there = hears(&rig, &client, &turns, "c1", "All of it arrived");
+    assert!(there.contains("you sent here"), "{there}");
+    let from = hears(&rig, &client, &turns, "home", "All of it arrived");
+    assert!(from.contains("you sent to chat-dm:c1"), "{from}");
+    client.shutdown();
+}
+
+/// Such as an email: once its sense has restarted, asking again would send it twice.
+#[test]
+fn a_send_cut_off_by_a_sense_that_forgets_what_it_sent_is_not_asked_for_again() {
+    let (rig, _) = rig_and_turns();
+    let (client, sense) = cut_off_once(&rig);
+    let key = "tool:send_message:chat-dm:home:1:d";
+    let told = rig.host.send_proactive("chat", "c1", ANSWER, key);
+    let told = told.unwrap_err();
+    assert!(told.contains("delivery unconfirmed"), "{told}");
+    let sent = rig.store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(sent.status, SideEffectStatus::Unknown);
+    assert_eq!(message_keys(&sense), [key]);
+    client.shutdown();
+}
+
+/// Answers every message with one receipt.
+struct Answers(DeliveryReceipt);
+
+impl SenseHandler for Answers {
+    fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn a_send_finished_after_a_restart_is_not_called_arrived_beyond_what_its_receipt_says() {
+    for (id, delivered_at, says) in [
+        ("a2a-text-only:1", 1, "its files were not sent"),
+        ("m1", DELIVERY_UNCONFIRMED, "nobody has said it arrived"),
+    ] {
+        let (rig, turns) = rig_and_turns();
+        let key = "tool:send_message:chat-dm:c1:1:d";
+        stuck_on(&rig, "chat-dm", key, now_ms());
+        let receipt = DeliveryReceipt {
+            external_message_id: id.into(),
+            delivered_at,
+            other_message_ids: vec![],
+        };
+        let client = connect_as(&rig, "chat", Arc::new(Answers(receipt)));
+        let read = hears(&rig, &client, &turns, "c1", says);
+        assert!(!read.contains("All of it arrived"), "{read}");
+        client.shutdown();
+    }
+}
+
+/// The host restarts in the middle of one, and the sense knows how far it got.
+#[test]
+fn a_send_cut_off_by_a_host_restart_tells_the_agent_what_did_not_arrive() {
+    let (rig, turns) = rig_and_turns();
+    // Sent from a thread, whose turns read the notes of the chat it is in.
+    let key = "tool:send_message:chat-dm:home#t9:1:d";
+    stuck_on(&rig, "chat-dm", key, now_ms());
+    let sense = Scripted::new(|p, _| {
+        if p.kind != OutboundKind::Message {
+            return Ok(());
+        }
+        let mut e = RpcError::new(code::TERMINAL, "notes.pdf arrived; map.png did not.");
+        e.data = Some(serde_json::json!({"partial": true}));
+        Err(e)
+    });
+    let client = connect_scripted(&rig, sense);
+    for conv in ["c1", "home"] {
+        let read = hears(
+            &rig,
+            &client,
+            &turns,
+            conv,
+            "notes.pdf arrived; map.png did not",
+        );
+        assert!(read.contains("send only what didn't arrive"), "{read}");
+    }
+    let sent = rig.store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(sent.status, SideEffectStatus::Unknown);
+    client.shutdown();
+}
+
+#[test]
+fn a_cut_off_send_waits_while_its_sense_alone_is_paused() {
+    let (rig, turns) = rig_and_turns();
+    rig.store.set_flag("paused:chat", true, 1).unwrap();
+    let key = "tool:send_message:chat-dm:home:1:d";
+    stuck_on(&rig, "chat-dm", key, now_ms() - 300_000);
+    let sense = Scripted::new(|_, _| Ok(()));
+    let client = connect_scripted(&rig, sense.clone());
+    assert!(rig.host.wait_idle(T));
+    rig.host.sweep_stuck_outbound();
+    assert!(message_keys(&sense).is_empty());
+
+    rig.store.set_flag("paused:chat", false, 2).unwrap();
+    wait_for("it to go out", || {
+        rig.host.sweep_stuck_outbound();
+        message_keys(&sense) == [key]
+    });
+    hears(&rig, &client, &turns, "home", "All of it arrived");
+    client.shutdown();
+}
+
+#[test]
+fn a_cut_off_send_whose_sense_never_comes_back_is_told_of_where_it_was_sent_from() {
+    let (rig, turns) = rig_and_turns();
+    let key = "tool:send_message:chat-dm:home:1:d";
+    stuck_on(&rig, "gone", key, now_ms() - 3_600_000);
+    let client = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
+    assert!(rig.host.wait_idle(T));
+    rig.host.sweep_stuck_outbound();
+    let read = hears(&rig, &client, &turns, "home", "may not have fully arrived");
+    assert!(read.contains("you sent to gone:c1"), "{read}");
+    let sent = rig.store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(sent.status, SideEffectStatus::Unknown);
+    client.shutdown();
+}
+
+#[test]
+fn a_send_still_going_is_left_alone_when_another_sense_connects() {
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let rig = Arc::new(rig_with(streaming_runner(turns.clone()), |c| {
+        c.senses[0].idempotent_outbound = false;
+    }));
+    let other: Arc<Mutex<Option<SenseClient>>> = Arc::default();
+    let (within, connected) = (Arc::downgrade(&rig), other.clone());
+    let sense = Scripted::new(move |p, n| {
+        if p.kind == OutboundKind::Message && n == 1 {
+            let rig = within.upgrade().unwrap();
+            let voice = connect_as(&rig, "voice", Scripted::new(|_, _| Ok(())));
+            assert!(rig.host.wait_idle(T));
+            *connected.lock().unwrap() = Some(voice);
+        }
+        Ok(())
+    });
+    let client = connect_scripted(&rig, sense);
+    let key = "tool:send_message:chat-dm:home:1:d";
+    assert_eq!(
+        rig.host.send_proactive("chat", "c1", ANSWER, key),
+        Ok("ext-1".into())
+    );
+    client.send_inbound(&dm("t1", "hi")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let heard = turns.lock().unwrap().join("\n");
+    assert!(!heard.contains("may not have fully arrived"), "{heard}");
+    client.shutdown();
+    other.lock().unwrap().take().unwrap().shutdown();
+}
+
+/// iMessage is the only sense that comes back, and nothing else has the host look again.
+#[test]
+fn a_cut_off_send_is_given_up_when_only_imessage_comes_back() {
+    use ouro_core::exec::Trust;
+    use ouro_sense_host::config::{SenseBinding, TransportBinding};
+    let rig = rig_with(streaming_runner(Arc::default()), |c| {
+        c.outage_replay.tick = Some(std::time::Duration::from_millis(20));
+        let transports = vec![TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Friend,
+        }];
+        let imessage = SenseBinding::new("imessage", "tok-imessage", transports, true);
+        c.senses.push(imessage);
+    });
+    let key = "tool:send_message:chat-dm:home:1:d";
+    stuck_on(&rig, "chat-dm", key, now_ms() - 3_600_000);
+    let client = connect_as(&rig, "imessage", Scripted::new(|_, _| Ok(())));
+    wait_for("it to be given up", || {
+        let sent = rig.store.get_side_effect(key).unwrap().unwrap();
+        sent.status == SideEffectStatus::Unknown
     });
     client.shutdown();
 }

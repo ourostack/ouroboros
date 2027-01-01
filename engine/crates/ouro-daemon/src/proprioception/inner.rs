@@ -4,14 +4,10 @@ pub(crate) mod fix;
 mod own;
 
 use crate::heart::notes::{self, Past};
-use crate::heart::obligations::{ASKED, PROMISE_KINDS, due_ms, unkept};
 use crate::proprioception::now_board::View;
 use crate::proprioception::related::Desk;
 use crate::senses::peers;
-use ouro_arc::{
-    ArcStore, JobStatus, KIND_HABITS, KIND_OBLIGATIONS, OwedChat, extract_habit_status,
-    lifecycle_open, record_due_ms, record_time_ms,
-};
+use ouro_arc::{ArcStore, JobStatus, KIND_HABITS, OwedChat, extract_habit_status};
 use ouro_core::ModelExecutor;
 use ouro_core::cut::cut;
 use ouro_core::exec::OutputOnceEnded;
@@ -25,7 +21,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
-const DUE_IMMINENT_MS: u64 = 6 * HOUR_MS;
 const TOKEN_SOON_MS: u64 = 5 * 60 * 1000;
 const DISK_LOW_PERCENT: u64 = 10;
 
@@ -58,7 +53,7 @@ pub(crate) fn with_desk(
             view.session,
             disk_of(view.bundle_root),
             model.cached_token_expiry_ms(),
-            &|| notes::past(view.arc, view.bundle_root, now_ms, &notes::on_github),
+            &|| notes::past(view.bundle_root, now_ms, &notes::on_github),
             now_ms,
         )
         .redacted(redactor)
@@ -115,7 +110,7 @@ fn parse_df(text: &str) -> Option<Disk> {
 }
 
 /// A habit's local baseline. Keep only numbers and opaque identities, never chat text,
-/// errors, promises or credentials.
+/// errors or credentials.
 #[derive(Default, Serialize, Deserialize)]
 struct Baseline {
     at: Option<u64>,
@@ -203,18 +198,6 @@ fn chat_label(chat: &OwedChat) -> String {
     label(&format!("{}:{}", chat.transport, chat.conversation_id))
 }
 
-/// One telling of a promise: heard again when it goes from soon to late, and when what kept it
-/// falls through.
-fn promise_tag(at: u64, kind: &str, id: &str, unkept: bool, now: u64) -> String {
-    key(&[
-        kind,
-        id,
-        &at.to_string(),
-        if at <= now { "late" } else { "soon" },
-        if unkept { "unkept" } else { "" },
-    ])
-}
-
 fn label(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     cut(&neutralize_turn_context_tags(&flat), 96)
@@ -225,7 +208,7 @@ struct Changes {
     summary: Vec<String>,
     details: Vec<String>,
     noticed: Vec<(&'static str, u64)>,
-    obligations: Vec<String>,
+    still: Vec<String>,
 }
 
 impl Changes {
@@ -240,8 +223,8 @@ impl Changes {
             let _ = arc.incr_counter(&format!("inner.noticed.{kind}"), n);
         }
         if self.details.is_empty() {
-            if !self.obligations.is_empty() {
-                return format!("body: steady — {}", self.obligations.join("; "));
+            if !self.still.is_empty() {
+                return format!("body: steady — {}", self.still.join("; "));
             }
             return if heartbeat {
                 "body: steady — call rest with reason “nothing changed” unless this habit or Now has work for you.".into()
@@ -259,7 +242,7 @@ impl Changes {
             "body: stretched: {lead} — act on these changes:\n{}",
             self.details.join("\n")
         );
-        for action in self.obligations {
+        for action in self.still {
             text.push_str(&format!("\n- {action}"));
         }
         text
@@ -280,11 +263,8 @@ fn sense_in(
     past: &dyn Fn() -> Vec<Past>,
     now: u64,
 ) -> Felt {
-    read_body(
-        turn, arc, root, active, session, disk, expires, past, now,
-    )
-    .unwrap_or_else(|_| Felt {
-        text: "body: incomplete — check unanswered turns and open promises with arc_query before resting.".into(),
+    read_body(turn, arc, root, active, session, disk, expires, past, now).unwrap_or_else(|_| Felt {
+        text: "body: incomplete — check unanswered turns with arc_query before resting.".into(),
         own: false,
     })
 }
@@ -308,34 +288,18 @@ fn read_body(
     let chats = arc.owed_inbound(now.saturating_sub(OWED_WINDOW_MS))?;
     let streaks = fix::streaks(arc, root, &chats)?;
     let heartbeat = session == "habit:heartbeat";
-    // Promises are the heartbeat's to follow up, so one habit hears of each; while none is active,
-    // any does.
+    // Sign-ins that end soon are the heartbeat's to follow up, so one habit hears of each; while
+    // none is active, any does.
     let mine = heartbeat
         || arc
             .get_record(KIND_HABITS, "heartbeat")?
             .is_none_or(|h| !extract_habit_status(&h.body).eq_ignore_ascii_case("active"));
-    let mut due = Vec::new();
-    for kind in PROMISE_KINDS.into_iter().filter(|_| mine) {
-        for r in arc.list(kind)? {
-            if lifecycle_open(kind, &r.body) == Some(true)
-                && let Some(at) = due_ms(
-                    record_due_ms(&r.body),
-                    record_time_ms(&r.body).filter(|_| r.body["status"] != ASKED),
-                )
-                && at <= now.saturating_add(DUE_IMMINENT_MS)
-            {
-                due.push((at, kind, r.id, unkept(arc, root, &r.body)));
-            }
-        }
-    }
-    due.sort_unstable();
     let reading = Reading {
         running,
         abandoned,
         unknown,
         chats,
         streaks,
-        due,
         past: if heartbeat { past() } else { Vec::new() },
         disk,
         expires,
@@ -396,8 +360,6 @@ struct Reading {
     unknown: Vec<ouro_arc::UnconfirmedSend>,
     chats: Vec<OwedChat>,
     streaks: Vec<fix::Streak>,
-    /// When each promise is due, its kind and id, and why nothing is set to keep it.
-    due: Vec<(u64, &'static str, String, Option<String>)>,
     /// Notes past what they waited for.
     past: Vec<Past>,
     disk: Option<Disk>,
@@ -409,22 +371,11 @@ struct Reading {
 }
 
 impl Reading {
-    /// An unanswered message, or a promise to somebody that is overdue with nothing set to keep
-    /// it, that this habit hasn't been told of. One it has been told of stays in sight, and would
-    /// otherwise take every beat for as long as it stood.
+    /// An unanswered message that this habit hasn't been told of. One it has been told of stays in
+    /// sight, and would otherwise take every beat for as long as it stood.
     fn somebody_waiting(&self, last: &Baseline) -> bool {
-        self.chats
-            .iter()
-            .filter_map(OwedChat::newest)
-            .any(|m| !last.open.contains(&chat_tag(&m.inbound_key)))
-            || self.due.iter().any(|(at, kind, id, unkept)| {
-                *at <= self.now
-                    && *kind == KIND_OBLIGATIONS
-                    && unkept.is_some()
-                    && !last
-                        .open
-                        .contains(&promise_tag(*at, kind, id, true, self.now))
-            })
+        let mut newest = self.chats.iter().filter_map(OwedChat::newest);
+        newest.any(|m| !last.open.contains(&chat_tag(&m.inbound_key)))
     }
 
     /// The chats still waiting for an answer.
@@ -439,7 +390,6 @@ impl Reading {
             unknown,
             chats,
             streaks,
-            due,
             past,
             disk,
             expires,
@@ -483,51 +433,12 @@ impl Reading {
             if new > 0 {
                 changes.add("waiting", new, count, action);
             } else {
-                changes.obligations.push(action);
+                changes.still.push(action);
             }
         } else if !chats.is_empty() {
             changes
-                .obligations
+                .still
                 .push("check recently unanswered messages with arc_query before resting".into());
-        }
-        let mut still_due = Vec::new();
-        let mut shown = 0;
-        for (at, kind, id, unkept) in &due {
-            let overdue = *at <= now;
-            let tag = promise_tag(*at, kind, id, unkept.is_some(), now);
-            if (shown < 3 || last.open.contains(&tag)) && fresh(tag) {
-                shown += 1;
-                let when = if overdue {
-                    "overdue".into()
-                } else {
-                    format!("in {}h", (at - now).div_ceil(HOUR_MS))
-                };
-                let lane = if *kind == ouro_arc::KIND_OBLIGATIONS_INNER {
-                    "inner"
-                } else {
-                    "outward"
-                };
-                let unkept = unkept
-                    .as_deref()
-                    .map(|why| format!(", {why}"))
-                    .unwrap_or_default();
-                changes.add("promise", 1, format!("promise {when}"),
-                        format!("coming due: promise [{}] {when}{unkept} — check {lane} obligations with arc_query, follow up, then update it with track_promise", label(id)));
-            } else {
-                still_due.push(label(id));
-            }
-        }
-        if !still_due.is_empty() {
-            let ids = still_due
-                .iter()
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
-            changes.obligations.push(format!(
-                "follow up on {} open promise(s) in Now and arc_query: {ids}",
-                still_due.len()
-            ));
         }
         // By its words, since a line's number moves when another is edited.
         let mut told: BTreeMap<String, Vec<&Past>> = BTreeMap::new();
@@ -546,7 +457,7 @@ impl Reading {
                 .map(|p| format!("\n  - {}", neutralize_turn_context_tags(&p.to_string())))
                 .collect();
             let action = format!(
-                "{count} — rewrite or delete a psyche line, take a card's next step, keep or close a promise:{list}"
+                "{count} — rewrite or delete a psyche line, take a card's next step:{list}"
             );
             changes.add("past_note", new.len() as u64, count, action);
         }
@@ -558,7 +469,7 @@ impl Reading {
                 .collect();
             let places: Vec<&str> = places.into_iter().collect();
             changes
-                .obligations
+                .still
                 .push(format!("notes still to settle: {}", places.join(", ")));
         }
         if let Some(at) = expires.filter(|&at| at <= now.saturating_add(TOKEN_SOON_MS)) {
@@ -591,7 +502,7 @@ impl Reading {
                     format!("coming due: {what} — {todo}"),
                 );
             } else {
-                changes.obligations.push(format!("{what}: {todo}"));
+                changes.still.push(format!("{what}: {todo}"));
             }
         }
         if let Some(disk) = disk.filter(|d| d.total_bytes > 0) {
@@ -711,6 +622,41 @@ mod tests {
             assert!(!beat(turn), "{turn:?}");
         }
         assert!(beat(Some("d")));
+    }
+
+    #[test]
+    fn news_on_an_own_beat_is_told_at_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open(&dir.path().join("body.db")).unwrap();
+        let beat = |turn: &str, free_bytes: u64| {
+            let disk = Some(Disk {
+                free_bytes,
+                total_bytes: 100,
+            });
+            let past = &Vec::new;
+            let session = "habit:heartbeat";
+            sense_in(
+                Some(turn),
+                &arc,
+                dir.path(),
+                &[],
+                session,
+                disk,
+                None,
+                past,
+                1,
+            )
+            .text
+        };
+        for turn in ["a", "b", "c"] {
+            beat(turn, 90);
+        }
+        let own = beat("d", 1);
+        assert!(
+            own.contains("this beat is your own") && !own.contains("disk"),
+            "{own}"
+        );
+        assert!(beat("e", 1).contains("coming due: disk 1% free"));
     }
 
     #[test]
@@ -1028,7 +974,7 @@ mod tests {
                 "repos/a/requests/issues?state=all&per_page=1" => Ok("[]".into()),
                 other => Err(format!("unexpected request: {other}")),
             };
-            let past = || notes::past(&arc, root, now, &github);
+            let past = || notes::past(root, now, &github);
             sense(&arc, root, &[], "habit:heartbeat", None, None, &past, now)
         };
         for now in [merge - 2, merge - 1] {
@@ -1114,44 +1060,5 @@ mod tests {
             read("habit:heartbeat", 4),
             "body: steady — notes still to settle: psyche/TACIT.md:4"
         );
-    }
-
-    #[test]
-    fn a_due_promise_is_told_once_to_the_heartbeat_and_again_if_its_work_falls_through() {
-        let dir = tempfile::tempdir().unwrap();
-        let arc = ArcStore::open_bundle(dir.path()).unwrap();
-        let task = |status: &str| {
-            let body = serde_json::json!({"id": "tell", "title": "t", "prompt": "p",
-                "schedule": "1h", "enabled": true, "one_shot": true, "status": status,
-                "target_sense": "imessage", "target_conversation_id": "c"});
-            match arc.get_record("scheduled_tasks", "tell").unwrap() {
-                Some(old) => arc.cas_update("scheduled_tasks", "tell", old.generation, &body),
-                None => arc.put_record("scheduled_tasks", "tell", &body),
-            }
-            .unwrap();
-        };
-        task("active");
-        let promise = serde_json::json!({"content": "x", "status": "pending",
-            "dueAt": "2026-12-19", "keptBy": "tell"});
-        arc.put_record("obligations", "p1", &promise).unwrap();
-        let now = ouro_arc::parse_iso8601_utc_ms("2026-12-20T12:00:00Z").unwrap();
-        let told = |session: &str| {
-            sense(&arc, dir.path(), &[], session, None, None, &Vec::new, now)
-                .contains("coming due: promise [p1] overdue")
-        };
-        // With no heartbeat to run, whichever habit runs hears it.
-        assert!(told("habit:other"));
-        let paused = serde_json::json!({"status": "paused"});
-        let put = arc.put_record(KIND_HABITS, "heartbeat", &paused).unwrap();
-        assert!(told("habit:another"));
-        let active = serde_json::json!({"status": "active"});
-        arc.cas_update(KIND_HABITS, "heartbeat", put, &active)
-            .unwrap();
-        assert!(!told("habit:third"));
-        assert!(told("habit:heartbeat"));
-        assert!(!told("habit:heartbeat"));
-        task("undelivered");
-        assert!(told("habit:heartbeat"));
-        assert!(!told("habit:heartbeat"));
     }
 }

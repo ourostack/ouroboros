@@ -2,14 +2,13 @@
 //! with HTTP 500, "Attachment does not exist in disk!", and had it within about a minute.
 
 use crate::catch_up::{Host, Rig, row, sense};
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{Frame, InboundParams, Limits, NullSink, method, now_ms};
 use sense_imessage::{IMessageConfig, IMessageSense};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nimg";
 const MINUTE_MS: u64 = 60_000;
@@ -69,7 +68,7 @@ fn a_photo_refused_twice_follows_its_words() {
     );
     let sense =
         IMessageSense::start(cfg, "tok-late", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(10)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
     let body = json!({"type": "new-message", "data": photo("look at this")});
     let reply = ureq::post(&format!("http://{listen}/webhook"))
@@ -78,7 +77,7 @@ fn a_photo_refused_twice_follows_its_words() {
         .unwrap();
     assert_eq!(reply.into_string().unwrap(), "ok");
     let next = || {
-        let frame = host.recv_method(method::INBOUND, Duration::from_secs(30));
+        let frame = host.next_method(method::INBOUND);
         let Some(Frame::Request { params, .. }) = frame else {
             panic!("expected an inbound message");
         };

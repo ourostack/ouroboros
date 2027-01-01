@@ -1,4 +1,4 @@
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{Frame, Limits, NullSink, OutboundKind, OutboundParams, method, now_ms};
 use sense_a2a::crypto::{
     A2AIdentity, BindingOptions, BindingOutcome, BindingRejection, FriendsKind, OpenError,
@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 #[test]
 fn ed25519_x25519_seal_open_binding_and_replay() {
@@ -148,7 +147,7 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
 
     // 1. Agent card advertises DID.
@@ -217,7 +216,7 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
     assert_eq!(ok.status(), 200);
 
     let frame = host
-        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .next_method(method::INBOUND)
         .expect("verified A2A message should reach host");
     let Frame::Request { params, .. } = frame else {
         panic!("expected request");
@@ -250,7 +249,7 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
     };
     assert!(host.push(method::OUTBOUND, &out, Some(80)));
     assert!(matches!(
-        host.recv(Duration::from_secs(2)),
+        host.next(),
         Some(Frame::Response {
             id: 80,
             outcome: Ok(_)
@@ -293,7 +292,7 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
         .unwrap();
     assert_eq!(ok2.status(), 200);
     let f2 = host
-        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .next_method(method::INBOUND)
         .expect("approval answer should reach host");
     let Frame::Request { params: p2, .. } = f2 else {
         panic!("expected request");
@@ -323,9 +322,7 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
         .send_string(&out_rpc.to_string())
         .unwrap();
     assert_eq!(ok3.status(), 200);
-    let Some(Frame::Request { params: p3, .. }) =
-        host.recv_method(method::INBOUND, Duration::from_secs(2))
-    else {
+    let Some(Frame::Request { params: p3, .. }) = host.next_method(method::INBOUND) else {
         panic!("the outsider's message should reach host");
     };
     assert_eq!(p3["sender_external_id"], outsider.did);
@@ -382,7 +379,7 @@ fn send_subcommand_discovers_agent_card_seals_envelope_and_prints_peer_reply() {
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
 
     // Run the compiled `sense-a2a send` CLI with --ephemeral against the live A2A server.
@@ -408,7 +405,7 @@ fn send_subcommand_discovers_agent_card_seals_envelope_and_prints_peer_reply() {
     assert_eq!(reply["result"]["status"]["state"], "TASK_STATE_SUBMITTED");
 
     let frame = host
-        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .next_method(method::INBOUND)
         .expect("verified message from sense-a2a send should reach host");
     let Frame::Request { params, .. } = frame else {
         panic!("expected request");

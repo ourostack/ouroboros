@@ -174,6 +174,12 @@ pub trait SenseHandler: Send + Sync + 'static {
         Err(RpcError::new(code::UNSUPPORTED, "can't read the chat back"))
     }
 
+    /// The words of each message [`Self::answered`] would count, oldest first. Senses that can say
+    /// only whether there is one keep this default.
+    fn said_after(&self, _conversation_id: &str, _after_ms: u64) -> Result<Vec<String>, RpcError> {
+        Err(RpcError::new(code::UNSUPPORTED, "can't read the chat back"))
+    }
+
     fn shutdown(&self, _reason: &str) {}
 }
 
@@ -285,7 +291,8 @@ impl Lines {
 }
 
 /// How long stopping waits for sends still going. #5629, 2026-12-31: as long as the host waits
-/// for a message without files; a guess for longer uploads, which a restart then can't confirm.
+/// for one short message; a guess for long texts and uploads, where a restart can't confirm the
+/// part that was on its way.
 const STOP_WAITS: Duration = Duration::from_secs(15);
 
 struct State {
@@ -1113,8 +1120,14 @@ fn handle_request(shared: &Shared, name: &str, params: &Value) -> Result<Value, 
         method::ANSWERED => {
             let chat = params["conversation_id"].as_str().unwrap_or_default();
             let after = params["after_ms"].as_u64().unwrap_or_default();
-            let answered = shared.handler.answered(chat, after);
-            answered.map(|answered| json!({ "answered": answered }))
+            match shared.handler.said_after(chat, after) {
+                Ok(said) => Ok(json!({ "answered": !said.is_empty(), "said": said })),
+                Err(e) if e.code == code::UNSUPPORTED => {
+                    let answered = shared.handler.answered(chat, after);
+                    answered.map(|answered| json!({ "answered": answered }))
+                }
+                Err(e) => Err(e),
+            }
         }
         method::REPAIR => shared.handler.repair().map(|says| json!({ "says": says })),
         other => Err(RpcError::new(

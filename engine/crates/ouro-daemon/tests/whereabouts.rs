@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const WAIT: Duration = Duration::from_secs(20);
+const WAIT: Duration = crate::patience::PATIENCE;
 
 /// The iMessage plugin's side: what it was asked to locate, and what it answers.
 struct FindMy {

@@ -27,7 +27,7 @@ In Ouroboros v2, core `engine/` contains zero trip-ledger code. Bundles using Tr
 
 ## v1 to v2 Cutover Steps
 
-1. Run `ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json` and verify `<bundle>/trips/` is detected cleanly.
+1. Run `ouro doctor --agent <agent> --json` and verify `<bundle>/trips/` is detected cleanly.
 2. Pin and enable `trips` from `plugins/marketplace.json` in `plugins.lock.json` and `agent.json`.
 3. Import any existing v1 `trips/ledger.json` private key into the agent's vault (`runtime/config`) and verify every existing record under `trips/records/` decrypts cleanly via `trip_read(view="list")` and `trip_read(view="record")` using `RSA_PKCS1_OAEP_PADDING`.
 4. Verify a round-trip preview-then-apply edit (`trip_leg_mutate(mode="preview")` -> `mode="apply"`) and `trip_read(view="calendar")` before retiring the v1 bundle runtime.

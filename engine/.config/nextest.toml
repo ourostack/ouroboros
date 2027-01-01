@@ -2,3 +2,8 @@
 [[profile.default.overrides]]
 filter = 'test(/^copies::/) | test(/^search_pile::/)'
 priority = 50
+
+# It searches on four threads, so it takes the place of four tests and doesn't slow the ones beside it.
+[[profile.default.overrides]]
+filter = 'test(=search_pile::a_big_pile_gives_up_what_matters_and_every_warning)'
+threads-required = 4

@@ -27,6 +27,7 @@ use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager,
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -344,6 +345,7 @@ pub struct VoiceHandler {
     talks: Mutex<HashMap<String, Talk>>,
     /// Woken when one of them has something for the agent.
     talk_news: Condvar,
+    paused: AtomicBool,
 }
 
 impl VoiceHandler {
@@ -373,6 +375,7 @@ impl VoiceHandler {
             agent_id: OnceLock::new(),
             talks: Mutex::new(HashMap::new()),
             talk_news: Condvar::new(),
+            paused: AtomicBool::new(false),
         }
     }
 
@@ -557,6 +560,11 @@ impl VoiceHandler {
             self.wait_written(call_id);
             self.tell_the_end(client, call_id);
         }
+        // What is still held for the agent on any other call.
+        let calls: Vec<String> = lock(&self.calls).keys().cloned().collect();
+        for call_id in &calls {
+            self.tell_held(client, call_id, false);
+        }
         // What came of a call that ended while the host was away can still be there too.
         self.outbox.wait_settled_for(LAST_MESSAGE);
     }
@@ -573,8 +581,8 @@ impl VoiceHandler {
         if let Some(call) = lock(&self.calls).get_mut(call_id) {
             (call.opening, call.let_in) = (None, None);
         }
-        let over = lock(&self.talks).remove(call_id);
-        let news = over.as_ref().and_then(|talk| talk.news(Instant::now()));
+        let mut over = lock(&self.talks).remove(call_id);
+        let news = over.as_mut().and_then(|talk| talk.news(Instant::now()));
         let (Some(news), Some(caller)) = (news, over.as_ref().and_then(Talk::caller)) else {
             return;
         };
@@ -655,7 +663,7 @@ impl VoiceHandler {
         }
         loop {
             let now = Instant::now();
-            let Some(talk) = talks.get(&call_id) else {
+            let Some(talk) = talks.get_mut(&call_id) else {
                 return gone();
             };
             let left = deadline.saturating_duration_since(now);
@@ -764,6 +772,16 @@ impl VoiceHandler {
         let words = opening.clone();
         let (why, asked_as) = (purpose.clone(), key.clone());
         let dial = || {
+            if self.paused.load(Ordering::SeqCst) {
+                self.telemetry.emit(
+                    TelemetryEvent::new("sense_voice", "call_paused", Level::Info, now_ms())
+                        .attr("to", to),
+                );
+                return Err(RpcError::new(
+                    code::TERMINAL,
+                    "voice_place_call refused: the agent or voice is paused; resume before placing a new call",
+                ));
+            }
             if let Some(words) = &words {
                 self.control.get_ready(words);
             }
@@ -804,8 +822,9 @@ impl VoiceHandler {
 
     /// Sends a caller's words (or the call's connection) to the host as an inbound turn, without
     /// waiting for it. Until the opening is over they are held, and then go together. A lost
-    /// connection only delays them, in order. Words the host never takes
-    /// are logged, never dropped: a call the mind never hears is a broken call.
+    /// connection or a restart of the sense only delays them, in
+    /// order. Words the host turns down for good are logged: a call the mind never hears is a broken
+    /// call.
     pub fn deliver(&self, client: &Arc<SenseClient>, params: &InboundParams) {
         let mut params = params.clone();
         let call_id = &params.conversation_id;
@@ -857,9 +876,15 @@ impl VoiceHandler {
         gave_up
     }
 
-    /// Sends what an earlier run of the sense couldn't, and keeps what this one can't in `folder`.
-    pub(crate) fn resume(&self, client: &Arc<SenseClient>, folder: std::path::PathBuf) {
-        self.outbox.resume(client, folder);
+    /// Keeps what the host hasn't answered for in `folder` from now on, and brings what an earlier
+    /// run of the sense left there, for [`Self::resume`].
+    pub(crate) fn keep_in(&self, folder: std::path::PathBuf) -> Vec<InboundParams> {
+        self.outbox.keep_in(folder)
+    }
+
+    /// Sends what an earlier run of the sense couldn't.
+    pub(crate) fn resume(&self, client: &Arc<SenseClient>, left: Vec<InboundParams>) {
+        self.outbox.resume(client, left);
     }
 
     /// Lets the model talk to a caller once the host has let them in. One it doesn't is a call
@@ -1054,13 +1079,19 @@ impl VoiceHandler {
             self.outbox.over(call_id);
             return;
         }
+        self.tell_held(client, call_id, true);
+        self.outbox.over(call_id);
+    }
+
+    fn tell_held(&self, client: &Arc<SenseClient>, call_id: &str, hung_up: bool) {
+        if lock(&self.talks).contains_key(call_id) {
+            return;
+        }
         let mut calls = lock(&self.calls);
         let opening = calls.get_mut(call_id).and_then(|c| c.opening.take());
-        if let Some(message) = opening.and_then(|mut o| o.hung_up()) {
+        if let Some(message) = opening.and_then(|mut o| o.ended(hung_up)) {
             self.outbox.send(client, message);
         }
-        drop(calls);
-        self.outbox.over(call_id);
     }
 
     fn opening_over(&self, call_id: &str, said: bool) {
@@ -1717,6 +1748,14 @@ fn health_at(url: &str) -> Result<(u16, Option<String>), String> {
 }
 
 impl SenseHandler for VoiceHandler {
+    fn pause(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+        self.telemetry.emit(
+            TelemetryEvent::new("sense_voice", "pause_changed", Level::Info, now_ms())
+                .attr("paused", paused),
+        );
+    }
+
     /// Asks this sense's public address, where Twilio brings calls, and checks this process is
     /// what answers. It calls nobody.
     fn probe(&self) -> Result<String, RpcError> {

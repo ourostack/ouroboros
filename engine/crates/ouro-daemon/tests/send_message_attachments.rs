@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const WAIT: Duration = Duration::from_secs(20);
+const WAIT: Duration = crate::patience::PATIENCE;
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\ndelivery-photo";
 const CHAT: &str = "chat-owner";
 

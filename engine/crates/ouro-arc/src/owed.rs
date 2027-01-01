@@ -700,10 +700,13 @@ impl ArcStore {
                     [outage_flag(replay_key)],
                 )?;
                 // The bound counts the attempts since the last step.
+                let ran_on = crate::journals::ran_on_kept("?2");
                 c.execute(
-                    "UPDATE inbound_journal SET received_at_ms = ?1, \
-                     payload = json_set(json_remove(payload, '$.alive_ms'), '$.stepped', ?2) \
-                     WHERE idempotency_key = ?3",
+                    &format!(
+                        "UPDATE inbound_journal SET received_at_ms = ?1, payload = \
+                         json_set(json_remove(payload, '$.alive_ms'), '$.stepped', ?2, {ran_on}) \
+                         WHERE idempotency_key = ?3"
+                    ),
                     params![now, stepped(attempts), replay_key],
                 )?;
             }

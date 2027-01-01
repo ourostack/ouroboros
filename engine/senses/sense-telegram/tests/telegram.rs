@@ -1,4 +1,4 @@
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, ComposedUi, ContentBlock, Decision, Frame,
     HealthStatus, HostMeta, Limits, NullSink, OffsetFile, OutboundKind, OutboundParams,
@@ -216,7 +216,7 @@ fn a_button_answer_goes_to_the_cards_topic_or_main_chat() {
     cfg.allow_loopback_http = true;
     let sense =
         TelegramSense::start(cfg, "tok-tg", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
 
     for (index, topic_flag, expected_thread) in [
@@ -249,7 +249,7 @@ fn a_button_answer_goes_to_the_cards_topic_or_main_chat() {
         };
         assert!(host.push(method::OUTBOUND, &card, Some(60 + index)));
         assert!(matches!(
-            host.recv(Duration::from_secs(2)),
+            host.next(),
             Some(Frame::Response { outcome: Ok(_), .. })
         ));
         let callback = {
@@ -285,10 +285,7 @@ fn a_button_answer_goes_to_the_cards_topic_or_main_chat() {
             .send_string(&update.to_string())
             .unwrap();
         assert_eq!(response.status(), 200);
-        let Frame::Request { params, .. } = host
-            .recv_method(method::INBOUND, Duration::from_secs(2))
-            .unwrap()
-        else {
+        let Frame::Request { params, .. } = host.next_method(method::INBOUND).unwrap() else {
             panic!("expected inbound button press");
         };
         assert_eq!(params["content_blocks"][0]["kind"], "approval_answer");
@@ -303,7 +300,7 @@ fn a_button_answer_goes_to_the_cards_topic_or_main_chat() {
         };
         assert!(host.push(method::OUTBOUND, &answer, Some(70 + index)));
         assert!(matches!(
-            host.recv(Duration::from_secs(2)),
+            host.next(),
             Some(Frame::Response { outcome: Ok(_), .. })
         ));
         let calls = tg_calls.lock().unwrap();
@@ -331,7 +328,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
     cfg.allow_loopback_http = true;
     let sense =
         TelegramSense::start(cfg, "tok-tg", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let listen = sense.local_addr().unwrap();
 
     // Wrong webhook secret returns 401.
@@ -358,7 +355,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
     assert_eq!(resp.status(), 200);
 
     let frame = host
-        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .next_method(method::INBOUND)
         .expect("inbound message should reach host");
     let Frame::Request { params, .. } = frame else {
         panic!("expected request");
@@ -401,7 +398,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
     };
     assert!(host.push(method::OUTBOUND, &out, Some(60)));
     assert!(matches!(
-        host.recv(Duration::from_secs(2)),
+        host.next(),
         Some(Frame::Response {
             id: 60,
             outcome: Ok(_)
@@ -427,7 +424,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
     };
     assert!(host.push(method::ACTION_AUTHORIZE, &auth, None));
     let res = host
-        .recv_method(method::ACTION_RESULT, Duration::from_secs(2))
+        .next_method(method::ACTION_RESULT)
         .expect("channel.delete should produce ActionResult after authorization");
     let Frame::Notification { params, .. } = res else {
         panic!("expected notification");
@@ -461,7 +458,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
     };
     assert!(host.push(method::OUTBOUND, &s1, Some(61)));
     assert!(matches!(
-        host.recv(Duration::from_secs(2)),
+        host.next(),
         Some(Frame::Response {
             id: 61,
             outcome: Ok(_)
@@ -476,7 +473,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
     };
     assert!(host.push(method::OUTBOUND, &more, Some(610)));
     assert!(matches!(
-        host.recv(Duration::from_secs(2)),
+        host.next(),
         Some(Frame::Response {
             id: 610,
             outcome: Ok(_)
@@ -508,7 +505,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
     };
     assert!(host.push(method::OUTBOUND, &s2, Some(62)));
     assert!(matches!(
-        host.recv(Duration::from_secs(2)),
+        host.next(),
         Some(Frame::Response {
             id: 62,
             outcome: Ok(_)
@@ -557,7 +554,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
     };
     assert!(host.push(method::OUTBOUND, &big_ui, Some(63)));
     assert!(matches!(
-        host.recv(Duration::from_secs(2)),
+        host.next(),
         Some(Frame::Response {
             id: 63,
             outcome: Ok(_)
@@ -596,7 +593,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
         .unwrap();
     assert_eq!(cb_resp.status(), 200);
     let cb_frame = host
-        .recv_method(method::INBOUND, Duration::from_secs(2))
+        .next_method(method::INBOUND)
         .expect("resolved approval callback should reach host");
     let Frame::Request { params: cbp, .. } = cb_frame else {
         panic!("expected request");
@@ -687,7 +684,7 @@ fn a_refused_poll_is_reported_and_clears_once_telegram_hands_over_messages() {
     let sense =
         TelegramSense::start(cfg, "tok-tg", Arc::new(connector), Arc::new(NullSink)).unwrap();
     let reaches = |want: HealthStatus| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + PATIENCE;
         while sense.client().health().0 != want && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -748,7 +745,7 @@ fn a_file_going_up_holds_up_no_other_message() {
     cfg.allow_loopback_http = true;
     let sense =
         TelegramSense::start(cfg, "tok-tg", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bill.pdf");
     std::fs::write(&path, b"%PDF-1.7").unwrap();
@@ -778,17 +775,17 @@ fn a_file_going_up_holds_up_no_other_message() {
     send(901, "1", true);
     send(902, "1", false);
     send(903, "2", false);
-    is_going.recv_timeout(Duration::from_secs(10)).unwrap();
+    is_going.recv_timeout(PATIENCE).unwrap();
     send(904, "2", true);
     for id in [903, 904] {
-        let answer = host.recv_response(id, Duration::from_secs(10));
+        let answer = host.next_response(id);
         assert!(matches!(answer, Some(Ok(_))), "{id}: {answer:?}");
     }
     let early = host.recv_response(902, Duration::from_millis(200));
     assert!(early.is_none(), "{early:?}");
     release.send(()).unwrap();
     for id in [901, 902] {
-        let answer = host.recv_response(id, Duration::from_secs(10));
+        let answer = host.next_response(id);
         assert!(matches!(answer, Some(Ok(_))), "{id}: {answer:?}");
     }
     sense.stop();

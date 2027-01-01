@@ -43,6 +43,9 @@ mod minder;
 mod models_cli;
 mod no_roster;
 mod ouro_update;
+#[cfg(test)]
+#[path = "../../../test-support/patience.rs"]
+mod patience;
 mod peer_board_cli;
 mod previous;
 pub mod printing;
@@ -1090,7 +1093,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "obligations",
         aliases: &["promises"],
-        summary: "List the promises the agent made, open ones by default, newest first, optionally to one friend, or show one in full",
+        summary: "List the promises older versions kept, open ones by default, newest first, optionally to one friend, or show one in full. What people ask for now is on desk cards",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -3003,7 +3006,8 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         {
             host.get_ready_for_files();
         }
-        // Before anything can arrive or fall due.
+        // Before anything can arrive or fall due, so the first turn sees them.
+        daemon.put_old_asks_on_cards();
         ouro_arc::close_state(&root);
         let beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
         let custom_sock = flag(p, "sense-socket");

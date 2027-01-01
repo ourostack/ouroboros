@@ -22,7 +22,7 @@ use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -236,8 +236,7 @@ impl Shelf {
 /// Only the agent's own cards, without peer boards, passages or logs.
 #[derive(Default)]
 pub(super) struct OpenCards {
-    pub updated: BTreeMap<String, Option<u64>>,
-    pub paused: HashSet<String>,
+    pub ids: BTreeSet<String>,
     /// Every card read, finished and paused ones too.
     pub known: Vec<String>,
     pub partial: bool,
@@ -397,7 +396,7 @@ impl OpenCards {
         let mut open = Self::default();
         let mut folders = BTreeMap::new();
         let partial = visit_folders(root, |id, dir| {
-            // Like obligations::keeper, the first readable card owns this id, even if closed.
+            // The first readable card owns this id, even if closed.
             let std::collections::btree_map::Entry::Vacant(entry) = folders.entry(id) else {
                 return;
             };
@@ -418,15 +417,10 @@ impl OpenCards {
             let id = entry.key();
             match page.field("status").as_deref() {
                 Some(status) if closed(status) => return,
-                Some("paused") => {
-                    open.paused.insert(id.clone());
-                }
+                Some("paused") => {}
                 None | Some("") => open.partial = true,
                 Some(_) => {
-                    let updated = page
-                        .field("updated")
-                        .and_then(|at| ouro_arc::parse_iso8601_utc_ms(&at).ok());
-                    open.updated.insert(id.clone(), updated);
+                    open.ids.insert(id.clone());
                 }
             }
             visit(id, entry.get(), &page);
@@ -1146,11 +1140,8 @@ mod tests {
                 fs::create_dir_all(&dir).unwrap();
                 let body = "## Steps\n\n| Step | State |\n|---|---|\n| paint | pending |\n"
                     .replace('\n', ending);
-                let raw = format!(
-                    "---\ntitle: 'Paint the gate'\nstatus: {status}\n\
-                     updated: 2026-12-20T14:30:00Z\n---\n"
-                )
-                .replace('\n', ending)
+                let raw = format!("---\ntitle: 'Paint the gate'\nstatus: {status}\n---\n")
+                    .replace('\n', ending)
                     + &body;
                 let path = dir.join("task.md");
                 fs::write(&path, &raw).unwrap();
@@ -1162,10 +1153,7 @@ mod tests {
             let (open, folders) = OpenCards::read(root, |_, _, _| {});
             assert!(!open.partial, "{ending:?}");
             assert_eq!(folders.len(), 4);
-            assert_eq!(open.updated.len(), 1);
-            assert_eq!(open.updated["site/open"], Some(1_797_777_000_000));
-            assert_eq!(open.paused.len(), 1);
-            assert!(open.paused.contains("site/paused"));
+            assert!(open.ids.iter().eq(["site/open"]));
         }
         for malformed in [
             "status: processing\n",
@@ -1212,8 +1200,7 @@ mod tests {
             }
         }
         let (open, folders) = OpenCards::read(root, |_, _, _| {});
-        let ids: Vec<_> = open.updated.keys().map(String::as_str).collect();
-        assert_eq!(ids, ["site/fallback", "site/open"]);
+        assert!(open.ids.iter().eq(["site/fallback", "site/open"]));
         assert!(open.partial);
         assert!(open.known.contains(&"site/paused".to_string()));
         assert_eq!(folders["site/paused"], root.join("desk/site/paused"));
@@ -1246,7 +1233,7 @@ mod tests {
         let mixed = json!({"desks": {"ok": root.join("team"), "bad": 1}});
         fs::write(config, mixed.to_string()).unwrap();
         let open = read();
-        assert!(open.partial && open.updated.contains_key("site/launch"));
+        assert!(open.partial && open.ids.contains("site/launch"));
     }
 
     #[test]

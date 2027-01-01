@@ -744,6 +744,17 @@ fn a_request_sent_before_a_response_is_kept_for_the_next_recv() {
 }
 
 #[test]
+fn a_heartbeat_does_not_stand_in_for_the_next_frame() {
+    let (host, connector) = MockHost::new("secret", Limits::default(), false);
+    let mut plugin = raw_plugin(&connector);
+    plugin
+        .send(&Frame::notification(method::HEALTH, &json!({})))
+        .unwrap();
+    plugin.send(&Frame::ok(7, &json!({"ok": true}))).unwrap();
+    assert!(matches!(host.next(), Some(Frame::Response { id: 7, .. })));
+}
+
+#[test]
 fn shutdown_during_handshake_does_not_hang_when_host_replies_or_stalls() {
     use ouro_sense_sdk::transport::{Connection, FrameReader, FrameWriter, duplex};
     use std::sync::mpsc;

@@ -1,0 +1,1 @@
+Pausing an agent or its voice now refuses new outgoing phone calls, with guidance to resume first. People already on a call or calling in still receive answers and the normal greeting; existing calls can still be transferred, sent key tones, or ended. A call whose dialing already began is left alone.

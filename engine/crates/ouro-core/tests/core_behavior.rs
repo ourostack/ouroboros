@@ -1,3 +1,4 @@
+use crate::patience::PATIENCE;
 use ouro_core::breaker::*;
 use ouro_core::exec::*;
 use ouro_core::hooks::*;
@@ -11,6 +12,10 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// How long to wait for a lease's heartbeat. A heartbeat that ignored the test's short lease could
+/// still beat every 30 s, so [`PATIENCE`] would let it pass.
+const HEARTBEAT_PATIENCE: Duration = Duration::from_secs(20);
 
 struct Scripted {
     replies: Mutex<VecDeque<Vec<ModelEvent>>>,
@@ -3128,7 +3133,6 @@ fn expired_lease_never_supersedes_live_same_host_pid_while_dead_and_remote_recov
 fn heartbeat_renewal_retries_transient_store_errors_and_continues_renewing() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     struct FlakyHeartbeatStore {
         inner: MemoryApprovalStore,
@@ -3239,7 +3243,7 @@ fn heartbeat_renewal_retries_transient_store_errors_and_continues_renewing() {
             }
             self.clock.advance(100);
             if let Some(rx) = self.renewed_rx.lock().unwrap().take()
-                && rx.recv_timeout(Duration::from_secs(5)).is_ok()
+                && rx.recv_timeout(HEARTBEAT_PATIENCE).is_ok()
             {
                 self.saw_renewal.store(true, Ordering::SeqCst);
             }
@@ -6352,7 +6356,6 @@ fn legacy_missing_step2_crash_after_pending_to_executing_cas_recovers_interrupte
 fn live_expiring_owner_blocks_concurrent_expiry_without_commit_history() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     // Legacy unit Expiring JSON (`{"stage":"expiring"}`) deserializes cleanly as unowned/expired.
     let legacy_expiring: ApprovalStage = serde_json::from_str(r#"{"stage":"expiring"}"#).unwrap();
@@ -6497,7 +6500,7 @@ fn live_expiring_owner_blocks_concurrent_expiry_without_commit_history() {
          -> Result<(), HistoryCommitError> {
             let _ = entered_tx.send(());
             release_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(PATIENCE)
                 .expect("Process 1 commit_history release signal");
             p1_commits_ref.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -6514,7 +6517,7 @@ fn live_expiring_owner_blocks_concurrent_expiry_without_commit_history() {
     });
 
     entered_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PATIENCE)
         .expect("Process 1 reserved Pending -> Expiring and reached commit_history");
 
     let mid_b = shared_store
@@ -6732,7 +6735,7 @@ fn live_expiring_owner_blocks_concurrent_expiry_without_commit_history() {
          -> Result<(), HistoryCommitError> {
             let _ = solo_entered_tx.send(());
             solo_release_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(PATIENCE)
                 .expect("standalone Process 1 commit_history release signal");
             solo_p1_commits_ref.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -6749,7 +6752,7 @@ fn live_expiring_owner_blocks_concurrent_expiry_without_commit_history() {
     });
 
     solo_entered_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PATIENCE)
         .expect("standalone Process 1 reserved Pending -> Expiring");
 
     let solo_p2_commits = AtomicUsize::new(0);
@@ -7465,7 +7468,6 @@ fn legacy_predecessor_order_uses_current_turn_history_and_created_at_never_expir
 fn legacy_unlinked_successor_blocks_concurrent_predecessor_recovery() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     struct MixedTools {
         pay_runs: AtomicUsize,
@@ -7670,7 +7672,7 @@ fn legacy_unlinked_successor_blocks_concurrent_predecessor_recovery() {
              -> Result<(), HistoryCommitError> {
                 let _ = p1_entered_tx.send(());
                 p1_release_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(PATIENCE)
                     .expect("Process 1 commit_history release signal");
                 p1_commits_ref.fetch_add(1, Ordering::SeqCst);
                 Ok(())
@@ -7687,7 +7689,7 @@ fn legacy_unlinked_successor_blocks_concurrent_predecessor_recovery() {
         });
 
         p1_entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PATIENCE)
             .expect("Process 1 discovered legacy A and reserved Expiring on B");
 
         let b_mid = shared_store
@@ -8532,7 +8534,6 @@ fn executed_ownership_cas_blocks_stale_and_concurrent_recovery() {
 fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     struct PauseBeforeCompareAndSwapManyStore {
         inner: Arc<MemoryApprovalStore>,
@@ -8567,7 +8568,7 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
                     let _ = tx.send(());
                 }
                 if let Some(rx) = self.release_rx.lock().unwrap().take() {
-                    rx.recv_timeout(Duration::from_secs(5))
+                    rx.recv_timeout(PATIENCE)
                         .expect("release signal before compare_and_swap_many");
                 }
             }
@@ -8722,7 +8723,7 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
         });
 
         p2_reached_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PATIENCE)
             .expect("Process 2 observed unexpired (A@1, B@1) and paused before pair CAS");
 
         let (p1_in_commit_tx, p1_in_commit_rx) = mpsc::channel();
@@ -8759,7 +8760,7 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
              -> Result<(), HistoryCommitError> {
                 let _ = p1_in_commit_tx.send(());
                 p1_release_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(PATIENCE)
                     .expect("Process 1 commit_history release signal");
                 p1_commits_ref.fetch_add(1, Ordering::SeqCst);
                 Ok(())
@@ -8776,7 +8777,7 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
         });
 
         p1_in_commit_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PATIENCE)
             .expect("Process 1 reserved BOTH (B@2, A@2) as Expiring and entered commit_history");
 
         let mid_a = shared_store.get_with_generation(&cp_a.id).unwrap().unwrap();
@@ -8900,7 +8901,7 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
         });
 
         p1_reached_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PATIENCE)
             .expect("Process 1 observed expired (B@1, A@1) and paused before pair CAS");
 
         let (p2_in_commit_tx, p2_in_commit_rx) = mpsc::channel();
@@ -8937,7 +8938,7 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
              -> Result<(), HistoryCommitError> {
                 let _ = p2_in_commit_tx.send(());
                 p2_release_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(PATIENCE)
                     .expect("Process 2 commit_history release signal");
                 p2_commits_ref.fetch_add(1, Ordering::SeqCst);
                 Ok(())
@@ -8954,7 +8955,7 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
         });
 
         p2_in_commit_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PATIENCE)
             .expect("Process 2 won live-successor pair CAS and entered commit_history");
 
         let mid_a = shared_store.get_with_generation(&cp_a.id).unwrap().unwrap();
@@ -9131,7 +9132,6 @@ fn atomic_pair_cas_excludes_live_successor_vs_expired_dual_recovery_both_orders(
 fn executed_lease_heartbeat_starts_before_initial_commit_and_fences_stall_takeover() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     struct RenewalControlStore {
         inner: Arc<MemoryApprovalStore>,
@@ -9290,7 +9290,7 @@ fn executed_lease_heartbeat_starts_before_initial_commit_and_fences_stall_takeov
                 // Executed heartbeat to renew BEFORE initial commit_history returns.
                 clock_for_commit.advance(100);
                 renewed_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(HEARTBEAT_PATIENCE)
                     .expect("Executed heartbeat must actively renew during initial commit_history");
                 // Advance to 1_180 — strictly past the original 1_150 lease expiry, proving
                 // only the active pre-commit heartbeat preserved ownership!
@@ -9385,7 +9385,7 @@ fn executed_lease_heartbeat_starts_before_initial_commit_and_fences_stall_takeov
                 if n == 0 {
                     let _ = entered_tx.send(());
                     release_rx
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(PATIENCE)
                         .expect("release stalled initial commit_history");
                 }
                 Ok(())
@@ -9404,7 +9404,7 @@ fn executed_lease_heartbeat_starts_before_initial_commit_and_fences_stall_takeov
         });
 
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PATIENCE)
             .expect("Process 1 won Executed CAS and entered initial commit_history");
 
         let p1_owned = shared_inner.get_with_generation(&cp_a.id).unwrap().unwrap();
@@ -9491,7 +9491,7 @@ fn executed_ownership_loss_during_drive_cancels_inflight_model_and_fences_tools_
             if let Some(tx) = self.entered_tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + HEARTBEAT_PATIENCE;
             while Instant::now() < deadline {
                 if cancel.is_cancelled() {
                     self.saw_cancel.store(true, Ordering::SeqCst);
@@ -9783,7 +9783,7 @@ fn executed_ownership_loss_during_drive_cancels_inflight_model_and_fences_tools_
         });
 
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PATIENCE)
             .expect("Process 1 entered drive() model call");
 
         // Process 2 takes over Executed ownership mid-drive (retry briefly in case heartbeat
@@ -10309,7 +10309,6 @@ fn commit_history_receives_ownership_fence_and_maps_ownership_lost_to_already_cl
 fn live_successor_pending_hold_blocks_fresh_generation_claim_until_atomic_retire_and_unhold() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     struct CountingPayTool(Arc<AtomicUsize>);
     impl ToolExecutor for CountingPayTool {
@@ -10418,7 +10417,7 @@ fn live_successor_pending_hold_blocks_fresh_generation_claim_until_atomic_retire
                 *p1_seen_fence_ref.lock().unwrap() = fence.cloned();
                 let _ = entered_tx.send(());
                 release_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(PATIENCE)
                     .expect("release Process 1 live-successor commit");
                 Ok(())
             };
@@ -10435,7 +10434,7 @@ fn live_successor_pending_hold_blocks_fresh_generation_claim_until_atomic_retire
         });
 
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PATIENCE)
             .expect("Process 1 reserved (A@2, B@2 with pending_hold) and entered commit_history");
 
         let mid_a = store.get_with_generation(&cp_a.id).unwrap().unwrap();
@@ -11062,7 +11061,7 @@ fn parallel_read_workers_verify_ownership_fence_before_each_tool_execute() {
             // between heartbeat ticks and refuses to dispatch the stale read!
             if std::thread::current().name() == Some("ouro-tool") {
                 if let Some(rx) = self.takeover_done_rx.lock().unwrap().take() {
-                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                    let _ = rx.recv_timeout(PATIENCE);
                 }
                 if let Some(tx) = self.worker_checked_tx.lock().unwrap().take() {
                     let _ = tx.send(());
@@ -11296,7 +11295,6 @@ fn parallel_read_workers_verify_ownership_fence_before_each_tool_execute() {
 fn freshly_created_successor_carries_pending_hold_until_atomic_retire_and_unhold() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     struct CountingPayTool(Arc<AtomicUsize>);
     impl ToolExecutor for CountingPayTool {
@@ -11437,7 +11435,7 @@ fn freshly_created_successor_carries_pending_hold_until_atomic_retire_and_unhold
                     *p1_seen_fence_ref.lock().unwrap() = fence.cloned();
                     let _ = entered_tx.send(());
                     release_rx
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(PATIENCE)
                         .expect("release Process 1 commit_history");
                 }
                 Ok(())
@@ -11454,11 +11452,9 @@ fn freshly_created_successor_carries_pending_hold_until_atomic_retire_and_unhold
             (report, p1_h)
         });
 
-        entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|e| {
-                panic!("{label}: Process 1 did not reach post-put(B) commit_history: {e}")
-            });
+        entered_rx.recv_timeout(PATIENCE).unwrap_or_else(|e| {
+            panic!("{label}: Process 1 did not reach post-put(B) commit_history: {e}")
+        });
 
         // Process 2 discovers newly created B while Process 1 is paused inside commit_history!
         let all_mid = store.list_session(&cfg().session_id).unwrap();
@@ -12926,7 +12922,10 @@ fn a_block_type_this_version_does_not_know_still_loads_and_is_never_sent() {
 fn half_a_models_reason_never_reads_as_all_of_it() {
     let said = |words: &str| {
         let why = ouro_core::Refusal::from("cyber").saying(words);
-        why.said().unwrap().to_string()
+        match why.said() {
+            Some(ouro_core::Said::Model(said)) => said.clone(),
+            other => panic!("{other:?}"),
+        }
     };
     let whole = "a".repeat(600);
     assert_eq!(said(&whole), whole);

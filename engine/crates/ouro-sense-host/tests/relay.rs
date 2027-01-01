@@ -167,7 +167,9 @@ impl Chat {
             then(&r.get().unwrap().upgrade().unwrap(), &read)
         };
         let runner = FnRunner::new(run);
-        let rig = Arc::new(rig_on(clock, runner.clone(), |_| {}));
+        let rig = Arc::new(rig_on(clock, runner.clone(), |c| {
+            c.senses[0].remembers_sends = true;
+        }));
         assert!(seen.set(Arc::downgrade(&rig)).is_ok());
         let (client, rec) = chat_with_alice(&rig);
         client.send_inbound(&dm("k2", "is it done?")).unwrap();
@@ -1186,6 +1188,7 @@ impl Clock for LostReceipt {
 /// sends no second copy.
 #[test]
 fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
+    let key = "tool:send_message:chat-dm:home:7:d";
     let refused = [code::INTERNAL_ERROR, code::TERMINAL, code::UNCONFIRMED].map(Some);
     for code in refused.into_iter().chain([None]) {
         for in_doubt in [false, true] {
@@ -1217,7 +1220,7 @@ fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
                 chat
             };
             let from = format!("scheduled:{IN_DOUBT}1");
-            let mut item = handed(LINK, "h7");
+            let mut item = handed(LINK, key);
             if in_doubt {
                 item.from = &from;
             }
@@ -1225,7 +1228,7 @@ fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
             assert_eq!(relayed, Ok(Relayed::Handed));
             let (rig, runner) = (chat.rig.clone(), chat.runner.clone());
             assert_eq!(chat.end(), [LINK], "{code:?}");
-            let send = rig.store.get_side_effect("h7").unwrap().unwrap();
+            let send = rig.store.get_side_effect(key).unwrap().unwrap();
             if code.is_none() {
                 let ((client, rec), swept) = replaced.recv_timeout(T).unwrap();
                 assert!(rec.texts().is_empty(), "{:?}", rec.texts());
@@ -1242,7 +1245,10 @@ fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
                 }
             );
             assert!(send.receipt.is_none());
-            let line = rig.store.turn_attempt("chat:chat-dm:relay:h7").unwrap();
+            let line = rig
+                .store
+                .turn_attempt(&format!("chat:chat-dm:relay:{key}"))
+                .unwrap();
             assert_eq!(line.map(|l| l.status), Some(TurnStatus::Completed));
             // The sense comes back: nothing is sent or told again.
             let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
@@ -1398,7 +1404,7 @@ fn a_hand_off_settles_nothing_the_person_is_owed() {
 }
 
 /// Another copy of the agent that answers whatever this one is working on.
-struct AnswersFirst;
+pub struct AnswersFirst;
 
 impl Copies for AnswersFirst {
     fn alone(&self) -> bool {
@@ -1446,6 +1452,42 @@ fn a_hand_off_still_goes_when_another_copy_answers_the_person() {
     hold.release();
     assert!(rig.host.wait_idle(T));
     assert_eq!(rec.texts(), [LINK]);
+    client.shutdown();
+}
+
+/// Nobody hears that they were blocked when another copy has answered them.
+#[test]
+fn a_refused_message_another_copy_answered_is_not_told_of() {
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ran = turns.clone();
+    let hold = Arc::new(Hold::default());
+    let h = hold.clone();
+    let run = move |_: &TurnRequest, _: &mut dyn FnMut(&str)| {
+        ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        h.arrive_and_wait();
+        TurnReply::Refused {
+            reason: ouro_core::Refusal::from("cyber"),
+            already_sent: false,
+        }
+    };
+    let rig = rig_with(FnRunner::new(run), |c| {
+        let transports = vec![TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Family,
+        }];
+        c.senses
+            .push(SenseBinding::new("imessage", "tok-im", transports, true));
+    });
+    rig.host.set_copies(Arc::new(AnswersFirst));
+    let (client, rec) = connect(&rig.host, "imessage", "tok-im", text_caps());
+    assert!(client.wait_connected(T));
+    let asked = inbound("imessage", "c1", "dana-ext", "k1", "is it done?");
+    client.send_inbound(&asked).unwrap();
+    hold.wait_arrived();
+    hold.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turns.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(rec.texts().is_empty(), "{:?}", rec.texts());
     client.shutdown();
 }
 

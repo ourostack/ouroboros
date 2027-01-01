@@ -1,0 +1,1 @@
+In iMessage, Teams and Telegram, an agent can now open a folder to a chat, list what is open, and close it again as soon as someone in the family asks. Before, its turn in those chats didn't have the `open_folder` tool, so it could only do this by handing the work off as a separate job.

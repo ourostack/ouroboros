@@ -418,10 +418,15 @@ class Pieces(unittest.TestCase):
         self.assertEqual(ran["1/1"], ran[None])
         cut = [re.search(r"nextest run --workspace --locked .*--partition hash:(\d+)/(\d+)$", ran[f"{k + 1}/{q.PIECES}"][0]).groups() for k in range(q.PIECES - 1)]
         self.assertEqual(cut, [(str(k + 1), str(q.PIECES - 1)) for k in range(q.PIECES - 1)])
-        last = ran[f"{q.PIECES}/{q.PIECES}"]
-        self.assertEqual([c for c in ran[None] if c not in last], ["RAN cargo test --locked --workspace"])
-        self.assertEqual([c for c in last if c not in ran[None]], ["RAN cargo test --locked --workspace --doc"])
-        self.assertIn("RAN python3 tools/lived-in/run_lived_in.py --mode strict --bin-dir target/debug", last)
+        gate = "RAN python3 tools/lived-in/run_lived_in.py --mode strict --bin-dir target/debug"
+        # The gate's piece does nothing else (#6223), and the other pieces share the rest.
+        self.assertEqual([line.split(" --bin=")[0] for line in ran[f"{q.PIECES}/{q.PIECES}"]], ["RAN cargo build --locked", gate])
+        pieces = [line for k in range(q.PIECES) for line in ran[f"{k + 1}/{q.PIECES}"][k < q.PIECES - 1:]]
+        whole = ["RAN cargo test --locked --workspace --doc" if line == "RAN cargo test --locked --workspace" else line for line in ran[None]]
+        self.assertEqual(sorted(pieces), sorted(whole))
+        # They replace the login keychain, so nothing comes after them.
+        for of in ran.values():
+            self.assertFalse([line for line in of[:-1] if "--run-ignored only" in line])
         self.assertEqual(failed.returncode, 1, failed.stderr)
         steps = failed.stdout.splitlines()
         self.assertIn("run_lived_in.py", steps[-1])  # nothing after it ran
@@ -572,9 +577,10 @@ class Say(unittest.TestCase):
         for whole in re.search(r"cargo --config 'env\.LIBSQLITE3.+? --exact", ran)[0], "cargo clippy --workspace --all-targets --locked -- -D warnings":
             self.assertIn(whole, ran)
             self.assertIn(whole, runs)
-        for tests in "sign_ins -- --ignored", "-p ouro-vault --locked -- --ignored", "store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked":
-            self.assertIn(tests, here("../../.github/workflows/rust-v2.yml"))
-            self.assertRegex(here("queue_macos_tests.sh"), rf"(?m)^(?!#).*{re.escape(tests)}")
+        # The same tests, named to cargo-nextest, which has them compiled already.
+        for tests, here_named in ("-p ouro-daemon --locked sign_ins -- --ignored", "package(ouro-daemon) & test(/^sign_ins::/)"), ("-p ouro-vault --locked -- --ignored", "package(ouro-vault)"):
+            self.assertIn(tests, ran)
+            self.assertRegex(runs, rf"--run-ignored only -E '[^']*{re.escape(here_named)}")
 
     def test_what_the_checks_on_a_build_mean(self):
         def look(state="AWAITING_CHECKS", mac=(), others=(), whole=()):

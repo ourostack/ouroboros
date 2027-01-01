@@ -34,8 +34,7 @@ const FILES: &[(&str, &str)] = &[
     ("return.txt", "Back by train."),
 ];
 const REPLY_KEY: &str = "out:imessage:imessage:question:1";
-// As in ouro-sense-host/tests/common: outlast the host's 15 s send timeout on slow CI.
-const WAIT: Duration = Duration::from_secs(30);
+const WAIT: Duration = crate::patience::PATIENCE;
 // Match restart_resumes_turns' polling interval to notice an exited child between HTTP requests.
 const POLL: Duration = Duration::from_millis(20);
 

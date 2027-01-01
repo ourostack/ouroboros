@@ -12,7 +12,7 @@ pub(crate) use ouro_sense_host::host::RAN_MARK;
 pub(crate) const PEERS: &str = "a2a";
 
 /// Tools that say or note something and find nothing out.
-const TALK: [&str; 3] = ["send_message", "rest", "track_promise"];
+const TALK: [&str; 2] = ["send_message", "rest"];
 
 /// What a turn that answers another agent is asked to do with what they claim.
 pub(crate) const COUNT: &str = "with another agent, count receipts, not voices: you make the same \

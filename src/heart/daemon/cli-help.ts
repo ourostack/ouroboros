@@ -100,8 +100,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   rollback: {
     category: "Lifecycle",
-    description: "Go back after an update broke something: `ouro` and ouro-v2 each return to the version they had before, or name a release to take back only the program it belongs to. What went back stays there for seven days, or until `ouro update`",
-    usage: "ouro rollback [<version>] [--force]",
+    description: "Go back after an update broke something: `ouro` and ouro-v2 each return to the version they had before, or name a release to take back only the program it belongs to, or `v2` for the build ouro-v2 had before. What went back stays there for seven days, or until `ouro update`",
+    usage: "ouro rollback [<version> | v2] [--force]",
     example: "ouro rollback",
   },
   "self-update": {
@@ -321,9 +321,9 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   a2a: {
     category: "Friends",
     description: "Meet other agents: show this one's card or DID, add theirs, and write to them",
-    usage: "ouro a2a <card|identity|onboard|message|outbox|escalation|delegated-commands|serve> [--agent <name>]",
+    usage: "ouro a2a <card|identity|onboard|message|outbox|relay|escalation|delegated-commands|serve> [--agent <name>]",
     example: "ouro a2a card --agent <agent>",
-    subcommands: ["card", "identity", "onboard", "message", "outbox", "escalation", "delegated-commands", "serve"],
+    subcommands: ["card", "identity", "onboard", "message", "outbox", "relay", "escalation", "delegated-commands", "serve"],
   },
   mail: {
     category: "Auth",
@@ -446,7 +446,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   restart: {
     category: "Lifecycle",
     description: "Restart an ouro-v2 agent and its senses on the settings and program now on disk",
-    usage: "ouro restart [--agent <name>] [--json]",
+    usage: "ouro restart [--agent <name>] [--sense <name>] [--json]",
     example: "ouro restart",
   },
   mind: {
@@ -548,7 +548,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   "acp-serve": {
     category: "System",
     description: "Start the ACP frontend adapter for an Ouro agent",
-    usage: "ouro acp-serve [--agent <name>] [--friend-id <id>] [--workbench-mcp [path]] [--observe-only] (an agent on ouro-v2 takes only --agent)",
+    usage: "ouro acp-serve [--agent <name>] [--friend-id <id>] [--workbench-mcp [path]] [--observe-only] | ouro acp-serve [--agent <name>] [--trust <level>] [--lane <outward|inner>] (the second is for an agent on ouro-v2)",
     example: "ouro acp-serve --agent ouroboros",
   },
   setup: {
@@ -747,6 +747,21 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     description: "What another agent left for this machine: list it, say it arrived, or close a report it filed",
     usage: "ouro a2a outbox <list|ack|resolve> --to <card-url> [--since <cursor>] [--ids <id,id,...>] [--report <id> --version <version> --note <text>] [--identity-file <path>] [--json]",
     example: "ouro a2a outbox list --to https://peer.example/.well-known/agent-card.json",
+  },
+  "a2a relay": {
+    description: "Put an agent on a relay, so agents with no direct route can reach it, or take it off. For agents on ouro-v2",
+    usage: "ouro a2a relay <join <url>|leave> [--identity-id <id>] [--keychain-service <name>] [--plaintext-key-dir <dir>] [--agent <name>]",
+    example: "ouro a2a relay join https://relay.example --agent <agent>",
+  },
+  "a2a relay join": {
+    description: "Register an ouro-v2 agent with a relay. It reads the relay's invite from the terminal or a pipe; an agent registered there already needs none. Restart its a2a sense afterwards",
+    usage: "ouro a2a relay join <url> [--identity-id <id>] [--keychain-service <name>] [--plaintext-key-dir <dir>] [--agent <name>]",
+    example: "ouro a2a relay join https://relay.example --agent <agent>",
+  },
+  "a2a relay leave": {
+    description: "Take an ouro-v2 agent off its relay, so other agents hear that it is gone. Restart its a2a sense afterwards",
+    usage: "ouro a2a relay leave [--identity-id <id>] [--keychain-service <name>] [--plaintext-key-dir <dir>] [--agent <name>]",
+    example: "ouro a2a relay leave --agent <agent>",
   },
   "a2a escalation": {
     description: "Which friends' agents may reach the person through an agent on v1. An agent on ouro-v2 goes by its trust in the friend",

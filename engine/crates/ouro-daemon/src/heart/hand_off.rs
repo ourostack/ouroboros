@@ -13,9 +13,11 @@
 //! that restarts cut off wakes the agent first, and is left to the board only if that tells nobody.
 
 use crate::heart::asks::{self, WaitsFor};
+use crate::heart::cards::is_card;
 use crate::heart::looks;
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
+use crate::proprioception::card_words::CardDesks;
 use ouro_arc::{
     ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
     TASK_PAUSED, TASK_WATCHING,
@@ -28,13 +30,15 @@ use ouro_core::{
 };
 use ouro_hands::CompositeTools;
 use ouro_hands::alarms::brief;
+use ouro_mind::bundle::desk_roots;
 use ouro_mind::now::{NEWS_PREFIX, gist};
-use ouro_sense_host::host::Host;
+use ouro_sense_host::host::{Ask, Host};
+use ouro_sense_host::relay::About;
 use ouro_sense_sdk::InboundParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -564,12 +568,6 @@ pub(crate) fn is_job(id: &str) -> bool {
     id.starts_with(PREFIX)
 }
 
-/// Whether scheduled task `id` only tells the asker a job's news. It quotes the job, and does none
-/// of it.
-pub(crate) fn is_news_of_one(id: &str) -> bool {
-    is_of_one(id) && !is_job(id)
-}
-
 /// Whether a turn with `trust` may see `task`: a handed-off job and its wake, only with the trust
 /// it was handed off with.
 pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
@@ -776,6 +774,7 @@ SELECT json_quote(CASE WHEN r.brought AND r.parent IS NOT NULL THEN r.parent
 pub(crate) fn call(
     store: &ArcStore,
     host: Option<&Host>,
+    bundle_root: Option<&Path>,
     redactor: &SecretRedactor,
     now_ms: u64,
     input: &Value,
@@ -784,7 +783,7 @@ pub(crate) fn call(
     ctx.needs_friend("hand_off")?;
     let given = |key: &str| text(input, key).is_some();
     match (given("job"), given("say") || given("id"), given("ask")) {
-        (true, false, false) => start(store, host, now_ms, input, ctx),
+        (true, false, false) => start(store, host, bundle_root, now_ms, input, ctx),
         (false, true, false) => say(store, now_ms, input, ctx),
         (false, false, true) => ask(store, redactor, input, ctx),
         _ => Err(
@@ -798,6 +797,7 @@ pub(crate) fn call(
 fn start(
     store: &ArcStore,
     host: Option<&Host>,
+    bundle_root: Option<&Path>,
     now_ms: u64,
     input: &Value,
     ctx: &ToolContext,
@@ -846,7 +846,6 @@ fn start(
             1 => made.clone(),
             _ => format!("{made}-{nth}"),
         };
-        // On lines of its own, since only a whole line names the promise step a job takes.
         let mut prompt = format!(
             "This job was handed to you from a conversation. Do it here, on your own, until it is \
              done.\n\nThe job:\n{job}\nDone means: {done_when}\n"
@@ -913,18 +912,37 @@ fn start(
         (None, Some(_)) => "to be told to the person where they asked",
         (None, None) => "in a turn of your own, since `answer_to` names no chat",
     };
-    let unplaced = match part_of {
-        Some(_) => "",
-        None => {
+    let desk = bundle_root.filter(|root| desk_roots(root).iter().any(|(_, desk)| desk.is_dir()));
+    let cards = desk.map(|root| {
+        let named =
+            CardDesks::read(root).named(&format!("{}\n{job}", part_of.unwrap_or_default()), []);
+        let live = named.into_iter().filter(|id| is_card(root, id));
+        live.map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    let placed = match cards {
+        Some(cards) if !cards.is_empty() => {
+            format!(" Its brief and its result name the card it is for: {cards}.")
+        }
+        // A guest's chat has no desk to put it on.
+        Some(_) if words.is_some() && !ctx.trust.is_guest() => {
+            " What they asked is on no card yet: put it on one with `task_create`, in their words, \
+             then tell the job which with `id` and `say`."
+                .into()
+        }
+        _ if part_of.is_none() => {
             " You didn't say which plan this is part of: look for one, and tell the job with `id` and \
              `say`."
+                .into()
         }
+        _ => String::new(),
     };
     Ok(json!({
         "handed_off": ids,
         "next": format!(
             "It works on its own now. You are woken once each when it ends, asks something or goes \
-             quiet, {back}, so don't wait for it or look in on it. Tell the person you're on it.{unplaced}"
+             quiet, {back}, so don't wait for it or look in on it. Tell the person you're on it.{placed}"
         ),
     }))
 }
@@ -1068,6 +1086,22 @@ pub(crate) fn of_job(store: &ArcStore, session: &str) -> bool {
     job_in(session).is_some_and(|id| of(store, id).is_some())
 }
 
+/// What `job` leaves with its news, in case no model will tell it.
+fn about(job: &ScheduledTask, stopped: bool) -> Option<About> {
+    let asked_ms = job.created_at_ms?;
+    Some(About {
+        asked_ms,
+        stopped,
+        reminder: false,
+    })
+}
+
+/// [`about`] for what the job in `session` writes while it is at work.
+pub(crate) fn about_job_in(store: &ArcStore, session: &str) -> Option<About> {
+    let job = store.get_scheduled_task(job_in(session)?).ok()??;
+    about(&job.body, false)
+}
+
 /// The id of the task whose turn, or a sub-agent of it, runs in `session`.
 pub(crate) fn job_in(session: &str) -> Option<&str> {
     session.strip_prefix("scheduled:")?.split("/sub-").next()
@@ -1163,6 +1197,7 @@ pub(crate) struct Went<'a> {
     pub again: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct Refusal {
     /// The model that the job runs on.
     pub model: String,
@@ -1172,10 +1207,10 @@ pub(crate) struct Refusal {
     pub tried: Vec<TriedModel>,
 }
 
-/// `tried` with secrets hidden in what each model said.
+/// `tried` with secrets hidden in the words that came with each refusal.
 pub(crate) fn redacted(mut tried: Vec<TriedModel>, redactor: &SecretRedactor) -> Vec<TriedModel> {
     for asked in &mut tried {
-        asked.said = asked.said.take().map(|said| redactor.redact(&said));
+        asked.said = (asked.said.take()).map(|said| said.map(|words| redactor.redact(&words)));
     }
     tried
 }
@@ -1194,7 +1229,7 @@ impl Refusal {
             Some(category) => format!("The reason it gave is its category `{category}`."),
         };
         let tried: Vec<_> = (self.tried.iter().filter(|t| t.was_listed()))
-            .map(TriedModel::describe)
+            .map(TriedModel::describe_with_notice)
             .collect();
         let asked = match tried.is_empty() {
             true => format!(
@@ -1239,6 +1274,77 @@ impl Refusal {
         }
         left
     }
+}
+
+/// Puts in the chat that `task` was to write in that the model refused its turn `key`, so somebody
+/// there can hear of it. When the turn went on from a question, that is the chat `answered` it.
+/// Its words are left out, since they may be what was refused. Whether it did: not when nobody
+/// there can be told.
+pub(super) fn tell_refused(
+    host: &Host,
+    arc: &ArcStore,
+    redactor: &SecretRedactor,
+    task: &ScheduledTask,
+    answered: Option<&Ask>,
+    (key, refusal): (&str, &Refusal),
+    now_ms: u64,
+) -> Result<bool, String> {
+    let trust = resolve_task_trust(task);
+    let to = match answered {
+        Some(ask) => Some((&*ask.sense, &*ask.conversation)),
+        None => super::scheduler::reminder_target(task).filter(|_| !is_of_one(&task.id)),
+    };
+    let Some((sense, chat)) = to else {
+        return Ok(false);
+    };
+    let to = json!({"sense": sense, "conversation_id": chat});
+    let from = format!("scheduled:{}", task.id);
+    let Some((sense, asked)) = who_asked(host, &from, Some(&to), trust) else {
+        return Ok(false);
+    };
+    let history = saved_history(arc, &from);
+    let turn = crate::resume::span(&history, key)
+        .map(|(start, _, end)| &history[start..end])
+        .unwrap_or_default();
+    let set_up = (task.created_at_ms).map_or_else(String::new, |at| {
+        format!(", set up at {},", ouro_arc::format_iso8601_utc(at))
+    });
+    let (what, told) = match answered {
+        Some(ask) => (
+            format!(
+                "A job of yours{set_up} needed a yes from this chat (request {}), and went on once it \
+                 was answered or its time ran out. Then a turn of it was refused, and it went no \
+                 further.",
+                ask.number
+            ),
+            "Whoever answered may think that it is done. Tell",
+        ),
+        None => (
+            format!("A reminder of yours that was to write in this chat{set_up} was refused."),
+            "Nothing it wrote here is confirmed as delivered. If they wait for it or would \
+             miss it, tell",
+        ),
+    };
+    let text = format!(
+        "{what} This was so at {}.\n\
+         {} Such a refusal can be a mistake.\n\
+         What it was for isn't repeated here, since that may be what was refused. \
+         `list_scheduled_tasks` shows it when you give it the id `{}`, if this chat may see it.\n\
+         {told} them here, in your own words, that it was blocked and what you do instead. \
+         {NOT_AGAIN}",
+        ouro_arc::format_iso8601_utc(now_ms),
+        refusal.left(turn, 0),
+        task.id,
+    );
+    let key = format!("refused:{}", answered.map_or(key, |ask| &ask.checkpoint_id));
+    let about = task.created_at_ms.map(|asked_ms| About {
+        asked_ms,
+        stopped: answered.is_some(),
+        reminder: answered.is_none(),
+    });
+    let text = redactor.redact(&text);
+    host.put_in_chat(&sense, &asked, (&from, trust), about, &key, &text)?;
+    Ok(true)
 }
 
 /// `read` is the job as it was when the turn's prompt was written.
@@ -1867,7 +1973,8 @@ fn wake(
             format!("scheduled:{}", row.id),
             format!("job:{}:{}", row.id, row.job.news_n),
         );
-        if let Err(e) = host.put_in_chat(sense, asked, &from, trust, &key, &text) {
+        let about = about(&task.body, news.kind == Kind::Ended && news.stopped);
+        if let Err(e) = host.put_in_chat(sense, asked, (&from, trust), about, &key, &text) {
             scan.errors.push(format!("job `{}`: {e}", row.id));
             return Ok(());
         }

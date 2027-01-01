@@ -11,7 +11,6 @@ use ouro_sense_sdk::{
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 /// The mail plugin's side: what it was asked to decide. It refuses `down@example.com`.
 #[derive(Default)]
@@ -86,7 +85,7 @@ impl World {
             Arc::clone(&mail) as Arc<dyn SenseHandler>,
             Arc::new(NullSink),
         );
-        assert!(plugin.wait_connected(Duration::from_secs(20)));
+        assert!(plugin.wait_connected(crate::patience::PATIENCE));
         World {
             _dir: dir,
             root,

@@ -3131,6 +3131,72 @@ fn whoever_picks_up_hears_the_agent_as_soon_as_they_have_said_hello() {
 }
 
 #[test]
+fn a_pause_refuses_new_dials_but_not_incoming_or_already_ringing_calls() {
+    use ouro_sense_sdk::SenseHandler;
+
+    let (cloud, host, sense, _audio) = phone_line();
+    sense.handler().pause(true);
+    let refused = act(
+        &host,
+        "paused",
+        ActionName::VoicePlaceCall,
+        json!({"to": "+15550142", "key": "paused"}),
+    );
+    assert_eq!(refused["status"], "error");
+    assert_eq!(refused["error"]["code"], code::TERMINAL);
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("resume")
+    );
+    assert!(placed_calls(&cloud).is_empty());
+
+    let listen = sense.local_addr().unwrap();
+    let mut caller = dial_in(listen, "CA-IN");
+    hears_it_out(&mut caller, "open:CA-IN");
+    assert_eq!(
+        cloud.speech.lock().unwrap()[0]["input"],
+        greeting("night-desk")
+    );
+    assert!(texts(&host).1[0].contains("Hi, this is Night Desk."));
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA-IN", "answer", "Yes, I'm here."),
+        Some(1),
+    ));
+    assert!(recv_response(&host, 1, WAIT).is_ok());
+    hears_it_out(&mut caller, "resp:answer");
+    assert_eq!(cloud.speech.lock().unwrap()[1]["input"], "Yes, I'm here.");
+
+    sense.handler().pause(false);
+    let args = json!({"to": "+15550142", "key": "after-resume", "opening": "Hello."});
+    place_call(&host, "resumed", args.clone());
+    assert!(wait_until(WAIT, || sense
+        .handler()
+        .dialer()
+        .is_ringing("CA-OUT1")));
+    sense.handler().pause(true);
+    place_call(&host, "same-call", args);
+    let twiml = webhook(
+        listen,
+        "/incoming",
+        &[("CallSid", "CA-OUT1"), ("Direction", "outbound-api")],
+    );
+    let mut callee = stream(listen, "CA-OUT1", &twiml);
+    for _ in 0..2 {
+        let result = frames(&host, &[method::ACTION_RESULT])
+            .remove(method::ACTION_RESULT)
+            .unwrap();
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["result"]["outcome"], "answered");
+    }
+    assert_eq!(placed_calls(&cloud).len(), 1);
+    hears_it_out(&mut callee, "open:CA-OUT1");
+    sense.stop();
+}
+
+#[test]
 fn a_caller_hears_who_answered_at_once() {
     let (cloud, host, sense, _audio) = phone_line();
     cloud.has_read(1);
@@ -3785,21 +3851,24 @@ fn a_question_that_waits_is_spoken_about_on_the_line() {
         )
     };
     assert!(wait_until(WAIT, || notes() == (1, 0, 1)), "{:?}", notes());
-    assert!(asked.elapsed() >= Duration::from_secs(10));
+    assert!(asked.elapsed() >= Duration::from_secs(4));
     cloud.says("r2", "Still checking.", 1);
     cloud.done("r2", "completed");
     hears_it_out(&mut callee, "talk:r2");
-    assert!(wait_until(WAIT, || notes() == (1, 1, 2)), "{:?}", notes());
+    assert!(wait_until(WAIT, || notes() == (2, 0, 2)), "{:?}", notes());
+    assert!(asked.elapsed() >= Duration::from_secs(16));
+    cloud.says("r3", "Still on it.", 1);
+    cloud.done("r3", "completed");
+    hears_it_out(&mut callee, "talk:r3");
+    assert!(wait_until(WAIT, || notes() == (2, 1, 3)), "{:?}", notes());
     assert!(asked.elapsed() >= Duration::from_secs(30));
-    let told = cloud.told(3);
+    let told = cloud.told(4);
+    for note in &told[1..3] {
+        let text = note["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("still checking"), "{text}");
+    }
     assert!(
-        told[1]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("still checking")
-    );
-    assert!(
-        told[2]["output"]
+        told[3]["output"]
             .as_str()
             .unwrap()
             .contains("No answer came")
@@ -4632,6 +4701,23 @@ fn a_call_that_ended_while_the_host_was_away_is_told_of_before_the_voice_stops()
     let (inbound, said) = texts(&host);
     assert_eq!(inbound["idempotency_key"], "voice:over:CA-IN");
     assert!(said[1].contains("Tell Sam I'm late."), "{said:?}");
+}
+
+#[test]
+fn what_is_still_held_for_the_agent_goes_to_it_when_the_sense_stops() {
+    let (cloud, host, sense, _audio) = phone_line();
+    let _callee = they_pick_up(&host, &sense);
+    cloud.has_read(3);
+    cloud.they_say("hello", "Good evening, the Harbour Cafe.");
+    // The sense has it, and waits for the opening to be over.
+    no_inbound(&host, Duration::from_millis(200));
+    sense.stop();
+    let (_, said) = texts(&host);
+    let said = said.join(" ");
+    assert!(
+        said.contains("Good evening, the Harbour Cafe.") && said.contains("The line has ended"),
+        "{said}"
+    );
 }
 
 /// The daemon is stopped while the voice may hold calls: a caller is greeted, then told, and the

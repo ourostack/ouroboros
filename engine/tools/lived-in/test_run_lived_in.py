@@ -1565,6 +1565,43 @@ class LoopScenarioTests(unittest.TestCase):
                                  ["changing_results_keep_going_without_a_step_cap"])
 
 
+class RestartScenarioTests(unittest.TestCase):
+    def test_a_reminder_is_not_a_second_run_but_a_repeated_question_is(self) -> None:
+        ask = "Which pier did you say?"
+        for repeated in (False, True):
+            with self.subTest(repeated=repeated):
+                world = mock.MagicMock()
+                world.__enter__.return_value = world
+                with mock.patch.object(li, "LoopbackServer"):
+                    world.model = li.ModelMock()
+                texts = [ask, f'No word yet where they wrote it: "{ask}"\nDo I need a ticket?']
+                if repeated:
+                    texts.append(ask)
+                world.model.requests = [
+                    li.ModelRequest(n, "/chat/completions",
+                                    {"messages": [{"role": "user", "content": text}]}, {})
+                    for n, text in enumerate(texts)
+                ]
+                world.log_tail.return_value = "listening on ws://127.0.0.1:1234"
+                world.deliver.return_value = 503
+                world.bb.text_sends_of.return_value = [True]
+                world.bb.agent_bubbles_with.return_value = [True]
+                world.answer_sends.return_value = [{"status": "receipt", "attempts": 1}]
+                world.sense.pid, world.second.pid, world.daemon.pid = 1, 2, 3
+                launchd = mock.MagicMock()
+                launchd.DAEMON = "daemon"
+                launchd.restart.side_effect = lambda: (launchd.while_down() or 0, "")
+                with mock.patch.object(li, "World", return_value=world), \
+                        mock.patch.object(li, "StandInLaunchd", return_value=launchd), \
+                        mock.patch.object(li, "WebSocket"), \
+                        mock.patch.object(li, "wait_until", side_effect=lambda fn, _: fn()), \
+                        mock.patch.object(li.time, "sleep"), mock.patch.object(li.os, "utime"):
+                    result = li.scenario_ah(li.Context(Path(".")))
+                [check] = [c for c in result.checks
+                           if c.name == "a_message_sent_meanwhile_was_answered_once"]
+                self.assertEqual(check.passed, not repeated, check.detail)
+
+
 class TurnStreamTests(unittest.TestCase):
     """Scenario X's reader of the Control API's turn stream, against a stand-in that writes the
     stream a piece at a time."""

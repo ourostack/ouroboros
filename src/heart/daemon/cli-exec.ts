@@ -256,7 +256,7 @@ import {
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
 import { readJsonObject } from "./v2-bundle"
-import { agentsOnV2OnlyMachine, anyAgentIn, captureV2Command, findLiveV2Daemon, findOuroV2Binary, hasNoModel, isV2Bundle, listChoosableAgents, ouroHere, runsOnOuroV2, runV2Command, startV2Chat, V2_PROVIDERS, v2AuthArgs } from "./v2-daemon"
+import { agentsOnV2OnlyMachine, anyAgentIn, captureV2Command, findLiveV2Daemon, findOuroV2Binary, hasNoModel, isV2Bundle, listChoosableAgents, ouroHere, runA2AProgram, runsOnOuroV2, runV2Command, startV2Chat, V2_PROVIDERS, v2AuthArgs } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -743,6 +743,7 @@ type MissingAgentResolvableKind =
   | "a2a.serve"
   | "a2a.escalation"
   | "a2a.delegatedCommands"
+  | "a2a.relay"
   | "voice.join"
   | "voice.leave"
   | "voice.status"
@@ -850,6 +851,7 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "a2a.serve":
     case "a2a.escalation":
     case "a2a.delegatedCommands":
+    case "a2a.relay":
     case "mailbox.action":
     case "mailbox.handle.set":
       return "throw"
@@ -1243,9 +1245,11 @@ async function serveFromV2(command: Extract<ResolvedOuroCliCommand, { kind: "mcp
   if (v1Flag) {
     throw Object.assign(new Error(`${v1Flag} works only for agents on v1, and ${agent} runs on ouro-v2. Without it, run: ouro ${kind} --agent ${shellArg(agent)}`), { code: "v1-only-flag" })
   }
-  const friend = command.kind === "mcp-serve" && command.friendId ? ["--friend", command.friendId] : []
+  const extra = command.kind === "mcp-serve"
+    ? command.friendId ? ["--friend", command.friendId] : []
+    : [...(command.trust ? ["--trust", command.trust] : []), ...(command.lane ? ["--lane", command.lane] : [])]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
-  const exitCode = await (deps.runV2Command ?? runV2Command)(kind, [kind, "--bundle", bundleRoot, ...friend])
+  const exitCode = await (deps.runV2Command ?? runV2Command)(kind, [kind, "--bundle", bundleRoot, ...extra])
   if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "it can't be served")
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
@@ -8628,7 +8632,22 @@ async function executeA2AClientCommand(command: A2AClientCliCommand, deps: OuroC
   return message
 }
 
+/** Puts an ouro-v2 agent on a relay, or takes it off. The program reads the relay's invite from this terminal. */
+async function a2aRelay(command: Extract<A2ACliCommand, { kind: "a2a.relay" }> & { agent: string }, deps: OuroCliDeps): Promise<string> {
+  const { agent, join, keyArgs } = command
+  if (!runsOnV2(agent, deps)) {
+    throw Object.assign(new Error(`\`ouro a2a relay\` works for agents that run on ouro-v2, and ${agent} runs on v1, which uses no relay.`), { code: "needs-v2" })
+  }
+  const args = [...(join ? ["join-relay", join] : ["leave-relay"]), "--bundle", agentBundleRoot(agent, deps), ...keyArgs]
+  /* v8 ignore next -- production default: tests stand in for the program @preserve */
+  const exitCode = await (deps.runA2AProgram ?? runA2AProgram)(args)
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "its relay can't be changed")
+  if (exitCode !== 0) deps.setExitCode?.(exitCode)
+  return ""
+}
+
 async function executeA2ACommand(command: A2ACliCommand & { agent: string }, deps: OuroCliDeps): Promise<string> {
+  if (command.kind === "a2a.relay") return a2aRelay({ ...command, agent: command.agent }, deps)
   if (command.kind === "a2a.card" && runsOnV2(command.agent, deps)) return a2aCardOnV2(command, deps)
   if (command.kind === "a2a.card") {
     const { buildA2AAgentCard } = await import("../../a2a/card")
@@ -10237,6 +10256,11 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   }
 
   if (command.kind === "acp-serve") {
+    // Dropped quietly, the client would get more or less than was asked for.
+    const v2Flag = command.trust ? "--trust" : command.lane ? "--lane" : undefined
+    if (v2Flag) {
+      throw Object.assign(new Error(`${v2Flag} works only for agents on ouro-v2, and ${command.agent} runs on v1. Without it, run: ouro acp-serve --agent ${shellArg(command.agent)}`), { code: "v2-only-flag" })
+    }
     const createAcpServer = deps.createAcpServer ?? (await import("../../senses/acp-server")).createAcpServer
     const resolveFriendId = deps.resolveFrontendFriendId ?? resolveFrontendFriendId
     const friendId = await resolveFriendId({
@@ -10573,7 +10597,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     return message
   }
 
-  if (command.kind === "a2a.card" || command.kind === "a2a.onboard" || command.kind === "a2a.serve" || command.kind === "a2a.escalation" || command.kind === "a2a.delegatedCommands") {
+  if (command.kind === "a2a.card" || command.kind === "a2a.onboard" || command.kind === "a2a.serve" || command.kind === "a2a.escalation" || command.kind === "a2a.delegatedCommands" || command.kind === "a2a.relay") {
     return executeA2ACommand(command, deps)
   }
 

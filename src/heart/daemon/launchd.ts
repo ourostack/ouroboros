@@ -59,7 +59,7 @@ export function keepsV1Running(job: DaemonJobView, socketPath: string): boolean 
 /** Thrown instead of writing over another program's job under {@link DAEMON_PLIST_LABEL}. */
 export class ForeignDaemonJobError extends Error {
   constructor(readonly program: string) {
-    super(`${DAEMON_PLIST_LABEL} runs ${program}, not the ouro daemon, so ouro leaves it alone. To run both, move that job to its own label (ouro-v2 uses bot.ouro.v2.<agent>); \`ouro-v2 doctor\` shows how.`)
+    super(`${DAEMON_PLIST_LABEL} runs ${program}, not the ouro daemon, so ouro leaves it alone. To run both, move that job to its own label (ouro-v2 uses bot.ouro.v2.<agent>); \`ouro doctor\` shows how.`)
     this.name = "ForeignDaemonJobError"
   }
 }

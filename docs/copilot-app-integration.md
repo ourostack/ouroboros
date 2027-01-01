@@ -102,7 +102,7 @@ Point the client at this command:
 ouro acp-serve --agent <agent>
 ```
 
-The client's prompts run at trust level `own` on the `outward` provider lane. To choose others, point the client at `ouro-v2 acp-serve --bundle ~/AgentBundles/<agent>.ouro` with `--trust` and `--lane`.
+The client's prompts run at trust level `own` on the `outward` provider lane. To choose others, add `--trust` and `--lane` to that command.
 
 - **Below `--trust family`, the agent edits files but doesn't commit.** Its file tools edit the folder, except a repository's own files: everything in `.git`, and any folder with Git's `HEAD` file. Its shell commands read the folder and write only to `$TMPDIR`; it can build or test a copy there, with the system's own tools and no network. On a Mac those are Apple's Command Line Tools, chosen with `export DEVELOPER_DIR=/Library/Developer/CommandLineTools`: the ones inside the Xcode app don't start there. MCP servers the client declares run with whatever access the client gives them. A session opened on the agent's bundle itself follows the same rules as its chats instead. With `--trust family`, its shell commands run outside the sandbox, with your files, your network and your keychain, as your own terminal's do.
 - **Each session works in the folder its client opened.** `session/new` resolves `cwd` to the real folder it names, and the session's file and shell tools work there, not in the agent's bundle unless it is that folder. It refuses a `cwd` that is missing or not a folder, the root of the filesystem, or inside the bundle's `state/` folder, and its reply's `_meta.ouro` names the folder and the MCP servers the session took.

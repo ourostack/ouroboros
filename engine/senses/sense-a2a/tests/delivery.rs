@@ -2,7 +2,7 @@
 //! peer directory in the same conversation, and the directory itself is loaded from a file.
 
 use ouro_sense_sdk::telemetry::TelemetryEvent;
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{
     Frame, HostMeta, Limits, MemorySink, OutboundKind, OutboundParams, RpcError, SenseHandler,
     code, method,
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// What a mock server was sent, as JSON.
@@ -522,15 +522,8 @@ fn a_relay_that_fails_too_is_reported_with_both_rungs() {
 
 /// The host's answer to request `id`.
 fn answer(host: &MockHost, id: u64) -> Result<Value, RpcError> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        if let Some(Frame::Response { id: got, outcome }) = host.recv(left)
-            && got == id
-        {
-            return outcome;
-        }
-    }
-    panic!("no answer to request {id}");
+    host.next_response(id)
+        .unwrap_or_else(|| panic!("no answer to request {id}"))
 }
 
 /// A running sense and the host it talks to.
@@ -558,7 +551,7 @@ impl Agent {
             telemetry.clone(),
         )
         .unwrap();
-        assert!(sense.client().wait_connected(Duration::from_secs(3)));
+        assert!(sense.client().wait_connected(PATIENCE));
         Self {
             host,
             sense,
@@ -590,10 +583,7 @@ impl Agent {
 
     /// The next message this agent's host was given.
     fn heard(&self) -> Value {
-        match self
-            .host
-            .recv_method(method::INBOUND, Duration::from_secs(5))
-        {
+        match self.host.next_method(method::INBOUND) {
             Some(Frame::Request { params, .. }) => params,
             other => panic!("expected an inbound message, got {other:?}"),
         }
@@ -947,7 +937,7 @@ fn started(
     )
     .unwrap();
     // Stopping before the host handshake finishes leaves the client waiting on it.
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     sense.stop();
     telemetry.events()
 }

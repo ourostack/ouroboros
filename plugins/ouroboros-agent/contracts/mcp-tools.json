@@ -5,8 +5,8 @@
   "protocolVersion": "2025-11-25",
   "deliveryState": "executable-with-bundle-flag",
   "runtimeNotes": {
-    "cliInvocation": "mcp.json targets the canonical `ouro-v2 mcp-serve --agent <name>` CLI shape. In current Milestone 2/3 `ouro-cli`, pass `--bundle ~/AgentBundles/<name>.ouro --credential-file <path>` (or `--synthetic` for offline verification) until named `--agent` resolution lands in `engine/crates/ouro-cli`.",
-    "acpAlternative": "ACP clients can invoke `ouro-v2 acp-serve --bundle ~/AgentBundles/<name>.ouro` for native ACP session turns and approval handling.",
+    "cliInvocation": "mcp.json runs `ouro-v2 mcp-serve --agent <name>`, the program `ouro` installs. To set a client up by hand, use `ouro mcp-serve --agent <name>`.",
+    "acpAlternative": "ACP clients can invoke `ouro acp-serve --agent <name>` for native ACP session turns and approval handling.",
     "currentLimitations": [
       "ouro_search currently returns an empty structured placeholder until diary/journal indexing is exposed over MCP.",
       "ouro_delegate executes synchronously in an isolated delegate-N session until async background orchestration lands in ouro-daemon."
@@ -81,7 +81,7 @@
         {
           "code": "daemon-not-running",
           "means": "The Ouro daemon isn't running, so the agent never got this.",
-          "fix": "Start it with `ouro-v2 up --agent <name>`, then call send_message again."
+          "fix": "Start it with `ouro up --agent <name>`, then call send_message again."
         },
         {
           "code": "turn-timed-out",
@@ -152,7 +152,7 @@
         {
           "code": "bundle-unreadable",
           "means": "The agent bundle directory could not be read by ouro-v2.",
-          "fix": "Verify the configured bundle path and permissions, then run `ouro-v2 doctor --bundle <path> --json`."
+          "fix": "Verify the configured bundle path and permissions, then run `ouro doctor --agent <name> --json`."
         }
       ]
     },
@@ -282,7 +282,7 @@
       "consent": "person-only",
       "personOnly": {
         "reason": "You can't approve a consequential Ouroboros checkpoint on the person's behalf; an external coding agent never self-authorizes digest-bound approvals.",
-        "how": "The authorized person reviews the checkpoint id, digest, and exact action arguments and approves or denies it on their own Ouroboros approval surface or via `ouro-v2 approve`."
+        "how": "The authorized person reviews the checkpoint id, digest, and exact action arguments and approves or denies it on their own Ouroboros approval surface or via `ouro approvals decide`."
       },
       "refusal": {
         "outcome": "refused",

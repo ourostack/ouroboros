@@ -1,0 +1,2 @@
+- `ouro acp-serve` takes `--trust` and `--lane` for an agent on v2. Before, choosing either meant running `ouro-v2` yourself.
+- `ouro restart --sense <name>` restarts one sense of an agent on v2 and leaves the rest running.

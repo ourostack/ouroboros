@@ -779,27 +779,40 @@ fn a_job_starts_from_the_plan_it_is_part_of() {
 }
 
 #[test]
-fn a_job_that_opens_with_its_step_is_seen_to_have_it() {
-    let w = world(model(|_, _| Ok(say("Never read."))));
-    let ask = json!({
-        "status": "asked", "words": "Which tram is cheaper?", "createdAt": "2026-12-27T16:00:00Z",
-        "origin": {"friendId": "nora", "channel": "teams", "key": "teams:conv-nora"},
-        "steps": [{"step": "compare the fares", "done": null}, {"step": "tell her", "done": null}],
-    });
-    w.arc().put_record(KIND_OBLIGATIONS, "trams", &ask).unwrap();
+fn a_job_says_which_card_it_is_for_or_that_there_is_none() {
+    let w = world(model(|_, _| Ok(say("Tram A is 2 euros cheaper."))));
+    let card = w.root.join("desk/trips/lisbon");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
     let mut job = comparison();
-    job["job"] = json!("Promise-Step: trams#1\nPromise-Step: trams#2\nCompare tram A and tram B.");
-    let id = w.hand_off(&job).remove(0);
+    job["part_of"] = json!("trips/lisbon#getting-about");
+    let (text, _) = w.hand_off_as(Trust::Family, &job);
+    assert!(
+        text.contains("the card it is for: `trips/lisbon`."),
+        "{text}"
+    );
+    w.settle();
+    for prompt in &w.model.prompts()[..2] {
+        assert!(
+            prompt.contains("Part of: trips/lisbon#getting-about\n"),
+            "{prompt}"
+        );
+    }
 
-    let read = w
-        .tool(Trust::Family, "track_promise", &json!({"action": "list"}))
-        .0;
-    let asked = read
-        .lines()
-        .find(|l| l.contains("Which tram is cheaper?"))
-        .unwrap();
-    let has = format!("job {id}: #1 compare the fares; #2 tell her");
-    assert!(asked.contains(&has), "{asked}");
+    let mut no_card = |trust, part_of: Value| {
+        job["part_of"] = part_of;
+        let (text, is_error) = w.hand_off_as(trust, &job);
+        assert!(!is_error, "{text}");
+        text.contains("on no card yet")
+    };
+    assert!(no_card(Trust::Family, Value::Null));
+    assert!(no_card(
+        Trust::Family,
+        json!("I looked at trips/porto; nothing covers it")
+    ));
+    assert!(!no_card(Trust::Friend, Value::Null));
+    std::fs::write(card.join("task.md"), "---\nstatus: cancelled\n---\n").unwrap();
+    assert!(no_card(Trust::Family, json!("trips/lisbon")));
 }
 
 #[test]
@@ -1676,75 +1689,40 @@ fn a_job_told_more_before_its_result_was_heard_hands_the_result_over_then() {
     assert_eq!(heard.matches("Tram A it is.").count(), 1, "{heard}");
 }
 
+/// Older versions told the agent to put `Promise-Step` lines in a job. They are ordinary text now.
 #[test]
-fn a_promise_can_rest_on_a_job_until_it_is_over() {
-    let w = world(model(|_, _| Ok(say("Tram A."))));
-    let promise = json!({"content": "Tell Nora which tram", "status": "pending"});
-    w.arc()
-        .put_record(KIND_OBLIGATIONS, "nora-tram", &promise)
-        .unwrap();
-    let link = |id: &str| {
-        let link = json!({"action": "link", "id": "nora-tram", "kept_by": id});
-        w.tool(Trust::Family, "track_promise", &link)
-    };
-    let cancelled = w.hand_off(&comparison()).remove(0);
-    let (text, is_error) = link(&cancelled);
-    assert!(!is_error, "{text}");
-    w.tool(
-        Trust::Family,
-        "cancel_scheduled_task",
-        &json!({"id": cancelled}),
-    );
-    let (text, is_error) = link(&cancelled);
-    assert!(is_error && text.contains("was cancelled"), "{text}");
-
-    let finished = w.hand_off(&comparison()).remove(0);
-    w.settle();
-    let (text, is_error) = link(&finished);
-    assert!(is_error && text.contains("yours to give"), "{text}");
-}
-
-#[test]
-fn a_job_that_opens_with_a_promise_step_is_shown_doing_it_until_it_is_over() {
-    let w = world(model(|_, _| Ok(say("Looked."))));
+fn a_job_with_an_older_versions_promise_step_line_runs_and_reports_as_any_other() {
+    let w = world(model(|_, _| Ok(say("Tram A is cheaper."))));
     let ask = json!({"status": "asked", "words": "Compare the trams and book one",
-        "steps": [{"step": "compare fares", "done": null}, {"step": "book seats", "done": null},
-            {"step": "check times", "done": null}],
+        "steps": [{"step": "compare fares", "done": null}, {"step": "book seats", "done": null}],
         "createdAt": "2026-12-27T16:59:00Z", "origin": {"friendId": "friend-nora"}});
     w.arc().put_record(KIND_OBLIGATIONS, "trams", &ask).unwrap();
-    let listed = || {
-        w.tool(Trust::Family, "track_promise", &json!({"action": "list"}))
-            .0
-    };
     let mut job = comparison();
-    job["job"] =
-        json!("Promise-Step: trams#1\nPromise-Step: trams#3\nLeave Promise-Step: trams#2 alone.");
-    let id = w.hand_off(&job).remove(0);
-    let seen = listed();
-    let doing = format!("job {id}: #1 compare fares; #3 check times");
-    assert!(seen.contains(&doing), "{seen}");
-    assert!(seen.contains("nobody linked: #2 book seats"), "{seen}");
-    // The reminder that tells the chat its news quotes the job, and does no step of it.
-    let wake = format!("wake-{id}-1");
-    let told = (0..6).any(|_| {
-        w.clock.advance(1_000);
-        let fired = scan(&w.daemon, w.clock.now_ms()).fired.contains(&wake);
-        if !fired {
-            w.scheduler.tick();
-        }
-        fired
-    });
-    assert!(told, "no reminder was waiting to run");
-    let nobody = "nobody linked: #1 compare fares; #2 book seats; #3 check times";
-    let seen = listed();
-    assert!(seen.contains(nobody), "{seen}");
+    job["job"] = json!("Promise-Step: trams#1\nCompare the fares.");
+    w.hand_off(&job);
     w.settle();
-    let seen = listed();
-    assert!(seen.contains(nobody), "{seen}");
+    let requests = serde_json::to_string(
+        &w.model
+            .requests()
+            .iter()
+            .map(|r| r.messages.clone())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(
+        requests.contains("Promise-Step: trams#1\\nCompare the fares."),
+        "{requests}"
+    );
+    assert!(
+        requests.contains("Tram A is cheaper."),
+        "the chat never heard: {requests}"
+    );
+    let after = w.arc().get_record(KIND_OBLIGATIONS, "trams").unwrap();
+    assert_eq!(after.unwrap().body, ask);
 }
 
 #[test]
-fn an_ask_that_rests_on_a_job_waiting_for_an_answer_is_not_called_idle() {
+fn a_card_whose_job_waits_for_an_answer_is_not_called_idle() {
     let w = world(model(|prompt, request| {
         Ok(if has_result(request) || prompt.contains("What is open?") {
             say("Looked.")
@@ -1752,12 +1730,16 @@ fn an_ask_that_rests_on_a_job_waiting_for_an_answer_is_not_called_idle() {
             call("ask", "hand_off", json!({"ask": "Which year?"}))
         })
     }));
-    let id = w.hand_off(&comparison()).remove(0);
+    for card in ["trips/tram", "trips/boat"] {
+        let at = w.root.join("desk").join(card);
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+    }
+    let mut job = comparison();
+    job["job"] = json!("Card trips/tram: compare the fares.");
+    let id = w.hand_off(&job).remove(0);
     w.settle();
     assert_eq!(w.status(&id), TASK_WATCHING);
-    let ask = json!({"status": "asked", "words": "compare the trams", "keptBy": id,
-        "createdAt": "2026-12-27T16:59:00Z", "origin": {"friendId": "friend-nora"}});
-    w.arc().put_record(KIND_OBLIGATIONS, "trams", &ask).unwrap();
     let mut req = TurnRequest::new("cli:board", "What is open?");
     req.trust = Trust::Family;
     let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
@@ -1765,15 +1747,11 @@ fn an_ask_that_rests_on_a_job_waiting_for_an_answer_is_not_called_idle() {
     let request = w.model.requests().pop().unwrap();
     let texts: Vec<String> = request.messages.iter().map(|m| m.text()).collect();
     let seen = texts.join("\n");
+    // The boat's card alone.
     assert!(
-        seen.contains("keeping an ask, with something running on them or set to wake me: 1."),
+        seen.contains("nothing I can see running on them or set to wake me: 1 ("),
         "{seen}"
     );
-    assert!(!seen.contains("nothing I can see"), "{seen}");
-    let all = w
-        .tool(Trust::Family, "track_promise", &json!({"action": "list"}))
-        .0;
-    assert!(all.contains(&format!("- on {id} (")), "{all}");
 }
 
 #[test]
@@ -2620,13 +2598,11 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
             let (tools, told) = holds(sense, trust);
             assert!(told, "{sense}");
             assert_eq!(tools, everywhere, "{sense}");
-            for name in ["look_up", "track_promise"] {
-                assert_eq!(
-                    tools.iter().any(|t| t == name),
-                    trust == Trust::Family,
-                    "{sense} {trust:?}: {name}"
-                );
-            }
+            assert_eq!(
+                tools.iter().any(|t| t == "look_up"),
+                trust == Trust::Family,
+                "{sense} {trust:?}"
+            );
             for name in [
                 "hand_off",
                 "cancel_scheduled_task",
@@ -2932,6 +2908,30 @@ fn a_refused_job_names_its_card_and_what_it_had_finished() {
     }
 }
 
+/// A provider's notice with the block is passed on as the provider's, never as the model's reason.
+#[test]
+fn a_refused_jobs_news_says_whose_notice_came_with_the_block() {
+    let w = world(model(|_, _| {
+        let notice = ouro_core::Said::Provider("This request was declined.".into());
+        Err(ModelError::Refused(
+            ouro_core::Refusal::from("cyber").with(notice),
+        ))
+    }));
+    w.hand_off(&comparison());
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(
+        sent[0].contains(
+            "with this notice from its provider, which isn't the model's own words: “This request \
+             was declined.”"
+        ),
+        "{}",
+        sent[0]
+    );
+    assert!(!sent[0].contains("in its own words"), "{}", sent[0]);
+}
+
 /// The third one's yes isn't everyone's: whoever waits for the job also hears the second one's no.
 #[test]
 fn a_job_that_a_third_model_finished_says_why_the_second_one_refused() {
@@ -2941,12 +2941,16 @@ fn a_job_that_a_third_model_finished_says_why_the_second_one_refused() {
             Some(f) if f.to == "b" => 2,
             Some(_) => return Ok(say("Tram A is cheaper.")),
         };
-        let tried = |model: &str, said: Option<&str>| ouro_core::TriedModel {
+        let tried = |model: &str, said: ouro_core::Said| ouro_core::TriedModel {
             model: model.into(),
             outcome: "cyber".into(),
-            said: said.map(str::to_owned),
+            said: Some(said),
         };
-        let tried = [tried("a", None), tried("b", Some("Whose sign-in is this?"))];
+        let notice = "Declined. See https://provider.example/safety.";
+        let tried = [
+            tried("a", ouro_core::Said::Provider(notice.into())),
+            tried("b", ouro_core::Said::Model("Whose sign-in is this?".into())),
+        ];
         Err(ModelError::RefusedForNow {
             category: "cyber".into(),
             fallback: Box::new(ouro_core::ModelFallback {
@@ -2969,6 +2973,7 @@ fn a_job_that_a_third_model_finished_says_why_the_second_one_refused() {
     ] {
         assert!(sent[0].contains(part), "{part}: {}", sent[0]);
     }
+    assert!(!sent[0].contains("provider.example"), "{}", sent[0]);
 }
 
 /// A note from another session once started the same refused request over, which nobody had asked for.
@@ -3041,9 +3046,18 @@ fn a_jobs_question_is_put_to_its_chat_once() {
 
 #[test]
 fn news_waits_for_its_sense_and_a_refused_turn_leaves_the_chat_told() {
-    let mut w = nora_asked(
-        |_, _| Err(ModelError::Refused("safety".into())),
-        |_| Err(ModelError::Refused("safety".into())),
+    let refused = || Err(ModelError::Refused("safety".into()));
+    let mut w = nora_asked_with(
+        move |_, _| refused(),
+        move |request| {
+            let prompt = newest_prompt(request);
+            if prompt.contains(NEWS) {
+                return Some(refused());
+            }
+            prompt
+                .contains("[blocked here; the person here didn't write this]")
+                .then(|| Ok(say("The comparison was blocked.")))
+        },
     );
     w.teams.take().unwrap().close(&w.daemon);
     w.run_on();
@@ -3073,7 +3087,39 @@ fn news_waits_for_its_sense_and_a_refused_turn_leaves_the_chat_told() {
         assert!(!news[0].contains(stop), "{stop}: {}", news[0]);
     }
     // The sense started anew, so this is all that was sent since.
-    assert_eq!(w.texts().len(), 1, "{:?}", w.texts());
+    assert_eq!(w.texts(), ["The comparison was blocked."]);
+    no_reminders(&w);
+}
+
+/// The job failed, and no model reads that or tells it. The chat still hears which job stopped.
+#[test]
+fn a_chat_hears_once_that_its_job_stopped_when_no_model_will_tell_it() {
+    let w = nora_asked_with(
+        |_, _| Err(ModelError::InvalidRequest("no such route".into())),
+        |request| {
+            let prompt = newest_prompt(request);
+            let ours = [NEWS, "[blocked here; the person here didn't write this]"];
+            (ours.iter().any(|start| prompt.contains(start)))
+                .then(|| Err(ModelError::Refused("cyber".into())))
+        },
+    );
+    for _ in 0..3 {
+        w.run_on();
+        w.clock.advance(60 * MINUTE);
+    }
+    let texts = w.texts();
+    // That it went quiet was news too, before it was given up.
+    let [_, quiet, stopped] = texts.as_slice() else {
+        panic!("{texts:?}");
+    };
+    let ended = |told: &str| told.contains("That job stopped before it was done.");
+    assert!(!ended(quiet) && ended(stopped), "{texts:?}");
+    for told in [quiet, stopped] {
+        assert!(told.contains("news of the job I started "), "{told}");
+        for not in ["your message", "tram"] {
+            assert!(!told.contains(not), "{not}: {told}");
+        }
+    }
     no_reminders(&w);
 }
 
@@ -3275,6 +3321,98 @@ fn a_lost_reminder_of_an_asker_with_no_chat_is_on_the_board() {
     );
     w.say(&id, "Add the night fares");
     assert!(!w.board().contains(&row));
+}
+
+/// A reminder for Nora's chat, or for nobody's, that the model refuses. `tell` answers the chat's
+/// turn about it.
+fn refused_reminder(
+    for_a_chat: bool,
+    wrote_first: bool,
+    tell: impl Fn(&str) -> Reply + Send + Sync + 'static,
+) -> World {
+    // The reminder's prompt quotes the chat, so it is told from the chat's own turns first.
+    let chat = move |request: &ModelRequest| {
+        let prompt = newest_prompt(request);
+        let to_nora = json!({
+            "sense": "teams", "conversation_id": "conv-nora", "text": "Pay the fare.",
+        });
+        if prompt.contains(NEWS) || prompt.contains("Nobody has told them.") {
+            Some(tell(&prompt))
+        } else if !prompt.contains("Say the fare is due") {
+            None
+        } else if wrote_first && !has_result(request) {
+            Some(Ok(call("write", "send_message", to_nora)))
+        } else {
+            Some(Err(ModelError::Refused("cyber".into())))
+        }
+    };
+    let w = nora_asked_with(|_, _| Ok(say("Tram A is 2 euros cheaper.")), chat);
+    w.run_on();
+    let arc = w.arc();
+    let now = w.clock.now_ms();
+    let words = "Say the fare is due.".to_string();
+    let mut reminder = arc.wake_task("rem-1".into(), "Fare".into(), words, "family", now);
+    if for_a_chat {
+        reminder.target_sense = Some("teams".into());
+        reminder.target_conversation_id = Some("conv-nora".into());
+    }
+    arc.create_scheduled_task(&reminder).unwrap();
+    drop(arc);
+    w.run_on();
+    w
+}
+
+#[test]
+fn a_refused_reminder_is_told_in_the_chat_it_was_for() {
+    let tell = |prompt: &str| {
+        Ok(say(match prompt.contains("A reminder of yours") {
+            true => "Your reminder was blocked.",
+            false => "Tram A it is.",
+        }))
+    };
+    let w = refused_reminder(true, false, tell);
+    let told = ["On it.", "Tram A it is.", "Your reminder was blocked."];
+    assert_eq!(w.texts(), told);
+    assert_eq!(w.status("rem-1"), "failed");
+    let woken = |w: &World| {
+        let tasks = w.arc().list_scheduled_tasks().unwrap();
+        (tasks.iter()).any(|t| t.id.starts_with("cut-off-refused-rem-1"))
+    };
+    assert!(!woken(&w), "one turn tells them, not two");
+    let news = w.news().pop().unwrap();
+    for part in ["its category `cyber`", "`rem-1`", "no finished step"] {
+        assert!(news.contains(part), "{part}: {news}");
+    }
+    assert!(!news.contains("the fare is due"), "{news}");
+
+    let w = refused_reminder(false, false, tell);
+    assert_eq!(w.texts(), told[..2], "it was for no chat");
+    assert!(woken(&w), "so the agent hears of it");
+    let w = refused_reminder(true, true, tell);
+    assert_eq!(
+        w.texts(),
+        [told[0], told[1], "Pay the fare."],
+        "it had written"
+    );
+}
+
+/// Refusing that turn as well leaves the fixed line, once.
+#[test]
+fn a_refused_reminder_is_told_though_its_telling_is_refused_too() {
+    let w = refused_reminder(true, false, |prompt| {
+        match prompt.contains("Tram A is 2 euros cheaper.") {
+            true => Ok(say("Tram A it is.")),
+            false => Err(ModelError::Refused("cyber".into())),
+        }
+    });
+    let texts = w.texts();
+    assert_eq!(texts.len(), 3, "{texts:#?}");
+    let told = &texts[2];
+    assert!(told.contains("pass on a reminder I set up "), "{told}");
+    assert!(
+        !told.contains("the job") && !told.contains("fare"),
+        "{told}"
+    );
 }
 
 #[test]

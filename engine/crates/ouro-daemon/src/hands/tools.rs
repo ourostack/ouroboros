@@ -1557,8 +1557,9 @@ impl DaemonTools {
             if let Some(id) = to.in_reply_to {
                 asked.transport_meta["reply_to"] = json!({"message_id": id});
             }
-            let (from, trust) = (&ctx.session_id, ctx.trust);
-            host.put_in_chat(sense, &asked, from, trust, &idempotency_key, text)?;
+            let about = crate::heart::hand_off::about_job_in(host.store(), &ctx.session_id);
+            let from = (ctx.session_id.as_str(), ctx.trust);
+            host.put_in_chat(sense, &asked, from, about, &idempotency_key, text)?;
             let note = "it goes in that chat, and what's said there is decided there";
             return Ok(handed_over(sense, conversation_id, note));
         }
@@ -2733,7 +2734,7 @@ impl ToolExecutor for DaemonTools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. What you promised: `SELECT status, content FROM obligations`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
+                        "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
                         "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it), read `daemon_events` (newest first, matched by `turn_id`). Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
@@ -2914,7 +2915,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "peek_session",
                 "Read sessions newest first, with running turns. To pass one on exactly, pipe `ouro-v2 sessions --message <id>`. Family trust.",
@@ -3761,10 +3763,9 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.clock),
         Arc::clone(&spec.redactor),
     )
-    .with_sessions(spec.steering, Arc::clone(&spec.copies))
     .with_reader(spec.reader);
     let skill_tools = SkillTools::new(spec.skills);
-    let cards = cards_of(Arc::clone(&spec.store), spec.bundle_root.to_path_buf());
+    let cards = cards_of(spec.bundle_root.to_path_buf());
     let wakes = crate::heart::hand_off::wakes_of(Arc::clone(&spec.store));
     let store = Arc::clone(&spec.store);
     let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));

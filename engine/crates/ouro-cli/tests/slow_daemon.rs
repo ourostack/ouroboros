@@ -1,5 +1,6 @@
 //! A daemon that runs but doesn't answer is never taken for a stopped one.
 
+use crate::patience::PATIENCE;
 use ouro_cli::{run, run_printing};
 use ouro_daemon::read_descriptor;
 use serde_json::{Value, json};
@@ -198,7 +199,7 @@ fn status_is_counted_by_a_daemon_that_is_only_late() {
     let mut counted = String::new();
     while !counted.starts_with("POST /v1/usage ") {
         counted = requests
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(PATIENCE)
             .expect("the daemon is asked to count it");
     }
     let (_, use_of) = counted.split_once("\r\n\r\n").unwrap();

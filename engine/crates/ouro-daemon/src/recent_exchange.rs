@@ -804,7 +804,7 @@ fn alive(said: &[Said], now: u64) -> Option<String> {
 }
 
 /// The time, sender and inline reply target from the harness's `<turn_context>` block.
-fn evidence_of(block: &str) -> (Option<u64>, Option<String>, Option<String>) {
+pub(crate) fn evidence_of(block: &str) -> (Option<u64>, Option<String>, Option<String>) {
     let line = |key: &str| {
         block
             .lines()

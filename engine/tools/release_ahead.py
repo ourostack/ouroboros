@@ -9,7 +9,7 @@ merge, as it always was.
   release_ahead.py changed --base <c>    whether HEAD changes what a release is made of
   release_ahead.py find --to <folder>    fetches the build ahead of what just landed, or says why there is none
   release_ahead.py stamp --commit <c> --main <c> --version <v> <folder>   says in each program that its commit is on main
-  release_ahead.py round --target <t> --to <folder>   on a Mac: builds the queued commit most likely to land, once
+  release_ahead.py round --to <folder>   on a Mac: builds the queued commit most likely to land, once
   release_ahead.py ask                   asks for Macs to do that, when none is
   release_ahead.py first --run <this run>   whether these Macs are needed, or a run asked for earlier has it
 
@@ -70,8 +70,13 @@ def made_of(commit):
     return git("ls-tree", commit, "--", *MADE_OF)
 
 
-def check_name(target):
-    return f"release build ({target})" + (" (trial)" if queue.TRIAL else "")
+# One Mac builds both kinds, so one is enough for a release, and two build two commits. With a Mac for each kind, a commit needed
+# both to come, and the slower one missed most landings (1 January 2027). Compiling both took 13 minutes there, one kind 9.
+ON_MACS = "apple-darwin"
+
+
+def check_name():
+    return f"release build ({ON_MACS})" + (" (trial)" if queue.TRIAL else "")
 
 
 # --- After the merge -------------------------------------------------------------------------------------------------------
@@ -91,27 +96,40 @@ def same_way(one, other):
     return git("ls-tree", one, "--", *HOW) == git("ls-tree", other, "--", *HOW)
 
 
-def from_a_mac(commit, target):
-    """The run of main's workflow whose Mac built this commit for this target, as above."""
-    for artifact in api(f"actions/artifacts?name=ahead-{target}-{commit}&per_page=20")["artifacts"]:
+def from_a_mac(commit):
+    """The run of main's workflow whose Mac built this commit, as above."""
+    for artifact in api(f"actions/artifacts?name=ahead-{ON_MACS}-{commit}&per_page=20")["artifacts"]:
         run = api(f"actions/runs/{artifact['workflow_run']['id']}")
         if (not artifact["expired"] and run["path"].split("@")[0] == f".github/workflows/{MACS}" and run["event"] == "workflow_dispatch"
                 and run["head_branch"] == "main" and run["head_repository"]["id"] == run["repository"]["id"] and on_main(run["head_sha"]) and same_way(run["head_sha"], commit)):
             return run["id"], True
         print(f"Not taking {artifact['name']} from run {run['id']}: it wasn't made by main's {MACS} as this commit has it.", file=sys.stderr)
-    checks = api(f"commits/{commit}/check-runs?check_name={check_name(target).replace(' ', '%20')}&filter=all")["check_runs"]
     lately = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - UPLOAD))
-    for check in checks:
+    for check in checks(commit):
         going = check["conclusion"] is None or check["conclusion"] == "success" and check["completed_at"] > lately
         if going and alive(check):
-            return check["details_url"], False
+            return check["external_id"], False
     return None
 
 
+def checks(commit):
+    return api(f"commits/{commit}/check-runs?check_name={check_name().replace(' ', '%20')}&filter=all")["check_runs"]
+
+
+def begun_before(commit, mine):
+    """Whether another Mac that's still at it began this commit first. Two that look in the same seconds both find it free."""
+    try:
+        return any(check["id"] < mine and check["conclusion"] is None and alive(check) for check in checks(commit))
+    except Exception as error:  # building it twice is better than a check that looks as if it still goes
+        print(f"couldn't see whether another Mac has it: {error}", file=sys.stderr)
+        return False
+
+
 def alive(check):
-    """Whether the job that wrote this check is still on its Mac."""
-    job = re.search(r"/job/(\d+)$", check["details_url"] or "")
-    return bool(job) and api(f"actions/jobs/{job[1]}")["status"] != "completed"
+    """Whether the job that wrote this check is still on its Mac. `round_` puts it in `external_id`, because GitHub puts a page of
+    its own in `details_url`, whatever we send."""
+    job = check["external_id"].partition(":")[2]
+    return bool(job) and api(f"actions/jobs/{job}")["status"] != "completed"
 
 
 def on_main(commit):
@@ -119,9 +137,9 @@ def on_main(commit):
 
 
 def built(commit, end):
-    """{target: the run that has it} when every target is built, or None. It waits for what's still going, because that was asked
-    for before anything asked now."""
-    ask_for = {"queue": lambda: from_the_queue(commit), **{target: lambda target=target: from_a_mac(commit, target) for target in MAC_TARGETS}}
+    """{what to fetch: the run that has it} when everything is built, or None. It waits for what's still going, because that was
+    asked for before anything asked now."""
+    ask_for = {"the queue": lambda: from_the_queue(commit), "a Mac": lambda: from_a_mac(commit)}
     done = {}
     while True:
         for part in [p for p in ask_for if p not in done]:
@@ -133,7 +151,7 @@ def built(commit, end):
                 done[part] = run[0]
         going = [part for part in ask_for if part not in done]
         if not going:
-            return {target: done["queue"] for target in OTHER_TARGETS} | {target: done[target] for target in MAC_TARGETS}
+            return {target: done["the queue"] for target in OTHER_TARGETS} | {ON_MACS: done["a Mac"]}
         if time.monotonic() > end:
             print(f"{commit[:9]}: {', '.join(going)} took too long.", file=sys.stderr)
             return None
@@ -164,7 +182,8 @@ def find(head, folder):
             return None, True
         if runs := built(commit, end):
             with ThreadPoolExecutor() as together:
-                list(together.map(lambda t: fetch(runs[t], f"ahead-{t}-{commit}", os.path.join(folder, t)), runs))
+                # What a Mac hands over has a folder for each kind in it already.
+                list(together.map(lambda t: fetch(runs[t], f"ahead-{t}-{commit}", folder if t == ON_MACS else os.path.join(folder, t)), runs))
             return commit, True
     return None, False
 
@@ -196,6 +215,8 @@ def stamp_all(folder, commit, main, version):
         raise SystemExit(f"::error::{commit} isn't on main, so nothing may say it is.")
     with open("engine/crates/ouro-core/release-binaries.txt") as file:
         names = file.read().split()
+    if sorted(os.listdir(folder)) != sorted((*OTHER_TARGETS, *MAC_TARGETS)):
+        raise SystemExit(f"::error::{sorted(os.listdir(folder))} isn't one folder for each target.")
     for target in (*OTHER_TARGETS, *MAC_TARGETS):
         end = ".exe" if "windows" in target else ""
         there = sorted(os.listdir(os.path.join(folder, target)))
@@ -286,14 +307,29 @@ def wanted(commit):
         return True
 
 
-def build(commit, target, version, folder, nth):
-    """Whether it was built and passed, with the programs in the folder. None when nobody wants it any more."""
+# What release_ahead_macos.sh ends with, and what that says. Each has words of its own so that they can be counted (#6222). None is
+# proof against the change: a full disk fails cargo too, and many of the gate's waits have a limit that a slow Mac can pass.
+GATE, COMPILE = 3, 4
+BUILT, SAYS = "Built", {GATE: "The release gate failed", COMPILE: "cargo build failed"}
+
+
+def plain(folder):
+    """Whether it has a folder for each kind and only files in those. A link could name what only this job can read."""
+    with os.scandir(folder) as kinds:
+        kinds = list(kinds)
+    if sorted(k.name for k in kinds) != sorted(MAC_TARGETS) or not all(k.is_dir(follow_symlinks=False) for k in kinds):
+        return False
+    return all(os.path.isfile(p) and not os.path.islink(p) for p in (os.path.join(k.path, name) for k in kinds for name in os.listdir(k.path)))
+
+
+def build(commit, version, folder, nth):
+    """(How it ended, more on that). BUILT when it passed, with the programs in the folder. None when nobody wants it any more."""
     user, number = f"builder{nth}", 7000 + nth
     home = make_room(commit, user, number)
     # A new environment, so nothing of this job's goes along: no token, and none of the files that steer its next steps.
     path = f"{home}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     going = subprocess.Popen(["sudo", "-n", "-u", user, "env", "-i", f"HOME={home}", f"USER={user}", f"PATH={path}", f"TMPDIR={home}/tmp/", "LANG=en_US.UTF-8", f"OURO_V2_VERSION={version}",
-                              "bash", "-c", 'cd "$HOME/ouroboros" && exec bash "$HOME/build.sh" "$1" "$HOME/built"', "build", target], stdin=subprocess.DEVNULL, cwd="/")
+                              "bash", "-c", 'cd "$HOME/ouroboros" && exec bash "$HOME/build.sh" "$HOME/built"'], stdin=subprocess.DEVNULL, cwd="/")
     end = time.monotonic() + queue.LONGEST * 60
     try:
         while going.poll() is None:
@@ -301,29 +337,35 @@ def build(commit, target, version, folder, nth):
                 going.wait(queue.LOOK)
             except subprocess.TimeoutExpired:
                 if time.monotonic() > end:
-                    print(f"Still going after {queue.LONGEST} minutes, so it counts as failed.")
-                    return False
+                    return f"It was still going after {queue.LONGEST} minutes", ""
                 if not wanted(commit):
-                    return None
+                    return None, ""
         end_all(user, number)
-        # A link in place of a program, or of their folder, could name what only this job can read.
-        if going.returncode or os.path.islink(f"{home}/built"):
-            return False
+        if going.returncode:
+            return SAYS.get(going.returncode, f"The Mac's script ended with {going.returncode}"), gate_said(user, home) if going.returncode == GATE else ""
+        if os.path.islink(f"{home}/built"):
+            return "What it built isn't plain programs", ""
         shutil.copytree(f"{home}/built", folder, symlinks=True)
-        with os.scandir(folder) as programs:
-            if not all(program.is_file(follow_symlinks=False) for program in programs):
-                shutil.rmtree(folder)
-                return False
-        return True
+        if not plain(folder):
+            shutil.rmtree(folder)
+            return "What it built isn't plain programs", ""
+        return BUILT, ""
     finally:
         end_all(user, number)
         going.wait()
         sudo("rm", "-rf", home, check=False)
 
 
-def round_(target, folder, idle, tried):
-    """Builds one queued commit for this target and leaves the programs in the folder. Answers the commit, or None when there was
-    nothing to build for that many minutes."""
+def gate_said(user, home):
+    """The gate's scorecard. The commit's own code ran where it lies, so it's read as the user that wrote it, who can't read anything
+    of this job's, and only when it's a plain file: another kind could keep this waiting for ever."""
+    read = subprocess.run(["sudo", "-n", "-u", user, "sh", "-c", 'test -f "$1" && exec head -c 20000 "$1"', "sh", f"{home}/gate.md"], stdin=subprocess.DEVNULL, capture_output=True, cwd="/")
+    return read.stdout.decode(errors="replace").replace("\0", "")
+
+
+def round_(folder, idle, tried):
+    """Builds one queued commit and leaves the programs in the folder. Answers the commit, or None when there was nothing to build
+    for that many minutes."""
     shutil.rmtree(folder, ignore_errors=True)
     end, mine = time.monotonic() + idle * 60, os.environ["GITHUB_SHA"]
     while True:
@@ -331,7 +373,7 @@ def round_(target, folder, idle, tried):
         if not same_way(mine, builds[0]["commit"]):
             print("main builds releases ahead in another way than this Mac does, so it leaves that to the next one.")
             return None
-        commit = next((b["commit"] for b in (builds[i] for i in order(builds)) if b["commit"] not in tried and same_way(mine, b["commit"]) and not from_a_mac(b["commit"], target)), None)
+        commit = next((b["commit"] for b in (builds[i] for i in order(builds)) if b["commit"] not in tried and same_way(mine, b["commit"]) and not from_a_mac(b["commit"])), None)
         if not commit:
             if time.monotonic() > end:
                 print(f"No queued build needed a release for {idle} minutes.")
@@ -340,21 +382,25 @@ def round_(target, folder, idle, tried):
             continue
         tried.add(commit)
         version, job = numbers.version(commit), queue.this_job()
-        check = queue.post(commit, check_name(target), "in_progress", title="On a Mac now", job=job)
+        check = queue.post(commit, check_name(), "in_progress", title="On a Mac now", job=job, piece=f":{job}")
+        if begun_before(commit, check):
+            queue.post(commit, check_name(), "completed", "cancelled", "Another Mac began it first", job=job, check=check, piece=f":{job}")
+            tried.discard(commit)  # should that Mac fail, this one may try
+            continue
         # Neutral, because nothing waits for this. Without it the release is built after the merge.
-        said = ("neutral", "Failed, so this one is built after it lands")
+        said, ended = ("neutral", "The Mac stopped, so this one is built after it lands"), None
         try:
             print(f"::group::{commit}, {version}", flush=True)
-            passed = build(commit, target, version, folder, len(tried))
-            said = ("cancelled", "The build left the queue") if passed is None else ("success", "Built") if passed else said
+            ended, more = build(commit, version, folder, len(tried))
+            said = ("cancelled", "The build left the queue") if ended is None else ("success", BUILT) if ended == BUILT else ("neutral", f"{ended}, so this one is built after it lands", more)
         except Exception as error:
             # This run goes on for hours, and its log can't be read before it ends.
             said = ("neutral", "The Mac couldn't start on it, so this one is built after it lands", f"{type(error).__name__}: {error}"[:2000])
             raise
         finally:
             print(f"::endgroup::\n{commit[:9]}: {said[1]}", flush=True)
-            queue.post(commit, check_name(target), "completed", *said, job=job, check=check)
-        if passed:
+            queue.post(commit, check_name(), "completed", *said, job=job, check=check, piece=f":{job}")
+        if ended == BUILT:
             return commit
         end = time.monotonic() + idle * 60
 
@@ -367,7 +413,7 @@ def at_it(before=None):
     # One asked for before the way to build changed leaves as soon as its Mac comes: `round_`.
     queue.fetch("+refs/heads/main:refs/remotes/origin/main", *{r["head_sha"] for r in there})
     there = [r["id"] for r in there if same_way(r["head_sha"], "refs/remotes/origin/main")]
-    # Each run has a Mac for each target. One whose other Mac is through already doesn't do.
+    # Each run has two Macs. One of them alone misses too many landings, so a run whose other Mac is through doesn't do.
     return [run for run in there if all(j["status"] != "completed" for j in numbers.jobs(run) if j["name"].startswith("releases ahead"))]
 
 
@@ -382,7 +428,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("what", choices=["changed", "find", "stamp", "round", "ask", "first"])
     parser.add_argument("folder", nargs="?")
-    for name in "base", "to", "commit", "main", "version", "target":
+    for name in "base", "to", "commit", "main", "version":
         parser.add_argument(f"--{name}")
     parser.add_argument("--run", type=int)
     # Minutes a Mac waits for something to build. It took most of an hour to come. Slugger, 31 December 2026, a guess.
@@ -403,7 +449,7 @@ def main():
             file.seek(0)
             tried = set(file.read().split())
         try:
-            commit = round_(args.target, args.to, args.idle, tried)
+            commit = round_(args.to, args.idle, tried)
         finally:
             with open(kept, "w") as file:
                 file.write("\n".join(sorted(tried)))

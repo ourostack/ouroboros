@@ -12,7 +12,12 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long to wait for something that should happen: the same as `engine/test-support/patience.rs`,
+/// which `tests/main.rs` checks. This module is built into the library, and a library can't include
+/// a file from outside `crates`: the Docker image, installs and release builds don't have it.
+pub const PATIENCE: Duration = Duration::from_secs(60);
 
 pub const NONCE: &str = "test-nonce";
 
@@ -212,6 +217,30 @@ impl MockHost {
         }
     }
 
+    /// The next frame the plugin sent, oldest first, passing heartbeats by: one can come at any
+    /// moment on a busy machine. Waits [`PATIENCE`] for it, as do [`MockHost::next_method`] and
+    /// [`MockHost::next_response`]: use these for what should come.
+    /// The `recv` functions take a limit, for what should not come and for time that is measured.
+    pub fn next(&self) -> Option<Frame> {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let frame = self.recv(deadline.saturating_duration_since(Instant::now()))?;
+            if frame_method(&frame) != Some(method::HEALTH) {
+                return Some(frame);
+            }
+        }
+    }
+
+    /// [`MockHost::recv_method`] with [`PATIENCE`].
+    pub fn next_method(&self, name: &str) -> Option<Frame> {
+        self.recv_method(name, PATIENCE)
+    }
+
+    /// [`MockHost::recv_response`] with [`PATIENCE`].
+    pub fn next_response(&self, id: u64) -> Option<Result<Value, RpcError>> {
+        self.recv_response(id, PATIENCE)
+    }
+
     /// The next frame the plugin sent, oldest first, including any [`MockHost::recv_response`]
     /// read past.
     pub fn recv(&self, timeout: Duration) -> Option<Frame> {
@@ -225,12 +254,11 @@ impl MockHost {
     /// is kept for later `recv` calls, so a request the plugin sends before answering (such as
     /// the next queued `sense.inbound`) is not lost.
     pub fn recv_response(&self, id: u64, timeout: Duration) -> Option<Result<Value, RpcError>> {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         let mut passed = Vec::new();
         let found = loop {
-            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
-                break None;
-            };
+            // Once time is up, what has already come still counts: a busy machine can stall here.
+            let left = deadline.saturating_duration_since(Instant::now());
             let held_next = lock(&self.held).pop_front();
             let next = held_next.or_else(|| lock(&self.frames).recv_timeout(left).ok());
             match next {
@@ -248,9 +276,9 @@ impl MockHost {
 
     /// Waits for a frame with this method, discarding others (such as heartbeats).
     pub fn recv_method(&self, name: &str, timeout: Duration) -> Option<Frame> {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         loop {
-            let left = deadline.checked_duration_since(std::time::Instant::now())?;
+            let left = deadline.saturating_duration_since(Instant::now());
             match self.recv(left)? {
                 f @ (Frame::Request { .. } | Frame::Notification { .. })
                     if frame_method(&f) == Some(name) =>

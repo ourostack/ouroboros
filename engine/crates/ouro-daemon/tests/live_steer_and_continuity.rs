@@ -1,13 +1,11 @@
 //! Live steering and continuity, end to end through the daemon.
 //!
 //! Guidance sent to a running turn reaches it before its next model step, whether a sense or
-//! the Control API started the turn, and a barge-in stops it; the next turn carries the open
-//! promises and the relevant past episodes on its own user message while `system` stays
-//! byte-identical.
+//! the Control API started the turn, and a barge-in stops it; the next turn carries no
+//! old promise or past episode, and `system` stays byte-identical.
 
 use crate::patience::{PATIENCE as WAIT, until as wait_for};
-use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask, lifecycle_open};
-use ouro_core::redact::SecretRedactor;
+use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
     CancelToken, Clock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
@@ -15,8 +13,8 @@ use ouro_core::{
     Trust,
 };
 use ouro_daemon::{
-    BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner, MemoryTools,
-    SchedulerConfig, TurnRequest, build_sense_host, ensure_sense_token,
+    BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner, SchedulerConfig,
+    TurnRequest, build_sense_host, ensure_sense_token,
 };
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{TURN_CONTEXT_OPEN, turn_context_of};
@@ -551,7 +549,8 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
     assert_eq!(
         rest,
         format!(
-            "you have not written to them yet this turn.{}]\njust compare prices, don't book",
+            "you have not written to them yet this turn.{} No word yet where they wrote it: \
+             \"find a table for tonight and book it\".]\njust compare prices, don't book",
             ouro_core::waiting::SIZE
         )
     );
@@ -953,7 +952,6 @@ fn from_sam(session: &str, friend_id: Option<&str>, text: &str) -> SenseTurnRequ
 /// that answers each turn with the next scripted reply.
 struct Conversation {
     _dir: tempfile::TempDir,
-    root: PathBuf,
     clock: Arc<ManualClock>,
     daemon: Arc<Daemon>,
     model: Arc<ScriptedModel>,
@@ -983,7 +981,6 @@ impl Conversation {
         let runner = DaemonTurnRunner::new(Arc::clone(&daemon), model.clone(), LaneName::Outward);
         Self {
             _dir: dir,
-            root,
             clock,
             daemon,
             model,
@@ -1009,60 +1006,6 @@ impl Conversation {
         reply
     }
 
-    /// Runs `track_promise` with `input` in Sam's session.
-    fn track(&self, input: Value) -> Value {
-        self.clock.advance(1_000);
-        let tools = MemoryTools::new(
-            self.root.clone(),
-            Arc::new(self.daemon.arc_store().unwrap()),
-            Arc::clone(&self.clock) as Arc<dyn Clock>,
-            Arc::new(SecretRedactor::new()),
-        );
-        let outcome = tools.execute(
-            &ToolCall {
-                id: "call-track".into(),
-                name: "track_promise".into(),
-                input,
-            },
-            &ToolContext {
-                bundle_id: "agent".into(),
-                session_id: SAM_SESSION.into(),
-                trust: Trust::Family,
-                approved: false,
-                subagent_depth: 0,
-                action_key: None,
-            },
-        );
-        assert!(!outcome.is_error, "{}", outcome.content);
-        serde_json::from_str(&outcome.content).unwrap()
-    }
-
-    /// What `track_promise list` answers in a turn only Family reads.
-    fn listed(&self) -> String {
-        let mut ask = TurnRequest::new("cli:list", r#"/tool track_promise {"action":"list"}"#);
-        ask.trust = Trust::Family;
-        self.daemon
-            .run_turn(&ask, &ouro_daemon::SyntheticModel)
-            .unwrap()
-            .text
-    }
-
-    /// The ids of the open obligations owed to Sam.
-    fn open_for_sam(&self) -> Vec<String> {
-        self.daemon
-            .arc_store()
-            .unwrap()
-            .list(KIND_OBLIGATIONS)
-            .unwrap()
-            .into_iter()
-            .filter(|r| {
-                lifecycle_open(KIND_OBLIGATIONS, &r.body) == Some(true)
-                    && r.body["origin"]["friendId"] == "friend-sam"
-            })
-            .map(|r| r.id)
-            .collect()
-    }
-
     /// The turn context the model was shown with the person's message on model call `call`.
     fn turn_context(&self, call: usize) -> String {
         let requests = self.model.requests();
@@ -1074,7 +1017,7 @@ impl Conversation {
 }
 
 #[test]
-fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_fixed() {
+fn the_next_turn_carries_no_old_promise_or_episode_while_system_stays_fixed() {
     let decided = format!("We decided to use the March numbers because they are final. {PROMISE}");
     let c = Conversation::new(&[&decided, "On track: the draft goes out tomorrow morning."]);
     c.sam_says("Can you draft the quarterly report for the board?");
@@ -1104,14 +1047,11 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
             }),
         )
         .unwrap();
-    // The agent tracks the promise it means to keep; it is due tomorrow, so the turn shows it.
-    let tracked = c.track(json!({
-        "action": "open",
-        "friend": "friend-sam",
-        "promise": PROMISE,
-        "due": "2026-12-11",
-    }));
-    let promise = &tracked["id"].as_str().unwrap().to_string();
+    // A promise an older version kept, due tomorrow.
+    let promise = "p-draft";
+    let kept = json!({"content": PROMISE, "status": "pending", "dueAt": "2026-12-11",
+        "origin": {"friendId": "friend-sam"}});
+    store.put_record(KIND_OBLIGATIONS, promise, &kept).unwrap();
     // An older, hand-written memory of Sam's that has nothing to do with the report.
     store
         .put_record(
@@ -1131,21 +1071,13 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
 
     c.sam_says("Quarterly report: any progress?");
     let ctx = c.turn_context(1);
-    let at = |needle: &str| {
-        ctx.find(needle)
-            .unwrap_or_else(|| panic!("missing `{needle}` in:\n{ctx}"))
-    };
-    // The promise is counted, and its list cites and dates it; episodes are recalled on request, never injected.
-    let line = "- promises due soon or with nothing keeping them: 1. `track_promise";
-    assert!(at("friend_context: Sam Rivera [friend:friend-sam]") < at(line));
-    for injected in ["episodes:", episode.as_str(), "harbor"] {
+    assert!(
+        ctx.contains("friend_context: Sam Rivera [friend:friend-sam]"),
+        "{ctx}"
+    );
+    for injected in ["episodes:", episode.as_str(), "harbor", promise] {
         assert!(!ctx.contains(injected), "`{injected}` injected:\n{ctx}");
     }
-
-    let listed = c.listed();
-    let line =
-        format!("- promise due 2026-12-11, nothing is set to keep it: {PROMISE} [{promise}]");
-    assert!(listed.contains(&line), "{listed}");
 
     // `system` is the same bytes on both turns and holds none of it; the first turn goes out
     // again exactly as it was first sent, its own evidence and all.
@@ -1156,7 +1088,7 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
     for volatile in [
         "friend_context",
         "relevant_episodes",
-        promise.as_str(),
+        promise,
         episode.as_str(),
     ] {
         assert!(!system.contains(volatile), "`{volatile}` reached system");
@@ -1165,39 +1097,6 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
         requests[1].messages[0].text(),
         requests[0].messages[0].text()
     );
-}
-
-const TEAMS: &str = "Tell Sam when the Teams sense is live";
-
-/// The 2026-12-18 shape: the agent tracks a promise on purpose, then says it again in passing
-/// turn after turn. Only the tracked one is open. With no date it is due in 14 days, and with
-/// nothing keeping it the turn shows it once, until it is closed.
-#[test]
-fn a_tracked_promise_is_the_only_one_and_shows_until_it_is_closed() {
-    let c = Conversation::new(&[
-        "On it. I'll tell you when the Teams sense is live.",
-        "Still wiring it up. I'll tell ya when the Teams sense is live!",
-        "Nothing else for now.",
-    ]);
-    let tracked = c.track(json!({"action": "open", "friend": "friend-sam", "promise": TEAMS}));
-    assert_eq!(tracked["due"], "2026-12-24T09:00:01Z", "{tracked}");
-    let tracked = tracked["id"].as_str().unwrap().to_string();
-    c.sam_says("Can you hook up Teams?");
-    c.sam_says("How is Teams going?");
-
-    assert_eq!(c.open_for_sam(), vec![tracked.clone()]);
-    c.sam_says("Anything else?");
-    let ctx = c.turn_context(2);
-    let count = "- promises due soon or with nothing keeping them: 1. ";
-    assert!(ctx.contains(count), "{ctx}");
-    let listed = c.listed();
-    let line = format!("- promise due 2026-12-24, nothing is set to keep it: {TEAMS} [{tracked}]");
-    assert_eq!(listed.matches("- promise ").count(), 1, "{listed}");
-    assert!(listed.contains(&line), "{listed}");
-
-    let done = c.track(json!({"action": "close", "outcome": "kept", "id": tracked}));
-    assert_eq!(done["was"], Value::Null, "{done}");
-    assert!(c.open_for_sam().is_empty());
 }
 
 /// A side turn of an older version had taken his message when the new one was installed. Whoever
@@ -1277,6 +1176,153 @@ fn busy_reminder(
     assert_eq!(events(&w.daemon, "sense_host", "relay_handed").len(), 1);
     assert!(w.outbox.sent().is_empty());
     (w, clock, model, scheduler)
+}
+
+fn calls(name: &str, input: Value) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", name, input)),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ]
+}
+
+/// A chat whose turns take `steps` in order, one for each model call.
+fn scripted_chat(clock: Arc<ManualClock>, steps: Vec<Vec<ModelEvent>>) -> SenseWorld {
+    let steps = Mutex::new(steps.into_iter());
+    let model = ScriptedModel::new(Box::new(move |_, _| {
+        Ok(steps.lock().unwrap().next().expect("one more model call"))
+    }));
+    SenseWorld::with(Arc::new(model), clock)
+}
+
+impl SenseWorld {
+    fn sam_writes_in(&self, id: &str, thread: Option<&str>, text: &str) {
+        self.plugin()
+            .send_inbound(&InboundParams {
+                idempotency_key: id.into(),
+                transport: "imessage".into(),
+                conversation_id: SAM_CHAT.into(),
+                thread_id: thread.map(Into::into),
+                sender_external_id: SAM_PHONE.into(),
+                sent_at: 0,
+                content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: text.into() }],
+                attachments: vec![],
+                transport_meta: json!({"message_id": id}),
+            })
+            .unwrap();
+    }
+
+    /// The newest message each model call was given, all of it.
+    fn told(&self) -> Vec<String> {
+        let requests = self.model.requests();
+        let last = requests.iter().map(|req| req.messages.last().unwrap());
+        last.map(|m| {
+            let parts = m.content.iter().map(|block| match block {
+                ouro_core::ContentBlock::Text { text, .. } => text.clone(),
+                ouro_core::ContentBlock::ToolResult { content, .. } => content.clone(),
+                _ => String::new(),
+            });
+            parts.collect::<Vec<_>>().join("\n")
+        })
+        .collect()
+    }
+
+    /// What `rest` said in the turn that message `opening` began.
+    fn rested(&self, opening: &str) -> String {
+        let key = format!("rest:imessage:imessage:{opening}");
+        let store = self.daemon.arc_store().unwrap();
+        let rest = store.get_side_effect(&key).unwrap();
+        rest.unwrap().receipt.unwrap()["result"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+}
+
+/// ouroboros#4251: words in the main chat answered one message, and the turn took it that they had
+/// answered the one in a thread too.
+#[test]
+fn a_message_the_turn_missed_is_named_until_the_end_of_the_next_turn() {
+    let send = json!({
+        "sense": "imessage", "conversation_id": SAM_CHAT, "text": "It's by the shed.",
+    });
+    let w = scripted_chat(
+        Arc::new(ManualClock::new(NOW)),
+        vec![
+            calls("lookup", json!({})),
+            calls("send_message", send),
+            calls("rest", json!({"reason": "they have both"})),
+            calls("lookup", json!({})),
+            says("Tomorrow."),
+            says("Yes."),
+        ],
+    );
+    w.sam_writes_in("busy", None, "look up the train");
+    w.gate.wait_reached(1);
+    w.sam_writes_in("garden", None, "the garden needs a new hose, a long one");
+    w.sam_writes_in(
+        "van-2",
+        Some("van-1"),
+        "great, ask Theo if it suits him too",
+    );
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let van = "\"great, ask Theo if it suits him too\" (message_id van-2)";
+    let told = w.told();
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(
+        told[2].contains(&format!("No word yet where they wrote it: {van}.]")),
+        "{told:?}"
+    );
+    let rested = w.rested("busy");
+    assert!(rested.contains(van) && !rested.contains("hose"), "{rested}");
+
+    // The next turn opens with it, and its line still names it.
+    w.sam_writes_in("next", None, "when is the train?");
+    w.gate.wait_reached(2);
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let told = w.told();
+    assert!(
+        told[3].contains(van) && !told[3].contains("hose"),
+        "{told:?}"
+    );
+    assert!(told[4].contains(van), "{told:?}");
+
+    // Left twice, it is dropped.
+    w.sam_writes_in("last", None, "is it on time?");
+    assert!(w.host.wait_idle(WAIT));
+    let told = w.told();
+    assert!(!told[5].contains("Theo"), "{told:?}");
+}
+
+#[test]
+fn a_reply_to_the_later_of_two_messages_in_a_thread_answers_both() {
+    let send = json!({
+        "sense": "imessage", "conversation_id": SAM_CHAT, "text": "At two, by the gate.",
+        "in_reply_to": "van-3",
+    });
+    let w = scripted_chat(
+        Arc::new(ManualClock::new(NOW)),
+        vec![
+            calls("rest", json!({"reason": "later"})),
+            calls("send_message", send),
+            calls("rest", json!({"reason": "answered"})),
+            says("NO_REPLY"),
+        ],
+    );
+    w.sam_writes_in("van-2", Some("van-1"), "when does the van come?");
+    assert!(w.host.wait_idle(WAIT));
+    assert!(w.rested("van-2").contains("(message_id van-2)"));
+    w.sam_writes_in("van-3", Some("van-1"), "where does it stop?");
+    assert!(w.host.wait_idle(WAIT));
+    let told = w.told();
+    assert!(told[1].contains("when does the van come?"), "{told:?}");
+    assert!(!told[2].contains("No word yet"), "{told:?}");
+    assert_eq!(w.rested("van-3"), "rested: answered");
+    w.sam_writes_in("bye", None, "thanks!");
+    assert!(w.host.wait_idle(WAIT));
+    let told = w.told();
+    assert!(!told[3].contains("van come"), "{told:?}");
 }
 
 #[test]

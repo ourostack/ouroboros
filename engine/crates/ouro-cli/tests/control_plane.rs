@@ -320,14 +320,15 @@ fn mcp_reports_a_refused_turn_once_without_replaying_the_message() {
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n\
          data: {\"type\":\"message_stop\"}\n\n",
     );
-    check_mcp_refusal(response, Trust::Acquaintance, None);
-    let why = "This asks for a password.";
+    check_mcp_refusal(response, Trust::Acquaintance);
+    // The notice is its provider's, so the person hears nothing of it.
+    let why = "This request was declined. See https://provider.example/safety.";
     let response = ouro_providers::FakeResponse::sse(&format!(
         "data: {}\n\ndata: {{\"type\":\"message_stop\"}}\n\n",
         json!({"type":"message_delta","delta":{"stop_reason":"refusal",
             "stop_details":{"type":"refusal","category":"cyber","explanation":why}}})
     ));
-    check_mcp_refusal(response, Trust::Family, Some(why));
+    check_mcp_refusal(response, Trust::Family);
 }
 
 #[test]
@@ -336,16 +337,10 @@ fn mcp_never_repairs_a_policy_rejection_after_a_large_http_error_field() {
     check_mcp_refusal(
         ouro_providers::FakeResponse::json(400, &body),
         Trust::Acquaintance,
-        // It was cut, and says so.
-        Some(&format!("{}…", "x".repeat(599))),
     );
 }
 
-fn check_mcp_refusal(
-    response: ouro_providers::FakeResponse,
-    trust: Trust,
-    explained: Option<&str>,
-) {
+fn check_mcp_refusal(response: ouro_providers::FakeResponse, trust: Trust) {
     use ouro_core::{ManualClock, ModelError, ModelEvent, StopReason, telemetry::MemorySink};
     use ouro_daemon::{BackgroundScheduler, ControlServer, Daemon, LaneExecutorRegistry};
     use ouro_mind::testing::ScriptedModel;
@@ -418,13 +413,7 @@ fn check_mcp_refusal(
     assert_eq!(data["silent"], false);
     let text = reply_text(reply).to_lowercase().replace('’', "'");
     eprintln!("{}", reply_text(reply));
-    match explained {
-        None => assert_eq!(reply_text(reply), ouro_daemon::REFUSAL_REPLY),
-        Some(why) => {
-            assert!(reply_text(reply).starts_with(ouro_daemon::REFUSAL_REPLY));
-            assert!(reply_text(reply).contains(&format!("in its own words: “{why}”")));
-        }
-    }
+    assert_eq!(reply_text(reply), ouro_daemon::REFUSAL_REPLY);
     assert!(!text.contains("request_only") && !text.contains("500"));
     assert_eq!(reply_text(&results[1]), "no pending messages");
     assert_eq!(wire.request_count(), 1);

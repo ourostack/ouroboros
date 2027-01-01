@@ -1,3 +1,4 @@
+use crate::patience::PATIENCE;
 use ouro_cli::{
     AgentResolveError, EXIT_DONE, EXIT_FINDINGS, EXIT_REFUSED, EXIT_USAGE, Output, cli_version,
     resolve_agent_bundle, run,
@@ -955,7 +956,6 @@ fn late_resume_cannot_undo_a_pause() {
 fn late_sense_action(first: &str, last: &str) {
     use ouro_daemon::{Daemon, SyntheticModel};
     use ouro_mind::LaneName;
-    use std::time::Duration;
     use tiny_http::{Response, Server};
 
     let dir = tempfile::tempdir().unwrap();
@@ -979,12 +979,7 @@ fn late_sense_action(first: &str, last: &str) {
     // Answer the health check, take the request, then lose the reply and go silent.
     let input: Value = std::thread::scope(|scope| {
         scope.spawn(|| ask(first));
-        let next = || {
-            server
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap()
-                .unwrap()
-        };
+        let next = || server.recv_timeout(PATIENCE).unwrap().unwrap();
         let health = next();
         assert_eq!(health.url(), "/v1/health");
         health
@@ -1409,14 +1404,14 @@ fn the_ouro_v2_binary_boots_a_synthetic_bundle_end_to_end() {
         "--session",
         "t",
         "--message",
-        r#"/tool track_promise {"action":"open","promise":"written by a turn"}"#,
+        r#"/tool schedule_task {"title":"Tram","prompt":"Look at the tram times.","in_minutes":60}"#,
         "--json",
     ]);
     let v: Value = serde_json::from_slice(&tool.stdout).unwrap();
     assert_eq!(v["data"]["status"], "completed", "{v}");
     let s: Value =
         serde_json::from_slice(&run_bin(&["status", "--bundle", b, "--json"]).stdout).unwrap();
-    assert_eq!(s["data"]["state"]["records"]["obligations"], 1, "{v}");
+    assert_eq!(s["data"]["state"]["records"]["scheduled_tasks"], 1, "{v}");
 }
 
 fn serve(command: &str, bundle: &str, requests: &[Value]) -> Vec<Value> {

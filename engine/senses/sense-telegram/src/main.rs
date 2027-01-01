@@ -41,7 +41,7 @@ struct Args {
     listen: Option<String>,
     webhook_secret_file: Option<PathBuf>,
     offset_file: Option<PathBuf>,
-    /// Where how far each message with files got is kept. Beside the offset file without it.
+    /// Where how far each message got is kept. Beside the offset file without it.
     sent_file: Option<PathBuf>,
     /// Where files people send are kept. Beside the offset file without it.
     staging_dir: Option<PathBuf>,
@@ -111,6 +111,14 @@ fn run() -> Result<(), String> {
             })?,
         _ => return Err("choose either --bot-token-file or --bot-token-keychain".into()),
     };
+    // With `--offset-file` the record goes beside that; a webhook has only its secret's file.
+    // The bot's id, which its token starts with, keeps two bots there apart.
+    let sent_file = a.sent_file.or_else(|| {
+        let secret = a.webhook_secret_file.as_ref()?;
+        let name = secret.file_name()?.to_string_lossy();
+        let bot = bot_token.split_once(':').map_or("bot", |(id, _)| id);
+        Some(secret.with_file_name(format!("{name}-{bot}-sent.json")))
+    });
     let mode = match (a.listen, a.webhook_secret_file, a.offset_file) {
         (Some(listen), Some(sec_file), None) => IngressMode::Webhook {
             listen,
@@ -132,7 +140,7 @@ fn run() -> Result<(), String> {
         allow_loopback_http: true,
         staging_dir: a.staging_dir,
         outbound: OutboundConfig {
-            sent_file: a.sent_file,
+            sent_file,
             ..OutboundConfig::default()
         },
     };

@@ -9,8 +9,9 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-// 60s: arimendelow 2026-12-22, three normal 20s waits for a loaded runner; derived (#2940).
-pub(super) const DEADLINE: Duration = Duration::from_secs(60);
+// 180s: three of the tests' shared 60s waits (`patience::PATIENCE`), which the library's own tests
+// can't name here; derived (#2940, #5727).
+pub(super) const DEADLINE: Duration = Duration::from_secs(180);
 // 5s: arimendelow 2026-12-22, allow for a 1s sample or a process exit under load; guess (#2940).
 const CLEANUP: Duration = Duration::from_secs(5);
 const STALL: &str = "stall-turn";

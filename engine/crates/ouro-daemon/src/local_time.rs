@@ -259,28 +259,6 @@ pub(crate) fn local_time_ms(
     }
 }
 
-/// The last minute of `date` in `tz` as UTC milliseconds, however long that day is there.
-pub(crate) fn end_of_day_ms(tz: &TimeZone, date: jiff::civil::Date) -> Result<u64, String> {
-    let next = date.tomorrow().map_err(|e| e.to_string())?;
-    let next = next
-        .to_zoned_datetime(tz.clone())
-        .map_err(|e| e.to_string())?
-        .timestamp()
-        .as_millisecond();
-    u64::try_from(next - 60_000).map_err(|e| e.to_string())
-}
-
-/// The day `at_ms` falls on, `YYYY-MM-DD`: in the IANA `zone` when one is given, else in UTC.
-pub(crate) fn day_in(zone: Option<&str>, at_ms: u64) -> String {
-    let tz = zone.and_then(|z| TimeZone::get(z).ok());
-    let at = i64::try_from(at_ms).ok();
-    let at = at.and_then(|ms| Timestamp::from_millisecond(ms).ok());
-    match (tz, at) {
-        (Some(tz), Some(at)) => at.to_zoned_datetime(tz).date().to_string(),
-        _ => ouro_arc::day_from_ms(at_ms),
-    }
-}
-
 /// `at_ms` as a wall-clock time in `tz`, for a tool's reply: `Mon 21 Dec 9:00am (Sam's time)`.
 pub(crate) fn local_label(tz: &TimeZone, at_ms: u64, whose: &str) -> String {
     let Ok(ts) = Timestamp::from_millisecond(i64::try_from(at_ms).unwrap_or(i64::MAX)) else {
@@ -463,6 +441,26 @@ pub fn ago(ms: u64) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn a_name_two_friends_share_gives_no_zone_and_an_id_still_does() {
+        let root = tempfile::tempdir().unwrap();
+        let rhythms = root.path().join("friends/_rhythms");
+        std::fs::create_dir_all(&rhythms).unwrap();
+        for (id, zone) in [
+            ("sam-la", "America/Los_Angeles"),
+            ("sam-uk", "Europe/London"),
+        ] {
+            let friend = serde_json::json!({"id": id, "name": "Sam", "trustLevel": "friend"});
+            let path = root.path().join(format!("friends/{id}.json"));
+            std::fs::write(path, friend.to_string()).unwrap();
+            let zone = serde_json::json!({"timeZone": zone}).to_string();
+            std::fs::write(rhythms.join(format!("{id}.json")), zone).unwrap();
+        }
+        assert!(zone_named(Some(root.path()), "Sam").is_err());
+        let (zone, _) = zone_named(Some(root.path()), "sam-uk").unwrap();
+        assert_eq!(zone.iana_name(), Some("Europe/London"));
+    }
 
     #[test]
     fn local_times_read_as_people_write_them() {

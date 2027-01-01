@@ -2432,7 +2432,22 @@ describe("private runtime", () => {
     expect(fs.existsSync(path.join(awaitingDir, "inner-wait.md"))).toBe(true)
     const content = String(mockHandleInboundTurn.mock.calls[0][0].messages[0].content)
     expect(content).toContain("await tick: inner-wait")
-    expect(mockHandleInboundTurn.mock.calls[0][0].runAgentOptions.toolContext.relationshipAuthorization).toBeUndefined()
+    const options = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions
+    expect(options.toolContext.relationshipAuthorization).toBeUndefined()
+    const file = path.join(awaitingDir, "inner-wait.md")
+    expect(options.isFollowUpWaiting()).toBe(false)
+    fs.appendFileSync(file, "\nCorrection from a peer: wrong shelf.")
+    expect(options.isFollowUpWaiting()).toBe(true)
+    const { readAwaitDefinition } = await import("../../heart/awaiting/await-files")
+    const corrected = readAwaitDefinition(agentRoot, "inner-wait")
+    expect(options.toolContext.awaitNoteIsCurrent(corrected)).toBe(false)
+    expect(options.drainSteeringFollowUps()).toEqual([{ text: "Correction from a peer: wrong shelf." }])
+    expect(options.toolContext.awaitNoteIsCurrent(corrected)).toBe(true)
+    expect(options.toolContext.awaitNoteIsCurrent({ ...corrected, created_at: "2099-01-01T00:00:00Z" })).toBe(false)
+    expect(options.drainSteeringFollowUps()).toEqual([])
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("filed_for_friend_id: self", "filed_for_friend_id: another") + "\nAnother person's note.")
+    expect(options.isFollowUpWaiting()).toBe(false)
+    expect(options.toolContext.awaitNoteIsCurrent(readAwaitDefinition(agentRoot, "inner-wait"))).toBe(false)
   })
 
   it("wakes a guest's await as that guest, in a chat of its own, with none of what waits in the private one", async () => {
@@ -2666,6 +2681,29 @@ describe("private runtime", () => {
     await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("shell", {})).resolves.toMatchObject({ allowed: false })
     mockHandleInboundTurn.mockClear()
     mockHasActiveExternalEventAwait.mockReturnValue(false)
+    const watchPath = path.join(agentRoot, "awaiting", "event-wait.md")
+    const original = fs.readFileSync(watchPath, "utf8")
+    const replacement = original.replace("filed_for_friend_id: owner", "filed_for_friend_id: another")
+    const { awaitingToolDefinitions } = await import("../../repertoire/tools-awaiting")
+    const cancel = awaitingToolDefinitions.find((tool) => tool.tool.function.name === "cancel_await")!
+    const files = await import("../../heart/awaiting/await-files")
+    const read = files.readAwaitDefinition
+    let competing: string | Promise<string> | undefined
+    const race = vi.spyOn(files, "readAwaitDefinition").mockImplementationOnce((root, name) => {
+      const current = read(root, name)
+      competing = cancel.handler({ name, reason: "competing cancellation" })
+      return current
+    })
+    try {
+      await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("resolve_await", { name: "event-wait" })).rejects.toThrow(/binding is missing, stale, or ambiguous/i)
+      expect(JSON.parse(await competing as string).code).toBe("await-not-found")
+    } finally {
+      race.mockRestore()
+    }
+    fs.writeFileSync(watchPath, replacement)
+    await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("resolve_await", { name: "event-wait" })).rejects.toThrow(/binding is missing, stale, or ambiguous/i)
+    expect(fs.readFileSync(watchPath, "utf8")).toBe(replacement)
+    fs.writeFileSync(watchPath, original)
     await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("resolve_await", { name: "event-wait" })).rejects.toThrow(/binding is missing, stale, or ambiguous/i)
     expect(fs.existsSync(path.join(agentRoot, "awaiting", "event-wait.md"))).toBe(false)
     expect(fs.readFileSync(path.join(agentRoot, "awaiting", ".done", "event-wait.md"), "utf8")).toContain("cancel_reason: external event disposition is no longer active")

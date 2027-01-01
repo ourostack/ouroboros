@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
-use ouro_sense_sdk::testing::{MockConnector, MockHost};
+use ouro_sense_sdk::testing::{MockConnector, MockHost, PATIENCE};
 use ouro_sense_sdk::{
     AttachmentRef, ContentBlock, Frame, InboundParams, Limits, NullSink, OffsetFile, method,
 };
@@ -20,7 +20,6 @@ use std::time::Duration;
 
 const TOKEN: &str = "123:BOTTOKEN";
 const JPEG: &[u8] = b"\xFF\xD8\xFF\xE0 a small picture";
-const WAIT: Duration = Duration::from_secs(20);
 
 /// Telegram, with one file for each id it is asked for.
 struct FakeTelegram {
@@ -161,7 +160,7 @@ fn poll(fake: &FakeTelegram, dir: &Path) -> TelegramConfig {
 }
 
 fn next(host: &MockHost) -> InboundParams {
-    match host.recv_method(method::INBOUND, WAIT) {
+    match host.next_method(method::INBOUND) {
         Some(Frame::Request { params, .. }) => serde_json::from_value(params).unwrap(),
         other => panic!("no message reached the host: {other:?}"),
     }
@@ -295,7 +294,7 @@ fn a_message_whose_file_was_on_its_way_when_the_sense_stopped_comes_again() {
     };
     let sense = start(connector);
     let part = dir.path().join("telegram/staging/9-u-slow.part");
-    let deadline = std::time::Instant::now() + WAIT;
+    let deadline = std::time::Instant::now() + PATIENCE;
     while !std::fs::metadata(&part).is_ok_and(|m| m.len() > 0) {
         assert!(std::time::Instant::now() < deadline, "no download began");
         std::thread::sleep(Duration::from_millis(10));
@@ -359,7 +358,7 @@ fn a_webhook_message_brings_its_file() {
     cfg.staging_dir = Some(dir.path().join("staging"));
     let sense =
         TelegramSense::start(cfg, "tok-tg", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    assert!(sense.client().wait_connected(WAIT));
+    assert!(sense.client().wait_connected(PATIENCE));
     let url = format!("http://{}/webhook", sense.local_addr().unwrap());
     let sent = ureq::post(&url)
         .set("X-Telegram-Bot-Api-Secret-Token", "hook-secret")

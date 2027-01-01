@@ -14,8 +14,8 @@ Portable Agent Plugins 1.0 package exposing any Ouroboros v2 agent persona to Co
 
 1. Install the `ouro-v2` binary on `PATH` and verify the target bundle with `ouro doctor --agent <name> --probe --json`.
 2. Configure the plugin's MCP command for your target persona:
-   - Named-agent invocation (target UX): `ouro mcp-serve --agent <name>`
-   - Explicit bundle invocation (current `ouro-cli` flags): `ouro-v2 mcp-serve --bundle ~/AgentBundles/<name>.ouro --credential-file <path>` (or `--synthetic` for offline verification).
+   - `ouro mcp-serve --agent <name>`
+   - Where there is no `ouro`, such as in a container or a test: `ouro-v2 mcp-serve --bundle ~/AgentBundles/<name>.ouro --credential-file <path>` (or `--synthetic` for offline verification).
    - Turns go to the bundle's running daemon (`state/daemon.json`). Without `--synthetic`, `--credential-file` or `--allow-env`, the server never runs a turn itself: while the daemon is down, turns answer `daemon-not-running` and `status` says so.
 3. For ACP hosts (editors and agent panes), invoke `ouro acp-serve --agent <name>` instead of `mcp-serve`.
 
@@ -24,4 +24,4 @@ Portable Agent Plugins 1.0 package exposing any Ouroboros v2 agent persona to Co
 - `ouro_status` renders the `ui://ouro/status` MCP App View on compatible hosts and degrades to JSON text everywhere else.
 - `ouro_search` returns a structured empty placeholder in the current `ouro-v2` milestone until diary/journal search is wired into `DaemonDriver::search`.
 - `ouro_delegate` currently runs synchronously in a dedicated `delegate-N` session until async background orchestration is enabled in `ouro-daemon`.
-- Digest-bound approvals (`approval` in a turn result) must always be resolved by the authorized person (`ouro-v2 approve` or the person's Ouroboros approval surface).
+- Digest-bound approvals (`approval` in a turn result) must always be resolved by the authorized person (`ouro approvals decide` or the person's Ouroboros approval surface).

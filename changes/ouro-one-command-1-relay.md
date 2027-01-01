@@ -1,0 +1,2 @@
+- `ouro a2a relay join <url>` and `ouro a2a relay leave` put an agent on v2 on a relay, or take it off. Before, you had to run `sense-a2a` yourself with the path to the agent's folder.
+- `ouro rollback v2` takes only the v2 engine back to the build it had before.

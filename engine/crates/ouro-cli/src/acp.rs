@@ -648,8 +648,8 @@ impl AgentDriver for AcpDriver {
 /// What stopped a turn, with what the models said when they refused it.
 fn why(daemon: &Daemon, e: &DaemonError) -> String {
     match e {
-        DaemonError::Turn(TurnError::Model(ModelError::Refused(why))) => match why.said() {
-            Some(said) => format!("{e}\n\n{}", daemon.redactor().redact(said)),
+        DaemonError::Turn(TurnError::Model(ModelError::Refused(why))) => match why.asked() {
+            Some(asked) => format!("{e}\n\n{}", daemon.redactor().redact(asked)),
             None => e.to_string(),
         },
         _ => e.to_string(),
@@ -724,8 +724,9 @@ mod tests {
     use ouro_daemon::SyntheticModel;
     use std::io::{BufRead, BufReader};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::patience::{PATIENCE, eventually};
 
     fn bundle(dir: &Path) -> PathBuf {
         let root = dir.join("acp-agent.ouro");
@@ -771,9 +772,11 @@ mod tests {
     }
 
     /// Replies "Hel", "lo ", "there." in pieces. Told to `wait`, it writes "Working on it" and
-    /// then waits until the turn is cancelled. Told to `fail`, it rejects the request. Told to
-    /// `look`, it says so and calls `read_balance`, then finds the provider down.
-    struct Pieces;
+    /// then waits until the turn is cancelled, and notes that the cancel reached it. Told to
+    /// `fail`, it rejects the request. Told to `look`, it says so and calls `read_balance`, then
+    /// finds the provider down.
+    #[derive(Default)]
+    struct Pieces(Arc<AtomicBool>);
 
     impl ModelExecutor for Pieces {
         fn complete(
@@ -828,11 +831,12 @@ mod tests {
                 return Ok(Box::new(pieces.into_iter().chain(end)));
             }
             let cancel = cancel.clone();
+            let stopped = Arc::clone(&self.0);
             let wait = std::iter::once_with(move || {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while !cancel.is_cancelled() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(5));
+                if !eventually(|| cancel.is_cancelled()) {
+                    return Err(ModelError::Invalid("the cancel never came".into()));
                 }
+                stopped.store(true, Ordering::SeqCst);
                 Err(ModelError::Cancelled)
             });
             Ok(Box::new(std::iter::once(text("Working on it")).chain(wait)))
@@ -878,9 +882,12 @@ mod tests {
             self.stream.write_all(line.as_bytes()).unwrap();
         }
 
+        #[track_caller]
         fn recv(&mut self) -> Value {
             let mut line = String::new();
-            self.lines.read_line(&mut line).unwrap();
+            self.lines
+                .read_line(&mut line)
+                .expect("the driver's next line");
             serde_json::from_str(&line).unwrap()
         }
 
@@ -892,6 +899,7 @@ mod tests {
         }
 
         /// Reads until the reply to `id`; returns it and the updates sent before it.
+        #[track_caller]
         fn until(&mut self, id: u64) -> (Value, Vec<Value>) {
             let mut updates = Vec::new();
             loop {
@@ -912,6 +920,7 @@ mod tests {
         }
 
         /// Reads until the permission request, answers it, and returns the updates before it.
+        #[track_caller]
         fn answer_permission(&mut self, option: &str) -> (Value, Vec<Value>) {
             let mut updates = Vec::new();
             loop {
@@ -1014,9 +1023,7 @@ mod tests {
                 serve(driver, &mut reader, Box::new(conn)).unwrap();
             });
             let stream = TcpStream::connect(addr).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(60)))
-                .unwrap();
+            stream.set_read_timeout(Some(PATIENCE)).unwrap();
             let mut editor = Editor {
                 lines: BufReader::new(stream.try_clone().unwrap()),
                 stream,
@@ -1230,7 +1237,7 @@ mod tests {
     #[test]
     fn text_streams_in_pieces_and_is_not_repeated_at_the_end() {
         let dir = tempfile::tempdir().unwrap();
-        with_editor(&driver_in(dir.path(), Pieces), |editor| {
+        with_editor(&driver_in(dir.path(), Pieces::default()), |editor| {
             let id = editor.prompt("hi");
             let (done, updates) = editor.until(id);
             assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
@@ -1241,23 +1248,21 @@ mod tests {
     #[test]
     fn cancel_stops_the_running_turn_and_answers_cancelled() {
         let dir = tempfile::tempdir().unwrap();
-        with_editor(&driver_in(dir.path(), Pieces), |editor| {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let model = Pieces(Arc::clone(&stopped));
+        with_editor(&driver_in(dir.path(), model), |editor| {
             let id = editor.prompt("wait for a long job");
             let first = editor.recv();
             assert_eq!(
                 first["params"]["update"]["content"]["text"],
                 "Working on it"
             );
-            let asked = Instant::now();
             let session = editor.session.clone();
             editor.send(json!({"jsonrpc": "2.0", "method": "session/cancel",
                 "params": {"sessionId": session}}));
             let (done, after) = editor.until(id);
             assert_eq!(done["result"]["stopReason"], "cancelled", "{done}");
-            assert!(
-                asked.elapsed() < Duration::from_secs(5),
-                "the model was stopped"
-            );
+            assert!(stopped.load(Ordering::SeqCst), "the model was stopped");
             assert!(
                 texts(&after).is_empty(),
                 "nothing is sent after the cancel: {after:?}"
@@ -1433,7 +1438,7 @@ mod tests {
     #[test]
     fn a_turn_that_cannot_run_says_why() {
         let dir = tempfile::tempdir().unwrap();
-        let driver = driver_in(dir.path(), Pieces);
+        let driver = driver_in(dir.path(), Pieces::default());
         with_editor(&driver, |editor| {
             let id = editor.prompt("fail please");
             let (done, updates) = editor.until(id);
@@ -1461,7 +1466,11 @@ mod tests {
     #[test]
     fn a_turn_that_fails_partway_keeps_its_prompt() {
         let dir = tempfile::tempdir().unwrap();
-        let driver = wired_in(dir.path(), Pieces, &Arc::new(AtomicUsize::new(0)));
+        let driver = wired_in(
+            dir.path(),
+            Pieces::default(),
+            &Arc::new(AtomicUsize::new(0)),
+        );
         with_editor(&driver, |editor| {
             let id = editor.prompt("look up my balance");
             let (done, updates) = editor.until(id);

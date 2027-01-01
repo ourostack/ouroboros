@@ -86,6 +86,10 @@ pub use owed::{
 mod side;
 pub use side::{BRIEF, HANDED_BACK};
 
+#[path = "unanswered.rs"]
+mod unanswered;
+pub use unanswered::Unanswered;
+
 #[path = "watch.rs"]
 mod watch;
 
@@ -103,10 +107,11 @@ const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
 // 3 s: agent ouroboros 2026-12-30, a look that asks answers within 5 (ouroboros#5551); guess
 const CHECK_SOON: Duration = Duration::from_secs(3);
 
-/// How long to wait for a message's receipt. A sense may upload its `files` one at a time.
+/// How long to wait for a message's receipt. A sense may send its text in several messages, and
+/// upload its files one at a time.
 fn receipt_timeout(transport: &str, attachments: &[AttachmentRef]) -> Duration {
     let files = attachments.len();
-    if transport == "telegram" && files > 0 {
+    if transport == "telegram" {
         return UploadTimes::default().whole_message(attachments.iter().map(|a| a.bytes));
     }
     // #4015, 2026-12-27: allow a second send for the caption if an older peer
@@ -136,6 +141,9 @@ const RINGS_BACK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// What comes between a message to another agent and the tools its turn ran before it wrote. The
 /// agent's harness adds it, so the same words are a repeat whatever ran.
 pub const RAN_MARK: &str = "\n\n[harness: before this, its turn ran ";
+/// How the keys of an agent's own `send_message` calls begin. The sending session follows, then
+/// the call and a digest, neither with a colon.
+const OWN_SEND: &str = "tool:send_message:";
 const ACTION_ACTION_TTL_MS: u64 = 60_000;
 
 /// Most characters of a replied-to message the turn text quotes.
@@ -303,6 +311,35 @@ impl Job {
     /// Whether another of the agent's sessions put it in this chat ([`Host::put_in_chat`]).
     fn is_news(&self) -> bool {
         relay::is_relay(&self.params.transport_meta) && !self.is_handed()
+    }
+
+    /// Whether it has the agent tell this chat that a model refused what was there
+    /// ([`Host::tell_refused`]).
+    fn tells_refused(&self) -> bool {
+        self.params.transport_meta[relay::RELAY_META]["refused"].is_object()
+    }
+
+    /// What the chat is told when no model will: of news as that, and of a person's message as
+    /// theirs. `asked` is what each model answered when it was this that they refused.
+    fn refusal_line(&self, now_ms: u64, asked: Option<&str>) -> String {
+        let meta = &self.params.transport_meta;
+        let refused = &meta[relay::RELAY_META]["refused"];
+        let (news, asked) = match self.tells_refused() {
+            true => (refused["news"] == true, refused["said"].as_str()),
+            false => (self.is_news(), asked),
+        };
+        // An agent on an older build knows only the other line for one that wants no answer.
+        match news && self.sense_id != "a2a" {
+            true => crate::runner::news_refusal_reply(relay::About::kept(meta), now_ms, asked),
+            false => crate::runner::refusal_reply(asked),
+        }
+    }
+
+    /// Whether nobody here just asked for it, so a pause holds it. Telling somebody that their own
+    /// message was refused still answers them.
+    fn is_unasked(&self) -> bool {
+        let refused = &self.params.transport_meta[relay::RELAY_META]["refused"];
+        self.is_news() && refused["asked"] != true
     }
 
     /// The call it was put in this chat to make ([`Host::put_call_in_chat`]).
@@ -597,6 +634,8 @@ struct Turn {
     mailbox: Option<Mailbox>,
     /// Its model loop has ended, so with no mailbox it isn't one that has yet to begin.
     closed: bool,
+    /// Whether a model ran for it.
+    ran: bool,
     /// Steering messages the turn took in. They settle with it: completed when it completes,
     /// otherwise left for replay like it.
     absorbed: Vec<Job>,
@@ -724,6 +763,7 @@ impl Turn {
             started_ms: now_ms,
             mailbox: None,
             closed: false,
+            ran: false,
             absorbed: Vec::new(),
             opened_with: 0,
             written_through: 0,
@@ -783,11 +823,12 @@ impl Turn {
     /// same session. A handed message the turn may not read is no one's: it holds nothing up. News
     /// joins only a turn that runs at the trust it would get in one of its own. A message read
     /// again alone joins only what it was sent in one burst with, and no news joins it. A stranger
-    /// gets a turn only for a call put in their chat, and their own words don't join it.
+    /// gets a turn only for a call put in their chat, and their own words don't join it. What tells
+    /// of a refusal joins none, since an answer about something else would pass for the telling.
     fn same_voice(&self, job: &Job, ck: &str) -> bool {
         let joins = match job.key.ends_with(ALONE) {
             true => job.burst.as_ref() == Some(&self.key),
-            false => !job.is_news() || !self.key.ends_with(ALONE),
+            false => !job.is_news() || !(job.tells_refused() || self.key.ends_with(ALONE)),
         };
         let trust = |(bound, effective)| Handed::trust_of(&job.params).min(bound) == effective;
         joins
@@ -1015,6 +1056,7 @@ impl Conv {
         if opened.any(Job::is_news) {
             token.opens_with_news();
         }
+        self.turn.ran = true;
         self.turn.mailbox = Some(Mailbox {
             token,
             steers: Vec::new(),
@@ -1189,6 +1231,10 @@ struct Inner {
     refused: Mutex<HashSet<String>>,
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<Conversations>,
+    /// What people wrote that may have had no word yet, by chat. Locked after `convs`.
+    asked: Mutex<HashMap<String, Vec<unanswered::Asked>>>,
+    /// Messages a turn read and then left, as it failed, for a turn of their own.
+    left_read: Mutex<HashSet<String>>,
     active_keys: Mutex<HashSet<String>>,
     /// How many threads read the files of follow-ups, and the messages waiting for one.
     readers: Mutex<(usize, VecDeque<(String, Job)>)>,
@@ -1500,6 +1546,26 @@ fn failure_detail(redactor: &SecretRedactor, detail: &str) -> String {
     cut
 }
 
+/// How a message begins, for telling the agent which one is meant: its words, its card's title or
+/// its files' names.
+fn start_of(params: &OutboundParams) -> String {
+    let files = || {
+        let names = params.attachments.iter().filter_map(|a| a.name.as_deref());
+        names.collect::<Vec<_>>().join(", ")
+    };
+    let words = match &params.composed_ui {
+        _ if !params.text.trim().is_empty() => params.text.clone(),
+        Some(ui) => ui.title.clone(),
+        None => files(),
+    };
+    let start = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    if start.chars().count() > 80 {
+        // told: the ellipsis, in a note that says "It began"
+        return start.chars().take(79).collect::<String>() + "\u{2026}";
+    }
+    start
+}
+
 /// How many recent 1:1 chats are checked for the owner's.
 const OWNER_CHAT_CANDIDATES: usize = 50;
 
@@ -1543,6 +1609,9 @@ fn under(line: Option<&str>, words: String) -> String {
 /// Ends the key of a message that is read again, once, without what it was refused together with.
 const ALONE: &str = "#alone";
 
+/// Ends the key of the turn that tells a chat a model refused what was there ([`Host::tell_refused`]).
+const TELLS: &str = "#refused";
+
 fn inbound_key(sense_id: &str, p: &InboundParams) -> String {
     format!("{sense_id}:{}:{}", p.transport, p.idempotency_key)
 }
@@ -1569,6 +1638,14 @@ fn hides_number(from: &str) -> bool {
     }
     let digits = from.trim_start_matches('+');
     digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || STAND_INS.contains(&digits)
+}
+
+/// The chat a session is in: a thread with a session of its own reads its chat's notes.
+fn chat_session(session: &str) -> &str {
+    match session.split_once(':') {
+        Some((transport, _)) if unified_threads(transport) => session,
+        _ => session.split_once('#').map_or(session, |(chat, _)| chat),
+    }
 }
 
 /// The session an inbound message belongs to: its conversation, or the thread it was sent in on
@@ -1617,6 +1694,8 @@ impl Host {
                 refused: Mutex::default(),
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::default(),
+                asked: Mutex::new(HashMap::new()),
+                left_read: Mutex::default(),
                 active_keys: Mutex::new(HashSet::new()),
                 readers: Mutex::default(),
                 queued: AtomicUsize::new(0),
@@ -2383,18 +2462,18 @@ impl Host {
     /// Puts what another of the agent's sessions has for a chat into it, as a message to whoever
     /// `asked` there and where they asked. It is journaled, joins the turn running there or gets
     /// one of its own, waits for its sense and is owed like anything a person writes; only that
-    /// turn decides what to say. `from` is the session it comes from, trusted at `trust`. The same
-    /// `key` again brings nothing new.
+    /// turn decides what to say. `from` is the session it comes from and its trust, and `about` the
+    /// job it is of. The same `key` again brings nothing new.
     pub fn put_in_chat(
         &self,
         sense_id: &str,
         asked: &InboundParams,
-        from: &str,
-        trust: Trust,
+        from: (&str, Trust),
+        about: Option<relay::About>,
         key: &str,
         text: &str,
     ) -> Result<(), String> {
-        self.put(sense_id, asked, (from, trust), key, text, None)
+        self.put(sense_id, asked, from, key, text, json!({"about": about}))
     }
 
     /// [`Self::put_in_chat`] for `call`, the number `to` of the person there and its `purpose`. Its
@@ -2410,7 +2489,7 @@ impl Host {
         text: &str,
         call: Value,
     ) -> Result<Result<(), String>, String> {
-        self.put(sense_id, asked, from, key, text, Some(call))?;
+        self.put(sense_id, asked, from, key, text, json!({"rings": call}))?;
         Ok(self.check_unprompted(sense_id))
     }
 
@@ -2421,7 +2500,7 @@ impl Host {
         (from, trust): (&str, Trust),
         key: &str,
         text: &str,
-        rings: Option<Value>,
+        mut meta: Value,
     ) -> Result<(), String> {
         if !self.has_sense(sense_id) {
             return Err(format!("no sense `{sense_id}` is set up here"));
@@ -2430,8 +2509,8 @@ impl Host {
         params.idempotency_key = key.into();
         params.conversation_id = self.address_now(&params.transport, &params.conversation_id);
         params.sent_at = self.now();
-        params.transport_meta[relay::RELAY_META] =
-            json!({"from": from, "trust": trust.as_str(), "rings": rings});
+        (meta["from"], meta["trust"]) = (json!(from), json!(trust.as_str()));
+        params.transport_meta[relay::RELAY_META] = meta;
         params.content_blocks = vec![ContentBlock::Text {
             text: relay::brought(from, text),
         }];
@@ -2453,26 +2532,76 @@ impl Host {
             InboundOutcome::Fresh { .. }
         );
         if fresh && !self.held_by_pause(&key, sense_id) {
-            self.start(Job {
-                sense_id: sense_id.to_string(),
-                key,
-                steer: self.steer_guidance(sense_id, &params),
-                waited: None,
-                saved: false,
-                told: false,
-                files: unread_files(&params),
-                burst: None,
-                at: Instant::now(),
-                params,
-                bound_approval: IngressApprovalContext::NoneOpen,
-                ask: None,
-                came_from: None,
-                ask_again: false,
-                unknown: false,
-                overheard: None,
-            });
+            self.start(self.news(sense_id, key, params));
         }
         Ok(())
+    }
+
+    fn news(&self, sense_id: &str, key: String, params: InboundParams) -> Job {
+        Job {
+            sense_id: sense_id.to_string(),
+            key,
+            steer: self.steer_guidance(sense_id, &params),
+            waited: None,
+            saved: false,
+            told: false,
+            files: unread_files(&params),
+            burst: None,
+            at: Instant::now(),
+            params,
+            bound_approval: IngressApprovalContext::NoneOpen,
+            ask: None,
+            came_from: None,
+            ask_again: false,
+            unknown: false,
+            overheard: None,
+        }
+    }
+
+    /// Journals the one more turn that lets the agent tell a chat, in its own words, that a model
+    /// refused the turn of `ctx`. It brings the facts and none of what was refused.
+    fn tell_refused(&self, ctx: &Ctx<'_>, why: &ouro_core::Refusal) -> Result<Job, String> {
+        let job = ctx.job;
+        let said = why
+            .asked()
+            .map(|said| self.inner.config.redactor.redact(said));
+        let relay = &job.params.transport_meta[relay::RELAY_META];
+        let about = relay::About::kept(&job.params.transport_meta);
+        let on = match job.is_news() {
+            true => relay::On::News {
+                from: relay["from"].as_str().unwrap_or_default(),
+                about,
+            },
+            false => relay::On::Message(job.params.sent_at),
+        };
+        let asked = !job.is_news() && !owed::is_owed_replay(&job.key);
+        let mut params = relay::asked(&job.params);
+        params.idempotency_key = job.params.idempotency_key.clone() + TELLS;
+        params.sent_at = self.now();
+        params.transport_meta[relay::RELAY_META] = json!({
+            "from": ctx.session_id,
+            "trust": ctx.sender.effective.as_str(),
+            "about": about,
+            "refused": {"said": said, "asked": asked, "news": job.is_news()},
+        });
+        params.content_blocks = vec![ContentBlock::Text {
+            text: relay::refused(why, said.as_deref(), &on),
+        }];
+        let key = inbound_key(&job.sense_id, &params);
+        let payload = json!({
+            "sense_id": job.sense_id,
+            "key": key,
+            "params": params,
+            "bound_approval": Option::<InboundApprovalBinding>::None,
+        });
+        let event = InboundEvent {
+            transport: &params.transport,
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        let recorded = self.inner.store.record_inbound(&event, self.now());
+        recorded.map_err(|e| e.to_string())?;
+        Ok(self.news(&job.sense_id, key, params))
     }
 
     fn puts_a_call(&self, key: &str) -> bool {
@@ -3469,7 +3598,13 @@ impl Host {
         let mut limits = self.inner.config.limits.clone();
         limits.max_inflight = limits.max_inflight.min(hello.max_inflight.max(1));
         let nonce = self.new_nonce(&hello.sense_id);
-        let paused = self.inner.notices.is_paused().unwrap_or(false);
+        let Some(paused) = self.sense_is_paused(&hello.sense_id) else {
+            return reject(
+                &mut out,
+                code::RETRYABLE,
+                "could not read pause state; retry the connection",
+            );
+        };
         let result = HandshakeResult {
             agent_id: self.inner.config.agent_id.clone(),
             session_nonce: nonce.clone(),
@@ -3912,6 +4047,9 @@ impl Host {
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
+        if self.owes_a_word(&job, &ck) {
+            self.note_asked(&ck, job.clone());
+        }
         let (start, joined, follow_up) = {
             let mut convs = lock(&self.inner.convs);
             let Conversations {
@@ -4054,6 +4192,7 @@ impl Host {
                 self.alert("turn_panic", &key, &why);
                 false
             });
+            self.carry_over(&ck, settled);
             // Settled while the chat still holds its place, so its next turn, whoever runs it,
             // sees what became of them.
             let (absorbed, unseen, stopped) = self.close_turn(&ck);
@@ -4066,6 +4205,9 @@ impl Host {
             let (goes_on, stopped, following) = self.finish_turn(&ck, &unseen);
             if stopped && self.stop_waiting(&key) {
                 self.settle_absorbed(&key, false, &absorbed);
+            }
+            if settled && let Some(copies) = self.inner.copies.get() {
+                copies.chat_changed();
             }
             // A pause put the turn back: what joined it before the pause is answered now, apart
             // from the owed messages.
@@ -4116,6 +4258,9 @@ impl Host {
                 Err(left) => std::thread::sleep(left),
             }
         };
+        if !burst.is_empty() {
+            self.opened_with(ck, std::iter::once(&*job).chain(&burst));
+        }
         // Written in one place, they are all answered where the turn's own `reply_to` says.
         let target = reply_target(&job.params);
         let apart = burst
@@ -4377,7 +4522,7 @@ impl Host {
             let turn = convs.running.get(ck).map(|conv| &conv.turn);
             turn.is_some_and(|turn| turn.absorbed.iter().any(|job| !job.is_news()))
         };
-        if job.is_news() && !asked() && self.held_by_pause(&job.key, &job.sense_id) {
+        if job.is_unasked() && !asked() && self.held_by_pause(&job.key, &job.sense_id) {
             return false;
         }
         let attempt = match self.inner.store.begin_turn(&job.key, max, self.now()) {
@@ -5372,7 +5517,7 @@ impl Host {
                 let now = self.now();
                 // An answer to an approval is used up, so it isn't read again.
                 let decided = ctx.job.key != key;
-                let again = match self.read_alone(ck, !already_sent && !decided) {
+                let mut again = match self.read_alone(ck, !already_sent && !decided) {
                     Ok(again) => again,
                     Err(e) => {
                         self.alert("refusal_not_recorded", &key, &e);
@@ -5388,7 +5533,19 @@ impl Host {
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
                     && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if crate::runner::is_refusal_reply(text));
-                let notice = (!receipt && !split)
+                // The agent tells the chat itself, in one more turn. When that is refused too, or the
+                // person already sees part of an answer, the harness's own line ends it. So it does for
+                // another agent, and on a call, where the caller waits for an answer by its key.
+                let tells = !(already_sent || split || decided || ctx.job.tells_refused())
+                    && stream_id.is_none()
+                    && !["a2a", "voice"].contains(&ctx.job.sense_id.as_str())
+                    && !self.answered_elsewhere(ctx.job);
+                let tell = tells.then(|| self.tell_refused(ctx, &reason)).transpose();
+                let tell = tell.unwrap_or_else(|e| {
+                    self.alert("refusal_not_told", &key, &e);
+                    None
+                });
+                let notice = (!receipt && !split && tell.is_none())
                     .then(|| {
                         crate::runner::refusal_notice(
                             store,
@@ -5401,7 +5558,19 @@ impl Host {
                         )
                     })
                     .transpose();
-                let text = crate::runner::refusal_reply(&reason);
+                let text = ctx.job.refusal_line(now, reason.asked());
+                let says_line = !(already_sent || split || tell.is_some() || receipt)
+                    && (ctx.job.sense_id != "a2a" || ctx.job.params.transport_meta["peer"] == true);
+                let kind = match stream_id {
+                    Some(_) => OutboundKind::StreamFinal,
+                    None => OutboundKind::Message,
+                };
+                // The last anybody does to tell them is on its way before its turn is over, so a
+                // crash in between can't lose it. Nothing refused is in that turn, so it may run again.
+                let line_first = says_line && ctx.job.tells_refused();
+                if line_first {
+                    self.deliver_refusal(ctx, kind, stream_id.clone(), &text);
+                }
                 let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
                 let (mut joined, notes): (Vec<String>, _) = lock(&self.inner.convs)
                     .running
@@ -5429,32 +5598,18 @@ impl Host {
                     store.refuse_turn(&key, reason, task.as_ref(), &joined, &notes, now)
                 }) {
                     self.alert("refusal_not_recorded", &key, &e.to_string());
+                    // The message's own replay only settles it, so its telling goes on here.
+                    self.queue_first(ck, tell.into_iter().collect());
                     return false;
                 }
                 ctx.refusal_settled = true;
+                again.extend(tell);
                 self.queue_first(ck, again);
                 // A send already confirmed in this chat must not acquire a second answer.
-                if already_sent
-                    || split
-                    || receipt
-                    || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true)
-                {
-                    if let Some(id) = stream_id {
-                        self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
-                    }
-                } else {
-                    let kind = if stream_id.is_some() {
-                        OutboundKind::StreamFinal
-                    } else {
-                        OutboundKind::Message
-                    };
-                    if !self.deliver(ctx, kind, stream_id, &text, None) {
-                        self.alert(
-                            "refusal_reply_undelivered",
-                            &key,
-                            "the refusal receipt could not be delivered",
-                        );
-                    }
+                if says_line && !line_first {
+                    self.deliver_refusal(ctx, kind, stream_id, &text);
+                } else if !says_line && let Some(id) = stream_id {
+                    self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
                 }
                 true
             }
@@ -5513,6 +5668,10 @@ impl Host {
                     }
                     self.note_tried(&ctx.job.key, &ctx.job.sense_id, false);
                     return true;
+                }
+                if ctx.job.tells_refused() {
+                    let text = ctx.job.refusal_line(self.now(), None);
+                    return self.deliver(ctx, OutboundKind::Message, None, &text, None);
                 }
                 ctx.rested = true;
                 ctx.echoed = echoed;
@@ -6465,6 +6624,9 @@ impl Host {
             // Only now, so that a turn settling meanwhile sees that it waits or that it ended.
             self.inner.replays.remove(key);
         }
+        if let Some(copies) = self.inner.copies.get() {
+            copies.chat_changed();
+        }
         !started
     }
 
@@ -6533,7 +6695,7 @@ impl Host {
         };
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
-            l.tell_pause(paused);
+            self.catch_up_pause(&l);
         }
         self.emit("control", Level::Info, &[("paused", json!(paused))]);
         self.deliver(
@@ -7288,6 +7450,7 @@ impl Host {
             // a handed message went out all the same.
             let keeps = if failed { &joined[..handed] } else { &joined };
             for key in read.iter().filter(|key| !keeps.contains(key)) {
+                lock(&self.inner.left_read).insert(key.clone());
                 let _ = self.inner.store.leave_turn(&unseen.turn_key, key);
             }
             for key in joined.into_iter().filter(|_| !failed) {
@@ -7410,6 +7573,25 @@ impl Host {
         if (bind.iter()).any(|v| v.chars().count() > MAX_QUOTED_ID_CHARS) {
             return None;
         }
+        if let Some(text) = self
+            .recall_outbound(&bind)
+            .and_then(|out| describe_sent(&out))
+        {
+            return Some(Quote {
+                author: QuoteAuthor::Agent,
+                text,
+            });
+        }
+        let inbound = self.recall_inbound(&bind)?;
+        let text = describe_heard(&inbound)?;
+        Some(Quote {
+            author: QuoteAuthor::Sender(inbound.sender_external_id),
+            text,
+        })
+    }
+
+    /// An earlier send in this transport and conversation, by any id on its receipt.
+    fn recall_outbound(&self, bind: &[&str; 3]) -> Option<OutboundParams> {
         let sent = format!(
             "SELECT p.payload FROM side_effect_journal j \
              JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
@@ -7421,29 +7603,19 @@ impl Host {
              ORDER BY j.rowid DESC LIMIT 1",
             action = sql_text(method::OUTBOUND),
         );
-        let own = self
-            .recall_payload(&sent, &bind)
-            .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
-            .and_then(|out| describe_sent(&out));
-        if let Some(text) = own {
-            return Some(Quote {
-                author: QuoteAuthor::Agent,
-                text,
-            });
-        }
+        serde_json::from_value(self.recall_payload(&sent, bind)?).ok()
+    }
+
+    /// An earlier message in this transport and conversation, by its platform id.
+    fn recall_inbound(&self, bind: &[&str; 3]) -> Option<InboundParams> {
         let heard = "SELECT payload FROM inbound_journal WHERE transport = ?1 \
              AND json_extract(payload, '$.params.conversation_id') = ?2 \
              AND (json_extract(payload, '$.params.transport_meta.message_guid') = ?3 \
              OR CAST(json_extract(payload, '$.params.transport_meta.message_id') AS TEXT) = ?3) \
              AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NULL \
              ORDER BY seq DESC LIMIT 1";
-        let payload = self.recall_payload(heard, &bind)?;
-        let inbound: InboundParams = serde_json::from_value(payload.get("params")?.clone()).ok()?;
-        let text = describe_heard(&inbound)?;
-        Some(Quote {
-            author: QuoteAuthor::Sender(inbound.sender_external_id),
-            text,
-        })
+        let payload = self.recall_payload(heard, bind)?;
+        serde_json::from_value(payload.get("params")?.clone()).ok()
     }
 
     /// The newest message sent before `p` in the thread `first` opened, and when. `None` when
@@ -7636,6 +7808,22 @@ impl Host {
         delivered || self.plain_answer(&key) || self.waits_for_resume(ctx, &key)
     }
 
+    fn deliver_refusal(
+        &self,
+        ctx: &mut Ctx<'_>,
+        kind: OutboundKind,
+        stream_id: Option<String>,
+        text: &str,
+    ) {
+        if !self.deliver(ctx, kind, stream_id, text, None) {
+            self.alert(
+                "refusal_reply_undelivered",
+                &ctx.origin.key,
+                "the refusal receipt could not be delivered",
+            );
+        }
+    }
+
     /// Puts an owed replay back to run again at the next resume, when a pause kept its answer
     /// from going out ([`Self::take_back_paused`]). Always false: the turn isn't over.
     fn waits_for_resume(&self, ctx: &mut Ctx<'_>, key: &str) -> bool {
@@ -7770,6 +7958,7 @@ impl Host {
         let digest = digest_of(&payload);
         let supports = self.idempotent(link);
         let store = &self.inner.store;
+        let seen = self.note_sending(params, None);
         // Atomically persist the write-once `side_effect_payloads` row AND begin its initial
         // `side_effect_journal` row in ONE SQLite `IMMEDIATE` transaction. Any payload
         // kind/identity conflict against a pre-existing write-once row (whether incoming is
@@ -7789,6 +7978,8 @@ impl Host {
             self.now(),
         ) {
             Ok(SideEffectWithPayloadOutcome::Started { stored, .. }) => {
+                // Again, for a message that came in since.
+                self.note_sending(params, Some(&seen));
                 let compatible = match approval.as_ref() {
                     Some(ident) => stored_payload_matches_approval(
                         &stored,
@@ -7954,9 +8145,17 @@ impl Host {
         // pause or as too late. An attempt from before this call may have gone out.
         let mut still_unsent =
             retry.is_none() && turn.is_some_and(owed::is_owed_replay) && self.plain_answer(key);
+        // What the last try that got only part of it there said.
+        let mut stopped_partway: Option<RpcError> = None;
+        // An attempt from before this call may have got some of a streamed answer there. A sense
+        // that refuses every try as too late never looked.
+        let mut earlier_unknown = retry.is_some() && params.kind == OutboundKind::StreamFinal;
         loop {
             let error = match self.send_journaled(link, key, params, approval.clone(), retry) {
-                Ok(()) => return true,
+                Ok(()) => {
+                    self.tell_it_arrived(params);
+                    return true;
+                }
                 Err(e) => e,
             };
             if self.settle_ended_call(link, key, turn, &error, approval.is_some()) {
@@ -7976,6 +8175,10 @@ impl Host {
             };
             let retryable =
                 refused.is_some_and(|e| matches!(e.code, code::RETRYABLE | code::BACKPRESSURE));
+            earlier_unknown &= refused.is_none_or(RpcError::is_too_late);
+            if let Some(e) = refused.filter(|_| error.partial().is_some()) {
+                stopped_partway = Some(e.clone());
+            }
             // A recovery lookup can carry a retryable transport code and still say
             // definitively that nothing went. Once its waits are spent, don't hide it as unknown.
             let recovering_message = retry.filter(|_| {
@@ -8038,7 +8241,7 @@ impl Host {
                 );
                 std::thread::sleep(Duration::from_millis(wait_ms));
                 let store = &self.inner.store;
-                if !self.holds_notice(&link.sense_id, key)
+                if !self.holds_unasked(&link.sense_id, key)
                     && let Ok(attempt) = store.retry_with_same_key(key, self.now())
                 {
                     // The sense has no record of a send it refused for a pause or as too late, so
@@ -8076,6 +8279,17 @@ impl Host {
                     if let Some(attempt) = recovering_message {
                         return self.park_imessage(key, attempt, &detail, partial);
                     }
+                    let unknown = RpcError::new(code::UNCONFIRMED, e.message.clone());
+                    // A later try may never have begun, which says nothing of what is there.
+                    let (e, detail, partial) = match &stopped_partway {
+                        Some(known) if e.code != code::UNCONFIRMED => {
+                            let detail =
+                                failure_detail(&self.inner.config.redactor, &known.message);
+                            (known, detail, true)
+                        }
+                        None if earlier_unknown => (&unknown, detail, false),
+                        _ => (e, detail, partial),
+                    };
                     if let Err(error) =
                         self.inner
                             .store
@@ -8264,11 +8478,12 @@ impl Host {
 
     /// The original answer is now `unknown`: it may have partly landed.
     /// A streamed answer that could not be finished goes out whole as a new message, once, unless
-    /// it may already be there whole; anything else that said something is told to the agent on its next turn there.
+    /// part or all of it is already there for good; anything else that said something is told to the agent on its next turn there.
     fn give_up(&self, link: &SenseLink, params: &OutboundParams, refusal: &RpcError) -> bool {
         let key = params.idempotency_key.as_str();
         let says_something = !params.text.trim().is_empty() || params.composed_ui.is_some();
-        let may_be_whole = refusal.code == code::UNCONFIRMED;
+        let partial = refusal.data.as_ref().is_some_and(|d| d["partial"] == true);
+        let would_repeat = partial || refusal.code == code::UNCONFIRMED;
         // The host chose where its own words go, so when nothing went there (the message is gone,
         // or can't be looked up) they go to the main chat. The agent hears of its own sends.
         // A second copy isn't followed by a third: recovery looks for one, and the message stays
@@ -8284,7 +8499,7 @@ impl Host {
                 .as_ref()
                 .is_some_and(|d| d["nothing_sent"] == true);
         let unfinished = params.kind == OutboundKind::StreamFinal;
-        if (unfinished || misplaced) && says_something && !may_be_whole {
+        if (unfinished || misplaced) && says_something && !would_repeat {
             self.emit("outbound_sent_whole", Level::Warn, &[("key", json!(key))]);
             let whole = OutboundParams {
                 idempotency_key: format!("{key}:whole"),
@@ -8295,8 +8510,9 @@ impl Host {
             };
             return self.deliver_params(link, &whole, None, key.starts_with(OWNER_NOTICE));
         }
-        if says_something {
-            self.tell_agent(params, &refusal.message);
+        if says_something || !params.attachments.is_empty() {
+            let sure = refusal.code != code::UNCONFIRMED;
+            self.tell_how_far(params, &refusal.message, partial, sure);
         }
         true
     }
@@ -8304,38 +8520,125 @@ impl Host {
     /// Leaves the agent a note, read at the top of its next turn in the conversation, that an
     /// answer of its there may not have arrived. When nothing else reached that chat either, the
     /// store owes its message again (`ouro_arc::REPLY_UNCONFIRMED`), which wakes the agent and
-    /// replaces the note ([`Self::take_notes`]). Only answers: the agent already hears of a send
-    /// of its own that failed, and a notice is the host's.
+    /// replaces the note ([`Self::take_notes`]). Only what a turn wrote, its answer or its
+    /// words before a tool call, and a send of its own that comes here: that one was cut off by a
+    /// restart or a dropped connection, so its call never said how it ended. A notice is the
+    /// host's.
     fn tell_agent(&self, params: &OutboundParams, reason: &str) {
+        self.tell_how_far(params, reason, false, false);
+    }
+
+    /// [`Self::tell_agent`], where a `partial` reason says what became of each part. Only the note
+    /// says that, so an owed message doesn't replace it. Unless it is `sure`, all of it may be
+    /// there: a part's answer was lost.
+    fn tell_how_far(&self, params: &OutboundParams, reason: &str, partial: bool, sure: bool) {
         let key = params.idempotency_key.as_str();
         self.alert("outbound_failed", key, reason);
-        if !key.starts_with("out:") {
+        let own = key.starts_with(OWN_SEND);
+        let wrote = key.starts_with("out:")
+            || params.kind == OutboundKind::StreamFinal
+            || key
+                .strip_suffix(":whole")
+                .is_some_and(|first| self.was_streamed(first));
+        // The host closes a failed turn's stream with nothing in it.
+        let empty = params.text.trim().is_empty()
+            && params.composed_ui.is_none()
+            && params.attachments.is_empty();
+        // An iMessage keeps its own warning ([`Self::park_imessage`]).
+        if empty || !(wrote || own && params.transport != "imessage") {
             return;
         }
-        let words = if params.text.trim().is_empty() {
-            params
-                .composed_ui
-                .as_ref()
-                .map_or("", |ui| ui.title.as_str())
-        } else {
-            params.text.as_str()
-        };
-        let mut start: String = words.split_whitespace().collect::<Vec<_>>().join(" ");
-        if start.chars().count() > 80 {
-            start = start.chars().take(79).collect::<String>() + "\u{2026}";
-        }
+        let start = start_of(params);
         let reason = failure_detail(&self.inner.config.redactor, reason);
         let next = if params.transport == "imessage" {
             owed::CHECK_IMESSAGE
+        } else if partial && !sure {
+            "Check the chat, then send only what isn't there."
+        } else if partial {
+            "If it still matters, send only what didn't arrive."
+        } else if own {
+            "Check the chat before you send it again."
         } else {
             "If it still matters, say it again."
         };
-        let note = format!(
-            "[Ouro: your earlier reply here may not have fully arrived ({reason}). They may have \
-             seen part of it or none. It began: \"{start}\". {next}]"
-        );
+        let came = if partial && sure {
+            format!("only partly arrived ({reason}).")
+        } else if partial {
+            format!("may not have fully arrived ({reason}).")
+        } else {
+            format!("may not have fully arrived ({reason}). They may have seen part of it or none.")
+        };
+        if own {
+            self.tell_of_own_send(params, &format!("{came} It began: \"{start}\". {next}"));
+            return;
+        }
+        let note = format!("[Ouro: your earlier reply here {came} It began: \"{start}\". {next}]");
         let chat = conv_key(&params.transport, &params.conversation_id);
-        self.leave_note(&chat, key, &note);
+        let kept_apart = format!("partial:{key}");
+        self.leave_note(&chat, if partial { &kept_apart } else { key }, &note);
+    }
+
+    /// Whether `key` ended a stream. A notice's second copy goes as a message either way, and only
+    /// words the agent wrote are streamed.
+    fn was_streamed(&self, key: &str) -> bool {
+        let stored = self.inner.store.side_effect_payload(key);
+        let Ok(Some(stored)) = stored else {
+            return false;
+        };
+        serde_json::from_value::<OutboundParams>(stored)
+            .is_ok_and(|p| p.kind == OutboundKind::StreamFinal)
+    }
+
+    /// Tells the agent what its receipt says of a send of its own that a restart or a dropped
+    /// connection had cut off.
+    fn tell_it_arrived(&self, params: &OutboundParams) {
+        if params.idempotency_key.starts_with(OWN_SEND) {
+            let start = start_of(params);
+            let sent = self.inner.store.get_side_effect(&params.idempotency_key);
+            let receipt = sent.ok().flatten().and_then(|sent| sent.receipt);
+            let receipt = receipt.unwrap_or(Value::Null);
+            let id = receipt["external_message_id"].as_str().unwrap_or_default();
+            let what = if receipt["delivered_at"] == ouro_sense_sdk::DELIVERY_UNCONFIRMED {
+                "It went out, but nobody has said it arrived."
+            } else if id.starts_with(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX) {
+                "Only its text arrived: its files were not sent."
+            } else {
+                "All of it arrived."
+            };
+            self.tell_of_own_send(
+                params,
+                &format!(
+                    "was cut off before you heard how it ended. {what} It began: \"{start}\". \
+                     Don't send it again."
+                ),
+            );
+        }
+    }
+
+    /// Leaves a note on how a send of the agent's own ended, in the chat it went to and, when that
+    /// is another chat, the one it was sent from.
+    fn tell_of_own_send(&self, params: &OutboundParams, how: &str) {
+        let key = params.idempotency_key.as_str();
+        let to = conv_key(&params.transport, &params.conversation_id);
+        let note = format!("[Ouro: a message you sent here with `send_message` {how}]");
+        self.leave_note(&to, key, &note);
+        let from = key
+            .strip_prefix(OWN_SEND)
+            .and_then(|rest| rest.rsplitn(3, ':').nth(2))
+            .map(chat_session)
+            .filter(|from| *from != to && self.is_chat(from));
+        if let Some(from) = from {
+            let note = format!("[Ouro: a message you sent to {to} with `send_message` {how}]");
+            self.leave_note(from, &format!("from:{key}"), &note);
+        }
+    }
+
+    /// Whether `session` is a chat of one of the senses, whose turns read notes.
+    fn is_chat(&self, session: &str) -> bool {
+        let mut transports = (self.inner.config.senses.iter()).flat_map(|s| &s.transports);
+        session
+            .split_once(':')
+            .is_some_and(|(transport, _)| transports.any(|t| t.transport == transport))
     }
 
     fn leave_note(&self, ck: &str, key: &str, note: &str) {
@@ -8365,14 +8668,41 @@ impl Host {
     /// while the daemon was frozen. A sense that refuses sends while paused must know before it is
     /// handed one. Each heartbeat checks too, so none stays paused after a resume.
     fn catch_up_pause(&self, link: &SenseLink) {
-        link.catch_up_pause(|| self.inner.notices.is_paused().ok());
+        link.catch_up_pause(|| self.sense_is_paused(&link.sense_id));
+    }
+
+    fn sense_is_paused(&self, sense_id: &str) -> Option<bool> {
+        let state = self.inner.notices.is_paused().and_then(|agent| {
+            self.inner
+                .store
+                .flag(&sense_pause_flag(sense_id))
+                .map(|sense| agent || sense)
+        });
+        match state {
+            Ok(paused) => Some(paused),
+            Err(error) => {
+                self.alert("pause_state_not_read", sense_id, &error.to_string());
+                None
+            }
+        }
+    }
+
+    /// Tells one sense its effective pause state, without resuming an agent-wide pause.
+    pub fn notify_sense_pause(&self, sense_id: &str) {
+        let link = lock(&self.inner.links).get(sense_id).cloned();
+        if let Some(link) = link {
+            self.catch_up_pause(&link);
+            if self.sense_is_paused(sense_id) == Some(false) {
+                self.replay_owed(sense_id);
+            }
+        }
     }
 
     /// Broadcasts a pause/resume notification to all connected senses.
     pub fn notify_pause(&self, paused: bool) {
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in &links {
-            l.tell_pause(paused);
+            self.catch_up_pause(l);
         }
         if !paused {
             // Owed messages held by the pause get their turn now.
@@ -8647,9 +8977,11 @@ impl Host {
         }
         self.recheck_unprompted(&to.sense, &key)?;
         match link.request(method::REACTION, &p, SEND_TIMEOUT) {
-            Ok(receipt) => self
-                .record_returned_receipt(&key, &receipt)
-                .map_err(|e| e.to_string()),
+            Ok(receipt) => {
+                self.tapped(&p.transport, &p.conversation_id, target);
+                self.record_returned_receipt(&key, &receipt)
+                    .map_err(|e| e.to_string())
+            }
             Err(e) => {
                 let _ = store.quarantine_side_effect(&key, self.now());
                 Err(format!("delivery unconfirmed: {e}"))
@@ -8767,11 +9099,9 @@ impl Host {
         let sense_id = link.sense_id.as_str();
         let idempotency_key = params.idempotency_key.as_str();
         let conversation_id = params.conversation_id.as_str();
-        let supports_idempotency = self
-            .inner
-            .config
-            .binding(sense_id)
-            .is_some_and(|b| b.idempotent_outbound);
+        let binding = self.inner.config.binding(sense_id);
+        let supports_idempotency = binding.is_some_and(|b| b.idempotent_outbound);
+        let remembers = supports_idempotency && binding.is_some_and(|b| b.remembers_sends);
         let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
         let store = &self.inner.store;
@@ -8785,11 +9115,13 @@ impl Host {
         } else {
             None
         };
+        let _sending = self.sending(idempotency_key);
+        let seen = self.note_sending(params, None);
         // Two fresh call IDs can race. Keep the check and journal entry together, never
         // the wait for a receipt: the other caller must see the in-flight attempt.
         let booking = imessage.then(|| lock(&self.inner.idle.0));
         if imessage
-            && idempotency_key.starts_with("tool:send_message:")
+            && idempotency_key.starts_with(OWN_SEND)
             && let Some(why) = self.imessage_repeat(
                 conversation_id,
                 params.in_reply_to.as_deref(),
@@ -8801,7 +9133,7 @@ impl Host {
             return Err(why);
         }
         if imessage
-            && idempotency_key.starts_with("tool:send_message:")
+            && idempotency_key.starts_with(OWN_SEND)
             && store
                 .sent_by_another_try(
                     idempotency_key,
@@ -8828,6 +9160,10 @@ impl Host {
             )
             .map_err(|e| format!("failed to journal outbound side effect: {e}"))?;
         drop(booking);
+        if matches!(outcome, SideEffectWithPayloadOutcome::Started { .. }) {
+            // Again, for a message that came in since.
+            self.note_sending(params, Some(&seen));
+        }
         let attempt = match outcome {
             SideEffectWithPayloadOutcome::Existing { record, .. } => {
                 if let Some(receipt) = record.receipt {
@@ -8900,7 +9236,6 @@ impl Host {
         self.inner.runner.sending(sense_id);
         self.catch_up_pause(link);
         let patience = receipt_timeout(&params.transport, &params.attachments);
-        let _sending = self.sending(idempotency_key);
         let send = |link: &SenseLink| {
             if imessage {
                 link.send_imessage(params, patience)
@@ -8964,6 +9299,30 @@ impl Host {
             Err(e) => {
                 if self.settle_ended_call(link, idempotency_key, None, &e, false) {
                     return Err(format!("sense `{sense_id}` failed to deliver: {e}"));
+                }
+                // Still open, so the reconnect asks the sense under the same key, which sends
+                // only what isn't there yet, and the agent is told how it ended. A hand-off's
+                // sender wakes the agent about it instead.
+                if !imessage
+                    && remembers
+                    && !self.handing_off(sense_id, params)
+                    && matches!(e, LinkError::Disconnected)
+                    && idempotency_key.starts_with(OWN_SEND)
+                {
+                    self.emit(
+                        "outbound_uncertain",
+                        Level::Warn,
+                        &[
+                            ("sense_id", json!(sense_id)),
+                            ("key", json!(idempotency_key)),
+                            ("error", json!(e.to_string())),
+                        ],
+                    );
+                    self.inner.replays.request_sweep();
+                    self.start_replay_thread();
+                    return Err(format!(
+                        "Delivery unconfirmed: the connection to `{sense_id}` dropped, so part or all of the message may have arrived. When it is back, Ouro sends what didn't arrive and leaves a note in that chat on how it ended. Don't send it again."
+                    ));
                 }
                 let why = match &e {
                     LinkError::Rejected(r) => r.message.clone(),
@@ -9455,18 +9814,47 @@ impl Host {
         self.send_and_settle(link, &params, approval, Some(next))
     }
 
-    /// Whether a pause holds the notice `key`, which answers nobody. A sense isn't told when it
-    /// alone is paused, so the host asks before each new try.
-    fn holds_notice(&self, sense_id: &str, key: &str) -> bool {
-        key.starts_with(OWNER_NOTICE) && self.check_unprompted(sense_id).is_err()
+    /// Whether a pause holds `key`, a notice or a send of the agent's own, which answers nobody. A
+    /// sense isn't told when it alone is paused, so the host asks before each new try.
+    fn holds_unasked(&self, sense_id: &str, key: &str) -> bool {
+        let unasked =
+            key.starts_with(OWNER_NOTICE) || key.starts_with(OWN_SEND) && sense_id != "imessage";
+        unasked && self.check_unprompted(sense_id).is_err()
+    }
+
+    /// Settles a send of the agent's own whose sense is away once it is too old to go out, so the
+    /// agent hears of it even when that sense never comes back. Whether it is settled; `None`
+    /// when it isn't such a send.
+    fn give_up_on_absent(
+        &self,
+        rec: &SideEffectRecord,
+        params: &OutboundParams,
+        now: u64,
+    ) -> Option<bool> {
+        let key = rec.idempotency_key.as_str();
+        if !key.starts_with(OWN_SEND) || params.transport == "imessage" {
+            return None;
+        }
+        let going = lock(&self.inner.sending).iter().any(|k| k == key)
+            || (self.inner.config.senses.iter()).any(|s| self.handing_off(&s.sense_id, params));
+        let why = self.too_late_to_resend(rec, now).filter(|_| !going);
+        Some(why.is_some_and(|why| {
+            let settled = self.inner.store.expire_attempt(key, rec.attempts, now);
+            let settled = matches!(settled, Ok(true));
+            if settled {
+                self.alert("outbound_unknown", key, why);
+                self.tell_agent(params, why);
+            }
+            settled
+        }))
     }
 
     /// Settles answers left `attempted` while their sense stayed connected: a send that timed
     /// out, or whose retries were cut short. Each is resent under its own key or given up and
     /// told to the agent, so no row stays `attempted` for good. The host's own thread calls
     /// this every [`crate::outage_replay::OutageReplayPolicy::tick`] while any may be left;
-    /// rows of a sense that is away wait for its reconnect's recovery. Returns how many it
-    /// settled or resent.
+    /// rows of a sense that is away wait for its reconnect's recovery, or until a send of the
+    /// agent's own is too old. Returns how many it settled or resent.
     pub fn sweep_stuck_outbound(&self) -> usize {
         let requests = self.inner.replays.sweep_requests();
         let receipt_waiting = self.retry_saved_receipts();
@@ -9497,6 +9885,11 @@ impl Host {
                 .iter()
                 .find(|l| self.owns_transport(&l.sense_id, &params.transport))
             else {
+                match self.give_up_on_absent(rec, &params, now) {
+                    Some(true) => handled += 1,
+                    Some(false) => waiting = true,
+                    None => {}
+                }
                 continue;
             };
             // Still in flight, or a reconnect's recovery is settling it: look again next tick.
@@ -9505,7 +9898,7 @@ impl Host {
             if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms
                 || self.inner.recovering.load(Ordering::SeqCst) > 0
                 || self.handing_off(&link.sense_id, &params)
-                || self.holds_notice(&link.sense_id, key)
+                || self.holds_unasked(&link.sense_id, key)
                 || lock(&self.inner.sending).iter().any(|k| k == key)
             {
                 waiting = true;
@@ -9575,8 +9968,21 @@ impl Host {
         let mut retries = Vec::new();
         let mut replays = Vec::new();
         let effects = {
+            let going = lock(&self.inner.sending).clone();
+            let repeatable = |key: &String| {
+                let sent = store.get_side_effect(key);
+                matches!(sent, Ok(Some(rec)) if rec.supports_idempotency)
+            };
+            let repeatable: HashSet<String> = going.into_iter().filter(repeatable).collect();
             let live = lock(&self.inner.idle.0);
-            store.recover_side_effects_where(now, |key| !live.contains(key))
+            // A send of the agent's own that can't be asked for again is settled by the call still
+            // waiting for its answer.
+            let waited_for = |key: &str| {
+                key.starts_with(OWN_SEND)
+                    && !repeatable.contains(key)
+                    && lock(&self.inner.sending).iter().any(|k| k == key)
+            };
+            store.recover_side_effects_where(now, |key| !live.contains(key) && !waited_for(key))
         };
         if let Ok(effects) = effects {
             // A phone call is never made again, and it may be ringing now.
@@ -9617,6 +10023,13 @@ impl Host {
                     && !self.owns_transport(sense_id, &params.transport)
                 {
                     continue;
+                }
+                // Its own sense may never come back: the sweep sees to it then.
+                if eff.idempotency_key.starts_with(OWN_SEND)
+                    && !self.owns_transport(sense_id, &params.transport)
+                {
+                    self.inner.replays.request_sweep();
+                    self.start_replay_thread();
                 }
                 if sense_id == "imessage" && matches!(eff.decision, RecoveryDecision::RetrySameKey)
                 {
@@ -9768,7 +10181,7 @@ impl Host {
         let store = &self.inner.store;
         let now = self.now();
         for retry in retries {
-            if self.holds_notice(&link.sense_id, &retry.key) {
+            if self.holds_unasked(&link.sense_id, &retry.key) {
                 self.inner.replays.request_sweep();
                 self.start_replay_thread();
                 continue;
@@ -9822,7 +10235,7 @@ impl Host {
             // one whose sender couldn't be looked up. A handed message holds itself as it comes up.
             let tried = store.turn_attempt(&key).ok().flatten();
             let unprompted = owed::is_owed_replay(&key)
-                || job.is_news()
+                || job.is_unasked()
                 || (!job.is_handed()
                     && match tried.and_then(|turn| turn.last_error) {
                         Some(why) => why != SENSE_GONE && !why.starts_with(owed::UNPLACED),
@@ -9924,11 +10337,20 @@ impl Host {
             let _ = self.inner.store.complete_turn(&job.key);
             return false;
         }
-        // So does one to be read again alone, when the refusal itself wasn't recorded.
-        if let Ok(Some(_)) = self.inner.store.turn_attempt(&(job.key.clone() + ALONE)) {
+        // So does one to be read again alone, or that the chat is to be told of, when the refusal
+        // itself wasn't recorded.
+        let key = inbound_key(&job.sense_id, &job.params);
+        let goes_on = |as_: &str| self.inner.store.turn_attempt(&(key.clone() + as_));
+        if [ALONE, TELLS]
+            .map(goes_on)
+            .iter()
+            .any(|t| matches!(t, Ok(Some(_))))
+        {
             let notes = ouro_core::SteerNotes::default();
             let now = self.now();
-            let _ = (self.inner.store).refuse_turn(&job.key, "refusal", None, &[], &notes, now);
+            let store = &self.inner.store;
+            let joined = store.joined_to(&job.key).unwrap_or_default();
+            let _ = store.refuse_turn(&job.key, "refusal", None, &joined, &notes, now);
             return false;
         }
         // A message that joined a turn was answered by that turn's answer, unless its recovery gave
@@ -10235,6 +10657,21 @@ impl Host {
         let link = self.link_for(sense_id)?;
         let n = self.inner.action_seq.fetch_add(1, Ordering::SeqCst);
         let request_id = format!("act-{n}");
+        if action == ActionName::VoicePlaceCall {
+            let mut readable = true;
+            link.catch_up_pause(|| {
+                let state = self.sense_is_paused(sense_id);
+                readable = state.is_some();
+                state
+            });
+            if !readable {
+                return Err(ActionError::Send(
+                    request_id,
+                    "could not read pause state; retry after restoring access to agent state"
+                        .into(),
+                ));
+            }
+        }
         let request = ActionRequest {
             meta: SenseLink::blank_meta(),
             request_id: request_id.clone(),
@@ -11002,7 +11439,8 @@ mod card_tests {
         assert!(receipt_timeout("a2a", &files(1, 9)) >= SEND_TIMEOUT * 2);
         assert_eq!(receipt_timeout("teams", &[]), SEND_TIMEOUT);
         assert_eq!(receipt_timeout("teams", &files(2, 9)), SEND_TIMEOUT * 5);
-        assert_eq!(receipt_timeout("telegram", &[]), SEND_TIMEOUT);
+        // The last part of a text starts up to 30 s in, and may take 30 s itself.
+        assert!(receipt_timeout("telegram", &[]) > Duration::from_secs(60));
         // 20 MB at 2 Mbps takes 80 s, and a picture may go twice.
         let twice = Duration::from_secs(160);
         assert!(receipt_timeout("telegram", &files(1, 20_000_000)) > twice);

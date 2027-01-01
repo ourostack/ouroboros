@@ -2722,7 +2722,7 @@ mod tests {
                 }
                 _ => {
                     if outcome == "stepped" {
-                        store.note_turn_step(&key).unwrap();
+                        store.note_turn_step(&key, "v2-0.0.1").unwrap();
                         store.fail_turn(&key, "synthetic later failure", 3).unwrap();
                     }
                     if outcome == "spared" {
@@ -3612,7 +3612,7 @@ mod tests {
                     arrived(&root, key),
                     "an interrupted, unfailed delivery still counts"
                 );
-                store.note_turn_step(key).unwrap();
+                store.note_turn_step(key, "v2-0.0.1").unwrap();
                 store.fail_turn(key, "the turn failed", 3).unwrap();
                 if arrived(&root, key) {
                     Ok(())

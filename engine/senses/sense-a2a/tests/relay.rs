@@ -4,7 +4,7 @@
 use crate::delivery::{endpoint, message};
 use crate::handoff::Bundle;
 pub(crate) use crate::patience::until;
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{
     AttachmentRef, Frame, HealthStatus, Limits, NullSink, SenseHandler, code, method, now_ms,
 };
@@ -205,7 +205,7 @@ fn agent_with(
         Arc::new(NullSink),
     )
     .unwrap();
-    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(sense.client().wait_connected(PATIENCE));
     Agent { host, sense }
 }
 
@@ -218,10 +218,7 @@ impl Agent {
     }
 
     fn heard(&self) -> Value {
-        match self
-            .host
-            .recv_method(method::INBOUND, Duration::from_secs(5))
-        {
+        match self.host.next_method(method::INBOUND) {
             Some(Frame::Request { params, .. }) => params,
             other => panic!("expected an inbound message, got {other:?}"),
         }
@@ -643,8 +640,9 @@ fn health_and_the_probe_say_when_the_relay_does_not_know_the_agent() {
     until("health says so", || {
         let (status, detail) = lost.sense.health().protocol_health();
         status == HealthStatus::Error
-            && detail
-                .is_some_and(|d| d.contains("doesn't know this agent") && d.contains("join-relay"))
+            && detail.is_some_and(|d| {
+                d.contains("doesn't know this agent") && d.contains("ouro a2a relay join")
+            })
     });
     let said = lost.sense.handler().probe().unwrap_err().message;
     assert!(said.contains("doesn't work: it answered 401"), "{said}");

@@ -1059,14 +1059,23 @@ pub fn lifecycle_open(kind: &str, body: &Value) -> Option<bool> {
     Some(!closed)
 }
 
-/// When a record is due (its first due field, such as `dueAt`), as epoch milliseconds.
-pub fn record_due_ms(body: &Value) -> Option<u64> {
-    extract_due(body).1
-}
-
 /// A record's own time (`updatedAt`, `timestamp`, `createdAt`, ...), as epoch milliseconds.
 pub fn record_time_ms(body: &Value) -> Option<u64> {
     extract_timestamp_ms(body)
+}
+
+/// When a record was made, as epoch milliseconds.
+pub fn created_ms(body: &Value) -> Option<u64> {
+    let keys = ["createdAtMs", "created_at_ms", "createdAt", "created_at"];
+    keys.iter()
+        .find_map(|key| extract_timestamp_value(body.get(key)?))
+}
+
+/// When a lifecycle record was closed, as epoch milliseconds, if it says.
+pub fn closed_ms(body: &Value) -> Option<u64> {
+    CLOSED_AT_KEYS
+        .iter()
+        .find_map(|key| extract_timestamp_value(body.get(key)?))
 }
 
 /// The record's status as written, bounded for display.
@@ -1257,16 +1266,41 @@ struct Masked {
 impl Masked {
     fn new(redactor: &SecretRedactor, text: &str, by_line: bool) -> Option<Self> {
         let lines = redactor.masked(text, true);
-        // A pattern can match over a line's end and miss what it would find on the next one, so
-        // what either reading hides is hidden.
-        let over = redactor.masked(text, false).filter(|_| !by_line);
+        // File lines inherit standalone or assignment-style labels, not prose ending in "bearer".
+        // Whole records also keep matches spanning any line end.
+        let over = redactor.masked(text, false);
+        let labelled = text
+            .split_inclusive('\n')
+            .scan(false, |above, line| {
+                let allowed = !by_line || *above;
+                let label = line
+                    .trim()
+                    .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
+                if !label.is_empty() {
+                    *above = label.ends_with([':', '=']) || label.split_whitespace().count() == 1;
+                }
+                Some(line.chars().map(move |_| allowed))
+            })
+            .flatten();
         let masked = match (lines, over) {
             (Some(lines), Some(over)) => text
                 .chars()
                 .zip(lines.chars().zip(over.chars()))
-                .map(|(raw, (line, over))| if over == raw { line } else { over })
+                .zip(labelled)
+                .map(
+                    |((raw, (line, over)), allowed)| {
+                        if !allowed || over == raw { line } else { over }
+                    },
+                )
                 .collect(),
-            (lines, over) => lines.or(over)?,
+            (Some(lines), None) => lines,
+            (None, Some(over)) => text
+                .chars()
+                .zip(over.chars())
+                .zip(labelled)
+                .map(|((raw, over), allowed)| if allowed { over } else { raw })
+                .collect(),
+            (None, None) => return None,
         };
         Some(Self {
             raw_line: collapse_ws(text),
@@ -1416,9 +1450,19 @@ impl MaskedDoc {
 /// piece between them is found by itself, even when the text also has the same words with dots that
 /// somebody wrote.
 fn masked_pieces(shown: &str, part: impl Fn(&str) -> Option<String>) -> String {
+    let whole = part(shown);
     let pieces = shown.split(LEFT_OUT);
     let pieces = pieces.map(|piece| part(piece).unwrap_or_else(|| piece.to_string()));
-    pieces.collect::<Vec<_>>().join(LEFT_OUT)
+    let pieces = pieces.collect::<Vec<_>>().join(LEFT_OUT);
+    match whole {
+        // The mark may have been written inside a secret, or may stand for an omitted word.
+        Some(whole) => whole
+            .chars()
+            .zip(pieces.chars())
+            .map(|(whole, piece)| if stands_in(whole) { whole } else { piece })
+            .collect(),
+        None => pieces,
+    }
 }
 
 /// Hides every secret `redactor` knows in what `hits` show, a secret that was cut to length
@@ -1438,7 +1482,9 @@ pub fn hide_secrets(hits: &mut [MemoryHit], redactor: &SecretRedactor) {
             let mut found = false;
             let masked = masked_record(redactor, record, &mut found);
             if found {
-                let shown = record_hit(&hit.kind, &hit.id, &masked, 0);
+                let id = Masked::new(redactor, &hit.id, false)
+                    .map_or_else(|| hit.id.clone(), |id| id.text);
+                let shown = record_hit(&hit.kind, &id, &masked, 0);
                 hit.title = redactor.marked(&shown.title);
                 hit.status = shown.status.map(|status| redactor.marked(&status));
                 hit.due = shown.due.map(|due| redactor.marked(&due));

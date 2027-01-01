@@ -55,7 +55,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -922,7 +922,7 @@ const MAY_HAVE_ACTED: &str = "An earlier run of this was cut off before it was d
 
 /// Whether this task is there to tell of what was lost. Restarts that cut it off use up none of its
 /// tries, and [`until_heard`] says how long one that fails goes on.
-fn tells_of_lost(task_id: &str) -> bool {
+pub(super) fn tells_of_lost(task_id: &str) -> bool {
     task_id.starts_with(LOST) || task_id.starts_with(REFUSAL)
 }
 
@@ -1295,10 +1295,6 @@ pub struct BackgroundScheduler {
     update_job_at_ms: AtomicU64,
     /// The jobs that wait for a yes.
     asks: crate::heart::asks::Asks,
-    /// Reads a GitHub REST path.
-    pub(crate) github: fn(&str) -> std::result::Result<String, String>,
-    /// Held while a check of the asks' waits runs: an older one must not write over a newer.
-    checking_waits: Arc<Mutex<()>>,
 }
 
 impl BackgroundScheduler {
@@ -1332,8 +1328,6 @@ impl BackgroundScheduler {
             holds: Default::default(),
             update_job_at_ms: AtomicU64::new(0),
             asks: Default::default(),
-            github: crate::heart::notes::on_github,
-            checking_waits: Arc::default(),
         }
     }
 
@@ -1524,9 +1518,8 @@ impl BackgroundScheduler {
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
-    /// in `state/` ([`crate::heart::upkeep`]), closes promises whose task told them, and
-    /// deletes long closed ones ([`crate::heart::obligations`]), so nothing the bundle leaves
-    /// behind grows forever.
+    /// in `state/` ([`crate::heart::upkeep`]), so nothing the bundle leaves behind grows forever. It also moves
+    /// what older versions kept elsewhere to where it is read now, old asks onto cards among it.
     fn sweep_state(&self) {
         const EVERY_MS: u64 = 60 * 60 * 1000;
         let now_ms = self.daemon.clock().now_ms();
@@ -1553,83 +1546,37 @@ impl BackgroundScheduler {
         let now = std::time::UNIX_EPOCH + Duration::from_millis(now_ms);
         let root = self.daemon.bundle().root();
         let swept = crate::heart::upkeep::sweep(root, now);
-        let mut promises = crate::heart::obligations::Swept::default();
+        let folded = self.daemon.put_old_asks_on_cards();
+        let (mut cares_moved, mut cares_error) = (0, None);
         if bundle_db_path(root).exists() {
             match self.daemon.arc_store() {
                 Ok(arc) => {
-                    promises = crate::heart::obligations::sweep(&arc, root, now_ms);
-                    self.check_waits(&arc);
+                    (cares_moved, cares_error) =
+                        super::cares::move_to_page(&arc, root, &format_iso8601_utc(now_ms));
                 }
-                Err(e) => promises.fold_error = Some(e.to_string()),
+                Err(e) => cares_error = Some(e.to_string()),
             }
         }
-        if let Some(error) = promises.fold_error.take() {
-            self.emit(
-                TelemetryEvent::new("scheduler", "old_promises_not_moved", Level::Warn, now_ms)
-                    .attr("error", error),
-            );
-        }
-        if let Some(error) = promises.cares_error.take() {
+        if let Some(error) = cares_error {
             self.emit(
                 TelemetryEvent::new("scheduler", "old_cares_not_moved", Level::Warn, now_ms)
                     .attr("error", error),
             );
         }
-        if promises != crate::heart::obligations::Swept::default() {
+        let moved = folded + cares_moved > 0;
+        if moved {
             self.daemon.mark_snapshots_dirty();
         }
-        if swept != crate::heart::upkeep::Swept::default()
-            || promises != crate::heart::obligations::Swept::default()
-        {
+        if swept != crate::heart::upkeep::Swept::default() || moved {
             self.emit(
                 TelemetryEvent::new("scheduler", "state_swept", Level::Info, now_ms)
                     .attr("overflow_removed", swept.overflow_removed as u64)
                     .attr("logs_cut", swept.logs_cut as u64)
                     .attr("bytes_freed", swept.bytes_freed)
-                    .attr("promises_kept", promises.kept.len() as u64)
-                    .attr("promises_pruned", promises.pruned as u64)
-                    .attr("promises_folded", promises.folded as u64)
-                    .attr("cares_moved", promises.cares_moved as u64),
+                    .attr("promises_folded", folded as u64)
+                    .attr("cares_moved", cares_moved as u64),
             );
         }
-    }
-
-    /// Asks GitHub about what the parts of open asks wait for and records how each wait stands, on a
-    /// thread of its own: a slow answer must not hold up what is due.
-    fn check_waits(&self, arc: &ArcStore) {
-        use crate::heart::obligations::waits;
-        let root = self.daemon.bundle().root().to_path_buf();
-        let (sink, now_ms) = (self.daemon.telemetry_sink(), self.daemon.clock().now_ms());
-        let failed = move |error: String| {
-            sink.emit(
-                TelemetryEvent::new("scheduler", "waits_not_kept", Level::Warn, now_ms)
-                    .attr("error", error),
-            );
-        };
-        let open = match waits::open(arc, &root) {
-            Ok(open) => open,
-            Err(e) => return failed(e.to_string()),
-        };
-        let (github, checking) = (self.github, self.checking_waits.clone());
-        let (daemon, arc) = (Arc::clone(&self.daemon), arc.clone());
-        std::thread::spawn(move || {
-            let _one = match checking.try_lock() {
-                Err(TryLockError::WouldBlock) => return,
-                held => held,
-            };
-            if let Err(e) = waits::check(&root, &open, &github) {
-                failed(e.to_string());
-            }
-            match waits::record(&arc, &root, daemon.clock().now_ms()) {
-                Ok(true) => daemon.mark_snapshots_dirty(),
-                Ok(false) => {}
-                Err(e) => {
-                    // It may have saved some before that.
-                    daemon.mark_snapshots_dirty();
-                    failed(e.to_string());
-                }
-            }
-        });
     }
 
     /// With `autoUpdate` on, sees to it every minute that the launchd job runs that looks for a
@@ -2487,6 +2434,13 @@ impl BackgroundScheduler {
         } else {
             (failed_or_early || unsent).then_some(Lost::Failed)
         };
+        let (target_sense, target_conv) = target.clone().unwrap_or_default();
+        let refusal = (outcome_str == "refused").then(|| hand_off::Refusal {
+            model: (self.daemon.live_lanes().agent.lane(req.lane).model.clone())
+                .unwrap_or_default(),
+            category,
+            tried,
+        });
         let tell = || {
             let still_on = |t: ScheduledTask| {
                 t.status == "running" && t.claim_token.as_ref() == Some(&claimed.claim_token)
@@ -2501,10 +2455,32 @@ impl BackgroundScheduler {
             let found = found.unwrap_or_default();
             let first = id.strip_prefix(LOST).and_then(|of| of.rsplit_once('-'));
             let first = first.map_or(Ok(None), |(first, _)| arc.get_scheduled_task(first))?;
+            // Once it had written there, they have what it was for.
+            let wrote = matches!(verdict, Some(ReminderVerdict::Delivered));
+            if let (Some(refusal), Lost::Refused, None, false) = (&refusal, how, &first, wrote)
+                && let Some(host) = self.daemon.sense_host()
+            {
+                let (task, why) = (&claimed.task, (key.as_str(), refusal));
+                let redactor = self.daemon.redactor();
+                match hand_off::tell_refused(&host, arc, &redactor, task, None, why, finished_ms) {
+                    // Its chat has it now, and a second turn would tell them twice.
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(e) => self.emit(
+                        TelemetryEvent::new(
+                            "scheduler",
+                            "refused_reminder_not_told",
+                            Level::Error,
+                            finished_ms,
+                        )
+                        .attr("task_id", claimed.task.id.as_str())
+                        .attr("error", e),
+                    ),
+                }
+            }
             let task = first.map_or_else(|| claimed.task.clone(), |rec| rec.body);
             tell_lost(&self.daemon, arc, &task, occurrence_ms, &found, how)
         };
-        let (target_sense, target_conv) = target.clone().unwrap_or_default();
         let mut retry_at_ms = None;
         let mut diagnostic = None;
         match &verdict {
@@ -2608,23 +2584,11 @@ impl BackgroundScheduler {
                         (_, _, other) => Some(format!("its turn ended `{other}`")),
                     };
                     let waits = stopped.is_none() && waiting_on.is_some();
-                    let refusal = hand_off::Refusal {
-                        model: self
-                            .daemon
-                            .live_lanes()
-                            .agent
-                            .lane(req.lane)
-                            .model
-                            .clone()
-                            .unwrap_or_default(),
-                        category,
-                        tried,
-                    };
                     let went = Went {
                         key: &key,
                         text: wrote.as_deref(),
                         stopped,
-                        refused: (outcome_str == "refused").then_some(refusal),
+                        refused: refusal.clone(),
                         waits,
                         again: again.is_some(),
                     };

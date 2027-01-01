@@ -423,6 +423,8 @@ export function usage(): string {
     "  ouro a2a outbox list --to <card-url> [--since <cursor>] [--identity-file <path>] [--json]",
     "  ouro a2a outbox ack --to <card-url> --ids <id,id,...> [--identity-file <path>] [--json]",
     "  ouro a2a outbox resolve --to <card-url> --report <id> --version <version> --note <text> [--identity-file <path>] [--json]",
+    "  ouro a2a relay join <url> [--identity-id <id>] [--keychain-service <name>] [--plaintext-key-dir <dir>] [--agent <name>]",
+    "  ouro a2a relay leave [--identity-id <id>] [--keychain-service <name>] [--plaintext-key-dir <dir>] [--agent <name>]",
     "  ouro a2a escalation grant --friend <id> --did <did:key> [--source <text>] [--agent <name>]   (run as root)",
     "  ouro a2a escalation revoke --friend <id> [--agent <name>]   (run as root)",
     "  ouro a2a escalation list [--agent <name>]",
@@ -460,7 +462,7 @@ export function usage(): string {
     "  ouro backup list [--agent <name>] [--json]",
     "  ouro backup verify <file or name> [--agent <name>] [--json]",
     "  ouro backup [--agent <name>] [--keep <n>] [--out <path>] [--json]",
-    "  ouro restart [--agent <name>] [--json]",
+    "  ouro restart [--agent <name>] [--sense <name>] [--json]",
     "  ouro mind [--agent <name>] [--wait <seconds>] [--json]",
     "  ouro undo-later keep [<number>] [--agent <name>] [--json]",
     "  ouro undo-later <command> --what <the change> [--minutes <n>] [--agent <name>] [--json]",
@@ -484,9 +486,10 @@ export function usage(): string {
     "  ouro mcp canary [--agent <name>] [--json]",
     "  ouro mcp-serve [--agent <name>] [--friend <id>]",
     "  ouro acp-serve [--agent <name>] [--friend-id <id>] [--workbench-mcp [path]] [--observe-only]",
+    "  ouro acp-serve [--agent <name>] [--trust <stranger|acquaintance|friend|own|family>] [--lane <outward|inner>]",
     "  ouro update [--check]",
     "  ouro update <installed-version>",
-    "  ouro rollback [<version>] [--force]",
+    "  ouro rollback [<version> | v2] [--force]",
     "  ouro version",
     "  ouro clone <remote> [--agent <name>] [--stopped-there]",
     "  ouro sync [--agent <name>]",
@@ -2106,6 +2109,22 @@ function parseA2ACommand(args: string[]): OuroCliCommand {
     }
   }
 
+  if (sub === "relay") {
+    const key = "[--identity-id <id>] [--keychain-service <name>] [--plaintext-key-dir <dir>] [--agent <name>]"
+    const usageText = `Usage: ouro a2a relay join <url> ${key} | ouro a2a relay leave ${key}`
+    const words: string[] = []
+    const keyArgs: string[] = []
+    for (let i = 0; i < rest.length; i += 1) {
+      const value = rest[i + 1]
+      if (["--identity-id", "--keychain-service", "--plaintext-key-dir"].includes(rest[i]!) && value && !value.startsWith("--")) { keyArgs.push(rest[i]!, value); i += 1; continue }
+      if (rest[i]!.startsWith("--")) throw new Error(usageText)
+      words.push(rest[i]!)
+    }
+    const [action, join] = words
+    if (!(action === "join" && words.length === 2) && !(action === "leave" && words.length === 1)) throw new Error(usageText)
+    return { kind: "a2a.relay", keyArgs, ...(agent ? { agent } : {}), ...(join ? { join } : {}) }
+  }
+
   if (sub === "escalation") {
     const usageText = "Usage: ouro a2a escalation grant --friend <id> --did <did:key> [--source <text>] [--agent <name>] | ouro a2a escalation revoke --friend <id> [--agent <name>] | ouro a2a escalation list [--agent <name>]"
     const action = rest[0]
@@ -2208,7 +2227,7 @@ function parseA2ACommand(args: string[]): OuroCliCommand {
     return { kind: "a2a.serve", ...(agent ? { agent } : {}), ...(host ? { host } : {}), ...(port ? { port } : {}), ...(baseUrl ? { baseUrl } : {}), ...(path ? { path } : {}) }
   }
 
-  throw new Error("Usage: ouro a2a card|onboard|serve|message|identity|outbox|escalation|delegated-commands ...")
+  throw new Error("Usage: ouro a2a card|onboard|serve|message|identity|outbox|relay|escalation|delegated-commands ...")
 }
 
 const GATEWAY_SERVE_USAGE = "Usage: ouro gateway serve --keys-dir <dir> [--host <host>] [--port <port>] [--state <path>] [--upstream <url>] [--cooldown-minutes <n>]"
@@ -2404,7 +2423,9 @@ export function parseMcpServeCommand(args: string[]): OuroCliCommand & { socketO
 }
 
 export function parseAcpServeCommand(args: string[]): OuroCliCommand {
-  const usage = "Usage: ouro acp-serve [--agent <name>] [--friend-id <id>] [--socket <path>] [--workbench-mcp [path]] [--observe-only]"
+  const usage = "Usage: ouro acp-serve [--agent <name>] [--friend-id <id>] [--socket <path>] [--workbench-mcp [path]] [--observe-only] [--trust <stranger|acquaintance|friend|own|family>] [--lane <outward|inner>]"
+  const choices: Record<string, string[]> = { "--trust": ["stranger", "acquaintance", "friend", "own", "family"], "--lane": ["outward", "inner"] }
+  const chosen: { trust?: string; lane?: string } = {}
   let agent: string | undefined
   let friendId: string | undefined
   let socketOverride: string | undefined
@@ -2423,6 +2444,12 @@ export function parseAcpServeCommand(args: string[]): OuroCliCommand {
       continue
     }
     const next = args[i + 1]
+    if (Object.hasOwn(choices, token)) {
+      if (!choices[token].includes(next)) throw new Error(`${token} takes one of: ${choices[token].join(", ")}\n${usage}`)
+      chosen[token === "--trust" ? "trust" : "lane"] = next
+      i += 1
+      continue
+    }
     if (token === "--agent" || token === "--friend-id" || token === "--socket") {
       if (!next || next.startsWith("--")) throw new Error(`${token} requires a value\n${usage}`)
       if (token === "--agent") agent = next
@@ -2441,6 +2468,7 @@ export function parseAcpServeCommand(args: string[]): OuroCliCommand {
     ...(socketOverride ? { socketOverride } : {}),
     ...(workbenchMcp !== undefined ? { workbenchMcp } : {}),
     ...(observeOnly ? { observeOnly: true } : {}),
+    ...chosen,
   }
 }
 
@@ -3283,8 +3311,8 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     const words = rest.filter((arg) => arg !== "--force")
     const [word] = words
     // `ouro` releases are numbered 0.1.0-alpha.N and ouro-v2's v2-2.0.N, so the version says which program goes back.
-    const version = word && /^(v2-.+|\d+\.\d+\.\d+(-[\w.-]+)?)$/.test(word) ? word : undefined
-    if (words.length > 1 || (word && !version)) throw new Error("Usage: ouro rollback [<version>] [--force], with a version such as 0.1.0-alpha.250 for ouro or v2-2.0.1 for ouro-v2")
+    const version = word && /^(v2|v2-.+|\d+\.\d+\.\d+(-[\w.-]+)?)$/.test(word) ? word : undefined
+    if (words.length > 1 || (word && !version)) throw new Error("Usage: ouro rollback [<version> | v2] [--force], with a version such as 0.1.0-alpha.250 for ouro or v2-2.0.1 for ouro-v2, or v2 for the build ouro-v2 had before")
     return { kind: "rollback", ...(version ? { version } : {}), ...(force ? { force: true } : {}) }
   }
   if (head === "version") {

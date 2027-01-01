@@ -71,19 +71,21 @@ const TOLD_SKIP: &str = "this did not run: the conversation this job came from s
 const STEERED_FINISH: &str = "If it still stands, run it now; with `repeatable: true` a call that is safe to run twice is finished before new guidance is read";
 
 /// Prefix and text recorded when an approved tool call was interrupted mid-flight by a crash.
-const INTERRUPTED_TOOL_RESULT_PREFIX: &str = "interrupted:";
+pub const INTERRUPTED_TOOL_RESULT_PREFIX: &str = "interrupted:";
 const INTERRUPTED_TOOL_RESULT: &str = "interrupted: the process crashed while this approved tool \
     call was executing; its outcome is unknown — verify state before retrying";
 
+/// Starts the result of a tool call that never ran.
+pub const SKIPPED_TOOL_RESULT_PREFIX: &str = "skipped:";
 /// Result text recorded when a tool call was skipped because the turn was cancelled before start.
 const CANCELLED_TOOL_RESULT: &str = "skipped: cancelled";
 
 /// Prefix and text recorded when an approval checkpoint expired before the gated tool ran.
-const EXPIRED_TOOL_RESULT_PREFIX: &str = "expired:";
+pub const EXPIRED_TOOL_RESULT_PREFIX: &str = "expired:";
 const EXPIRED_TOOL_RESULT: &str = "expired: approval timed out before this tool call was approved";
 
 /// Prefix recorded when a `PostToolUse` hook replaces model-visible output with a block notice.
-const HOOK_BLOCKED_TOOL_RESULT_PREFIX: &str = "blocked by hook:";
+pub const HOOK_BLOCKED_TOOL_RESULT_PREFIX: &str = "blocked by hook:";
 
 #[derive(Debug, Clone)]
 pub struct TurnConfig {
@@ -6069,7 +6071,7 @@ fn record_block(
             tried.push(crate::exec::TriedModel {
                 model: cfg.model.clone(),
                 outcome: category.to_string(),
-                said: category.said().map(str::to_owned),
+                said: category.said().cloned(),
             });
         }
     }
@@ -6079,11 +6081,6 @@ fn record_block(
             .attr("session_id", cfg.session_id.as_str()),
     );
 }
-
-/// How long a turn that has read news holds its answer back for people who keep writing.
-/// 8 s: this change's author 01-01, so news is said within 15 s in a room that never pauses when
-/// an answer takes 2 s; a guess, not measured.
-const NEWS_GIVES_WAY_MS: u64 = 8_000;
 
 /// Runs the turn's steps. Once the model is blocked, `fallback` holds who answers the rest of the
 /// turn, and the category it was for.
@@ -6116,8 +6113,6 @@ fn drive_on(
     // Whether nobody has been shown the start of a reply the output limit cut: one that has read
     // news is shown whole.
     let mut kept_back = deps.cancel.read_news();
-    // When the first of its latest answers ended that each had somebody writing meanwhile.
-    let mut written_since: Option<u64> = None;
     // A resumed reply is streamed again from its start.
     if let (false, Some(so_far), Some(cb)) = (
         wrote || kept_back,
@@ -6232,7 +6227,8 @@ fn drive_on(
         deps.cancel.set_ready(true);
         // A continuation streams straight on from the cut-off text, with no step separator.
         let mut separate = emitted_prior_step && (!continuing || kept_back);
-        // What a turn says once it has read news is shown when nobody has written meanwhile.
+        // What a turn says once it has read news is shown when nobody has written meanwhile:
+        // they may have said to stop.
         let held = deps.cancel.read_news() && steps_left;
         // The start of a reply is kept until the rest of it is there, unless its readers have some
         // of it already, or it won't be gone on with.
@@ -6245,17 +6241,11 @@ fn drive_on(
                 && (continuing || text.trim().is_empty() || !crate::is_silent_reply(&text))
                 && !breaker.is_last_cut(&text)
         };
-        let (mut written, mut overtaken);
+        let mut overtaken;
         let mut response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.
             deps.cancel.set_models_tried(Vec::new());
-            // They may have said to stop, so what it says waits for them. Where somebody always
-            // writes, the news would never be said, so an answer begun this long after the first
-            // goes out, and only what came before it was begun is read first.
-            let now_ms = deps.clock.now_ms();
-            let mut gives_way = deps.cancel.person_before_news(usize::MAX)
-                || written_since.is_none_or(|t| now_ms.saturating_sub(t) < NEWS_GIVES_WAY_MS);
             let sent = match deps.model.complete(&request, deps.cancel) {
                 // The older model gets the blocked request as it is or not at all.
                 Err(ModelError::InvalidRequest(why)) if !request.is_handed_over() => {
@@ -6266,7 +6256,6 @@ fn drive_on(
                     );
                     // Blocked next, it is this one the older model gets.
                     request = request.repaired();
-                    gives_way |= deps.cancel.person_before_news(usize::MAX);
                     deps.model.complete(&request, deps.cancel)
                 }
                 other => other,
@@ -6341,11 +6330,10 @@ fn drive_on(
                             emit(chunk);
                         }
                     });
-                    written = held && deps.cancel.person_before_news(usize::MAX);
-                    overtaken = written && gives_way;
+                    overtaken = held && deps.cancel.person_before_news(usize::MAX);
                     if checking
                         && !overtaken
-                        && resp.as_ref().is_ok_and(|resp| written || !keeps(resp))
+                        && resp.as_ref().is_ok_and(|resp| !keeps(resp))
                         && (continuing || !crate::is_silent_reply(&pending))
                     {
                         emit(without_restart(so_far.as_deref(), &pending));
@@ -6369,8 +6357,7 @@ fn drive_on(
                 }
                 None => {
                     let resp = collect_response(stream);
-                    written = held && deps.cancel.person_before_news(usize::MAX);
-                    overtaken = written && gives_way;
+                    overtaken = held && deps.cancel.person_before_news(usize::MAX);
                     resp
                 }
             };
@@ -6414,8 +6401,7 @@ fn drive_on(
                 .attr("step", breaker.steps())
                 .attr("output_tokens", response.usage.output_tokens),
         );
-        kept_back = (overtaken || !written) && keeps(&response) || overtaken && kept_back;
-        written_since = written.then(|| written_since.unwrap_or_else(|| deps.clock.now_ms()));
+        kept_back = keeps(&response) || overtaken && kept_back;
         if overtaken {
             deps.telemetry
                 .emit(event(deps, cfg, "news_reply_overtaken", Level::Info));
@@ -6992,7 +6978,8 @@ fn says_unsent(result: &ContentBlock) -> bool {
 }
 
 fn skip(call: &ToolCall, why: &str) -> ContentBlock {
-    let why = cut_off_call(&call.input).unwrap_or_else(|| format!("skipped: {why}"));
+    let why =
+        cut_off_call(&call.input).unwrap_or_else(|| format!("{SKIPPED_TOOL_RESULT_PREFIX} {why}"));
     ContentBlock::tool_result(&call.id, why, true)
 }
 

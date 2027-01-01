@@ -12,7 +12,7 @@
 ## Platform Scope
 
 - **macOS 14+:** Optional opt-in (`darwin` only). Requires the signed Ouro Reins Agent (`hackamore agent install`) and a one-time human Accessibility grant in System Settings (`hackamore_grant_accessibility` is `person-only`).
-- **Linux, Windows, Unraid/NAS containers:** Leave disabled. Absence is a normal healthy state in `ouro-v2 doctor`.
+- **Linux, Windows, Unraid/NAS containers:** Leave disabled. Absence is a normal healthy state in `ouro doctor`.
 
 ## `ouro-hands` Loader Alignment Note
 

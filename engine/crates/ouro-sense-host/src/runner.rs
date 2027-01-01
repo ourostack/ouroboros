@@ -4,7 +4,7 @@
 use crate::host::{Host, Said};
 use crate::identity::{BoundSender, GroupChat};
 use crate::media::StagedMedia;
-use crate::relay::Handed;
+use crate::relay::{About, Handed};
 use ouro_core::exec::{
     CancelToken, Clock, ModelExecutor, OsRng, Rng, SystemClock, ToolExecutor, Trust,
 };
@@ -129,12 +129,63 @@ pub enum TurnReply {
 /// it claims neither.
 pub const REFUSAL_REPLY: &str = "The AI model I run on refused to continue, so I stopped before finishing with your message, and I won’t try it again by myself. Anything I’d already said, done or started still stands.";
 
-/// [`REFUSAL_REPLY`], with what each model answered when any of them said why.
-pub fn refusal_reply(why: &ouro_core::Refusal) -> String {
-    match why.said() {
+/// [`REFUSAL_REPLY`], with what each model `asked` answered when any of them gave its own reason.
+pub fn refusal_reply(asked: Option<&str>) -> String {
+    match asked {
         Some(asked) => format!("{REFUSAL_REPLY}\n\n{asked}"),
         None => REFUSAL_REPLY.to_string(),
     }
+}
+
+/// How [`news_refusal_reply`] starts.
+const NEWS_REFUSAL_REPLY: &str =
+    "The AI model I run on refused to continue, so I couldn’t pass on ";
+
+/// What a chat is told when no model would tell it the news another session had for it. `about` is
+/// the job or reminder the news is of. Nobody here wrote it, so it speaks of no message of theirs.
+pub(crate) fn news_refusal_reply(about: Option<About>, now_ms: u64, asked: Option<&str>) -> String {
+    let (what, state) = match about {
+        Some(About {
+            asked_ms,
+            reminder: true,
+            ..
+        }) => (
+            format!("a reminder I set up {}", how_long_ago(now_ms, asked_ms)),
+            "",
+        ),
+        Some(About {
+            asked_ms, stopped, ..
+        }) => (
+            format!(
+                "news of the job I started {}",
+                how_long_ago(now_ms, asked_ms)
+            ),
+            match stopped {
+                true => " That job stopped before it was done.",
+                false => "",
+            },
+        ),
+        None => ("something I had for this chat".to_string(), ""),
+    };
+    let line = format!(
+        "{NEWS_REFUSAL_REPLY}{what}.{state} I won’t try to tell you again by myself. Anything already \
+         done still stands, so check what was before asking for it again."
+    );
+    match asked {
+        Some(asked) => format!("{line}\n\n{asked}"),
+        None => line,
+    }
+}
+
+/// Such as `8 hours ago`. It is right for somebody whose time zone isn't known, as a date isn't.
+fn how_long_ago(now_ms: u64, at_ms: u64) -> String {
+    let (n, unit) = match now_ms.saturating_sub(at_ms) / 60_000 {
+        0 => return "just now".to_string(),
+        m if m < 60 => (m, "minute"),
+        m if m < 48 * 60 => (m / 60, "hour"),
+        m => (m / (24 * 60), "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
 /// What older builds say, which another agent may still run.
@@ -142,7 +193,9 @@ const OLD_REFUSAL_REPLY: &str = "Your message was received, but the model refuse
 
 /// Whether `text` is an agent's own notice of a refusal, which wants no answer.
 pub(crate) fn is_refusal_reply(text: &str) -> bool {
-    text.starts_with(REFUSAL_REPLY) || text == OLD_REFUSAL_REPLY
+    text.starts_with(REFUSAL_REPLY)
+        || text.starts_with(NEWS_REFUSAL_REPLY)
+        || text == OLD_REFUSAL_REPLY
 }
 
 /// One message a turn sent to its chat.
