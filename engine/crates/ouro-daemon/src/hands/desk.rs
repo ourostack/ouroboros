@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-const SERVER: &str = "desk";
+pub(crate) const SERVER: &str = "desk";
 /// The browser's server. It serves no desk.
 pub const BROWSER: &str = "desk-web";
 /// What runs [`BROWSER`], from Desk's folder.
