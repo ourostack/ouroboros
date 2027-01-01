@@ -34,6 +34,8 @@ pub struct Recorder {
     pub refusal: Mutex<Option<RpcError>>,
     /// Refuses what a paused sense holds, while it is set.
     pub holding: Mutex<bool>,
+    /// Whether it can't tell that what it sent arrived.
+    pub unconfirmed: std::sync::atomic::AtomicBool,
     pub typing: Mutex<Vec<TypingState>>,
     pub paused: Mutex<Vec<bool>>,
     pub executed: Mutex<Vec<String>>,
@@ -64,6 +66,16 @@ impl SenseHandler for Recorder {
         }
         Ok(DeliveryReceipt {
             external_message_id: "ext-1".into(),
+            delivered_at: match self.unconfirmed.load(std::sync::atomic::Ordering::SeqCst) {
+                true => ouro_sense_sdk::DELIVERY_UNCONFIRMED,
+                false => 1,
+            },
+            other_message_ids: vec![],
+        })
+    }
+    fn reaction(&self, p: ReactionParams) -> Result<DeliveryReceipt, RpcError> {
+        Ok(DeliveryReceipt {
+            external_message_id: p.target_external_id,
             delivered_at: 1,
             other_message_ids: vec![],
         })

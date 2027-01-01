@@ -203,6 +203,7 @@ impl Host {
 
     fn leave_to_other(&self, key: &str) {
         let _ = self.inner.store.complete_turn(key);
+        self.heard_elsewhere(key);
         self.emit(
             "answered_by_another_copy",
             Level::Info,
@@ -225,6 +226,7 @@ impl Host {
                 let done = copies.done(&m.inbound_key);
                 if done {
                     let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
+                    self.heard_elsewhere(&m.inbound_key);
                 }
                 !done
             });
@@ -331,7 +333,7 @@ impl Host {
         }
         let going_on = if left {
             let first = conv.turn.opening.clone();
-            Some((ck, first))
+            Some((ck.clone(), first))
         } else {
             convs.running.remove(&ck);
             convs.next(now)
@@ -351,6 +353,8 @@ impl Host {
             let mut active = lock(&self.inner.active_keys);
             active.retain(|key| !keys.contains(key));
         }
+        // While the chat is still held, so one that comes in again at once stays listed.
+        self.not_asked_here(&ck, &keys);
         drop(convs);
         drop(held);
         for wake in wakes {
@@ -389,6 +393,7 @@ impl Host {
                 let _ = store.quarantine_side_effect(key, self.now());
             }
             let _ = store.settle_owed(turn, self.now());
+            self.heard_elsewhere(turn);
             self.emit(
                 "answered_by_another_copy",
                 Level::Info,
@@ -415,6 +420,7 @@ impl Host {
             if done {
                 let message = ouro_arc::answers(&job.key);
                 let _ = self.inner.store.settle_owed(message, self.now());
+                self.heard_elsewhere(message);
                 self.emit(
                     "answered_by_another_copy",
                     Level::Info,
@@ -429,6 +435,7 @@ impl Host {
         let began = self.now();
         loop {
             if copies.done(&job.key) {
+                self.heard_elsewhere(&job.key);
                 self.emit(
                     "answered_by_another_copy",
                     Level::Info,

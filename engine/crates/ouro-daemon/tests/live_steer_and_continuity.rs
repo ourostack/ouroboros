@@ -549,7 +549,8 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
     assert_eq!(
         rest,
         format!(
-            "you have not written to them yet this turn.{}]\njust compare prices, don't book",
+            "you have not written to them yet this turn.{} No word yet where they wrote it: \
+             \"find a table for tonight and book it\".]\njust compare prices, don't book",
             ouro_core::waiting::SIZE
         )
     );
@@ -1175,6 +1176,153 @@ fn busy_reminder(
     assert_eq!(events(&w.daemon, "sense_host", "relay_handed").len(), 1);
     assert!(w.outbox.sent().is_empty());
     (w, clock, model, scheduler)
+}
+
+fn calls(name: &str, input: Value) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", name, input)),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ]
+}
+
+/// A chat whose turns take `steps` in order, one for each model call.
+fn scripted_chat(clock: Arc<ManualClock>, steps: Vec<Vec<ModelEvent>>) -> SenseWorld {
+    let steps = Mutex::new(steps.into_iter());
+    let model = ScriptedModel::new(Box::new(move |_, _| {
+        Ok(steps.lock().unwrap().next().expect("one more model call"))
+    }));
+    SenseWorld::with(Arc::new(model), clock)
+}
+
+impl SenseWorld {
+    fn sam_writes_in(&self, id: &str, thread: Option<&str>, text: &str) {
+        self.plugin()
+            .send_inbound(&InboundParams {
+                idempotency_key: id.into(),
+                transport: "imessage".into(),
+                conversation_id: SAM_CHAT.into(),
+                thread_id: thread.map(Into::into),
+                sender_external_id: SAM_PHONE.into(),
+                sent_at: 0,
+                content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: text.into() }],
+                attachments: vec![],
+                transport_meta: json!({"message_id": id}),
+            })
+            .unwrap();
+    }
+
+    /// The newest message each model call was given, all of it.
+    fn told(&self) -> Vec<String> {
+        let requests = self.model.requests();
+        let last = requests.iter().map(|req| req.messages.last().unwrap());
+        last.map(|m| {
+            let parts = m.content.iter().map(|block| match block {
+                ouro_core::ContentBlock::Text { text, .. } => text.clone(),
+                ouro_core::ContentBlock::ToolResult { content, .. } => content.clone(),
+                _ => String::new(),
+            });
+            parts.collect::<Vec<_>>().join("\n")
+        })
+        .collect()
+    }
+
+    /// What `rest` said in the turn that message `opening` began.
+    fn rested(&self, opening: &str) -> String {
+        let key = format!("rest:imessage:imessage:{opening}");
+        let store = self.daemon.arc_store().unwrap();
+        let rest = store.get_side_effect(&key).unwrap();
+        rest.unwrap().receipt.unwrap()["result"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+}
+
+/// ouroboros#4251: words in the main chat answered one message, and the turn took it that they had
+/// answered the one in a thread too.
+#[test]
+fn a_message_the_turn_missed_is_named_until_the_end_of_the_next_turn() {
+    let send = json!({
+        "sense": "imessage", "conversation_id": SAM_CHAT, "text": "It's by the shed.",
+    });
+    let w = scripted_chat(
+        Arc::new(ManualClock::new(NOW)),
+        vec![
+            calls("lookup", json!({})),
+            calls("send_message", send),
+            calls("rest", json!({"reason": "they have both"})),
+            calls("lookup", json!({})),
+            says("Tomorrow."),
+            says("Yes."),
+        ],
+    );
+    w.sam_writes_in("busy", None, "look up the train");
+    w.gate.wait_reached(1);
+    w.sam_writes_in("garden", None, "the garden needs a new hose, a long one");
+    w.sam_writes_in(
+        "van-2",
+        Some("van-1"),
+        "great, ask Theo if it suits him too",
+    );
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let van = "\"great, ask Theo if it suits him too\" (message_id van-2)";
+    let told = w.told();
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(
+        told[2].contains(&format!("No word yet where they wrote it: {van}.]")),
+        "{told:?}"
+    );
+    let rested = w.rested("busy");
+    assert!(rested.contains(van) && !rested.contains("hose"), "{rested}");
+
+    // The next turn opens with it, and its line still names it.
+    w.sam_writes_in("next", None, "when is the train?");
+    w.gate.wait_reached(2);
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let told = w.told();
+    assert!(
+        told[3].contains(van) && !told[3].contains("hose"),
+        "{told:?}"
+    );
+    assert!(told[4].contains(van), "{told:?}");
+
+    // Left twice, it is dropped.
+    w.sam_writes_in("last", None, "is it on time?");
+    assert!(w.host.wait_idle(WAIT));
+    let told = w.told();
+    assert!(!told[5].contains("Theo"), "{told:?}");
+}
+
+#[test]
+fn a_reply_to_the_later_of_two_messages_in_a_thread_answers_both() {
+    let send = json!({
+        "sense": "imessage", "conversation_id": SAM_CHAT, "text": "At two, by the gate.",
+        "in_reply_to": "van-3",
+    });
+    let w = scripted_chat(
+        Arc::new(ManualClock::new(NOW)),
+        vec![
+            calls("rest", json!({"reason": "later"})),
+            calls("send_message", send),
+            calls("rest", json!({"reason": "answered"})),
+            says("NO_REPLY"),
+        ],
+    );
+    w.sam_writes_in("van-2", Some("van-1"), "when does the van come?");
+    assert!(w.host.wait_idle(WAIT));
+    assert!(w.rested("van-2").contains("(message_id van-2)"));
+    w.sam_writes_in("van-3", Some("van-1"), "where does it stop?");
+    assert!(w.host.wait_idle(WAIT));
+    let told = w.told();
+    assert!(told[1].contains("when does the van come?"), "{told:?}");
+    assert!(!told[2].contains("No word yet"), "{told:?}");
+    assert_eq!(w.rested("van-3"), "rested: answered");
+    w.sam_writes_in("bye", None, "thanks!");
+    assert!(w.host.wait_idle(WAIT));
+    let told = w.told();
+    assert!(!told[3].contains("van come"), "{told:?}");
 }
 
 #[test]
