@@ -1,9 +1,10 @@
 //! Git commands for the bundle that end in time and aren't steered by whoever started the daemon.
 
-use std::io::{Read, Seek, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Without a finished try for this long, the bundle's sync has stopped.
@@ -66,12 +67,64 @@ pub fn bytes_until(
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
         let _ = pipe.write_all(text.as_bytes());
     }
+    let status = wait_until(&mut child, &name, Instant::now(), limit, stop)?;
+    if status.success() {
+        return read_output(&mut out).map_err(io);
+    }
+    Err(failure(&name, status, &mut err))
+}
+
+/// Runs `command` as `bytes_until` does, and gives its stdout to `read` while it runs, so an
+/// answer of any size never has to be held whole. `read` works on a thread of its own, and can be
+/// at work still when this returns an error.
+pub fn read_until(
+    mut command: Command,
+    stdin: &str,
+    limit: Duration,
+    stop: &AtomicBool,
+    read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<()> + Send + 'static,
+) -> Result<(), String> {
+    let name = command.get_program().to_string_lossy().into_owned();
+    let io = |e: io::Error| format!("{name}: {e}");
+    ouro_core::exec::find_program(&mut command);
+    // A file: a pipe would fill up while the command waits for its answers to be read.
+    let mut asked = tempfile::tempfile().map_err(io)?;
+    asked.write_all(stdin.as_bytes()).map_err(io)?;
+    asked.rewind().map_err(io)?;
+    let mut err = tempfile::tempfile().map_err(io)?;
+    command
+        .stdin(asked)
+        .stdout(Stdio::piped())
+        .stderr(err.try_clone().map_err(io)?);
     let started = Instant::now();
+    let mut child = command.spawn().map_err(io)?;
+    let (done, answer) = mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || done.send(read(BufReader::new(out))));
+    }
+    let status = wait_until(&mut child, &name, started, limit, stop)?;
+    if !status.success() {
+        return Err(failure(&name, status, &mut err));
+    }
+    answer
+        .recv_timeout(limit.saturating_sub(started.elapsed()))
+        .map_err(|_| format!("{name}: its answer couldn't be read"))?
+        .map_err(io)
+}
+
+fn wait_until(
+    child: &mut Child,
+    name: &str,
+    started: Instant,
+    limit: Duration,
+    stop: &AtomicBool,
+) -> Result<ExitStatus, String> {
+    let io = |e: io::Error| format!("{name}: {e}");
     // Most git commands end within milliseconds, so the first looks come soon after each other.
     let mut pause = Duration::from_millis(1);
-    let status = loop {
+    loop {
         match child.try_wait().map_err(io)? {
-            Some(status) => break status,
+            Some(status) => return Ok(status),
             None if started.elapsed() > limit || stop.load(Ordering::SeqCst) => {
                 let _ = Command::new("kill").arg(child.id().to_string()).status();
                 let asked = Instant::now();
@@ -93,21 +146,24 @@ pub fn bytes_until(
                 pause = (pause * 2).min(Duration::from_millis(20));
             }
         }
-    };
-    if status.success() {
-        return read_output(&mut out).map_err(io);
     }
-    let said = read_output(&mut err).map_err(io)?;
+}
+
+fn failure(name: &str, status: ExitStatus, err: &mut std::fs::File) -> String {
+    let said = match read_output(err) {
+        Ok(said) => said,
+        Err(e) => return format!("{name}: {e}"),
+    };
     let said = String::from_utf8_lossy(&said);
     let said = said.trim();
-    Err(format!(
+    format!(
         "{name}: {}",
         if said.is_empty() {
             status.to_string()
         } else {
             said.into()
         }
-    ))
+    )
 }
 
 fn read_output(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
