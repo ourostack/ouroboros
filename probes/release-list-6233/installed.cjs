@@ -1,0 +1,177 @@
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const crypto = require("node:crypto");
+const { spawnSync } = require("node:child_process");
+
+const tag = process.argv[2];
+const commits = {
+  "v2-2.0.684": "a3d39250b69b0320f2d8ed5ddce6795c46a4429a",
+  "v2-2.0.694": "e38b312747138341822ed29781143eddf9d9f50c",
+  "v2-2.0.720": "377ea25f7ca9d75c730056eb1fd6b5ac6c93b860",
+};
+if (!commits[tag]) throw new Error("This probe only accepts its three frozen official releases");
+const windows = process.platform === "win32";
+if (!windows && process.platform !== "darwin") throw new Error("Only standard Windows and Mac jobs are in scope");
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "release-list-6233-"));
+const home = path.join(root, "home");
+const evidence = {
+  tag,
+  expected_commit: commits[tag],
+  platform: process.platform,
+  architecture: process.arch,
+  started_utc: new Date().toISOString(),
+  programs: [],
+  scenarios: [],
+  errors: [],
+  cleanup: [],
+};
+const receipt = path.join(__dirname, "receipt.json");
+fs.mkdirSync(home);
+const cleanEnv = { ...process.env, HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home };
+for (const key of ["COPILOT_GITHUB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]) delete cleanEnv[key];
+const scrub = (text) => String(text).split(root).join("[synthetic-root]");
+function run(executable, args, env = cleanEnv) {
+  const start = Date.now();
+  const result = spawnSync(executable, args, {
+    env,
+    cwd: root,
+    encoding: "utf8",
+    timeout: 60000,
+    maxBuffer: 4 * 1024 * 1024,
+    windowsHide: true,
+  });
+  if (result.error) throw result.error;
+  return { exit: result.status, seconds: (Date.now() - start) / 1000, stdout: result.stdout, stderr: result.stderr };
+}
+async function download(url, destination) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(60000) });
+  if (!response.ok) throw new Error(`Official asset returned HTTP ${response.status}`);
+  fs.writeFileSync(destination, Buffer.from(await response.arrayBuffer()));
+}
+function writeBundle(name, enabled) {
+  const bundle = path.join(root, `${name}.ouro`);
+  fs.mkdirSync(bundle);
+  fs.writeFileSync(path.join(bundle, "agent.json"), JSON.stringify({
+    name, engine: "v2", autoUpdate: enabled, senses: {},
+  }) + "\n");
+  return bundle;
+}
+function doctor(binary, bundle, scenario, env = cleanEnv) {
+  const config = path.join(bundle, "agent.json");
+  const before = fs.readFileSync(config);
+  const result = run(binary, ["doctor", "--bundle", bundle, "--json"], env);
+  const parsed = JSON.parse(result.stdout);
+  const update = parsed.data?.auto_update;
+  if (!update) throw new Error(`No actual update line for ${scenario}`);
+  const record = {
+    scenario,
+    exit: result.exit,
+    seconds: result.seconds,
+    configuration_unchanged: before.equals(fs.readFileSync(config)),
+    update: {
+      ok: update.ok, unproven: update.unproven, unread: update.unread,
+      says: scrub(update.says), fix: scrub(update.fix),
+    },
+    running: parsed.data?.build?.running,
+  };
+  evidence.scenarios.push(record);
+  console.log(JSON.stringify(record));
+  if (!record.configuration_unchanged) throw new Error("Doctor changed the synthetic configuration");
+}
+function xml(value) {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+function plist(label, binary, bundle) {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>${xml(label)}</string>
+<key>ProgramArguments</key><array><string>${xml(binary)}</string><string>up</string><string>--bundle</string><string>${xml(bundle)}</string><string>--foreground</string><string>--synthetic</string></array>
+<key>RunAtLoad</key><false/><key>KeepAlive</key><false/>
+</dict></plist>`;
+}
+async function main() {
+  const triple = windows ? "x86_64-pc-windows-msvc" :
+    `${process.arch === "arm64" ? "aarch64" : "x86_64"}-apple-darwin`;
+  const stem = `ouro-v2-${tag}-${triple}`;
+  const name = stem + (windows ? ".zip" : ".tar.gz");
+  const archive = path.join(root, name);
+  const sums = path.join(root, "SHA256SUMS.txt");
+  const base = `https://github.com/ourostack/ouroboros/releases/download/${tag}/`;
+  await download(base + name, archive);
+  await download(base + "SHA256SUMS.txt", sums);
+  const hash = crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
+  const expected = fs.readFileSync(sums, "utf8").split("\n").find((line) => line.includes(name))?.split(/\s+/)[0];
+  if (hash !== expected) throw new Error("Official archive checksum mismatch");
+  evidence.archive_sha256 = hash;
+  const extracted = run("tar", ["-xf", archive, "-C", root]);
+  if (extracted.exit !== 0) throw new Error(`Archive extraction failed: ${scrub(extracted.stderr)}`);
+  const install = path.join(root, stem);
+  const extension = windows ? ".exe" : "";
+  const binary = path.join(install, "ouro-v2" + extension);
+  for (const program of ["ouro-v2", "sense-a2a", "sense-ahp", "sense-imessage", "sense-mail", "sense-teams", "sense-telegram", "sense-voice"]) {
+    const result = run(path.join(install, program + extension), ["--version"]);
+    const identity = result.stdout.trim();
+    const correct = result.exit === 0 && identity.includes(program) && identity.includes(tag) && identity.includes(commits[tag]);
+    evidence.programs.push({ program, exit: result.exit, seconds: result.seconds, identity, correct });
+    console.log(JSON.stringify(evidence.programs.at(-1)));
+    if (!correct) throw new Error(`Published program identity failed: ${program}`);
+  }
+  doctor(binary, writeBundle("manualoff", false), "manual-off-public-release-lookup");
+  const noLookup = { ...cleanEnv, PATH: "" };
+  delete noLookup.GH_TOKEN;
+  delete noLookup.GITHUB_TOKEN;
+  doctor(binary, writeBundle("unreachable", false), "manual-off-gh-unavailable", noLookup);
+  if (windows) {
+    evidence.scenarios.push({ scenario: "native-launchd", outcome: "not applicable on Windows" });
+    return;
+  }
+  const bundle = writeBundle("startup", true);
+  doctor(binary, bundle, "startup-job-missing");
+  const uid = run("/usr/bin/id", ["-u"]).stdout.trim();
+  const domain = `gui/${uid}`;
+  const label = "bot.ouro.v2.startup";
+  const folder = path.join(home, "Library", "LaunchAgents");
+  fs.mkdirSync(folder, { recursive: true });
+  const jobFile = path.join(folder, label + ".plist");
+  const alternate = path.join(root, "alternate-install");
+  fs.mkdirSync(alternate);
+  const wrongBinary = path.join(alternate, "ouro-v2");
+  fs.copyFileSync(binary, wrongBinary);
+  const wrongBundle = writeBundle("other", true);
+  for (const [scenario, executable, selectedBundle] of [
+    ["startup-job-matching", binary, bundle],
+    ["startup-job-wrong-executable", wrongBinary, bundle],
+    ["startup-job-wrong-bundle", binary, wrongBundle],
+  ]) {
+    fs.writeFileSync(jobFile, plist(label, executable, selectedBundle));
+    const loaded = run("/bin/launchctl", ["bootstrap", domain, jobFile]);
+    if (loaded.exit !== 0) {
+      evidence.scenarios.push({ scenario, outcome: "could not load synthetic job", exit: loaded.exit, detail: scrub(loaded.stderr) });
+      continue;
+    }
+    try {
+      const actual = run("/bin/launchctl", ["print", `${domain}/${label}`]);
+      if (actual.exit !== 0) throw new Error("Synthetic job was not actually loaded");
+      doctor(binary, bundle, scenario);
+      if (scenario === "startup-job-matching") {
+        fs.writeFileSync(jobFile, plist(label, wrongBinary, bundle));
+        doctor(binary, bundle, "startup-job-plist-changed-after-loading");
+      }
+    } finally {
+      const removed = run("/bin/launchctl", ["bootout", `${domain}/${label}`]);
+      const absent = run("/bin/launchctl", ["print", `${domain}/${label}`]);
+      evidence.cleanup.push({ scenario, bootout_exit: removed.exit, job_absent: absent.exit !== 0 });
+      if (removed.exit !== 0 || absent.exit === 0) throw new Error("Owned synthetic job cleanup failed");
+    }
+  }
+}
+main().catch((error) => {
+  evidence.errors.push(scrub(error.message));
+  process.exitCode = 1;
+}).finally(() => {
+  evidence.finished_utc = new Date().toISOString();
+  fs.writeFileSync(receipt, JSON.stringify(evidence, null, 2) + "\n");
+  console.log(`Receipt: ${receipt}`);
+});
