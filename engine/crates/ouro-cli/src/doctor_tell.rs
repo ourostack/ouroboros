@@ -2619,9 +2619,9 @@ mod tests {
         assert_eq!(plugin["probe"], true);
         assert_eq!(plugin["peer_turn"], "doctor:1");
         let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         runs.probe.set(true);
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
         assert_eq!(sent.len(), 2);
         assert!(sent[0].contains("no launchd job") && !sent[0].contains("fake-1"));
@@ -2726,8 +2726,8 @@ mod tests {
         }
         fs::write(said(home), due.to_string()).unwrap();
         assert_eq!(run(&changed)["new_red"], 2);
-        assert_eq!(run(&read(&["fake-2"]))["cleared"], 1);
-        assert_eq!(run(&read(&[]))["cleared"], 1);
+        assert_eq!(settled(&runs, &read(&["fake-2"]))["cleared"], 1);
+        assert_eq!(settled(&runs, &read(&[]))["cleared"], 1);
         assert_eq!(saved(), "{}");
         assert_eq!(run(&changed)["new_red"], 2);
         let sent = runs.sent.borrow();
@@ -2775,7 +2775,7 @@ mod tests {
         assert_eq!(runs.run(None, &failed, &failed)["new_red"], 1);
         assert_eq!(runs.run(None, &coming, &coming)["sent"], false);
         let none = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
-        assert_eq!(runs.run(None, &none, &none)["cleared"], 1);
+        assert_eq!(settled(&runs, &none)["cleared"], 1);
     }
 
     #[test]
@@ -2807,7 +2807,7 @@ mod tests {
         assert_eq!(unclear["sent"], false);
         assert_eq!(std::fs::read(said(runs.home.path())).unwrap(), before);
         assert_eq!(run(both)["sent"], false);
-        let one = run("plugin `one`: invalid skill /a");
+        let one = settled(&runs, &plugins_failed(&["plugin `one`: invalid skill /a"]));
         assert_eq!(one["cleared"], 1);
         assert_eq!(one["new_red"], 0);
         assert!(runs.sent.borrow().last().unwrap().contains("plugin `two`"));
@@ -2824,10 +2824,19 @@ mod tests {
             let m = member("slugger");
             let lines = crate::doctor_fleet::lines_of_outcome(&m, &json!({"data":data}));
             let json: Vec<_> = lines.iter().map(Line::to_json).collect();
-            assert_eq!(peers::turned_red(&mut peer, &json, 1).len(), notices);
+            assert_eq!(
+                peers::turned_red(&mut peer, &json, &Value::Null, now_ms()).len(),
+                notices
+            );
             let found = vec![(m, lines)];
             let did = runs.run(None, &found, &found);
             assert_eq!(did["new_red"], notices, "{did}");
+            let did = settled(&runs, &found);
+            let mut state = serde_json::to_value(&peer).unwrap();
+            for at in state["green"].as_object_mut().unwrap().values_mut() {
+                *at = json!(at.as_u64().unwrap() - peers::STAYS_GREEN.as_millis() as u64);
+            }
+            peer = serde_json::from_value(state).unwrap();
             did["cleared"].clone()
         };
         let one = "plugin `fake-1` is not on this machine: check that ourostack/desk has it at Desk 1, then run `ouro-v2 restart`";
@@ -2855,10 +2864,9 @@ mod tests {
         assert!(sent[0].contains("plugins_and_skills_valid") && sent[0].contains("agent.json"));
         assert!(sent[2].contains("hooks_load") && !sent[2].contains("fake-1"));
         let last = sent.last().unwrap();
-        assert!(
-            last.contains("fake-2")
-                && last.contains("cleared, now green:\n- slugger bundle: plugin `fake-1`")
-        );
+        assert!(sent[sent.len() - 2].contains("fake-2"));
+        assert!(last.contains("Doctor: no longer listed as red:"));
+        assert!(last.contains("slugger bundle:") && last.contains("plugin `fake-1`"));
     }
 
     #[test]

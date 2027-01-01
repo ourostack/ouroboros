@@ -2430,7 +2430,7 @@ mod tests {
             "says":format!("plugin `{name}`: invalid skill /PRIVATE"), "fix":"GENERIC"})
         });
         let mut seen = Doctor::default();
-        let first = turned_red(&mut seen, &raw, 0);
+        let first = turned_red(&mut seen, &raw, &Value::Null, 0);
         assert_eq!(first.len(), 2);
         assert!(first[0].contains("fake-1") && first[1].contains("fake-2"));
         assert!(first[0].contains("invalid skill: /PRIVATE") && !first[0].contains("GENERIC"));
@@ -2439,7 +2439,7 @@ mod tests {
             "lines":[{"area":"bundle","ok":false,"says":"failing check(s): plugins_and_skills_valid, hooks_load"}]});
         let rebuilt = peer_lines(&data, data["lines"].as_array().unwrap());
         assert_eq!(
-            turned_red(&mut seen, &rebuilt, 1),
+            turned_red(&mut seen, &rebuilt, &Value::Null, 1),
             ["- bundle: failing check(s): hooks_load."]
         );
         assert_eq!(seen.red.len(), 3);
@@ -2477,7 +2477,7 @@ mod tests {
             let data = Daemon::open(root).unwrap().doctor();
             peer_lines(&data, &[]).into_owned()
         };
-        let conflict = turned_red(&mut Doctor::default(), &read(&lock), 0);
+        let conflict = turned_red(&mut Doctor::default(), &read(&lock), &Value::Null, 0);
         assert_eq!(conflict.len(), 2);
         for (notice, name) in conflict.iter().zip(["fake-1", "fake-2"]) {
             assert!(
@@ -2492,14 +2492,14 @@ mod tests {
         }
         let mut seen = Doctor::default();
         let both = read(&lock);
-        let told = turned_red(&mut seen, &both, 0);
+        let told = turned_red(&mut seen, &both, &Value::Null, 0);
         assert_eq!(told.len(), 2);
         // The running agent picks each repair up by itself.
         assert!(!told.iter().chain(&conflict).any(|n| n.contains("restart")));
         lock["plugins"]["fake-1"]["commit"] = json!("invalid");
-        assert!(turned_red(&mut seen, &read(&lock), 1).is_empty());
+        assert!(turned_red(&mut seen, &read(&lock), &Value::Null, 1).is_empty());
         assert_eq!(seen.red.len(), 2);
-        assert!(turned_red(&mut seen, &both, 2).is_empty());
+        assert!(turned_red(&mut seen, &both, &Value::Null, 2).is_empty());
     }
 
     #[test]
@@ -2511,15 +2511,15 @@ mod tests {
         let both = [line(
             r#"plugin skills conflict: skill `shared` is provided by both Plugin("one") and Plugin("two")"#,
         )];
-        assert_eq!(turned_red(&mut seen, &first, 0).len(), 1);
-        assert_eq!(turned_red(&mut seen, &both, due / 2).len(), 1);
+        assert_eq!(turned_red(&mut seen, &first, &Value::Null, 0).len(), 1);
+        assert_eq!(turned_red(&mut seen, &both, &Value::Null, due / 2).len(), 1);
         let unclear = [line(
             "plugin skills conflict: duplicate skill name `PRIVATE`",
         )];
-        assert!(turned_red(&mut seen, &unclear, due - 1).is_empty());
+        assert!(turned_red(&mut seen, &unclear, &Value::Null, due - 1).is_empty());
         let mut seen: Doctor = serde_json::from_value(serde_json::to_value(seen).unwrap()).unwrap();
         for (time, name) in [(due, "one"), (due + due / 2, "two")] {
-            let wake = turned_red(&mut seen, &both, time);
+            let wake = turned_red(&mut seen, &both, &Value::Null, time);
             assert_eq!(wake.len(), 1);
             assert!(wake[0].contains(&format!("still red, plugin `{name}`")));
         }
@@ -2539,7 +2539,7 @@ mod tests {
             line("plugin `calendar`: different wording"),
             line("failing check(s): hooks_load"),
         ];
-        assert!(turned_red(&mut seen, &same, due - 1).is_empty());
+        assert!(turned_red(&mut seen, &same, &Value::Null, due - 1).is_empty());
         let saved = serde_json::to_string(&seen).unwrap();
         assert!(!saved.contains("PRIVATE"));
         let mut seen: Doctor = serde_json::from_str(&saved).unwrap();
@@ -2547,7 +2547,7 @@ mod tests {
             line("plugin `calendar`: invalid skill /PRIVATE"),
             line("plugin `mail`: invalid skill /PRIVATE"),
         ];
-        let wake = turned_red(&mut seen, &current, due);
+        let wake = turned_red(&mut seen, &current, &Value::Null, due);
         assert_eq!(wake.len(), 2);
         assert!(wake[0].contains("still red, plugin `calendar`"));
         assert!(wake[1].contains("plugin `mail`") && !wake[1].contains("still red"));
@@ -2569,8 +2569,10 @@ mod tests {
                     "local_ms":local, "pending":"peer-doctor-5", "after_ms":null}}
             }))
             .unwrap();
-            assert!(red_notices(&mut seen, &lines, due - 1, "other", &heard).is_empty());
-            let again = red_notices(&mut seen, &lines, due, "other", &heard);
+            assert!(
+                red_notices(&mut seen, &lines, &Value::Null, due - 1, "other", &heard).is_empty()
+            );
+            let again = red_notices(&mut seen, &lines, &Value::Null, due, "other", &heard);
             assert_eq!(again.len(), 1);
             assert!(again[0].text.contains("still red, plugin `calendar`"));
             let key = "bundle: plugins_and_skills_valid:calendar";
@@ -2586,6 +2588,7 @@ mod tests {
         };
         let key = "bundle: plugins_and_skills_valid:fake-2";
         let heard = BTreeMap::from([(warning_id("other", key), 15)]);
+        let settled = STAYS_GREEN.as_millis() as u64;
         let mut seen = Doctor {
             read_ms: Some(0),
             ..Doctor::default()
@@ -2595,24 +2598,34 @@ mod tests {
             red_notices(
                 &mut seen,
                 &[plugin("fake-1", true, true)],
-                30,
+                &Value::Null,
+                settled + 30,
                 "other",
                 &heard
             )
             .is_empty()
         );
-        seen.read_ms = Some(30);
+        seen.read_ms = Some(settled + 30);
         let unnamed = json!({"area":"bundle","ok":false,"unread":true,"says":"unknown",
             "problem":"plugins_and_skills_valid"});
         assert_eq!(
-            red_notices(&mut seen, &[unnamed], 60, "other", &heard).len(),
+            red_notices(
+                &mut seen,
+                &[unnamed],
+                &Value::Null,
+                settled + 60,
+                "other",
+                &heard
+            )
+            .len(),
             1
         );
-        seen.read_ms = Some(60);
+        seen.read_ms = Some(settled + 60);
         let fresh = red_notices(
             &mut seen,
             &[plugin("fake-2", false, false)],
-            90,
+            &Value::Null,
+            settled + 90,
             "other",
             &heard,
         );
@@ -2625,22 +2638,38 @@ mod tests {
         let plugin = "bundle: plugins_and_skills_valid:fake-1";
         let heard = BTreeMap::from([hooks, plugin].map(|key| (warning_id("other", key), 10)));
         let mut seen = Doctor::default();
+        let settled = STAYS_GREEN.as_millis() as u64;
         let unread = [
             json!({"area":"bundle","ok":false,"unread":true,"says":"unknown",
             "problem":"plugins_and_skills_valid"}),
         ];
         assert_eq!(
-            red_notices(&mut seen, &unread, 20, "other", &heard).len(),
+            red_notices(
+                &mut seen,
+                &unread,
+                &Value::Null,
+                settled + 20,
+                "other",
+                &heard
+            )
+            .len(),
             1
         );
-        seen.read_ms = Some(20);
+        seen.read_ms = Some(settled + 20);
         let both = [
             json!({"area":"bundle","ok":false,"says":"failing check(s): hooks_load"}),
             json!({"area":"bundle","ok":false,"says":"fake-1",
                 "problem":"plugins_and_skills_valid:fake-1"}),
         ];
         // The other copy's note on hooks is from before they were last read as fine.
-        let fresh = red_notices(&mut seen, &both, 30, "other", &heard);
+        let fresh = red_notices(
+            &mut seen,
+            &both,
+            &Value::Null,
+            settled + 30,
+            "other",
+            &heard,
+        );
         assert_eq!(fresh.len(), 1);
         assert!(fresh[0].text.contains("hooks_load"));
     }
@@ -2653,10 +2682,17 @@ mod tests {
         };
         let mut seen = Doctor::default();
         let both = [line("fake-1", false), line("fake-10", false)];
-        assert_eq!(turned_red(&mut seen, &both, 0).len(), 2);
-        assert!(turned_red(&mut seen, &[line("fake-1", true)], 1).is_empty());
-        // fake-1 was still told of; fake-10 had recovered, so its failure is news.
-        assert_eq!(turned_red(&mut seen, &both, 2), ["- bundle: fake-10."]);
+        assert_eq!(turned_red(&mut seen, &both, &Value::Null, 0).len(), 2);
+        assert!(turned_red(&mut seen, &[line("fake-1", true)], &Value::Null, 1).is_empty());
+        assert!(turned_red(&mut seen, &both, &Value::Null, 2).is_empty());
+        let settled = STAYS_GREEN.as_millis() as u64 + 3;
+        assert!(turned_red(&mut seen, &[line("fake-1", true)], &Value::Null, 3).is_empty());
+        assert!(turned_red(&mut seen, &[line("fake-1", true)], &Value::Null, settled).is_empty());
+        // fake-1 is still downloading; only fake-10 stayed green.
+        assert_eq!(
+            turned_red(&mut seen, &both, &Value::Null, settled + 1),
+            ["- bundle: fake-10."]
+        );
     }
 
     #[test]
@@ -2665,10 +2701,10 @@ mod tests {
             "says":"plugin `fake-1` is on, but turns run without its hooks: invalid"});
         let mut seen = Doctor::default();
         assert_eq!(
-            turned_red(&mut seen, std::slice::from_ref(&line), 0).len(),
+            turned_red(&mut seen, std::slice::from_ref(&line), &Value::Null, 0).len(),
             1
         );
-        assert!(turned_red(&mut seen, &[line], 1).is_empty());
+        assert!(turned_red(&mut seen, &[line], &Value::Null, 1).is_empty());
     }
 
     #[test]
@@ -2681,22 +2717,41 @@ mod tests {
         let mut seen = Doctor::default();
         let due = SAY_AGAIN.as_millis() as u64;
         assert_eq!(
-            turned_red(&mut seen, &[mail.clone(), plugin("fake-1")], 0).len(),
+            turned_red(
+                &mut seen,
+                &[mail.clone(), plugin("fake-1")],
+                &Value::Null,
+                0
+            )
+            .len(),
             2
         );
         let both = [mail, plugin("fake-1"), plugin("fake-2")];
         let late = due - 60_000;
-        assert_eq!(turned_red(&mut seen, &both, late), ["- bundle: fake-2."]);
+        assert_eq!(
+            turned_red(&mut seen, &both, &Value::Null, late),
+            ["- bundle: fake-2."]
+        );
         let mut seen: Doctor = serde_json::from_value(serde_json::to_value(seen).unwrap()).unwrap();
         assert_eq!(
-            turned_red(&mut seen, &both, due),
+            turned_red(&mut seen, &both, &Value::Null, due),
             ["- mail: still red, off.", "- bundle: still red, fake-1."]
         );
         assert_eq!(
-            turned_red(&mut seen, &both, due + late),
+            turned_red(&mut seen, &both, &Value::Null, due + late),
             ["- bundle: still red, fake-2."]
         );
-        assert!(turned_red(&mut seen, &[], due * 2).is_empty());
+        assert!(turned_red(&mut seen, &[], &Value::Null, due * 2).is_empty());
+        assert!(!seen.notices.is_empty());
+        assert!(
+            turned_red(
+                &mut seen,
+                &[],
+                &Value::Null,
+                due * 2 + STAYS_GREEN.as_millis() as u64
+            )
+            .is_empty()
+        );
         assert!(seen.notices.is_empty());
     }
 
