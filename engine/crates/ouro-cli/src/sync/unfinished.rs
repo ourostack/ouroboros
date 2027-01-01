@@ -48,19 +48,19 @@ fn starts_as_script(mut file: impl Read) -> bool {
 
 /// `starts_as_script` for a committed file, where blank space before the `#!` doesn't count.
 fn started_as_script(file: &mut dyn BufRead) -> io::Result<bool> {
-    let mut blank = true;
     let mut start = Vec::new();
     for byte in file.bytes() {
-        let byte = byte?;
-        blank = blank && (byte.is_ascii_whitespace() || byte == 0x0b);
-        if !blank {
-            start.push(byte);
-        }
-        if start.len() == 2 {
-            break;
+        start.push(byte?);
+        match std::str::from_utf8(&start) {
+            Ok("#") => {}
+            Ok(text) if text.trim().is_empty() => start.clear(),
+            Ok(text) => return Ok(text == "#!"),
+            Err(e) if e.error_len().is_some() => return Ok(false),
+            // The middle of a character.
+            Err(_) => {}
         }
     }
-    Ok(start == b"#!")
+    Ok(false)
 }
 
 fn named_as_script(path: &str) -> bool {
@@ -160,8 +160,11 @@ impl Repo<'_> {
             });
         }
         let used = |by: &Script, deleted: &str| {
-            let Some(Some(id)) = committed.get(&by.path) else {
-                return false;
+            let id = match committed.get(&by.path) {
+                Some(Some(id)) => id,
+                // It took the place of a folder, and git can't keep the folder's files beside it.
+                Some(None) => return Path::new(deleted).starts_with(&by.path),
+                None => return false,
             };
             match texts.get(id) {
                 Some(text) => text.as_ref().is_some_and(|text| uses(text, deleted)),
@@ -337,11 +340,10 @@ impl Repo<'_> {
             now: self.now,
         };
         let held = self.unfinished.borrow();
-        let mut add = vec!["--literal-pathspecs", "add", "-A", "-f", "--"];
-        add.extend(held.keys().map(String::as_str));
+        let add = ["--literal-pathspecs", "add", "-A", "-f"];
         let tree = aside
             .whole(&["read-tree", &head])
-            .and_then(|()| aside.whole(&add))
+            .and_then(|()| aside.on_paths(&add, held.keys(), LONG))
             .and_then(|()| aside.git(&["write-tree"]))?;
         // The same work may be there already.
         if let Some(there) = there {
@@ -734,7 +736,7 @@ mod tests {
         for name in names {
             fs::write(w.bundle().join(name), "#!/bin/sh\n").unwrap();
         }
-        fs::write(w.bundle().join("blank"), "\n\t #!/bin/sh\n").unwrap();
+        fs::write(w.bundle().join("blank"), "\n\t \u{a0}#!/bin/sh\n").unwrap();
         fs::write(w.bundle().join("plain\nnote"), "text #!").unwrap();
         fs::write(w.bundle().join("empty"), "").unwrap();
         w.sh(
@@ -760,6 +762,18 @@ mod tests {
             .keys()
             .cloned()
             .collect()
+    }
+
+    #[test]
+    fn a_script_in_place_of_a_folder_keeps_the_folders_scripts_waiting() {
+        let w = World::new();
+        w.sh("cd twin.ouro && mkdir deploy && echo 1 > deploy/main.py
+              git add -A && git -c user.name=o -c user.email=o@x commit -qm old
+              git push -q origin main && rm -r deploy && printf '#!/bin/sh\n' > deploy && git add -A
+              echo '{\"unfinished\": {\"deploy/main.py\": 1}}' > state/bundle-sync.json");
+        assert!(w.sync(), "{:?}", w.line());
+        assert!(on_main(&w).contains("deploy/main.py"));
+        assert_eq!(saved(&w, "deploy"), "#!/bin/sh");
     }
 
     #[test]
@@ -866,6 +880,20 @@ mod tests {
         }
 
         #[test]
+        fn nothing_leaves_when_git_cannot_say_what_was_deleted() {
+            let broken = r#"case "$*" in *"ls-tree -r -t -z"*) exit 1;; esac"#;
+            if with_git(broken).is_none() {
+                return;
+            }
+            let w = World::new();
+            w.sh("cd twin.ouro && echo 1 > part.py
+                  git add -A && git -c user.name=o -c user.email=o@x commit -qm old
+                  git push -q origin main && rm part.py");
+            assert!(!w.sync());
+            assert!(on_main(&w).contains("part.py"));
+        }
+
+        #[test]
         fn a_try_runs_as_many_git_commands_however_many_files_were_deleted() {
             let Some(notes) = with_git(r#"echo "$@" >> "$OURO_TEST_GIT_NOTES/calls""#) else {
                 return;
@@ -907,6 +935,8 @@ mod tests {
             };
             let (few, many) = (tried(2), tried(150));
             assert_eq!(few.lines().count(), many.lines().count(), "{few}");
+            // A command line can't hold thousands of paths.
+            assert!(!few.contains("old/") && !few.contains("caller"), "{few}");
         }
     }
 

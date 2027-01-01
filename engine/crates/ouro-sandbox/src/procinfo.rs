@@ -46,6 +46,25 @@ pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
     }))
 }
 
+/// `inspect` with a token that every process gets the same. On macOS the one from `inspect` also
+/// depends on the locale and time zone of whoever asks, and on Windows it says nothing.
+pub fn inspect_exactly(pid: u32) -> std::io::Result<Option<ProcInfo>> {
+    #[cfg(target_os = "macos")]
+    return Ok(kernel_info(pid)?.map(|info| {
+        let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = info.start;
+        let seconds = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
+        let micros = u32::from_ne_bytes([i, j, k, l]);
+        ProcInfo {
+            start_token: seconds.wrapping_mul(1_000_000).wrapping_add(micros.into()),
+            zombie: info.zombie,
+        }
+    }));
+    #[cfg(windows)]
+    return crate::inspect_job_process(pid);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    inspect(pid)
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) struct KernelInfo {
     /// The start time as the kernel keeps it: seconds, then microseconds.
@@ -565,6 +584,29 @@ pub fn kill_group(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn every_process_knows_another_by_the_same_exact_token() {
+        if let Ok(told) = std::env::var("OURO_TEST_TOKEN") {
+            let (pid, token) = told.split_once(' ').unwrap();
+            let found = inspect_exactly(pid.parse().unwrap()).unwrap().unwrap();
+            assert_eq!(found.start_token.to_string(), token);
+            return;
+        }
+        let me = std::process::id();
+        let token = inspect_exactly(me).unwrap().unwrap().start_token;
+        for (zone, locale) in [("UTC", "C"), ("Asia/Tokyo", "fr_FR.UTF-8")] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("OURO_TEST_TOKEN", format!("{me} {token}"))
+                .env("TZ", zone)
+                .env("LC_ALL", locale)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
 
     /// The system rarely lets a shell run between two signals to its group. Here it always may: each
     /// child is signalled well before its parent.
