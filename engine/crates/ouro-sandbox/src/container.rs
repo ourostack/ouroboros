@@ -12,6 +12,24 @@ use ouro_core::{CancelToken, OsRng, random_hex};
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(unix)]
+fn writable_by(path: &Path, (uid, gid): (u32, u32)) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    let mode = metadata.permissions().mode();
+    let required = if uid == metadata.uid() {
+        0o300
+    } else if gid == metadata.gid() {
+        0o030
+    } else {
+        0o003
+    };
+    mode & required == required
+}
+
 /// Where a host path appears inside the container. Unix paths are mounted at the same place;
 /// a Windows `C:\a\b` becomes `/c/a/b` (the form Docker Desktop and Podman machines accept).
 pub fn container_path(host: &Path) -> String {
@@ -36,6 +54,15 @@ pub fn args(
         return Err(SandboxError::Unavailable {
             missing: vec!["container: loopback-only network cannot be expressed".into()],
         });
+    }
+    #[cfg(unix)]
+    if let (Some(temp), Some(user)) = (&spec.temp_dir, user)
+        && !writable_by(temp, user)
+    {
+        return Err(SandboxError::InvalidSpec(format!(
+            "session temp folder {} is not writable by the container user",
+            temp.display()
+        )));
     }
     let resolved = paths::resolve(spec)?;
     let mut a: Vec<String> = [
@@ -83,6 +110,15 @@ pub fn args(
     a.extend(["-w".into(), container_path(&cmd.cwd)]);
     for (k, v) in &cmd.env {
         a.extend(["-e".into(), format!("{k}={v}")]);
+    }
+    if let Some(temp) = &spec.temp_dir {
+        let temp = crate::canonical(temp)?;
+        let mapped = container_path(&temp);
+        a.extend(
+            crate::temp_env(Path::new(&mapped), false)
+                .into_iter()
+                .flat_map(|(key, value)| ["-e".into(), format!("{key}={value}")]),
+        );
     }
     a.push(config.image.clone());
     a.push(cmd.program.clone());

@@ -301,10 +301,10 @@ impl ShellTools {
     /// workspace profile with the temp folder and what [`Place`] lets that turn read and write.
     pub fn effective_spec(&self, ctx: &ToolContext) -> SandboxSpec {
         if ctx.trust == Trust::Family {
-            SandboxSpec {
-                limits: self.spec.limits.clone(),
-                ..SandboxSpec::unsandboxed("owner")
-            }
+            let mut spec = SandboxSpec::unsandboxed("owner");
+            spec.limits = self.spec.limits.clone();
+            spec.temp_dir = Some(self.place.temp(ctx));
+            spec
         } else {
             let temp = self.place.temp(ctx);
             let mut spec = self.spec.clone().temp_dir(&temp);
@@ -727,8 +727,13 @@ impl ToolExecutor for ShellTools {
         } else {
             "it reaches only the workspace (read-only in editor sessions) and $TMPDIR, with no network. For guests it reads only `skills`, open folders and their chat's files and, on a Mac, only everyday commands (no Python or Git)."
         };
+        let scratch = if cfg!(windows) {
+            "In Family turns, use `%TMPDIR%` (also `%TEMP%` and `%TMP%`) for this session's persistent scratch."
+        } else {
+            "Use `$TMPDIR` for this session's persistent scratch; host `/tmp` is shared, and container `/tmp` is temporary."
+        };
         let shell_description =
-            format!("Run a shell command{in_shell}. Below Family trust {confinement}");
+            format!("Run a shell command{in_shell}. {scratch} Below Family trust {confinement}");
         vec![
             ToolDescriptor::new(
                 "shell",

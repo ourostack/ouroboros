@@ -444,6 +444,60 @@ fn container_args_are_locked_down() {
 }
 
 #[test]
+fn container_tmpdir_uses_the_mounted_session_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp = canonical(dir.path()).unwrap().join("session");
+    std::fs::create_dir(&temp).unwrap();
+    let spec = net_deny().temp_dir(&temp);
+    let cmd = CommandSpec::new("echo", &["hi"], dir.path());
+    let args = container_args(&docker(), &spec, &cmd, "ouro-x", None).unwrap();
+    let mapped = container_path(&temp);
+
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-e" && pair[1] == format!("{key}={mapped}")),
+            "missing {key} mapping: {args:?}"
+        );
+    }
+    assert!(
+        args.windows(2)
+            .any(|pair| pair[0] == "-e" && pair[1] == format!("TMPPREFIX={mapped}/zsh")),
+        "missing TMPPREFIX mapping: {args:?}"
+    );
+    assert!(
+        args.iter()
+            .any(|arg| arg == &format!("{}:{}:rw", temp.display(), container_path(&temp))),
+        "session scratch is not mounted: {args:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn container_refuses_session_scratch_not_writable_by_its_user() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let temp = dir.path().join("session");
+    std::fs::create_dir(&temp).unwrap();
+    let metadata = std::fs::metadata(&temp).unwrap();
+    let spec = net_deny().temp_dir(&temp);
+    let cmd = CommandSpec::new("echo", &["hi"], dir.path());
+    let other_user = (
+        metadata.uid().wrapping_add(1),
+        metadata.gid().wrapping_add(1),
+    );
+
+    let error = container_args(&docker(), &spec, &cmd, "ouro-x", Some(other_user)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("not writable by the container user"),
+        "{error}"
+    );
+}
+
+#[test]
 fn capabilities_json_lists_native_backend() {
     let r = seatbelt_report(&MockSeatbelt {
         present: true,
@@ -463,6 +517,42 @@ fn real(spec: &SandboxSpec) -> Option<Sandbox> {
 fn run(sb: &Sandbox, spec: &SandboxSpec, cwd: &Path, cmd: &[&str]) -> RunOutput {
     let cmd = CommandSpec::new(cmd[0], &cmd[1..], cwd);
     sb.run(spec, &cmd, &CancelToken::default(), None).unwrap()
+}
+
+#[test]
+fn an_unsandboxed_command_uses_its_configured_temp_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp = canonical(dir.path()).unwrap().join("session");
+    let mut spec = SandboxSpec::unsandboxed("owner");
+    spec.temp_dir = Some(temp.clone());
+    let sandbox = Sandbox::with_capabilities(caps(HostOs::current(), None));
+    let out = run(
+        &sandbox,
+        &spec,
+        dir.path(),
+        if cfg!(windows) {
+            &["cmd", "/C", "echo %TMPDIR%^|%TMP%^|%TEMP%^|%TMPPREFIX%"]
+        } else {
+            &[
+                "/bin/sh",
+                "-c",
+                r#"printf '%s\n' "$TMPDIR|$TMP|$TEMP|$TMPPREFIX"; test -d "$TMPDIR""#,
+            ]
+        },
+    );
+
+    assert_eq!(out.exit_code, Some(0), "{out:?}");
+    assert!(temp.is_dir());
+    assert_eq!(
+        out.stdout.trim_end(),
+        format!(
+            "{}|{}|{}|{}/zsh",
+            temp.display(),
+            temp.display(),
+            temp.display(),
+            temp.display()
+        )
+    );
 }
 
 #[cfg(unix)]
