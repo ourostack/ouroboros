@@ -8,6 +8,7 @@ pub(crate) mod cards;
 mod cares;
 pub mod copies;
 pub(crate) mod family_reviews;
+pub(crate) mod fresh_look;
 pub mod git;
 mod keep_checking;
 pub mod launchd;

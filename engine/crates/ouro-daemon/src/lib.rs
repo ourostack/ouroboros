@@ -336,8 +336,12 @@ fn hands_off(req: &TurnRequest) -> bool {
     HANDS_OFF_IN.contains(&turn_sense(req)) && req.trust >= Trust::Friend
 }
 
-/// The `tools` a turn for `req` holds. One in a chat has those that read and those marked for it.
+/// The `tools` a turn for `req` holds. One in a chat has those that read and those marked for it,
+/// and a first look those that open what it looks at.
 fn chat_tools(req: &TurnRequest, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
+    if heart::fresh_look::looks_in(&req.session) {
+        return heart::fresh_look::tools(tools);
+    }
     if !hands_off(req) && !heart::looks::is_reminder(&req.session) {
         return tools;
     }
@@ -8731,6 +8735,9 @@ impl Daemon {
         }
         let private_notice = req.transport.as_deref() == Some("scheduler")
             && req.session.starts_with("scheduled:refusal-");
+        // A first look knows only what its prompt says, so it can find what the agent can't see.
+        let first_look = heart::fresh_look::looks_in(&req.session);
+        let apart = private_notice || first_look;
         // Another turn may have sent something in this chat between two attempts of this one.
         let sent_in = |turn: &[Message]| resume::delivered(turn, key);
         // Friends hears what an earlier attempt wrote before it is asked who is owed an answer.
@@ -8752,10 +8759,12 @@ impl Daemon {
             .view(req, &shared.arc, &req.session)
             .for_board(req)
             .whole;
-        let quotes = self.quotes(req, &history, whole);
+        let quotes = (!first_look)
+            .then(|| self.quotes(req, &history, whole))
+            .flatten();
         mailbox.beat();
         let shown_ms = self.clock.now_ms();
-        let mut evidence = if private_notice {
+        let mut evidence = if apart {
             self.volatile_context(req, shown_ms)
         } else {
             self.turn_evidence_at(req, shown_ms)
@@ -8783,7 +8792,7 @@ impl Daemon {
         let now_ms = self.clock.now_ms();
         // The board and the topic lookup share one reading of the desk for the whole turn.
         preparation.next(Phase::Desk);
-        let desk = (!private_notice && req.transport.as_deref() != Some("subagent"))
+        let desk = (!apart && req.transport.as_deref() != Some("subagent"))
             .then(|| Desk::seen_by(&view, now_ms, &self.shelf))
             .flatten();
         mailbox.beat();
@@ -8794,10 +8803,9 @@ impl Daemon {
             Some(listed) => listed,
             None => self.open_mailbox(req, Some(key), mailbox),
         };
-        let inner_model =
-            (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
+        let inner_model = (!apart && req.inner_habit() && !req.trust.is_guest()).then_some(model);
         let mut board_bytes = 0;
-        if !private_notice && inner_model.is_none() {
+        if !apart && inner_model.is_none() {
             let board = view.board(now_ms, desk.as_ref());
             if let Some(text) = board.render() {
                 let text = self.redactor.redact_elsewhere(&text);
@@ -8839,9 +8847,9 @@ impl Daemon {
         };
         preparation.next(Phase::HooksLoad);
         let hooks = Arc::new(self.hooks()?);
-        let child_model = child_model.filter(|_| !hands_off(req));
+        let child_model = child_model.filter(|_| !hands_off(req) && !first_look);
         let mut cfg = self.conversation_turn_config(req, model_name);
-        let applies = (!private_notice && req.transport.as_deref() != Some("subagent"))
+        let applies = (!apart && req.transport.as_deref() != Some("subagent"))
             .then(|| self.applies(req, view.whole, req.friend_id.as_deref(), &shared.arc))
             .flatten();
         cfg.remind = applies.clone().map(|a| a as Arc<dyn Remind>);
@@ -8949,7 +8957,7 @@ impl Daemon {
             return Ok(report(key, "cancelled", ""));
         }
         preparation.next(Phase::DeskContext);
-        if !private_notice {
+        if !apart {
             push_line(&mut evidence, &injected.join("\n"));
         }
         // A phone call can't wait for a model to pick, and a turn that goes on was told as it opened.
@@ -8985,7 +8993,7 @@ impl Daemon {
             report.undelivered_guidance = undelivered;
             return Ok(self.finish(&cfg, report));
         }
-        if !private_notice {
+        if !apart {
             push_line(&mut evidence, &started.injected_context.join("\n"));
         }
         let offered = offered_tools(active_tools.as_ref(), cfg.trust);
@@ -9028,7 +9036,7 @@ impl Daemon {
             }
             preparation.next(Phase::Context);
         }
-        let mut version_claim = if !private_notice && req.hears_release_news() {
+        let mut version_claim = if !apart && req.hears_release_news() {
             self.version_notice(&shared.arc, &mut evidence, &cancel)
         } else {
             None
@@ -9046,7 +9054,7 @@ impl Daemon {
         self.append_caller_claims(req, &mut evidence);
         let read = asked.and_then(|asked| self.hear_the_room(&asked, &req.session));
         push_line(&mut evidence, &read.unwrap_or_default());
-        let late_skills = |history: &[Message]| match private_notice {
+        let late_skills = |history: &[Message]| match apart {
             true => String::new(),
             false => {
                 let told = evidence_sent(req, history_trust, history);
@@ -9330,7 +9338,7 @@ impl Daemon {
         );
         let mut opening = true;
         let mut news = |history: &[Message], step: &mut NewsStep| {
-            if private_notice {
+            if apart {
                 return Ok(Vec::new());
             }
             let mut news = waiting(history)?;
@@ -9493,7 +9501,7 @@ impl Daemon {
             let chat = req.reply_to.is_some() || turn_sense(req) == "cli";
             if let Some(measure) = looped.measure()
                 && chat
-                && !private_notice
+                && !apart
                 && inner_model.is_none()
                 && req.trust == Trust::Family
             {
@@ -10083,9 +10091,10 @@ impl Daemon {
         } else {
             req.trust
         };
+        let first_look = heart::fresh_look::looks_in(&req.session);
         // The turn goes on under the board it started with; what came since is its news.
         let evidence_ms = self.clock.now_ms();
-        let mut evidence = if history_trust < req.trust {
+        let mut evidence = if first_look || history_trust < req.trust {
             self.volatile_context(req, evidence_ms)
         } else {
             self.turn_evidence_at(req, evidence_ms)
@@ -10102,7 +10111,7 @@ impl Daemon {
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
         // Who else is in a group is known only when the approval came from it.
-        let applies = (!group || req.group.is_some())
+        let applies = (!first_look && (!group || req.group.is_some()))
             .then(|| self.applies(req, view.whole, friend.as_deref(), &shared.arc))
             .flatten();
         cfg.remind = applies.clone().map(|a| a as Arc<dyn Remind>);
@@ -10134,9 +10143,12 @@ impl Daemon {
                 self.subagent_turn_config(req, &cfg, &evidence),
                 self.turn_clock(req, evidence_ms),
             ),
-            child_model.filter(|_| !in_chat),
+            child_model.filter(|_| !in_chat && !first_look),
             mailbox.cancel_token(),
         );
+        if first_look {
+            tools = heart::fresh_look::tools(tools);
+        }
         if in_chat {
             let approved = checkpoint.as_ref().map(|cp| cp.tool_call.name.as_str());
             tools = held_in_chat(tools, approved);
@@ -10210,7 +10222,7 @@ impl Daemon {
                 .or_else(|| Some(req.session.split_once(':')?.0.into())),
             ..req.clone()
         };
-        if let Some(quotes) = self.quotes(&asked, &history, only_family) {
+        if !first_look && let Some(quotes) = self.quotes(&asked, &history, only_family) {
             looped.only_in_requests(opened, quotes);
         }
         let rng = OsRng;

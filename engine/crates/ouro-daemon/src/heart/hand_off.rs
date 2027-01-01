@@ -9,6 +9,8 @@
 //! is done once it reached the person, for a session that is no chat. While a turn of that session
 //! runs, that turn is told instead ([`InTurn`]) and no other starts. A chat is given the news as a
 //! message of its own ([`Host::put_in_chat`]), and its turn decides what to say.
+//! When one that carries a person's words finishes, someone who knows only those words uses what it
+//! made before the chat hears ([`fresh_look`]).
 //! A reminder whose own turn is refused or keeps failing is left to the board ([`wake_lost`]). One
 //! that restarts cut off wakes the agent first, and is left to the board only if that tells nobody.
 //!
@@ -21,6 +23,7 @@ use crate::heart::cards::is_card;
 use crate::heart::coding_tools::{
     Do, Failed, Held, Run, State, Status, Tools, busy_until, hold, is_held,
 };
+use crate::heart::fresh_look;
 use crate::heart::looks;
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
@@ -70,6 +73,9 @@ pub(crate) struct HandOff {
     /// What the person wrote, letter for letter.
     #[serde(skip_serializing_if = "Option::is_none")]
     words: Option<String>,
+    /// What they wrote or agreed to since, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    words_since: Vec<String>,
     /// The plan it belongs to and which part, or where one was looked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     part_of: Option<String>,
@@ -128,6 +134,9 @@ pub(crate) struct HandOff {
     /// ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     ended: Option<Ended>,
+    /// The first look at what its last stretch of work made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    look: Option<FirstLook>,
     /// What the asker hasn't been told yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     news: Option<News>,
@@ -247,6 +256,18 @@ struct Ended {
     left: String,
     /// The last thing it wrote, whole.
     text: String,
+}
+
+/// A look at finished work by someone who knows only what was asked ([`fresh_look`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FirstLook {
+    /// The task that looks, if there was something to open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    started_ms: u64,
+    /// What the chat is told of it; `None` while it goes on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    said: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -470,7 +491,7 @@ impl HandOff {
         body.push_str(&match kind {
             Kind::Asks => format!(
                 "It waits for the answer. If you know it for certain, give it yourself; otherwise \
-                 ask them. Pass it on with `hand_off` {}.",
+                 ask them. Pass it on with `hand_off` {}, and what they wrote in `words` too.",
                 json!({"id": id, "say": "<the answer, in their words>"})
             ),
             Kind::Waits => {
@@ -744,14 +765,14 @@ fn waits(arc: &ArcStore, id: &str, job: &HandOff) -> ouro_arc::Result<bool> {
     }))
 }
 
-/// Whether task `id` is a handed-off job, the wake that tells of one, or what tells of a wake that
-/// was lost.
+/// Whether task `id` is a handed-off job, the first look at what one made, the wake that tells of
+/// one, or what tells of a wake that was lost.
 ///
 /// The id says so, because another machine has the wake without the record of its job.
 pub(crate) fn is_of_one(id: &str) -> bool {
     let id = id.strip_prefix(super::scheduler::LOST).unwrap_or(id);
     let id = id.strip_prefix(super::scheduler::REFUSED).unwrap_or(id);
-    id.strip_prefix("wake-").unwrap_or(id).starts_with(PREFIX)
+    fresh_look::is_look(id) || id.strip_prefix("wake-").unwrap_or(id).starts_with(PREFIX)
 }
 
 /// Whether task `id` is a handed-off job itself. From its start to its end, questions included, it
@@ -773,10 +794,13 @@ pub(crate) fn stays(arc: &ArcStore, task: &ScheduledTask) -> ouro_arc::Result<bo
 }
 
 /// Whether task `id` is one that only this machine can see through: a watch, whose job runs here, a
-/// handed-off job, which only this machine tells the asker of, or the review of a request for
-/// Family, which only this machine has.
+/// handed-off job, which only this machine tells the asker of, the first look at what one made here,
+/// or the review of a request for Family, which only this machine has.
 pub(crate) fn keeps_record(arc: &ArcStore, id: &str) -> bool {
-    monitors::of(arc, id).is_some() || of(arc, id).is_some() || arc.reviews_family_request(id)
+    fresh_look::is_look(id)
+        || monitors::of(arc, id).is_some()
+        || of(arc, id).is_some()
+        || arc.reviews_family_request(id)
 }
 
 /// `message`, answered in `session`, as the turn there acts on it: a job for the chat that handed it
@@ -1221,6 +1245,9 @@ fn start(
              without an answer, {ask}. {wait}If you have to stop early, end with why, what is done and \
              which parts are left."
         ));
+        if words.is_some() {
+            prompt.push_str(&format!("\n\n{}", fresh_look::NAME_IT));
+        }
         let trust = ctx.trust.as_str();
         let mut task = store.wake_task(id.clone(), gist(job), prompt, trust, now_ms);
         task.created_by_session = Some(asker.clone());
@@ -1708,6 +1735,11 @@ fn say_whole(
     let (Some(id), Some(words)) = (text(input, "id"), text(input, "say")) else {
         return Err("`id` and `say` go together: which job, and what to tell it".into());
     };
+    let theirs = text(input, "words");
+    let words = match theirs.filter(|theirs| !words.contains(theirs.trim())) {
+        Some(theirs) => format!("{words}\nIn their words:\n{theirs}"),
+        None => words.into(),
+    };
     let elsewhere = store.elsewhere();
     let chat = ouro_hands::chat_of(Some(store), ctx);
     let waits_for = asks::waits_for(store, id, now_ms).unwrap_or_default();
@@ -1790,7 +1822,7 @@ fn say_whole(
     // Its coding tool is told a wait as any other words: no command of its can have it stand still.
     let word = match tool {
         Some(_) => None,
-        None => wait_word(words, ""),
+        None => wait_word(&words, ""),
     };
     let mut heard = tool.is_none().then(one_word_at_a_time);
     let was_held = tool.is_none() && stands_still(store, id);
@@ -1824,7 +1856,7 @@ fn say_whole(
         // Whoever says it here knows it, so its chat needs no word of it.
         job.holds_told = job.holds;
         if works && word == Some(WaitWord::Wait) {
-            job.held.get_or_insert_with(|| words.into());
+            job.held.get_or_insert_with(|| words.clone());
             job.waits += 1;
             let next = if cfg!(windows) {
                 "It starts nothing more, and what it has done is kept. A command it had begun \
@@ -1871,6 +1903,7 @@ fn say_whole(
         // yet, which may be that of every try, is told here instead.
         job.question = None;
         let overtaken = job.news.take_if(|n| n.kind != Kind::Waits);
+        job.words_since.extend(theirs.map(Into::into));
         job.wake = None;
         // What comes of it now is told afresh. One that was over goes on to something else than the
         // other tries were at.
@@ -1915,7 +1948,7 @@ fn say_whole(
             job.chat_n = job.said_n;
             job.said.push(Said {
                 n: job.said_n,
-                text: words.into(),
+                text: words.clone(),
                 tried: false,
                 woke: false,
                 held: false,
@@ -1936,7 +1969,7 @@ fn say_whole(
         keep_pace_now(store, id, &mut heard);
     }
     if let Some((run, tools)) = tool.as_ref().zip(tools) {
-        let told = tools.run(id, run, Do::Say(words), cancel);
+        let told = tools.run(id, run, Do::Say(&words), cancel);
         let clear = matches!(&told, Err(e) if !e.cut_off);
         // What it had done until now goes back with the answer to this, or stays as it was.
         let (cancelled, kept) = update(store, id, |job, task| {
@@ -2464,6 +2497,11 @@ impl Row {
                 && self.job.said.iter().all(|s| s.held)
                 && self.job.question.is_none()
     }
+
+    /// Its work is done and somebody is having a first look at it.
+    fn is_looked_at(&self) -> bool {
+        self.job.look.as_ref().is_some_and(|l| l.said.is_none())
+    }
 }
 
 /// Cancels what the cancelled jobs would have gone on by, which would carry on work that was
@@ -2563,6 +2601,7 @@ pub(crate) fn scan(
         if !tries
             .iter()
             .all(|i| rows[*i].is_over() || rows[*i].awaits_yes)
+            || tries.iter().any(|i| rows[*i].is_looked_at())
         {
             continue;
         }
@@ -2571,10 +2610,11 @@ pub(crate) fn scan(
             if !row.is_over() {
                 return "It waits for a yes. You are woken with how it ends.".to_string();
             }
-            row.job
-                .ended
-                .as_ref()
-                .map_or_else(|| "It was cancelled.".to_string(), how_it_ended)
+            let Some(ended) = &row.job.ended else {
+                return "It was cancelled.".to_string();
+            };
+            let looked = row.job.look.as_ref().and_then(|l| l.said.as_ref());
+            how_it_ended(ended) + &looked.map_or(String::new(), |said| format!("\n\n{said}"))
         };
         let text = match tries.len() {
             1 => ended(&rows[at]),
@@ -2720,6 +2760,7 @@ fn step(
         job.ended = None;
         job.done = true;
         let was_held = job.held.take().is_some() || is_frozen(arc, &row.id);
+        stop_look(arc, job)?;
         save_step(arc, row, None)?;
         if was_held {
             let_go_ended(arc, &row.id);
@@ -2730,7 +2771,10 @@ fn step(
     let task = &mut rec.body;
     if let Some(run) = &job.tool {
         if task.status != TASK_WATCHING {
-            return Ok(());
+            return match row.is_over() {
+                true => look(arc, redactor, row, now_ms, quiet_after_ms, scan),
+                false => Ok(()),
+            };
         }
         if is_held(&row.id) || now_ms < run.busy_until_ms {
             return Ok(());
@@ -2841,6 +2885,7 @@ fn step(
             task.next_run_ms = Some(now_ms.max(after_last));
             (job.began_ms, job.moved_ms) = (now_ms.max(1), now_ms);
             (job.quiet, job.stuck, job.ended, job.needs_yes) = (false, None, None, None);
+            stop_look(arc, job)?;
         }
         // What it waited for is gone, so it is over.
         TASK_WATCHING
@@ -2890,8 +2935,101 @@ fn step(
     save_step(arc, row, changed)?;
     if starts {
         scan.fired.push(row.id.clone());
+    } else if row.is_over() {
+        look(arc, redactor, row, now_ms, quiet_after_ms, scan)?;
     }
     Ok(())
+}
+
+/// Forgets the look at what `job` had made, which it changes or which nobody waits for now.
+fn stop_look(arc: &ArcStore, job: &mut HandOff) -> ouro_arc::Result<()> {
+    let id = job.look.take().filter(|l| l.said.is_none());
+    let Some(id) = id.and_then(|l| l.id) else {
+        return Ok(());
+    };
+    if arc.get_scheduled_task(&id)?.is_some_and(is_due) {
+        arc.cancel_scheduled_task(&id)?;
+    }
+    Ok(())
+}
+
+fn is_due(task: Record<ScheduledTask>) -> bool {
+    matches!(task.body.status.as_str(), "active" | "running")
+}
+
+/// Has what finished job `row` made looked at once by someone who knows only what was asked, and
+/// keeps what they found. One that takes as long as a job may be silent isn't waited for.
+fn look(
+    arc: &ArcStore,
+    redactor: &SecretRedactor,
+    row: &mut Row,
+    now_ms: u64,
+    limit_ms: u64,
+    scan: &mut Scan,
+) -> ouro_arc::Result<()> {
+    let told = row.job.news.as_ref().map(|n| n.kind) == Some(Kind::Ended);
+    let job = &mut row.job;
+    let finished = job.ended.as_ref().filter(|e| e.stopped.is_none());
+    let (Some(ended), Some(words), false) = (finished, &job.words, told) else {
+        return Ok(());
+    };
+    let Some(look) = &mut job.look else {
+        let places = fresh_look::places(&ended.text);
+        let mut look = FirstLook {
+            id: None,
+            started_ms: now_ms,
+            said: None,
+        };
+        let task = row.task.as_ref().filter(|_| !places.open.is_empty());
+        let Some(task) = task else {
+            look.said = Some(fresh_look::unseen("the job named nothing to open"));
+            job.look = Some(look);
+            return save_step(arc, row, None);
+        };
+        let id = fresh_look::id_for(&row.id, job.began_ms);
+        let task = arc.wake_task(
+            id.clone(),
+            format!("First look: {}", gist(words)),
+            fresh_look::prompt(words, &job.words_since, &places),
+            resolve_task_trust(&task.body).as_str(),
+            now_ms,
+        );
+        look.id = Some(id.clone());
+        job.look = Some(look);
+        save(arc, &[&*row], Some(&task))?;
+        row.generation += 1;
+        row.kept = row.job.clone();
+        scan.fired.push(id);
+        return Ok(());
+    };
+    let (Some(id), None) = (&look.id, &look.said) else {
+        return Ok(());
+    };
+    let task = arc.get_scheduled_task(id)?;
+    let claimed_ms = task.as_ref().and_then(|t| t.body.claimed_at_ms);
+    let said = if task.is_some_and(is_due) {
+        // A restart claims it afresh, so the time the machine was off doesn't count.
+        let since = look.started_ms.max(claimed_ms.unwrap_or_default());
+        if now_ms.saturating_sub(since) < limit_ms {
+            return Ok(());
+        }
+        arc.cancel_scheduled_task(id)?;
+        let minutes = limit_ms / 60_000;
+        fresh_look::unseen(&format!(
+            "the one who was to try it wasn't done after {minutes} minutes"
+        ))
+    } else {
+        let history = saved_history(arc, &format!("scheduled:{id}"));
+        let found = ouro_core::turn::finished_reply(own_turn(&history, id, 0));
+        match found.filter(|t| !t.trim().is_empty() && t.trim() != ouro_core::SILENT_REPLY) {
+            Some(found) => fresh_look::seen(&redactor.redact(&found)),
+            None => {
+                fresh_look::unseen("the one who was to try it stopped without saying what they saw")
+            }
+        }
+    };
+    look.said = Some(said);
+    save_step(arc, row, None)
 }
 
 fn save_step(arc: &ArcStore, row: &mut Row, task: Option<u64>) -> ouro_arc::Result<()> {
