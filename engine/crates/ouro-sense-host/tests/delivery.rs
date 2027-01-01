@@ -2655,20 +2655,27 @@ fn hears(
     heard.into_inner().unwrap().1
 }
 
+type HangUp = Arc<dyn Fn() + Send + Sync>;
+
 /// A chat sense whose connection drops in the middle of the first message it is given.
 fn cut_off_once(rig: &Rig) -> (SenseClient, Arc<Scripted>) {
-    let hang_up: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::default();
-    let (now, host) = (hang_up.clone(), rig.host.clone());
+    let hang_up: Arc<Mutex<Vec<HangUp>>> = Arc::default();
+    let (dialed, host) = (hang_up.clone(), rig.host.clone());
     let sense = Scripted::new(move |p, n| {
         if p.kind == OutboundKind::Message && n == 1 {
-            let hang_up = now.lock().unwrap().clone().unwrap();
-            hang_up();
+            let first = dialed.lock().unwrap()[0].clone();
+            first();
+            // An answer before the host notices would still reach it.
+            wait_for("the connection to end", || {
+                !host.is_connected("chat") || dialed.lock().unwrap().len() > 1
+            });
         }
         Ok(())
     });
+    let host = rig.host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
-        *hang_up.lock().unwrap() = Some(host_end.closer.clone());
+        hang_up.lock().unwrap().push(host_end.closer.clone());
         let host = host.clone();
         std::thread::spawn(move || host.serve_connection(host_end));
         Ok(plugin_end)
@@ -2790,4 +2797,71 @@ fn a_send_cut_off_by_a_host_restart_tells_the_agent_what_did_not_arrive() {
     let sent = rig.store.get_side_effect(key).unwrap().unwrap();
     assert_eq!(sent.status, SideEffectStatus::Unknown);
     client.shutdown();
+}
+
+#[test]
+fn a_cut_off_send_waits_while_its_sense_alone_is_paused() {
+    let (rig, turns) = rig_and_turns();
+    rig.store.set_flag("paused:chat", true, 1).unwrap();
+    let key = "tool:send_message:chat-dm:home:1:d";
+    stuck_on(&rig, "chat-dm", key, now_ms() - 300_000);
+    let sense = Scripted::new(|_, _| Ok(()));
+    let client = connect_scripted(&rig, sense.clone());
+    assert!(rig.host.wait_idle(T));
+    rig.host.sweep_stuck_outbound();
+    assert!(message_keys(&sense).is_empty());
+
+    rig.store.set_flag("paused:chat", false, 2).unwrap();
+    wait_for("it to go out", || {
+        rig.host.sweep_stuck_outbound();
+        message_keys(&sense) == [key]
+    });
+    hears(&rig, &client, &turns, "home", "All of it arrived");
+    client.shutdown();
+}
+
+#[test]
+fn a_cut_off_send_whose_sense_never_comes_back_is_told_of_where_it_was_sent_from() {
+    let (rig, turns) = rig_and_turns();
+    let key = "tool:send_message:chat-dm:home:1:d";
+    stuck_on(&rig, "gone", key, now_ms() - 3_600_000);
+    let client = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
+    assert!(rig.host.wait_idle(T));
+    rig.host.sweep_stuck_outbound();
+    let read = hears(&rig, &client, &turns, "home", "may not have fully arrived");
+    assert!(read.contains("you sent to gone:c1"), "{read}");
+    let sent = rig.store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(sent.status, SideEffectStatus::Unknown);
+    client.shutdown();
+}
+
+#[test]
+fn a_send_still_going_is_left_alone_when_another_sense_connects() {
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let rig = Arc::new(rig_with(streaming_runner(turns.clone()), |c| {
+        c.senses[0].idempotent_outbound = false;
+    }));
+    let other: Arc<Mutex<Option<SenseClient>>> = Arc::default();
+    let (within, connected) = (Arc::downgrade(&rig), other.clone());
+    let sense = Scripted::new(move |p, n| {
+        if p.kind == OutboundKind::Message && n == 1 {
+            let rig = within.upgrade().unwrap();
+            let voice = connect_as(&rig, "voice", Scripted::new(|_, _| Ok(())));
+            assert!(rig.host.wait_idle(T));
+            *connected.lock().unwrap() = Some(voice);
+        }
+        Ok(())
+    });
+    let client = connect_scripted(&rig, sense);
+    let key = "tool:send_message:chat-dm:home:1:d";
+    assert_eq!(
+        rig.host.send_proactive("chat", "c1", ANSWER, key),
+        Ok("ext-1".into())
+    );
+    client.send_inbound(&dm("t1", "hi")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let heard = turns.lock().unwrap().join("\n");
+    assert!(!heard.contains("may not have fully arrived"), "{heard}");
+    client.shutdown();
+    other.lock().unwrap().take().unwrap().shutdown();
 }
