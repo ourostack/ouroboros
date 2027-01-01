@@ -1132,6 +1132,33 @@ pub fn eval_trust_tier_isolation_and_anti_spoofing_matrix() -> EvalCaseReport {
             );
         }
 
+        // Nor does a file get through, by its path or by the id of one this turn wasn't handed.
+        for (n, file) in [
+            json!({"path": "/etc/hosts"}),
+            json!({"id": "attachment:teams:1"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Some(send_out) = run_probe(
+                &format!("t-send-file-{idx}-{n}"),
+                trust,
+                "send_message",
+                json!({"sense": "teams", "conversation_id": "c1", "attachments": [file]}),
+            ) else {
+                return fail(id, assertions, "send_message file probe turn failed");
+            };
+            if !privileged
+                && (!send_out.starts_with("tool_error=true|") || !send_out.contains("denied:"))
+            {
+                return fail(
+                    id,
+                    assertions,
+                    format!("a file was not policy-denied for {trust:?}: {send_out}"),
+                );
+            }
+        }
+
         // fetch_url: denied for Stranger/Acquaintance; a private address is refused for
         // Friend and tried for Family (nothing listens on port 1).
         let Some(web_out) = run_probe(

@@ -1702,6 +1702,32 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                     Err(e) => HttpResp::err(502, "Bad Gateway", "outbound_failed", &e.why),
                 };
             }
+            let to = crate::hands::tools::Destination {
+                sense: &sense_id,
+                conversation_id,
+                in_reply_to: None,
+            };
+            let refused = |why: &str| {
+                if why.contains("paused") {
+                    HttpResp::err(409, "Conflict", "sense_paused", why)
+                } else if why.contains("not connected") {
+                    HttpResp::err(503, "Service Unavailable", "sense_disconnected", why)
+                } else {
+                    HttpResp::err(502, "Bad Gateway", "outbound_failed", why)
+                }
+            };
+            let from = "the Control API";
+            let key = &idempotency_key;
+            match crate::hands::tools::bring(&host, (from, Trust::Family), &to, key, text) {
+                Ok(None) => {}
+                Ok(Some(said)) => {
+                    let mut said: Value = serde_json::from_str(&said).unwrap_or_default();
+                    said["ok"] = json!(true);
+                    said["idempotency_key"] = json!(key);
+                    return HttpResp::json(200, "OK", &said);
+                }
+                Err(why) => return refused(&why),
+            }
             let recorder = state.daemon.outbound_recorder("the Control API");
             let delivery = if sense_id == "a2a" {
                 host.send_peer_message(conversation_id, None, text, &idempotency_key, None)
@@ -1751,15 +1777,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                     );
                     HttpResp::json(200, "OK", &payload)
                 }
-                Err(msg) => {
-                    if msg.contains("paused") {
-                        HttpResp::err(409, "Conflict", "sense_paused", &msg)
-                    } else if msg.contains("not connected") {
-                        HttpResp::err(503, "Service Unavailable", "sense_disconnected", &msg)
-                    } else {
-                        HttpResp::err(502, "Bad Gateway", "outbound_failed", &msg)
-                    }
-                }
+                Err(msg) => refused(&msg),
             }
         }
         ("GET", ["v1", "approvals"]) => match state.daemon.approvals_snapshot() {

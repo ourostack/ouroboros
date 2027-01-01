@@ -15,8 +15,9 @@ use super::{Copies, MINUTE, NOTE_WINDOW, NoReceipt, Note, lock, same_chat, same_
 use crate::hands::outbound_record::{is_unconfirmed, sent_text};
 use crate::hands::tools::{in_chat, sent_whole, text_only};
 use crate::proprioception::{now_board::sender_of, receipts::RAN_MARK};
-use ouro_arc::{SideEffectRecord, SideEffectStatus, TurnStatus};
+use ouro_arc::{SideEffectRecord, SideEffectStatus};
 use ouro_core::telemetry::{Level, TelemetryEvent};
+use ouro_sense_host::host::{TELLS, is_look};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -31,6 +32,8 @@ const SENT: &str = "sent";
 const UNCONFIRMED: &str = "unconfirmed";
 /// It certainly never left.
 const NOT_SENT: &str = "not_sent";
+/// It is in that chat as a message to who is there, and the chat's own turn decides what is said.
+const IN_CHAT: &str = "in_chat";
 /// It may have left; nothing says so.
 const UNKNOWN: &str = "unknown";
 
@@ -61,9 +64,6 @@ pub(super) struct Sent {
     /// too, for this copy may restart before it hears that they were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
-    /// The journal key of the turn running in that chat that was given it to say.
-    #[serde(skip)]
-    given_to: Option<String>,
 }
 
 /// Tells one text from another without carrying it.
@@ -75,8 +75,7 @@ fn digest(said: &str) -> String {
 /// How a send went, as the journal has it.
 fn went(row: &SideEffectRecord) -> &'static str {
     match row.status {
-        // The other machine gave it to a turn to say, which is no proof it was said.
-        SideEffectStatus::Receipt if row.receipt.as_ref().is_some_and(only_handed) => UNKNOWN,
+        SideEffectStatus::Receipt if row.receipt.as_ref().is_some_and(only_handed) => IN_CHAT,
         SideEffectStatus::Receipt if row.receipt.as_ref().is_some_and(is_unconfirmed) => {
             UNCONFIRMED
         }
@@ -110,6 +109,39 @@ impl Sent {
     fn open(&self) -> bool {
         matches!(self.state.as_str(), PLANNED | TRYING | UNKNOWN)
     }
+}
+
+/// The send that `put` is the journal's row of, when `send_message` put it in a chat here.
+fn brought_here(put: &Value) -> Option<Sent> {
+    let params = &put["params"];
+    let key = params["idempotency_key"].as_str()?;
+    if !key.starts_with("tool:send_message:") || key.ends_with(TELLS) || is_look(key) {
+        return None;
+    }
+    let from = sender_of(key).filter(|from| !is_abroad(from))?;
+    let transport = params["transport"].as_str()?;
+    let (_, text) = params["content_blocks"][0]["text"]
+        .as_str()?
+        .split_once('\n')?;
+    // As they were sent, before they were files of this chat.
+    let mut files = params["attachments"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for file in &mut files {
+        let handle = file["handle"].as_str().unwrap_or_default();
+        file["handle"] = handle.replacen(transport, "outbound", 1).into();
+    }
+    Some(Sent {
+        key: key.into(),
+        sense: put["sense_id"].as_str()?.into(),
+        to: params["conversation_id"].as_str()?.into(),
+        from: from.into(),
+        state: IN_CHAT.into(),
+        at_ms: params["sent_at"].as_u64()?,
+        said: Some(digest(&sent_whole(text, &files))),
+        text: None,
+    })
 }
 
 fn ago(now: u64, at: u64) -> String {
@@ -147,7 +179,6 @@ impl Copies {
                 at_ms: now,
                 said: Some(digest(said)),
                 text: (words != said).then(|| digest(&words)),
-                given_to: None,
             });
             let first = state.noted_ms == 0;
             (state.alone(now) && state.unread.is_empty(), first)
@@ -194,8 +225,10 @@ impl Copies {
             Err(_) => Value::Null,
         };
         if let Some(send) = lock(&self.state).sending.get_mut(key) {
-            send.state = if receipt.is_null() || only_handed(&receipt) {
+            send.state = if receipt.is_null() {
                 UNKNOWN
+            } else if only_handed(&receipt) {
+                IN_CHAT
             } else if receipt["confirmed"] == false {
                 UNCONFIRMED
             } else {
@@ -219,10 +252,10 @@ impl Copies {
         }
     }
 
-    /// The send `key`, announced here, was given to the turn journaled as `turn` to say.
-    pub(crate) fn after_handing(&self, key: &str, turn: String) {
+    /// The send `key`, announced here, is in that chat now.
+    pub(crate) fn after_handing(&self, key: &str) {
         if let Some(send) = lock(&self.state).sending.get_mut(key) {
-            send.given_to = Some(turn);
+            send.state = IN_CHAT.into();
         }
         self.kick();
     }
@@ -239,20 +272,9 @@ impl Copies {
             .into_iter()
             .map(|mut s| {
                 match self.store.get_side_effect(&s.key) {
-                    // Planned here just now, or from before this copy's store was rebuilt. Once
-                    // the turn it was given to is over, it was said in that turn's own words or
-                    // came back to the agent, and nothing here says which.
-                    Ok(None) => {
-                        let over = |turn: &String| {
-                            let turn = self.store.turn_attempt(turn).ok().flatten();
-                            turn.is_none_or(|t| {
-                                !matches!(t.status, TurnStatus::Pending | TurnStatus::Running)
-                            })
-                        };
-                        if s.given_to.as_ref().is_some_and(over) {
-                            s.state = UNKNOWN.into();
-                        }
-                    }
+                    // Planned here just now, put in its chat, or from before this copy's store was
+                    // rebuilt.
+                    Ok(None) => {}
                     // Whatever was sending it before a restart isn't any more.
                     Ok(Some(r))
                         if r.status == SideEffectStatus::Attempted && s.state == UNKNOWN => {}
@@ -278,18 +300,20 @@ impl Copies {
     /// that machine's to tell: told from here too, it would refuse that machine's next try.
     pub(super) fn sends_before(&self, notes: &[Note], now: u64) -> Vec<Sent> {
         let own = notes.iter().filter(|n| n.machine == self.place.machine);
-        let mut sends: Vec<Sent> = own
-            .flat_map(|n| n.sends.iter().flatten().cloned())
-            .collect();
         let since = now.saturating_sub(NOTE_WINDOW);
-        let journal = self.store.sends_since("tool:send_message:", since);
-        let journal = journal.unwrap_or_else(|e| {
+        let unread = |e: ouro_arc::ArcError| {
             self.log.emit(
                 TelemetryEvent::new("copies", "sends_not_recovered", Level::Warn, now)
                     .attr("message", e.to_string()),
             );
-            Vec::new()
-        });
+        };
+        // First, since the note may be from before it was in its chat.
+        let brought = self.store.brought_since(since);
+        let brought = brought.map_err(unread).unwrap_or_default();
+        let mut sends: Vec<Sent> = brought.iter().filter_map(brought_here).collect();
+        sends.extend(own.flat_map(|n| n.sends.iter().flatten().cloned()));
+        let journal = self.store.sends_since("tool:send_message:", since);
+        let journal = journal.map_err(unread).unwrap_or_default();
         sends.extend(journal.into_iter().filter_map(|(row, payload)| {
             let word = |name: &str| payload[name].as_str();
             let (sense, to) = (word("transport")?, word("conversation_id")?);
@@ -307,7 +331,6 @@ impl Copies {
                 at_ms: row.attempted_at_ms,
                 said: Some(digest(&sent_whole(text, files))),
                 text: (!files.is_empty()).then(|| digest(&sent_text(text, &[]))),
-                given_to: None,
             })
         }));
         for s in sends.iter_mut().filter(|s| s.open()) {
@@ -340,7 +363,9 @@ impl Copies {
         let mut same = others
             .flat_map(|p| p.note.sends.iter().flatten())
             // One that never left there says nothing of another copy's try.
-            .filter(|s| s.key == send.key && matches!(s.state.as_str(), SENT | UNCONFIRMED));
+            .filter(|s| {
+                s.key == send.key && matches!(s.state.as_str(), SENT | UNCONFIRMED | IN_CHAT)
+            });
         same.next().map(|s| s.state.clone())
     }
 
@@ -348,7 +373,7 @@ impl Copies {
     /// other copies sent from that chat to anybody else lately, recipient by recipient. `None`
     /// when they sent nothing from there.
     pub fn sends_from(&self, sessions: &[&str]) -> Option<String> {
-        self.sends_made_from(sessions, "this chat")
+        self.sends_made_from(sessions, "this chat,")
     }
 
     /// [`Self::sends_from`] for a turn elsewhere, which knows that chat as `place`.
@@ -374,10 +399,10 @@ impl Copies {
             let quiet = if alive { "stood still" } else { "went quiet" };
             let heard = ago(now, peer.moved_ms);
             out.push(if alive {
-                format!("Sent from {place} by your copy on {name} (heard {heard}):")
+                format!("From {place} by your copy on {name} (heard {heard}):")
             } else {
                 format!(
-                    "Sent from {place} by your copy on {name}, which went quiet (last heard \
+                    "From {place} by your copy on {name}, which went quiet (last heard \
                      {heard}):"
                 )
             });
@@ -392,6 +417,9 @@ impl Copies {
                                          it again"
                         .to_string(),
                     (NOT_SENT, _) => "never left".to_string(),
+                    (IN_CHAT, _) => "in that chat, and what's said there is decided there. Don't \
+                                     send it again"
+                        .to_string(),
                     (UNKNOWN, true) => {
                         format!("may have arrived: {name} can't tell. {ASKED_FIRST}")
                     }
@@ -435,7 +463,7 @@ impl Copies {
                         && same_chat(&s.to) == same_chat(to)
                         && now.saturating_sub(s.at_ms) < NOTE_WINDOW
                         && (s.open() && self.settled(&state, &peer.note.machine, s).is_none()
-                            || matches!(s.state.as_str(), SENT | UNCONFIRMED)
+                            || matches!(s.state.as_str(), SENT | UNCONFIRMED | IN_CHAT)
                                 && s.said.as_ref().is_none_or(|there| *there == said))
                 })
                 .collect();
@@ -474,6 +502,12 @@ impl Copies {
             let unsure = |s: &&&Sent| s.open() && !(going(s) && on_it(s));
             let since = there.iter().filter(unsure).map(|s| s.at_ms).min();
             unsure_since = unsure_since.into_iter().chain(since).min();
+            if let Some(when) = when(&|s| s.state == IN_CHAT) {
+                told.push(format!(
+                    "{who} already put this in this chat {when}, and what's said there is decided \
+                     there."
+                ));
+            }
             if let Some(when) = when(&|s| s.state == UNKNOWN && on_it(s)) {
                 told.push(format!(
                     "{who} may already have sent to this chat {when}, and can't tell."
@@ -565,6 +599,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_what_send_message_put_in_a_chat_is_told_as_sent() {
+        let put = |key: &str| {
+            brought_here(&serde_json::json!({"sense_id": "teams", "params": {
+                "idempotency_key": key, "transport": "teams", "conversation_id": "room",
+                "sent_at": 1, "content_blocks": [{"type": "text", "text": "[brought]\nReady"}],
+            }}))
+        };
+        let sent = put("tool:send_message:imessage:asker:turn:call").unwrap();
+        assert_eq!((&*sent.from, &*sent.state), ("imessage:asker", IN_CHAT));
+        assert_eq!(sent.said, Some(digest(&sent_whole("Ready", &[]))));
+        for key in [
+            "tool:send_message:imessage:asker:turn:call#refused",
+            "tool:send_message:imessage:asker:turn:call#look",
+            "tool:voice_call:imessage:asker:turn:call",
+            "job:imessage:asker:turn:call",
+        ] {
+            assert!(put(key).is_none(), "{key}");
+        }
+    }
+
+    #[test]
     fn an_old_reader_ignores_the_sends_and_a_new_one_reads_a_note_without_them() {
         let at = 1_800_000_000_000;
         let mut value = serde_json::json!({"machine": "studio", "name": "studio", "at_ms": at});
@@ -579,7 +634,6 @@ mod tests {
             at_ms: at,
             said: None,
             text: None,
-            given_to: None,
         }]);
         #[derive(Deserialize)]
         struct Old {

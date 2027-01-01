@@ -317,7 +317,6 @@ impl Host {
             sense_id: sense_id.clone(),
             key,
             steer: None,
-            handoff_submission: None,
             waited: None,
             marked: false,
             saved: false,

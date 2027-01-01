@@ -1,4 +1,5 @@
-//! Which calls still start once a daemon has let its turns go ([`crate::Daemon::let_turns_go`]).
+//! Which calls still start once a daemon has let its turns go ([`crate::Daemon::let_turns_go`]),
+//! and which one a turn has only for what it was handed.
 
 use ouro_core::{
     CancelToken, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
@@ -16,21 +17,33 @@ pub(crate) struct LastCalls {
     tools: Arc<dyn ToolExecutor>,
     leaving: CancelToken,
     refused: AtomicBool,
+    /// Whether another session put a file in this turn's chat. Only then may a turn below
+    /// [`Trust::Friend`] call `send_message`, which checks that it sends nothing else.
+    handed_files: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl LastCalls {
-    pub(crate) fn new(tools: Arc<dyn ToolExecutor>, leaving: CancelToken) -> Self {
+    pub(crate) fn new(
+        tools: Arc<dyn ToolExecutor>,
+        leaving: CancelToken,
+        handed_files: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
         Self {
             tools,
             leaving,
             refused: AtomicBool::new(false),
+            handed_files: Box::new(handed_files),
         }
     }
 }
 
 impl ToolExecutor for LastCalls {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
-        self.tools.descriptors()
+        let mut tools = self.tools.descriptors();
+        if let Some(send) = tools.iter_mut().find(|t| t.name == "send_message") {
+            send.checks_trust = (self.handed_files)();
+        }
+        tools
     }
 
     fn describe_offered(&self, tools: &mut [ToolDescriptor], trust: Trust) {
@@ -84,7 +97,7 @@ mod tests {
     #[test]
     fn once_turns_are_let_go_only_a_word_or_a_rest_still_goes_out() {
         let leaving = CancelToken::new();
-        let tools = LastCalls::new(Arc::new(Ran), leaving.clone());
+        let tools = LastCalls::new(Arc::new(Ran), leaving.clone(), || false);
         let ctx = ToolContext {
             bundle_id: "mock".into(),
             session_id: "s".into(),

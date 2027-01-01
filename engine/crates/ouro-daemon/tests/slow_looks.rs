@@ -8,8 +8,8 @@ use crate::patience::{PATIENCE, until, until_some};
 use ouro_core::outside::{mark, unmarked};
 use ouro_core::telemetry::Turn;
 use ouro_core::{
-    Alive, CancelToken, ContentBlock, Effect, ManualClock, Message, ModelError, ModelExecutor,
-    ModelRequest, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    Alive, CancelToken, ContentBlock, Effect, ManualClock, ModelError, ModelExecutor, ModelRequest,
+    Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, TurnReport, TurnRequest};
 use ouro_sense_host::runner::ReplyTo;
@@ -136,12 +136,16 @@ fn world_with(
     .unwrap();
     let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
     // Told of a look that came back later, it sends all it was told.
+    // The chat's own turn tells her all that was brought there.
     let model = ScriptedModel::new(move |_, request| {
         // On a slow machine a first line is asked for too. It doesn't come, so what Nora gets is
         // the same at any speed.
-        let last = request.messages.last().map(Message::text);
-        if last.is_some_and(|text| text.contains(FIRST_LINE)) {
+        let read = request.messages.last().unwrap().text();
+        if read.contains(FIRST_LINE) {
             return Err(ModelError::Unavailable("no first line".into()));
+        }
+        if let Some((_, brought)) = read.split_once("[brought here by your session ") {
+            return Ok(say(brought));
         }
         let prompt = newest_prompt(request);
         let Some((_, to)) = prompt.split_once("plus `text`: ") else {
@@ -257,7 +261,9 @@ impl World {
     }
 
     fn sent(&self) -> Vec<String> {
-        let sent = self.teams.as_ref().unwrap().sent();
+        let teams = self.teams.as_ref().unwrap();
+        teams.idle();
+        let sent = teams.sent();
         sent.into_iter().map(|p| p.text).collect()
     }
 }

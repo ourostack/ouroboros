@@ -8,8 +8,7 @@
 //!
 //! A message a machine was answering when its database was copied is held the same way: it is
 //! that machine's while its sense is connected there, and moves here with the sense. So is one it
-//! had failed to answer. A line another session handed over may have moved like that too, so each
-//! copy asks about it again just before it goes out.
+//! had failed to answer.
 //!
 //! A message only one machine was given goes to another copy when that machine goes quiet:
 //! [`super::handover`].
@@ -102,11 +101,10 @@ pub trait Copies: Send + Sync {
     /// The work `key` waits here for a place, so any copy with room may do it. Called with the
     /// host's chats locked, so it must not call the host.
     fn let_go(&self, _key: &str) {}
-    /// Whether the line `key`, which another session handed to a chat at `handed_ms`, still goes
-    /// out from here: `Done` once another copy settled it (sent, if [`Self::given`] says so too),
-    /// `Wait` while one may have and this one can't know yet.
-    fn line(&self, _key: &str, _handed_ms: u64) -> Say {
-        Say::Act
+    /// Whether another copy may have done what waits here since `since_ms` without this one
+    /// knowing, as when its machine slept.
+    fn lost_touch(&self, _since_ms: u64) -> bool {
+        false
     }
     /// Has the other copies told soon of how the chats stand here.
     fn tell(&self) {}
@@ -143,7 +141,10 @@ impl Job {
 
     /// Whether another copy may do it instead.
     fn is_shared(&self) -> bool {
-        self.came_from.is_some() || self.is_heard_by_all() || owed::is_owed_replay(&self.key)
+        self.came_from.is_some()
+            || self.is_heard_by_all()
+            || self.is_news()
+            || owed::is_owed_replay(&self.key)
     }
 }
 
@@ -202,7 +203,9 @@ impl Host {
         let held = self.inner.copies.get().filter(|copies| {
             job.came_from.is_some()
                 || job.is_own_again() && copies.still_mine(&job.key, false) != Say::Act
-                || (job.is_heard_by_all() || owed::is_owed_replay(&job.key))
+                || (job.is_heard_by_all()
+                    || owed::is_owed_replay(&job.key)
+                    || job.is_news() && job.ask_again)
                     && (!copies.alone_for(&job.sense_id) || !lock(&self.inner.held).is_empty())
         });
         let Some(copies) = held else {
@@ -270,18 +273,17 @@ impl Host {
             let mut chats_waiting = HashSet::new();
             for job in round {
                 let chat = conv_key(&job.params.transport, &job.params.conversation_id);
-                let mut say = if chats_waiting.contains(&chat) {
+                let say = if chats_waiting.contains(&chat) {
                     Say::Wait
                 } else {
                     self.judge(copies, &job, &chat)
                 };
                 if say == Say::Wait {
-                    chats_waiting.insert(chat);
+                    // No person waits behind what a session brought.
+                    if !job.is_news() {
+                        chats_waiting.insert(chat);
+                    }
                     continue;
-                }
-                if say == Say::Done && !self.confirm_reminder(&job, copies.given(&job.key)) {
-                    // Its own turn records that later, without holding up the chat.
-                    say = Say::Act;
                 }
                 if say == Say::Act {
                     let let_go = Job {
@@ -315,53 +317,6 @@ impl Host {
             looking.end(look);
             std::thread::sleep(JUDGE_EVERY);
         }
-    }
-
-    /// Records that the person has the reminder `job` hands over, once `given` says it was sent.
-    /// Whether that is recorded, or there was nothing to record.
-    pub(super) fn confirm_reminder(&self, job: &Job, given: Say) -> bool {
-        let Some(handed) = relay::Handed::of(&job.params)
-            .filter(|h| given == Say::Done && h.from.starts_with("scheduled:"))
-        else {
-            return true;
-        };
-        let receipt = match self.inner.store.get_side_effect(handed.key) {
-            Ok(row) => row.and_then(|row| row.receipt),
-            Err(error) => {
-                self.alert("relay_receipt_failed", &job.key, &error.to_string());
-                return false;
-            }
-        };
-        let submission = receipt
-            .as_ref()
-            .and_then(|receipt| receipt["external_message_id"].as_str())
-            .filter(|_| job.params.transport == "a2a")
-            .and_then(ouro_sense_sdk::A2aSubmission::from_receipt)
-            .map(|(submission, _)| submission)
-            .or(job.handoff_submission);
-        self.confirm_reminder_as(
-            job,
-            given,
-            submission == Some(ouro_sense_sdk::A2aSubmission::Relay),
-        )
-    }
-
-    pub(super) fn confirm_reminder_as(&self, job: &Job, given: Say, submitted: bool) -> bool {
-        let handed = relay::Handed::of(&job.params);
-        if given != Say::Done || !handed.is_some_and(|h| h.from.starts_with("scheduled:")) {
-            return true;
-        }
-        let recorded = if submitted {
-            self.inner
-                .store
-                .record_relay_submission(&job.key, self.now())
-        } else {
-            self.inner.store.confirm_relay(&job.key, self.now())
-        };
-        if let Err(error) = &recorded {
-            self.alert("relay_receipt_failed", &job.key, &error.to_string());
-        }
-        recorded.is_ok()
     }
 
     fn judge(&self, copies: &dyn Copies, job: &Job, chat: &str) -> Say {
@@ -477,8 +432,17 @@ impl Host {
             return;
         };
         for job in jobs.into_iter().filter(|job| job.is_shared()) {
-            job.ask_again = !job.is_handed();
+            // What tells the owner is this copy's to say (see `Host::queue_telling`).
+            job.ask_again = !job.tells_owner();
             copies.let_go(&job.key);
+        }
+    }
+
+    /// News that waited in its own chat is asked about again when this machine may have slept.
+    pub(super) fn ask_after_sleep(&self, job: &mut Job) {
+        let copies = self.inner.copies.get();
+        if job.is_news() && copies.is_some_and(|c| c.lost_touch(job.params.sent_at)) {
+            self.let_go([job]);
         }
     }
 
@@ -555,7 +519,6 @@ impl Host {
         say: Say,
     ) -> Option<(String, Job)> {
         let now = self.now();
-        let mut wakes = Vec::new();
         let _settling = self.inner.looks.join(Looker::Settles(key.into()));
         // In the order `load` takes them, so each message is always counted somewhere.
         let mut held = lock(&self.inner.held);
@@ -566,11 +529,8 @@ impl Host {
         let mut after = false;
         let (mut out, left) = conv.take_out(&ck, now, |job| {
             after |= job.key == key;
-            job.key == key || say == Say::Wait && after && job.is_shared() && !job.is_handed()
+            job.key == key || say == Say::Wait && after && job.is_shared() && !job.tells_owner()
         });
-        if !left || !conv.turn.opening.is_handed() {
-            wakes = std::mem::take(&mut conv.left_out);
-        }
         let going_on = if left {
             let first = conv.turn.opening.clone();
             Some((ck.clone(), first))
@@ -597,11 +557,7 @@ impl Host {
         self.not_asked_here(&ck, &keys);
         drop(convs);
         drop(held);
-        for wake in wakes {
-            self.flush_left_out(wake);
-        }
         if say == Say::Wait {
-            self.forget_finished_direct_answers();
             self.no_longer_queued(keys.len());
         } else {
             keys.iter().for_each(|key| self.release(key));
