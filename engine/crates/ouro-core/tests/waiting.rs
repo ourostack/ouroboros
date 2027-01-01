@@ -665,6 +665,8 @@ struct Thinker {
     word_follows: bool,
     /// What each request but those for a word was sent.
     stepped: Mutex<Vec<Vec<ContentBlock>>>,
+    /// The end of each of those requests.
+    read: Mutex<Vec<String>>,
 }
 
 const ASKED: &str = "you haven't written to them since they wrote";
@@ -722,6 +724,8 @@ impl Thinker {
             }
         };
         self.answered.lock().unwrap().push((asked, req.effort));
+        let last = req.messages.last().unwrap().text();
+        self.read.lock().unwrap().push(last);
         let begun = match asked {
             true => &self.words_begun,
             false => &self.steps_begun,
@@ -842,6 +846,7 @@ struct Ran {
     history: Vec<Message>,
     calls: Vec<(String, Value)>,
     answered: Vec<(bool, Option<Effort>)>,
+    read: Vec<String>,
     /// What was shown as it was written.
     shown: String,
     /// What its records say of the word, each with the turn's id.
@@ -893,6 +898,7 @@ fn speak_on(
         steps_begun: Arc::default(),
         word_follows: !within.is_zero(),
         stepped: Mutex::default(),
+        read: Mutex::default(),
     };
     let tools = Kept {
         turn: cancel.clone(),
@@ -967,6 +973,7 @@ fn speak_on(
         calls: tools.calls.into_inner().unwrap(),
         got: tools.got.into_inner().unwrap(),
         answered: model.answered.into_inner().unwrap(),
+        read: model.read.into_inner().unwrap(),
         shown,
         ended: ended.0.lock().unwrap().clone(),
         credited: ended.1.lock().unwrap().clone(),
@@ -1420,6 +1427,30 @@ fn who_waits_for_an_answer_gets_a_word_and_news_is_still_asked_about() {
             assert_eq!(reached(&ran), out);
             assert_eq!(ran.answered[..3], [WORD, STEP, STEP]);
         }
+    }
+}
+
+#[test]
+fn news_is_still_held_up_after_a_word_to_who_waits() {
+    for (streams, end) in chats() {
+        let turn = CancelToken::new();
+        turn.opens_with_news();
+        let mut steps = vec![
+            SaysAsTheyWrite(tells(streams)),
+            Says(says("AGAIN")),
+            Silence,
+            SaysAsTheyWrite(tells(streams)),
+            Says(says("SEND NOW")),
+        ];
+        steps.extend(end);
+        let words = vec![Says(says("Checking the timetable."))];
+        let ran = speak_on(turn, ari(streams), SOON, words, steps);
+        assert_eq!(
+            reached(&ran),
+            ["Checking the timetable.", "The code is 4711."]
+        );
+        let again = ran.read.iter().filter(|r| r.contains("over it 2 times"));
+        assert_eq!(again.count(), 1, "{:#?}", ran.read);
     }
 }
 
@@ -2069,6 +2100,42 @@ fn an_answer_to_news_goes_out_as_it_was_once_the_turn_has_read_what_was_written(
             assert!(!kept.contains("SEND"), "{kept}");
         }
     }
+}
+
+/// Asked again, it hears how long what it has to say is held up and is asked about harm, also once
+/// it has written it again.
+#[test]
+fn a_turn_asked_again_hears_how_long_its_news_is_held_up_and_is_asked_about_harm() {
+    let gas = || says("There is gas in the cabin.");
+    let cases: [(&[u64], Vec<_>); 2] = [
+        (&[500, 2_500, 4_500], vec![says("SEND"), says("SEND")]),
+        (
+            &[500, 4_500, 6_500],
+            vec![says("AGAIN"), gas(), says("SEND")],
+        ),
+    ];
+    let harm = "could somebody be hurt";
+    for (heard, answers) in cases {
+        let all = [vec![gas()], answers, vec![says("SEND NOW")]].concat();
+        let steps = (1..).map(|n| n * 2_000).zip(all).collect();
+        let (history, _, _, asked) = run_asked(true, None, false, steps, heard);
+        assert_eq!(history.last().unwrap().text(), "There is gas in the cabin.");
+        assert!(!asked[1].contains(harm), "{}", asked[1]);
+        let last = asked.last().unwrap();
+        let (third, waited) = (heard.len(), heard[2] - heard[0]);
+        let told = format!("written over it {third} times in the {} s", waited / 1_000);
+        assert!(last.contains(&told) && last.contains(harm), "{last}");
+    }
+    // What it chose not to say is no longer held up.
+    let steps = vec![
+        (2_000, gas()),
+        (4_000, says("NO_REPLY")),
+        (6_000, says("Glad to.")),
+        (8_000, says("SEND")),
+    ];
+    let (.., asked) = run_asked(true, None, false, steps, &[500, 2_500, 4_500]);
+    let last = asked.last().unwrap();
+    assert!(last.contains("SEND") && !last.contains(harm), "{last}");
 }
 
 /// Only a whole answer with nothing beside it lets what waits go out, and nothing the turn says to

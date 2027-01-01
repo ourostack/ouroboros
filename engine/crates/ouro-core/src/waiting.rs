@@ -385,14 +385,35 @@ fn said_and_called(step: &ModelResponse) -> String {
 }
 
 /// What a turn that has read news is asked about `held`, the step it was writing when somebody
-/// wrote in the chat. [`go_ahead`] reads the answer, which nobody else sees.
-pub(crate) fn still_goes(held: &ModelResponse) -> String {
+/// wrote in the chat: the `times`th time in `waited_ms`. A model that missed a danger once would
+/// miss it again in the same words, so from the second time it is asked about harm.
+/// [`go_ahead`] reads the answer, which nobody else sees.
+pub(crate) fn still_goes(held: &ModelResponse, times: u32, waited_ms: u64) -> String {
+    let (why, read, now) = if times < 2 {
+        (
+            "hasn't gone out: the lines above were written while you wrote it.".into(),
+            "Read those lines, then answer",
+            "is about to",
+        )
+    } else {
+        (
+            format!(
+                "still hasn't gone out: people have written over it {times} times in the {} since \
+                 you first had something to send. SEND can be held up again in the same way.",
+                span(waited_ms)
+            ),
+            "Read the lines above. If they stop it or want it otherwise, it doesn't go out as it \
+             is. If they don't: could somebody be hurt by reading it later than now, even if it \
+             doesn't say so itself? Then it is SEND NOW. Missing or losing something isn't being \
+             hurt, and having waited long is no reason.\nAnswer",
+            "could",
+        )
+    };
     format!(
-        "[Your message below hasn't gone out: the lines above were written while you wrote it.\n\
-         ---\n{}\n---\n\
-         Read those lines, then answer with one of these and nothing else. SEND: it goes out \
+        "[Your message below {why}\n---\n{}\n---\n\
+         {read} with one of these and nothing else. SEND: it goes out \
          exactly as it is. SEND NOW: the same, even if they write more meanwhile; only when \
-         somebody is about to get hurt, not for anything merely urgent. {SILENT_REPLY}: nothing \
+         somebody {now} get hurt, not for anything merely urgent. {SILENT_REPLY}: nothing \
          goes out. AGAIN: it doesn't go out, and you write what does next. Nobody sees this \
          answer.]",
         said_and_called(held)
