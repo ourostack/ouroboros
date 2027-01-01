@@ -1729,9 +1729,30 @@ pub struct TriedModel {
     /// The category its provider gave ([`ModelError::refusal_category`]), [`Self::NOT_ASKED`] or
     /// [`Self::NOT_LISTED`].
     pub outcome: String,
-    /// Why, in the words that came with its refusal.
+    /// The words that came with its refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub said: Option<String>,
+    pub said: Option<Said>,
+}
+
+/// Words that came with a refusal, by who said them. What reads them from the response knows which:
+/// the wording is never looked at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Said {
+    /// The model's own reason.
+    Model(String),
+    /// What the provider's service sends with a block, which the model never said.
+    Provider(String),
+}
+
+impl Said {
+    /// With `change` made to the words.
+    pub fn map(self, change: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Self::Model(words) => Self::Model(change(words)),
+            Self::Provider(words) => Self::Provider(change(words)),
+        }
+    }
 }
 
 impl TriedModel {
@@ -1744,7 +1765,12 @@ impl TriedModel {
         self.outcome != Self::NOT_LISTED
     }
 
-    /// What became of it, as the agent and whoever it writes to are told.
+    /// Whether the model itself said why, whatever its provider sent.
+    fn gave_a_reason(&self) -> bool {
+        matches!(self.said, Some(Said::Model(_)))
+    }
+
+    /// What became of it, as a person is told: a provider's notice says nothing about their message.
     pub fn describe(&self) -> String {
         let name = model_name(&self.model);
         let mut what = match self.outcome.as_str() {
@@ -1757,10 +1783,21 @@ impl TriedModel {
             }
             category => format!("{name}: blocked, category {category}"),
         };
-        if let Some(said) = &self.said {
+        if let Some(Said::Model(said)) = &self.said {
             what.push_str(&format!(", in its own words: “{said}”"));
         }
         what
+    }
+
+    /// [`Self::describe`] for an agent, with a provider's notice as what it is.
+    pub fn describe_with_notice(&self) -> String {
+        let what = self.describe();
+        match &self.said {
+            Some(Said::Provider(notice)) => format!(
+                "{what}, with this notice from its provider, which isn't the model's own words: “{notice}”"
+            ),
+            _ => what,
+        }
     }
 }
 
@@ -1781,8 +1818,8 @@ impl ModelFallback {
         (tried, Some(self))
     }
 
-    /// What whoever reads the answer is told, so that no model speaks for another in silence and
-    /// one answer isn't taken for everyone's.
+    /// What whoever reads the answer is told, so that no model speaks for another in silence. When
+    /// one gave its own reason, so is what each of them answered: one yes isn't everyone's.
     pub fn label(&self) -> String {
         let mut label = format!(
             "[Answered by {}, because a safety check stopped {}.",
@@ -1790,11 +1827,12 @@ impl ModelFallback {
             model_name(&self.from)
         );
         let mut asked = self.tried.iter().filter(|t| t.was_listed());
-        if let Some(said) = asked.next().and_then(|first| first.said.as_ref()) {
+        let reasoned = asked.clone().any(TriedModel::gave_a_reason);
+        if let Some(Said::Model(said)) = asked.next().and_then(|first| first.said.as_ref()) {
             label.push_str(&format!(" It said, in its own words: “{said}”."));
         }
         let others: Vec<_> = asked.map(TriedModel::describe).collect();
-        if !others.is_empty() {
+        if reasoned && !others.is_empty() {
             label.push_str(&format!(" Also asked: {}.", others.join("; ")));
         }
         label.push(']');
@@ -1804,7 +1842,7 @@ impl ModelFallback {
     /// What the model that stands in is told.
     pub fn note(&self) -> String {
         let tried: Vec<_> = (self.tried.iter().filter(|t| t.was_listed()))
-            .map(TriedModel::describe)
+            .map(TriedModel::describe_with_notice)
             .collect();
         format!(
             "[harness: who is answering] You are {to}, standing in for {from}, this agent's usual model, until this turn ends. \
@@ -1976,39 +2014,54 @@ pub enum ModelEvent {
     Stop(StopReason),
 }
 
-/// Why a model refused: its provider's category or code, which it reads as, and what came with it
-/// in words.
+/// Why a model refused: its provider's category or code, which it reads as, and the words that came
+/// with it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Refusal {
     category: String,
-    said: Option<String>,
+    said: Option<Said>,
+    asked: Option<String>,
 }
 
 // 600: the split of #5653, 2027-01-01, room for a few sentences; a guess, not measured.
 const REASON_LIMIT: usize = 600;
 
 impl Refusal {
-    /// With the provider's or the model's own words, on one line. None leaves it as it is.
-    pub fn saying(mut self, words: &str) -> Self {
-        let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    /// With the model's own reason, on one line. None leaves it as it is.
+    pub fn saying(self, words: &str) -> Self {
+        self.with(Said::Model(words.into()))
+    }
+
+    /// With `said`, on one line. No words leave it as it is.
+    pub fn with(mut self, said: Said) -> Self {
+        let said = said.map(|words| {
+            let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+            crate::cut::cut(&words, REASON_LIMIT)
+        });
+        let (Said::Model(words) | Said::Provider(words)) = &said;
         if !words.is_empty() {
-            self.said = Some(crate::cut::cut(&words, REASON_LIMIT));
+            self.said = Some(said);
         }
         self
     }
 
-    /// Every model that was asked with what it answered, in place of this one's own words.
+    /// With every model that was asked and what it answered, when one of them gave its own reason.
     pub fn of_all(mut self, tried: &[TriedModel]) -> Self {
         let asked = || tried.iter().filter(|t| t.was_listed());
-        if asked().any(|t| t.said.is_some()) {
+        if asked().any(TriedModel::gave_a_reason) {
             let all: Vec<_> = asked().map(TriedModel::describe).collect();
-            self.said = Some(format!("Asked: {}.", all.join("; ")));
+            self.asked = Some(format!("Asked: {}.", all.join("; ")));
         }
         self
     }
 
-    pub fn said(&self) -> Option<&str> {
-        self.said.as_deref()
+    pub fn said(&self) -> Option<&Said> {
+        self.said.as_ref()
+    }
+
+    /// What [`Self::of_all`] left for whoever is told of the refusal.
+    pub fn asked(&self) -> Option<&str> {
+        self.asked.as_deref()
     }
 }
 
@@ -2017,6 +2070,7 @@ impl<S: Into<String>> From<S> for Refusal {
         Self {
             category: category.into(),
             said: None,
+            asked: None,
         }
     }
 }

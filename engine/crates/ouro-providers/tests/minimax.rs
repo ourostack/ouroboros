@@ -413,7 +413,8 @@ fn a_refusal_that_breaks_off_is_still_a_refusal() {
         let Err(ModelError::Refused(why)) = collect_response(sent.unwrap()) else {
             panic!("not a refusal");
         };
-        assert_eq!(why.said(), Some("I can't do that."));
+        let own = ouro_core::Said::Model("I can't do that.".into());
+        assert_eq!(why.said(), Some(&own));
         assert_eq!(cancel.model_work().len(), worked);
     }
 }

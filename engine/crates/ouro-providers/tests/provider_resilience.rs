@@ -1405,7 +1405,7 @@ fn large_http_policy_decisions_do_not_become_repairable_requests() {
                     error,
                     Some(ModelError::Refused(
                         ouro_core::Refusal::from("content_policy_violation")
-                            .saying(&"x".repeat(64 * 1024))
+                            .with(ouro_core::Said::Provider("x".repeat(64 * 1024)))
                     ))
                 );
             } else {
@@ -1510,7 +1510,8 @@ fn a_refusal_keeps_the_category_the_provider_gave() {
         let body = format!("data: {event}\n\n");
         let (_, executor) = copilot(vec![("/v1/messages", FakeResponse::sse(&body))]);
         let (_, error) = drain(&executor, &req("claude-opus-4.7"));
-        let why = ouro_core::Refusal::from(kept).saying("PRIVATE");
+        let notice = ouro_core::Said::Provider("PRIVATE".into());
+        let why = ouro_core::Refusal::from(kept).with(notice);
         assert!(!format!("{why:?}").contains("PRIVATE"), "logs get no words");
         assert_eq!(error, Some(ModelError::Refused(why)));
         assert_eq!(ModelError::refusal_category(kept), Some(kept));
@@ -1644,7 +1645,8 @@ fn a_refusal_written_in_pieces_is_kept_whole_and_survives_a_break() {
                 true => "content_filter",
                 false => "refusal",
             };
-            assert_eq!((&*why, why.said()), (category, Some("I can't do that.")));
+            let own = ouro_core::Said::Model("I can't do that.".into());
+            assert_eq!((&*why, why.said()), (category, Some(&own)));
         }
     }
 }
@@ -1697,10 +1699,9 @@ fn an_explicit_refusal_beats_tool_release_text_and_a_later_stream_failure() {
     }
     let body = r#"{"error":{"code":"content_policy_violation","message":"PRIVATE"}}"#;
     let refusal = map_http_error_at(400, &[], body, 0);
-    assert_eq!(
-        refusal,
-        ModelError::Refused(ouro_core::Refusal::from("content_policy_violation").saying("PRIVATE"))
-    );
+    let notice = ouro_core::Said::Provider("PRIVATE".into());
+    let why = ouro_core::Refusal::from("content_policy_violation").with(notice);
+    assert_eq!(refusal, ModelError::Refused(why));
     assert!(!refusal.fails_over() && !refusal.is_outage());
     assert!(matches!(
         map_http_error_at(429, &[], body, 0),

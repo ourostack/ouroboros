@@ -2825,7 +2825,7 @@ fn models_tried(
         tried.push(ouro_core::TriedModel {
             model: model.to_string(),
             outcome: why.to_string(),
-            said: why.said().map(str::to_owned),
+            said: why.said().cloned(),
         });
     }
     tried

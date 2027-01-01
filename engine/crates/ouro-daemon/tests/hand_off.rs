@@ -2908,6 +2908,30 @@ fn a_refused_job_names_its_card_and_what_it_had_finished() {
     }
 }
 
+/// A provider's notice with the block is passed on as the provider's, never as the model's reason.
+#[test]
+fn a_refused_jobs_news_says_whose_notice_came_with_the_block() {
+    let w = world(model(|_, _| {
+        let notice = ouro_core::Said::Provider("This request was declined.".into());
+        Err(ModelError::Refused(
+            ouro_core::Refusal::from("cyber").with(notice),
+        ))
+    }));
+    w.hand_off(&comparison());
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(
+        sent[0].contains(
+            "with this notice from its provider, which isn't the model's own words: “This request \
+             was declined.”"
+        ),
+        "{}",
+        sent[0]
+    );
+    assert!(!sent[0].contains("in its own words"), "{}", sent[0]);
+}
+
 /// The third one's yes isn't everyone's: whoever waits for the job also hears the second one's no.
 #[test]
 fn a_job_that_a_third_model_finished_says_why_the_second_one_refused() {
@@ -2917,12 +2941,16 @@ fn a_job_that_a_third_model_finished_says_why_the_second_one_refused() {
             Some(f) if f.to == "b" => 2,
             Some(_) => return Ok(say("Tram A is cheaper.")),
         };
-        let tried = |model: &str, said: Option<&str>| ouro_core::TriedModel {
+        let tried = |model: &str, said: ouro_core::Said| ouro_core::TriedModel {
             model: model.into(),
             outcome: "cyber".into(),
-            said: said.map(str::to_owned),
+            said: Some(said),
         };
-        let tried = [tried("a", None), tried("b", Some("Whose sign-in is this?"))];
+        let notice = "Declined. See https://provider.example/safety.";
+        let tried = [
+            tried("a", ouro_core::Said::Provider(notice.into())),
+            tried("b", ouro_core::Said::Model("Whose sign-in is this?".into())),
+        ];
         Err(ModelError::RefusedForNow {
             category: "cyber".into(),
             fallback: Box::new(ouro_core::ModelFallback {
@@ -2945,6 +2973,7 @@ fn a_job_that_a_third_model_finished_says_why_the_second_one_refused() {
     ] {
         assert!(sent[0].contains(part), "{part}: {}", sent[0]);
     }
+    assert!(!sent[0].contains("provider.example"), "{}", sent[0]);
 }
 
 /// A note from another session once started the same refused request over, which nobody had asked for.

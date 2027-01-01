@@ -6,7 +6,7 @@ use crate::sse::{SseEvent, SseParser};
 use crate::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError, find_header};
 use ouro_core::exec::{
     Alive, AliveWhile, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelEvent,
-    ModelRequest, ModelStream, SystemClock, ThinkingConfig, Usage,
+    ModelRequest, ModelStream, Said, SystemClock, ThinkingConfig, Usage,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -348,7 +348,7 @@ pub(crate) fn refused(words: &str) -> ModelError {
 
 /// A provider may report the policy category separately from its stop code. Never take
 /// conversation text, error messages or the refusal itself as the category: what it explains in
-/// words is kept beside it.
+/// words is kept beside it, as the provider's: its check says it, not the model.
 pub(crate) fn refusal(code: &str, details: &Value) -> Option<ModelError> {
     let fallback = ModelError::refusal(code)?;
     fn named(value: &Value) -> Option<&str> {
@@ -388,7 +388,9 @@ pub(crate) fn refusal(code: &str, details: &Value) -> Option<ModelError> {
         .or_else(|| details["message"].as_str())
         .unwrap_or_default();
     Some(ModelError::Refused(
-        category.map_or(why, Into::into).saying(words),
+        category
+            .map_or(why, Into::into)
+            .with(Said::Provider(words.into())),
     ))
 }
 
@@ -983,7 +985,10 @@ impl<D: Decoder + 'static> DecodedStream<D> {
     fn refused(&mut self, error: ModelError) {
         let error = match (error, self.decoder.refusing()) {
             (ModelError::Refused(why), Some(ModelError::Refused(begun))) => {
-                ModelError::Refused(why.saying(begun.said().unwrap_or_default()))
+                ModelError::Refused(match begun.said().cloned() {
+                    Some(said) => why.with(said),
+                    None => why,
+                })
             }
             (ModelError::Cancelled, _) => ModelError::Cancelled,
             (error, begun) => begun.unwrap_or(error),

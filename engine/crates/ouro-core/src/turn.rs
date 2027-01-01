@@ -6069,7 +6069,7 @@ fn record_block(
             tried.push(crate::exec::TriedModel {
                 model: cfg.model.clone(),
                 outcome: category.to_string(),
-                said: category.said().map(str::to_owned),
+                said: category.said().cloned(),
             });
         }
     }
