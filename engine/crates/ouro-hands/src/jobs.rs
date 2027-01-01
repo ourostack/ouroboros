@@ -358,10 +358,15 @@ impl JobManager {
                 let Ok((mut detached, finish)) = starts.recv() else {
                     return;
                 };
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let observed = ouro_core::process_tree::wait(&detached.child);
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let status = detached.child.wait().ok();
+                let _finishing = finish.lock().unwrap_or_else(PoisonError::into_inner);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let status = observed.and_then(|_| detached.child.wait()).ok();
                 let code =
                     read_exit(&dir, &job_id).or_else(|| status.and_then(ouro_sandbox::exit_code));
-                let _finishing = finish.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Ok(Some(job)) = store.get_job(&job_id)
                     && job.status == JobStatus::Running
                 {

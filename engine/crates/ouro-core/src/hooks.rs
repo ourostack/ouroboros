@@ -1213,9 +1213,20 @@ fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>, cap: usize, strict: bool
 
 /// Stops a child launched with [`own_process_group`] and everything it started, then reaps it.
 pub fn stop_process_group(child: &mut Child) {
-    kill_group(child.id());
-    let _ = child.kill();
-    let _ = child.wait();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if !matches!(crate::process_tree::stop_child(child), Ok(false)) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        return;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        kill_group(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 pub fn peek_child(child: &mut Child) -> std::io::Result<Option<std::process::ExitStatus>> {

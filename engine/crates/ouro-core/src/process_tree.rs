@@ -7,6 +7,30 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal};
 
+/// Waits for an owned launcher without releasing its PID to the allocator.
+pub fn wait(child: &std::process::Child) -> io::Result<()> {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    waitid(
+        WaitId::Pid(valid_pid(child.id())?),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+    )
+    .map(|_| ())
+    .map_err(Into::into)
+}
+
+/// A cached `Child` exit status is not authority to signal the old numeric PID again.
+pub fn stop_child(child: &std::process::Child) -> io::Result<bool> {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    match waitid(
+        WaitId::Pid(valid_pid(child.id())?),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    ) {
+        Ok(_) => Workers::stop(child.id()).finish_tree(),
+        Err(rustix::io::Errno::CHILD) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Observes an exit without releasing the leader's PID before its group is stopped.
 pub fn try_wait(child: &mut std::process::Child) -> io::Result<Option<std::process::ExitStatus>> {
     use rustix::process::{WaitId, WaitIdOptions, waitid};
@@ -498,6 +522,19 @@ mod tests {
         let result = crate::macos_keychain::run(cmd, None, Instant::now() + Duration::from_secs(4));
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
         prove(dir.path());
+    }
+
+    #[test]
+    fn escaped_workers_wait_retains_leader_until_cleanup() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exit 7"]);
+        crate::hooks::own_process_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        super::wait(&child).unwrap();
+        let retained = super::inspect(child.id()).unwrap().is_some();
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+        assert!(retained);
+        assert!(!super::stop_child(&child).unwrap());
     }
 
     #[test]
