@@ -701,7 +701,7 @@ fn work_substrate_send_outbound_posts_canonical_v1_outbound_send_and_accepts_202
         })
         .unwrap();
     assert_eq!(msg_id, "cf-msg-001");
-    let captured = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let captured = rx.recv_timeout(PATIENCE).unwrap();
     assert_eq!(captured.method, "POST");
     assert_eq!(captured.url, "/v1/outbound/send");
     assert_eq!(
@@ -751,7 +751,7 @@ fn work_substrate_send_outbound_posts_canonical_v1_outbound_send_and_accepts_202
         })
         .unwrap();
     assert_eq!(msg_id, "idem-2");
-    let captured = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let captured = rx.recv_timeout(PATIENCE).unwrap();
     assert_eq!(captured.url, "/v1/outbound/send");
     assert!(captured.body.get("inReplyTo").is_none());
     assert!(captured.body.get("references").is_none());
@@ -787,7 +787,7 @@ fn work_substrate_send_outbound_posts_canonical_v1_outbound_send_and_accepts_202
         })
         .unwrap();
     assert_eq!(msg_id, "cf-subpath-1");
-    let captured = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let captured = rx.recv_timeout(PATIENCE).unwrap();
     assert_eq!(captured.url, "/mail/v1/outbound/send");
 }
 
@@ -870,7 +870,7 @@ fn work_substrate_send_outbound_classifies_http_errors_and_surfaces_detail() {
         let err = adapter.send_outbound(&sample_req).unwrap_err();
         assert_eq!(err.code, expected_code, "HTTP {status}: {err:?}");
         assert_eq!(err.message, expected_message, "HTTP {status}");
-        let captured = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let captured = rx.recv_timeout(PATIENCE).unwrap();
         assert_eq!(captured.url, "/v1/outbound/send");
     }
 
@@ -1023,7 +1023,7 @@ fn mail_sense_outbound_end_to_end_matches_mail_worker_contract() {
         other => panic!("expected Ok delivery receipt, got {other:?}"),
     }
 
-    let (method, url, body) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (method, url, body) = rx.recv_timeout(PATIENCE).unwrap();
     assert_eq!(method, "POST");
     assert_eq!(url, "/v1/outbound/send");
     assert_eq!(body["from"], "assistant@ouro.bot");

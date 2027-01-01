@@ -43,6 +43,9 @@ mod minder;
 mod models_cli;
 mod no_roster;
 mod ouro_update;
+#[cfg(test)]
+#[path = "../../../test-support/patience.rs"]
+mod patience;
 mod peer_board_cli;
 mod previous;
 pub mod printing;

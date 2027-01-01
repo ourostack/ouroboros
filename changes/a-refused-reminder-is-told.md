@@ -1,0 +1,2 @@
+- When a model provider's safety check blocks a one-time reminder that was meant for a chat, that chat now hears that it was blocked and what the agent will do instead, when the people there are trusted to know of it. Before, the agent was only woken about it somewhere else, and if that was blocked too nobody heard anything.
+- When you answer a scheduled job's question and a safety check then blocks the job, the chat where you were asked hears that it stopped. Before, it looked as if the job had gone on.

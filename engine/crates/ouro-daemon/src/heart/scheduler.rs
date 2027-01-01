@@ -922,7 +922,7 @@ const MAY_HAVE_ACTED: &str = "An earlier run of this was cut off before it was d
 
 /// Whether this task is there to tell of what was lost. Restarts that cut it off use up none of its
 /// tries, and [`until_heard`] says how long one that fails goes on.
-fn tells_of_lost(task_id: &str) -> bool {
+pub(super) fn tells_of_lost(task_id: &str) -> bool {
     task_id.starts_with(LOST) || task_id.starts_with(REFUSAL)
 }
 
@@ -2434,6 +2434,13 @@ impl BackgroundScheduler {
         } else {
             (failed_or_early || unsent).then_some(Lost::Failed)
         };
+        let (target_sense, target_conv) = target.clone().unwrap_or_default();
+        let refusal = (outcome_str == "refused").then(|| hand_off::Refusal {
+            model: (self.daemon.live_lanes().agent.lane(req.lane).model.clone())
+                .unwrap_or_default(),
+            category,
+            tried,
+        });
         let tell = || {
             let still_on = |t: ScheduledTask| {
                 t.status == "running" && t.claim_token.as_ref() == Some(&claimed.claim_token)
@@ -2448,10 +2455,32 @@ impl BackgroundScheduler {
             let found = found.unwrap_or_default();
             let first = id.strip_prefix(LOST).and_then(|of| of.rsplit_once('-'));
             let first = first.map_or(Ok(None), |(first, _)| arc.get_scheduled_task(first))?;
+            // Once it had written there, they have what it was for.
+            let wrote = matches!(verdict, Some(ReminderVerdict::Delivered));
+            if let (Some(refusal), Lost::Refused, None, false) = (&refusal, how, &first, wrote)
+                && let Some(host) = self.daemon.sense_host()
+            {
+                let (task, why) = (&claimed.task, (key.as_str(), refusal));
+                let redactor = self.daemon.redactor();
+                match hand_off::tell_refused(&host, arc, &redactor, task, None, why, finished_ms) {
+                    // Its chat has it now, and a second turn would tell them twice.
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(e) => self.emit(
+                        TelemetryEvent::new(
+                            "scheduler",
+                            "refused_reminder_not_told",
+                            Level::Error,
+                            finished_ms,
+                        )
+                        .attr("task_id", claimed.task.id.as_str())
+                        .attr("error", e),
+                    ),
+                }
+            }
             let task = first.map_or_else(|| claimed.task.clone(), |rec| rec.body);
             tell_lost(&self.daemon, arc, &task, occurrence_ms, &found, how)
         };
-        let (target_sense, target_conv) = target.clone().unwrap_or_default();
         let mut retry_at_ms = None;
         let mut diagnostic = None;
         match &verdict {
@@ -2555,23 +2584,11 @@ impl BackgroundScheduler {
                         (_, _, other) => Some(format!("its turn ended `{other}`")),
                     };
                     let waits = stopped.is_none() && waiting_on.is_some();
-                    let refusal = hand_off::Refusal {
-                        model: self
-                            .daemon
-                            .live_lanes()
-                            .agent
-                            .lane(req.lane)
-                            .model
-                            .clone()
-                            .unwrap_or_default(),
-                        category,
-                        tried,
-                    };
                     let went = Went {
                         key: &key,
                         text: wrote.as_deref(),
                         stopped,
-                        refused: (outcome_str == "refused").then_some(refusal),
+                        refused: refusal.clone(),
                         waits,
                         again: again.is_some(),
                     };

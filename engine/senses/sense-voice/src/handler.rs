@@ -27,6 +27,7 @@ use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager,
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -369,6 +370,7 @@ pub struct VoiceHandler {
     /// any other.
     lines: Mutex<HashMap<String, Option<Instant>>>,
     line_over: Condvar,
+    paused: AtomicBool,
 }
 
 impl VoiceHandler {
@@ -401,6 +403,7 @@ impl VoiceHandler {
             stopping: OnceLock::new(),
             lines: Mutex::new(HashMap::new()),
             line_over: Condvar::new(),
+            paused: AtomicBool::new(false),
         }
     }
 
@@ -804,6 +807,16 @@ impl VoiceHandler {
                 let why =
                     "the phone line is stopping, and nobody was called: try again once it is back";
                 return Err(RpcError::new(code::RETRYABLE, why));
+            }
+            if self.paused.load(Ordering::SeqCst) {
+                self.telemetry.emit(
+                    TelemetryEvent::new("sense_voice", "call_paused", Level::Info, now_ms())
+                        .attr("to", to),
+                );
+                return Err(RpcError::new(
+                    code::TERMINAL,
+                    "voice_place_call refused: the agent or voice is paused; resume before placing a new call",
+                ));
             }
             if let Some(words) = &words {
                 self.control.get_ready(words);
@@ -1832,6 +1845,14 @@ fn health_at(url: &str) -> Result<(u16, Option<String>), String> {
 }
 
 impl SenseHandler for VoiceHandler {
+    fn pause(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+        self.telemetry.emit(
+            TelemetryEvent::new("sense_voice", "pause_changed", Level::Info, now_ms())
+                .attr("paused", paused),
+        );
+    }
+
     /// Asks this sense's public address, where Twilio brings calls, and checks this process is
     /// what answers. It calls nobody.
     fn probe(&self) -> Result<String, RpcError> {

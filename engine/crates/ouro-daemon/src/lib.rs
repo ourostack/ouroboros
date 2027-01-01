@@ -676,30 +676,55 @@ fn delivered_by(
     }
 }
 
-/// What the `send_message` calls in `turn` said in `room`. A file is only mentioned: its name may
-/// be private.
+/// What the `send_message` calls in `turn` said in `room`.
 fn sent_to(turn: &[Message], room: &ReplyTo) -> Vec<String> {
-    send_results(turn)
-        .filter(|(_, _, error)| !error)
-        .filter_map(|(input, content, _)| {
-            let receipt = serde_json::from_str(content).ok()?;
-            let sent = Delivered::from_receipt(input, &receipt)?;
-            sent.is_to(&room.sense, &room.conversation_id)
-                .then(|| said_in(input, &receipt))
-        })
+    send_calls(turn)
+        .filter(|call| call.arrived_in(room))
+        .map(|call| said_with(call.input, call.result))
         .collect()
+}
+
+/// What a send with this result said ([`said_in`]).
+fn said_with(input: &Value, result: &str) -> String {
+    said_in(input, &serde_json::from_str(result).unwrap_or_default())
+}
+
+/// A saved `send_message` call that has its result.
+struct SendCall<'a> {
+    /// The id of the message that made it.
+    step: Option<&'a str>,
+    id: &'a str,
+    /// Includes its inline target.
+    input: &'a Value,
+    result: &'a str,
+    error: bool,
+}
+
+impl SendCall<'_> {
+    fn delivered(&self) -> Option<Delivered> {
+        let receipt = serde_json::from_str(self.result).ok()?;
+        Delivered::from_receipt(self.input, &receipt).filter(|_| !self.error)
+    }
+
+    fn arrived_in(&self, room: &ReplyTo) -> bool {
+        (self.delivered()).is_some_and(|sent| sent.is_to(&room.sense, &room.conversation_id))
+    }
 }
 
 /// A saved send's input (including its inline target), result and error flag.
 fn send_results(turn: &[Message]) -> impl Iterator<Item = (&Value, &str, bool)> {
-    let mut calls: HashMap<&str, &Value> = HashMap::new();
+    send_calls(turn).map(|call| (call.input, call.result, call.error))
+}
+
+fn send_calls(turn: &[Message]) -> impl Iterator<Item = SendCall<'_>> {
+    let mut calls: HashMap<&str, (Option<&str>, &Value)> = HashMap::new();
     turn.iter()
-        .flat_map(|m| &m.content)
-        .filter_map(move |block| match block {
+        .flat_map(|m| m.content.iter().map(move |block| (m.id.as_deref(), block)))
+        .filter_map(move |(step, block)| match block {
             ContentBlock::ToolUse { id, name, input } => {
                 // Providers can reuse an id on a later step, even for a different tool.
                 if name == "send_message" {
-                    calls.insert(id.as_str(), input);
+                    calls.insert(id.as_str(), (step, input));
                 } else {
                     calls.remove(id.as_str());
                 }
@@ -710,11 +735,16 @@ fn send_results(turn: &[Message]) -> impl Iterator<Item = (&Value, &str, bool)> 
                 content,
                 is_error,
                 ..
-            } => Some((
-                calls.remove(tool_use_id.as_str())?,
-                content.as_str(),
-                *is_error,
-            )),
+            } => {
+                let (step, input) = calls.remove(tool_use_id.as_str())?;
+                Some(SendCall {
+                    step,
+                    id: tool_use_id,
+                    input,
+                    result: content,
+                    error: *is_error,
+                })
+            }
             _ => None,
         })
 }
@@ -2138,6 +2168,7 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
             .any(|m| m.removed.as_deref() == Some(resume::REFUSED))
             .then(|| {
                 let mut sent = request.clone();
+                resume::note_refused(&mut sent.messages);
                 sent.messages
                     .retain(|m| m.removed.as_deref() != Some(resume::REFUSED));
                 sent
@@ -2348,6 +2379,8 @@ struct TrimmingExecutor<'a> {
     /// The sends come from the stored history: a request's messages don't hold their ids.
     viewer: (Trust, Option<&'a ReplyTo>, outbound_record::TakenSends),
     imessage: Option<ImessageEvidence<'a>>,
+    /// Where the turn opens, and the lines only its requests add to its evidence.
+    request_lines: Option<(usize, String)>,
     state: Mutex<TrimState>,
 }
 
@@ -2365,6 +2398,7 @@ impl ImessageEvidence<'_> {
         &self,
         messages: &mut [Message],
         opening: usize,
+        request_lines: &str,
     ) -> std::result::Result<(), ModelError> {
         let invalid = || {
             ModelError::Invalid(
@@ -2378,6 +2412,7 @@ impl ImessageEvidence<'_> {
             .map_err(|error| ModelError::Invalid(error.to_string()))?;
         let mut evidence = self.base.to_owned();
         push_line(&mut evidence, &news);
+        push_line(&mut evidence, request_lines);
         let context = render_turn_context(&evidence).ok_or_else(invalid)?;
         let message = messages.get_mut(opening).ok_or_else(invalid)?;
         if turn_context_of(message).is_none() {
@@ -2518,8 +2553,16 @@ impl<'a> TrimmingExecutor<'a> {
             earlier_measure: None,
             viewer,
             imessage: None,
+            request_lines: None,
             state: Mutex::new(TrimState::default()),
         }
+    }
+
+    /// Adds `lines` to the evidence of the message at `at` in the loop's history, in what this
+    /// turn sends and never in what is saved: they may not be for the chat's next turn. Everyone
+    /// who reads the chat may see them, so they stay when the rest is cut for its viewer.
+    fn only_in_requests(&mut self, at: usize, lines: String) {
+        self.request_lines = Some((at, lines));
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, TrimState> {
@@ -2601,7 +2644,14 @@ impl<'a> TrimmingExecutor<'a> {
     ) -> std::result::Result<ModelStream, ModelError> {
         state.refused = match &result {
             Err(ModelError::InvalidRequest(detail)) => ouro_core::message::pointed_message(detail)
-                .and_then(|n| ouro_core::message::sendable_with_sources(sent).get(n)?.0)
+                .and_then(|n| {
+                    // The provider counted the notes too.
+                    let mut counted = sent.to_vec();
+                    resume::note_refused(&mut counted);
+                    ouro_core::message::sendable_with_sources(&counted)
+                        .get(n)?
+                        .0
+                })
                 .map(|i| {
                     let whole = stored.and_then(|h| h.get(first + i));
                     (whole.unwrap_or(&sent[i]).clone(), first + i)
@@ -2631,7 +2681,10 @@ impl<'a> TrimmingExecutor<'a> {
         let refreshed = match &self.imessage {
             Some(imessage) => {
                 let mut messages = messages.unwrap_or(&request.messages).to_vec();
-                imessage.refresh(&mut messages, self.guard.start - state.dropped)?;
+                let start = self.guard.start;
+                let lines = self.request_lines.as_ref().filter(|(at, _)| *at == start);
+                let lines = lines.map_or("", |(_, lines)| lines.as_str());
+                imessage.refresh(&mut messages, start - state.dropped, lines)?;
                 Some(messages)
             }
             None => None,
@@ -2707,7 +2760,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // trimmed left out; sent in place of the request's own messages when that changed them.
         let guarded = self.guard.apply(&request.messages);
         let (trust, room, sends) = &self.viewer;
-        let mut heard = recent_exchange::left_in(
+        let mut history = recent_exchange::left_in(
             *trust,
             *room,
             &guarded,
@@ -2715,19 +2768,22 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             sends,
             &self.guard.attempts,
         );
-        // A hidden name leaves nothing out, so such a request still measures the history.
-        state.partial = matches!(heard, Cow::Owned(_));
-        if trust.is_guest() {
-            outbound_record::hide_sessions(&mut heard, *room);
+        // Added evidence and a hidden name leave nothing out, so such a request still measures the
+        // history.
+        state.partial = matches!(history, Cow::Owned(_));
+        if let Some((at, lines)) = &self.request_lines
+            && let Some(block) = (history.get(*at).and_then(turn_context_of))
+                .and_then(|block| ouro_mind::prompt::extend_turn_context(block, lines))
+        {
+            history.to_mut()[*at].content[0] = ContentBlock::text(block);
         }
-        let heard = match heard {
-            Cow::Owned(heard) => Some(heard),
-            Cow::Borrowed(_) => None,
-        };
-        let differs = heard.is_some() || matches!(guarded, Cow::Owned(_));
+        if trust.is_guest() {
+            outbound_record::hide_sessions(&mut history, *room);
+        }
+        let rewritten = matches!(history, Cow::Owned(_));
+        let differs = rewritten || matches!(guarded, Cow::Owned(_));
         // A refused item is looked up in the stored history, which holds it whole.
-        let stored = heard.is_some().then_some(&*guarded);
-        let history = heard.map_or(Cow::Borrowed(&*guarded), Cow::Owned);
+        let stored = rewritten.then_some(&*guarded);
         let session = (state.dropped > 0 || state.outputs_before > 0 || differs)
             .then(|| without_cache_marks(self.trimmed(&state, &history)));
         let may_trim = !request.is_handed_over();
@@ -5190,12 +5246,11 @@ impl Daemon {
                     ));
                 };
                 self.set_sense_paused(sense_id, paused)?;
-                if !paused && let Some(h) = sense_host.cloned().or_else(|| self.sense_host()) {
-                    // Owed messages held by the pause get their turn now.
+                if let Some(h) = sense_host.cloned().or_else(|| self.sense_host()) {
                     if matches!(sense_id.trim(), "" | "*") {
-                        h.notify_pause(false);
+                        h.notify_pause(self.is_paused());
                     } else {
-                        h.replay_owed(sense_id);
+                        h.notify_sense_pause(sense_id);
                     }
                 }
                 let view = self.composed_ui_view("senses", sense_host).ok();
@@ -7691,6 +7746,13 @@ impl Daemon {
         .map(|report| Some(report).filter(|r| r.status != "in_progress"))
     }
 
+    /// What was said in the chat of `req` on the agent's other copies, and whether any of it may
+    /// be missing.
+    fn quotes(&self, req: &TurnRequest, history: &[Message]) -> Option<String> {
+        let words = self.copies()?.conversation(req, history)?;
+        Some(self.redactor.redact(&words))
+    }
+
     fn build_user_message(&self, req: &TurnRequest) -> Message {
         if req.media.is_empty() {
             return Message::user_text(&req.message);
@@ -7838,7 +7900,22 @@ impl Daemon {
         // The results a restart just added are in no saved history yet.
         let mut unsaved = None;
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
-            Found::Nothing => None,
+            Found::Nothing => {
+                if let Err(error) = shared.arc.note_turn_runs(key, crate::ENGINE_VERSION) {
+                    // Only what a turn hears of an upgrade in its first step depends on it.
+                    self.sink.emit(
+                        TelemetryEvent::new(
+                            "daemon",
+                            "turn_version_not_noted",
+                            Level::Warn,
+                            self.clock.now_ms(),
+                        )
+                        .attr("inbound_key", key)
+                        .attr("error", error.to_string()),
+                    );
+                }
+                None
+            }
             Found::Steps { start, ask, added } => {
                 unsaved = added;
                 Some((start, ask))
@@ -7882,6 +7959,10 @@ impl Daemon {
             let _ = told.recv();
         }
         preparation.next(Phase::Evidence);
+        // First, because it reads the other copies' notes, and the rest of the evidence tells what
+        // they hold too.
+        let quotes = self.quotes(req, &history);
+        mailbox.beat();
         let mut evidence = if private_notice {
             self.volatile_context(req)
         } else {
@@ -8141,8 +8222,11 @@ impl Daemon {
             &attempts,
         ));
         let offered = offered_tools(active_tools.as_ref(), cfg.trust);
-        let mut trim_for = |opening: &Message| {
-            sent.push(opening.clone());
+        // What only the requests carry takes room too.
+        let mut trim_for = |base: &str, news: &str| {
+            let mut news = news.to_owned();
+            push_line(&mut news, quotes.as_deref().unwrap_or_default());
+            sent.push(opening_with(base, &news));
             let (measured, by, budget) = self.measure(&cfg, &offered, &sent);
             let trim =
                 trim_report_with_tools(&history, &sent, &budget, measured, own, own, &offered);
@@ -8150,7 +8234,7 @@ impl Daemon {
             (trim, by, budget)
         };
         let mut opening_message = opening_with(&base_evidence, "");
-        let (mut trim, mut measured_by, mut budget) = trim_for(&opening_message);
+        let (mut trim, mut measured_by, mut budget) = trim_for(&base_evidence, "");
         if let Some(sends) = &imessage_sends {
             let mut news = String::new();
             let mut seen = BTreeSet::new();
@@ -8175,7 +8259,7 @@ impl Daemon {
                 }
                 news = next;
                 opening_message = opening_with(&base_evidence, &news);
-                (trim, measured_by, budget) = trim_for(&opening_message);
+                (trim, measured_by, budget) = trim_for(&base_evidence, &news);
                 if cycles {
                     break;
                 }
@@ -8245,6 +8329,9 @@ impl Daemon {
         // A retry adds a new opening, and the steps of its earlier attempts are still its own.
         looped.keep_from = mine;
         looped.earlier_measure = self.saved_measure(&req.session);
+        if let Some(quotes) = quotes {
+            looped.only_in_requests(turn_start, quotes);
+        }
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -8287,10 +8374,14 @@ impl Daemon {
                 }
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
-                if since.iter().any(|m| m.role == Role::Assistant)
-                    && !since.last().is_some_and(Message::has_tool_use)
-                    && let Err(error) = shared.arc.note_turn_step(key)
-                {
+                let stepped = since.iter().any(|m| m.role == Role::Assistant)
+                    && !since.last().is_some_and(Message::has_tool_use);
+                let noted = if stepped {
+                    shared.arc.note_turn_step(key, crate::ENGINE_VERSION)
+                } else {
+                    shared.arc.note_turn_runs(key, crate::ENGINE_VERSION)
+                };
+                if let Err(error) = noted {
                     self.sink.emit(
                         TelemetryEvent::new(
                             "daemon",
@@ -9045,6 +9136,19 @@ impl Daemon {
             .as_deref()
             .and_then(|key| resume::span(&history, key))
             .map_or(opened, |(first, _, _)| first);
+        // What only the requests carried isn't saved, so the rest of the turn is given it again.
+        let asked = TurnRequest {
+            inbound_key: original_key.clone(),
+            // An answer to a card names only the session.
+            transport: req
+                .transport
+                .clone()
+                .or_else(|| Some(req.session.split_once(':')?.0.into())),
+            ..req.clone()
+        };
+        if let Some(quotes) = self.quotes(&asked, &history) {
+            looped.only_in_requests(opened, quotes);
+        }
         let rng = OsRng;
         let (cancel, mut listing) = self.open_mailbox(req, None, mailbox);
         let note_ran = |history: &[Message]| {

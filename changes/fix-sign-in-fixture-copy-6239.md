@@ -1,0 +1,1 @@
+The disposable macOS sign-in test now waits for the vault's encrypted copy before replacing its synthetic keychain, rather than treating an earlier marker as readiness. This avoids a demonstrated startup race in the merge queue without changing how the product preserves or restores sign-ins.

@@ -49,14 +49,17 @@ pub(crate) fn brought(from: &str, text: &str) -> String {
 /// What a turn reads first when it is to tell its chat that a model refused the turn there.
 const REFUSED: &str = "[blocked here; the person here didn't write this]";
 
-/// The job that something put in a chat is of, kept with it for when no model will tell the chat. It
-/// has none of the job's words, its title among them: they may be what was refused.
+/// The job or reminder that something put in a chat is of, kept with it for when no model will tell
+/// the chat. It has none of its words, its title among them: they may be what was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct About {
-    /// When the job was handed off.
+    /// When the job was handed off, or the reminder set up.
     pub asked_ms: u64,
-    /// It ended before it was done.
+    /// The job ended before it was done.
     pub stopped: bool,
+    /// It is a reminder for that chat, and not a job.
+    #[serde(default)]
+    pub reminder: bool,
 }
 
 impl About {
@@ -87,7 +90,25 @@ pub(crate) fn refused(why: &str, said: Option<&str>, on: &On<'_>) -> String {
         ),
         On::News {
             from,
-            about: Some(About { asked_ms, stopped }),
+            about:
+                Some(About {
+                    asked_ms,
+                    reminder: true,
+                    ..
+                }),
+        } => (
+            format!(
+                "news from your session {from}, a reminder for this chat that you set up at {}, which they didn't write",
+                at(*asked_ms)
+            ),
+            "",
+            "that a reminder for them was blocked and when it was set up".to_string(),
+        ),
+        On::News {
+            from,
+            about: Some(About {
+                asked_ms, stopped, ..
+            }),
         } => {
             let (state, and) = match stopped {
                 true => (
@@ -98,12 +119,12 @@ pub(crate) fn refused(why: &str, said: Option<&str>, on: &On<'_>) -> String {
             };
             (
                 format!(
-                    "news from your session {from}, a job handed off at {}, which they didn't write",
+                    "news from your session {from}, a job started at {}, which they didn't write",
                     at(*asked_ms)
                 ),
                 state,
                 format!(
-                    "that there was news of that job and when it was handed off{and}, and that the \
+                    "that there was news of that job and when it was started{and}, and that the \
                      news itself was blocked"
                 ),
             )

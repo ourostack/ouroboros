@@ -1,4 +1,5 @@
 use crate::common::{TestBackend, server};
+use crate::patience::PATIENCE;
 use ouro_core::{CancelToken, Effect, ToolCall, ToolContext, ToolExecutor, Trust};
 use ouro_mcp::{
     ChangeKind, ChannelTransport, Client, ClientEvent, ClientHandler, ClientOptions,
@@ -104,7 +105,7 @@ fn list_changed_marks_stale_and_refreshes() {
         json!({"type": "object"}),
     ));
     backend.change_tx.send(ChangeKind::Tools).unwrap();
-    let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+    let event = events.recv_timeout(PATIENCE).unwrap();
     assert_eq!(event, ClientEvent::ToolsChanged);
     let after = client.tools().unwrap();
     assert_eq!(after.len(), before + 1);
@@ -253,13 +254,13 @@ fn manual_server(
         ..ClientOptions::default()
     };
     let client = Client::connect(Box::new(transport), handler, options).unwrap();
-    let init = init_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let init = init_rx.recv_timeout(PATIENCE).unwrap();
     (client, seen_rx, reply_tx, init)
 }
 
 fn next_non_notification(rx: &std::sync::mpsc::Receiver<Value>) -> Value {
     loop {
-        let m = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let m = rx.recv_timeout(PATIENCE).unwrap();
         if m.get("id").is_some() {
             return m;
         }
@@ -311,7 +312,7 @@ fn server_requests_are_answered_with_safe_defaults() {
     client
         .set_roots(vec![Root::new("file:///other", None)])
         .unwrap();
-    let changed = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let changed = seen.recv_timeout(PATIENCE).unwrap();
     assert_eq!(changed["method"], "notifications/roots/list_changed");
     let roots = ask(105, "roots/list");
     assert_eq!(roots["result"]["roots"][0]["uri"], "file:///other");
@@ -431,7 +432,7 @@ fn a_call_names_its_limit_once_and_grows_only_with_its_own_progress() {
     };
     progress(json!(9_999));
     progress(token.clone());
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + PATIENCE;
     while turn.beats() == started.beats && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }

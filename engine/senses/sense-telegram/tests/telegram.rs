@@ -684,7 +684,7 @@ fn a_refused_poll_is_reported_and_clears_once_telegram_hands_over_messages() {
     let sense =
         TelegramSense::start(cfg, "tok-tg", Arc::new(connector), Arc::new(NullSink)).unwrap();
     let reaches = |want: HealthStatus| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + PATIENCE;
         while sense.client().health().0 != want && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }

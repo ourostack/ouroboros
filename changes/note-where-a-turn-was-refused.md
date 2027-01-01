@@ -1,0 +1,1 @@
+- When a model refused a message, the agent's next turn in that chat now knows that a message was there, that it may still be waiting for an answer, which tools had already run and how to open what was written. Before, the whole turn was missing from what the agent saw.

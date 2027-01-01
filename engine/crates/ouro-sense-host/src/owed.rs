@@ -826,10 +826,13 @@ impl Host {
             let mut payload = newest.payload.clone();
             payload["key"] = json!(key);
             payload["came_from"] = json!(newest.machine);
-            // It has made no starts yet, so none are let off.
+            // It has made no starts yet, so none are let off and none ran on any version.
             if let Some(payload) = payload.as_object_mut() {
                 payload.retain(|field, _| {
-                    !matches!(field.as_str(), "stepped" | "spared" | "unstepped")
+                    !matches!(
+                        field.as_str(),
+                        "stepped" | "spared" | "unstepped" | "ran_on"
+                    )
                 });
             }
             // It answers them all, so when they answer different messages no one place is right.

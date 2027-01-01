@@ -374,6 +374,7 @@ fn news_of_a_stopped_job_that_no_model_tells_is_still_told_once() {
         let about = Some(About {
             asked_ms: started + n * 445 * 60_000,
             stopped,
+            reminder: false,
         });
         let (from, key) = (format!("scheduled:job-{n}"), format!("job:{n}:1"));
         let from = (from.as_str(), Trust::Family);

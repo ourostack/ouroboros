@@ -32,7 +32,7 @@ use ouro_hands::CompositeTools;
 use ouro_hands::alarms::brief;
 use ouro_mind::bundle::desk_roots;
 use ouro_mind::now::{NEWS_PREFIX, gist};
-use ouro_sense_host::host::Host;
+use ouro_sense_host::host::{Ask, Host};
 use ouro_sense_host::relay::About;
 use ouro_sense_sdk::InboundParams;
 use serde::{Deserialize, Serialize};
@@ -1089,7 +1089,11 @@ pub(crate) fn of_job(store: &ArcStore, session: &str) -> bool {
 /// What `job` leaves with its news, in case no model will tell it.
 fn about(job: &ScheduledTask, stopped: bool) -> Option<About> {
     let asked_ms = job.created_at_ms?;
-    Some(About { asked_ms, stopped })
+    Some(About {
+        asked_ms,
+        stopped,
+        reminder: false,
+    })
 }
 
 /// [`about`] for what the job in `session` writes while it is at work.
@@ -1193,6 +1197,7 @@ pub(crate) struct Went<'a> {
     pub again: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct Refusal {
     /// The model that the job runs on.
     pub model: String,
@@ -1269,6 +1274,77 @@ impl Refusal {
         }
         left
     }
+}
+
+/// Puts in the chat that `task` was to write in that the model refused its turn `key`, so somebody
+/// there can hear of it. When the turn went on from a question, that is the chat `answered` it.
+/// Its words are left out, since they may be what was refused. Whether it did: not when nobody
+/// there can be told.
+pub(super) fn tell_refused(
+    host: &Host,
+    arc: &ArcStore,
+    redactor: &SecretRedactor,
+    task: &ScheduledTask,
+    answered: Option<&Ask>,
+    (key, refusal): (&str, &Refusal),
+    now_ms: u64,
+) -> Result<bool, String> {
+    let trust = resolve_task_trust(task);
+    let to = match answered {
+        Some(ask) => Some((&*ask.sense, &*ask.conversation)),
+        None => super::scheduler::reminder_target(task).filter(|_| !is_of_one(&task.id)),
+    };
+    let Some((sense, chat)) = to else {
+        return Ok(false);
+    };
+    let to = json!({"sense": sense, "conversation_id": chat});
+    let from = format!("scheduled:{}", task.id);
+    let Some((sense, asked)) = who_asked(host, &from, Some(&to), trust) else {
+        return Ok(false);
+    };
+    let history = saved_history(arc, &from);
+    let turn = crate::resume::span(&history, key)
+        .map(|(start, _, end)| &history[start..end])
+        .unwrap_or_default();
+    let set_up = (task.created_at_ms).map_or_else(String::new, |at| {
+        format!(", set up at {},", ouro_arc::format_iso8601_utc(at))
+    });
+    let (what, told) = match answered {
+        Some(ask) => (
+            format!(
+                "A job of yours{set_up} needed a yes from this chat (request {}), and went on once it \
+                 was answered or its time ran out. Then a turn of it was refused, and it went no \
+                 further.",
+                ask.number
+            ),
+            "Whoever answered may think that it is done. Tell",
+        ),
+        None => (
+            format!("A reminder of yours that was to write in this chat{set_up} was refused."),
+            "Nothing it wrote here is confirmed as delivered. If they wait for it or would \
+             miss it, tell",
+        ),
+    };
+    let text = format!(
+        "{what} This was so at {}.\n\
+         {} Such a refusal can be a mistake.\n\
+         What it was for isn't repeated here, since that may be what was refused. \
+         `list_scheduled_tasks` shows it when you give it the id `{}`, if this chat may see it.\n\
+         {told} them here, in your own words, that it was blocked and what you do instead. \
+         {NOT_AGAIN}",
+        ouro_arc::format_iso8601_utc(now_ms),
+        refusal.left(turn, 0),
+        task.id,
+    );
+    let key = format!("refused:{}", answered.map_or(key, |ask| &ask.checkpoint_id));
+    let about = task.created_at_ms.map(|asked_ms| About {
+        asked_ms,
+        stopped: answered.is_some(),
+        reminder: answered.is_none(),
+    });
+    let text = redactor.redact(&text);
+    host.put_in_chat(&sense, &asked, (&from, trust), about, &key, &text)?;
+    Ok(true)
 }
 
 /// `read` is the job as it was when the turn's prompt was written.

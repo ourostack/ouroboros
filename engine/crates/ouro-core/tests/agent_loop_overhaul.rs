@@ -1,7 +1,7 @@
 //! The agent loop's contracts for concurrent reads, live steering, step checkpoints, cut-off
 //! replies and sub-agents that always reach a terminal state.
 
-use crate::patience::eventually;
+use crate::patience::{PATIENCE, eventually, until};
 use ouro_core::breaker::*;
 use ouro_core::exec::*;
 use ouro_core::hooks::Hooks;
@@ -113,7 +113,7 @@ impl Rendezvous {
         let mut arrived = self.arrived.lock().unwrap();
         *arrived.entry(key.to_string()).or_default() += 1;
         self.changed.notify_all();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while arrived[key] < of {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -156,7 +156,7 @@ impl Lab {
     }
 
     fn wait_for_log(&self, entry: &str) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         let mut log = self.log.lock().unwrap();
         while !log.iter().any(|e| e == entry) {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -276,7 +276,7 @@ impl ToolExecutor for Lab {
                 ToolOutcome::ok("stopping")
             }
             "wait_for_cancel" => {
-                let end = Instant::now() + Duration::from_secs(5);
+                let end = Instant::now() + PATIENCE;
                 while !cancel.is_cancelled() && Instant::now() < end {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -2436,8 +2436,7 @@ fn state_and_wait_timeout_tell_running_finished_and_unknown_apart() {
     assert!(started.elapsed() >= Duration::from_millis(50));
 
     held.release();
-    let SubagentState::Finished(done) = spawner.wait_timeout(&handle, Duration::from_secs(10))
-    else {
+    let SubagentState::Finished(done) = spawner.wait_timeout(&handle, PATIENCE) else {
         panic!("the child should finish once released");
     };
     assert_eq!(
@@ -2450,10 +2449,10 @@ fn state_and_wait_timeout_tell_running_finished_and_unknown_apart() {
     };
     let started = Instant::now();
     assert_eq!(
-        spawner.wait_timeout(&nobody, Duration::from_secs(10)),
+        spawner.wait_timeout(&nobody, 10 * PATIENCE),
         SubagentState::Unknown
     );
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < PATIENCE);
     assert_eq!(spawner.wait(&nobody), None);
     assert!(!spawner.cancel(&nobody));
 }
@@ -2515,11 +2514,7 @@ fn a_wait_names_its_limit_once_and_grows_with_the_childs_steps() {
         };
         let (tools, inner) = (&tools, turn.child());
         s.spawn(move || tools.execute_cancellable(&wait, &parent(), &inner));
-        let until = Instant::now() + Duration::from_secs(10);
-        while turn.progress().call == 0 {
-            assert!(Instant::now() < until);
-            std::thread::yield_now();
-        }
+        until("the wait names its limit", || turn.progress().call != 0);
         let waiting = turn.progress();
         assert_eq!(waiting.limit, Duration::from_secs(400));
         // A longer call beside it counts while it lasts.
@@ -2578,7 +2573,7 @@ fn subagent_wait_returns_early_when_the_parent_turn_is_steered_or_cancelled() {
             &turn,
         );
         signaller.join().unwrap();
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < PATIENCE);
         let out = json_of(&out);
         assert_eq!(out["status"], "running");
         assert!(out["note"].as_str().unwrap().contains(note), "{out}");
@@ -2628,7 +2623,7 @@ fn the_default_wait_timeout_polls_until_finished_or_the_deadline() {
             spawner.0.store(true, Ordering::SeqCst);
         })
     };
-    let state = spawner.wait_timeout(&handle, Duration::from_secs(10));
+    let state = spawner.wait_timeout(&handle, PATIENCE);
     setter.join().unwrap();
     assert!(
         matches!(state, SubagentState::Finished(ref r) if r.summary == "done"),

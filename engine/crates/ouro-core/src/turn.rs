@@ -71,19 +71,21 @@ const TOLD_SKIP: &str = "this did not run: the conversation this job came from s
 const STEERED_FINISH: &str = "If it still stands, run it now; with `repeatable: true` a call that is safe to run twice is finished before new guidance is read";
 
 /// Prefix and text recorded when an approved tool call was interrupted mid-flight by a crash.
-const INTERRUPTED_TOOL_RESULT_PREFIX: &str = "interrupted:";
+pub const INTERRUPTED_TOOL_RESULT_PREFIX: &str = "interrupted:";
 const INTERRUPTED_TOOL_RESULT: &str = "interrupted: the process crashed while this approved tool \
     call was executing; its outcome is unknown — verify state before retrying";
 
+/// Starts the result of a tool call that never ran.
+pub const SKIPPED_TOOL_RESULT_PREFIX: &str = "skipped:";
 /// Result text recorded when a tool call was skipped because the turn was cancelled before start.
 const CANCELLED_TOOL_RESULT: &str = "skipped: cancelled";
 
 /// Prefix and text recorded when an approval checkpoint expired before the gated tool ran.
-const EXPIRED_TOOL_RESULT_PREFIX: &str = "expired:";
+pub const EXPIRED_TOOL_RESULT_PREFIX: &str = "expired:";
 const EXPIRED_TOOL_RESULT: &str = "expired: approval timed out before this tool call was approved";
 
 /// Prefix recorded when a `PostToolUse` hook replaces model-visible output with a block notice.
-const HOOK_BLOCKED_TOOL_RESULT_PREFIX: &str = "blocked by hook:";
+pub const HOOK_BLOCKED_TOOL_RESULT_PREFIX: &str = "blocked by hook:";
 
 #[derive(Debug, Clone)]
 pub struct TurnConfig {
@@ -6976,7 +6978,8 @@ fn says_unsent(result: &ContentBlock) -> bool {
 }
 
 fn skip(call: &ToolCall, why: &str) -> ContentBlock {
-    let why = cut_off_call(&call.input).unwrap_or_else(|| format!("skipped: {why}"));
+    let why =
+        cut_off_call(&call.input).unwrap_or_else(|| format!("{SKIPPED_TOOL_RESULT_PREFIX} {why}"));
     ContentBlock::tool_result(&call.id, why, true)
 }
 
