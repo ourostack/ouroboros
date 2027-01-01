@@ -8,12 +8,12 @@ import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { removeTree } from "../daemon/portable-git-install"
 
-const RELEASE = "v2-2.0.467"
+const RELEASE = "v2-2.0.720"
 const FILES: Readonly<Record<string, readonly [target: string, sha256: string]>> = {
-  "darwin-arm64": ["aarch64-apple-darwin", "60de939bc479afca7a8ed8f1218827f8451168a79ceb3e18ddb99f024dbc400b"],
-  "darwin-x64": ["x86_64-apple-darwin", "2209948a67797dfd344d978077510f3575f6ea47f787726be3f0308be204e47a"],
-  "linux-arm64": ["aarch64-unknown-linux-gnu", "abfcacb709d614c047e5abaae5b47f0fbbc497124bafa81ae4fda757fd2e8dc5"],
-  "linux-x64": ["x86_64-unknown-linux-gnu", "35a7582917447a85950de913a3eedb6b1c280cc97989e27e3c5dade06f9b52b8"],
+  "darwin-arm64": ["aarch64-apple-darwin", "62954e40b3efbf19faea279f4c4864410a46155c9e4095d56ea0ab60981c49b6"],
+  "darwin-x64": ["x86_64-apple-darwin", "3b1d94f7028057eda19642f543a24da05a70e932a4da12b55ffbb56acf7be619"],
+  "linux-arm64": ["aarch64-unknown-linux-gnu", "d67cd87a36fcfa2046c5f428b26c7d7af8cc09f20955a1d06ed5d490a25eb37b"],
+  "linux-x64": ["x86_64-unknown-linux-gnu", "cc93bdf823b12c79ef14beba799ab0dab72a002ff19a2217acc38f0c2fd01d4f"],
 }
 // Origin: the agent session building #3238 chose 10 minutes on 2026-12-31, as for a release of `ouro` (release-sources.ts).
 // The file is 30 MB. Raise it if a slow line needs longer.
@@ -28,7 +28,7 @@ export interface InstallOuroV2Deps {
   run: (program: string, args: string[], timeoutMs: number) => Promise<void>
 }
 
-// What the Linux programs ask of the system, read from the version tables of v2-2.0.467.
+// What ouro-v2 itself asks of a Linux system, read from the version tables of v2-2.0.720.
 const GLIBC: Readonly<Record<string, number>> = { arm64: 39, x64: 34 }
 
 /** The glibc this Node runs on, such as "2.39"; undefined on a system without it, such as Alpine. */

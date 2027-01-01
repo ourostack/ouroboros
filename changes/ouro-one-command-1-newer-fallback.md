@@ -1,0 +1,1 @@
+- When GitHub won't say which release is newest, `ouro` on a computer with no v2 engine now installs v2-2.0.720, which can bring an agent with `ouro clone`. The one it used before couldn't.
