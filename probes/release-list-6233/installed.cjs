@@ -25,6 +25,7 @@ const evidence = {
   scenarios: [],
   errors: [],
   cleanup: [],
+  processes: [],
 };
 const receipt = path.join(__dirname, "receipt.json");
 fs.mkdirSync(home);
@@ -42,6 +43,12 @@ function run(executable, args, env = cleanEnv) {
     windowsHide: true,
   });
   if (result.error) throw result.error;
+  evidence.processes.push({
+    pid: result.pid,
+    executable: scrub(executable),
+    exited: result.status !== null,
+    deadline_seconds: 60,
+  });
   return { exit: result.status, seconds: (Date.now() - start) / 1000, stdout: result.stdout, stderr: result.stderr };
 }
 async function download(url, destination) {
@@ -71,7 +78,7 @@ function doctor(binary, bundle, scenario, env = cleanEnv) {
     configuration_unchanged: before.equals(fs.readFileSync(config)),
     update: {
       ok: update.ok, unproven: update.unproven, unread: update.unread,
-      says: scrub(update.says), fix: scrub(update.fix),
+      says: scrub(update.says), fix: update.fix == null ? null : scrub(update.fix),
     },
     running: parsed.data?.build?.running,
   };
@@ -82,14 +89,47 @@ function doctor(binary, bundle, scenario, env = cleanEnv) {
 function xml(value) {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
-function plist(label, binary, bundle) {
+function plist(label, binary, bundle, starts = true) {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>${xml(label)}</string>
-<key>ProgramArguments</key><array><string>${xml(binary)}</string><string>up</string><string>--bundle</string><string>${xml(bundle)}</string><string>--foreground</string><string>--synthetic</string></array>
-<key>RunAtLoad</key><false/><key>KeepAlive</key><false/>
+<key>ProgramArguments</key><array><string>${xml(binary)}</string><string>up</string><string>--bundle</string><string>${xml(bundle)}</string><string>--foreground</string><string>--synthetic</string><string>--sense-socket</string><string>${xml(path.join(root, "sense.sock"))}</string></array>
+<key>RunAtLoad</key><${starts ? "true" : "false"}/><key>KeepAlive</key><false/>
 </dict></plist>`;
+}
+function publicMetadataAdapter() {
+  const folder = path.join(root, "anonymous-metadata");
+  fs.mkdirSync(folder);
+  const script = path.join(folder, "metadata.cjs");
+  fs.writeFileSync(script, `
+const args = process.argv.slice(2);
+if (args.length !== 4 || args[0] !== "api" || args[1] !== "--hostname" || args[2] !== "github.com" ||
+    !args[3].startsWith("/repos/ourostack/ouroboros/")) process.exit(2);
+fetch("https://api.github.com" + args[3], { signal: AbortSignal.timeout(8000) })
+  .then(async r => { const text = await r.text(); process.stdout.write(text); if (!r.ok) process.exitCode = 1; })
+  .catch(e => { process.stderr.write(e.message); process.exitCode = 1; });
+`);
+  if (windows) {
+    const source = path.join(folder, "metadata.rs");
+    fs.writeFileSync(source, `
+fn main() {
+    let status = std::process::Command::new(${JSON.stringify(process.execPath)})
+        .arg(${JSON.stringify(script)}).args(std::env::args().skip(1)).status().expect("start node");
+    std::process::exit(status.code().unwrap_or(1));
+}
+`);
+    const compiled = run("rustc", [source, "-o", path.join(folder, "gh.exe")]);
+    if (compiled.exit !== 0) throw new Error(`Anonymous metadata adapter compile failed: ${scrub(compiled.stderr)}`);
+  } else {
+    const shim = path.join(folder, "gh");
+    fs.writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`);
+    fs.chmodSync(shim, 0o755);
+  }
+  const env = { ...cleanEnv, PATH: folder + path.delimiter + cleanEnv.PATH };
+  delete env.GH_TOKEN;
+  delete env.GITHUB_TOKEN;
+  return env;
 }
 async function main() {
   const triple = windows ? "x86_64-pc-windows-msvc" :
@@ -119,6 +159,8 @@ async function main() {
     if (!correct) throw new Error(`Published program identity failed: ${program}`);
   }
   doctor(binary, writeBundle("manualoff", false), "manual-off-public-release-lookup");
+  evidence.public_metadata_adapter = "Separate anonymous public HTTP adapter, not official gh; no saved login, credential or invented release metadata";
+  doctor(binary, writeBundle("anonymous", false), "manual-off-anonymous-public-metadata", publicMetadataAdapter());
   const noLookup = { ...cleanEnv, PATH: "" };
   delete noLookup.GH_TOKEN;
   delete noLookup.GITHUB_TOKEN;
@@ -152,8 +194,18 @@ async function main() {
       continue;
     }
     try {
-      const actual = run("/bin/launchctl", ["print", `${domain}/${label}`]);
+      let actual = run("/bin/launchctl", ["print", `${domain}/${label}`]);
       if (actual.exit !== 0) throw new Error("Synthetic job was not actually loaded");
+      const deadline = Date.now() + 15000;
+      while (!/\bpid = \d+/.test(actual.stdout) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        actual = run("/bin/launchctl", ["print", `${domain}/${label}`]);
+      }
+      evidence.scenarios.push({
+        scenario: scenario + "-actual-launchd-state",
+        loaded: actual.exit === 0,
+        running_pid_present: /\bpid = \d+/.test(actual.stdout),
+      });
       doctor(binary, bundle, scenario);
       if (scenario === "startup-job-matching") {
         fs.writeFileSync(jobFile, plist(label, wrongBinary, bundle));
