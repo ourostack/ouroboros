@@ -102,6 +102,19 @@ fn may_pass(why: &str) -> bool {
         || why.contains(" changed on the remote while being changed here. ")
 }
 
+/// What a step says that a stopping daemon didn't let begin.
+const STOPPED: &str = "the daemon stopped before this was done";
+
+/// Whether a step was ended before it was done, by its own limit or by a daemon that stops, or the
+/// remote took too long to answer. It says nothing of what the step would have come to.
+fn cut_off(why: &str) -> bool {
+    why == STOPPED
+        || why == "git: stopped"
+        || why.starts_with("git: no answer in ")
+        || why.contains("Connection timed out")
+        || why.contains("Operation timed out")
+}
+
 /// Starts the marker of an index that lacks what commits after the one it names changed.
 const BEHIND: &str = "behind ";
 
@@ -331,7 +344,7 @@ impl Repo<'_> {
 
     fn command(&self, env: &[(&str, &str)], args: &[&str]) -> Result<Command, String> {
         if self.stopped.load(Ordering::SeqCst) {
-            return Err("the daemon stopped before this was done".into());
+            return Err(STOPPED.into());
         }
         let mut c: Command = git_in(self.root);
         // The owner's own settings must not sign, stash or watch here.
@@ -2158,7 +2171,7 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
             if before["problem"] != json!(why) {
                 crate::printing::say_err!("bundle sync: {why}");
             }
-            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why, "trying_again": trying_again})
+            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "cut_off": cut_off(&why), "problem": why, "trying_again": trying_again})
         }
     };
     if now["pushed"].is_null() {
@@ -4242,6 +4255,25 @@ esac"#
         assert!(!may_pass(
             "git: Permission denied (publickey)\nfatal: Could not read from remote repository."
         ));
+    }
+
+    #[test]
+    fn a_step_that_ran_out_of_time_is_told_from_one_that_was_refused() {
+        // What git's own runner says, so that a change of its words shows here.
+        let mut c = Command::new("sleep");
+        c.arg("600");
+        let limit = Duration::from_millis(50);
+        let why = ouro_daemon::heart::git::run_until(c, None, limit, &AtomicBool::new(false));
+        assert!(cut_off(&why.unwrap_err().replace("sleep: ", "git: ")));
+        assert!(cut_off(
+            "git: ssh: connect to host example.test port 22: Operation timed out"
+        ));
+
+        let w = World::new();
+        w.sh("git -C remote.git update-ref -d refs/heads/main");
+        assert!(!w.sync());
+        let said = report(&w.bundle(), SystemClock.now_ms()).unwrap();
+        assert_eq!(said["cut_off"], false, "{said}");
     }
 
     #[test]

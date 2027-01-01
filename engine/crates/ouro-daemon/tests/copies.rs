@@ -5187,6 +5187,34 @@ fn doctor_counts_one_machine_once_whatever_its_copies_are_called() {
     }
 }
 
+/// The updater takes a note that isn't out yet for the sign that a new build writes and reads them.
+#[test]
+fn doctor_finds_this_copys_last_note_also_while_it_cannot_get_out() {
+    let mut w = World::with_remote();
+    // Git dates a note by the real clock, so the test's stays behind it.
+    w.clock = Arc::new(ManualClock::new(now_ms() - 10 * MINUTE));
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let place = w.place("mini", "mini", "host-mini");
+    let out = place.own_note(0);
+    assert_eq!(out["sent"], true, "{out}");
+
+    let since = w.clock.now_ms() + 1;
+    assert_eq!(place.own_note(since), Value::Null, "none since then");
+    w.lose_remote();
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let held = place.own_note(since);
+    assert_eq!(held["sent"], false, "{held}");
+    assert!(held["at_ms"].as_u64().unwrap() >= since, "{held}");
+
+    // One that says it stops shows nothing of the daemon that comes after it.
+    w.find_remote();
+    w.pass(2 * MINUTE, &[&a, &b]);
+    assert_eq!(place.own_note(since)["sent"], true);
+    drop(a.copies.start());
+    assert_eq!(place.own_note(since), Value::Null);
+}
+
 /// Two copies hold the same sign-in: once one was told it ends, the other's doctor leaves it.
 #[test]
 fn a_sign_in_that_ends_is_left_to_the_copy_that_was_told() {

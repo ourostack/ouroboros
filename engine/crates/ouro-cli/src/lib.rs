@@ -44,6 +44,7 @@ mod minder;
 mod models_cli;
 mod no_roster;
 mod ouro_update;
+mod passing_reds;
 #[cfg(test)]
 #[path = "../../../test-support/patience.rs"]
 mod patience;
