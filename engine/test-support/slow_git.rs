@@ -4,7 +4,7 @@
 //! is slow: the test's commands aren't, nor what git starts itself.
 
 // No crate needs all of these.
-#![allow(dead_code)]
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
