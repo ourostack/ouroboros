@@ -84,8 +84,12 @@ struct Passage {
     text: String,
     /// The heading and first line of the log entry it is in, its date and condition among them.
     entry: Option<Arc<str>>,
+    /// The card's file it is from. A peer's card has none here.
+    file: &'static str,
     /// It is part of the card's current next step.
     next: bool,
+    /// A list or table under it was left out.
+    more: bool,
     /// Each word once, in order.
     words: Vec<Arc<str>>,
     /// The longest thing it quotes a person saying.
@@ -437,7 +441,7 @@ pub(super) fn quote(line: &str, people: &[String]) -> Option<String> {
     let mut sentences = Vec::new();
     let mut named = false;
     // Every second piece is inside quotation marks.
-    for (i, piece) in line.split(['"', '\u{201c}', '\u{201d}']).enumerate() {
+    for (i, piece) in line.split(QUOTES).enumerate() {
         if i % 2 == 1 {
             if named {
                 sentences.push(piece);
@@ -504,19 +508,143 @@ impl Page {
         self.field("status").filter(|s| closed(s))
     }
 
-    /// Its `**Next step:**` paragraph.
-    pub(super) fn next_step(&self) -> Option<&str> {
-        let (_, rest) = self.body.split_once("**Next step:**")?;
-        let next = rest.split("\n\n").next()?.trim();
-        (!next.is_empty()).then_some(next)
+    /// What it says after [`NEXT_STEP`], and whether [`step`] left more under it.
+    pub(super) fn next_step(&self) -> Option<(String, bool)> {
+        let (_, rest) = self.body.split_once(NEXT_STEP)?;
+        let lines: Vec<&str> = rest.lines().collect();
+        let (said, more, _) = step(&lines);
+        let next = said.join("\n").trim().to_string();
+        (!next.is_empty()).then_some((next, more))
     }
 }
 
-/// The first sentence of `text` that says something: `1.` or `e.g.` alone doesn't.
+const NEXT_STEP: &str = "**Next step:**";
+
+/// Ends a peer's next step that has more under it.
+pub(super) const MORE: &str = " … [more under it on the card]";
+
+/// What the list item `line` says, if it is one. In the middle of a paragraph only a list's first number starts
+/// one: any other is a wrapped line that starts with a number.
+fn item(line: &str, in_list: bool) -> Option<&str> {
+    let after = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    let marks: &[char] = match &line[..line.len() - after.len()] {
+        "" => &['-', '*', '+'],
+        "1" => &['.', ')'],
+        number if in_list && number.len() < 4 => &['.', ')'],
+        _ => return None,
+    };
+    after.strip_prefix(marks)?.strip_prefix(' ')
+}
+
+fn introduces(said: &str) -> bool {
+    said.trim_end_matches(['*', '_', ' ']).ends_with(':')
+}
+
+/// The next step that starts `lines`, whether a list or table under it was left out, and how many
+/// lines it took. Such a list is often what was done so far, unless the step introduces it or is
+/// the list: then its open items are the step, and ticked ones count as left out.
+fn step<'a>(lines: &[&'a str]) -> (Vec<&'a str>, bool, usize) {
+    let mut said: Vec<&str> = Vec::new();
+    let (mut list, mut ticked, mut more) = (false, false, false);
+    for (at, line) in lines.iter().enumerate() {
+        let line = line.trim();
+        let ours = list || said.iter().all(|l| l.is_empty()) || introduces(said[said.len() - 1]);
+        if let Some(says) = item(line, ours) {
+            if !ours {
+                return (said, true, at);
+            }
+            list = true;
+            ticked = says.trim_start().starts_with("[x]") || says.trim_start().starts_with("[X]");
+            more |= ticked;
+        } else if at > 0 {
+            let heading = line.starts_with('#') && line.trim_start_matches('#').starts_with(' ');
+            if line.is_empty() || heading || line.starts_with('|') {
+                return (said, more || line.starts_with('|'), at);
+            }
+        }
+        if !ticked {
+            said.push(line);
+        }
+    }
+    (said, more, lines.len())
+}
+
+const QUOTES: [char; 3] = ['"', '\u{201c}', '\u{201d}'];
+
+/// The sentences and list items of `text`, each of which says something: `1.` or `e.g.` alone
+/// doesn't. What is quoted stays in one piece, and so does a list with what introduces it: they
+/// can be conditions.
+fn sentences(text: &str) -> Vec<&str> {
+    let mut all = Vec::new();
+    let (mut start, mut quoted) = (0, false);
+    for (at, c) in text.char_indices() {
+        if QUOTES.contains(&c) {
+            quoted = !quoted && text[at + c.len_utf8()..].contains(QUOTES);
+        } else if c.is_whitespace() && !quoted {
+            let said = &text[start..at];
+            let end = said.trim_end_matches(|c| QUOTES.contains(&c) || ")]*_`".contains(c));
+            let number = said.split_whitespace().last().is_some_and(|word| {
+                let digits = word.trim_end_matches('.');
+                digits.len() < 4 && digits.chars().all(|c| c.is_ascii_digit())
+            });
+            let sentence =
+                end.ends_with(['.', '!', '?']) && !number && said.split_whitespace().count() > 3;
+            let listed = c == '\n' && item(&text[at + 1..], true).is_some();
+            let titled = said.ends_with(NEXT_STEP);
+            if listed && !titled && introduces(said) {
+                break;
+            }
+            if sentence || (listed && !titled) {
+                all.push(said.trim());
+                start = at;
+            }
+        }
+    }
+    let last = text[start..].trim();
+    all.extend((!last.is_empty()).then_some(last));
+    all
+}
+
 fn first_sentence(text: &str) -> &str {
-    let ends = text.match_indices(". ").map(|(at, _)| &text[..=at]);
-    let mut said = ends.filter(|s| s.split_whitespace().count() > 3);
-    said.next().unwrap_or(text)
+    sentences(text).first().copied().unwrap_or(text)
+}
+
+/// Whether what `text` quotes can be told from the rest of it: its marks pair up, and none is of a
+/// kind that `sentences` would cut through.
+fn quotes_read(text: &str) -> bool {
+    let count = |mark: char| text.matches(mark).count();
+    let odd = |mark: &str| text.contains(mark);
+    let single = text.split_whitespace().any(|word| {
+        let word = word.trim_start_matches(['(', '[', '*', '_']);
+        word.starts_with(['\'', '\u{2018}'])
+    });
+    count('"').is_multiple_of(2)
+        && count('\u{201c}') == count('\u{201d}')
+        && !(single || odd("\u{201e}") || odd("\u{ab}"))
+}
+
+/// The first two sentences of `text`, and each one that quotes somebody with the one before it,
+/// which may say who. Then that `file` has the rest, or the `more` that is under it.
+/// Two: Slugger 2027-01-01, "at most its first couple of sentences".
+fn brief(text: &str, file: &str, more: bool) -> String {
+    let all = sentences(text);
+    let quotes = |s: Option<&&str>| s.is_some_and(|s| s.contains(QUOTES));
+    let mut kept: Vec<&str> = Vec::new();
+    for (i, sentence) in all.iter().enumerate() {
+        if i < 2 || quotes(Some(sentence)) || quotes(all.get(i + 1)) {
+            kept.push(sentence);
+        } else if kept.last() != Some(&"…") {
+            kept.push("…");
+        }
+    }
+    let short = format!("{} [cut; {file} has the rest]", kept.join(" "));
+    if kept.contains(&"…") && short.len() < text.len() && quotes_read(text) {
+        short
+    } else if more {
+        format!("{text} … [more under it in {file}]")
+    } else {
+        text.to_string()
+    }
 }
 
 /// The lines of a card or log outside its code blocks, which hold words to use, not words that
@@ -602,21 +730,27 @@ impl Card {
     fn own(id: &str, page: &Page, log: &str, people: &[String]) -> Self {
         let title = &page.field("title").unwrap_or_default();
         let mut passages: Vec<Passage> = Vec::new();
-        for line in prose(&page.body) {
-            match passages.last_mut() {
-                // A next step is one thing to say, however it is wrapped.
-                Some(Passage {
-                    text, next: true, ..
-                }) if !line.is_empty() => {
-                    text.push('\n');
-                    text.push_str(line);
-                }
-                _ => passages.push(Passage {
-                    text: line.to_string(),
-                    next: line.contains("**Next step:**"),
-                    ..Passage::default()
-                }),
+        let body = prose(&page.body);
+        let mut at = 0;
+        while let Some(line) = body.get(at) {
+            at += 1;
+            let mut passage = Passage {
+                text: line.to_string(),
+                file: "task.md",
+                ..Passage::default()
+            };
+            // A next step is one thing to say, however it is wrapped.
+            if let Some((before, said)) = line.split_once(NEXT_STEP) {
+                let lines: Vec<&str> = [said].into_iter().chain(body[at..].to_vec()).collect();
+                let (said, more, used) = step(&lines);
+                let said = said.join("\n");
+                let space = if said.starts_with('\n') { "" } else { " " };
+                passage.text = format!("{before}{NEXT_STEP}{space}{said}");
+                passage.next = true;
+                passage.more = more;
+                at += used - 1;
             }
+            passages.push(passage);
         }
         let log = prose(log);
         let entries = log.chunk_by(|_, line| !line.starts_with("## "));
@@ -630,6 +764,7 @@ impl Card {
             lines.iter().rev().map(move |line| Passage {
                 text: line.trim_start_matches("## ").to_string(),
                 entry: entry.clone(),
+                file: "log.md",
                 ..Passage::default()
             })
         }));
@@ -830,7 +965,31 @@ impl Desk {
                 })
         };
         let text_of = |p: &Passage| clean(p.text.trim_start_matches("- "));
-        let seen = |p: &Passage| text_of(p).lines().all(seen_line);
+        // How a passage's line starts, and what comes under that.
+        let show = |p: &Passage| {
+            let dir = self.folders.get(&card.id).filter(|_| !p.file.is_empty());
+            // Nobody here can open a peer's card, so its lines come whole.
+            let brief = |text: &str| match dir {
+                Some(dir) => {
+                    let dir = dir.strip_prefix(&self.bundle_root).unwrap_or(dir).display();
+                    let file = format!("{dir}/{}", p.file).replace('\\', "/");
+                    brief(text, &file, p.more).replace('\n', " ")
+                }
+                None => text.replace('\n', " "),
+            };
+            let text = text_of(p);
+            // A line from the log comes under its entry, unless it is how the entry starts.
+            match p.entry.as_deref().map(clean) {
+                Some(entry) if entry.contains(&text) => (brief(&entry), None),
+                Some(entry) => (brief(&entry), Some(brief(&text))),
+                None => (brief(&text), None),
+            }
+        };
+        // As its file has it, or as it was shown.
+        let seen = |p: &Passage| {
+            let (start, under) = show(p);
+            text_of(p).lines().all(seen_line) || seen_line(&under.unwrap_or(start))
+        };
         let rest = card.passages.iter();
         let mut best = rest
             .filter(|p| !shown.iter().any(|s| std::ptr::eq(*s, *p)))
@@ -852,13 +1011,7 @@ impl Desk {
             if seen(p) {
                 continue;
             }
-            let text = text_of(p).replace('\n', " ");
-            // A line from the log comes under its entry, unless it is how the entry starts.
-            let (start, under) = match p.entry.as_deref().map(clean) {
-                Some(entry) if entry.contains(&text) => (entry, None),
-                Some(entry) => (entry, Some(text)),
-                None => (text, None),
-            };
+            let (start, under) = show(p);
             match parts.iter_mut().find(|(known, _)| *known == start) {
                 Some((_, lines)) => lines.extend(under),
                 None => parts.push((start, under.into_iter().collect())),
@@ -921,7 +1074,7 @@ impl Desk {
                     format!("{id} is now {now}"),
                 ),
                 None => {
-                    let next = clean(first_sentence(page.next_step()?));
+                    let next = clean(first_sentence(&page.next_step()?.0));
                     (HERE.to_string(), format!("{id}, next: "), next)
                 }
             })
@@ -939,7 +1092,10 @@ impl Desk {
                 return worked_with.then_some((heading, String::new(), now));
             }
             let waiting: Vec<String> = row.waiting.iter().map(|w| clean(w)).collect();
-            let next = first_sentence(&row.next);
+            let mut next = first_sentence(&row.next).to_string();
+            if row.next.ends_with(MORE) && !next.ends_with(MORE) {
+                next.push_str(MORE);
+            }
             let news = clean(&format!("{next} {}", waiting.join(" ")));
             let shown = (t.here || worked_with) && !news.is_empty();
             shown.then(|| (heading, format!("{}: ", clean(&row.id)), news))
@@ -974,7 +1130,7 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::{Desk, OpenCards, Page, Shelf, Topic, prose};
+    use super::{Card, Desk, OpenCards, Page, Shelf, Topic, brief, first_sentence, prose};
     use crate::proprioception::now_board::View;
     use crate::proprioception::steering::Steering;
     use ouro_arc::ArcStore;
@@ -1106,6 +1262,137 @@ mod tests {
         let robin = json!({"id": "robin", "name": "Robin Vale", "trustLevel": "family"});
         fs::write(temp.path().join("friends/robin.json"), robin.to_string()).unwrap();
         assert!(said(&seen(temp.path(), &shelf)));
+    }
+
+    /// In one real turn a progress list right under the next step came along whole.
+    #[test]
+    fn a_next_step_ends_where_a_list_a_heading_or_a_table_starts() {
+        let step = "Paint the harbour gate\nbefore the ferry leaves.";
+        for (after, follows) in [
+            ("- [x] Bought the harbour paint and brushes", true),
+            ("  * Bought the harbour paint and brushes", true),
+            ("1. Buy the harbour paint and brushes", true),
+            ("4. Buy the harbour paint and brushes", false),
+            ("## The harbour paint and the brushes", true),
+            ("| Buy the harbour paint | delivered |", true),
+            ("#12 has the harbour paint and brushes", false),
+            ("2027-01-01 the harbour paint arrived here", false),
+        ] {
+            for end in ["\n", "\r\n"] {
+                let body = format!("**Next step:** {step}\n{after}\n\nMore.\n").replace('\n', end);
+                let page = Page::parse(&format!("---\nstatus: processing\n---\n{body}")).unwrap();
+                let (next, more) = page.next_step().unwrap();
+                assert!(next.ends_with("leaves.") == follows, "{after}: {next}");
+                assert_eq!(more, follows && !after.starts_with('#'), "{after}");
+                let card = Card::own("site/gate", &page, "", &[]);
+                let text = &card.passages.iter().find(|p| p.next).unwrap().text;
+                assert!(text.ends_with("leaves.") == follows, "{after}: {text}");
+            }
+        }
+        // A step that is itself a list, or introduces one, is every item still open.
+        let page = |body: &str| Page::parse(&format!("---\nstatus: blocked\n---\n{body}")).unwrap();
+        let list = page("**Next step:**\n- [x] Buy brushes\n- [ ] Paint the gate\n- Wait.\n");
+        let open = "- [ ] Paint the gate\n- Wait.";
+        assert_eq!(list.next_step(), Some((open.into(), true)));
+        let card = Card::own("site/gate", &list, "", &[]);
+        assert_eq!(card.passages[0].text, format!("**Next step:**\n{open}"));
+        let both = "**Paint it only when:**\n1. Pat says yes\n2. The rain has stopped";
+        let named = page(&format!("**Next step:** {both}\n\nMore.\n"));
+        assert_eq!(named.next_step(), Some((both.into(), false)));
+        assert_eq!(page("**Next step:**\n## Log\n").next_step(), None);
+        // A ticked item goes with its wrapped lines, and the step says something was left out.
+        let wrapped = page(
+            "**Next step:**\n- [x] Buy paint\n  from the shop\n- [ ] Put an [x] on the form\n",
+        );
+        let open = "- [ ] Put an [x] on the form";
+        assert_eq!(wrapped.next_step(), Some((open.into(), true)));
+        let met = page("**Next step:** Book it, but only when:\n- [x] Pat says yes\n");
+        let book = "Book it, but only when:";
+        assert_eq!(met.next_step(), Some((book.into(), true)));
+    }
+
+    /// The excerpt of one card was 3,800 characters.
+    #[test]
+    fn a_long_line_keeps_two_sentences_and_every_quotation_and_names_its_file() {
+        let temp = desk_of(3);
+        let root = temp.path();
+        let pat = json!({"id": "pat", "name": "Pat", "trustLevel": "family"});
+        fs::write(root.join("friends/pat.json"), pat.to_string()).unwrap();
+        let filler = "The tide table was copied out again. ".repeat(40);
+        let dir = root.join("desk/site/page-1");
+        let step = format!("Ask the harbour ferry crew. Then book two places now. {filler}");
+        let task = format!("---\ntitle: Ferry\nstatus: processing\n---\n**Next step:** {step}\n");
+        fs::write(dir.join("task.md"), task).unwrap();
+        let log = format!(
+            "## Monday\n\n{filler}Pat: \"never book the ferry at night. It rolls.\" {filler}\n"
+        );
+        fs::write(dir.join("log.md"), log).unwrap();
+        let desk = seen(root, &Shelf::default());
+        let ask = Message::user_text("Should I book the harbour ferry crew?");
+        let related = |history: &[Message]| {
+            let topic = Topic::opening(&ask, &[]);
+            desk.related(&topic, history, &SecretRedactor::default())
+        };
+        let text = related(&[]).unwrap();
+        let tide = "The tide table was copied out again.";
+        let said = "\"never book the ferry at night. It rolls.\"";
+        for line in [
+            format!(
+                "- Monday: {tide} {tide} … {tide} Pat: {said} … [cut; desk/site/page-1/log.md has the rest]"
+            ),
+            "- **Next step:** Ask the harbour ferry crew. Then book two places now. … [cut; \
+             desk/site/page-1/task.md has the rest]"
+                .to_string(),
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+        // What was shown cut is known again.
+        assert_eq!(related(&[Message::user_text(&text)]), None);
+    }
+
+    /// Words somebody said, and who said them, outlast any cut.
+    #[test]
+    fn a_cut_line_keeps_short_answers_and_who_gave_them() {
+        let tide = "The tide table was copied out again.";
+        let after = format!("{tide} {tide} {tide} {tide}");
+        let cut = "… [cut; log.md has the rest]";
+        for (said, kept) in [
+            ("I asked Pat about the ferry. Pat: \"No, don't.\"", true),
+            (
+                "Pat rang back after lunch instead. \"Never at night.\"",
+                true,
+            ),
+            (
+                "The shelf is 6\" wide. Pat: \"Never at night. Go by day.\"",
+                false,
+            ),
+            ("Pat: \"Never book it at night. Only if it's calm.", false),
+            ("Pat: 'Never book it at night. Only if it's calm.'", false),
+            (
+                "Pat: \u{201e}Never book it at night. Only if calm.\u{201c}",
+                false,
+            ),
+        ] {
+            let text = format!("{tide} {tide} {tide} {said} {after}");
+            // Three words or fewer go with the sentence after them.
+            let whole = format!("{tide} {tide} … {said} {tide} {cut}");
+            let expected = if kept { &whole } else { &text };
+            assert_eq!(&brief(&text, "log.md", false), expected);
+        }
+        // Conditions are never cut, listed on their own lines or on one.
+        for list in [
+            "Do not pay for the boat until:\n1. Pat says yes.\n2. The vet agrees.\n3. It is calm.",
+            "Do not pay until: 1. Pat says yes",
+        ] {
+            assert_eq!(first_sentence(list), list);
+            assert_eq!(brief(list, "log.md", false), list);
+        }
+        let steps = "**Next step:**\n- Paint the gate\n- Oil the lock\n- Ring the harbour office \
+                     about the key and the lamp";
+        let short = "**Next step:**\n- Paint the gate - Oil the lock … [cut; log.md has the rest]";
+        assert_eq!(brief(steps, "log.md", false), short);
+        let more = "Book the boat … [more under it in log.md]";
+        assert_eq!(brief("Book the boat", "log.md", true), more);
     }
 
     #[test]

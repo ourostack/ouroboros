@@ -10,7 +10,7 @@
 use super::lessons;
 use super::limits::{self, Limit};
 use super::now_board::View;
-use super::related::{Page, cards_in, plain};
+use super::related::{MORE, Page, cards_in, plain};
 use ouro_arc::ArcStore;
 use ouro_core::Trust;
 use ouro_core::redact::SecretRedactor;
@@ -151,11 +151,15 @@ fn card(id: String, page: &Page, log: &str, redactor: &SecretRedactor) -> (Row, 
         .filter(|line| line.contains(['"', '\u{201c}', '\u{201d}']))
         .map(str::to_owned)
         .collect();
+    let next = page.next_step().map(|(next, more)| match more {
+        true => next + MORE,
+        false => next,
+    });
     let row = Row {
         id,
         title: clean(&page.field("title").unwrap_or_default()),
         status: clean(&page.field("status").unwrap_or_default()),
-        next: clean(page.next_step().unwrap_or_default()),
+        next: clean(&next.unwrap_or_default()),
         waiting: page
             .body
             .lines()

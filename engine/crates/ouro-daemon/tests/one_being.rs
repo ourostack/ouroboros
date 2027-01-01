@@ -3775,6 +3775,107 @@ fn a_line_from_a_cards_log_keeps_its_date_and_condition_and_a_template_is_never_
     assert!(seen.contains(shown), "{seen}");
 }
 
+/// 2,300: Ari 2026-12-31, about 20k before a person's first word; this is the chat's share; guess
+const CHAT_TOKENS: f64 = 2_300.0;
+
+#[test]
+fn a_busy_chats_context_stays_small() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::new(ManualClock::new(T1430)));
+    let long = "The paint went on twice and dried by noon. ".repeat(40);
+    let list = format!("- [x] {long}\n").repeat(8);
+    let card = |id: &str, next: &str, log: &str| {
+        let title = next.split('.').next().unwrap();
+        let task =
+            format!("---\ntitle: {title}\nstatus: processing\n---\n\n**Next step:** {next}\n");
+        write(&root, &format!("desk/{id}/task.md"), &task);
+        write(&root, &format!("desk/{id}/log.md"), log);
+    };
+    let step = format!("Calibrate the lighthouse telescope lens. {long}\n{list}");
+    let said: String = (1..6)
+        .map(|n| {
+            format!("## Day {n}\n\n{long}Pat: \"keep lens cap {n} on until dark\". {long}\n\n")
+        })
+        .collect();
+    card("home/observatory", &step, &said);
+    card(
+        "home/boat",
+        &format!("Book the boat for Sunday. {long}"),
+        &long,
+    );
+    card(
+        "home/shed",
+        &format!("Clear the shed of paint. {long}"),
+        &long,
+    );
+    for n in 0..40 {
+        card(&format!("idle/card-{n}"), "Wait.", "");
+    }
+    for n in 0..3 {
+        let chat = format!("chat-{n}");
+        inbound(&d, &format!("in-{n}"), &chat, OWNER, None, &long);
+        delivered(&d, &format!("out-{n}"), &chat, &long);
+    }
+    let problem = json!({"component": "tool:review", "severity": "high", "symptom": "It stopped",
+        "board_title": "Reviews stopped after the restart", "evidence": "none"});
+    call(&d, "cli:reporter", "report_friction", problem);
+    let arc = d.arc_store().unwrap();
+    for n in 0..9 {
+        let rest = json!({"session": format!("lane-{n}"), "reason": long});
+        arc.record_rest(&format!("rest-{n}"), &rest, T1430 - 1)
+            .unwrap();
+    }
+    let lanes: Vec<_> = (0..6).map(|_| drafting()).collect();
+    let (models, signals): (Vec<_>, Vec<_>) =
+        lanes.into_iter().map(|(m, s, r)| (m, (s, r))).unzip();
+    let (d, long) = (&d, &long);
+    let seen = std::thread::scope(|s| {
+        for (n, model) in models.iter().enumerate() {
+            s.spawn(move || d.run_turn(&TurnRequest::new(&format!("lane-{n}"), long), model));
+        }
+        for (started, _) in &signals {
+            started.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        let ask = "home/boat and home/shed can wait. Calibrate the lighthouse telescope lens now?";
+        let mut req = TurnRequest::new("imessage:chat-owner", ask);
+        req.trust = Trust::Family;
+        req.transport = Some("imessage".into());
+        req.friend_id = Some("friend-owner".into());
+        let model = Recording(Mutex::default());
+        let ran = d.run_turn(&req, &model);
+        for (_, release) in &signals {
+            release.send(()).unwrap();
+        }
+        ran.unwrap();
+        turn_context(&model.0.into_inner().unwrap()[0])
+    });
+    for part in [
+        "in flight for longer: 2 more",
+        "- sent ",
+        "rested since you last looked: 9",
+        "1 nobody has accepted",
+        "set to wake me: ",
+        "your open card home/observatory",
+        "keep lens cap 5 on until dark",
+        "Calibrate the lighthouse telescope lens.",
+        "- home/boat, next: Book the boat for Sunday.\n",
+        "- home/shed, next: Clear the shed of paint.",
+    ] {
+        assert!(seen.contains(part), "{part}: {seen}");
+    }
+    let tokens = ouro_daemon::nerves::opening::prose_tokens(seen.len());
+    println!("A busy chat's context: {tokens:.0} tokens");
+    assert!(
+        tokens < CHAT_TOKENS,
+        "{tokens:.0} tokens before a person's first word. Say it in fewer words, or say where it \
+         can be read: {seen}"
+    );
+}
+
 /// Drafts [`BRIEF`] with a tool on its first step, whatever it was asked.
 struct DraftsBrief(Mutex<Vec<ModelRequest>>);
 
