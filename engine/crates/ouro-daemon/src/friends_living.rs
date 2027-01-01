@@ -68,8 +68,7 @@ pub const HABITS: [(&str, &str, &str, &str, &str); 2] = [
 /// have no room.
 pub fn room_of(req: &TurnRequest) -> Option<String> {
     let reply = req.reply_to.as_ref()?;
-    (!reply.conversation_id.trim().is_empty())
-        .then(|| format!("{}:{}", reply.sense, reply.conversation_id))
+    (!reply.conversation_id.trim().is_empty()).then(|| reply.session())
 }
 
 /// Who spoke: the friend id when a record claims the sender, otherwise the name the sense gave.
@@ -212,7 +211,7 @@ pub fn to_room<'a>(
     delivered: &'a [Delivered],
 ) -> impl Iterator<Item = &'a Delivered> {
     let reply = req.reply_to.as_ref();
-    (delivered.iter()).filter(move |d| reply.is_some_and(|r| d.is_to(&r.sense, &r.conversation_id)))
+    (delivered.iter()).filter(move |d| reply.is_some_and(|r| d.in_room(r)))
 }
 
 /// One message the agent wrote, answering `reply_to`.
@@ -563,6 +562,7 @@ mod tests {
         Delivered {
             sense: "imessage".into(),
             conversation_id: conversation.into(),
+            thread_session: None,
             message_id: id.map(str::to_string),
             text: "on it".into(),
             at_ms: Some(1_798_113_600_123),

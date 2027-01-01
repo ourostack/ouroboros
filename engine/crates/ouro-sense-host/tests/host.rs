@@ -985,6 +985,16 @@ fn a_refusal_after_an_approval_is_told_to_somebody_it_had_written_to() {
 /// answer is still owed.
 #[test]
 fn a_turn_that_wrote_after_an_approval_and_then_failed_is_never_called_unanswered() {
+    check_answer_before_failure(None, false);
+    check_answer_before_failure(Some("release#2"), false);
+}
+
+#[test]
+fn a_crash_after_writing_in_an_approved_thread_keeps_the_question_owed() {
+    check_answer_before_failure(Some("release#2"), true);
+}
+
+fn check_answer_before_failure(thread: Option<&str>, crash: bool) {
     let failed = || TurnReply::Failed {
         retryable: false,
         outage: false,
@@ -997,16 +1007,33 @@ fn a_turn_that_wrote_after_an_approval_and_then_failed_is_never_called_unanswere
         true => failed(),
         false => asks(req, on_delta),
     });
-    r.resume = Box::new(move |_| failed());
+    r.resume = Box::new(move |_| {
+        assert!(!crash, "the worker crashed after sending");
+        failed()
+    });
     *r.wrote_as.get_mut().unwrap() = Some("chat:chat-dm:asks".into());
-    let rig = rig_with(runner.clone(), |_| {});
+    let mut ask = dm("asks", "deploy it");
+    if let Some(id) = thread {
+        ask.thread_id = Some(id.into());
+        *r.wrote_in.get_mut().unwrap() =
+            Some((format!("chat-dm:c1#{id}"), format!("chat:c1#{id}")));
+    }
+    let rig = rig_with(runner.clone(), |cfg| cfg.max_turn_attempts = 1);
     let (client, rec) = connected(&rig, text_caps());
-    client.send_inbound(&dm("asks", "deploy it")).unwrap();
+    client.send_inbound(&ask).unwrap();
     wait_for("card", || rec.texts().len() == 1);
     assert!(rig.host.wait_idle(T));
     runner.wrote.store(true, Ordering::SeqCst);
     client.send_inbound(&dm("approval", "1")).unwrap();
     assert!(rig.host.wait_idle(T));
+    if crash {
+        let turn = rig
+            .store
+            .turn_attempt("chat:chat-dm:approval")
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, ouro_arc::TurnStatus::Abandoned);
+    }
     let owed = rig.store.owed_inbound(0).unwrap();
     assert_eq!(owed.len(), 1, "{owed:?}");
     let told = rec

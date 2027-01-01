@@ -297,7 +297,7 @@ fn a2a_send_message_puts_the_picture_in_the_peers_turn_or_reports_text_only() {
     use ouro_core::{ContentBlock, ModelEvent, StopReason};
     use ouro_mind::testing::ScriptedModel;
 
-    for takes_files in [true, false] {
+    for (takes_files, threaded) in [(true, false), (false, false), (true, true), (false, true)] {
         let [a, b] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
         let receiver = Arc::new(ScriptedModel::new(Box::new(|_, _| {
             Ok(vec![
@@ -321,15 +321,26 @@ fn a2a_send_message_puts_the_picture_in_the_peers_turn_or_reports_text_only() {
         );
         let listener = bob.a2a(b.clone(), &a.did, None, takes_files);
         let url = format!("http://{}/", listener.local_addr().unwrap());
+        let suffix = if threaded { "#photos" } else { "" };
+        let source = format!("a2a:{}{suffix}", a.did);
+        let session = format!("a2a:{}{suffix}", b.did);
         let sender = alice.a2a(a, &b.did, Some(url), true);
         let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
         let path = write(&alice.root, "pixel.png", &STANDARD.decode(pixel).unwrap());
         let call = json!({
-            "sense": "a2a", "conversation_id": b.did, "text": "Look at this pixel.",
+            "sense": "a2a", "conversation_id": if threaded { &session } else { &b.did }, "text": "Look at this pixel.",
             "attachments": [{"path": path}],
         });
         let receipt = alice.send("owner", call).receipt();
         assert!(bob.daemon.sense_host().unwrap().wait_idle(WAIT));
+        assert_eq!(receipt["session"], session);
+        assert!(
+            bob.daemon
+                .read_conversation(&source)
+                .unwrap()
+                .to_string()
+                .contains("Look at this pixel.")
+        );
         let calls = receiver.requests();
         let blocks = &calls[0].messages.last().unwrap().content;
         assert!(blocks.iter().any(
@@ -344,7 +355,7 @@ fn a2a_send_message_puts_the_picture_in_the_peers_turn_or_reports_text_only() {
             .collect();
         let history = alice
             .daemon
-            .read_conversation(&format!("a2a:{}", b.did))
+            .read_conversation(&session)
             .unwrap()
             .to_string();
         assert!(history.contains("Look at this pixel."));
@@ -1136,6 +1147,41 @@ fn earlier_message(w: &World, meta: Value) {
         )
         .unwrap();
     store.begin_turn("earlier", 1, now).unwrap();
+}
+
+#[test]
+fn rest_in_a_thread_recalls_its_unconfirmed_reply() {
+    let w = World::new();
+    let store = w.daemon.arc_store().unwrap();
+    let now = w.daemon.clock().now_ms();
+    let payload = json!({"sense_id":"teams","params":{
+        "conversation_id":"club", "thread_id":"fares", "sender_external_id":"Sam",
+        "transport_meta":{"message_id":"earlier"},
+        "content_blocks":[{"kind":"text","text":"Please confirm the fare."}]
+    }});
+    store
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "teams",
+                idempotency_key: "earlier",
+                payload: &payload,
+            },
+            now,
+        )
+        .unwrap();
+    store.begin_turn("earlier", 1, now).unwrap();
+    lose_earlier_receipt(&w);
+    let mut req = ask("next", "When will we arrive?");
+    req.session = "teams:club#fares".into();
+    req.transport = Some("teams".into());
+    let to = req.reply_to.as_mut().unwrap();
+    to.sense = "teams".into();
+    to.conversation_id = "teams:club#fares".into();
+    let result = rest_in(&w, req, vec![]);
+    assert!(
+        result.contains("unconfirmed") && result.contains("confirm the fare"),
+        "{result}"
+    );
 }
 
 #[test]

@@ -299,15 +299,45 @@ impl TeamsSense {
         root: &Path,
         model: Arc<dyn ModelExecutor>,
     ) -> Self {
+        Self::with_model(daemon, root, false, model)
+    }
+
+    pub(crate) fn with_threading(daemon: &Arc<Daemon>, root: &Path, threading: bool) -> Self {
+        Self::with_model(daemon, root, threading, Arc::new(SyntheticModel))
+    }
+
+    pub(crate) fn with_model(
+        daemon: &Arc<Daemon>,
+        root: &Path,
+        threading: bool,
+        model: Arc<dyn ModelExecutor>,
+    ) -> Self {
         let host = build_sense_host(Arc::clone(daemon), model, LaneName::Outward, vec![]).unwrap();
-        Self::connect_to(daemon, root, host)
+        Self::connect_to_with_threading(daemon, root, host, threading)
     }
 
     pub(crate) fn connect_to(daemon: &Arc<Daemon>, root: &Path, host: Host) -> Self {
+        Self::connect_to_with_threading(daemon, root, host, false)
+    }
+
+    fn connect_to_with_threading(
+        daemon: &Arc<Daemon>,
+        root: &Path,
+        host: Host,
+        threading: bool,
+    ) -> Self {
         let (_path, token) = ensure_sense_token(root, "teams").unwrap();
         let handler = Arc::new(CaptureHandler::default());
         let client = SenseClient::start(
-            ClientConfig::new("teams", token.trim(), Capabilities::default()),
+            ClientConfig::new(
+                "teams",
+                token.trim(),
+                Capabilities {
+                    threading,
+                    media_upload: true,
+                    ..Default::default()
+                },
+            ),
             Arc::new(DuplexConnector(host.clone())),
             Arc::clone(&handler) as Arc<dyn SenseHandler>,
             Arc::new(NullSink),
@@ -917,6 +947,314 @@ fn a_handed_reminder_needs_each_line_and_retires_a_late_recovered_sender() {
     assert_eq!(task().status, "failed");
     assert!(store.cut_off_turns("scheduled:two").unwrap().is_empty());
     assert_eq!(model.count(), 0);
+}
+
+#[test]
+fn a_thread_retry_reads_the_pending_receipt_without_a_second_delivery() {
+    for threading in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "retry", json!({}));
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let sense = TeamsSense::with_threading(&daemon, &root, threading);
+        let store = daemon.arc_store().unwrap();
+        rusqlite::Connection::open(store.path())
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER block BEFORE UPDATE ON side_effect_journal
+             WHEN NEW.status = 'receipt' BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        let to = ouro_sense_host::host::Destination {
+            sense: "teams",
+            conversation_id: "club",
+            thread_id: Some("one"),
+            in_reply_to: None,
+        };
+        let send = |text| sense.host.send_proactive_to(to, text, &[], "one-send");
+        assert_eq!(send("Ready.").unwrap(), ("teams-msg-1".into(), false));
+        assert!(send("Other.").is_err());
+        assert_eq!(send("Ready.").unwrap(), ("teams-msg-1".into(), true));
+        assert!(store.has_saved_receipt("one-send").unwrap());
+        let sent = sense.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].thread_id.as_deref(), threading.then_some("one"));
+        sense.close(&daemon);
+    }
+}
+
+#[test]
+fn recovery_recognizes_a_thread_answer_to_the_follow_up_it_read_before_failing() {
+    for (threading, file) in [(true, false), (false, false), (true, true), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "follow-up", json!({}));
+        let friend = json!({"id":"pat", "name":"Pat", "trustLevel":"family",
+            "externalIds":[{"provider":"aad","externalId":"aad-pat"}]});
+        write_file(&root, "friends/pat.json", &friend.to_string());
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let message = |key: &str| ouro_sense_sdk::InboundParams {
+            idempotency_key: key.into(),
+            transport: "teams".into(),
+            conversation_id: "club".into(),
+            thread_id: Some("one".into()),
+            sender_external_id: "aad-pat".into(),
+            sent_at: 0,
+            content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: key.into() }],
+            attachments: vec![],
+            transport_meta: json!({}),
+        };
+        let running = Arc::downgrade(&daemon);
+        let mut answer = json!({"sense":"teams", "conversation_id":"teams:club#one"});
+        if file {
+            let path = root.join("answer.png");
+            std::fs::write(&path, PNG).unwrap();
+            answer["attachments"] = json!([path]);
+        } else {
+            answer["text"] = json!("Both days.");
+        }
+        let model = ScriptedModel::new(move |step, request| match step {
+            0 => {
+                let host = running.upgrade().unwrap().sense_host().unwrap();
+                assert!(
+                    host.take_in("teams", message("also tomorrow?"))
+                        .unwrap()
+                        .accepted
+                );
+                Ok(call("look", "sense_status", json!({})))
+            }
+            1 => Ok(call("say", "send_message", answer.clone())),
+            3 => {
+                let brief = request.messages.last().unwrap().text();
+                assert!(
+                    brief.contains("What you sent them about it before it failed:"),
+                    "{brief}"
+                );
+                assert!(brief.contains("also tomorrow?"), "{brief}");
+                if !file {
+                    assert!(brief.contains("Both days."), "{brief}");
+                }
+                Ok(say("NO_REPLY"))
+            }
+            _ => Err(ModelError::UnsupportedModel("stopped".into())),
+        });
+        let sense = TeamsSense::with_model(&daemon, &root, threading, model.clone());
+        assert!(
+            sense
+                .client
+                .send_inbound(&message("Today?"))
+                .unwrap()
+                .accepted
+        );
+        assert!(sense.host.wait_idle(Duration::from_secs(30)));
+        assert!(
+            model.requests()[1]
+                .messages
+                .iter()
+                .any(|m| m.text().contains("also tomorrow?"))
+        );
+        let sent = sense.sent();
+        let answers: Vec<_> = sent
+            .iter()
+            .filter(|p| p.text == "Both days." || !p.attachments.is_empty())
+            .collect();
+        assert_eq!(answers.len(), 1, "{sent:?}");
+        assert_eq!(answers[0].thread_id.as_deref(), threading.then_some("one"));
+        assert_eq!(answers[0].attachments.len(), usize::from(file));
+        let owed = daemon.arc_store().unwrap().owed_inbound(0).unwrap();
+        assert!(owed.is_empty(), "threading {threading}: {owed:?}");
+        sense.close(&daemon);
+    }
+}
+
+#[test]
+fn a_guest_reading_chat_history_without_a_reply_address_sees_no_fallback_or_private_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "history", json!({}));
+    let daemon = Daemon::open(&root).unwrap();
+    let input = json!({"sense":"teams","conversation_id":"teams:club#one","text":"MAIN ONLY"});
+    let receipt = json!({"delivered":true,"sense":"teams","conversation_id":"club",
+        "session":"teams:club","thread_fallback":"sent to main"});
+    let history = [
+        ouro_mind::prompt::attach_turn_context(
+            &Message::user_text("When?"),
+            "sender: Pat\ntrust: Family",
+        ),
+        Message::assistant(vec![ContentBlock::tool_use("m", "send_message", input)]),
+        Message::user(vec![ContentBlock::tool_result(
+            "m",
+            receipt.to_string(),
+            false,
+        )]),
+        Message::assistant_text("PRIVATE"),
+    ];
+    daemon
+        .arc_store()
+        .unwrap()
+        .put_session_history_blob_cas(
+            "teams:club#one",
+            &serde_json::to_string(&history).unwrap(),
+            0,
+        )
+        .unwrap()
+        .unwrap();
+    let mut req = TurnRequest::new("teams:club#one", "/tool chat_history {\"around\":4}");
+    req.trust = Trust::Friend;
+    req.inbound_key = Some("history:read".into());
+    let text = daemon.run_turn(&req, &SyntheticModel).unwrap().text;
+    assert!(
+        text.contains("4 assistant") && !text.contains("PRIVATE") && !text.contains("MAIN ONLY"),
+        "{text}"
+    );
+}
+
+#[test]
+fn rest_counts_a_thread_reply_addressed_by_transport() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(
+        dir.path(),
+        "rest",
+        json!({"senses":{"teams":{"enabled":true,"transport":"chat-dm"}}}),
+    );
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let sense = TeamsSense::with_threading(&daemon, &root, true);
+    let mut req = TurnRequest::new("chat-dm:club#one", "What time?");
+    req.transport = Some("chat-dm".into());
+    req.trust = Trust::Family;
+    req.sender_name = Some("Sam".into());
+    req.inbound_key = Some("one".into());
+    req.reply_to = Some(ouro_sense_host::runner::ReplyTo {
+        sense: "teams".into(),
+        conversation_id: "teams:club#one".into(),
+        message_id: Some("m1".into()),
+        in_reply_to: None,
+    });
+    let model = ScriptedModel::new(|n, _| {
+        if n == 0 {
+            Ok(call(
+                "send",
+                "send_message",
+                json!({"sense":"teams","conversation_id":"chat-dm:club#one","in_reply_to":"m1","text":"At six."}),
+            ))
+        } else {
+            Ok(call("quiet", "rest", json!({"reason":"answered"})))
+        }
+    });
+    let report = daemon.run_turn_arc(&req, model.clone()).unwrap();
+    assert!(report.rest.is_some());
+    assert!(
+        model.requests()[0]
+            .messages
+            .iter()
+            .any(|m| m.text().contains("still owed"))
+    );
+    let row = daemon
+        .arc_store()
+        .unwrap()
+        .get_side_effect("rest:one")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !row.receipt.as_ref().unwrap()["result"]
+            .as_str()
+            .unwrap()
+            .contains("still owed"),
+        "{row:?}"
+    );
+    assert_eq!(sense.sent().len(), 1);
+    sense.close(&daemon);
+}
+
+#[test]
+fn a_thread_reminder_named_by_transport_completes_once() {
+    for threading in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(
+            dir.path(),
+            "alias",
+            json!({"senses":{"teams":{"enabled":true,"transport":"chat-dm"}}}),
+        );
+        let now = ms("2026-12-10T17:00:00Z");
+        let clock = Arc::new(ManualClock::new(now));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let sense = TeamsSense::with_threading(&daemon, &root, threading);
+        let store = daemon.arc_store().unwrap();
+        let mut task = reminder("fares", now);
+        task.target_conversation_id = Some("chat-dm:club#one".into());
+        store.create_scheduled_task(&task).unwrap();
+        let model = ScriptedModel::new(|n, _| {
+            if n == 0 {
+                Ok(call(
+                    "say",
+                    "send_message",
+                    json!({"sense":"teams","conversation_id":"chat-dm:club#one","text":"Ready."}),
+                ))
+            } else {
+                Ok(say("Told them."))
+            }
+        });
+        let scheduler = BackgroundScheduler::new(daemon.clone(), model, SchedulerConfig::default());
+        assert_eq!(scheduler.tick().tasks_ran, ["fares"]);
+        assert_eq!(
+            store
+                .get_scheduled_task("fares")
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "completed"
+        );
+        clock.advance(60_000);
+        assert!(scheduler.tick().tasks_ran.is_empty());
+        let sent = sense.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].conversation_id, "club");
+        assert_eq!(sent[0].thread_id.as_deref(), threading.then_some("one"));
+        sense.close(&daemon);
+    }
+}
+
+#[test]
+fn a_fallback_does_not_settle_a_reminder_to_a_native_id_with_a_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "native-chat", json!({}));
+    let t0 = ms("2026-12-10T17:00:00Z");
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let sense = TeamsSense::connect(&daemon, &root);
+    let store = daemon.arc_store().unwrap();
+    let mut task = reminder("native", t0);
+    task.target_conversation_id = Some("club#fares".into());
+    store.create_scheduled_task(&task).unwrap();
+    let model = ScriptedModel::new(|step, _| {
+        let chat = match step {
+            0 => "teams:club#fares",
+            2 => "club#fares",
+            _ => return Ok(say("Sent.")),
+        };
+        Ok(call(
+            "send",
+            "send_message",
+            json!({
+                "sense":"teams", "conversation_id":chat, "text":"Ready."
+            }),
+        ))
+    });
+    let scheduler = BackgroundScheduler::new(daemon.clone(), model, SchedulerConfig::default());
+    let status = || {
+        store
+            .get_scheduled_task("native")
+            .unwrap()
+            .unwrap()
+            .body
+            .status
+    };
+    assert_eq!(scheduler.tick().tasks_ran, ["native"]);
+    assert_eq!(sense.sent()[0].conversation_id, "club");
+    assert_eq!(status(), "active");
+    clock.advance(60_000);
+    assert_eq!(scheduler.tick().tasks_ran, ["native"]);
+    assert_eq!(sense.sent()[1].conversation_id, "club#fares");
+    assert_eq!(status(), "completed");
+    sense.close(&daemon);
 }
 
 #[test]

@@ -113,7 +113,22 @@ impl Host {
         key: &str,
         sender: Option<PeerSender<'_>>,
     ) -> Result<PeerDelivery, String> {
-        let (link, params) = self.prepare_proactive("a2a", peer, in_reply_to, text, &[], key)?;
+        self.send_peer_message_to(
+            Destination::chat("a2a", peer, in_reply_to),
+            text,
+            key,
+            sender,
+        )
+    }
+
+    pub fn send_peer_message_to(
+        &self,
+        to: Destination<'_>,
+        text: &str,
+        key: &str,
+        sender: Option<PeerSender<'_>>,
+    ) -> Result<PeerDelivery, String> {
+        let (link, params) = self.prepare_proactive_to(to, text, &[], key)?;
         if params.transport != "a2a" {
             return Err("the A2A sense is not bound to the peer transport".into());
         }
@@ -131,7 +146,24 @@ impl Host {
         key: &str,
         sender: PeerSender<'_>,
     ) -> Result<(String, bool), String> {
-        let (link, params) = self.prepare_proactive("a2a", peer, in_reply_to, text, files, key)?;
+        self.send_peer_files_to(
+            Destination::chat("a2a", peer, in_reply_to),
+            text,
+            files,
+            key,
+            sender,
+        )
+    }
+
+    pub fn send_peer_files_to(
+        &self,
+        to: Destination<'_>,
+        text: &str,
+        files: &[OutboundMedia],
+        key: &str,
+        sender: PeerSender<'_>,
+    ) -> Result<(String, bool), String> {
+        let (link, params) = self.prepare_proactive_to(to, text, files, key)?;
         sent_now(self.send_unprompted(&link, &params, false, Some(sender))?)
     }
 

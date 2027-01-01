@@ -521,6 +521,7 @@ pub(crate) enum OpenPhase {
     ColumnAdd(usize),
     VersionUpdate(usize),
     InboundChatIndex,
+    InboundHandoffIndex,
     InboundActivityIndex,
     InboundReceivedIndex,
     InboundPeerBoardIndex,

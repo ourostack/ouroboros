@@ -462,8 +462,8 @@ pub struct FnRunner {
     pub left_out: Mutex<Vec<LeftOut>>,
     /// Who the host asked to have placed.
     pub unplaced: Mutex<Vec<UnplacedSender>>,
-    /// The conversation and words of each answer the host said arrived.
-    pub arrived: Mutex<Vec<(String, Said)>>,
+    /// The address and words of each answer the host said arrived.
+    pub arrived: Mutex<Vec<(ReplyTo, Said)>>,
     /// What the host said each of those had read.
     pub arrived_read: Mutex<Vec<Option<Vec<String>>>>,
     /// Whether its turns wrote to the chat with `send_message`.
@@ -482,6 +482,8 @@ pub struct FnRunner {
     pub look: Mutex<Option<Look>>,
     /// The session of each refused turn the host said was written down.
     pub settled: Mutex<Vec<String>>,
+    /// The session and tool address on its receipt, when the approval came from another place.
+    pub wrote_in: Mutex<Option<(String, String)>>,
 }
 
 impl FnRunner {
@@ -509,6 +511,7 @@ impl FnRunner {
             refused: false.into(),
             look: Mutex::default(),
             settled: Mutex::default(),
+            wrote_in: Mutex::default(),
         })
     }
 }
@@ -530,15 +533,28 @@ impl TurnRunner for FnRunner {
     }
     fn already_sent(
         &self,
-        _: &str,
+        session: &str,
         key: &str,
-        _: &ouro_sense_host::runner::ReplyTo,
+        to: &ouro_sense_host::runner::ReplyTo,
     ) -> Result<bool, String> {
         let which = self.wrote_as.lock().unwrap();
         let this = which.as_ref().is_none_or(|which| which == key);
-        Ok(this && self.wrote.load(std::sync::atomic::Ordering::SeqCst))
+        let room = self.wrote_in.lock().unwrap();
+        let here = room
+            .as_ref()
+            .is_none_or(|(name, target)| name == session && target == &to.conversation_id);
+        Ok(this && here && self.wrote.load(std::sync::atomic::Ordering::SeqCst))
     }
-    fn wrote(&self, _: &str, message: &str, _: &ReplyTo) -> Vec<Wrote> {
+    fn wrote(&self, session: &str, message: &str, to: &ReplyTo) -> Vec<Wrote> {
+        if self
+            .wrote_in
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(name, target)| name != session || target != &to.conversation_id)
+        {
+            return Vec::new();
+        }
         let which = self.wrote_as.lock().unwrap();
         let this = (which.as_deref()).is_none_or(|key| ouro_arc::answers(key) == message);
         let wrote = this && self.wrote.load(std::sync::atomic::Ordering::SeqCst);
@@ -569,7 +585,7 @@ impl TurnRunner for FnRunner {
         (self.resume)(d)
     }
     fn arrived(&self, to: &ReplyTo, _: Option<&GroupChat>, said: &Said, read: Option<&[String]>) {
-        let told = (to.conversation_id.clone(), said.clone());
+        let told = (to.clone(), said.clone());
         self.arrived.lock().unwrap().push(told);
         let read = read.map(<[String]>::to_vec);
         self.arrived_read.lock().unwrap().push(read);

@@ -15,8 +15,9 @@
 use super::*;
 use crate::hands::tools::{
     destination, is_same_message, key_is_of, phone_key, phoned_by, replayed_elsewhere,
-    said_receipt, says_the_same, sent_key,
+    said_receipt, saved_job_receipt, says_the_same, sent_key,
 };
+use crate::heart::hand_off;
 use crate::heart::monitors::ANOTHER_MACHINE;
 use crate::heart::scheduler::is_occurrence;
 use ouro_arc::{SENT_ELSEWHERE, SideEffectRecord, SideEffectStatus};
@@ -76,6 +77,9 @@ pub struct Call {
     /// The digest of the input, in a [`Self::route`], which has no input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<String>,
+    /// Only the original machine has the job. Carry its return address, not the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) requester: Option<ouro_sense_sdk::InboundParams>,
     /// What its first try was sent under here.
     key: String,
     /// The occurrence asking for this text, before its session is named abroad.
@@ -972,7 +976,7 @@ impl Copies {
     ) -> Result<Option<String>, String> {
         let (row, sent) =
             (self.store.get_side_effect_and_payload(key)).map_err(|e| e.to_string())?;
-        let Some(row) = row else {
+        let Some(mut row) = row else {
             if tool == For::SendMessage
                 && !self.store.send_never_left(key).map_err(|e| e.to_string())?
             {
@@ -983,25 +987,50 @@ impl Copies {
         if tool == For::VoiceCall && row.status == SideEffectStatus::Cleared {
             return Ok(None);
         }
+        if row.receipt.is_none()
+            && tool == For::SendMessage
+            && row.action == ouro_sense_sdk::method::OUTBOUND
+            && destination(input)?.sense != "imessage"
+        {
+            row.receipt = self
+                .store
+                .returned_receipt(&row)
+                .map_err(|e| e.to_string())?;
+        }
         let receipt = (row.receipt.as_ref()).ok_or("an earlier attempt here has no receipt")?;
         // `None` when it can't be told.
         let (same, said) = match (tool, row.action.as_str()) {
             (For::SendMessage, ouro_sense_sdk::method::OUTBOUND) => (
                 // A key made from the message settles what the row can't: its sense or chat may
                 // have moved since.
-                match sent.and_then(|sent| self.is_of(&row, &sent.payload, input)) {
+                match sent
+                    .as_ref()
+                    .and_then(|sent| self.is_of(&row, &sent.payload, input))
+                {
                     Some(false) => Some(false),
                     known => key_is_of(key, input).or(known),
                 },
-                said_receipt(input, receipt),
+                said_receipt(
+                    destination(input)?,
+                    receipt,
+                    sent.as_ref().map(|s| &s.payload),
+                ),
             ),
             (For::SendMessage, SENT_ELSEWHERE) => {
                 // Its digest is the receipt's own, which names the chat but not the words: those
                 // are in the key, unless a caller chose it.
-                let chat = |v| destination(v).map(|to| (to.sense, to.conversation_id));
-                let chats = chat(input).ok().zip(chat(receipt).ok());
-                let same = chats.map(|(asked, went)| asked == went);
                 let (of, mut said) = (key_is_of(key, input), receipt.clone());
+                let chats = destination(input).ok().zip(destination(receipt).ok());
+                let same = chats.map(|(asked, went)| {
+                    let thread = receipt["thread_id"].as_str().or(went.thread_id);
+                    let fallback = receipt["thread_fallback"].is_string()
+                        && of == Some(true)
+                        && asked.thread_id.is_some()
+                        && thread.is_none();
+                    asked.sense == went.sense
+                        && asked.conversation_id == went.conversation_id
+                        && (asked.thread_id == thread || fallback)
+                });
                 if of.is_none() {
                     let first = "the first message sent with this key, whose words aren't kept \
                                  here; if yours differ, they weren't sent, so use a new key";
@@ -1053,6 +1082,11 @@ impl Copies {
         };
         let same_files = went.len() == asked.len() && went.iter().zip(&asked).all(same_file);
         if !same_files || !says_the_same(payload, &to, input) {
+            return Some(false);
+        }
+        // A main-chat fallback can be identified by the key of the original request.
+        // A different explicit thread is always a different message.
+        if !payload["thread_id"].is_null() && payload["thread_id"] != json!(to.thread_id) {
             return Some(false);
         }
         if is_same_message(row, payload, &to, &address, input) {
@@ -1463,6 +1497,7 @@ impl Copies {
             trust,
             input: input.clone(),
             digest: None,
+            requester: None,
             key: String::new(),
             reminder: None,
             wake: None,
@@ -1603,7 +1638,9 @@ impl Copies {
         let keep = |key: &str, receipt: &Value| {
             let mut kept = receipt.clone();
             // As a sense's own receipt names it.
-            kept["external_message_id"] = receipt["message_id"].clone();
+            if receipt["message_id"].is_string() {
+                kept["external_message_id"] = receipt["message_id"].clone();
+            }
             // Who was in the chat then is not who is there when this is read again.
             if let Some(kept) = kept.as_object_mut() {
                 kept.remove("people");
@@ -2079,12 +2116,32 @@ impl Copies {
                 .map_err(|e| tool.undone(e))?
             && rec.body.status == "running"
             && let Some(due) = rec.body.next_run_ms
-            && let Some((target, chat)) = crate::heart::scheduler::reminder_target(&rec.body)
+            && rec.body.one_shot
+            && let Some(target) = rec.body.target_sense.as_deref().map(str::trim)
+            && let Some(chat) = rec.body.target_conversation_id.as_deref()
             && let Ok(dest) = crate::hands::tools::destination(input)
-            && (dest.sense, dest.conversation_id) == (target, chat)
+            && dest.sense == target
+            && dest.thread_id.is_none()
         {
-            reminder = Some(task_run(task, due));
+            let host = self.calls.daemon().and_then(|d| d.sense_host());
+            let transport = host.as_ref().map(|h| h.unprompted_transport(target));
+            let address = ouro_core::session::send_target_on(
+                target,
+                transport.as_deref().unwrap_or(target),
+                chat,
+            );
+            if address == (dest.conversation_id, None) {
+                reminder = Some(task_run(task, due));
+            }
         }
+        let requester = if tool == For::SendMessage
+            && !has_files(input)
+            && let Ok(to) = destination(input)
+        {
+            hand_off::asked_in(&self.store, session, sense, to.conversation_id)
+        } else {
+            None
+        };
         let call = Call {
             id,
             tool,
@@ -2095,6 +2152,7 @@ impl Copies {
             trust,
             input: input.clone(),
             digest: None,
+            requester,
             key: key.into(),
             reminder,
             wake: self.wake_of(session),
@@ -2243,6 +2301,18 @@ impl Copies {
         let sense = &sense.trim().to_string();
         let host = daemon.sense_host();
         let connected = host.as_ref().is_some_and(|h| h.is_connected(sense));
+        // Expiry forbids starting a send, not acknowledging one already in the chat.
+        if call.tool == For::SendMessage
+            && hand_off::job_in(&call.session).is_some_and(hand_off::is_job)
+            && let Some(key) = sent_key(&call.session, &call.id, &call.input)
+            && let Some(prior) = saved_job_receipt(&self.store, &key, &call.input).transpose()
+        {
+            return Some(Answer {
+                id: call.id,
+                left_ms: call.left_ms,
+                said: prior.map_err(|e| call.tool.unknown(e)),
+            });
+        }
         let forwarded = call
             .reminder
             .as_ref()
@@ -2808,6 +2878,7 @@ mod tests {
             session: abroad("cli:test"),
             trust: Trust::Family,
             key,
+            requester: None,
             reminder: None,
             wake: None,
             input,
@@ -3030,6 +3101,137 @@ mod tests {
             copy.made_before(None, "teams", &call),
             Some(Err(_))
         ));
+    }
+
+    #[test]
+    fn a_receipt_on_either_copy_belongs_to_its_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let input = |chat: &str| json!({"sense":"a2a","conversation_id":chat,"text":"Ready."});
+        let topic = input("a2a:did:key:p#boat");
+        let sent = json!({"transport":"a2a","conversation_id":"did:key:p","thread_id":"boat",
+            "idempotency_key":"local","text":"Ready."});
+        journal(&copy, "local", &sent);
+        copy.store
+            .record_receipt(
+                "local",
+                &json!({"external_message_id":"m1","delivered_at":11}),
+                11,
+            )
+            .unwrap();
+        let local = ask(&copy, "local", &topic).unwrap();
+        let receipt: Value = serde_json::from_str(&local).unwrap();
+        assert_eq!(receipt["thread_id"], "boat");
+        assert_eq!(receipt["delivered_at"], 11);
+        assert_eq!(receipt["session"], "a2a:did:key:p#boat");
+        copy.store
+            .record_sent_elsewhere("remote", &receipt, 12)
+            .unwrap();
+        for key in ["local", "remote"] {
+            assert!(ask(&copy, key, &topic).is_ok());
+            for other in ["a2a:did:key:p#dock", "did:key:p"] {
+                assert!(
+                    ask(&copy, key, &input(other))
+                        .unwrap_err()
+                        .why
+                        .contains(FOR_ANOTHER)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_receiving_copy_replays_a_pending_thread_receipt_after_restart() {
+        for threading in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut call = message();
+            call.input["conversation_id"] = json!("teams:test-chat#one");
+            call.key = sent_key("cli:test", "local-id", &call.input).unwrap();
+            call.id = call_id("cli:test", &call.key);
+            let key = sent_key(&call.session, &call.id, &call.input).unwrap();
+            let first = copy(dir.path());
+            let sent = json!({"transport":"teams","conversation_id":"test-chat",
+                "thread_id":threading.then_some("one"),"idempotency_key":key,"text":"synthetic"});
+            journal(&first, &key, &sent);
+            rusqlite::Connection::open(first.store.path())
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER block BEFORE UPDATE ON side_effect_journal
+                 WHEN NEW.status = 'receipt' BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+                )
+                .unwrap();
+            let receipt = json!({"external_message_id":"first","delivered_at":11});
+            assert!(first.store.record_receipt(&key, &receipt, 11).is_err());
+            drop(first);
+            let next = copy(dir.path());
+            let replay = next.made_before(None, "teams", &call).unwrap().unwrap();
+            let replay: Value = serde_json::from_str(&replay).unwrap();
+            assert_eq!(replay["message_id"], "first");
+            assert_eq!(replay["delivered_at"], 11);
+            assert_eq!(
+                replay["session"],
+                if threading {
+                    "teams:test-chat#one"
+                } else {
+                    "teams:test-chat"
+                }
+            );
+            assert_eq!(replay["thread_fallback"].is_string(), !threading);
+            assert!(next.store.has_saved_receipt(&key).unwrap());
+            assert_eq!(
+                next.store.get_side_effect(&key).unwrap().unwrap().attempts,
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn a_thread_receipt_still_matches_the_address_used_before_a_peer_changed_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let input =
+            json!({"sense":"a2a","conversation_id":"a2a:did:key:before#boat","text":"Ready."});
+        let key = sent_key("cli:test", "local-id", &input).unwrap();
+        let sent = json!({"transport":"a2a","conversation_id":"did:key:now","thread_id":"boat",
+            "idempotency_key":key,"text":"Ready."});
+        journal(&copy, &key, &sent);
+        copy.store
+            .record_receipt(&key, &json!({"external_message_id":"m1"}), 11)
+            .unwrap();
+        let receipt: Value = serde_json::from_str(&ask(&copy, &key, &input).unwrap()).unwrap();
+        assert_eq!(receipt["session"], "a2a:did:key:now#boat");
+        let remote = sent_key("cli:test", "remote-id", &input).unwrap();
+        copy.store
+            .record_sent_elsewhere(&remote, &receipt, 12)
+            .unwrap();
+        let replay: Value = serde_json::from_str(&ask(&copy, &remote, &input).unwrap()).unwrap();
+        assert_eq!(replay["session"], receipt["session"]);
+        assert_eq!(replay["message_id"], "m1");
+    }
+
+    #[test]
+    fn a_copy_can_confirm_the_main_chat_fallback_only_for_the_requested_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let input =
+            json!({"sense":"teams","conversation_id":"teams:test-chat#one","text":"synthetic"});
+        let key = sent_key("cli:test", "local-id", &input).unwrap();
+        begin(&copy, &key);
+        copy.store
+            .record_receipt(&key, &json!({"external_message_id":"m1"}), 11)
+            .unwrap();
+        let receipt: Value = serde_json::from_str(&ask(&copy, &key, &input).unwrap()).unwrap();
+        assert_eq!(receipt["session"], "teams:test-chat");
+        assert!(receipt["thread_fallback"].is_string());
+        let remote = sent_key("cli:test", "remote-id", &input).unwrap();
+        copy.store
+            .record_sent_elsewhere(&remote, &receipt, 12)
+            .unwrap();
+        assert!(ask(&copy, &remote, &input).is_ok());
+        let other =
+            json!({"conversation_id":"teams:test-chat#two", "sense":"teams","text":"synthetic"});
+        assert!(ask(&copy, &remote, &other).is_err());
+        assert!(ask(&copy, &key, &other).is_err());
     }
 
     #[test]

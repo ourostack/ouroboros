@@ -1,8 +1,8 @@
 //! Messages the agent still owes an answer ([`ouro_arc::OwedChat`]), and how the host makes
 //! sure they get one without anyone asking again.
 //!
-//! - Every turn the host runs in a chat with owed messages is shown them first, so its answer
-//!   covers them (or it decides they no longer need one).
+//! - A turn sees the owed messages in its session. Another native topic has its own turn;
+//!   transports with unified replies still answer the chat together.
 //! - A recovery turn quotes them alongside the message that just failed.
 //! - When a sense connects on a build that has not tried them yet (the daemon started on a new
 //!   build, often the one that fixed what failed), the host runs one turn per chat that owes,
@@ -192,6 +192,46 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 impl Host {
+    /// A failed approval is owed under the decision key, but the question owns the
+    /// sender, words and reply address. Never run the authorized step a second time.
+    fn restore_questions(&self, messages: &mut [OwedMessage]) -> ouro_arc::Result<()> {
+        for m in messages {
+            let Some(super::Decided::Approval(approved)) =
+                self.decisions().decided(&m.inbound_key)?
+            else {
+                continue;
+            };
+            let Some(origin) = approved.origin else {
+                continue;
+            };
+            let row = self
+                .inner
+                .store
+                .find_payload(
+                    "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1",
+                    &[&origin.key],
+                )?
+                .ok_or_else(|| ouro_arc::ArcError::NotFound {
+                    kind: "approval question".into(),
+                    id: origin.key.clone(),
+                })?;
+            let p = InboundParams::deserialize(&row["params"])?;
+            if row["sense_id"] != m.payload["sense_id"]
+                || row["params"]["transport"] != m.payload["params"]["transport"]
+                || row["params"]["conversation_id"] != m.payload["params"]["conversation_id"]
+                || super::session_of(&conv_key(&p.transport, &p.conversation_id), &p)
+                    != approved.session_id
+            {
+                return Err(ouro_arc::ArcError::Invalid {
+                    what: "approval question address",
+                    detail: origin.key,
+                });
+            }
+            m.payload["params"] = row["params"].clone();
+        }
+        Ok(())
+    }
+
     /// The owed messages in `p`'s chat, other than `except` (the turn running now).
     pub(super) fn owed_here(&self, p: &InboundParams, except: &str) -> Vec<OwedMessage> {
         let since = self.now().saturating_sub(OWED_WINDOW_MS);
@@ -229,6 +269,13 @@ impl Host {
         if let Err(e) = store.note_unshown(key, &owed, afresh, since, now) {
             self.alert("unshown_not_noted", key, &e.to_string());
         }
+        // Mark the whole chat first, then show only the questions in this topic.
+        let mut owed = owed;
+        if let Err(e) = self.restore_questions(&mut owed) {
+            self.alert("owed_read_failed", key, &e.to_string());
+            return Vec::new();
+        }
+        owed.retain(|m| in_topic(m, &p.transport, p.thread_id.as_deref()));
         self.without_held(p, owed)
     }
 
@@ -530,6 +577,11 @@ impl Host {
     pub(super) fn settle_judged(&self, ctx: &Ctx<'_>) {
         let (p, turn) = (&ctx.job.params, ctx.job.key.as_str());
         let mut owed = self.owed_here(p, turn);
+        if let Err(e) = self.restore_questions(&mut owed) {
+            self.alert("owed_read_failed", turn, &e.to_string());
+            return;
+        }
+        owed.retain(|m| in_topic(m, &p.transport, p.thread_id.as_deref()));
         // One that came after its own message wasn't put to it.
         let own = (owed.iter()).position(|m| m.inbound_key == ouro_arc::answers(turn));
         owed.truncate(own.map_or(0, |own| own + 1));
@@ -568,8 +620,15 @@ impl Host {
     pub(super) fn owes_older(&self, ctx: &Ctx<'_>) -> bool {
         let (p, own) = (&ctx.job.params, ouro_arc::answers(&ctx.job.key));
         let read = self.read_by_turn(&conv_key(&p.transport, &p.conversation_id));
-        (self.owed_here(p, own).iter())
+        let mut owed = self.owed_here(p, &ctx.job.key);
+        if let Err(e) = self.restore_questions(&mut owed) {
+            self.alert("owed_read_failed", own, &e.to_string());
+            return true;
+        }
+        let topic = super::session_thread(p, &ctx.session_id);
+        owed.iter()
             .take_while(|m| m.inbound_key != own)
+            .filter(|m| in_topic(m, &p.transport, topic))
             .any(|m| !read.contains(&m.inbound_key))
     }
 
@@ -578,10 +637,19 @@ impl Host {
         let Ok(p) = InboundParams::deserialize(&m.payload["params"]) else {
             return Vec::new();
         };
-        let session = super::session_of(&conv_key(&p.transport, &p.conversation_id), &p);
+        let approval = self.approval_for(&m.inbound_key);
+        let session = approval.as_ref().map_or_else(
+            || super::session_of(&conv_key(&p.transport, &p.conversation_id), &p),
+            |approved| approved.session_id.clone(),
+        );
         let sense = m.payload["sense_id"].as_str().unwrap_or_default();
-        let to = super::chat_of(sense, &p.conversation_id);
-        self.inner.runner.wrote(&session, &m.inbound_key, &to)
+        let to = super::chat_of(sense, &p, &session);
+        self.written_in(
+            &session,
+            &to,
+            &m.inbound_key,
+            approval.as_ref().and_then(|a| a.origin.as_ref()),
+        )
     }
 
     /// What the replay `key` in `p`'s chat answers: its message and the owed ones before it, but
@@ -596,6 +664,8 @@ impl Host {
         let mut owed = store.owed_in_chat(&p.transport, &p.conversation_id, since)?;
         let own = (owed.iter()).position(|m| m.inbound_key == ouro_arc::answers(key));
         owed.truncate(own.map_or(0, |own| own + 1));
+        self.restore_questions(&mut owed)?;
+        owed.retain(|m| in_topic(m, &p.transport, p.thread_id.as_deref()));
         let build = &self.inner.config.build;
         let held = self.held_by_card(&conv_key(&p.transport, &p.conversation_id));
         owed.retain(|m| {
@@ -619,7 +689,14 @@ impl Host {
                 .unwrap_or_default()
         } else {
             let p = &ctx.job.params;
-            self.without_held(p, self.owed_here(p, &ctx.job.key))
+            let mut owed = self.owed_here(p, &ctx.job.key);
+            if let Err(e) = self.restore_questions(&mut owed) {
+                self.alert("owed_read_failed", &ctx.job.key, &e.to_string());
+                owed.clear();
+            }
+            let topic = super::session_thread(p, &ctx.session_id);
+            owed.retain(|m| in_topic(m, &p.transport, topic));
+            self.without_held(p, owed)
         };
         let check_first = ctx.check_imessage || owed.iter().any(|m| self.uncertain_imessage(m));
         let p = &ctx.job.params;
@@ -739,7 +816,24 @@ impl Host {
         let mut queued = 0;
         let mut next: Option<u64> = None;
         let mut look = |at: u64| next = Some(next.map_or(at, |next| next.min(at)));
-        for chat in chats {
+        let mut sessions = Vec::new();
+        for mut chat in chats {
+            if let Err(e) = self.restore_questions(&mut chat.messages) {
+                self.alert("owed_read_failed", sense_id, &e.to_string());
+                look(now.saturating_add(LOOK_AGAIN_MS));
+                continue;
+            }
+            sessions.extend(by_session(chat));
+        }
+        // Each topic has its own retry clock. When several are due in a busy
+        // conversation, give the one least recently tried the first chance.
+        sessions.sort_by_cached_key(|chat| {
+            let newest = chat.newest()?;
+            let key = format!("{OWED_REPLAY_PREFIX}{build}:{}", newest.inbound_key);
+            store.last_try_ms(build, &key).ok().flatten()
+        });
+        let mut started = std::collections::HashSet::new();
+        for chat in sessions {
             let ck = conv_key(&chat.transport, &chat.conversation_id);
             let held = self.held_by_card(&ck);
             let asks =
@@ -822,7 +916,7 @@ impl Host {
                 let convs = lock(&self.inner.convs);
                 convs.running.contains_key(&ck) || convs.waiting.contains_key(&ck)
             };
-            if scheduled
+            if started.contains(&ck) || scheduled
                 || lock(&self.inner.held).iter().any(waits)
                 // Its last try is still being put away: `start` would drop it.
                 || lock(&self.inner.active_keys).contains(&key)
@@ -972,6 +1066,7 @@ impl Host {
                 ],
             );
             self.enqueue(job);
+            started.insert(ck);
             queued += 1;
         }
         if let Some(at) = next {
@@ -984,6 +1079,35 @@ impl Host {
         }
         queued
     }
+}
+
+fn in_topic(m: &OwedMessage, transport: &str, topic: Option<&str>) -> bool {
+    super::unified_threads(transport) || m.payload["params"]["thread_id"].as_str() == topic
+}
+
+/// Newest session first, oldest message first within each session.
+fn by_session(chat: OwedChat) -> Vec<OwedChat> {
+    if super::unified_threads(&chat.transport) || chat.messages.len() < 2 {
+        return vec![chat];
+    }
+    let mut topics = std::collections::HashMap::new();
+    let mut sessions = Vec::<OwedChat>::new();
+    for m in chat.messages.into_iter().rev() {
+        let topic = m.payload["params"]["thread_id"].as_str().map(str::to_owned);
+        let index = topics.entry(topic).or_insert_with(|| {
+            sessions.push(OwedChat {
+                transport: chat.transport.clone(),
+                conversation_id: chat.conversation_id.clone(),
+                messages: Vec::new(),
+            });
+            sessions.len() - 1
+        });
+        sessions[*index].messages.push(m);
+    }
+    for session in &mut sessions {
+        session.messages.reverse();
+    }
+    sessions
 }
 
 /// Whether the booking `key` is a look for owed messages.

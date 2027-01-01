@@ -81,26 +81,28 @@ fn has_result(request: &ModelRequest) -> bool {
 }
 
 fn world(model: Arc<ScriptedModel>) -> World {
-    world_with(model, None, json!({}))
-}
-
-fn world_with_tool(
-    model: Arc<ScriptedModel>,
-    tool: Option<Arc<dyn ouro_core::ToolExecutor>>,
-) -> World {
-    world_with(model, tool, json!({}))
+    world_with(model, None, false)
 }
 
 fn world_with(
     model: Arc<ScriptedModel>,
     tool: Option<Arc<dyn ouro_core::ToolExecutor>>,
+    threading: bool,
+) -> World {
+    world_with_config(model, tool, threading, json!({}))
+}
+
+fn world_with_config(
+    model: Arc<ScriptedModel>,
+    tool: Option<Arc<dyn ouro_core::ToolExecutor>>,
+    threading: bool,
     agent: Value,
 ) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "handy", agent);
     let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
     let (daemon, scheduler) = open_with_tool(&root, &clock, &model, tool);
-    let teams = Some(TeamsSense::connect(&daemon, &root));
+    let teams = Some(TeamsSense::with_threading(&daemon, &root, threading));
     World {
         teams,
         scheduler,
@@ -465,9 +467,10 @@ fn an_approved_job_still_owes_a_result_without_repeating_the_approved_effect() {
 
     for ending in ["blank", "answer", "rest"] {
         let effects = Arc::new(AtomicUsize::new(0));
-        let w = world_with_tool(
+        let w = world_with(
             model(|_, _| Ok(call("step", "synthetic_step", json!({})))),
             Some(Arc::new(Step(Arc::clone(&effects)))),
+            false,
         );
         w.hand_off(&comparison());
         w.settle();
@@ -742,8 +745,11 @@ fn a_handoff_uses_the_transport_that_will_send_the_answer() {
                 "content_blocks": [{"kind": "text", "text": WORDS}]
             }));
         }
-        let to = w.saved_address("chat", chat, "same");
-        assert_eq!(to["in_reply_to"].as_str(), thread.then_some("same"));
+        for address in [chat.to_string(), format!("chat-dm:{chat}")] {
+            let to = w.saved_address("chat", &address, "same");
+            assert_eq!(to["conversation_id"], address);
+            assert_eq!(to["in_reply_to"].as_str(), thread.then_some("same"), "{to}");
+        }
     }
     host.shutdown();
 }
@@ -769,6 +775,37 @@ fn a_handoff_can_follow_the_agents_earlier_reply_into_a_thread() {
     let sent = w.sent();
     assert_eq!(sent.len(), 2, "{sent:#?}");
     assert!(sent[1].contains("Tram A."));
+}
+
+#[test]
+fn a_finished_job_answers_its_thread_once_and_completes_the_wake() {
+    check_thread_wake(true);
+}
+
+#[test]
+fn a_thread_wake_that_falls_back_to_main_is_not_retried() {
+    check_thread_wake(false);
+}
+
+fn check_thread_wake(threading: bool) {
+    let w = world_with(model(|_, _| Ok(say("Tram A."))), None, threading);
+    let mut input = comparison();
+    input["answer_to"] = ReplyTo {
+        sense: "teams".into(),
+        conversation_id: "teams:conv-nora#fares".into(),
+        message_id: None,
+        in_reply_to: None,
+    }
+    .arguments();
+    let id = w.hand_off(&input).remove(0);
+    w.settle();
+    assert_eq!(w.status(&format!("wake-{id}-1")), "completed");
+    w.clock.advance(10 * MINUTE);
+    w.settle();
+    let sent = w.teams.as_ref().unwrap().sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].conversation_id, "conv-nora");
+    assert_eq!(sent[0].thread_id.as_deref(), threading.then_some("fares"));
 }
 
 #[test]
@@ -3286,6 +3323,194 @@ fn a_job_from_a_terminal_and_one_of_an_older_version_reach_the_chat_they_answer_
 }
 
 #[test]
+fn a_job_can_send_to_a_named_topic_without_moving_its_final_answer() {
+    let mut w = nora_asked(
+        |_, request| {
+            Ok(if has_result(request) {
+                say("The comparison is ready.")
+            } else {
+                call(
+                    "send",
+                    "send_message",
+                    json!({"sense":"teams", "conversation_id":"teams:conv-nora#fares#one",
+                           "in_reply_to":"question", "text":"Halfway."}),
+                )
+            })
+        },
+        |prompt| {
+            Ok(say(if prompt.contains("Halfway.") {
+                "Half done."
+            } else {
+                "Finished."
+            }))
+        },
+    );
+    w.teams.take().unwrap().close(&w.daemon);
+    w.teams = Some(TeamsSense::with_model(
+        &w.daemon,
+        &w.root,
+        true,
+        w.model.clone(),
+    ));
+    w.run_on();
+    let sent = w.teams().sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    let progress = sent.iter().find(|p| p.text == "Half done.").unwrap();
+    assert_eq!(progress.thread_id.as_deref(), Some("fares#one"));
+    assert_eq!(progress.in_reply_to.as_deref(), Some("question"));
+    let finished = sent.iter().find(|p| p.text == "Finished.").unwrap();
+    assert_eq!(finished.thread_id, None);
+    assert_eq!(finished.in_reply_to, None);
+    no_reminders(&w);
+}
+
+#[test]
+fn a_jobs_progress_uses_the_named_topics_sender_not_the_last_writer_in_the_chat() {
+    check_job_recipient("club", true, "family");
+}
+
+#[test]
+fn a_jobs_progress_in_another_topic_does_not_inherit_the_askers_trust() {
+    check_job_recipient("conv-nora", true, "friend");
+}
+
+#[test]
+fn a_jobs_unsupported_topic_gives_the_main_chat_the_progress_to_say() {
+    check_job_recipient("club", false, "family");
+}
+
+fn check_job_recipient(chat: &'static str, threading: bool, trust: &'static str) {
+    // A Friend sees the progress without the private originating session label.
+    let progress_message = |req: &ModelRequest| {
+        !has_result(req)
+            && req.messages.last().is_some_and(|m| {
+                m.content.iter().skip(usize::from(ouro_mind::prompt::turn_context_of(m).is_some()))
+                .any(|b| matches!(b, ContentBlock::Text { text, .. } if text.ends_with("Halfway.")))
+            })
+    };
+    let mut w = nora_asked_with(
+        move |_, request| {
+            Ok(if has_result(request) {
+                let receipt = request
+                    .messages
+                    .last()
+                    .unwrap()
+                    .content
+                    .iter()
+                    .find_map(|b| match b {
+                        ContentBlock::ToolResult {
+                            content,
+                            tool_use_id,
+                            ..
+                        } if tool_use_id == "send" => serde_json::from_str::<Value>(content).ok(),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(receipt["handed"], true, "{receipt}");
+                assert_ne!(receipt["delivered"], true, "{receipt}");
+                assert_eq!(
+                    receipt["note"].as_str().unwrap().contains("main chat"),
+                    !threading
+                );
+                say("The comparison is ready.")
+            } else {
+                call(
+                    "send",
+                    "send_message",
+                    json!({
+                        "sense":"teams", "conversation_id":format!("teams:{chat}#one"), "text":"Halfway."
+                    }),
+                )
+            })
+        },
+        move |request| {
+            if progress_message(request) {
+                return Some(Ok(say("Half done.")));
+            }
+            newest_prompt(request)
+                .contains(NEWS)
+                .then(|| Ok(say("Finished.")))
+        },
+    );
+    w.teams.take().unwrap().close(&w.daemon);
+    w.teams = Some(TeamsSense::with_model(
+        &w.daemon,
+        &w.root,
+        threading,
+        w.model.clone(),
+    ));
+    w.teams().idle();
+    for (name, trust, topic) in [("Alice", trust, "one"), ("Bob", "friend", "two")] {
+        if !threading && name == "Bob" {
+            continue;
+        }
+        let id = name.to_lowercase();
+        let friend = json!({
+            "id":id, "name":name, "kind":"human", "trustLevel":trust,
+            "externalIds":[{"provider":"teams", "externalId":id}],
+        });
+        std::fs::write(
+            w.root.join(format!("friends/{id}.json")),
+            friend.to_string(),
+        )
+        .unwrap();
+        w.heard("teams", "teams", json!({
+            "conversation_id":chat, "thread_id":threading.then_some(topic), "sender_external_id":id,
+            "idempotency_key":topic, "sent_at":1, "content_blocks":[{"kind":"text","text":"hi"}],
+            "transport_meta":{"message_id":topic}
+        }));
+        // These messages predate the job; reconnect must not start fresh turns for them.
+        let key = format!("heard:{}", w.clock.now_ms());
+        w.arc().begin_turn(&key, 1, w.clock.now_ms()).unwrap();
+        w.arc().complete_turn(&key).unwrap();
+    }
+    w.settle();
+    let progress = w
+        .arc()
+        .find_payload(
+            "SELECT payload FROM inbound_journal WHERE json_extract(payload, '$.params.conversation_id') = ?1
+             AND json_extract(payload, '$.params.transport_meta.relay') IS NOT NULL
+             ORDER BY seq LIMIT 1",
+            &[chat],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        progress["params"]["sender_external_id"], "alice",
+        "{progress}"
+    );
+    assert_eq!(
+        progress["params"]["thread_id"],
+        json!(threading.then_some("one"))
+    );
+    w.run_on();
+    let requests = w.model.requests();
+    let mut updates = requests.iter().filter(|r| progress_message(r));
+    let progress = newest_prompt(updates.next().unwrap());
+    assert!(updates.next().is_none());
+    assert!(
+        progress.contains("sender: Alice (friend_id: alice)"),
+        "{progress}"
+    );
+    let expected = if trust == "family" {
+        "trust: Family"
+    } else {
+        "trust: Friend"
+    };
+    assert!(progress.contains(expected), "{progress}");
+    let sent = w.teams().sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    let progress = sent.iter().find(|p| p.text == "Half done.").unwrap();
+    assert_eq!(progress.conversation_id, chat);
+    assert_eq!(progress.thread_id.as_deref(), threading.then_some("one"));
+    assert_eq!(progress.in_reply_to, None);
+    let finished = sent.iter().find(|p| p.text == "Finished.").unwrap();
+    assert_eq!(finished.conversation_id, "conv-nora");
+    assert_eq!(finished.thread_id, None);
+    no_reminders(&w);
+}
+
+#[test]
 fn what_a_job_writes_to_its_chat_is_said_by_the_chats_own_turn() {
     let w = nora_asked(
         |_, request| {
@@ -3987,7 +4212,7 @@ fn a_job_reads_what_its_chat_told_it_while_its_sub_agent_keeps_working() {
 fn a_job_that_goes_on_after_a_yes_reads_what_it_was_told_first_too() {
     let dir = tempfile::tempdir().unwrap();
     let ran = dir.path().join("ran");
-    let w = world_with_tool(
+    let w = world_with(
         model(|_, request| {
             let of_the_job = |m: &Message| m.text().contains("This job was handed to you");
             Ok(if request.messages.iter().any(of_the_job) {
@@ -3999,6 +4224,7 @@ fn a_job_that_goes_on_after_a_yes_reads_what_it_was_told_first_too() {
             })
         }),
         Some(Arc::new(Step(Arc::default()))),
+        false,
     );
     let req = text_from_nora("teams", Trust::Family, "compare the trams");
     let chat = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
@@ -5639,7 +5865,7 @@ fn lamps() -> Lamps {
             say("Done.")
         })
     });
-    let mut w = world_with(Arc::clone(&model), None, servers);
+    let mut w = world_with_config(Arc::clone(&model), None, false, servers);
     nora_and_oli(&mut w, model);
     // An order is dated by the real clock.
     let now = SystemClock.now_ms() + 24 * 60 * MINUTE;

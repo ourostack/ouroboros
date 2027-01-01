@@ -113,6 +113,7 @@ impl Conv {
         let framed = |job: &mut Job| {
             let handed = Handed::of(&job.params).filter(|handed| {
                 handed.key != sent.idempotency_key
+                    && (unified_threads(&sent.transport) || job.params.thread_id == sent.thread_id)
                     && handed.in_reply_to == sent.in_reply_to.as_deref()
                     && handed.text.trim() == sent.text.trim()
             })?;

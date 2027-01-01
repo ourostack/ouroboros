@@ -16,6 +16,7 @@
 
 use crate::exec::{ModelResponse, StopReason, ToolCall};
 use crate::message::{AS_SAID, ContentBlock, SILENT_REPLY};
+use crate::session::send_target;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -303,14 +304,15 @@ impl Waiting {
 
     /// Whether `call` is a message to them.
     pub fn reaches_them(&self, call: &ToolCall) -> bool {
-        let arg = |key: &str| call.input[key].as_str().map(str::trim);
+        self.reaches_them_on(call, &self.sense)
+    }
+
+    pub(crate) fn reaches_them_on(&self, call: &ToolCall, transport: &str) -> bool {
         call.name == "send_message"
-            && arg("sense") == Some(self.sense.as_str())
-            && arg("conversation_id").is_some_and(|id| {
-                // `send_message` also takes the session id, `<sense>:<conversation>`.
-                let bare = id.strip_prefix(&self.sense);
-                id == self.conversation_id
-                    || bare.and_then(|b| b.strip_prefix(':')) == Some(&self.conversation_id)
+            && call.input["sense"].as_str().map(str::trim) == Some(self.sense.as_str())
+            && call.input["conversation_id"].as_str().is_some_and(|id| {
+                crate::session::send_target_on(&self.sense, transport, id)
+                    == send_target(&self.sense, &self.conversation_id)
             })
     }
 
@@ -537,6 +539,21 @@ mod tests {
             input: json!({"sense": sense, "conversation_id": conv, "text": "on it"}),
         };
         assert!(ari().reaches_them(&send(" teams ", " chat-1 ")));
+        let topic = Waiting {
+            sense: "a2a".into(),
+            conversation_id: "a2a:did:key:p#topic ".into(),
+            ..ari()
+        };
+        assert!(topic.reaches_them(&send("a2a", "a2a:did:key:p#topic ")));
+        assert!(topic.reaches_them(&send("a2a", " a2a: did:key:p #topic ")));
+        assert!(!topic.reaches_them(&send("a2a", "a2a:did:key:p#topic")));
+        let bare = Waiting {
+            conversation_id: "chat#topic".into(),
+            ..ari()
+        };
+        assert!(bare.reaches_them(&send("teams", "chat#topic")));
+        assert!(!bare.reaches_them(&send("teams", "teams: chat#topic")));
+        assert!(!topic.reaches_them(&send("a2a", "did:key:p#topic ")));
         assert!(!ari().reaches_them(&send("teams", "chat-2")));
         assert!(!ari().reaches_them(&send("telegram", "chat-1")));
         let mut shell = send("teams", "chat-1");
