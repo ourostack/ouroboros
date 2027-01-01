@@ -3453,11 +3453,55 @@ impl Host {
     fn admit(
         &self,
         sense_id: &str,
-        p: InboundParams,
+        mut p: InboundParams,
         bound_approval: Option<InboundApprovalBinding>,
         unknown: bool,
     ) -> Result<Option<u64>, String> {
         let key = inbound_key(sense_id, &p);
+        let text = serde_json::to_value(&p).map_err(|e| e.to_string())?;
+        let mut secrets = Vec::new();
+        fn collect(value: &Value, redactor: &SecretRedactor, found: &mut Vec<String>) {
+            match value {
+                Value::String(text) => {
+                    for secret in redactor.shaped_secrets(text) {
+                        if !found.contains(&secret) {
+                            found.push(secret);
+                        }
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        collect(item, redactor, found);
+                    }
+                }
+                Value::Object(items) => {
+                    for item in items.values() {
+                        collect(item, redactor, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        collect(&text, &self.inner.config.redactor, &mut secrets);
+        for secret in secrets {
+            let result = crate::chat_secrets::keep(
+                &self.inner.store,
+                &self.inner.config.redactor,
+                self.inner.config.chat_vault.as_deref(),
+                &secret,
+                &CancelToken::new(),
+            );
+            let note = match result {
+                Ok(note) => note,
+                Err(note) => note,
+            };
+            p.content_blocks.push(ContentBlock::Text {
+                text: format!(
+                    "[harness: chat secret custody] {note} Tell them what happened briefly, \
+                     without repeating the secret."
+                ),
+            });
+        }
         // Read once, as it comes in, and journaled with it: a replay answers what was open then.
         let mut ask = self.read_ask(sense_id, &p, bound_approval.as_ref());
         let mut payload = json!({

@@ -2620,6 +2620,7 @@ impl ToolExecutor for DaemonTools {
             )
             .with_effect(Effect::Read, false),
             super::shared_login::descriptor(),
+            super::chat_secrets::descriptor(),
         ]
     }
 
@@ -2678,6 +2679,14 @@ impl ToolExecutor for DaemonTools {
             "mail_sender" => self.mail_sender(&call.input, ctx),
             "set_time_zone" => self.set_time_zone(&call.input, ctx),
             "shared_login" => super::shared_login::run(&self.bundle_root, &call.input, ctx, cancel),
+            "keep_secret" => super::chat_secrets::run(
+                &self.bundle_root,
+                self.store.as_deref(),
+                &self.redactor,
+                &call.input,
+                ctx,
+                cancel,
+            ),
             other => Err(format!(
                 "unknown tool `{other}` in session {}",
                 ctx.session_id

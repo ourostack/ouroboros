@@ -24,6 +24,52 @@ fn connected(rig: &Rig, caps: Capabilities) -> (SenseClient, Arc<Recorder>) {
 }
 
 #[test]
+fn a_pasted_key_is_nowhere_in_the_store_a_minute_later() {
+    let secret = format!(
+        "ghp_{}",
+        ouro_core::random_hex(&ouro_core::OsRng, 24)
+    );
+    let vault = Arc::new(Mutex::new(None::<String>));
+    let expected = secret.clone();
+    #[derive(Debug)]
+    struct FakeVault(Arc<Mutex<Option<String>>>);
+    impl ouro_sense_host::chat_secrets::ChatSecretVault for FakeVault {
+        fn save(&self, _: &str, value: &str, _: &CancelToken) -> Result<(), String> {
+            *self.0.lock().unwrap() = Some(value.to_owned());
+            Ok(())
+        }
+        fn read(&self, _: &str, _: &CancelToken) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+    let fake = Arc::new(FakeVault(vault.clone()));
+    let clock = Arc::new(ouro_core::exec::ManualClock::new(1_000));
+    let rig = rig_on(
+        clock.clone(),
+        FnRunner::new(move |req, _| {
+            assert!(req.text.contains(&expected), "the key must remain usable");
+            TurnReply::Text("saved".into())
+        }),
+        |config| config.chat_vault = Some(fake),
+    );
+    let (client, rec) = connected(&rig, text_caps());
+    client
+        .send_inbound(&dm("pasted", &format!("Use this key: {secret}")))
+        .unwrap();
+    wait_for("the synthetic vault save", || rec.texts() == ["saved"]);
+    assert!(rig.host.wait_idle(T));
+    assert!(vault.lock().unwrap().as_deref() == Some(secret.as_str()));
+    clock.advance(60_000);
+    let backup = rig.store.online_backup_at(1, 61_000).unwrap();
+    let bytes = std::fs::read(&backup.backup.path).unwrap();
+    client.shutdown();
+    assert!(
+        !bytes.windows(secret.len()).any(|part| part == secret.as_bytes()),
+        "a confirmed vaulted key remains readable in an agent-managed backup"
+    );
+}
+
+#[test]
 fn pause_works_while_the_provider_is_rate_limited() {
     let rig_dir = tempfile::tempdir().unwrap();
     let store = ouro_arc::ArcStore::open_bundle(rig_dir.path()).unwrap();

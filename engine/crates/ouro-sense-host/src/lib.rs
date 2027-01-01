@@ -18,6 +18,7 @@
 //!   over, while its sense stays connected.
 
 pub mod auth;
+pub mod chat_secrets;
 pub mod compose;
 pub mod config;
 pub mod contacts;
