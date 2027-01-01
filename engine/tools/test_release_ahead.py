@@ -329,6 +329,18 @@ class Round(unittest.TestCase):
                 self.assertEqual(r.make_room("c", "builder1", 7001), "/Users/builder1")
 
 
+class Asking(unittest.TestCase):
+    def test_a_mac_that_builds_in_another_way_than_main_does_now_isnt_counted(self):
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        runs = [{"id": n, "status": status, "run_started_at": now, "head_sha": sha} for n, status, sha in ((1, "queued", "old"), (2, "queued", "new"), (3, "completed", "new"))]
+        fetched = []
+        with mock.patch.object(r, "api", lambda _: {"workflow_runs": runs}), mock.patch.object(r.queue, "fetch", lambda *what: fetched.extend(what)), \
+                mock.patch.object(r, "same_way", lambda one, main: one == "new" and main == "refs/remotes/origin/main"), mock.patch.object(r.numbers, "jobs", lambda _: []):
+            self.assertEqual(r.at_it(), [2])
+            self.assertEqual(r.at_it(before=2), [])
+        self.assertLessEqual({"+refs/heads/main:refs/remotes/origin/main", "old", "new"}, set(fetched))
+
+
 class Workflow(unittest.TestCase):
     def test_what_a_release_is_made_of_is_what_starts_one(self):
         with open(os.path.join(HERE, "../../.github/workflows", r.RELEASE)) as file:

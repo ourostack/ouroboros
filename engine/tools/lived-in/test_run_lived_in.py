@@ -1151,6 +1151,11 @@ class HelperTests(unittest.TestCase):
         for gone in ("HTTPS_PROXY", "http_proxy", "OURO_AGENT", "GITHUB_TOKEN", "XDG_CONFIG_HOME"):
             self.assertNotIn(gone, env)
 
+    def test_the_world_says_it_goes_without_the_job_a_build_mac_hasnt_got(self) -> None:
+        with mock.patch.dict(os.environ, HOUSESITTER_CONFIG="/this/macs/own"), li.World("K", li.Context(Path("."))) as world:
+            said = json.loads(Path(world.env["HOUSESITTER_CONFIG"]).read_text())
+        self.assertEqual(said, {"fleet": {"kind": "work"}})
+
     def test_the_world_has_a_photo_pair_without_downloading_it(self) -> None:
         with li.World("R", li.Context(Path("."))) as world:
             for tool in ("ffmpeg", "ffprobe"):
