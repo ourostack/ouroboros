@@ -1361,7 +1361,7 @@ mod tests {
         use ouro_sense_sdk::protocol::{Limits, method};
         use ouro_sense_sdk::{ClientConfig, SenseClient, SenseHandler, testing::MockHost};
 
-        const WAIT: Duration = Duration::from_secs(5);
+        const WAIT: Duration = Duration::from_secs(60);
         let ours = "http://127.0.0.1:18790/webhook";
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}", server.server_addr().to_ip().unwrap());

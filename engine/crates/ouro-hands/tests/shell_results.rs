@@ -70,7 +70,8 @@ fn shell_call(input: Value) -> ToolCall {
 }
 
 fn body(out: &ToolOutcome) -> Value {
-    serde_json::from_str(&out.content).unwrap()
+    // An error on the way, such as a command that didn't start, answers in plain words.
+    serde_json::from_str(&out.content).unwrap_or_else(|e| panic!("{e}: {}", out.content))
 }
 
 /// Cancels `turn` shortly after the call it guards has started.

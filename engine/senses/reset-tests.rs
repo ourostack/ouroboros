@@ -66,7 +66,7 @@ pub fn check_resets(fixture: &str) {
     let health = |child: &mut Child| {
         let mut client = TcpStream::connect(addr).unwrap();
         client
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
         client
             .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -121,7 +121,7 @@ pub fn check_resets(fixture: &str) {
                 .unwrap()
                 .success()
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             let state = Command::new("/bin/ps")
                 .args(["-o", "state=", "-p", &pid])

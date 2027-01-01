@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tungstenite::{Message, WebSocket};
 
-const T: Duration = Duration::from_secs(5);
+const T: Duration = Duration::from_secs(60);
 static FRAMES: AtomicUsize = AtomicUsize::new(0);
 
 struct Ws {

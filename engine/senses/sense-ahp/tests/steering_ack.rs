@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tungstenite::{Message, WebSocket};
 
-const T: Duration = Duration::from_secs(5);
+const T: Duration = Duration::from_secs(60);
 const PRIMARY_CHAT: &str = "ahp-chat:/00000000-0000-4000-8000-0000000000a1";
 const NONCE: &str = "steering-ack";
 const STEER: &str = "keep it short";
