@@ -23,7 +23,7 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::turn::{TurnError, TurnOutcome};
 use ouro_core::{
     CancelToken, ContentBlock, Message, ModelError, OsRng, Role, ToolCall, ToolContext,
-    ToolDescriptor, ToolExecutor, ToolOutcome, Trust, deed, random_hex, telling_arg,
+    ToolDescriptor, ToolExecutor, ToolOutcome, TriedModel, Trust, deed, random_hex, telling_arg,
 };
 use ouro_hands::CompositeTools;
 use ouro_hands::alarms::brief;
@@ -1166,6 +1166,16 @@ pub(crate) struct Refusal {
     pub model: String,
     /// The provider's reason, when it gave one.
     pub category: Option<String>,
+    /// Every model asked, empty when that isn't known.
+    pub tried: Vec<TriedModel>,
+}
+
+/// `tried` with secrets hidden in what each model said.
+pub(crate) fn redacted(mut tried: Vec<TriedModel>, redactor: &SecretRedactor) -> Vec<TriedModel> {
+    for asked in &mut tried {
+        asked.said = asked.said.take().map(|said| redactor.redact(&said));
+    }
+    tried
 }
 
 impl Refusal {
@@ -1181,11 +1191,20 @@ impl Refusal {
             Some(code) if ModelError::refusal(code).is_some() => "It gave no category.".into(),
             Some(category) => format!("The reason it gave is its category `{category}`."),
         };
-        let mut left = format!(
-            "The safety check of the model's provider said no. {why} Asked: `{}`, and then any \
-             model that may stand in for it.",
-            self.model
-        );
+        let tried: Vec<_> = (self.tried.iter().filter(|t| t.was_listed()))
+            .map(TriedModel::describe)
+            .collect();
+        let asked = match tried.is_empty() {
+            true => format!(
+                "Asked: `{}`, and then any model that may stand in for it.",
+                self.model
+            ),
+            false => format!(
+                "Asked, in this order and each once: {}. Nobody is left to ask.",
+                tried.join("; ")
+            ),
+        };
+        let mut left = format!("The safety check of the model's provider said no. {why} {asked}");
         let done: HashSet<&str> = (turn.iter().flat_map(|m| &m.content))
             .filter_map(|b| match b {
                 ContentBlock::ToolResult {
@@ -2103,7 +2122,7 @@ impl<'a> InTurn<'a> {
         self,
         history: &[Message],
         outcome: Result<&TurnOutcome, &TurnError>,
-        model: &str,
+        (model, cancel): (&str, &CancelToken),
         now_ms: u64,
     ) {
         let session = &self.key.1;
@@ -2111,6 +2130,7 @@ impl<'a> InTurn<'a> {
             Err(TurnError::Model(ModelError::Refused(why))) => Some(Refusal {
                 model: model.into(),
                 category: ModelError::refusal_category(why).map(Into::into),
+                tried: redacted(crate::models_tried(cancel, model, why), self.redactor),
             }),
             _ => None,
         };

@@ -4,6 +4,7 @@ use crate::{
     Daemon, Delivered, TurnRequest, hands::tools, push_line, recent_exchange, resume, send_results,
 };
 use ouro_arc::{ArcStore, REPLY_UNCONFIRMED, SideEffectStatus};
+use ouro_core::cut::cut;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, Effect, Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
@@ -86,11 +87,7 @@ impl Owed {
     fn excerpt(&self, redactor: &SecretRedactor) -> String {
         let text = redactor.redact(&self.text);
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        redactor
-            .redact(&neutralize_turn_context_tags(&flat))
-            .chars()
-            .take(180)
-            .collect()
+        cut(&redactor.redact(&neutralize_turn_context_tags(&flat)), 180)
     }
 }
 
@@ -113,10 +110,15 @@ fn reminders(owed: &[Owed], redactor: &SecretRedactor, opening: bool) -> Vec<(Re
             .iter()
             .rev()
             .filter(|m| status(m) == reply)
+            // told: the count in its label, or how many more after the last
             .take(shown)
             .map(|m| m.excerpt(redactor))
             .collect::<Vec<_>>()
             .join("; ");
+        let more = match count - shown {
+            n if n > 0 && reply != Reply::None => format!("; and {n} more"),
+            _ => String::new(),
+        };
         let label = match reply {
             Reply::None => format!("still owed ({count})"),
             Reply::Sent => {
@@ -127,7 +129,7 @@ fn reminders(owed: &[Owed], redactor: &SecretRedactor, opening: bool) -> Vec<(Re
                 "Delivery unconfirmed. Check the chat before sending again".into()
             }
         };
-        lines.push((reply, format!("{label}: {flat}")));
+        lines.push((reply, format!("{label}: {flat}{more}")));
     }
     lines
 }

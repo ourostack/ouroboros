@@ -78,6 +78,11 @@ impl CanAnswer {
         }));
     }
 
+    /// Whether the agent can't answer until somebody signs it in again.
+    pub(crate) fn needs_sign_in(&self) -> bool {
+        matches!(&*self.known(), Some(Known::No(out)) if !out.unread)
+    }
+
     /// Status's `can_answer` (`null` while nobody knows) and `cannot_answer`, the reason for a no.
     pub(crate) fn told(&self, now_ms: u64, redact: impl Fn(&str) -> String) -> (Value, Value) {
         match &*self.known() {
@@ -181,6 +186,7 @@ mod tests {
         assert_eq!(can, false);
         assert_eq!(cannot["reason"], "credential_store");
         assert_eq!(cannot["for_ms"], 4);
+        assert!(!known.needs_sign_in(), "opening the store may be enough");
         known.looked(None, 10);
         assert_eq!(told(&known, 10).0, Value::Null);
 
@@ -188,5 +194,8 @@ mod tests {
         known.heard(Some(&refused(None)), "github-copilot", 11);
         known.looked(None, 12);
         assert_eq!(told(&known, 12).1["reason"], "sign_in");
+        assert!(known.needs_sign_in());
+        known.heard(None, "github-copilot", 13);
+        assert!(!known.needs_sign_in());
     }
 }

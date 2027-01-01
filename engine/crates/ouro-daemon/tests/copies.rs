@@ -5419,6 +5419,119 @@ fn turn_for(copy: &Copy, id: &str) -> Option<String> {
         .find(|key| key.ends_with(id))
 }
 
+/// Teams on the real adapter, with stand-ins for Teams and for the model: a refused sign-in shows
+/// on the copy that has it and nowhere else, until a renewed one answers what waited.
+#[test]
+fn a_refused_sign_in_shows_in_teams_health_on_its_own_copy_until_the_wait_is_answered() {
+    use ouro_daemon::nerves::sense_checks::{check_senses, codes};
+    use sense_teams::{StaticKeySet, TeamsConfig, TeamsSense};
+
+    // Heartbeats, which carry the news, are 15 s apart.
+    const LONG: Duration = Duration::from_secs(60);
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    for copy in [&a, &b] {
+        // As in the agent's daemon, where turns wait, and with a stored credential to change.
+        copy.daemon
+            .deferred_lane_executor(LaneName::Outward, &CredentialLookup::default());
+        copy.daemon.interrupted_turns().unwrap();
+    }
+    let reach = w.reach(&[]);
+    let connect = |copy: &Copy, message: &Activity| {
+        let state = w.root(copy.machine).join("state");
+        let routes = state.join("conversations.json");
+        let hub = Hub::with_conversations_file(routes.clone(), true, Some(BOT)).unwrap();
+        let answer_at = ConversationRef {
+            service_url: message.service_url.clone(),
+            bot: message.recipient.clone(),
+            user: message.from.clone(),
+        };
+        hub.remember_verified(&message.conversation.id, answer_at, None)
+            .unwrap();
+        let (_, token) = ensure_sense_token(&w.root(copy.machine), "teams").unwrap();
+        let mut cfg = TeamsConfig::new(BOT, "127.0.0.1:0", state);
+        cfg.allow_loopback_http = true;
+        cfg.conversations_file = Some(routes);
+        let sense = TeamsSense::start(
+            cfg,
+            &token,
+            Arc::new(Wire(copy.host.clone(), None)),
+            Arc::new(StaticKeySet::new(vec![])),
+            Arc::new(StaticToken("bot-token".into())),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        assert!(sense.client().wait_connected(LONG));
+        sense
+    };
+    let health = |sense: &TeamsSense| -> (u16, Value) {
+        let url = format!("http://{}/health", sense.local_addr().unwrap());
+        let said = match ureq::get(&url).timeout(LONG).call() {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => panic!("health: {e}"),
+        };
+        let status = said.status();
+        let body = serde_json::from_str(&said.into_string().unwrap()).unwrap();
+        (status, body)
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let from = std::time::Instant::now();
+        while !done() {
+            assert!(from.elapsed() < LONG, "never: {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let doctor = |copy: &Copy| {
+        let live = json!({"senses": copy.daemon.senses_snapshot(Some(&copy.host))});
+        let mut all = check_senses(&copy.daemon, Some(&live)).into_iter();
+        all.find(|s| s.sense == "teams").unwrap()
+    };
+    let send = |sense: &TeamsSense, message: &Activity| {
+        let inbound =
+            build_inbound(message, &Hub::new(), w.clock.now_ms(), vec![], vec![]).unwrap();
+        assert!(sense.client().send_inbound(&inbound).unwrap().accepted);
+    };
+
+    let (first, other) = (reach.teams_message("first"), reach.teams_message("other"));
+    let (sense, peer) = (connect(&a, &first), connect(&b, &other));
+    assert_eq!(health(&sense).0, 200);
+    assert!(doctor(&a).ok());
+
+    a.model.refused.store(true, SeqCst);
+    send(&sense, &first);
+    until("the refusal in health", &|| health(&sense).0 == 503);
+    let (_, body) = health(&sense);
+    assert_eq!(body["model_login_rejected"], true);
+    assert_eq!(
+        (&body["ok"], &body["connected"], &body["teams_ok"]),
+        (&json!(false), &json!(true), &json!(true))
+    );
+    let line = doctor(&a);
+    assert_eq!(line.problem.unwrap().code, codes::SENSE_MODEL_REJECTED);
+    assert!(reach.teams().is_empty());
+    // A send that works says nothing of the model.
+    sense.send_health().record_ok(now_ms());
+    assert_eq!(health(&sense).0, 503);
+
+    // The other copy answers its own message, and has no refusal to show.
+    send(&peer, &other);
+    until("the other copy's answer", &|| reach.teams().len() == 1);
+    assert_eq!(health(&peer).0, 200);
+    assert!(doctor(&b).ok());
+    assert_eq!(health(&sense).0, 503);
+
+    // A renewed sign-in answers the message that waited, once.
+    a.daemon.reload_credential("synthetic");
+    until("the answer that waited", &|| reach.teams().len() == 2);
+    until("health back", &|| health(&sense).0 == 200);
+    assert!(a.host.wait_idle(LONG));
+    assert_eq!(reach.teams().len(), 2);
+    assert!(doctor(&a).ok());
+    assert_eq!(health(&sense).1["model_login_rejected"], false);
+    sense.stop();
+    peer.stop();
+}
+
 /// Said once for a kind of work, it holds for a card made later, and for a lesson or a limit about
 /// the same thing; the message itself always goes.
 #[test]

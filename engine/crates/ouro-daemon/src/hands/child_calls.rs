@@ -4,7 +4,8 @@
 //! task it gave. So the parent is told what the first one had already begun, to check it instead
 //! of doing it twice. A call that only reads isn't noted.
 
-use ouro_core::redact::{SecretRedactor, cut_before_key};
+use ouro_core::cut::cut;
+use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Effect, Message, ToolDescriptor};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -61,7 +62,7 @@ impl<'a> ChildCalls<'a> {
                     self.calls.push(Call {
                         id: id.clone(),
                         tool: name.clone(),
-                        input: cut_before_key(&input, INPUT_CHARS).to_string(),
+                        input: cut(&input, INPUT_CHARS),
                         outcome: None,
                     });
                     self.total += 1;
@@ -87,6 +88,7 @@ impl<'a> ChildCalls<'a> {
             }
         }
         let extra = self.calls.len().saturating_sub(KEPT);
+        // told: `total` counts them, and [`told`] says how many came before those it names
         self.calls.drain(..extra);
         changed.then(|| {
             let calls = self.calls.iter();

@@ -1788,7 +1788,13 @@ impl DaemonTools {
         }
         let to = required_str(input, "to")?.trim();
         let to = (put.as_ref()).map_or(to, |(_, call)| call["to"].as_str().unwrap_or(to));
-        let purpose = input["purpose"].as_str().map(str::trim).unwrap_or("");
+        let purpose = match &put {
+            Some((_, call)) if ctx.trust < Trust::Family || filled("purpose").is_none() => {
+                call["purpose"].as_str().unwrap_or_default()
+            }
+            _ => filled("purpose").unwrap_or_default(),
+        };
+        let named = filled("for");
         // Who was called and why, for the turn that hears them ring back. A call put here keeps
         // what it was put here for, so that it is the same call however the turn words it.
         let call = (put.as_ref()).map_or_else(
@@ -1823,8 +1829,8 @@ impl DaemonTools {
             return Ok(handed_over(&sense, &chat, ALREADY_HANDED));
         }
         if let Some(host) = host.filter(|_| put.is_none())
-            && let Some((sense, asked)) = host.chat_of(to, &ctx.session_id)
             && !begun(&host).map_err(|e| e.to_string())?
+            && let Some((sense, asked)) = host.chat_of(to, named, &ctx.session_id)?
         {
             let why = match purpose {
                 "" => String::new(),
@@ -1834,7 +1840,7 @@ impl DaemonTools {
             let text = format!(
                 "It wants to ring the person here, at {}. Nobody was rung. This was so at {}.\n\
                  First words: {opening}{why}\n\nWhether they're rung is decided here: ring them with \
-                 `voice_call`, write to them instead, or leave it. If that session needs to know \
+                 `voice_call` in first words of your own, write to them instead, or leave it. If that session needs to know \
                  what came of it, tell it.",
                 to_dial(to),
                 ouro_arc::format_iso8601_utc(self.clock.now_ms()),
@@ -2565,13 +2571,20 @@ impl DaemonTools {
     }
 
     /// Searches `desk/_record/diary`, `desk/_record/notes`, and live `arc` records, newest first.
+    /// `could_not_read` names those that couldn't be read, so the matches have nothing of theirs.
     pub fn search(&self, query: &str) -> Value {
         let needle = query.trim().to_ascii_lowercase();
         let hit = |text: &str| !needle.is_empty() && text.to_ascii_lowercase().contains(&needle);
         // (day, source, line, text): sorting backwards puts the last line of the last day first.
         let mut found: Vec<(String, String, usize, String)> = Vec::new();
+        // What can't be read must not look like nothing found.
+        let mut unread: Vec<String> = Vec::new();
         for (kind, label) in [(DeskKind::Diary, "diary"), (DeskKind::Notes, "notes")] {
-            for entry in self.desk.entries(kind).unwrap_or_default() {
+            let entries = self.desk.entries(kind).unwrap_or_else(|_| {
+                unread.push(format!("desk/{label}"));
+                Vec::new()
+            });
+            for entry in entries {
                 let file_ms = record_file_ms(&entry.name, &entry.path).unwrap_or(0);
                 let lines = dated_lines(&entry.name, &entry.content, file_ms).enumerate();
                 for (idx, (at_ms, line)) in lines.filter(|(_, (_, line))| hit(line)) {
@@ -2585,12 +2598,20 @@ impl DaemonTools {
             Some(s) => Some(s.as_ref()),
             None if ouro_arc::bundle_db_path(&self.bundle_root).exists() => {
                 opened = ArcStore::open_bundle(&self.bundle_root).ok();
+                if opened.is_none() {
+                    unread.push("arc".into());
+                }
                 opened.as_ref()
             }
             None => None,
         };
         for kind in [KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_EPISODES] {
-            for r in store.and_then(|s| s.list(kind).ok()).unwrap_or_default() {
+            let records = store.map_or_else(|| Ok(Vec::new()), |s| s.list(kind));
+            let records = records.unwrap_or_else(|_| {
+                unread.push(format!("arc/{kind}"));
+                Vec::new()
+            });
+            for r in records {
                 let body = r.body.to_string();
                 if hit(&r.id) || hit(&body) {
                     let day = record_time_ms(&r.body).map_or_else(String::new, day_from_ms);
@@ -2602,6 +2623,7 @@ impl DaemonTools {
         let truncated = found.len() > MAX_SEARCH_MATCHES;
         let matches: Vec<Value> = found
             .into_iter()
+            // told: `truncated` in the answer
             .take(MAX_SEARCH_MATCHES)
             .map(|(day, source, line, text)| {
                 // A record can quote what another session said; the desk is the agent's own words.
@@ -2609,7 +2631,7 @@ impl DaemonTools {
                     true => self.redactor.redact_elsewhere(&text),
                     false => self.redactor.redact(&text),
                 };
-                let snippet: String = text.chars().take(240).collect();
+                let snippet = ouro_core::cut::cut(&text, 240);
                 let mut found = json!({"date": day, "source": source, "snippet": snippet});
                 if line > 0 {
                     found["line"] = json!(line);
@@ -2625,6 +2647,9 @@ impl DaemonTools {
         let mut out = json!({"query": query, "matches": matches, "truncated": truncated});
         if hidden {
             out["hidden"] = json!(crate::recent_exchange::WHOLE_LINK_IN_RECORD);
+        }
+        if !unread.is_empty() {
+            out["could_not_read"] = json!(unread);
         }
         out
     }
@@ -2784,8 +2809,9 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "properties": {
                         "to": {"type": "string", "description": "To call someone (with `opening`): the number, in E.164 form, for example `+15551234567`."},
+                        "for": {"type": "string", "description": "Who it's for, by name or friend id, when several people have the number."},
                         "opening": {"type": "string", "description": "Your first words, exactly as they'll hear them: who you are and what you'd like, in one or two short sentences. Whoever picks up hangs up on silence, so it's said for you, with no turn first."},
-                        "purpose": {"type": "string", "description": "Why you're calling: what to find out or settle, every fact they may ask for, and what may be agreed to without asking you. Your voice knows nothing else about it."},
+                        "purpose": {"type": "string", "description": "Why you're calling: what to find out or settle, every fact they may ask for, and what may be agreed to without asking you. Your voice knows nothing else about it. Below Family, a call put here keeps its own."},
                         "call_id": {"type": "string", "description": "Instead of `to`: the call to answer a question on, or to stay with."},
                         "answer": {"type": "string", "description": "With `call_id`: what you'd have the voice tell them, in a sentence. It answers the question it asked you. If it asked none, it still hears this at once and acts on it, for example `Wrong number: apologise and hang up`."}
                     }

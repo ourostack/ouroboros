@@ -341,8 +341,14 @@ pub fn map_http_error(status: u16, headers: &[(String, String)], body: &str) -> 
     map_http_error_at(status, headers, body, SystemClock.now_ms())
 }
 
+/// A refusal that a model wrote out itself, which has no category.
+pub(crate) fn refused(words: &str) -> ModelError {
+    ModelError::Refused(ouro_core::exec::Refusal::from("refusal").saying(words))
+}
+
 /// A provider may report the policy category separately from its stop code. Never take
-/// conversation text, error messages or the refusal itself as the reason.
+/// conversation text, error messages or the refusal itself as the category: what it explains in
+/// words is kept beside it.
 pub(crate) fn refusal(code: &str, details: &Value) -> Option<ModelError> {
     let fallback = ModelError::refusal(code)?;
     fn named(value: &Value) -> Option<&str> {
@@ -375,7 +381,15 @@ pub(crate) fn refusal(code: &str, details: &Value) -> Option<ModelError> {
             (!given.trim().is_empty()).then_some(ModelError::UNLISTED_REFUSAL)
         })
     };
-    Some(category.map_or(fallback, |why| ModelError::Refused(why.into())))
+    let ModelError::Refused(why) = fallback else {
+        return Some(fallback);
+    };
+    let words = (details["stop_details"]["explanation"].as_str())
+        .or_else(|| details["message"].as_str())
+        .unwrap_or_default();
+    Some(ModelError::Refused(
+        category.map_or(why, Into::into).saying(words),
+    ))
 }
 
 pub(crate) fn policy_error(error: &Value) -> Option<ModelError> {
@@ -385,25 +399,27 @@ pub(crate) fn policy_error(error: &Value) -> Option<ModelError> {
 }
 
 /// Some gateways answer an SSE request with a single JSON object. Inspect only the
-/// protocol's terminal fields, never the message text or a tool's arguments.
+/// protocol's terminal fields and a refusal's own words, never the message text or a tool's arguments.
 pub(crate) fn json_refusal(v: &Value) -> Option<ModelError> {
     let choice = &v["choices"][0];
     let details = &v["incomplete_details"];
-    let refused = |item: &Value| {
-        item["type"] == "refusal"
-            || item["content"]
-                .as_array()
-                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "refusal"))
+    let inside = |v: &'_ Value| v.as_array().cloned().unwrap_or_default();
+    let written = |item: &Value| {
+        let mut parts = std::iter::once(item.clone()).chain(inside(&item["content"]));
+        let part = parts.find(|part| part["type"] == "refusal")?;
+        Some(part["refusal"].as_str().unwrap_or_default().to_string())
     };
-    if refused(v)
-        || v["output"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(refused))
-        || choice["message"]["refusal"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty())
-    {
-        return refusal("refusal", v);
+    let words = written(v)
+        .or_else(|| inside(&v["output"]).iter().find_map(written))
+        .or_else(|| {
+            let said = choice["message"]["refusal"].as_str()?;
+            (!said.trim().is_empty()).then(|| said.to_string())
+        });
+    if let Some(words) = words {
+        return match refusal("refusal", v)? {
+            ModelError::Refused(why) => Some(ModelError::Refused(why.saying(&words))),
+            other => Some(other),
+        };
     }
     policy_error(&v["error"])
         .or_else(|| policy_error(v))
@@ -916,6 +932,10 @@ pub trait Decoder: Send {
     fn json_failure(&self, _reply: &Value) -> Option<ModelError> {
         None
     }
+    /// The refusal whose words are still arriving. However the response ends, it was refused.
+    fn refusing(&self) -> Option<ModelError> {
+        None
+    }
 }
 
 pub struct DecodedStream<D: Decoder> {
@@ -948,14 +968,26 @@ impl<D: Decoder + 'static> DecodedStream<D> {
         })
     }
 
-    /// Ends a response that broke off after the model had taken the request on.
+    /// Ends a response that broke off after the model had taken the request on. A model that had
+    /// written only a refusal did no work on it.
     fn fail(&mut self, error: ModelError) {
-        self.cancel
-            .model_broke_off(self.decoder.interrupted_usage());
+        if self.accepted || self.decoder.refusing().is_none() {
+            self.cancel
+                .model_broke_off(self.decoder.interrupted_usage());
+        }
         self.refused(error);
     }
 
+    /// Ends the response with `error`. Once the model has begun to refuse, that is what it was,
+    /// in the model's own words, whatever ended it.
     fn refused(&mut self, error: ModelError) {
+        let error = match (error, self.decoder.refusing()) {
+            (ModelError::Refused(why), Some(ModelError::Refused(begun))) => {
+                ModelError::Refused(why.saying(begun.said().unwrap_or_default()))
+            }
+            (ModelError::Cancelled, _) => ModelError::Cancelled,
+            (error, begun) => begun.unwrap_or(error),
+        };
         self.finished = true;
         self.pending.push_back(Err(error));
     }
@@ -964,7 +996,7 @@ impl<D: Decoder + 'static> DecodedStream<D> {
         for ev in events {
             match self.decoder.on_event(&ev) {
                 Ok(out) => {
-                    self.accepted = true;
+                    self.accepted |= self.decoder.refusing().is_none();
                     if matches!(out.last(), Some(ModelEvent::TextDelta(_))) {
                         self.thinking = None;
                     } else if self.thinking.is_none() {
@@ -1003,6 +1035,9 @@ impl<D: Decoder + 'static> DecodedStream<D> {
             return;
         }
         self.finished = true;
+        if let Some(refusal) = self.decoder.refusing() {
+            return self.fail(refusal);
+        }
         match self.decoder.on_eof() {
             Ok(out) => self.pending.extend(out.into_iter().map(Ok)),
             Err(e) => self.fail(e),

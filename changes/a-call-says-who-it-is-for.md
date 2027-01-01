@@ -1,0 +1,2 @@
+- When the agent wants to phone a number that several people share, it now has to say who the call is for, and it decides in that person's chat whether to ring. Before, it rang straight away and told whoever picked up what the call was about.
+- A call that another session wants to make now goes through the person's chat however little they are trusted. In the chat of somebody who isn't family, the agent still chooses the first words, but what the call is about stays as it was asked for.

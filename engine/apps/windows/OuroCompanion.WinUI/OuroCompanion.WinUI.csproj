@@ -12,7 +12,7 @@
     <RootNamespace>OuroCompanion.WinUI</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Ouro.UI.Windows" Version="0.27.0" />
+    <PackageReference Include="Ouro.UI.Windows" Version="0.27.1" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\OuroCompanion.Core\OuroCompanion.Core.csproj" />
