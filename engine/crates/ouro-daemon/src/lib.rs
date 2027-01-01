@@ -7681,7 +7681,7 @@ impl Daemon {
             Found::Approval(checkpoint) => {
                 preparation.discard();
                 if show_failed {
-                    shared.arc.note_failed_turns(key, &[])?;
+                    shared.arc.hold_failed_turns(key, &checkpoint.id)?;
                 }
                 let steps = resume::with_cut_step(&history, &checkpoint);
                 let mut waits = self.render(key, TurnOutcome::AwaitingApproval(checkpoint), 0);
@@ -7912,7 +7912,11 @@ impl Daemon {
         }
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
-        if show_failed && let Some((text, keys)) = self.failed_before(&shared.arc, req, key)? {
+        if show_failed {
+            let (text, keys) = match self.failed_before(&shared.arc, req, key)? {
+                Some(shown) => shown,
+                None => (String::new(), Self::listed_in(&shared.arc, req, key)?),
+            };
             push_line(&mut evidence, &text);
             shared.arc.note_failed_turns(key, &keys)?;
         }
@@ -8203,6 +8207,9 @@ impl Daemon {
                 self.keep_unsaved(&shared.arc, req, turn.unwrap_or_default());
             })?;
         history_gen.set(new_gen);
+        if show_failed && let TurnOutcome::AwaitingApproval(cp) = &outcome {
+            shared.arc.hold_failed_turns(key, &cp.id)?;
+        }
         self.view(req, &shared.arc, &req.session)
             .for_board(req)
             .saved(self.clock.now_ms());
@@ -8656,6 +8663,9 @@ impl Daemon {
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
+        // Once the approval is used up, only this keeps the failed messages the turn was shown
+        // from being told again while it goes on.
+        let _going_on = original_key.as_deref().map(|key| self.goes_on_with(key));
         // The approver's chat and the session's latest board can have different
         // readers. Only the saved opening can establish a group's original audience.
         let opening = history.get(opened);
@@ -8973,6 +8983,9 @@ impl Daemon {
             }
             _ => None,
         };
+        if let Some(key) = original_key.as_deref() {
+            self.went_on_with(&shared.arc, key, &resume.result);
+        }
         own_jobs.end(&history);
         handed_off.end(&history, resume.result.as_ref(), self.clock.now_ms());
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);

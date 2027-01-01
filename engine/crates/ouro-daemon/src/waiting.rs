@@ -13,12 +13,13 @@ use crate::{
 };
 use ouro_arc::{ArcStore, ReplayTurn, TurnStatus, UNANSWERED_WAKE};
 use ouro_core::exec::Trust;
-use ouro_core::turn::TurnError;
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::turn::{TurnError, TurnOutcome};
 use ouro_core::{ModelError, OsRng, random_hex};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::sync::PoisonError;
+use std::sync::{MutexGuard, PoisonError};
 
 /// The conversation `ouro-v2 doctor` tells the agent its news in.
 pub(crate) const DOCTOR: &str = "mcp:local:doctor";
@@ -48,6 +49,25 @@ pub(crate) struct UnansweredWake {
     telling: Vec<String>,
     /// The keys in lists the model refused. Listed again, they could have the others refused too.
     refused: HashSet<String>,
+    /// The turns that go on after their approval right now.
+    going_on: HashSet<String>,
+}
+
+/// Keeps what a turn was shown from being told again while it goes on after its approval.
+pub(crate) struct GoingOn<'a> {
+    daemon: &'a Daemon,
+    key: String,
+}
+
+impl Drop for GoingOn<'_> {
+    fn drop(&mut self) {
+        self.daemon.lock_wake().going_on.remove(&self.key);
+    }
+}
+
+/// The turn that was shown failed message `turn` and then waited for an approval.
+fn shown_to(turn: &ReplayTurn) -> Option<&str> {
+    turn.payload["shown_to"]["turn"].as_str()
 }
 
 /// Whether whoever could be told that a turn failed with `why` knows: they ran the command, or
@@ -191,6 +211,101 @@ impl Daemon {
         Ok(found.into_inner())
     }
 
+    fn lock_wake(&self) -> MutexGuard<'_, UnansweredWake> {
+        self.unanswered_wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Turn `key` goes on after its approval until the guard is dropped.
+    pub(crate) fn goes_on_with(&self, key: &str) -> GoingOn<'_> {
+        self.lock_wake().going_on.insert(key.to_string());
+        GoingOn {
+            daemon: self,
+            key: key.to_string(),
+        }
+    }
+
+    /// Turn `key` went on after its approval and ended with `result`. An answer settles the failed
+    /// messages it was shown, and another approval holds them. After any other end they are owed.
+    pub(crate) fn went_on_with(
+        &self,
+        arc: &ArcStore,
+        key: &str,
+        result: &std::result::Result<TurnOutcome, TurnError>,
+    ) {
+        let noted = match result {
+            Ok(TurnOutcome::Completed { .. }) => {
+                Self::saw_failed(arc, |t| shown_to(t) == Some(key))
+            }
+            Ok(TurnOutcome::AwaitingApproval(cp)) => {
+                arc.hold_failed_turns(key, &cp.id).map_err(Into::into)
+            }
+            _ => Ok(()),
+        };
+        // The approved call has run, so this can't fail the turn. At worst they are told twice.
+        if let Err(error) = noted {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "failed_messages_unsettled",
+                    Level::Warn,
+                    self.clock().now_ms(),
+                )
+                .attr("error", error.to_string()),
+            );
+        }
+    }
+
+    /// Whether the turn that was shown failed message `turn` can still answer it: its approval can
+    /// still come, or it is among those `going_on`.
+    fn still_shown(
+        &self,
+        arc: &ArcStore,
+        going_on: &HashSet<String>,
+        turn: &ReplayTurn,
+    ) -> Result<bool> {
+        let (Some(reader), Some(approval)) = (
+            shown_to(turn),
+            turn.payload["shown_to"]["approval"].as_str(),
+        ) else {
+            return Ok(false);
+        };
+        let now_ms = self.clock().now_ms();
+        Ok(going_on.contains(reader)
+            || arc
+                .get_approval_with_generation(approval)?
+                .is_some_and(|a| {
+                    a.checkpoint.stage.is_pending() && now_ms < a.checkpoint.expires_at_ms
+                }))
+    }
+
+    /// The failed messages that turn `key` of `req` lists, when it is the wake that tells of them.
+    pub(crate) fn listed_in(arc: &ArcStore, req: &TurnRequest, key: &str) -> Result<Vec<String>> {
+        if !req
+            .session
+            .strip_prefix("scheduled:")
+            .is_some_and(|id| id.starts_with(UNANSWERED_WAKE))
+        {
+            return Ok(Vec::new());
+        }
+        let started_with = Self::recorded_message(arc, key)?;
+        let mut keys: Vec<String> = Self::unanswered(arc)?
+            .into_iter()
+            .map(|t| t.inbound_key)
+            .collect();
+        keys.retain(|key| started_with.contains(&listed(key)));
+        Ok(keys)
+    }
+
+    /// What turn `key` was first asked: one that a restart cut off goes on with the list it
+    /// started with, whatever has failed since.
+    fn recorded_message(arc: &ArcStore, key: &str) -> Result<String> {
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let turn = arc.find_payload(sql, &[key])?.unwrap_or_default();
+        Ok(turn["message"].as_str().unwrap_or_default().to_string())
+    }
+
     /// The messages whose turn failed and that nobody has seen to since.
     fn unanswered(arc: &ArcStore) -> Result<Vec<ReplayTurn>> {
         let elsewhere = arc.elsewhere();
@@ -218,6 +333,7 @@ impl Daemon {
         };
         // A running wake is telling the agent of these already.
         let telling = self.telling(arc)?;
+        let going_on = self.lock_wake().going_on.clone();
         let failed = Self::unfinished(arc, |turn| {
             !telling.contains(&turn.inbound_key)
                 && turn.payload["session"] == req.session.as_str()
@@ -233,6 +349,13 @@ impl Daemon {
                     .as_ref()
                     == Some(&by)
         })?;
+        let mut owed = Vec::new();
+        for turn in failed {
+            if !self.still_shown(arc, &going_on, &turn)? {
+                owed.push(turn);
+            }
+        }
+        let failed = owed;
         // One that was sent several times is shown once, as it last failed. The newest go first when
         // not all fit.
         let mut shown: Vec<(&str, &ReplayTurn)> = Vec::new();
@@ -296,8 +419,8 @@ impl Daemon {
 
     /// Settles the failed messages `seen` accepts, because the agent has now seen them. One that
     /// was sent again under its own key meanwhile is running, and is left alone.
-    pub(crate) fn saw_failed(arc: &ArcStore, seen: impl Fn(&str) -> bool) -> Result<()> {
-        arc.recover_incomplete_where(0, |t| t.last_error.is_some() && seen(&t.inbound_key))?;
+    fn saw_failed(arc: &ArcStore, seen: impl Fn(&ReplayTurn) -> bool) -> Result<()> {
+        arc.recover_incomplete_where(0, |t| t.last_error.is_some() && seen(t))?;
         Ok(())
     }
 
@@ -382,8 +505,14 @@ impl Daemon {
             .iter()
             .filter_map(|turn| asked_by(&request(turn)?))
             .collect();
-        let untold: Vec<(String, String)> = failed
-            .iter()
+        let mut owed = Vec::new();
+        for turn in &failed {
+            if !self.still_shown(arc, &wake.going_on, turn)? {
+                owed.push(turn);
+            }
+        }
+        let untold: Vec<(String, String)> = owed
+            .into_iter()
             .filter(|turn| {
                 let by = request(turn).and_then(|req| asked_by(&req));
                 !by.is_some_and(|by| shown_by.contains(&by))
@@ -423,13 +552,12 @@ impl Daemon {
                 && arc
                     .turn_attempt(run)?
                     .is_some_and(|t| t.status == TurnStatus::Completed);
-        // As recorded: a turn that a restart cut off goes on with the list it started with.
-        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
-        let turn = arc.find_payload(sql, &[run])?.unwrap_or_default();
-        let prompt = turn["message"].as_str().unwrap_or_default();
+        let prompt = Self::recorded_message(arc, run)?;
         let told = |key: &str| over && prompt.contains(&listed(key));
+        // The run waits for an approval, or did: what came of that settles them, or nothing does.
+        let waited = |turn: &ReplayTurn| shown_to(turn) == Some(run);
         if !refused {
-            Self::saw_failed(arc, told)?;
+            Self::saw_failed(arc, |t| told(&t.inbound_key) && !waited(t))?;
         }
         let mut wake = self
             .unanswered_wake
@@ -442,7 +570,7 @@ impl Daemon {
         }
         let again = left
             .iter()
-            .any(|t| !told(&t.inbound_key) && !wake.refused.contains(&t.inbound_key))
+            .any(|t| (!told(&t.inbound_key) || waited(t)) && !wake.refused.contains(&t.inbound_key))
             .then_some(TRY_AGAIN_MS);
         self.look_again(arc, id, claim, again)
     }
