@@ -318,6 +318,10 @@ impl WebTools {
             } else {
                 let found = validate_and_resolve(&current, self.allow_loopback());
                 let (_, addrs) = found.map_err(|e| match hop {
+                    // Not a public address, which `family` would have opened above.
+                    0 if e.starts_with("refused: ") => {
+                        format!("{e}; opening it needs Family trust")
+                    }
                     0 => e,
                     _ => format!("the page redirects to {current}: {e}"),
                 })?;
@@ -603,6 +607,7 @@ impl ToolExecutor for WebTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing_for("a private address", Trust::Family)
             .in_chat(),
         ]
     }
@@ -1695,6 +1700,9 @@ mod tests {
                 "expected refusal message for {url}, got: {}",
                 out.content
             );
+            // Family's turns open a private address and nothing else on this list.
+            let private = url.starts_with("http://");
+            assert_eq!(out.content.contains("needs Family trust"), private, "{url}");
         }
 
         // Public global IPs are permitted by `is_forbidden_ip`.

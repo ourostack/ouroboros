@@ -1497,7 +1497,7 @@ fn a_family_turn_opens_one_folder_to_one_chat_and_says_which() {
         let robin = json!({"path": "quince/robin.md"});
         let (said, refused) = w.call(SAM, trust, "read_file", robin);
         assert!(
-            refused && said.contains("open only `site`, `skills`"),
+            refused && said.contains("opens only `site`, `skills`"),
             "{said}"
         );
         assert!(w.call("chat:robin", trust, "read_file", page()).1);
@@ -1742,6 +1742,184 @@ fn an_approval_needs_the_trust_of_the_turn_that_asked() {
         .resume_with_cancel_arc(&turn, &answer, model.clone(), CancelToken::new());
     assert!(went.is_err(), "{went:?}");
     assert_eq!(model.requests().len(), 1, "the turn did not go on");
+}
+
+#[test]
+fn a_refusal_names_the_trust_that_would_let_the_call_through() {
+    let w = world();
+    let watch = json!({"title": "Watch", "prompt": "Tell me.", "on_event": "."});
+    let photo = json!({"as_said": "They asked.", "sense": "chat", "conversation_id": "sam",
+        "attachments": [{"path": "/tmp/photo.png"}]});
+    let later = json!({"title": "Later", "prompt": "Tell me.", "in_minutes": 5});
+    for (tool, input, needs) in [
+        (
+            "schedule_task",
+            watch,
+            "`schedule_task` needs Friend trust or higher, and Own or Family trust for a watch (`on_event`)",
+        ),
+        (
+            "send_message",
+            photo,
+            "`send_message` with `attachments` needs Family trust",
+        ),
+        (
+            "tune_habit",
+            json!({"id": "tidy"}),
+            "`tune_habit` needs Family trust",
+        ),
+        (
+            "schedule_task",
+            later,
+            "`schedule_task` needs Friend trust or higher",
+        ),
+        (
+            "write_file",
+            json!({"path": "arc/notes.md", "content": "x"}),
+            "`write_file` needs Friend trust or higher, and Family trust for a file outside the workspace or in your bundle's `.git`, `a2a`, `agent.json`, `arc`,",
+        ),
+        (
+            "append_file",
+            json!({"path": "desk/a.md", "content": "x"}),
+            "`vault` (this chat's own folder aside), and Own or Family trust for any other private file",
+        ),
+        (
+            "edit_file",
+            json!({"path": "desk/a.md", "old": "x", "new": "y"}),
+            "and Own or Family trust for any other private file",
+        ),
+        (
+            "apply_patch",
+            json!({"patch": "*** Begin Patch"}),
+            "and Own or Family trust for any other private file or open folder in your bundle, and Family trust for a repository's own files in an editor session",
+        ),
+        (
+            "shell",
+            json!({"command": "ls", "cwd": "desk"}),
+            "and Family trust for reading a vault item or a `cwd` outside the workspace, and Own or Family trust for a private `cwd` other than this chat's own folder",
+        ),
+        (
+            "fetch_url",
+            json!({"url": "http://10.0.0.1/"}),
+            "and Family trust for a private address",
+        ),
+        (
+            "run_habit_now",
+            json!({"id": "tidy"}),
+            "and Family trust for a habit that sets no lower `trust`, and Own or Family trust for one with `trust: friend`",
+        ),
+        (
+            "set_time_zone",
+            json!({"friend_id": "robin", "time_zone": "Europe/London"}),
+            "and Family trust for anyone but the person in this 1:1 chat",
+        ),
+    ] {
+        let (said, failed) = w.call(SAM, Trust::Acquaintance, tool, input);
+        assert!(failed && said.contains(needs), "{tool}: {said}");
+        assert!(said.contains("this turn has Acquaintance trust"), "{said}");
+    }
+}
+
+#[test]
+fn a_turn_is_told_its_limits_in_the_words_of_its_trust() {
+    let w = world();
+    let offered = Offered::default();
+    let turn = TurnRequest::new("cli", "hello");
+    w.daemon.run_turn(&turn, &offered).unwrap();
+    let tools = offered.0.into_inner().unwrap();
+    for (name, needs) in [
+        ("web_search", "Needs Friend trust or higher."),
+        ("tune_habit", "Needs Family trust."),
+        ("read_file", "Friend trust"),
+    ] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        assert!(tool.description.contains(needs), "{}", tool.description);
+    }
+
+    let model = ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ModelEvent::Block(ContentBlock::text("Hi.")),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    }));
+    for (session, trust) in [(SAM, Trust::Friend), ("cli", Trust::Own)] {
+        let mut turn = TurnRequest::new(session, "Hello again");
+        turn.trust = trust;
+        w.clock.advance(10);
+        w.daemon.run_turn(&turn, &model).unwrap();
+    }
+    for request in model.requests() {
+        let told = format!("{request:?}");
+        for word in ["a guest", "guest's", "or guests"] {
+            let at = told.find(word).map(|at| &told[at..]);
+            let at = at.map(|rest| rest.chars().take(120).collect::<String>());
+            assert_eq!(at, None, "the context names no such level");
+        }
+    }
+    let (said, _) = w.call(
+        SAM,
+        Trust::Friend,
+        "read_file",
+        json!({"path": "arc/notes.md"}),
+    );
+    assert!(said.contains("needs Own or Family trust"), "{said}");
+    assert!(said.contains("this turn has Friend trust"), "{said}");
+}
+
+#[test]
+fn whoever_may_approve_a_call_has_the_trust_it_needs() {
+    use crate::mcp_contract_revalidation::{PAYS, calls, mcp_tools, mock_entry};
+    let server = tempfile::tempdir().unwrap();
+    let mut w = world();
+    let entry = mock_entry("bank", server.path(), "", PAYS, true);
+    let bank = Arc::new(mcp_tools(server.path(), vec![entry]));
+    let daemon = Daemon::open(&w.root).unwrap().with_clock(w.clock.clone());
+    w.daemon = Arc::new(daemon.with_extra_tools(bank));
+    let mut ran = 0;
+    for (input, needs, below) in [
+        (json!({"to": "Robin"}), Trust::Own, Trust::Friend),
+        (json!({"refund": true}), Trust::Family, Trust::Own),
+    ] {
+        for approved in [true, false] {
+            let args = input.clone();
+            let model = Arc::new(ScriptedModel::new(Box::new(move |request, _| {
+                let last = format!("{:?}", request.messages.last());
+                let (block, stop) = match last.contains("ToolResult") {
+                    true => (ContentBlock::text("Done."), StopReason::EndTurn),
+                    false => {
+                        let pay = ContentBlock::tool_use("pay", "mcp__bank__pay", args.clone());
+                        (pay, StopReason::ToolUse)
+                    }
+                };
+                Ok(vec![ModelEvent::Block(block), ModelEvent::Stop(stop)])
+            })));
+            let mut turn = TurnRequest::new(SAM, "Pay Robin");
+            turn.trust = Trust::Friend;
+            w.clock.advance(10);
+            let card = w.daemon.run_turn(&turn, &*model).unwrap().approval.unwrap();
+            let answer = |actor_trust: Trust| {
+                let mut turn = turn.clone();
+                turn.trust = actor_trust;
+                let answer = ApprovalAnswer {
+                    checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+                    digest: card["digest"].as_str().unwrap().into(),
+                    approved,
+                    actor_trust,
+                };
+                w.daemon
+                    .resume_with_cancel_arc(&turn, &answer, model.clone(), CancelToken::new())
+            };
+            if approved {
+                let early = answer(below);
+                assert!(early.is_err(), "{below:?} approved {input}: {early:?}");
+                answer(needs).unwrap();
+                ran += 1;
+            } else {
+                // Whoever asked may still take it back.
+                answer(Trust::Friend).unwrap();
+            }
+            assert_eq!(calls(server.path()).len(), ran, "{input}");
+        }
+    }
 }
 
 #[test]

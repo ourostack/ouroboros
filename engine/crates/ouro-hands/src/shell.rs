@@ -91,8 +91,8 @@ fn limits(guest: bool, editors: bool) -> Value {
     }
     let mut told = json!({
         "by": "the shell sandbox",
-        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, of the agent's bundle only `skills`, the files sent in that chat and what the owner opened to it), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), can't remove or rename a folder it was given, only change what is in it, and has no network or keychain; a guest's makes no symbolic links or named pipes",
-        "fix": "write to $TMPDIR (in the agent's bundle, a guest's only place to write) or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
+        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (with Friend trust, of the agent's bundle only `skills`, the files sent in that chat and what the owner opened to it), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), can't remove or rename a folder it was given, only change what is in it, and has no network or keychain; one with Friend trust makes no symbolic links or named pipes",
+        "fix": "write to $TMPDIR (in the agent's bundle, the only place to write with Friend trust) or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
     });
     if editors {
         told["why"] = json!(
@@ -749,7 +749,7 @@ impl ToolExecutor for ShellTools {
         let confinement = if cfg!(windows) {
             "it runs at the bundle root, in the foreground only, with no bundle files (use the file tools) and no network."
         } else {
-            "it reaches only the workspace (read-only in editor sessions) and $TMPDIR, with no network. For guests it reads only `skills`, open folders and their chat's files and, on a Mac, only everyday commands (no Python or Git)."
+            "it reaches only the workspace (read-only in editor sessions) and $TMPDIR, with no network. With Friend trust it reads only `skills`, open folders and their chat's files and, on a Mac, only everyday commands (no Python or Git)."
         };
         let shell_description =
             format!("Run a shell command{in_shell}. Below Family trust {confinement}");
@@ -776,6 +776,11 @@ impl ToolExecutor for ShellTools {
                 }),
             )
             .with_effect(Effect::Consequential, false)
+            .needing_for(
+                "reading a vault item or a `cwd` outside the workspace",
+                Trust::Family,
+            )
+            .needing_for("a private `cwd` other than this chat's own folder", Trust::Own)
             .with_repeatable(),
             ToolDescriptor::new(
                 "job_status",

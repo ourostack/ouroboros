@@ -42,7 +42,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
-use ouro_core::policy::ApprovalStage;
+use ouro_core::policy::{ApprovalStage, answer_needs};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
@@ -8146,14 +8146,10 @@ impl Host {
         if !id_matches || !digest_matches {
             return self.say_unusable(ctx, ck, text, APPROVAL_NOT_CURRENT, Some(&pending));
         }
-        // As `validate_answer_against_checkpoint` has it: a "no" needs only the asker's trust.
-        let needed = match (&pending.origin, decision) {
-            (Some(asker), Decision::Denied) => {
-                (pending.prompt.min_trust).min(asker.trust.max(Trust::Friend))
-            }
-            _ => pending.prompt.min_trust,
-        };
-        if ctx.sender.effective < needed {
+        let approved = decision == Decision::Granted;
+        let min_trust = pending.prompt.min_trust;
+        let asker = pending.origin.as_ref().map_or(min_trust, |o| o.trust);
+        if ctx.sender.effective < answer_needs(approved, min_trust, asker) {
             return self.say_unusable(ctx, ck, text, APPROVAL_ABOVE_THEM, Some(&pending));
         }
         // Someone else trusted may read a group too.
@@ -8180,7 +8176,7 @@ impl Host {
             session_id: pending.session_id,
             checkpoint_id: pending.prompt.checkpoint_id,
             digest: digest.into(),
-            approved: decision == Decision::Granted,
+            approved,
             actor_trust: ctx.sender.effective,
             summary: pending.prompt.summary,
         };
@@ -13881,8 +13877,8 @@ fn approval_card(p: &ApprovalPrompt, arguments: &str, in_a_group: bool) -> Compo
         facts: vec![UiFact {
             label: "Approval needs".into(),
             value: match in_a_group {
-                true => format!("{needs:?} trust or higher, from the person who asked"),
-                false => format!("{needs:?} trust or higher"),
+                true => format!("{}, from the person who asked", needs.at_least()),
+                false => needs.at_least(),
             },
         }],
         actions: vec![
@@ -14082,7 +14078,7 @@ mod card_tests {
             expires_at_ms: u64::MAX,
         };
         let card = approval_card(&prompt, "", false);
-        assert_eq!(card.facts[0].value, "Family trust or higher");
+        assert_eq!(card.facts[0].value, "Family trust");
     }
 
     #[test]

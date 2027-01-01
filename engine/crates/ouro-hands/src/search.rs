@@ -631,7 +631,7 @@ impl ToolExecutor for WebSearchTools {
         vec![
             ToolDescriptor::new(
                 "web_search",
-                "Search the public web.",
+                "Search the public web. Needs Friend trust or higher.",
                 json!({
                     "type": "object",
                     "required": ["query"],

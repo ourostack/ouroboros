@@ -1,5 +1,6 @@
 //! Provider-native message IR. Nothing here borrows an OpenAI chat-completion shape.
 
+use crate::exec::Trust;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -969,6 +970,18 @@ pub struct ToolDescriptor {
     /// the owner uses, so [`crate::exec::offered_tools`] keeps it from the guests it would refuse.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refuses_guests: bool,
+    /// The least trust the tool lets a call through with. The tool still checks it; saying it here
+    /// lets a refusal and an approval name it before the call runs. None is a tool that says
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<Trust>,
+    /// Arguments that need more, as JSON pointers: a call that passes one needs the trust beside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs_with: Vec<(String, Trust)>,
+    /// What needs more once a call says what it opens, such as a private file, in words a refusal
+    /// can use. Nothing reads it from the arguments, so it sets no approver.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs_for: Vec<(String, Trust)>,
     /// It changes something and is still quick enough for the turn that talks with a person.
     #[serde(default)]
     pub in_chat: bool,
@@ -1056,6 +1069,9 @@ impl ToolDescriptor {
             defer_loading: false,
             takes_repeatable: false,
             refuses_guests: false,
+            needs: None,
+            needs_with: Vec::new(),
+            needs_for: Vec::new(),
             in_chat: false,
             checks_trust: false,
         }
@@ -1092,7 +1108,40 @@ impl ToolDescriptor {
 
     pub fn refusing_guests(mut self) -> Self {
         self.refuses_guests = true;
+        self.needing(Trust::Own)
+    }
+
+    /// Says that every call needs at least `trust`.
+    pub fn needing(mut self, trust: Trust) -> Self {
+        self.needs = self.needs.max(Some(trust));
         self
+    }
+
+    /// Says that a call which passes the argument at `pointer` needs at least `trust`.
+    pub fn needing_with(mut self, pointer: impl Into<String>, trust: Trust) -> Self {
+        self.needs_with.push((pointer.into(), trust));
+        self
+    }
+
+    /// Says that `what`, which no argument's presence shows, needs at least `trust`.
+    pub fn needing_for(mut self, what: impl Into<String>, trust: Trust) -> Self {
+        self.needs_for.push((what.into(), trust));
+        self
+    }
+
+    /// The least trust a call with `input` needs, as far as the tool says, and the argument that
+    /// asks for it when it isn't the tool itself.
+    pub fn needed_trust(&self, input: &Value) -> (Option<Trust>, Option<String>) {
+        let passed = |pointer: &str| input.pointer(pointer).is_some_and(|v| !v.is_null());
+        self.needs_with
+            .iter()
+            .filter(|(pointer, trust)| Some(*trust) > self.needs && passed(pointer))
+            .max_by_key(|(_, trust)| *trust)
+            .map_or((self.needs, None), |(pointer, trust)| {
+                let name = pointer.split('/').nth(1).unwrap_or_default();
+                let name = name.replace("~1", "/").replace("~0", "~");
+                (Some(*trust), Some(name))
+            })
     }
 
     /// Lets the turn in a chat hold this tool though it changes something.

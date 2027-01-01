@@ -2713,7 +2713,7 @@ pub(crate) const WHOLE_JOB: &str = "Where a job's question, or what its coding t
 
 const WHOLE_NOTE: &str = "\n(Where a link reads [REDACTED:link-key], its key lets anyone in; \
     list_scheduled_tasks with the job's `id` shows this whole in `wrote`, read from the machine \
-    the job ran on. A guest's chat finds the job only on that machine.)";
+    the job ran on. A turn below Own trust finds the job only on that machine.)";
 
 /// What job `id` wrote that its asker was shown with a link's key hidden, whole and oldest first.
 pub(crate) fn wrote(arc: &ArcStore, id: &str, machine: Option<&str>) -> Option<Value> {
