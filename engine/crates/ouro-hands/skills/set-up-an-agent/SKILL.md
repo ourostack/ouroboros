@@ -51,10 +51,14 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
      doesn't come with one.
    - GitHub Copilot: a GitHub account that has Copilot, and the token that
      `gh auth token` prints on a computer where they have signed in with
-     `gh auth login`. That takes a terminal, so say so before they choose it.
-     If you sign in for them, run `gh auth login` in a `shell` call with
-     `background: true` and read the code with `job_status`. An ordinary call
-     ends the sign-in when it returns, and the code they type does nothing.
+     `gh auth login --no-expiring`: without that flag the token can run out and
+     the agent goes silent. A `gh` that doesn't know the flag is old and doesn't
+     need it. That takes a terminal, so say so before they choose it.
+     If you sign in for them, run it in a `shell` call with `background: true`
+     and read the code with `job_status`. An ordinary call ends the sign-in
+     when it returns, and the code they type does nothing. If `gh` already had
+     an account there, go back to it with `gh auth switch` once you have the
+     token.
    - MiniMax: an API key from platform.minimax.io.
 
    Each sells several models, at very different prices. If you talk about what

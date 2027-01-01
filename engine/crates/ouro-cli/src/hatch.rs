@@ -47,7 +47,7 @@ fn accounts(by_code: bool) -> String {
             "a GitHub account with Copilot; leave `credentials` out, and they allow it by typing a code on their phone"
         }
         false => {
-            "a GitHub account with Copilot, and the token `gh auth token` prints once they have signed in with `gh auth login`"
+            "a GitHub account with Copilot, and the token `gh auth token` prints once they have signed in with `gh auth login --no-expiring`"
         }
     };
     format!(
