@@ -266,7 +266,7 @@ fn not_found(
                     render_outcome(&outcome, String::new(), typed.json)
                 }
             },
-            Err(usage) => crate::usage_output(usage, typed.json),
+            Err(usage) => crate::usage_output(usage, typed.json, typed.form.name()),
         };
     }
     let (code, exit, problem, names, detail) = match found {

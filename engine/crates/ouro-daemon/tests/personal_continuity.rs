@@ -306,6 +306,29 @@ fn shared_first_names_never_leak_another_friends_context() {
 }
 
 #[test]
+fn a_recall_stops_at_thirty_unless_its_caller_lists_records_for_a_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    for n in 0..35 {
+        let id = format!("ep-{n}");
+        h.store
+            .put_record(
+                "episodes",
+                &id,
+                &json!({"id": id, "timestamp": "2026-11-02T16:00:00Z", "summary": "Kayak trip"}),
+            )
+            .unwrap();
+    }
+    let hits = |h: &Harness| {
+        let reply = h.ok("recall_memory", json!({"query": "kayak", "limit": 200}));
+        reply["hits"].as_array().unwrap().len()
+    };
+    assert_eq!(hits(&h), 30);
+    h.tools = h.tools.with_most_hits(33);
+    assert_eq!(hits(&h), 33);
+}
+
+#[test]
 fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());

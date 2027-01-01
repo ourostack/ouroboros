@@ -154,7 +154,7 @@ pub use ouro_sandbox::{
 #[cfg(windows)]
 pub use ouro_sandbox::{install_windows_shell, observe_foreground_exit, uninstall_windows_shell};
 pub use ouro_sense_sdk::ActionName;
-pub use proprioception::now_board::{SessionWith, who_sessions_are_with};
+pub use proprioception::now_board::{SessionWith, who_sent, who_sessions_are_with};
 pub use providers::{
     DeferredLaneExecutor, LaneExecutorRegistry, build_lane_executor, lanes_share_executor,
     model_offer_diagnostics, parse_lane_fallbacks, provider_settings,

@@ -462,7 +462,7 @@ fn a_refusal_is_printed_before_it_is_counted() {
     let desc = json!({"pid": std::process::id(), "addr": silent.local_addr().unwrap().to_string(),
         "token": "t", "agent": "slow-daemon-test", "started_at_ms": 1});
     std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
-    for refused in [["sessions", "some-id"], ["obligations", "--all"]] {
+    for refused in [["sessions", "--bogus"], ["obligations", "--bogus"]] {
         let bundle = ["--bundle", root.to_str().unwrap()];
         let args = [refused, bundle].concat().into_iter().map(String::from);
         let args: Vec<String> = args.collect();

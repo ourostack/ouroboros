@@ -23,14 +23,15 @@ use crate::ax::{
 };
 use crate::{ExecResult, Parsed, Usage, arg, daemon_error_outcome, failure, flag};
 use ouro_arc::{
-    ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_MEMORY_LIMIT,
-    MomentKind, Span, bundle_db_path, format_iso8601_utc,
+    ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_LISTED_RECORDS,
+    MAX_MEMORY_LIMIT, Moment, MomentKind, Span, bundle_db_path, format_iso8601_utc,
+    message_excerpt,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
 use ouro_daemon::{
     ConversationSummary, Daemon, DaemonError, DaemonTools, MemoryTools, PROMISE_KINDS,
-    parse_promise_ref, who_sessions_are_with,
+    parse_promise_ref, who_sent, who_sessions_are_with,
 };
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use serde_json::{Value, json};
@@ -40,6 +41,9 @@ use std::sync::Arc;
 pub(crate) const SESSIONS_DEFAULT_LIMIT: usize = 20;
 /// The most `--limit` may ask `sessions` for.
 pub(crate) const SESSIONS_MAX_LIMIT: usize = 200;
+/// The most `--limit` may ask `obligations` for: one short of what a recall lists, so the reply
+/// can say whether there are more. 200: slugger 12-30, the same as `sessions`; guess, not measured.
+pub(crate) const OBLIGATIONS_MAX_LIMIT: usize = MAX_LISTED_RECORDS - 1;
 /// Characters of one message `sessions --show` gives before cutting it.
 const MESSAGE_CHARS: usize = 2_000;
 /// Characters of one title, snippet or message on a line of text.
@@ -236,7 +240,7 @@ fn memory_tools(daemon: &Daemon, store: ArcStore) -> MemoryTools {
 /// Runs the agent's own `look_up` tool over `store` at family trust (this CLI is run by the
 /// bundle's owner) and returns its reply, which the tool has already redacted.
 fn recall(daemon: &Daemon, agent: &str, store: ArcStore, input: Value) -> Result<Value, String> {
-    let tools = memory_tools(daemon, store);
+    let tools = memory_tools(daemon, store).with_most_hits(MAX_LISTED_RECORDS);
     let call = ToolCall {
         id: CLI_SESSION.into(),
         name: "look_up".into(),
@@ -293,6 +297,82 @@ fn hit_lines(hit: &Value, with_snippet: bool) -> Vec<String> {
 /// What a search from a shell has to go by.
 const WORDS_ONLY: &str = "only these words, so what was written in others may be missing";
 
+/// The newest `limit` messages sent or received that have every word of `query`, and whether
+/// there are more. Each has the words around the match and the command that prints it whole.
+fn matching_messages(
+    daemon: &Daemon,
+    agent: &str,
+    store: &ArcStore,
+    query: &str,
+    limit: usize,
+    scope: &str,
+) -> Result<(Vec<Value>, bool), String> {
+    let redactor = daemon.redactor();
+    let sent_or_received = |m: &Moment| {
+        matches!(
+            m.kind,
+            MomentKind::Sent | MomentKind::Unconfirmed | MomentKind::Received
+        )
+    };
+    let timeline = store
+        .timeline(&Span::default())
+        .map_err(|e| e.to_string())?;
+    let mut found: Vec<(&Moment, String)> = timeline
+        .iter()
+        .filter(|m| sent_or_received(m) && message_excerpt(&m.text, query).is_some())
+        // Redacted before it is cut, since a secret cut in two no longer looks like one.
+        .filter_map(|m| Some((m, message_excerpt(&redactor.redact(&m.text), query)?)))
+        .take(limit + 1)
+        .collect();
+    let more = found.len() > limit;
+    found.truncate(limit);
+    let root = daemon.bundle().root();
+    let messages: Vec<&Moment> = found.iter().map(|(m, _)| *m).collect();
+    let sessions: Vec<&str> = messages.iter().map(|m| m.session.as_str()).collect();
+    let with = who_sessions_are_with(store, root, &sessions).map_err(|e| e.to_string())?;
+    let from = who_sent(store, root, &messages);
+    let shown = found
+        .iter()
+        .zip(with)
+        .zip(from)
+        .map(|(((m, excerpt), with), from)| {
+            let received = m.kind == MomentKind::Received;
+            // One person's chat says who wrote even when the message has no id for them.
+            let from = with
+                .as_ref()
+                .filter(|with| !with.group)
+                .map(|with| with.name.clone())
+                .or(from);
+            json!({
+                "id": m.key,
+                "session": m.session,
+                "with": with,
+                "from": if received { from } else { Some(agent.to_string()) },
+                "at": format_iso8601_utc(m.at_ms),
+                "excerpt": excerpt,
+                "whole": format!("{TOOL_NAME} sessions --message {}{scope}", shell_word(&m.key)),
+            })
+        });
+    Ok((shown.collect(), more))
+}
+
+/// A matching message as text: when, who from, which session, the words around the match, then
+/// the command that prints it whole.
+fn message_lines(message: &Value) -> [String; 3] {
+    let said = |key: &str| message[key].as_str().unwrap_or_default();
+    let from = message["from"]
+        .as_str()
+        .map(|from| format!(" from {}", clip(from, QUOTE_CHARS)))
+        .unwrap_or_default();
+    let day = said("at").split('T').next().unwrap_or_default();
+    [
+        format!("  [message {day}]{from} in session `{}`", said("session")),
+        // Already short, and cutting it again could cut the match off.
+        format!("      {}", one_line(said("excerpt"))),
+        format!("      whole: {}", said("whole")),
+    ]
+}
+
 /// `ouro-v2 memory search <query...> [--kind <kind>] [--limit N]`.
 pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     let redactor = daemon.redactor();
@@ -309,7 +389,16 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
                 agent,
                 &scope,
                 format!("nothing{within} matches `{query}`"),
-                json!({"query": query, "kind": kind, "limit": limit, "hit_count": 0, "hits": []}),
+                json!({
+                    "query": query,
+                    "kind": kind,
+                    "limit": limit,
+                    "hit_count": 0,
+                    "hits": [],
+                    "message_count": 0,
+                    "more_messages": false,
+                    "messages": [],
+                }),
                 &redactor,
             );
         }
@@ -325,8 +414,15 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     if let Some(kind) = kind {
         input["kinds"] = json!([kind]);
     }
-    let mut reply = match recall(daemon, agent, store, input) {
-        Ok(reply) => reply,
+    // Messages are no kind of memory, so --kind leaves them out.
+    let messages = match kind {
+        Some(_) => Ok((Vec::new(), false)),
+        None => matching_messages(daemon, agent, &store, &query, limit, &scope),
+    };
+    let searched = messages
+        .and_then(|messages| recall(daemon, agent, store, input).map(|reply| (reply, messages)));
+    let (mut reply, (messages, more_messages)) = match searched {
+        Ok(searched) => searched,
         Err(problem) => {
             return finish(
                 store_failure("memory search", problem, daemon),
@@ -343,16 +439,32 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     reply["limit"] = json!(limit);
     reply["db_present"] = json!(true);
 
-    let summary = match hits.len() {
-        0 => format!("nothing{within} matches `{shown_query}`"),
-        1 => format!("1 memory{within} matches `{shown_query}`"),
-        n => format!("{n} memories{within} match `{shown_query}`"),
+    reply["message_count"] = json!(messages.len());
+    reply["more_messages"] = json!(more_messages);
+    reply["messages"] = json!(messages);
+
+    let memories = count(hits.len(), "memory", "memories");
+    let said = count(messages.len(), "message", "messages");
+    let found = match (hits.len(), messages.len()) {
+        (0, 0) => "nothing".to_string(),
+        (_, 0) => memories,
+        (0, _) => said,
+        _ => format!("{memories} and {said}"),
     };
+    let matches = if hits.len() + messages.len() > 1 {
+        "match"
+    } else {
+        "matches"
+    };
+    let summary = format!("{found}{within} {matches} `{shown_query}`");
     let mut lines = Vec::new();
-    if hits.is_empty() {
-        // Recall already falls back to any one word matching, so fewer words find no more.
+    // Recall already falls back to any one word matching, so fewer words find no more memories.
+    let fewer = kind.is_none() && messages.is_empty() && shown_query.contains(' ');
+    if hits.is_empty() && messages.is_empty() {
         let widen = if kind.is_some() {
             "try other words, or drop --kind"
+        } else if fewer {
+            "try other words, or fewer, since a message is found only when it has them all"
         } else {
             "try other words"
         };
@@ -365,6 +477,23 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         for hit in &hits {
             lines.extend(hit_lines(hit, true));
         }
+        for message in &messages {
+            lines.extend(message_lines(message));
+        }
+        if more_messages {
+            let see = if limit < MAX_MEMORY_LIMIT {
+                format!("`--limit {MAX_MEMORY_LIMIT}` shows up to {MAX_MEMORY_LIMIT}")
+            } else {
+                "add a word to narrow them".to_string()
+            };
+            lines.push(format!("  … and more messages; {see}"));
+        }
+        if fewer {
+            lines.push(
+                "No message has all of these words; fewer may find one. Who sent it isn't searched."
+                    .to_string(),
+            );
+        }
         lines.push(format!("Searched {WORDS_ONLY}."));
     }
     let mut out = OutcomeBuilder::done("memory search", &summary);
@@ -372,7 +501,7 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     out.postcondition = Postcondition {
         checked: true,
         holds: Some(true),
-        how: "refreshed state/ouro.db's memory index, searched it for every word, then ranked its lines for warnings and close matches; open or closed state comes from each canonical record".into(),
+        how: "refreshed state/ouro.db's memory index, searched it for every word, then ranked its lines for warnings and close matches; open or closed state comes from each canonical record; without --kind, also looked for every word in each message the journal has as sent or received".into(),
     };
     out.data = Some(reply);
     out.next = Vec::new();
@@ -382,7 +511,7 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
                 "{TOOL_NAME} memory search {}{scope} --json",
                 shell_word(&shown_query)
             ),
-            "search every kind of memory",
+            "search every kind of memory, and messages",
         ));
     }
     finish(out, &lines.join("\n"), &redactor)
@@ -702,7 +831,7 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     // One more than asked for, so the reply can say whether there are more.
     let mut input = json!({
         "kinds": [KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER],
-        "limit": (limit + 1).min(MAX_MEMORY_LIMIT),
+        "limit": limit + 1,
     });
     match status {
         "pending" => input["status"] = json!("open"),
@@ -723,14 +852,7 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         }
     };
     let mut promises = reply["hits"].as_array().cloned().unwrap_or_default();
-    // At the cap one recall cannot tell whether more are left.
-    let more = if promises.len() > limit {
-        Some(true)
-    } else if promises.len() == MAX_MEMORY_LIMIT {
-        None
-    } else {
-        Some(false)
-    };
+    let more = promises.len() > limit;
     promises.truncate(limit);
     for promise in &mut promises {
         let lane = if promise["kind"] == KIND_OBLIGATIONS_INNER {
@@ -763,14 +885,21 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         for promise in &promises {
             lines.extend(hit_lines(promise, false));
         }
-        match more {
-            Some(true) => lines.push(format!(
-                "  … and more; `--limit {MAX_MEMORY_LIMIT}` shows up to {MAX_MEMORY_LIMIT}"
-            )),
-            None => lines.push(format!(
-                "  … {MAX_MEMORY_LIMIT} is the most one list shows and there may be more; --friend or --status narrows it"
-            )),
-            Some(false) => {}
+        if more {
+            if limit < OBLIGATIONS_MAX_LIMIT {
+                lines.push(format!(
+                    "  … and more; `--limit {OBLIGATIONS_MAX_LIMIT}` shows up to {OBLIGATIONS_MAX_LIMIT}"
+                ));
+            } else {
+                let narrow = if friend.is_none() {
+                    "; --friend narrows it"
+                } else {
+                    ""
+                };
+                lines.push(format!(
+                    "  … and more; showing {n}, the most one list shows{narrow}"
+                ));
+            }
         }
     }
 
@@ -801,16 +930,28 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         "obligations": &promises,
     }));
     out.next = Vec::new();
-    match more {
-        Some(true) => out.next.push(next_step(
-            format!("{TOOL_NAME} obligations{repeat} --limit {MAX_MEMORY_LIMIT}{scope} --json"),
-            format!("see up to {MAX_MEMORY_LIMIT} of them"),
-        )),
-        None if friend.is_none() => out.next.push(next_step(
+    if more && limit < OBLIGATIONS_MAX_LIMIT {
+        out.next.push(next_step(
+            format!(
+                "{TOOL_NAME} obligations{repeat} --limit {OBLIGATIONS_MAX_LIMIT}{scope} --json"
+            ),
+            format!("see up to {OBLIGATIONS_MAX_LIMIT} of them"),
+        ));
+    } else if more && friend.is_none() {
+        out.next.push(next_step(
             format!("{TOOL_NAME} obligations{repeat} --friend <friend-id>{scope} --json"),
             "narrow the list to one friend's promises",
-        )),
-        _ => {}
+        ));
+    } else if more && status == "all" {
+        out.next.push(next_step(
+            format!(
+                "{TOOL_NAME} obligations --status pending{} --limit {limit}{scope} --json",
+                friend
+                    .map(|f| format!(" --friend {}", shell_word(f)))
+                    .unwrap_or_default()
+            ),
+            "narrow the list to open promises",
+        ));
     }
     if let Some(id) = promises.first().and_then(|promise| promise["id"].as_str()) {
         out.next.push(next_step(
