@@ -731,7 +731,22 @@ impl ModelExecutor for Thinker {
 
 /// `send_message`, `shell`, `set_effort` and `rest`; keeps each call but the last's.
 #[derive(Default)]
-struct Kept(Mutex<Vec<(String, Value)>>, CancelToken);
+struct Kept {
+    calls: Mutex<Vec<(String, Value)>>,
+    turn: CancelToken,
+    sink: MemorySink,
+    /// What they were shown or sent, each with how many rows of the first request there were then.
+    got: Mutex<Vec<(String, usize)>>,
+}
+
+impl Kept {
+    fn they_get(&self, text: &str) {
+        let rows = self.sink.names();
+        let rows = rows.iter().filter(|n| n.starts_with("first_request_"));
+        let got = (text.to_string(), rows.count());
+        self.got.lock().unwrap().push(got);
+    }
+}
 
 impl ToolExecutor for Kept {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
@@ -748,10 +763,16 @@ impl ToolExecutor for Kept {
             return ToolOutcome::ok("rested");
         }
         if call.input["command"] == "stop" {
-            self.1.cancel();
+            self.turn.cancel();
+        }
+        if call.input["command"] == "slow" {
+            std::thread::sleep(SLOW);
+        }
+        if call.name == "send_message" {
+            self.they_get(call.input["text"].as_str().unwrap());
         }
         let kept = (call.name.clone(), call.input.clone());
-        self.0.lock().unwrap().push(kept);
+        self.calls.lock().unwrap().push(kept);
         if call.name == "set_effort" {
             return ToolOutcome::ok(ouro_core::effort::effort_set(Effort::Max, true));
         }
@@ -767,6 +788,9 @@ struct Ran {
     shown: String,
     /// What its records say of the word, each with the turn's id.
     told: Vec<String>,
+    /// What they say of the request that went on beside it, and when that was.
+    beside: Vec<(String, u64)>,
+    got: Vec<(String, usize)>,
 }
 
 /// Runs a turn whose first word is due after `within`.
@@ -807,22 +831,24 @@ fn speak_on(
         word_follows: !within.is_zero(),
         stepped: Mutex::default(),
     };
-    let tools = Kept(Mutex::default(), cancel.clone());
-    let (hooks, policy, approvals, sink) = (
+    let tools = Kept {
+        turn: cancel.clone(),
+        ..Kept::default()
+    };
+    let (hooks, policy, approvals) = (
         Hooks::empty(),
         PolicyEngine::default(),
         MemoryApprovalStore::default(),
-        MemorySink::default(),
     );
     let (redactor, rng) = (SecretRedactor::new(), SeqRng::default());
-    let clock = ManualClock::new(0);
+    let clock = ManualClock::new(BEGAN);
     let deps = TurnDeps {
         model: &model,
         tools: &tools,
         hooks: &hooks,
         policy: &policy,
         approvals: &approvals,
-        telemetry: &sink,
+        telemetry: &tools.sink,
         redactor: &redactor,
         clock: &clock,
         rng: &rng,
@@ -833,16 +859,22 @@ fn speak_on(
     cfg.rest_enabled = true;
     cfg.waiting = Some(Waiting {
         word_within: Some(within),
+        wait: Wait::since(BEGAN),
         ..waiting
     });
     let (mut history, mut shown) = (Vec::new(), String::new());
     let go = Message::user_text("When is my train?");
     let out = if streams {
-        run_turn_streaming(&deps, &cfg, &mut history, go, &mut |text| shown += text)
+        run_turn_streaming(&deps, &cfg, &mut history, go, &mut |text| {
+            tools.they_get(text);
+            shown += text;
+        })
     } else {
         run_turn(&deps, &cfg, &mut history, go)
     };
-    out.unwrap();
+    // A block with no model to stand in ends the turn.
+    let blocked = matches!(&out, Err(TurnError::Model(ModelError::Refused(_))));
+    assert!(out.is_ok() || blocked, "{out:?}");
     assert!(
         model.words.lock().unwrap().is_empty(),
         "a word wasn't asked for"
@@ -851,16 +883,24 @@ fn speak_on(
         model.steps.lock().unwrap().is_empty(),
         "the turn ended early"
     );
-    let events = sink.events();
-    let word = events.iter().filter(|e| e.name.starts_with("first_word_"));
-    let told = word.map(|e| {
-        assert_eq!(e.attrs["turn_id"], events[0].attrs["turn_id"]);
-        e.name["first_word_".len()..].to_string()
-    });
+    let events = tools.sink.events();
+    let of = |kind: &str| -> Vec<_> {
+        let found = (events.iter()).filter_map(|e| Some((e, e.name.strip_prefix(kind)?)));
+        let of_this_turn = found.map(|(e, rest)| {
+            assert_eq!(e.attrs["turn_id"], events[0].attrs["turn_id"]);
+            (rest.to_string(), e.ts_ms)
+        });
+        of_this_turn.collect()
+    };
     Ran {
-        told: told.collect(),
+        told: of("first_word_")
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect(),
+        beside: of("first_request_"),
         history,
-        calls: tools.0.into_inner().unwrap(),
+        calls: tools.calls.into_inner().unwrap(),
+        got: tools.got.into_inner().unwrap(),
         answered: model.answered.into_inner().unwrap(),
         shown,
     }
@@ -874,6 +914,11 @@ fn names(ran: &Ran) -> Vec<&str> {
     ran.calls.iter().map(|(name, _)| name.as_str()).collect()
 }
 
+/// Late enough that no busy machine's turn goes back past 0.
+const BEGAN: u64 = 3_600_000;
+const SLOW: Duration = Duration::from_millis(50);
+/// Long enough for a request to fail, or answer, before a word is due.
+const UNHURRIED: Duration = Duration::from_millis(500);
 const SOON: Duration = Duration::from_millis(20);
 const LATER: Duration = Duration::from_secs(600);
 const WORD: (bool, Option<Effort>) = (true, Some(Effort::Low));
@@ -960,6 +1005,119 @@ fn the_record_says_whose_words_reached_them() {
     assert_eq!(ran.told, ["due", "from_turn"]);
     let quick = speak(ari(false), LATER, vec![], vec![text()]);
     assert!(quick.told.is_empty());
+}
+
+/// Whether it was worth keeping can't be told from whose words went out.
+#[test]
+fn the_record_says_what_became_of_the_request_beside_the_word() {
+    let blocked = || Fails(blocked_for_now());
+    let once_begun = |answer| OnceWordBegan(Box::new(answer));
+    for streams in [false, true] {
+        let more = || Says(words_with_more(streams).remove(0));
+        let whole = || Says(says("At 4."));
+        let kinds = |ran: Ran| -> Vec<String> {
+            // When it was asked, which was before the turn came to put it down.
+            assert!(ran.beside[0].1 < BEGAN, "{:?}", ran.beside);
+            ran.beside.into_iter().map(|(kind, _)| kind).collect()
+        };
+        let told = |words, mut steps: Vec<Answer>| {
+            // Where text isn't shown live, it is handed back to be sent.
+            if !streams && steps.len() > 1 {
+                steps.push(Says(rest()));
+            }
+            kinds(speak(ari(streams), SOON, words, steps))
+        };
+        let answered = told(vec![more()], vec![once_begun(whole())]);
+        assert_eq!(answered, ["asked", "answered"]);
+        let stopped = told(vec![more()], vec![once_begun(blocked()), whole()]);
+        assert_eq!(stopped, ["asked", "stopped"]);
+        let invalid = Fails(ModelError::InvalidRequest("no".into()));
+        let failed = told(vec![more()], vec![once_begun(invalid), whole()]);
+        assert_eq!(failed, ["asked", "failed"]);
+        let silent = once_begun(Says(vec![ModelEvent::Stop(StopReason::EndTurn)]));
+        let silent = told(vec![more()], vec![silent, whole()]);
+        assert_eq!(silent, ["asked", "said_nothing"]);
+        for quiet in [rest(), says("NO_REPLY")] {
+            let rested = told(vec![more()], vec![once_begun(Says(quiet)), whole()]);
+            assert_eq!(rested, ["asked", "rested"]);
+        }
+        let begun_then = |stop| {
+            let events = vec![ModelEvent::TextDelta("At ".into()), ModelEvent::Stop(stop)];
+            once_begun(Says(events))
+        };
+        let refusal = StopReason::Other("refusal".into());
+        let ran = speak_on(
+            CancelToken::new(),
+            ari(streams),
+            SOON,
+            vec![more()],
+            vec![begun_then(refusal)],
+        );
+        assert_eq!(kinds(ran), ["asked", "stopped"]);
+        // The stand-in's own request, after one that was blocked before a word was due.
+        let steps = vec![blocked(), once_begun(whole())];
+        let stand_in = speak(ari(streams), UNHURRIED, vec![more()], steps);
+        assert_eq!(kinds(stand_in), ["asked", "answered"]);
+        let all = Says(calls("At 4.", &[("r", "rest", json!({}))]));
+        let nothing_promised = told(vec![all], vec![Silence]);
+        assert_eq!(nothing_promised, ["asked", "let_go_nothing_promised"]);
+        let handed_over = told(vec![blocked(), more()], vec![Silence, whole()]);
+        assert_eq!(handed_over, ["asked", "let_go_turn_handed_over"]);
+        let ended = told(vec![IsStopped], vec![Silence]);
+        assert_eq!(ended, ["asked", "let_go_turn_went_on"]);
+        let wrote = SaysAsTheyWrite(words_with_more(streams).remove(0));
+        let steps = vec![Silence, Silence, Says(rest())];
+        let within = Duration::from_millis(150);
+        let ran = speak(ari(streams), within, vec![wrote, whole()], steps);
+        let (wrote, then) = ("let_go_more_to_read", "let_go_nothing_promised");
+        assert_eq!(kinds(ran), ["asked", wrote, "asked", then]);
+        let (words, mut steps) = (vec![more()], vec![Silence, whole()]);
+        steps.extend((!streams).then(|| Says(rest())));
+        let ran = speak_on(news_for_who_waits(), ari(streams), SOON, words, steps);
+        assert_eq!(kinds(ran), ["asked", "let_go_read_news"]);
+    }
+    let quick = speak(ari(false), LATER, vec![], vec![Says(says("At 4."))]);
+    assert!(quick.beside.is_empty());
+}
+
+/// The rows are written late, and each says when the thing itself happened.
+#[test]
+fn the_record_of_the_request_beside_a_word_keeps_its_own_times() {
+    let slow = || calls("", &[("s", "shell", json!({"command": "slow"}))]);
+    let more = || words_with_more(false).remove(0);
+    let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap();
+    let times = |ran: Ran, how: &str| match &ran.beside[..] {
+        [(_, asked), (became, at)] if became == how => (*asked, *at),
+        other => panic!("{other:?}"),
+    };
+    // It thought for a while, and began to answer before its slow call ran.
+    let answer = OnceWordBegan(Box::new(SaysSlowly(SOON, slow())));
+    let steps = vec![answer, Says(rest())];
+    let ran = speak(ari(false), SOON, vec![Says(more())], steps);
+    let (asked, answered) = times(ran, "answered");
+    // Each is rounded to a millisecond.
+    assert!(asked + ms(SOON * 2) <= answered + 1, "{asked}, {answered}");
+    // They wrote, so it was let go before the next answer's slow call ran.
+    let words = vec![SaysAsTheyWrite(more())];
+    let steps = vec![Silence, Says(slow()), Says(rest())];
+    let ran = speak(ari(false), UNHURRIED, words, steps);
+    let (_, let_go) = times(ran, "let_go_more_to_read");
+    for at in [answered, let_go] {
+        assert!(at + ms(SLOW) <= BEGAN + 1, "when it was written: {at}");
+    }
+}
+
+/// Each row is a write to the disk.
+#[test]
+fn the_answer_goes_out_before_what_became_of_it_is_put_down() {
+    for streams in [false, true] {
+        let word = Says(words_with_more(streams).remove(0));
+        let answer = OnceWordBegan(Box::new(Says(says("At 4."))));
+        let ran = speak(ari(streams), SOON, vec![word], vec![answer]);
+        let answer = ran.got.iter().find(|(text, _)| text.contains("At 4."));
+        assert_eq!(answer.unwrap().1, 0, "{:?}", ran.got);
+        assert_eq!(ran.beside.len(), 2);
+    }
 }
 
 #[test]
@@ -1349,20 +1507,22 @@ fn a_stop_ends_both_requests() {
     assert!(ran.answered.is_empty());
 }
 
+fn blocked_for_now() -> ModelError {
+    ModelError::RefusedForNow {
+        category: "cyber".into(),
+        fallback: Box::new(ModelFallback {
+            from: "test-model".into(),
+            to: "older-model".into(),
+            answered: false,
+            tried: Vec::new(),
+            then: Vec::new(),
+        }),
+    }
+}
+
 #[test]
 fn a_model_that_blocks_either_request_hands_the_turn_on() {
-    let blocked = || {
-        Fails(ModelError::RefusedForNow {
-            category: "cyber".into(),
-            fallback: Box::new(ModelFallback {
-                from: "test-model".into(),
-                to: "older-model".into(),
-                answered: false,
-                tried: Vec::new(),
-                then: Vec::new(),
-            }),
-        })
-    };
+    let blocked = || Fails(blocked_for_now());
     for streams in [false, true] {
         let word = || Says(words_with_more(streams).remove(0));
         // Where text isn't shown live, it is handed back to be sent.

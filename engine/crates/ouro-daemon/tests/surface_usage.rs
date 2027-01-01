@@ -720,6 +720,8 @@ fn how_a_first_word_ended_is_kept_with_its_turn_and_nothing_else() {
         ("engine", "first_word_due", Level::Info),
         ("providers", "silent_chat_discarded_usage", Level::Warn),
         ("engine", "first_word_from_word_step", Level::Info),
+        ("engine", "first_request_asked", Level::Info),
+        ("engine", "first_request_stopped", Level::Info),
     ];
     let _turn = Turn::enter(Some(turn_42()));
     for (component, name, level) in kept {

@@ -551,7 +551,8 @@ impl TelemetrySink for LedgerSink {
                     | "first_word_from_turn"
                     | "first_word_none"
             ) | ("providers", "silent_chat_discarded_usage")
-        );
+        ) || event.component == "engine"
+            && event.name.starts_with("first_request_");
         let preparation = event.preparation_summary();
         let persist = of_a_turn || preparation.is_some() || event.level >= Level::Warn;
         let mut summary = TelemetryEvent::new(
