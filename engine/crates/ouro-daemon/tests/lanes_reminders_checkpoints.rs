@@ -265,15 +265,24 @@ impl Connector for DuplexConnector {
 }
 
 #[derive(Default)]
-struct CaptureHandler(Mutex<Vec<OutboundParams>>);
+struct CaptureHandler {
+    sent: Mutex<Vec<OutboundParams>>,
+    unconfirmed: Mutex<Option<String>>,
+}
 
 impl SenseHandler for CaptureHandler {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        let mut sent = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        let unconfirmed = self.unconfirmed.lock().unwrap();
+        let unsure = unconfirmed.as_ref() == Some(&p.conversation_id);
         sent.push(p);
         Ok(DeliveryReceipt {
             external_message_id: format!("teams-msg-{}", sent.len()),
-            delivered_at: 1_000,
+            delivered_at: if unsure {
+                ouro_sense_sdk::DELIVERY_UNCONFIRMED
+            } else {
+                1_000
+            },
             other_message_ids: vec![],
         })
     }
@@ -313,7 +322,11 @@ impl TeamsSense {
     }
 
     pub(crate) fn sent(&self) -> Vec<OutboundParams> {
-        self.handler.0.lock().unwrap().clone()
+        self.handler.sent.lock().unwrap().clone()
+    }
+
+    pub(crate) fn leave_unconfirmed(&self, chat: &str) {
+        *self.handler.unconfirmed.lock().unwrap() = Some(chat.into());
     }
 
     pub(crate) fn close(self, daemon: &Daemon) {

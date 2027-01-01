@@ -5,11 +5,11 @@
 // parser source never mentions is a door of its own. Any other entry point is one door, and
 // the words its argv is compared with at the first position, in the module and the functions it passes argv to, are
 // its subcommands. Those are read from the syntax tree only: nothing here is run.
-import { join, relative, resolve } from "node:path";
+import { posix, resolve } from "node:path";
 import ts from "typescript";
 import type { Door, WalkerOptions, WalkResult } from "../types.mts";
 import { applyCards, loadCards, Raises } from "./cli-cards.mts";
-import { sourceFiles } from "./source-files.mts";
+import { repoPath, sourceFiles } from "./source-files.mts";
 import { nextWords, Sources } from "./ts-argv.mts";
 
 const SOURCE = /\.[cm]?ts$/;
@@ -93,14 +93,14 @@ export async function walkArgvEntries(opts: WalkerOptions): Promise<WalkResult> 
     product: opts.product,
     name,
     description: "",
-    file: relative(opts.root, file),
+    file: repoPath(opts.root, file),
     line,
     card: null,
     evidence: { confirmed: false, kinds: [] },
   });
   for (const [path, read] of entries) {
     const sf = sources.file(path);
-    const built = join(opts.module, relative(dir, path)).replace(/ts$/, "js");
+    const built = posix.join(opts.module, repoPath(dir, path)).replace(/ts$/, "js");
     const name = `node ${built}`;
     const parserWords = claimed.get(path);
     if (!parserWords) doors.push(door(name, path, sf.getLineAndCharacterOfPosition(read.getStart(sf)).line + 1));

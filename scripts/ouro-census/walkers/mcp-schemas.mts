@@ -10,10 +10,11 @@
 // that declares any tool card must export `serverErrors` with an `unknown-door` card and raise that code too.
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { join, relative, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import ts from "typescript";
 import type { Door, DoorCard, WalkerOptions, WalkResult } from "../types.mts";
 import { isCard } from "./literals.mts";
+import { repoPath } from "./source-files.mts";
 
 const isText = (node: ts.Node): node is ts.StringLiteral | ts.NoSubstitutionTemplateLiteral => ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node);
 
@@ -54,7 +55,7 @@ interface Schema {
 
 export async function walkMcpSchemas(opts: WalkerOptions): Promise<WalkResult> {
   const sourcePath = resolve(opts.root, opts.source);
-  const file = relative(opts.root, sourcePath);
+  const file = repoPath(opts.root, sourcePath);
   const require = createRequire(join(opts.root, "package.json"));
   const loaded = require(resolve(opts.root, opts.module)) as { getToolSchemas?: unknown; listTools?: unknown; serverErrors?: unknown };
   if (typeof loaded.getToolSchemas !== "function") {

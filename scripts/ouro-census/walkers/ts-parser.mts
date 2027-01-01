@@ -15,10 +15,11 @@
 // The cross-check: every kind of the command type must be returned by a confirmed path, or sit in the branch of an
 // unconfirmed leaf path. A kind reached neither way is an `unwalked` gap at its line in the type.
 import { createRequire } from "node:module";
-import { join, relative, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import ts from "typescript";
 import type { Door, Gap, WalkerOptions, WalkResult } from "../types.mts";
 import { applyCards, loadCards, Raises, serverErrorsCheck } from "./cli-cards.mts";
+import { repoPath } from "./source-files.mts";
 import { type Comparison, expand, inside, nextWords, type Scope, Sources } from "./ts-argv.mts";
 
 const MAX_DEPTH = 6;
@@ -224,7 +225,7 @@ export async function walkTsParser(opts: WalkerOptions): Promise<WalkResult> {
       product: opts.product,
       name: id,
       description: "",
-      file: relative(opts.root, c.first.file),
+      file: repoPath(opts.root, c.first.file),
       line: c.first.line,
       card: null,
       evidence: { confirmed: c.returned, kinds: reach.sort() },
@@ -259,9 +260,9 @@ export async function walkTsParser(opts: WalkerOptions): Promise<WalkResult> {
   }
   const unwalked: Gap[] = [...kinds]
     .filter(([kind]) => !reached.has(kind))
-    .map(([kind, at]): Gap => ({ id: `cli:kind ${kind}`, kind: "cli", file: relative(opts.root, at.file), line: at.line, walker: "ts-parser", reasons: ["no walked path returns this kind"] }));
+    .map(([kind, at]): Gap => ({ id: `cli:kind ${kind}`, kind: "cli", file: repoPath(opts.root, at.file), line: at.line, walker: "ts-parser", reasons: ["no walked path returns this kind"] }));
   for (const u of unread) {
-    unwalked.push({ id: `cli:type ${u.text}`, kind: "cli", file: relative(opts.root, u.file), line: u.line, walker: "ts-parser", reasons: ["the kind cross-check can't read this member's kind as string literals"] });
+    unwalked.push({ id: `cli:type ${u.text}`, kind: "cli", file: repoPath(opts.root, u.file), line: u.line, walker: "ts-parser", reasons: ["the kind cross-check can't read this member's kind as string literals"] });
   }
   return { doors, errors, unwalked };
 }

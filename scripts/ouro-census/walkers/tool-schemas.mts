@@ -40,11 +40,11 @@
 // door's file or a `handlers` file (the dispatcher).
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 import ts from "typescript";
 import type { Door, DoorCard, Gap, WalkerOptions, WalkResult } from "../types.mts";
 import { literalsOutsideCards } from "./literals.mts";
-import { sourceFiles } from "./source-files.mts";
+import { repoPath, sourceFiles } from "./source-files.mts";
 
 const SOURCE = /\.[cm]?tsx?$/;
 const NOT_SOURCE = /\.d\.[cm]?ts$|\.(test|spec)\.[cm]?tsx?$/;
@@ -598,13 +598,13 @@ interface Definition {
 
 /** What the built module beside a source file exports: definitions and bare schemas by name, and sidecar cards. */
 function loadBuilt(root: string, path: string): { byName: Map<string, Definition>; cards: Map<string, DoorCard> } | string {
-  if (!existsSync(path)) return `${relative(root, path)} is missing; build the product before the census runs.`;
+  if (!existsSync(path)) return `${repoPath(root, path)} is missing; build the product before the census runs.`;
   const require = createRequire(join(root, "package.json"));
   let loaded: Record<string, unknown>;
   try {
     loaded = require(path) as Record<string, unknown>;
   } catch (error) {
-    return `${relative(root, path)} can't be loaded: ${(error as Error).message.split("\n")[0]}`;
+    return `${repoPath(root, path)} can't be loaded: ${(error as Error).message.split("\n")[0]}`;
   }
   const byName = new Map<string, Definition>();
   const cards = new Map<string, DoorCard>();
@@ -690,7 +690,7 @@ export async function walkToolSchemas(opts: WalkerOptions): Promise<WalkResult> 
 
   for (const path of sources) {
     const sf = parse(path);
-    const file = relative(opts.root, path);
+    const file = repoPath(opts.root, path);
     const lineOf = (n: ts.Node): number => lineIn(sf, n);
     // The type's text; undefined when there's no `type`, null when the census can't read it.
     const typeText = (o: ts.ObjectLiteralExpression): string | null | undefined => {
@@ -812,14 +812,14 @@ export async function walkToolSchemas(opts: WalkerOptions): Promise<WalkResult> 
     }
     const sites: { sf: ts.SourceFile; file: string; local: string; namespace: boolean }[] = [{ sf: f.sf, file: f.file, local: called, namespace: false }];
     if (isExported(f.fn, f.sf, called)) {
-      sites.push(...importsOf(f.path, called).map((i) => ({ ...i, file: relative(opts.root, i.path) })));
+      sites.push(...importsOf(f.path, called).map((i) => ({ ...i, file: repoPath(opts.root, i.path) })));
       // A re-export hands the factory on under a module the census doesn't follow.
       for (const path of sources) {
         const sf = parse(path);
         for (const st of sf.statements) {
           if (!ts.isExportDeclaration(st) || !st.moduleSpecifier || !ts.isStringLiteral(st.moduleSpecifier) || !resolvesTo(path, st.moduleSpecifier.text, f.path)) continue;
           if (st.exportClause && ts.isNamedExports(st.exportClause) && !st.exportClause.elements.some((e) => (e.propertyName ?? e.name).text === called)) continue;
-          gapAt(relative(opts.root, path), lineIn(sf, st), called, `name: the factory ${called} is re-exported here, and the census follows only direct imports`, f.approvalLine);
+          gapAt(repoPath(opts.root, path), lineIn(sf, st), called, `name: the factory ${called} is re-exported here, and the census follows only direct imports`, f.approvalLine);
         }
       }
     }
@@ -881,7 +881,7 @@ export async function walkToolSchemas(opts: WalkerOptions): Promise<WalkResult> 
           if (p.sources === undefined) return;
           if (!argumentTraced(n.expression.expression, 0, true))
             gapAt(
-              relative(opts.root, path),
+              repoPath(opts.root, path),
               lineIn(sf, n),
               n.getText(sf),
               `name: passthrough ${p.spec} is passed to .map here over what isn't traced to ${declared}, so its name may not come from a connected server`,
@@ -899,7 +899,7 @@ export async function walkToolSchemas(opts: WalkerOptions): Promise<WalkResult> 
               : n.arguments.some((a) => impureRead(a))
                 ? "what isn't only the caller's parameters"
                 : null;
-        if (why) gapAt(relative(opts.root, path), lineIn(sf, n), n.getText(sf), `name: passthrough ${p.spec} is called here with ${why}, so its name may not come from a connected server`);
+        if (why) gapAt(repoPath(opts.root, path), lineIn(sf, n), n.getText(sf), `name: passthrough ${p.spec} is called here with ${why}, so its name may not come from a connected server`);
       };
       visit(sf);
     }
@@ -927,7 +927,7 @@ export async function walkToolSchemas(opts: WalkerOptions): Promise<WalkResult> 
   const built = new Map<string, ReturnType<typeof loadBuilt>>();
   const builtFor = (file: string) => {
     if (!built.has(file)) {
-      const out = join(opts.module, relative(opts.source, file)).replace(/\.([cm]?)tsx?$/, (_, m: string) => `.${m}js`);
+      const out = posix.join(opts.module, repoPath(opts.source, file)).replace(/\.([cm]?)tsx?$/, (_, m: string) => `.${m}js`);
       const result = loadBuilt(opts.root, resolve(opts.root, out));
       if (typeof result === "string") errors.push(`tool-schemas: ${result}`);
       built.set(file, result);
@@ -993,7 +993,7 @@ export async function walkToolSchemas(opts: WalkerOptions): Promise<WalkResult> 
       const owner = doors.find((d) => d.id === `tool:${tool.name}`)!;
       // The resolver gates this tool, so the tool asks for approval whatever its own policy says.
       owner.evidence = { ...owner.evidence, approval: true };
-      doors.push({ id: `approval:${tool.name} via ${a.fn}`, kind: "approval", product: opts.product, name: tool.name, description: owner.description, file: relative(opts.root, path), line: lineIn(sf, side), card: owner.card, evidence: { approval: true }, declaredBy: owner.id });
+      doors.push({ id: `approval:${tool.name} via ${a.fn}`, kind: "approval", product: opts.product, name: tool.name, description: owner.description, file: repoPath(opts.root, path), line: lineIn(sf, side), card: owner.card, evidence: { approval: true }, declaredBy: owner.id });
     };
     // A list the resolver checks the name against: an array literal, or a same-file const holding one or a Set of one.
     const param = fn.parameters[0] && ts.isIdentifier(fn.parameters[0].name) ? fn.parameters[0].name.text : null;

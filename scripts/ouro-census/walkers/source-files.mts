@@ -5,11 +5,17 @@
 // A skipped folder is reported as excluded, so the census still shows what it left out.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import type { WalkerOptions } from "../types.mts";
 
 const SKIP_DIRS = new Set(["node_modules", "__tests__", "fixtures"]);
 const LOCK = "upstream-sources.lock.json";
+
+/**
+ * A file's path from `root`, with forward slashes on every system: a door's id and file, and a gap's, are compared with
+ * a baseline written on another machine, so they can't carry Windows' separator.
+ */
+export const repoPath = (root: string, path: string): string => relative(root, path).split(sep).join("/");
 
 export interface SourceFiles {
   files: string[];
@@ -50,7 +56,7 @@ export function sourceFiles(opts: Pick<WalkerOptions, "root" | "source" | "skip"
   const pins = opts.skip?.length ? pinned(opts.root) : new Map<string, string>();
   for (const folder of opts.skip ?? []) {
     const path = resolve(opts.root, folder);
-    const name = relative(opts.root, path);
+    const name = repoPath(opts.root, path);
     const inside = relative(dir, path);
     if (inside === "" || inside.startsWith("..") || !existsSync(path) || !statSync(path).isDirectory()) {
       errors.push(`${walker}: skip ${folder} isn't a folder under ${opts.source}. Fix: remove it from the config, or name the folder the vendored code is in.`);
@@ -59,7 +65,7 @@ export function sourceFiles(opts: Pick<WalkerOptions, "root" | "source" | "skip"
     if (skipped.has(path)) continue;
     const unpinned = list(path, new Set()).filter((file) => pins.get(file) !== createHash("sha256").update(readFileSync(file)).digest("hex"));
     if (unpinned.length > 0) {
-      errors.push(`${walker}: skip ${name} holds ${relative(opts.root, unpinned[0]!)}, which ${LOCK} doesn't pin at its current sha256. Fix: vendor the folder through ${LOCK}, or drop the skip so its doors count.`);
+      errors.push(`${walker}: skip ${name} holds ${repoPath(opts.root, unpinned[0]!)}, which ${LOCK} doesn't pin at its current sha256. Fix: vendor the folder through ${LOCK}, or drop the skip so its doors count.`);
       continue;
     }
     skipped.add(path);
