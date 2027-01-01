@@ -241,11 +241,16 @@ fn cell(reply: &str) -> String {
     reply
         .replace('&', "&amp;")
         .replace('<', "&lt;")
+        .replace('`', "&#96;")
         .replace('|', "&#124;")
+        .replace("  ", "&nbsp;&nbsp;")
         .replace('\n', "<br>")
 }
 
 #[test]
 fn a_sketch_keeps_its_rows_and_dividers() {
-    assert_eq!(cell("A|B\nC|D"), "A&#124;B<br>C&#124;D");
+    assert_eq!(
+        cell("```\nA  |B\nC  |D\nE  |F\n```"),
+        "&#96;&#96;&#96;<br>A&nbsp;&nbsp;&#124;B<br>C&nbsp;&nbsp;&#124;D<br>E&nbsp;&nbsp;&#124;F<br>&#96;&#96;&#96;"
+    );
 }

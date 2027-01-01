@@ -3655,7 +3655,7 @@ fn a_backup_reporting_for_family_is_mentioned_once_across_jobs_and_chat() {
 
 #[test]
 fn the_latest_preference_in_a_burst_reaches_the_next_turn() {
-    let w = nora_asked_with(
+    let mut w = nora_asked_with(
         |_, _| Ok(say("Tram A.")),
         |request| {
             let prompt = newest_prompt(request);
@@ -3663,8 +3663,21 @@ fn the_latest_preference_in_a_burst_reaches_the_next_turn() {
                 .then(|| Ok(say("Understood.")))
         },
     );
+    w.teams.take().unwrap().close(&w.daemon);
+    let host =
+        ouro_daemon::build_sense_host(w.daemon.clone(), w.model.clone(), LaneName::Outward, vec![])
+            .unwrap();
+    let caps = ouro_sense_sdk::Capabilities {
+        typing: true,
+        ..Default::default()
+    };
+    w.teams = Some(TeamsSense::with_capabilities(
+        &w.daemon, &w.root, host, caps,
+    ));
+    let before = w.model.requests().len();
     w.teams().nora_sends("msg-8", "Less detail");
     w.teams().nora_writes("msg-9", "More");
+    assert_eq!(w.model.requests().len(), before + 1, "one gathered turn");
     w.teams().nora_writes("msg-10", "And the return trip?");
     let requests = w.model.requests();
     let prompt = newest_prompt(requests.last().unwrap());

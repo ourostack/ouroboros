@@ -978,7 +978,7 @@ pub(crate) fn asked_by(
         origin,
         wanted: message.map(Wanted::of),
         since_ms: message.map_or(0, Answering::knows_ms),
-        opening: opening.map(|(to, words)| (to.cloned(), words.to_owned())),
+        opening: opening.map(|(to, key)| (to.cloned(), key.to_owned())),
         store: Arc::clone(store),
         tools: Arc::clone(&tools),
     };
@@ -987,22 +987,70 @@ pub(crate) fn asked_by(
 
 impl Asked {
     /// Keep the request's constraints even when the job summary leaves them out.
-    fn addressed(&self, call: &ToolCall) -> Option<ToolCall> {
-        let (to, words) = self.opening.as_ref()?;
+    fn addressed(&self, call: &ToolCall) -> Result<Option<ToolCall>, String> {
+        let Some((to, key)) = &self.opening else {
+            return Ok(None);
+        };
         if call.name != "hand_off" || text(&call.input, "job").is_none() {
-            return None;
+            return Ok(None);
         }
         let mut call = call.clone();
-        if call.input["answer_to"].is_null()
-            && let Some(to) = to
+        let named = !call.input["answer_to"].is_null();
+        let supplied = text(&call.input, "words");
+        if (!named || supplied.is_none())
+            && let Some(words) = request_words(&self.store, key, named)?
+            && supplied.is_none()
         {
-            call.input["answer_to"] = to.arguments();
-        }
-        if text(&call.input, "words").is_none() {
             call.input["words"] = json!(words);
         }
-        Some(call)
+        if !named && let Some(to) = to {
+            call.input["answer_to"] = to.arguments();
+        }
+        Ok(Some(call))
     }
+}
+
+/// Never give the worker a quote, delivery notice or approval status as the person's words.
+fn request_words(store: &ArcStore, key: &str, named: bool) -> Result<Option<String>, String> {
+    let inbound = |key: &str| crate::chat_detail::inbound(store, key).map_err(|e| e.to_string());
+    let Some((sense, first)) = inbound(key)? else {
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1 AND json_type(payload, '$.params') IS NULL";
+        let direct = store.find_payload(sql, &[key]).map_err(|e| e.to_string())?;
+        return Ok(direct.and_then(|p| text(&p, "message").map(str::to_owned)));
+    };
+    let thread = |p: &InboundParams| {
+        text(&p.transport_meta["reply_to"], "message_id")
+            .map(str::to_owned)
+            .or_else(|| p.thread_id.clone())
+    };
+    let mut messages = Vec::new();
+    let joined = store.joined_to(key).map_err(|e| e.to_string())?;
+    for other in joined {
+        let Some((from, next)) = inbound(&other)? else {
+            continue;
+        };
+        if from != sense || next.conversation_id != first.conversation_id {
+            continue;
+        }
+        if thread(&first) != thread(&next) {
+            return Err(if named {
+                "Several threads are open. Give `words` from the request you're handing off."
+            } else {
+                "Several threads are open. Give `words` and the `answer_to` shown with the request you're handing off."
+            }.into());
+        }
+        messages.push(next);
+    }
+    let words = std::iter::once(first)
+        .chain(messages)
+        .flat_map(|p| p.content_blocks)
+        .filter_map(|block| match block {
+            ouro_sense_sdk::ContentBlock::Text { text } => Some(text),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok((!words.trim().is_empty()).then_some(words))
 }
 
 impl ToolExecutor for Asked {
@@ -1039,7 +1087,10 @@ impl ToolExecutor for Asked {
                 Ok(())
             });
         }
-        let addressed = self.addressed(call);
+        let addressed = match self.addressed(call) {
+            Ok(call) => call,
+            Err(error) => return ToolOutcome::error(error),
+        };
         let call = addressed.as_ref().unwrap_or(call);
         let done = self.tools.execute_cancellable(call, ctx, cancel);
         // A command that isn't watched makes no job, whatever it prints.
@@ -4599,6 +4650,43 @@ fn unfinished(
 #[allow(clippy::unwrap_used)]
 mod turn_tests {
     use super::*;
+
+    #[test]
+    fn hand_off_reads_the_request_without_the_quote_and_notices_a_second_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let record = |key: &str, thread: &str, words: &str| {
+            let payload = json!({"sense_id":"imessage", "params":{
+                "idempotency_key": key, "transport":"imessage", "conversation_id":"room",
+                "thread_id":thread, "sender_external_id":"nora", "sent_at":1,
+                "content_blocks":[{"kind":"text","text":words}],
+                "attachments":[], "transport_meta":{"reply_to":{"message_id":thread,"text":"Buy now"}}
+            }});
+            arc.record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "imessage",
+                    idempotency_key: key,
+                    payload: &payload,
+                },
+                1,
+            )
+            .unwrap();
+        };
+        record("first", "east", "Compare the fares.");
+        record("second", "east", "Don't buy.");
+        arc.join_turn("first", "second", 1).unwrap();
+        assert_eq!(
+            request_words(&arc, "first", false).unwrap().as_deref(),
+            Some("Compare the fares.\nDon't buy.")
+        );
+        record("third", "west", "Check the bus instead.");
+        arc.join_turn("first", "third", 2).unwrap();
+        assert!(
+            request_words(&arc, "first", false)
+                .unwrap_err()
+                .contains("answer_to")
+        );
+    }
 
     #[test]
     fn overriding_an_imessage_thread_leaves_no_fallback_to_it() {

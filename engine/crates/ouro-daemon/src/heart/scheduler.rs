@@ -2372,7 +2372,7 @@ impl BackgroundScheduler {
                 let slower = slower_than_set(arc, &run_session, &claimed.task.schedule, now_ms);
                 slower + &blocked_before(arc, &claimed.task.id)
             });
-        let prompt = build_scheduled_task_prompt(
+        let mut prompt = build_scheduled_task_prompt(
             &claimed.task,
             now_ms,
             // Nobody knows whether one that was cut off delivered it.
@@ -2380,6 +2380,12 @@ impl BackgroundScheduler {
             recent.as_deref(),
             &format!("{}{monitor}", if cut_off { MAY_HAVE_ACTED } else { "" }),
         );
+        if let Some((sense, chat)) = &target
+            && crate::HANDS_OFF_IN.contains(&sense.as_str())
+        {
+            prompt.push('\n');
+            prompt.push_str(&self.daemon.reply_guidance(&format!("{sense}:{chat}")));
+        }
         let mut req = TurnRequest::new(&run_session, &prompt);
         req.lane = scheduler_lane(&self.daemon);
         req.trust = resolve_task_trust(&claimed.task);

@@ -2,8 +2,10 @@
 //! for that chat's later turns, after its history is trimmed or cleared, and for no other chat.
 
 use crate::{HANDS_OFF_IN, TurnRequest, friends_living, sanitize, turn_sense};
+use ouro_arc::ArcStore;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+
+const KIND: &str = "chat-detail";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -44,42 +46,65 @@ pub(crate) fn chat(req: &TurnRequest) -> Option<String> {
     })
 }
 
-pub(crate) fn from_inbound(payload: &serde_json::Value) -> Option<Detail> {
-    let params: ouro_sense_sdk::InboundParams =
-        serde_json::from_value(payload.get("params")?.clone()).ok()?;
-    if ouro_sense_host::relay::is_relay(&params.transport_meta) {
-        return None;
+#[derive(Serialize, Deserialize)]
+struct Choice {
+    seq: u64,
+    detail: Detail,
+}
+
+/// A replay may run after a later choice. Compare journal positions, not processing times.
+pub(crate) fn remember(arc: &ArcStore, key: &str) -> ouro_arc::Result<()> {
+    let joined = arc.joined_to(key)?;
+    for key in std::iter::once(key).chain(joined.iter().map(String::as_str)) {
+        let Some((sense, params)) = inbound(arc, key)? else {
+            continue;
+        };
+        let [ouro_sense_sdk::ContentBlock::Text { text }] = params.content_blocks.as_slice() else {
+            continue;
+        };
+        if let Some(detail) = asked(text) {
+            let chat = format!("{sense}:{}", params.conversation_id);
+            let seq = arc.inbound_sequence(key)?;
+            save(arc, &chat, Choice { seq, detail })?;
+        }
     }
-    let [ouro_sense_sdk::ContentBlock::Text { text }] = params.content_blocks.as_slice() else {
-        return None;
+    Ok(())
+}
+
+pub(crate) fn inbound(
+    arc: &ArcStore,
+    key: &str,
+) -> ouro_arc::Result<Option<(String, ouro_sense_sdk::InboundParams)>> {
+    let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1 AND json_type(payload, '$.params') = 'object'";
+    let Some(mut payload) = arc.find_payload(sql, &[key])? else {
+        return Ok(None);
     };
-    asked(text)
-}
-
-fn path(bundle_root: &Path, session: &str) -> PathBuf {
-    bundle_root
-        .join("state")
-        .join("chat-detail")
-        .join(format!("{}.json", sanitize(session)))
-}
-
-/// What `session`'s chat last asked for.
-pub(crate) fn saved(bundle_root: &Path, session: &str) -> std::io::Result<Option<Detail>> {
-    match std::fs::read_to_string(path(bundle_root, session)) {
-        Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    let params: ouro_sense_sdk::InboundParams = serde_json::from_value(payload["params"].take())?;
+    let sense = payload["sense_id"].as_str().unwrap_or(&params.transport);
+    if !HANDS_OFF_IN.contains(&sense) || ouro_sense_host::relay::is_relay(&params.transport_meta) {
+        return Ok(None);
     }
+    Ok(Some((sense.into(), params)))
 }
 
-/// Keeps `detail` for `session`'s chat.
-pub(crate) fn save(bundle_root: &Path, session: &str, detail: Detail) -> std::io::Result<()> {
-    let path = path(bundle_root, session);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    crate::models::write_atomically(&path, &serde_json::to_string(&detail)?)
-        .map_err(std::io::Error::other)
+fn save(arc: &ArcStore, chat: &str, choice: Choice) -> ouro_arc::Result<()> {
+    let id = sanitize(chat);
+    arc.transaction(|tx| {
+        if let Some(previous) = tx.get_record(KIND, &id)?
+            && serde_json::from_value::<Choice>(previous.body)?.seq >= choice.seq
+        {
+            return Ok(());
+        }
+        tx.put_record(KIND, &id, &serde_json::to_value(choice)?)?;
+        Ok(())
+    })
+}
+
+pub(crate) fn saved(arc: &ArcStore, chat: &str) -> ouro_arc::Result<Option<Detail>> {
+    let Some(record) = arc.get_record(KIND, &sanitize(chat))? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_value::<Choice>(record.body)?.detail))
 }
 
 /// The turn context's line for `detail`.
@@ -118,11 +143,17 @@ mod tests {
     #[test]
     fn a_chat_keeps_what_it_last_asked_for_and_no_other_chat_has_it() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(saved(dir.path(), "teams:a").unwrap(), None);
-        save(dir.path(), "teams:a", Detail::Less).unwrap();
-        assert_eq!(saved(dir.path(), "teams:a").unwrap(), Some(Detail::Less));
-        assert_eq!(saved(dir.path(), "teams:b").unwrap(), None);
-        save(dir.path(), "teams:a", Detail::More).unwrap();
-        assert_eq!(saved(dir.path(), "teams:a").unwrap(), Some(Detail::More));
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let choose = |seq, detail| save(&arc, "teams:a", Choice { seq, detail }).unwrap();
+        assert_eq!(saved(&arc, "teams:a").unwrap(), None);
+        choose(1, Detail::Less);
+        assert_eq!(saved(&arc, "teams:a").unwrap(), Some(Detail::Less));
+        assert_eq!(saved(&arc, "teams:b").unwrap(), None);
+        choose(2, Detail::More);
+        choose(1, Detail::Less);
+        assert_eq!(saved(&arc, "teams:a").unwrap(), Some(Detail::More));
+        choose(3, Detail::Less);
+        choose(2, Detail::More);
+        assert_eq!(saved(&arc, "teams:a").unwrap(), Some(Detail::Less));
     }
 }

@@ -7870,39 +7870,10 @@ impl Daemon {
         (measured, by, self.budget(cfg).with_fixed(scaled(fixed)))
     }
 
-    /// A runner without a live host has the original message only in the journal.
-    fn journal_detail(&self, req: &TurnRequest) -> Option<chat_detail::Detail> {
-        let read = || -> ouro_arc::Result<Option<chat_detail::Detail>> {
-            let Some((arc, key)) = self.state.get().zip(req.inbound_key.as_deref()) else {
-                return Ok(None);
-            };
-            let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
-            let Some(payload) = arc.arc.find_payload(sql, &[key])? else {
-                return Ok(None);
-            };
-            Ok(chat_detail::from_inbound(&payload))
-        };
-        match read() {
-            Ok(detail) => detail,
-            Err(error) => {
-                self.sink.emit(
-                    TelemetryEvent::new(
-                        "daemon",
-                        "chat_detail_inbound_unread",
-                        Level::Warn,
-                        self.clock.now_ms(),
-                    )
-                    .attr("session_id", req.session.as_str())
-                    .attr("error", error.to_string()),
-                );
-                None
-            }
-        }
-    }
-
-    fn remember_detail(&self, req: &TurnRequest, detail: chat_detail::Detail) {
-        if let Some(chat) = chat_detail::chat(req)
-            && let Err(e) = chat_detail::save(self.bundle().root(), &chat, detail)
+    fn remember_detail(&self, key: &str) {
+        if let Err(e) = self
+            .arc_store()
+            .and_then(|arc| chat_detail::remember(&arc, key).map_err(DaemonError::from))
         {
             self.sink.emit(
                 TelemetryEvent::new(
@@ -7911,10 +7882,32 @@ impl Daemon {
                     Level::Warn,
                     self.clock.now_ms(),
                 )
-                .attr("session_id", req.session.as_str())
                 .attr("error", e.to_string()),
             );
         }
+    }
+
+    fn reply_guidance(&self, chat: &str) -> String {
+        let mut words = CHAT_REPLY_WORDS.trim().to_owned();
+        if let Some(shared) = self.state.get() {
+            match chat_detail::saved(&shared.arc, chat) {
+                Ok(Some(detail)) => {
+                    words.push('\n');
+                    words.push_str(chat_detail::line(detail));
+                }
+                Ok(None) => {}
+                Err(error) => self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "chat_detail_unread",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("error", error.to_string()),
+                ),
+            }
+        }
+        words
     }
 
     fn volatile_context(&self, req: &TurnRequest, now_ms: u64) -> String {
@@ -7951,21 +7944,7 @@ impl Daemon {
             }
         }
         if let Some(chat) = chat_detail::chat(req) {
-            lines.push(CHAT_REPLY_WORDS.trim().into());
-            match chat_detail::saved(self.bundle().root(), &chat) {
-                Ok(Some(detail)) => lines.push(chat_detail::line(detail).into()),
-                Ok(None) => {}
-                Err(error) => self.sink.emit(
-                    TelemetryEvent::new(
-                        "daemon",
-                        "chat_detail_unread",
-                        Level::Warn,
-                        self.clock.now_ms(),
-                    )
-                    .attr("session_id", req.session.as_str())
-                    .attr("error", error.to_string()),
-                ),
-            }
+            lines.push(self.reply_guidance(&chat));
         }
         if seen_as_written(req) {
             lines.push(SEEN_AS_WRITTEN.into());
@@ -9885,7 +9864,7 @@ impl Daemon {
                             },
                             HANDS_OFF_IN
                                 .contains(&turn_sense(req))
-                                .then_some((req.reply_to.as_ref(), req.message.as_str())),
+                                .then_some((req.reply_to.as_ref(), key)),
                             shared,
                             &hooks,
                             (
@@ -11254,7 +11233,10 @@ impl Daemon {
                 habit: habit_origin,
                 friend,
             },
-            in_chat.then_some((opening_reply_to.as_ref(), brief.as_str())),
+            original_key
+                .as_deref()
+                .filter(|_| in_chat)
+                .map(|key| (opening_reply_to.as_ref(), key)),
             shared,
             &hooks,
             (

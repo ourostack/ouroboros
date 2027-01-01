@@ -2473,6 +2473,12 @@ fn less_detail_is_remembered_for_that_chat() {
     let more = context_of("conv-42", "And the fares?", "And the fares?");
     assert!(more.contains("detail: more."), "{more}");
     assert!(!more.contains("detail: less."), "{more}");
+    runner.run(
+        &request("conv-42", "teams:conv-42:Less detail, please.", "Retry"),
+        &mut |_| {},
+    );
+    let after_retry = context_of("conv-42", "And now?", "And now?");
+    assert!(after_retry.contains("detail: more."), "{after_retry}");
     context_of("channel", "Less detail", "Less detail");
     let topic = context_of("channel", "Next?", "Next?");
     assert!(topic.contains("detail: less."), "{topic}");

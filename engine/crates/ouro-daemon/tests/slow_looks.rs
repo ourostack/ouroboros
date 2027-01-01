@@ -367,6 +367,29 @@ fn identical_looks_in_two_threads_report_back_to_each_thread() {
 }
 
 #[test]
+fn delayed_results_follow_the_destination_chats_detail_choice() {
+    let w = world(|request| {
+        if newest_prompt(request).contains("Less detail") || !results(request).is_empty() {
+            Ok(say("Understood."))
+        } else {
+            tide_on("Friday")
+        }
+    });
+    w.teams
+        .as_ref()
+        .unwrap()
+        .nora_writes("msg-7", "Less detail");
+    w.nora("What's the tide on Friday?");
+    w.tide.open();
+    let sent = w.sent_later();
+    assert!(
+        sent.last().unwrap().contains("High at nine on Friday."),
+        "{sent:?}"
+    );
+    assert!(sent.last().unwrap().contains("detail: less."), "{sent:?}");
+}
+
+#[test]
 fn a_look_that_is_back_before_the_turn_ends_is_told_there_and_only_there() {
     let tide = Arc::new(Mutex::new(None::<(Arc<Tide>, Arc<Daemon>)>));
     let held = Arc::clone(&tide);
