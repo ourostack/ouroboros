@@ -412,6 +412,66 @@ fn who_asked_is_found_for_a_chat_a_side_turn_and_a_chat_that_is_named() {
 }
 
 #[test]
+fn a_named_topic_finds_its_own_sender_after_another_topic_was_active() {
+    let (run, _) = runner(&Arc::default(), ok);
+    let rig = rig_with(run, |_| {});
+    let (client, _) = open(&rig);
+    client.send_inbound(&dm("main", "hello")).unwrap();
+    idle(&rig);
+    for (id, sender, topic) in [("k1", "alice-ext", "one#more"), ("k2", "bob-ext", "two")] {
+        let mut p = inbound("chat-dm", "c1", sender, id, "hi");
+        p.thread_id = Some(topic.into());
+        client.send_inbound(&p).unwrap();
+        idle(&rig);
+    }
+    for (session, named) in [
+        ("chat-dm:c1#one#more", None),
+        ("cli", Some(("chat", "chat:c1#one#more"))),
+        ("cli", Some(("chat", "chat-dm:c1#one#more"))),
+    ] {
+        let (_, p) = rig.host.asked_by(session, named, Trust::Family).unwrap();
+        assert_eq!(p.sender_external_id, "alice-ext");
+        assert_eq!(p.thread_id.as_deref(), Some("one#more"));
+    }
+    assert!(
+        rig.host
+            .asked_by("cli", Some(("chat", "chat:c1#two")), Trust::Family)
+            .is_none()
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_main_chat_keeps_its_sender_and_trust_after_a_topic_becomes_active() {
+    let (run, _) = runner(&Arc::default(), ok);
+    let rig = rig_with(run, |_| {});
+    let (client, _) = open(&rig);
+    client.send_inbound(&dm("main", "hello")).unwrap();
+    idle(&rig);
+    let mut topic = inbound("chat-dm", "c1", "bob-ext", "later", "hi");
+    topic.thread_id = Some("two".into());
+    client.send_inbound(&topic).unwrap();
+    idle(&rig);
+    for address in ["c1", "chat:c1", "chat-dm:c1"] {
+        for trust in [Trust::Friend, Trust::Family] {
+            let (_, p) = rig
+                .host
+                .asked_by("cli", Some(("chat", address)), trust)
+                .unwrap();
+            assert_eq!(p.sender_external_id, "alice-ext", "{address}");
+            assert_eq!(p.thread_id, None);
+        }
+    }
+    let (_, p) = rig
+        .host
+        .asked_by("chat-dm:c1", None, Trust::Family)
+        .unwrap();
+    assert_eq!(p.sender_external_id, "alice-ext");
+    assert_eq!(p.thread_id, None);
+    client.shutdown();
+}
+
+#[test]
 fn only_someone_known_and_trusted_as_much_is_who_asked() {
     let (run, _) = runner(&Arc::default(), ok);
     let rig = rig_with(run, |_| {});

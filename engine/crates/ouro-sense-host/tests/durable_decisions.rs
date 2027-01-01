@@ -131,6 +131,25 @@ struct ProbedRunner {
 }
 
 impl TurnRunner for ProbedRunner {
+    fn arrived(
+        &self,
+        to: &ouro_sense_host::runner::ReplyTo,
+        group: Option<&ouro_sense_host::identity::GroupChat>,
+        said: &ouro_sense_host::host::Said,
+        read: Option<&[String]>,
+    ) {
+        self.inner.arrived(to, group, said, read);
+    }
+
+    fn already_sent(
+        &self,
+        session: &str,
+        key: &str,
+        to: &ouro_sense_host::runner::ReplyTo,
+    ) -> Result<bool, String> {
+        self.inner.already_sent(session, key, to)
+    }
+
     #[cfg(windows)]
     fn wait_for_foreground(&self, session: &str) -> bool {
         self.inner.wait_for_foreground(session)
@@ -945,6 +964,93 @@ fn a_pending_approval_still_answers_after_a_restart() {
     third.host.shutdown();
 }
 
+#[test]
+fn an_approved_answer_keeps_the_native_topic_and_quote_across_restart() {
+    check_approved_address(Some("release#one"), true, false);
+    check_approved_address(Some("release#one"), false, false);
+    check_approved_address(None, false, false);
+}
+
+#[test]
+fn an_approved_answer_keeps_the_native_topic_and_quote_when_swept() {
+    check_approved_address(Some("release#one"), true, true);
+}
+
+fn check_approved_address(topic: Option<&str>, quoted: bool, swept: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let caps = || Capabilities {
+        threading: true,
+        ..text_caps()
+    };
+    let (asked, original) = mpsc::channel();
+    let first_runner = FnRunner::new(move |req, _| {
+        asked.send(req.reply_to.clone()).unwrap();
+        TurnReply::NeedsApproval(deploy_prompt())
+    });
+    let first = host_on(dir.path(), &clock, first_runner);
+    let (client, _) = connected_with(&first, caps());
+    let mut question = dm("a1", "deploy it");
+    question.thread_id = topic.map(String::from);
+    question.transport_meta = json!({"message_id":"m1"});
+    if quoted {
+        question.transport_meta["reply_to"] = json!({"message_id":"root"});
+    }
+    client.send_inbound(&question).unwrap();
+    assert!(first.host.wait_idle(T));
+    let original = original.try_recv().unwrap().unwrap();
+    assert_eq!(original.message_id.as_deref(), Some("m1"));
+    assert_eq!(original.in_reply_to.as_deref(), quoted.then_some("m1"));
+    assert_eq!(
+        original.conversation_id,
+        if topic.is_some() {
+            "chat:c1#release#one"
+        } else {
+            "c1"
+        }
+    );
+    stop(first, client);
+
+    let (resuming, resumed) = mpsc::channel();
+    let mut runner = approval_runner();
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(move |decision| {
+        resuming.send(decision.reply_to.clone()).unwrap();
+        TurnReply::Text(format!("approved={}", decision.approved))
+    });
+    let second = host_on(dir.path(), &clock, runner.clone());
+    let (client, rec) = connected_with(&second, caps());
+    if swept {
+        *rec.refusal.lock().unwrap() = Some(RpcError::new(code::INTERNAL_ERROR, "lost response"));
+    }
+    let mut approval = dm("a2", "1");
+    approval.thread_id = Some("other".into());
+    approval.transport_meta = json!({"message_id":"m2","reply_to":{"message_id":"other-root"}});
+    client.send_inbound(&approval).unwrap();
+    assert!(second.host.wait_idle(T));
+    if swept {
+        assert!(runner.arrived.lock().unwrap().is_empty());
+        *rec.refusal.lock().unwrap() = None;
+        clock.advance(60_000);
+        assert_eq!(second.host.sweep_stuck_outbound(), 1);
+        assert!(second.host.wait_idle(T));
+    }
+    assert_eq!(second.host.sweep_stuck_outbound(), 0);
+    let sent = rec.outbound.lock().unwrap().clone();
+    assert_eq!(sent.len(), if swept { 2 } else { 1 });
+    for answer in &sent {
+        assert_eq!(answer.idempotency_key, sent[0].idempotency_key);
+        assert_eq!(answer.text, "approved=true");
+        assert_eq!(answer.conversation_id, "c1");
+        assert_eq!(answer.thread_id.as_deref(), topic);
+        assert_eq!(answer.in_reply_to, original.in_reply_to);
+    }
+    let arrivals = runner.arrived.lock().unwrap().clone();
+    assert_eq!(arrivals.len(), 1);
+    let resumed = resumed.try_recv().unwrap().unwrap();
+    assert_eq!((&resumed, &arrivals[0].0), (&original, &original));
+    stop(second, client);
+}
+
 /// The card and the yes can be somewhere else in the chat; the answer is still about what was
 /// asked. A restart between them doesn't lose the place.
 #[test]
@@ -1190,6 +1296,288 @@ fn a_denial_cut_off_by_an_outage_carries_on_with_what_was_decided() {
          finished replying: finish now.]"
     );
     assert_eq!(turn(&rig, "a2"), (TurnStatus::Completed, 2));
+    stop(rig, client);
+}
+
+#[test]
+fn a_failed_continuation_counts_its_own_answer_in_the_approved_thread() {
+    check_continuation_answer(None);
+}
+
+#[test]
+fn a_second_approval_keeps_the_continuations_answer_after_failure_or_crash() {
+    check_continuation_answer(Some(SecondApproval::Fail));
+    check_continuation_answer(Some(SecondApproval::Crash));
+}
+
+#[test]
+fn a_fresh_recovery_answer_after_approval_settles_the_intervening_question() {
+    check_continuation_answer(Some(SecondApproval::Recover));
+}
+
+#[test]
+fn a_late_recovery_answer_after_approval_settles_the_intervening_question() {
+    check_continuation_answer(Some(SecondApproval::Late));
+}
+
+#[test]
+fn a_pending_recovery_receipt_reports_the_intervening_question_once() {
+    check_approval_receipt(Some(SecondApproval::Recover), true);
+}
+
+#[test]
+fn a_pending_swept_recovery_receipt_reports_the_intervening_question_once() {
+    check_approval_receipt(Some(SecondApproval::Late), true);
+}
+
+#[test]
+fn a_crash_before_journaling_the_recovery_answer_leaves_the_intervening_question_owed() {
+    check_continuation_answer(Some(SecondApproval::BeforeJournal));
+}
+
+struct JournalClock {
+    clock: Arc<ManualClock>,
+    remaining: AtomicUsize,
+}
+
+impl Clock for JournalClock {
+    fn now_ms(&self) -> u64 {
+        if std::thread::current().name() == Some("ouro-chat")
+            && self
+                .remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                == Ok(1)
+        {
+            panic!("before journaling the recovery answer");
+        }
+        self.clock.now_ms()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecondApproval {
+    Fail,
+    Crash,
+    Recover,
+    Late,
+    BeforeJournal,
+}
+
+fn check_continuation_answer(second: Option<SecondApproval>) {
+    check_approval_receipt(second, false);
+}
+
+fn check_approval_receipt(second: Option<SecondApproval>, pending: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let journal_clock = Arc::new(JournalClock {
+        clock: clock.clone(),
+        remaining: AtomicUsize::new(0),
+    });
+    let fault = journal_clock.clone();
+    let replays = Arc::new(AtomicUsize::new(0));
+    let extra = replays.clone();
+    let mut runner = FnRunner::new(move |req, _| {
+        if req
+            .inbound_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with(ouro_arc::OWED_REPLAY_PREFIX))
+        {
+            extra.fetch_add(1, Ordering::SeqCst);
+            return TurnReply::Text("A second answer.".into());
+        }
+        if req.text == "deploy it" {
+            return TurnReply::NeedsApproval(deploy_prompt());
+        }
+        if second.is_some() && !req.clean_context {
+            return TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: "cp2".into(),
+                digest: "dig2".into(),
+                summary: "Run `publish`".into(),
+                ..deploy_prompt()
+            });
+        }
+        if matches!(
+            second,
+            Some(SecondApproval::Recover | SecondApproval::Late | SecondApproval::BeforeJournal)
+        ) {
+            assert!(req.text.contains("When do we leave?"), "{}", req.text);
+            if second == Some(SecondApproval::BeforeJournal) {
+                // The worker timestamps what the recovery saw, then the outbound attempt.
+                fault.remaining.store(2, Ordering::SeqCst);
+            }
+            return TurnReply::Text("At six.".into());
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: "failed after writing".into(),
+        }
+    });
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(move |decision| {
+        let first = decision.checkpoint_id == "cp1";
+        assert!(
+            first || second != Some(SecondApproval::Crash),
+            "crash after answering the second approval"
+        );
+        TurnReply::Failed {
+            retryable: first,
+            outage: first,
+            detail: "provider unreachable".into(),
+        }
+    });
+    let rig = host_on_with_attempts(dir.path(), &clock, runner.clone(), 2);
+    let (client, rec) = connected(&rig);
+    let mut request = dm("a1", "deploy it");
+    request.thread_id = Some("release".into());
+    client.send_inbound(&request).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("a2", "1")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(&rig, "a2"), (TurnStatus::Pending, 1));
+    let before = rec.texts();
+    *runner.wrote_as.lock().unwrap() = Some(turn_key("a2"));
+    *runner.wrote_in.lock().unwrap() =
+        Some(("chat-dm:c1#release".into(), "chat:c1#release".into()));
+    runner.wrote.store(second.is_none(), Ordering::SeqCst);
+    clock.advance(15_000);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        attr(&host_events(&rig, "decision_replayed")[0], "how"),
+        "carry_on"
+    );
+    assert_eq!(turn(&rig, "a2"), (TurnStatus::Completed, 2));
+    if let Some(second) = second {
+        assert!(rec.texts().last().unwrap().contains("publish"));
+        stop(rig, client);
+        runner.wrote.store(true, Ordering::SeqCst);
+        // The sweep needs a second outbound attempt. The crash case must exhaust its first.
+        let attempts = if second == SecondApproval::Late { 2 } else { 1 };
+        let rig = host_on_with_attempts(dir.path(), &journal_clock, runner.clone(), attempts);
+        let (client, rec) = connected(&rig);
+        assert!(rig.host.wait_idle(T), "finish reconnect recovery first");
+        // The receipt from a2 predates this question. Only a new answer can settle it.
+        let question = turn_key("between");
+        let mut between = dm("between", "When do we leave?");
+        between.transport_meta = json!({"message_id":"question"});
+        rig.store
+            .record_inbound(
+                &InboundEvent {
+                    transport: "chat-dm",
+                    idempotency_key: &question,
+                    payload: &json!({"sense_id":"chat", "key":question, "params":between}),
+                },
+                clock.now_ms(),
+            )
+            .unwrap();
+        rig.store.begin_turn(&question, 1, clock.now_ms()).unwrap();
+        assert_eq!(
+            rig.store.fail_turn(&question, "offline", 1).unwrap(),
+            TurnStatus::Abandoned
+        );
+        assert_eq!(
+            rig.store.owed_inbound(0).unwrap()[0].messages[0].inbound_key,
+            question
+        );
+        if second == SecondApproval::Late {
+            *rec.refusal.lock().unwrap() =
+                Some(RpcError::new(code::INTERNAL_ERROR, "lost response"));
+        }
+        let blocked = pending.then(|| {
+            let db = rusqlite::Connection::open(rig.store.path()).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER fail_receipt BEFORE UPDATE ON side_effect_journal
+                 WHEN NEW.status = 'receipt' BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+            db
+        });
+        client.send_inbound(&dm("a3", "1")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let expected = if matches!(
+            second,
+            SecondApproval::Crash | SecondApproval::BeforeJournal
+        ) {
+            TurnStatus::Abandoned
+        } else {
+            TurnStatus::Completed
+        };
+        assert_eq!(turn(&rig, "a3"), (expected, 1));
+        let decision = rig
+            .store
+            .side_effect_payload(&format!("decisions:turn:{}", turn_key("a3")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision["checkpoint_id"], "cp2");
+        if second == SecondApproval::BeforeJournal {
+            assert!(
+                rig.store
+                    .get_side_effect(&format!("out:{}:1", turn_key("a3")))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(runner.arrived_read.lock().unwrap().is_empty());
+            assert!(
+                rig.store
+                    .turn_attempt(&turn_key("a3"))
+                    .unwrap()
+                    .unwrap()
+                    .last_error
+                    .unwrap()
+                    .contains("before journaling the recovery answer")
+            );
+        }
+        if second == SecondApproval::Late {
+            assert!(runner.arrived_read.lock().unwrap().is_empty());
+            assert!(rig.store.unshown(&turn_key("a3"), &question).unwrap());
+            *rec.refusal.lock().unwrap() = None;
+            clock.advance(60_000);
+            assert_eq!(rig.host.sweep_stuck_outbound(), 1);
+            let sent = rec.outbound.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0].idempotency_key, sent[1].idempotency_key);
+        }
+        if let Some(db) = blocked {
+            let key = format!("out:{}:1", turn_key("a3"));
+            assert!(rig.store.has_saved_receipt(&key).unwrap());
+            assert!(rig.host.wait_idle(T));
+            assert_eq!(replays.load(Ordering::SeqCst), 0, "{:?}", rec.texts());
+            assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+            db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+            rig.host.sweep_stuck_outbound();
+            assert!(rig.host.wait_idle(T));
+            assert!(!rig.store.has_saved_receipt(&key).unwrap());
+            assert!(
+                rig.store
+                    .get_side_effect(&key)
+                    .unwrap()
+                    .unwrap()
+                    .receipt
+                    .is_some()
+            );
+            assert_eq!(rec.texts().len(), attempts as usize);
+        }
+        let owed = rig.store.owed_inbound(0).unwrap();
+        let keys: Vec<_> = owed
+            .iter()
+            .flat_map(|c| &c.messages)
+            .map(|m| &m.inbound_key)
+            .collect();
+        if matches!(second, SecondApproval::Recover | SecondApproval::Late) {
+            assert_eq!(rec.texts().last().unwrap(), "At six.");
+            assert!(keys.is_empty(), "{keys:?}");
+            // None means the arrival covers every platform message in this chat.
+            assert_eq!(*runner.arrived_read.lock().unwrap(), [None]);
+        } else {
+            assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+            assert_eq!(keys, [&question], "{second:?}");
+        }
+        stop(rig, client);
+        return;
+    }
+    assert_eq!(rec.texts(), before);
+    assert!(rig.store.owed_inbound(0).unwrap().is_empty());
     stop(rig, client);
 }
 
@@ -1508,6 +1896,7 @@ impl ModelExecutor for CrashableShipModel {
 struct DiskCoreRunner {
     store: ArcStore,
     sessions_dir: PathBuf,
+    answered: Option<(String, String)>,
     model: CrashableShipModel,
     tool: Arc<DeployTool>,
     clock: Arc<ManualClock>,
@@ -1528,6 +1917,7 @@ impl DiskCoreRunner {
         Arc::new(Self {
             store,
             sessions_dir,
+            answered: None,
             model: CrashableShipModel::new(crash == ResumeCrash::DuringPostToolModel),
             tool,
             clock,
@@ -1640,6 +2030,20 @@ impl DiskCoreRunner {
 }
 
 impl TurnRunner for DiskCoreRunner {
+    fn already_sent(
+        &self,
+        session: &str,
+        key: &str,
+        to: &ouro_sense_host::runner::ReplyTo,
+    ) -> Result<bool, String> {
+        Ok(self.answered.as_ref().is_some_and(|(room, turn)| {
+            session == room
+                && key == turn
+                && to.sense == "chat"
+                && to.conversation_id == "chat:c1#release"
+        }))
+    }
+
     fn run(&self, req: &TurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         if self.model.refuse_on_post_tool.load(Ordering::SeqCst) {
             req.cancel.read_note("note:helper:live");
@@ -1795,6 +2199,15 @@ fn crash_after_checkpoint_consumed(how: Approve) {
 
 #[test]
 fn a_refusal_survives_retirement_before_the_host_records_resume() {
+    check_retired_refusal(false);
+}
+
+#[test]
+fn a_retired_refusal_checks_the_original_thread_when_approved_from_main() {
+    check_retired_refusal(true);
+}
+
+fn check_retired_refusal(answered_thread: bool) {
     let dir = tempfile::tempdir().unwrap();
     let sessions = dir.path().join("sessions");
     let clock = Arc::new(ManualClock::new(START_MS));
@@ -1815,20 +2228,22 @@ fn a_refusal_survives_retirement_before_the_host_records_resume() {
         .store(true, Ordering::SeqCst);
     let first = host_on(dir.path(), &clock, before.clone());
     let (client, rec) = connected(&first);
+    let mut request = dm("m1", "ship v7");
+    let session = if answered_thread {
+        request.thread_id = Some("release".into());
+        "chat-dm:c1#release"
+    } else {
+        "chat-dm:c1"
+    };
     first
         .store
-        .record_steer(
-            "note:helper:live",
-            "chat-dm:c1",
-            "PRIVATE_LIVE_NOTE",
-            START_MS,
-        )
+        .record_steer("note:helper:live", session, "PRIVATE_LIVE_NOTE", START_MS)
         .unwrap();
     first
         .store
-        .record_steer("note:helper:other", "chat-dm:c1", "UNRELATED", START_MS)
+        .record_steer("note:helper:other", session, "UNRELATED", START_MS)
         .unwrap();
-    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    client.send_inbound(&request).unwrap();
     assert!(first.host.wait_idle(T));
     let id = first.store.list_approvals(None).unwrap()[0].id.clone();
     client.send_inbound(&dm("m2", "1")).unwrap();
@@ -1865,7 +2280,10 @@ fn a_refusal_survives_retirement_before_the_host_records_resume() {
     stop(first, client);
     drop(before);
 
-    let after = runner(ResumeCrash::None);
+    let mut after = runner(ResumeCrash::None);
+    if answered_thread {
+        Arc::get_mut(&mut after).unwrap().answered = Some((session.into(), turn_key("m1")));
+    }
     let second = host_on(dir.path(), &clock, after.clone());
     let (client, rec) = connected(&second);
     wait_for("the approval reply is settled", || {
@@ -1878,7 +2296,11 @@ fn a_refusal_survives_retirement_before_the_host_records_resume() {
         "retired refusal reached the model again"
     );
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
-    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    if answered_thread {
+        assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+    } else {
+        assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    }
     assert_eq!(second.store.list_scheduled_tasks().unwrap().len(), 1);
     assert!(second.store.turn_refused(&turn_key("m1")).unwrap());
     assert!(second.store.turn_refused(&turn_key("m2")).unwrap());
@@ -2315,9 +2737,9 @@ fn a_crash_before_tool_execution_resumes_and_executes_approved_tool_once() {
     stop(second, client);
 }
 
-fn host_on_with_attempts(
+fn host_on_with_attempts<C: Clock + 'static>(
     dir: &Path,
-    clock: &Arc<ManualClock>,
+    clock: &Arc<C>,
     runner: Arc<dyn TurnRunner>,
     max_turn_attempts: u32,
 ) -> Rig {

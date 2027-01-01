@@ -423,6 +423,8 @@ On Unix, foreground commands, background jobs and `wake_on` watches start with `
 
 When `answer_to.in_reply_to` names a known main-chat message, the job answers in the main chat unless someone has already started a thread under that message.
 
+If a chat moves to another machine, a job's updates in the original session still go to the person who asked. Another topic uses its own sender and trust. The receiving chat decides what to say. Once it has recorded the update, a retry can confirm the handoff without repeating it, even if the first acknowledgment was lost.
+
 A task switched off (`enabled: false`) on one copy is off on that copy only. Cancelling it ends it on all of them.
 
 **Who can read an agent's files.** Whatever umask it was started with, the daemon keeps `state/` at `0700`, which closes everything in it to other accounts, and makes its database, job logs, exit files and conversations `0600`. When it starts, it closes `state/`, the database and the folders that hold these if an older version left them open, and `ouro-v2 doctor` is red while others can still get at one. If one of them is a link to a place others can open, `doctor` names that place and leaves it to you. MCP servers keep the daemon's umask.
@@ -437,6 +439,8 @@ A task switched off (`enabled: false`) on one copy is off on that copy only. Can
 `cargo test -p ouro-cli --test ouro-cli two_machines -- --ignored` checks this with two real daemons on one machine. It takes about 15 minutes.
 
 #### Sending through another machine
+
+For `send_message`, copy the session id from the board or `peek_session` into `conversation_id`, including any `#thread`. For example, `a2a:did:key:<id>#default` addresses the peer's `default` thread. The receipt names the actual `session`. If the connected sense doesn't support threads, `thread_fallback` says the message went to the main chat.
 
 `send_message` and the Control API's send work on every copy, wherever the sense is connected. When it isn't connected here, this copy leaves the message for a machine that has it, sealed on the bundle's git remote under `refs/ouro/calls/`, and waits for the receipt, which comes back under `refs/ouro/answers/` with `via` naming that machine. It usually takes 10 to 20 seconds, because each machine looks for messages every 10 seconds. `sense_status` shows where each sense is connected. Files go up first, sealed too, under `refs/ouro/files/`, and may take 3 minutes more. Every ref is removed once the message has its receipt.
 

@@ -12,6 +12,7 @@
 //! A reminder whose own turn is refused or keeps failing is left to the board ([`wake_lost`]). One
 //! that restarts cut off wakes the agent first, and is left to the board only if that tells nobody.
 
+use crate::hands::tools;
 use crate::heart::asks::{self, WaitsFor};
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
@@ -245,10 +246,9 @@ impl HandOff {
         }
         // In the chat it was asked in, the turn that reads this answers there.
         let there = |to: &&Value| {
-            self.asked.as_ref().is_none_or(|(sense, p)| {
-                to["sense"].as_str() != Some(sense)
-                    || to["conversation_id"].as_str() != Some(&p.conversation_id)
-            })
+            self.asked
+                .as_ref()
+                .is_none_or(|(sense, p)| !answers_in(to, sense, p))
         };
         let line = match self.answer_to.as_ref().filter(there) {
             Some(to) => format!(
@@ -657,7 +657,9 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
 /// A message id alone doesn't mean there is a thread. Keep an unknown address (the message
 /// may be on another machine), and a thread started since the request by either side.
 fn answer_to(store: &ArcStore, host: Option<&Host>, input: &Value) -> Result<Value, String> {
-    let to = crate::hands::tools::destination(input).map_err(|e| format!("`answer_to`: {e}"))?;
+    let transport = tools::send_transport(host, input);
+    let to = tools::destination_on(input, transport.as_deref())
+        .map_err(|e| format!("`answer_to`: {e}"))?;
     let Some(id) = to.in_reply_to else {
         return Ok(input.clone());
     };
@@ -895,6 +897,16 @@ fn start(
     }))
 }
 
+fn answers_in(to: &Value, sense: &str, asked: &InboundParams) -> bool {
+    let Ok(to) = tools::destination_on(to, Some(&asked.transport)) else {
+        return false;
+    };
+    to.sense == sense
+        && to.conversation_id == asked.conversation_id
+        && (ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&asked.transport.as_str())
+            || to.thread_id == asked.thread_id.as_deref())
+}
+
 /// Who asked for what `asker` hands off at `trust`, and in which thread its answer goes.
 fn who_asked(
     host: &Host,
@@ -905,7 +917,7 @@ fn who_asked(
     let field = |key| to.and_then(|to| text(to, key));
     let named = field("sense").zip(field("conversation_id"));
     let (sense, mut asked) = host.asked_by(asker, named, trust)?;
-    if named == Some((&sense, &asked.conversation_id))
+    if to.is_some_and(|to| answers_in(to, &sense, &asked))
         && let Some(id) = field("in_reply_to")
     {
         asked.transport_meta["reply_to"] = json!({"message_id": id});

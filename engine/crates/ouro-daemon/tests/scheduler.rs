@@ -2326,6 +2326,86 @@ fn a_turn_above_guests(asked: &str) -> String {
     serde_json::to_string(&history).unwrap()
 }
 
+fn hash_chat_history() -> String {
+    use ouro_core::Message;
+    let mut history: Vec<Message> = serde_json::from_str(&a_turn_above_guests("Ready?")).unwrap();
+    history.truncate(1);
+    for (id, chat, text, thread, key) in [
+        (
+            "native",
+            "group#one",
+            "Native answer",
+            None,
+            "Xw4nB8rKq1TzYc6JmD0gVh3PsLe9UaFoR5iQ7tN2b",
+        ),
+        (
+            "thread",
+            "group",
+            "Thread answer",
+            Some("one"),
+            "q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ",
+        ),
+    ] {
+        let target = if thread.is_some() {
+            "teams:group#one"
+        } else {
+            chat
+        };
+        let input = json!({"sense":"teams","conversation_id":target,"text":format!("{text}: https://plans.example/s/{key}")});
+        let receipt = json!({"delivered":true,"sense":"teams","conversation_id":chat,"thread_id":thread,"session":"teams:group#one"});
+        history.push(Message::assistant(vec![ContentBlock::tool_use(
+            id,
+            "send_message",
+            input,
+        )]));
+        history.push(Message::user(vec![ContentBlock::tool_result(
+            id,
+            receipt.to_string(),
+            false,
+        )]));
+    }
+    serde_json::to_string(&history).unwrap()
+}
+
+#[test]
+fn a_guest_reminder_distinguishes_a_native_hash_from_a_thread() {
+    for (target, heard, other) in [
+        ("group#one", "Native answer", "Thread answer"),
+        ("teams:group#one", "Thread answer", "Native answer"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "group", json!({}));
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+        let store = daemon.arc_store().unwrap();
+        store
+            .put_session_history_blob_cas("teams:group#one", &hash_chat_history(), 0)
+            .unwrap()
+            .unwrap();
+        let task = serde_json::from_value(json!({
+            "id":"rem", "title":"Check", "prompt":"Remind us.", "schedule":"1h",
+            "next_run_ms":1_800_000_000_000u64, "enabled":true, "one_shot":true,
+            "status":"active", "trust":"friend", "target_sense":"teams",
+            "target_conversation_id":target, "created_by_session":"teams:group#one"
+        }))
+        .unwrap();
+        store.create_scheduled_task(&task).unwrap();
+        let model = Arc::new(RecordingModel::new());
+        BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default()).tick();
+        let prompt = model.prompts().join("\n");
+        assert!(
+            prompt.contains(heard) && !prompt.contains(other),
+            "{target}: {prompt}"
+        );
+        assert!(
+            prompt.contains(ouro_core::redact::LINK_KEY)
+                && !prompt.contains("Xw4nB8rK")
+                && !prompt.contains("q7Zt0VbX"),
+            "{prompt}"
+        );
+    }
+}
+
 #[test]
 fn a_guests_reminder_is_told_only_what_was_said_in_its_chat() {
     for (trust, whole) in [("friend", false), ("family", true)] {

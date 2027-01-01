@@ -842,6 +842,16 @@ fn a_refusal_after_approval_names_the_original_sender_even_across_restart() {
 /// finds it there, so nobody is told that there was no answer, and none is owed.
 #[test]
 fn a_turn_that_wrote_after_an_approval_and_then_failed_is_not_owed() {
+    check_answer_before_failure(None, false);
+    check_answer_before_failure(Some("release#2"), false);
+}
+
+#[test]
+fn a_crash_after_answering_an_approved_thread_leaves_no_debt() {
+    check_answer_before_failure(Some("release#2"), true);
+}
+
+fn check_answer_before_failure(thread: Option<&str>, crash: bool) {
     let failed = || TurnReply::Failed {
         retryable: false,
         outage: false,
@@ -854,16 +864,33 @@ fn a_turn_that_wrote_after_an_approval_and_then_failed_is_not_owed() {
         true => failed(),
         false => asks(req, on_delta),
     });
-    r.resume = Box::new(move |_| failed());
+    r.resume = Box::new(move |_| {
+        assert!(!crash, "the worker crashed after sending");
+        failed()
+    });
     *r.wrote_as.get_mut().unwrap() = Some("chat:chat-dm:asks".into());
-    let rig = rig_with(runner.clone(), |_| {});
+    let mut ask = dm("asks", "deploy it");
+    if let Some(id) = thread {
+        ask.thread_id = Some(id.into());
+        *r.wrote_in.get_mut().unwrap() =
+            Some((format!("chat-dm:c1#{id}"), format!("chat:c1#{id}")));
+    }
+    let rig = rig_with(runner.clone(), |cfg| cfg.max_turn_attempts = 1);
     let (client, rec) = connected(&rig, text_caps());
-    client.send_inbound(&dm("asks", "deploy it")).unwrap();
+    client.send_inbound(&ask).unwrap();
     wait_for("card", || rec.texts().len() == 1);
     assert!(rig.host.wait_idle(T));
     runner.wrote.store(true, Ordering::SeqCst);
     client.send_inbound(&dm("approval", "1")).unwrap();
     assert!(rig.host.wait_idle(T));
+    if crash {
+        let turn = rig
+            .store
+            .turn_attempt("chat:chat-dm:approval")
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, ouro_arc::TurnStatus::Abandoned);
+    }
     let owed = rig.store.owed_inbound(0).unwrap();
     assert!(owed.is_empty(), "{owed:?}");
     let told = rec.texts().iter().any(|text| text.contains("answer"));

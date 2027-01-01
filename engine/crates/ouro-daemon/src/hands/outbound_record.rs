@@ -4,7 +4,7 @@
 //! through the sense host outside any turn in the conversation they reach. Unless the send is
 //! written into that conversation's history, the next turn there has no idea the agent said
 //! anything, and a reply to the agent's own message arrives with no context. So a delivered send is
-//! appended to the `{transport}:{conversation_id}` session, the one the sense host runs that
+//! appended to the chat or thread session, the one the sense host runs that
 //! conversation's inbound turns in, as the agent's message
 //! `[you sent this to this chat via <how> from <session> at <time>] <text>`. The sender is left
 //! out when there is no sending session. A send with files names each one first,
@@ -64,7 +64,7 @@ pub enum SessionRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProactiveSend {
     pub message_id: String,
-    /// The session the conversation's turns run in, `{transport}:{conversation_id}`.
+    /// The session the conversation's turns run in, including its thread when separate.
     pub session: Option<String>,
     /// True when the idempotency key had already been used: nothing was sent again.
     pub replayed: bool,
@@ -324,11 +324,16 @@ impl OutboundRecorder {
     ) -> Result<ProactiveSend, String> {
         let delivered = deliver(host)?;
         let replayed = delivered.replayed;
-        let conversation = delivered_conversation(host, idempotency_key);
-        let session = conversation.as_ref().map(|(t, c)| format!("{t}:{c}"));
+        let payload = host
+            .store()
+            .side_effect_payload(idempotency_key)
+            .ok()
+            .flatten();
+        let conversation = payload.as_ref().and_then(delivered_conversation);
+        let session = conversation.map(|(t, c, thread)| ouro_arc::chat_session(t, c, thread));
         let mut steered = false;
         let record = match (&conversation, session.as_deref()) {
-            (Some((transport, conversation_id)), Some(target)) => {
+            (Some((transport, conversation_id, _)), Some(target)) => {
                 if replayed {
                     SessionRecord::AlreadyRecorded
                 } else if current_session == Some(target) {
@@ -340,9 +345,10 @@ impl OutboundRecorder {
                     // an approval runs nothing, so the steer finds none.
                     steered = record == SessionRecord::Deferred
                         && host
-                            .steer_active_note(
+                            .steer_note(
                                 transport,
                                 conversation_id,
+                                Some(target),
                                 &guidance,
                                 Some(&send_id(idempotency_key, &guidance)),
                                 false,
@@ -458,14 +464,11 @@ impl OutboundRecorder {
     }
 }
 
-/// The delivered conversation, `(transport, conversation_id)`, read from the payload the sense
-/// host journaled for `key`, so it always names the transport the host really sent on. Its turns
-/// run in the session `{transport}:{conversation_id}`.
-fn delivered_conversation(host: &Host, key: &str) -> Option<(String, String)> {
-    let payload = host.store().side_effect_payload(key).ok().flatten()?;
+/// The transport, chat and thread the host actually sent to, from the journal.
+pub(crate) fn delivered_conversation(payload: &Value) -> Option<(&str, &str, Option<&str>)> {
     let transport = payload.get("transport")?.as_str()?;
     let conversation_id = payload.get("conversation_id")?.as_str()?;
-    Some((transport.to_string(), conversation_id.to_string()))
+    Some((transport, conversation_id, payload["thread_id"].as_str()))
 }
 
 /// True when a user message in `history` holds `guidance` as one of its text blocks: a running
@@ -546,7 +549,7 @@ fn session_named(text: &str) -> Option<std::ops::Range<usize>> {
 /// Takes the names of the agent's sessions outside `room` out of the lines the harness wrote in
 /// `history`: a chat's session is named after it, so one can be another person's phone number.
 pub(crate) fn hide_sessions(history: &mut Cow<'_, [Message]>, room: Option<&ReplyTo>) {
-    let room = room.map(|room| format!("{}:{}", room.sense, room.conversation_id));
+    let room = room.map(ReplyTo::session);
     // This chat's own turn, or one beside it (`<chat>#side`).
     let here = |name: &str| {
         let rest = room.as_deref().and_then(|room| name.strip_prefix(room));

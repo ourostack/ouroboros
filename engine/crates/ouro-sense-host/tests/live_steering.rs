@@ -1416,7 +1416,17 @@ fn what_a_failed_resume_took_is_not_counted_as_getting_the_next_turn_ready() {
 
 #[test]
 fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
-    for (wrote, barged) in [(false, false), (false, true), (true, false), (true, true)] {
+    for (wrote, barged, thread) in [
+        (false, false, None),
+        (false, true, None),
+        (true, false, None),
+        (true, true, None),
+        (true, false, Some("topic")),
+    ] {
+        let dm = |key: &str, text: &str| InboundParams {
+            thread_id: thread.map(str::to_string),
+            ..dm(key, text)
+        };
         let gate = Arc::new(Gate::default());
         let g = gate.clone();
         let runner = Scripted::with_resume(
@@ -1444,7 +1454,13 @@ fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
             },
         );
         let rig = rig_with(runner, |_| {});
-        let (client, rec) = connected(&rig, text_caps());
+        let (client, rec) = connected(
+            &rig,
+            Capabilities {
+                threading: thread.is_some(),
+                ..text_caps()
+            },
+        );
         client.send_inbound(&dm("ask", "deploy it")).unwrap();
         assert!(rig.host.wait_idle(T));
         assert_eq!(rec.texts().len(), 1);
@@ -1454,10 +1470,20 @@ fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
             client.send_inbound(&dm("first", "first question")).unwrap();
             gate.release();
             gate.wait_reached(2);
+            let to = ouro_sense_host::host::Destination {
+                sense: "chat",
+                conversation_id: "c1",
+                thread_id: thread,
+                in_reply_to: None,
+            };
             rig.host
-                .send_proactive("chat", "c1", "first answer", "tool:send_message:first")
+                .send_proactive_to(to, "first answer", &[], "tool:send_message:first")
                 .unwrap();
-            rig.host.turn_wrote("chat-dm:c1");
+            rig.host.turn_wrote(if thread.is_some() {
+                "chat-dm:c1#topic"
+            } else {
+                "chat-dm:c1"
+            });
         }
         client
             .send_inbound(&dm("extra", "another question"))

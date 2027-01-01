@@ -23,7 +23,7 @@ use crate::health::{A2AHealth, A2AHealthReport};
 use crate::relay::{self, RelayClient};
 use crate::seen::SeenLedger;
 use crate::server::{
-    A2AHttpServer, Intake, REPLAYED, RateLimitConfig, ServerStartParams, valid_conversation_id,
+    A2AHttpServer, Intake, REPLAYED, RateLimitConfig, ServerStartParams, is_thread,
 };
 use crate::{MAX_A2A_REQUEST_BYTES, SENSE_ID, TRANSPORT, attachments};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -766,11 +766,14 @@ impl A2AHandler {
         let mut plain = message_envelope(&self.identity.did, &p.text, now);
         // The thread is the peer's own conversation id: sending it back keeps the reply in
         // that conversation. The conversation is the peer, which it knows already.
-        if let (Some(thread), Some(fields)) = (
-            p.thread_id.as_deref().filter(|t| valid_conversation_id(t)),
-            plain.as_object_mut(),
-        ) {
-            fields.insert("conversationId".into(), json!(thread));
+        if let Some(thread) = &p.thread_id {
+            if !is_thread(thread, &self.identity.did, &peer.peer_did) {
+                return Err(RpcError::new(
+                    code::TERMINAL,
+                    "invalid A2A thread: copy the session id from `peek_session` or use the peer's DID alone for the main chat",
+                ));
+            }
+            plain["conversationId"] = json!(thread);
         }
         // What this agent is working on, for a Family peer: signed and sealed with the message.
         let board = self.board_file.get();

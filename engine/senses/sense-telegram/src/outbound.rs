@@ -1120,6 +1120,33 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_topic_never_posts_to_the_main_chat() {
+        let api = MockApi::start();
+        let (h, _) = handler(&api);
+        for topic in ["not-a-topic", "42 ", "0", "-1", "0042"] {
+            let mut message = params(OutboundKind::Message, topic, "", "For this topic only");
+            message.thread_id = Some(topic.into());
+            assert_eq!(h.outbound(message).unwrap_err().code, code::TERMINAL);
+        }
+        assert_eq!(api.count("sendMessage"), 0);
+    }
+
+    #[test]
+    fn an_invalid_topic_never_posts_a_file_or_its_caption() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let (h, _) = handler(&api);
+        for (key, text, topic) in [("bare", "", "not-a-topic"), ("caption", "Here", "0042")] {
+            let mut message = with_files(&dir, key, text, &[("cat.png", PNG), ("bill.pdf", PDF)]);
+            message.thread_id = Some(topic.into());
+            let result = h.outbound(message);
+            assert!(api.methods().is_empty(), "{:?}", api.methods());
+            let error = result.unwrap_err();
+            assert_eq!(error.code, code::TERMINAL);
+            assert!(error.message.contains("invalid Telegram topic"), "{error}");
+        }
+    }
+
+    #[test]
     fn a_message_stays_in_its_topic_and_quotes_only_the_message_the_agent_names_once() {
         let api = MockApi::start();
         let (h, _) = handler(&api);

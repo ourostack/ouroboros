@@ -602,6 +602,20 @@ impl ArcStore {
         })
     }
 
+    /// The address that accepted a job's update. The journal key includes the transport
+    /// in use then, not necessarily the one the sense is bound to now.
+    pub fn job_handoff(&self, sense: &str, send: &str) -> Result<Option<Value>> {
+        self.find_payload(
+            "SELECT payload -> '$.params' FROM inbound_journal
+             WHERE json_extract(payload, '$.params.idempotency_key') = ?1
+               AND json_extract(payload, '$.sense_id') = ?2
+               AND json_type(payload, '$.params.transport_meta.relay') = 'object'
+               AND idempotency_key = ?2 || ':' || transport || ':' || ?1
+             ORDER BY seq LIMIT 1",
+            &[send, sense],
+        )
+    }
+
     /// The chat said the handed words in its own answer, under a different send key.
     pub fn confirm_relay(&self, key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&format!("relay-sent:{key}"), true, now_ms)
@@ -1565,6 +1579,19 @@ impl ArcStore {
         approval: Option<(&str, &str)>,
         now_ms: u64,
     ) -> Result<SideEffectWithPayloadOutcome> {
+        self.begin_with_recovery_read(a, payload, approval, now_ms, None)
+    }
+
+    /// Bind the messages shown to an approval recovery to its new outbound attempt.
+    /// Existing attempts retain their own read set, including across a restart.
+    pub fn begin_with_recovery_read(
+        &self,
+        a: &SideEffectAttempt<'_>,
+        payload: &Value,
+        approval: Option<(&str, &str)>,
+        now_ms: u64,
+        read: Option<(&str, &[crate::OwedMessage], u64)>,
+    ) -> Result<SideEffectWithPayloadOutcome> {
         validate_approval_identity(approval)?;
         let mut guard = self
             .receipt_gate
@@ -1574,7 +1601,7 @@ impl ArcStore {
         let outcome = self.transaction(|tx| {
             let existing_payload = load_side_effect_payload_with_approval(tx, a.idempotency_key)?;
             let existing_record = load_side_effect(tx, a.idempotency_key)?;
-            match existing_payload {
+            let outcome = match existing_payload {
                 Some(stored) => {
                     if !payload_kind_matches(&stored.kind, approval) {
                         return Ok(SideEffectWithPayloadOutcome::PayloadConflict {
@@ -1715,7 +1742,13 @@ impl ArcStore {
                         })
                     }
                 },
+            }?;
+            if let Some((turn, owed, shown_ms)) = read
+                && matches!(outcome, SideEffectWithPayloadOutcome::Started { .. })
+            {
+                crate::owed::bind_answer(tx, a.idempotency_key, turn, owed, shown_ms)?;
             }
+            Ok(outcome)
         })?;
         let attempt = match &outcome {
             SideEffectWithPayloadOutcome::Started { attempt, .. } => Some(*attempt),
@@ -2196,6 +2229,7 @@ impl ArcStore {
                 SideEffectStatus::Receipt => Ok(()),
                 SideEffectStatus::Attempted | SideEffectStatus::Unknown => {
                     set_side_effect(tx, key, SideEffectStatus::Receipt, Some(receipt), now_ms)?;
+                    crate::owed::confirm_answer(tx, key, now_ms)?;
                     flight(
                         tx,
                         now_ms,

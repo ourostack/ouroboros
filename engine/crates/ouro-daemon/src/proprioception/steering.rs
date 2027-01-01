@@ -212,9 +212,10 @@ impl Steering {
                 .into_iter()
                 .find(|turn| turn.session_id == session && turn.steerable);
             if let Some(turn) = running {
-                return host.steer_active_note(
+                return host.steer_note(
                     &turn.transport,
                     &turn.conversation_id,
+                    Some(session),
                     guidance,
                     note_id,
                     urgent,

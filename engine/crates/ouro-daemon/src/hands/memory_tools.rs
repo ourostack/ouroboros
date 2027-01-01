@@ -1279,7 +1279,7 @@ impl MemoryTools {
         let Some((transport, conv)) = m.session.split_once(':') else {
             return false;
         };
-        let chat = conv.split_once('#').map_or(conv, |(chat, _)| chat);
+        let (chat, _) = ouro_arc::split_thread(transport, conv);
         let wrote = self.store.find_message(
             &person.id,
             None,

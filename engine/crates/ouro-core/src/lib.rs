@@ -21,6 +21,7 @@ pub mod policy;
 pub mod polled;
 pub mod private_files;
 pub mod redact;
+pub mod session;
 pub mod subagent;
 pub mod telemetry;
 pub mod tools;
