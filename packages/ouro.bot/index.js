@@ -127,7 +127,9 @@ function installVersion(version, current) {
   const staging = path.join(OURO_HOME, "staging");
   fs.mkdirSync(staging, { recursive: true });
   const folder = fs.mkdtempSync(path.join(staging, `${version}-`));
-  const npmInstall = (range) => execSync(`npm install --prefix "${folder}" "@ouro.bot/cli@${range}"`, { stdio: "pipe" });
+  // No install scripts, as in the self-update (src/heart/versioning/release-sources.ts): better-sqlite3 ships its native
+  // modules, yet npm runs node-gyp for it, which fails on a machine with no compiler, such as a new WSL2 Ubuntu.
+  const npmInstall = (range) => execSync(`npm install --prefix "${folder}" --ignore-scripts "@ouro.bot/cli@${range}"`, { stdio: "pipe" });
   try {
     let installed = version;
     console.error(`installing @ouro.bot/cli@${version}...`);

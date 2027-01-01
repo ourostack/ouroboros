@@ -212,6 +212,8 @@ pub(super) fn report_with(
         data["ok"] = json!(false);
     }
     crate::doctor_fix::add_findings(&mut data, &unoffered);
+    let instead = vault_instead_findings(daemon, status.as_ref());
+    crate::doctor_fix::add_findings(&mut data, &instead);
     let lane = |l: &ouro_mind::Lane| json!({"provider": l.provider, "model": l.model, "complete": l.is_complete()});
     let agent_cfg = &daemon.bundle().agent;
     let real = agent_cfg.outward.provider.as_deref() != Some(crate::SYNTHETIC_PROVIDER);
@@ -521,6 +523,70 @@ pub(crate) fn database_lock(root: &std::path::Path) -> Option<(u32, bool)> {
     let shm = ouro_arc::not_live_db(&shm).ok()?;
     Some((daemon.pid, ouro_daemon::holds_lock(shm, daemon.pid, 128)?))
 }
+
+/// The agent works on the vault's credential, so this turns nothing red.
+const VAULT_INSTEAD: &str = "credential_from_vault_instead";
+
+/// The running daemon says which it uses, whatever this shell can read. With none running, what was
+/// read here says which one an agent would use. One that runs and doesn't answer leaves it unknown.
+pub(crate) fn vault_instead_findings(daemon: &Daemon, live: Option<&Value>) -> Vec<Diagnostic> {
+    let root = daemon.bundle().root();
+    let found = match live {
+        Some(live) => agents_vault_instead(live),
+        None if matches!(
+            crate::Reached::look(root, crate::SOON),
+            crate::Reached::Gone
+        ) =>
+        {
+            daemon.credentials().vault_instead()
+        }
+        None => Vec::new(),
+    };
+    found
+        .iter()
+        .map(|v| vault_instead_finding(root, v))
+        .collect()
+}
+
+/// What the running agent uses from its vault because its machine's own couldn't be read.
+pub(crate) fn agents_vault_instead(live: &Value) -> Vec<ouro_daemon::VaultInstead> {
+    serde_json::from_value(live["vault_instead"].clone()).unwrap_or_default()
+}
+
+fn vault_instead_finding(root: &Path, v: &ouro_daemon::VaultInstead) -> Diagnostic {
+    Diagnostic::new(
+        if v.only_maybe {
+            Severity::Info
+        } else {
+            Severity::Warning
+        },
+        VAULT_INSTEAD,
+        format!(
+            "the agent uses the `{}` credential from its vault, because this machine's own couldn't be read ({}); one kept here may be newer",
+            v.provider, v.why
+        ),
+        RepairActor::HumanChoice,
+        vault_instead_repair(root, v),
+    )
+}
+
+/// How to settle which of the two credentials is used.
+pub(crate) fn vault_instead_repair(root: &Path, v: &ouro_daemon::VaultInstead) -> String {
+    let bundle = shell_word(&root.display().to_string());
+    // A host like this may have nowhere to keep it, and would be told to run this again.
+    let needs = if v.only_maybe {
+        format!(" (it can be kept here only with {KEEPS_ONE})")
+    } else {
+        String::new()
+    };
+    format!(
+        "to keep using the vault's, run `{TOOL_NAME} auth --provider {} --from-vault --replace --bundle {bundle}`{needs}; to use this machine's, make it readable (unlock its keyring), then run `{TOOL_NAME} restart --bundle {bundle}`",
+        crate::named(&v.provider)
+    )
+}
+
+/// What lets a Linux machine keep a credential.
+pub(crate) const KEEPS_ONE: &str = "a working keyring or a readable `/etc/machine-id`";
 
 /// A credential nothing stores is only a finding when a running daemon lacks it too: a daemon
 /// handed one at `up` serves on it, and with none running there is nothing to say yet.
@@ -3240,6 +3306,13 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         ));
     }
 
+    for d in diagnostics.iter().filter(|d| d["code"] == VAULT_INSTEAD) {
+        out.push(Line::green(
+            "credentials",
+            format!("{}. {}", text(&d["message"]), text(&d["repair"])),
+        ));
+    }
+
     if data["sync"].is_object() {
         out.push(sync_line(&data["sync"]));
     }
@@ -3355,6 +3428,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             && !RUNTIME_CODES.contains(&code.as_str())
             && code != "outbound_send_unresolved"
             && code != STATE_PERMISSIONS_LOOSE
+            && code != VAULT_INSTEAD
             && !lane_red.iter().any(|l| l["code"] == d["code"])
             && !behind_builds(d)
             && !apple_line(d)
@@ -3933,6 +4007,31 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_vault_credential_used_instead_of_an_unread_one_is_said_and_turns_nothing_red() {
+        for (only_maybe, severity) in [(true, "info"), (false, "warning")] {
+            let mut data = data();
+            let before = lines(&data);
+            let v = ouro_daemon::VaultInstead {
+                provider: "anthropic".into(),
+                why: "the keyring is locked and holds one".into(),
+                only_maybe,
+            };
+            let found = vault_instead_finding(Path::new("/b/ada.ouro"), &v);
+            crate::doctor_fix::add_findings(&mut data, &[found]);
+            let last = data["diagnostics"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["severity"], severity);
+            let after = lines(&data);
+            assert_eq!(after.len(), before.len() + 1);
+            let red = |all: &[Line]| all.iter().filter(|l| !l.ok).count();
+            assert_eq!(red(&after), red(&before));
+            let said = after.iter().find(|l| l.area == "credentials").unwrap();
+            for part in ["`anthropic`", "locked", "--from-vault --replace", "restart"] {
+                assert!(said.says.contains(part), "{part}: {}", said.says);
+            }
+        }
     }
 
     fn data() -> Value {

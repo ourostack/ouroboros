@@ -51,6 +51,7 @@ const PROTECTED_PATH_SEGMENTS = [
   ".git/",
   ".ouro-cli/vault-unlock/",
   ".ouro-cli/vault-unlock-dpapi/",
+  ".ouro-cli/vault-unlock-sealed/",
   "state/policy/",
   // The pre-trust-directory home of the escalation grants; the file is no longer read, and a model must not recreate it.
   "state/a2a/escalation-grants.json",

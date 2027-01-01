@@ -57,7 +57,7 @@ impl Address {
     fn slot(&self, server: &str) -> Slot {
         let account = format!("{server}:{}", self.email);
         Slot {
-            service: "ouro.vault",
+            service: "ouro.vault".into(),
             id: account.clone(),
             account,
             noun: "vault unlock secret",
@@ -71,7 +71,7 @@ impl Address {
 pub fn login_slot(server: &str, email: &str, how: &str) -> Slot {
     let account = format!("{server}:{email}:{how}");
     Slot {
-        service: "ouro.vault.login",
+        service: "ouro.vault.login".into(),
         id: format!("ouro.vault.login:{account}"),
         account,
         noun: "vault login",
@@ -177,6 +177,14 @@ impl Unlocks {
             return Err(VaultError::failed(format!(
                 "OURO_VAULT_UNLOCK_STORE names no store ouro-v2 knows: {name}"
             )));
+        }
+        // On Linux a sealed copy is there only until another store takes the unlock, so it is the
+        // newest. macOS keeps one beside its keychain for good.
+        if self.kind.is_none()
+            && !cfg!(any(target_os = "macos", windows))
+            && let Some(saved) = self.in_store(StoreKind::SealedFile, at)?
+        {
+            return Ok(saved);
         }
         let machines = if cfg!(target_os = "macos") {
             StoreKind::MacosKeychain
@@ -284,6 +292,8 @@ impl Opened {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]
@@ -297,5 +307,63 @@ mod tests {
         let own = Address::new("ada", Some("https://v.example/"), "a@b.c");
         assert_eq!(own.names, ["https://v.example", "https://v.example/"]);
         assert_eq!(Address::new("ada", None, "a@b.c").server, DEFAULT_SERVER);
+    }
+
+    /// Runs itself again with a made-up `secret-tool` on PATH, which only a new process can have.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sealed_unlock_is_read_before_an_older_one_in_the_keyring() {
+        let at = Address::new("ada", None, "a@b.c");
+        let read = |home: PathBuf| {
+            let unlocks = Unlocks {
+                home,
+                kind: None,
+                unknown: None,
+            };
+            unlocks
+                .saved(&at)
+                .ok()
+                .map(|saved| saved.secret.to_string())
+        };
+        if let Some(home) = std::env::var_os("OURO_TEST_KEYRING_HOME") {
+            let home = PathBuf::from(home);
+            assert_eq!(read(home.clone()).as_deref(), Some("newer"));
+            let sealed = Unlocks::in_one_store(home.clone(), StoreKind::SealedFile);
+            let sealed = sealed.store(StoreKind::SealedFile);
+            sealed.remove_file(&at.slot(&at.server)).unwrap();
+            assert_eq!(read(home).as_deref(), Some("older"));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("secret-tool");
+        // Written by a child, so no other test's child can hold it open for writing.
+        let made = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\necho older\n' > "$0" && chmod 755 "$0""#,
+            ])
+            .arg(&tool)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let store = LocalStore {
+            kind: StoreKind::SealedFile,
+            home: dir.path().into(),
+        };
+        store.write(&at.slot(&at.server), "newer").unwrap();
+        let again = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "unlock::tests::a_sealed_unlock_is_read_before_an_older_one_in_the_keyring",
+            ])
+            .env("OURO_TEST_KEYRING_HOME", dir.path())
+            .env("PATH", dir.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&again.stdout);
+        assert!(
+            again.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
     }
 }

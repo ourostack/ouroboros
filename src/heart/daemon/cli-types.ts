@@ -258,6 +258,8 @@ export interface OuroCliDeps {
   collectAuthCredentials?: (input: import("../auth/auth-flow").RuntimeAuthInput) => Promise<import("../hatch/hatch-flow").HatchCredentialsInput>
   /** Saves a provider's credential in the agent's vault; the real one is storeProviderCredentials in auth-flow.ts. */
   storeAuthCredentials?: (agent: string, provider: import("../identity").AgentProvider, credentials: import("../hatch/hatch-flow").HatchCredentialsInput) => Promise<unknown>
+  /** The platform to act for; unset is this one. */
+  platform?: NodeJS.Platform
   /** Runs an ouro-v2 command and resolves with what it printed, or null when ouro-v2 isn't installed; the real one is captureV2Command in v2-daemon.ts. */
   captureV2Command?: (args: string[], patience?: import("./v2-daemon").V2Patience) => Promise<import("./v2-daemon").V2Answer | null>
   /** Opens a URL in the person's browser; `ouro desk` admin sign-in uses it. */

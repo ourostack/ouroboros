@@ -146,6 +146,52 @@ fn windows_shell_doctor() {
     }
 }
 
+/// A home of its own and no `secret-tool`: what a new person's Linux server or WSL has.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_machine_with_no_keyring_keeps_a_key_and_a_fresh_process_finds_it() {
+    let home = tempfile::tempdir().unwrap();
+    let root = bundle(home.path(), "anthropic");
+    let b = root.to_str().unwrap();
+    let ouro = |args: &[&str], stdin: &str| {
+        let key = home.path().join("key");
+        std::fs::write(&key, stdin).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(args)
+            .arg("--json")
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .stdin(std::fs::File::open(key).unwrap())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.contains("sk-made-up"), "{text}");
+        text
+    };
+    let auth = ["auth", "--provider", "anthropic"];
+    let sealed = home.path().join(".ouro-cli/vault-unlock-sealed");
+    let files = || std::fs::read_dir(&sealed).unwrap().count();
+
+    let can = ouro(&[&auth[..], &["--can-keep"]].concat(), "");
+    assert!(can.contains("sealed-file"), "{can}");
+    assert_eq!(files(), 0, "the made-up one is gone again");
+
+    let on = [&auth[..], &["--bundle", b]].concat();
+    let stored = ouro(&[&on[..], &["--credential-stdin"]].concat(), "sk-made-up");
+    assert!(stored.contains("sealed to this machine"), "{stored}");
+    let checked = ouro(&[&on[..], &["--check"]].concat(), "");
+    assert!(checked.contains("sealed-file"), "{checked}");
+    ouro(&[&on[..], &["--delete"]].concat(), "");
+    assert_eq!(files(), 0);
+
+    ouro(&[&on[..], &["--credential-stdin"]].concat(), "sk-made-up");
+    let file = std::fs::read_dir(&sealed).unwrap().next().unwrap();
+    std::fs::write(file.unwrap().path(), "{}").unwrap();
+    let checked = ouro(&[&on[..], &["--check"]].concat(), "");
+    assert!(checked.contains("can't be read"), "{checked}");
+}
+
 #[test]
 fn help_json_describes_every_command_with_flags_effects_and_refusals() {
     let out = call(&["help", "--json"]);
@@ -198,7 +244,8 @@ fn removing_a_credential_prints_only_our_own_answer_and_says_when_it_was_refused
     let home = dir.path();
     let root = bundle(home, "anthropic");
     let path = format!("{}/bin:{}", home.display(), std::env::var("PATH").unwrap());
-    let none = if cfg!(target_os = "macos") { 44 } else { 1 };
+    // `secret-tool search` lists nothing and succeeds, as does the `clear` before it.
+    let none = if cfg!(target_os = "macos") { 44 } else { 0 };
     let not_there = format!("exit {none}");
     let removed = "echo 'keychain: \"login\"'; echo 'password has been deleted.' >&2";
     let refused = "echo 'made-up refusal' >&2; exit 1";
@@ -220,6 +267,7 @@ fn removing_a_credential_prints_only_our_own_answer_and_says_when_it_was_refused
                 &format!(
                     "#!/bin/sh\ncase \"$1\" in\n\
                      delete-generic-password|clear) echo x >> \"$HOME/asked\"; {remove};;\n\
+                     lookup) exit 1;;\n\
                      *) {look};;\n\
                      esac\n"
                 ),
