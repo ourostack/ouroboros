@@ -316,6 +316,28 @@ pub fn export_snapshots(store: &ArcStore, bundle_dir: &Path) -> Result<ExportRec
     export_snapshots_with_options(store, bundle_dir, ExportOptions::default())
 }
 
+fn publish_snapshot(bundle: &Path, path: &Path, content: &Content) -> Result<Option<String>> {
+    let rendered = render(content)?;
+    crate::with_hidden_history(&bundle.join("state"), &rendered, |hidden| -> Result<_> {
+        let content = match content {
+            Content::Json(_) => Content::Json(serde_json::from_str(hidden)?),
+            Content::Lines(_) => Content::Lines(
+                hidden
+                    .lines()
+                    .map(serde_json::from_str)
+                    .collect::<std::result::Result<_, _>>()?,
+            ),
+            Content::Text(_) => Content::Text(hidden.into()),
+        };
+        if same_on_disk(path, &content, hidden) {
+            Ok(None)
+        } else {
+            write_atomic(path, hidden.as_bytes())?;
+            Ok(Some(sha256_hex(hidden.as_bytes())))
+        }
+    })?
+}
+
 /// Writes the deterministic snapshot of `store` into `<bundle>/arc/` with explicit pruning and
 /// git-sync guard options.
 pub fn export_snapshots_with_options(
@@ -335,22 +357,21 @@ pub fn export_snapshots_with_options(
         let path: PathBuf = arc.join(rel.split('/').collect::<PathBuf>());
         let mut content = content.clone();
         merge_habit_last_run(rel, &path, &mut content);
-        let rendered = render(&content)?;
-        if same_on_disk(&path, &content, &rendered) {
+        if let Some(sha) = publish_snapshot(bundle_dir, &path, &content)? {
+            receipt.written.push(rel.clone());
+            if rel != SUMMARY_FILE {
+                next_manifest.insert(rel.clone(), sha);
+            }
+        } else {
             receipt.unchanged.push(rel.clone());
             // Keep ownership only if we already owned this path in a prior export; untouched
             // v1 originals are never added to the prune manifest.
             if let Some(prev_sha) = prev_manifest.get(rel) {
                 next_manifest.insert(rel.clone(), prev_sha.clone());
             }
-        } else {
-            write_atomic(&path, rendered.as_bytes())?;
-            receipt.written.push(rel.clone());
-            if rel != SUMMARY_FILE {
-                next_manifest.insert(rel.clone(), sha256_hex(rendered.as_bytes()));
-            }
         }
     }
+
     if options.prune_stale {
         for (rel, prev_sha) in &prev_manifest {
             if rel == SUMMARY_FILE
@@ -389,6 +410,37 @@ pub fn export_snapshots_with_options(
         save_manifest(store, &next_manifest)?;
     }
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod chat_secret_tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_collected_before_custody_cannot_publish_originals_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let secret = format!("fixture-{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+        store
+            .put_record(KIND_CARES, "synthetic", &serde_json::json!({"text":secret}))
+            .unwrap();
+        let collected = collect(&store).unwrap();
+        store
+            .keep_chat_secret("chat-secrets/synthetic", &secret)
+            .unwrap();
+        for (rel, content) in collected {
+            let path = dir
+                .path()
+                .join("arc")
+                .join(rel.split('/').collect::<PathBuf>());
+            publish_snapshot(dir.path(), &path, &content).unwrap();
+            let saved = std::fs::read(path).unwrap();
+            assert!(
+                !saved.windows(secret.len()).any(|v| v == secret.as_bytes()),
+                "a stale snapshot restored the original"
+            );
+        }
+    }
 }
 
 #[derive(Default)]
