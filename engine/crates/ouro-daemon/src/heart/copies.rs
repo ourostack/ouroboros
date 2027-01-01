@@ -95,6 +95,10 @@ const GONE: u64 = 60 * MINUTE;
 const SETTLE: u64 = 90_000;
 /// A copy not heard for this long no longer makes the others careful when they start.
 const FORGOTTEN: u64 = 7 * 24 * 60 * MINUTE;
+/// How long an address to commit under is kept while the bundle's git config stays as it is. It may
+/// come from the commits on the remote, and those can change.
+// 1 h: Claude 01-01, #6418, so a busy machine asks git once an hour and not for every note; a guess.
+const ADDRESS_AGAIN: u64 = 60 * MINUTE;
 /// How long work stays in a note.
 const NOTE_WINDOW: u64 = 24 * 60 * MINUTE;
 const NOTE_TURNS: u32 = 300;
@@ -778,6 +782,13 @@ enum Stage {
     Heard,
 }
 
+/// An address to commit under, from when the bundle's git config was the one with this hash.
+struct KeptAddress {
+    config: [u8; 32],
+    at_ms: u64,
+    email: String,
+}
+
 /// Why [`Copies::turn_of`] is asked.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Asks {
@@ -857,6 +868,7 @@ struct State {
     asked: HashMap<String, (u64, u64, u64)>,
     /// Reuse the ciphertext while the words and the vault key are unchanged.
     sealed_conversation: Option<String>,
+    address: Option<KeptAddress>,
     /// The texts timed here lately.
     shown: Vec<texts::ShownText>,
     /// The sends this copy announced lately, by key ([`sends`]).
@@ -1254,15 +1266,7 @@ impl Copies {
     ) -> Result<String, String> {
         let mut c = self.git_in_bundles_terms(repo);
         if args.contains(&"commit-tree") {
-            let bundle = &self.place.bundle;
-            let in_bundle = |args: &[&str]| {
-                let mut c = git_in(bundle);
-                c.args(args);
-                run_until(c, None, self.git_limit, stop)
-            };
-            let agent = bundle.file_stem().unwrap_or_default().to_string_lossy();
-            let taken = format!("--remotes={}", self.place.remote);
-            let email = address(in_bundle, &agent, &taken);
+            let email = self.address(stop)?;
             c.args(["-c", "user.name=ouro", "-c", &format!("user.email={email}")]);
         }
         c.args(args);
@@ -1296,6 +1300,47 @@ impl Copies {
             self.git(&["init", "-q", "--bare"], None)?;
         }
         Ok(())
+    }
+
+    /// The address to commit under, or why git couldn't say. One that was found is kept, so that not
+    /// every note waits for git to say it again.
+    fn address(&self, stop: &AtomicBool) -> Result<String, String> {
+        let bundle = &self.place.bundle;
+        let now = self.clock.now_ms();
+        // Read before git is asked: a change made meanwhile then shows at the next commit.
+        let config = std::fs::read(bundle.join(".git/config")).ok();
+        let config: Option<[u8; 32]> = config.map(|text| Sha256::digest(text).into());
+        if let Some(kept) = &lock(&self.state).address
+            && Some(kept.config) == config
+            && now.saturating_sub(kept.at_ms) < ADDRESS_AGAIN
+        {
+            return Ok(kept.email.clone());
+        }
+        let agent = bundle.file_stem().unwrap_or_default().to_string_lossy();
+        // A bundle can reach its remote by address and be in no repository. Git has nothing to say
+        // of one then, and ends as it does for a fault.
+        let missing = |dir: &Path| {
+            let found = dir.join(".git").symlink_metadata();
+            found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
+        if std::fs::canonicalize(bundle).is_ok_and(|real| real.ancestors().all(missing)) {
+            return Ok(crate::heart::git::made_up_address(&agent));
+        }
+        let in_bundle = |args: &[&str]| {
+            let mut c = git_in(bundle);
+            c.args(args);
+            run_until(c, None, self.git_limit, stop)
+        };
+        let taken = || Ok(format!("--remotes={}", self.place.remote));
+        let found = address(in_bundle, &agent, taken)?;
+        // One made up isn't kept: the remote may take a commit with a real one any time.
+        let config = config.filter(|_| !found.made_up);
+        lock(&self.state).address = config.map(|config| KeptAddress {
+            config,
+            at_ms: now,
+            email: found.email.clone(),
+        });
+        Ok(found.email)
     }
 
     /// Has the key the copies share in place: the vault's, or one made here for an agent without

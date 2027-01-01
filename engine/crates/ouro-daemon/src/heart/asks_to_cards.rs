@@ -1501,6 +1501,9 @@ fn commit(desk: &Path, files: &[&Item], agent: &str, limit: Duration) -> Result<
     }
     // A rebase has none checked out, and giving it up would take the cards away with the commit.
     git(&["symbolic-ref", "HEAD"], None)?;
+    // Before anything is staged, since without one there is no commit.
+    let taken = || git(&["rev-parse", "--revs-only", "HEAD"], None);
+    let email = address(|args| git(args, None), agent, taken)?.email;
     let paths = |files: &[&Item]| {
         let paths: Vec<String> = files.iter().map(|file| slashed(&file.1)).collect();
         paths.join("\0")
@@ -1550,7 +1553,6 @@ fn commit(desk: &Path, files: &[&Item], agent: &str, limit: Duration) -> Result<
     beside_git(&["update-index", "-z", "--index-info"], Some(&entries))?;
     let tree = beside_git(&["write-tree"], None)?;
     let name = format!("user.name={agent}");
-    let email = address(|args| git(args, None), agent, "HEAD");
     let email = format!("user.email={email}");
     let message = "Put earlier asks on cards";
     let mut commit = vec![
@@ -2017,6 +2019,24 @@ mod tests {
             agent.git(&["status", "--porcelain"]),
             " M trips/boat/task.md\n"
         );
+    }
+
+    #[test]
+    fn a_desk_git_cant_say_an_address_for_gets_no_commit_until_it_can() {
+        let agent = Agent::with_desk(true);
+        agent.ask("1764579600123-aa11bb", open_ask());
+        let last = ["log", "-1", "--format=%an %ae %s"];
+        // None is set, and with this one, `git log` can't say which the last commit had.
+        agent.git(&["config", "log.date", "unknown"]);
+        let why = agent.run().unwrap_err();
+        assert!(why.contains("git log: "), "{why}");
+        assert_eq!(agent.git(&["diff", "--cached", "--name-only"]), "");
+        agent.git(&["config", "--unset", "log.date"]);
+        assert_eq!(agent.git(&last), "Nora nora@example.com start\n");
+
+        assert_eq!(agent.run(), Ok(Some(1)));
+        let commit = "Pip nora@example.com Put earlier asks on cards\n";
+        assert_eq!(agent.git(&last), commit);
     }
 
     #[test]

@@ -10,24 +10,47 @@ use std::time::{Duration, Instant};
 /// Without a finished try for this long, the bundle's sync has stopped.
 pub const SYNC_STALE_MS: u64 = 60 * 60 * 1000;
 
-/// The address to commit under in the bundle's repository, which `git` runs in. A work remote may
-/// refuse one it doesn't know. With none set for the repository, one the remote already took is
-/// right, from the commits `taken` names: this agent's, or else the last.
+/// For an agent with no address anywhere.
+pub fn made_up_address(agent: &str) -> String {
+    format!("{agent}@ouro.local")
+}
+
+/// An address to commit under.
+pub struct Address {
+    pub email: String,
+    /// There was none to be found, so this one is from the agent's name.
+    pub made_up: bool,
+}
+
+/// The address to commit under in the bundle's repository, which `git` runs in, or why git couldn't
+/// say. A work remote may refuse one it doesn't know. With none set for the repository, one the
+/// remote already took is right, from the commits `taken` names, if there are any: this agent's, or
+/// else the last. Only a look that found none leads to the next: one that failed says nothing of
+/// what is there.
 pub fn address(
     git: impl Fn(&[&str]) -> Result<String, String>,
     agent: &str,
-    taken: &str,
-) -> String {
-    let mine = format!("--author=^{agent} <");
-    let known: [&[&str]; 3] = [
-        &["config", "--local", "--get", "user.email"],
-        &["log", "-1", "--format=%ae", &mine, taken, "--"],
-        &["log", "-1", "--format=%ae", taken, "--"],
-    ];
-    known
-        .iter()
-        .find_map(|args| git(args).ok().filter(|email| !email.trim().is_empty()))
-        .map_or_else(|| format!("{agent}@ouro.local"), |e| e.trim().to_string())
+    taken: impl FnOnce() -> Result<String, String>,
+) -> Result<Address, String> {
+    let ask = |args: &[&str]| git(args).map(|said| said.trim().to_string());
+    // With a default, git ends well when none is set, so an error is always a fault.
+    let mut email = ask(&["config", "--local", "--default", "", "--get", "user.email"])?;
+    if email.is_empty() {
+        let taken = taken()?;
+        let taken = taken.trim();
+        let mine = format!("--author=^{agent} <");
+        if !taken.is_empty() {
+            email = ask(&["log", "-1", "--format=%ae", &mine, taken, "--"])?;
+        }
+        if !taken.is_empty() && email.is_empty() {
+            email = ask(&["log", "-1", "--format=%ae", taken, "--"])?;
+        }
+    }
+    let made_up = email.is_empty();
+    if made_up {
+        email = made_up_address(agent);
+    }
+    Ok(Address { email, made_up })
 }
 
 /// Runs `command` for at most `limit` and returns its stdout, or what went wrong. It ends early
@@ -241,6 +264,37 @@ pub fn git_in(root: &Path) -> Command {
     }
     c.env("GIT_TERMINAL_PROMPT", "0");
     c
+}
+
+#[test]
+fn only_a_look_that_found_no_address_leads_to_the_next() {
+    use std::cell::RefCell;
+    let answer = |says: [Result<&str, &str>; 3], taken: &str| {
+        let asked = RefCell::new(0);
+        let git = |_: &[&str]| {
+            *asked.borrow_mut() += 1;
+            let said = says[*asked.borrow() - 1];
+            said.map(String::from).map_err(String::from)
+        };
+        let address = address(git, "twin", || Ok(taken.into()));
+        (address.map(|a| a.email), asked.into_inner())
+    };
+    let (none, slow) = (Ok("\n"), Err("git: no answer in 20 s"));
+    let (set, own, last) = (Ok("set@work\n"), Ok("own@work\n"), Ok("last@work\n"));
+    let found = |email: &str, asked| (Ok(email.to_string()), asked);
+    assert_eq!(answer([set, own, last], "main"), found("set@work", 1));
+    assert_eq!(answer([none, own, last], "main"), found("own@work", 2));
+    assert_eq!(answer([none, none, last], "main"), found("last@work", 3));
+    let made_up = "twin@ouro.local";
+    assert_eq!(answer([none, none, none], "main"), found(made_up, 3));
+    assert_eq!(answer([none, own, last], ""), found(made_up, 1));
+
+    let failed = |asked| (slow.map(String::from).map_err(String::from), asked);
+    assert_eq!(answer([slow, own, last], "main"), failed(1));
+    assert_eq!(answer([none, slow, last], "main"), failed(2));
+    assert_eq!(answer([none, none, slow], "main"), failed(3));
+    let unread = address(|_| Ok(String::new()), "twin", || Err("git: stopped".into()));
+    assert_eq!(unread.err().as_deref(), Some("git: stopped"));
 }
 
 #[test]
