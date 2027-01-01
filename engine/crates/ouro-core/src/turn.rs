@@ -5947,8 +5947,12 @@ fn deliver_steering(
     history: &mut Vec<Message>,
     dctx: &mut DriveContext<'_, '_, '_>,
     wait: &mut Option<Wait>,
+    kept_back: bool,
 ) -> Result<(), TurnError> {
     let (count, read_before, blocks) = deps.cancel.preview_guidance();
+    if kept_back && deps.cancel.person_before_news(count) {
+        disown_cut_reply(history);
+    }
     let mut waits = *wait;
     if let Some(waits) = &mut waits {
         let now_ms = deps.clock.now_ms();
@@ -6100,9 +6104,12 @@ fn drive_on(
     if let Some(wait) = wait.as_mut().filter(|_| wrote) {
         wait.replied |= wait.last_word_ms.is_none();
     }
+    // Whether nobody has been shown the start of a reply the output limit cut: one that has read
+    // news is shown whole.
+    let mut kept_back = deps.cancel.read_news();
     // A resumed reply is streamed again from its start.
     if let (false, Some(so_far), Some(cb)) = (
-        wrote,
+        wrote || kept_back,
         mid_reply(history).0,
         dctx.observer.on_delta.as_deref_mut(),
     ) {
@@ -6139,11 +6146,12 @@ fn drive_on(
         };
         let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
         deps.cancel.set_ready(false);
-        deliver_steering(deps, cfg, history, dctx, &mut wait)?;
+        deliver_steering(deps, cfg, history, dctx, &mut wait, kept_back)?;
         deps.cancel.beat();
         // The reply this step goes on with, when the output token limit cut it.
         let so_far = mid_reply(history).0;
         let continuing = so_far.is_some();
+        kept_back &= continuing;
         let mut tools = offered_tools(deps.tools, cfg.trust);
         sort_tool_descriptors(&mut tools);
         let mut req_messages = replay_searches(history, &tools).into_owned();
@@ -6212,10 +6220,20 @@ fn drive_on(
         // block it no longer accepts would sink every later turn: send it repaired, once.
         deps.cancel.set_ready(true);
         // A continuation streams straight on from the cut-off text, with no step separator.
-        let mut separate = emitted_prior_step && !continuing;
-        // What answers only news is shown once no person has written meanwhile. A continuation
-        // belongs to words already saved, so it is finished.
-        let held = deps.cancel.only_news() && !continuing && steps_left;
+        let mut separate = emitted_prior_step && (!continuing || kept_back);
+        // What a turn says once it has read news is shown when nobody has written meanwhile.
+        let held = deps.cancel.read_news() && steps_left;
+        // The start of a reply is kept until the rest of it is there, unless its readers have some
+        // of it already, or it won't be gone on with.
+        let keeps = |resp: &crate::ModelResponse| {
+            let text = resp.text();
+            held && (!continuing || kept_back)
+                && (resp.stop == StopReason::MaxTokens
+                    || continuing && resp.stop == StopReason::WroteCall)
+                && !(resp.blocks.iter()).any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+                && (continuing || text.trim().is_empty() || !crate::is_silent_reply(&text))
+                && !breaker.is_last_cut(&text)
+        };
         let mut overtaken;
         let mut response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
@@ -6273,7 +6291,8 @@ fn drive_on(
                     let mut emitted_this_step = false;
                     let mut pending = String::new();
                     let mut emit = |chunk: &str| {
-                        if chunk.is_empty() {
+                        // What was kept back shows even when nothing more is said.
+                        if chunk.is_empty() && (emitted_this_step || !kept_back) {
                             return;
                         }
                         if !emitted_this_step {
@@ -6281,6 +6300,9 @@ fn drive_on(
                                 cb("\n\n");
                             }
                             emitted_this_step = true;
+                            if let Some(so_far) = so_far.as_deref().filter(|_| kept_back) {
+                                cb(so_far);
+                            }
                         }
                         cb(chunk);
                     };
@@ -6301,10 +6323,10 @@ fn drive_on(
                             emit(chunk);
                         }
                     });
-                    overtaken = held && deps.cancel.person_before_news();
+                    overtaken = held && deps.cancel.person_before_news(usize::MAX);
                     if checking
                         && !overtaken
-                        && resp.is_ok()
+                        && resp.as_ref().is_ok_and(|resp| !keeps(resp))
                         && (continuing || !crate::is_silent_reply(&pending))
                     {
                         emit(without_restart(so_far.as_deref(), &pending));
@@ -6328,7 +6350,7 @@ fn drive_on(
                 }
                 None => {
                     let resp = collect_response(stream);
-                    overtaken = held && deps.cancel.person_before_news();
+                    overtaken = held && deps.cancel.person_before_news(usize::MAX);
                     resp
                 }
             };
@@ -6372,6 +6394,7 @@ fn drive_on(
                 .attr("step", breaker.steps())
                 .attr("output_tokens", response.usage.output_tokens),
         );
+        kept_back = keeps(&response) || overtaken && kept_back;
         if overtaken {
             deps.telemetry
                 .emit(event(deps, cfg, "news_reply_overtaken", Level::Info));
@@ -6829,6 +6852,20 @@ pub(crate) fn mid_reply(mut history: &[Message]) -> (Option<String>, &[Message])
         };
     }
     (reply, history)
+}
+
+/// Says of the cut reply `history` ends in, if any, that nobody has seen it, where it asked for the
+/// rest.
+fn disown_cut_reply(history: &mut [Message]) {
+    if mid_reply(history).0.is_none() {
+        return;
+    }
+    let prompts = [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT];
+    let blocks = history.iter_mut().rev().flat_map(|m| &mut m.content);
+    let asks = |b: &&mut ContentBlock| matches!(b, ContentBlock::Text { text, .. } if prompts.iter().any(|p| text.starts_with(p)));
+    if let Some(asked) = { blocks }.find(asks) {
+        *asked = ContentBlock::text(crate::waiting::OVERTAKEN);
+    }
 }
 
 /// The line and the sentence a cut reply stopped in. A model asked to go on often starts one of

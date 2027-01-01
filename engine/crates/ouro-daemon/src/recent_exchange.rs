@@ -285,7 +285,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
             })
             .collect();
         let mut words = text.join(" ");
-        if let Some(steer) = words.strip_prefix(ouro_core::waiting::NOT_SENT) {
+        if let Some(steer) = ouro_core::waiting::after_unsent(&words) {
             // The text before it reached no one.
             out.pop();
             words = steer.trim().into();
@@ -529,7 +529,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, r
     let handed_back = |m: &Message| {
         m.content.iter().any(|b| {
             matches!(b, ContentBlock::Text { text, .. }
-                if text.starts_with(ouro_core::waiting::NOT_SENT))
+                if ouro_core::waiting::after_unsent(text).is_some())
         })
     };
     let back: Vec<bool> = (1..=turn.len())
@@ -566,7 +566,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, r
                 ContentBlock::Text { text, .. } if sends.holds(text) => true,
                 ContentBlock::Text { text, .. } if !harness_wrote(text) => {
                     *text = without_notes(spoken(text));
-                    !text.trim().is_empty() && !text.starts_with(ouro_core::waiting::NOT_SENT)
+                    !text.trim().is_empty() && ouro_core::waiting::after_unsent(text).is_none()
                 }
                 ContentBlock::Media { .. } => true,
                 ContentBlock::ToolResult { .. } => retry,
@@ -973,6 +973,8 @@ mod tests {
             Message::assistant_text("4."),
             Message::user_text(ouro_core::waiting::NOT_SENT),
             Message::user_text(THOUGHT_ONLY_PROMPT),
+            Message::assistant_text("At 5."),
+            Message::user_text(ouro_core::waiting::OVERTAKEN),
             Message::user_text(CUT_CALL_PROMPT),
             Message::assistant_text("NO_REPLY"),
         ];

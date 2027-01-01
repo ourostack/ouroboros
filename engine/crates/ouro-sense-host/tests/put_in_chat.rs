@@ -225,6 +225,39 @@ fn a_persons_text_joins_the_turn_that_news_started() {
     client.shutdown();
 }
 
+/// Somebody else's "stop" is no part of Alice's turn, which would tell the room the news after it.
+#[test]
+fn what_others_write_reaches_a_turn_with_news_and_gets_its_own_turn() {
+    let gate = Arc::<Gate>::default();
+    let (run, log) = runner(&gate, ok);
+    let rig = rig_with(run, |_| {});
+    let (client, _) = open(&rig);
+    let group = |who: &str, key: &str, text: &str| {
+        let mut p = inbound("chat-dm", "room", who, key, text);
+        p.transport_meta = json!({"is_group": true, "admitted": true});
+        p
+    };
+    let asked = group("alice-ext", "k0", "");
+    put(&rig, &asked, Trust::Family, "job:1:1", "wait: news");
+    gate.wait_reached(1);
+    for (key, text) in [("k1", "stop, Bob has it"), ("k2", "really")] {
+        client.send_inbound(&group("bob-ext", key, text)).unwrap();
+        wait_for("Bob's text to come in", || {
+            let key = format!("chat:chat-dm:{key}");
+            rig.store.turn_attempt(&key).unwrap().is_some()
+        });
+    }
+    gate.release();
+    idle(&rig);
+    let ran = ran(&log);
+    let read = ran[0].read.join("\n");
+    assert_eq!(ran[0].read.len(), 2, "{read}");
+    assert!(read.contains("wrote this in the chat meanwhile") && read.contains("stop, Bob has it"));
+    assert_eq!(ran[1].who, "bob-ext");
+    assert!(ran[1].all().contains("stop, Bob has it"), "{ran:?}");
+    client.shutdown();
+}
+
 #[test]
 fn it_answers_in_the_thread_it_was_asked_in() {
     let gate = Arc::<Gate>::default();
