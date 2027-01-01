@@ -132,6 +132,8 @@ struct Lab {
     approved: Mutex<Vec<(String, bool)>>,
     active: AtomicUsize,
     peak: AtomicUsize,
+    /// The turn each call was of.
+    turns: Mutex<Vec<Option<i64>>>,
     rendezvous: Rendezvous,
     /// The running turn's token, for tools that steer or cancel it.
     turn: CancelToken,
@@ -145,6 +147,7 @@ impl Lab {
             approved: Mutex::default(),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            turns: Mutex::default(),
             rendezvous: Rendezvous::default(),
             turn,
         }
@@ -226,6 +229,8 @@ impl ToolExecutor for Lab {
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
         self.record(format!("start:{}", call.id));
+        let turn = ouro_core::telemetry::Turn::current().map(|turn| turn.id);
+        self.turns.lock().unwrap().push(turn);
         self.approved
             .lock()
             .unwrap()
@@ -527,6 +532,8 @@ fn max_parallel_reads_caps_each_batch() {
             .all(|(_, content, _)| content.ends_with(":together"))
     );
     assert_eq!(rig.tools.peak(), 2);
+    let turn = rig.events("turn_start")[0].attrs["turn_id"].as_i64();
+    assert_eq!(*rig.tools.turns.lock().unwrap(), [turn; 4]);
 
     let rig = Rig::new(Scripted::new(vec![
         calls(&[

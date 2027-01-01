@@ -5,6 +5,7 @@ use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
 use crate::patience::{until, until_some};
+use ouro_core::telemetry::Turn;
 use ouro_core::{
     Alive, CancelToken, ContentBlock, Effect, ManualClock, ModelError, ModelExecutor, ModelRequest,
     Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
@@ -35,6 +36,8 @@ struct Tide {
     look: AtomicBool,
     ahead: AtomicBool,
     cancelled: AtomicBool,
+    /// The chat whose turn its last call was of.
+    chat: Mutex<Option<Arc<str>>>,
     /// Goes on though it was stopped, as a tool that is slow to notice does.
     deaf: AtomicBool,
 }
@@ -72,6 +75,7 @@ impl ToolExecutor for Tide {
         let ahead = ouro_sandbox::runs_ahead();
         self.ahead.store(ahead, Ordering::SeqCst);
         self.look.store(cancel.is_look(), Ordering::SeqCst);
+        *self.chat.lock().unwrap() = Turn::current().map(|turn| turn.session);
         self.calls.fetch_add(1, Ordering::SeqCst);
         let began = Instant::now();
         let mut open = self.open.lock().unwrap();
@@ -263,6 +267,10 @@ fn a_slow_look_carries_on_and_the_chat_answers_meanwhile() {
     assert!(began.elapsed() < Duration::from_secs(15));
     assert!(report.text.starts_with("The van is at eight."));
     assert!(w.tide.look.load(Ordering::SeqCst));
+    assert_eq!(
+        w.tide.chat.lock().unwrap().as_deref(),
+        Some("teams:conv-nora")
+    );
     // Nothing is told while it's still looking.
     w.settle();
     assert_eq!(w.sent(), Vec::<String>::new());
