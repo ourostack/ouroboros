@@ -411,6 +411,7 @@ fn harness_wrote(text: &str) -> bool {
         WROTE_CALL_PROMPT,
         GO_ON,
         LET_GO,
+        crate::resume::ANSWERED_LATER,
         ouro_mind::now::NEWS_PREFIX,
         crate::outbound_record::NOTE_PREFIX,
         crate::outbound_record::UNSAVED_PREFIX,
@@ -488,7 +489,7 @@ pub(crate) fn left_in<'h>(
 
 /// Only the opening header, through the trust line. Later evidence can mention
 /// other chats and must never supply the address of this one.
-fn routing(block: &str) -> Option<String> {
+pub(crate) fn routing(block: &str) -> Option<String> {
     let (header, trust) = block.split_once("\ntrust: ")?;
     let keys = [
         "time_utc:",
@@ -1427,6 +1428,10 @@ mod tests {
         let mut history = turn("Family (saved)", "Apples?", None);
         history.push(Message::user_text(ouro_core::waiting::NOT_SENT));
         history.push(Message::assistant_text(ouro_core::SILENT_REPLY));
+        history.push(Message::user_text(format!(
+            "{} Your step that called `PRUNE` follows.]",
+            crate::resume::ANSWERED_LATER
+        )));
         for start in ouro_sense_host::host::CARRY_ON {
             history.push(Message::user_text(format!("{start}Run `PRUNE`.]")));
         }
