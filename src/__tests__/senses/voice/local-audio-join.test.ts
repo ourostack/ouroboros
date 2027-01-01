@@ -3,7 +3,6 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { voiceTestOptions, waitForVoice } from "./voice-waits"
 
 vi.mock("../../../senses/voice/twilio-phone-runtime", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../senses/voice/twilio-phone-runtime")>()),
@@ -105,12 +104,12 @@ describe("localAudioJoinArgs", () => {
   })
 })
 
-describe("runLocalAudioJoin", voiceTestOptions, () => {
+describe("runLocalAudioJoin", () => {
   it("joins, serves leave on the control socket, and reports the end to the owner", async () => {
     const h = makeDeps()
     const joined = runLocalAudioJoin(request, h.deps)
     const paths = localAudioPaths(agentRoot)
-    await waitForVoice(() => expect(readJoinStatus(paths)?.state).toBe("joined"))
+    await vi.waitFor(() => expect(readJoinStatus(paths)?.state).toBe("joined"))
     expect((h.bridge() as { openaiRealtime: { apiKey: string }; agentName: string }).openaiRealtime.apiKey).toBe("fixture-key")
     expect(h.out.join("\n")).toContain("local-audio-abc")
     expect(h.notices[0]!.target).toEqual({ friendId: "ari", channel: "cli", key: "session" })
@@ -129,7 +128,7 @@ describe("runLocalAudioJoin", voiceTestOptions, () => {
   it("says the join is silent and quotes the consent when the owner consented", async () => {
     const h = makeDeps()
     const joined = runLocalAudioJoin({ ...request, silentConsent: "Ari said all guests agreed" }, h.deps)
-    await waitForVoice(() => expect(h.notices).toHaveLength(1))
+    await vi.waitFor(() => expect(h.notices).toHaveLength(1))
     expect(h.notices[0]!.text).toMatch(/silent/i)
     expect(h.notices[0]!.text).toContain("Ari said all guests agreed")
     h.transport.finish()
@@ -140,7 +139,7 @@ describe("runLocalAudioJoin", voiceTestOptions, () => {
   it("leaves when the process is told to stop", async () => {
     const h = makeDeps()
     const joined = runLocalAudioJoin({ agentName: "slugger" }, h.deps)
-    await waitForVoice(() => expect(h.signals).toHaveLength(1))
+    await vi.waitFor(() => expect(h.signals).toHaveLength(1))
     h.signals[0]!()
     expect((await joined).reason).toBe("left")
     expect(h.notices).toHaveLength(0)
@@ -175,14 +174,14 @@ describe("runLocalAudioJoin", voiceTestOptions, () => {
   it("works without an owner notification target", async () => {
     const h = makeDeps()
     const joined = runLocalAudioJoin({ agentName: "slugger" }, h.deps)
-    await waitForVoice(() => expect(readJoinStatus(localAudioPaths(agentRoot))?.state).toBe("joined"))
+    await vi.waitFor(() => expect(readJoinStatus(localAudioPaths(agentRoot))?.state).toBe("joined"))
     h.transport.finish("capture_ended")
     await joined
     expect(h.notices).toHaveLength(0)
   })
 })
 
-describe("single join lock", voiceTestOptions, () => {
+describe("single join lock", () => {
   it("refuses a second join cleanly without touching the first one's socket, pid file or devices", async () => {
     const paths = localAudioPaths(agentRoot)
     const lock = acquireJoinLock(paths)
@@ -220,7 +219,7 @@ describe("single join lock", voiceTestOptions, () => {
     const paths = localAudioPaths(agentRoot)
     const h = makeDeps()
     const joined = runLocalAudioJoin({ agentName: "slugger" }, h.deps)
-    await waitForVoice(() => expect(readJoinStatus(paths)?.state).toBe("joined"))
+    await vi.waitFor(() => expect(readJoinStatus(paths)?.state).toBe("joined"))
     expect(fs.existsSync(paths.lockFile)).toBe(true)
     h.transport.finish()
     await joined
@@ -271,11 +270,11 @@ describe("leaving a join that is still starting", () => {
   })
 })
 
-describe("stop signals during startup", voiceTestOptions, () => {
+describe("stop signals during startup", () => {
   it("registers the stop handler before the devices start, so a SIGTERM while starting still ends the call and notifies", async () => {
     const h = makeDeps({ transport: fakeTransport({ slowStart: true }) })
     const joined = runLocalAudioJoin(request, h.deps)
-    await waitForVoice(() => expect(h.transport.raw.start).toHaveBeenCalled())
+    await vi.waitFor(() => expect(h.transport.raw.start).toHaveBeenCalled())
     expect(h.signals).toHaveLength(1)
     h.signals[0]!()
     const summary = await joined
@@ -297,7 +296,7 @@ describe("stop signals during startup", voiceTestOptions, () => {
     const gate = new Promise<void>((resolve) => { release = resolve })
     const h = makeDeps({ resolveRealtime: async () => { await gate; return { apiKey: "k" } as never } })
     const joined = runLocalAudioJoin(request, h.deps)
-    await waitForVoice(() => expect(h.signals).toHaveLength(1))
+    await vi.waitFor(() => expect(h.signals).toHaveLength(1))
     h.signals[0]!()
     release()
     const summary = await joined
@@ -313,7 +312,7 @@ describe("stop signals during startup", voiceTestOptions, () => {
     const gate = new Promise<void>((resolve) => { release = resolve })
     const h = makeDeps({ resolveRealtime: async () => { await gate; return { apiKey: "k" } as never } })
     const joined = runLocalAudioJoin({ agentName: "slugger" }, h.deps)
-    await waitForVoice(() => expect(h.signals).toHaveLength(1))
+    await vi.waitFor(() => expect(h.signals).toHaveLength(1))
     h.signals[0]!()
     release()
     await joined
@@ -341,7 +340,7 @@ describe("stop signals during startup", voiceTestOptions, () => {
     const realResolve = h.deps.resolveRealtime
     h.deps.resolveRealtime = async (name) => { order.push("resolve"); return realResolve(name) }
     const joined = runLocalAudioJoin(request, h.deps)
-    await waitForVoice(() => expect(h.transport.raw.start).toHaveBeenCalled())
+    await vi.waitFor(() => expect(h.transport.raw.start).toHaveBeenCalled())
     expect(order).toEqual(["stop-handler", "resolve"])
     h.transport.finish()
     await joined
@@ -373,11 +372,11 @@ describe("stop signals during startup", voiceTestOptions, () => {
   })
 })
 
-describe("owner notices", voiceTestOptions, () => {
+describe("owner notices", () => {
   it("do not claim the owner heard an announcement the join cannot vouch for, and explain a failed disclosure", async () => {
     const h = makeDeps()
     const joined = runLocalAudioJoin(request, h.deps)
-    await waitForVoice(() => expect(h.notices).toHaveLength(1))
+    await vi.waitFor(() => expect(h.notices).toHaveLength(1))
     expect(h.notices[0]!.text).not.toMatch(/I announced myself/)
     expect(h.notices[0]!.text).toMatch(/announc/i)
     h.transport.finish("disclosure_failed")
@@ -387,13 +386,13 @@ describe("owner notices", voiceTestOptions, () => {
   })
 })
 
-describe("runLocalAudioLeave and runLocalAudioStatus", voiceTestOptions, () => {
+describe("runLocalAudioLeave and runLocalAudioStatus", () => {
   it("tells the running join to leave, or says nothing is running", async () => {
     const h = makeDeps()
     expect(await runLocalAudioLeave("slugger", h.deps)).toBe("No local audio session is running.")
     expect(await runLocalAudioStatus("slugger", h.deps)).toBe("No local audio session is running.")
     const joined = runLocalAudioJoin({ agentName: "slugger" }, h.deps)
-    await waitForVoice(() => expect(readJoinStatus(localAudioPaths(agentRoot))?.state).toBe("joined"))
+    await vi.waitFor(() => expect(readJoinStatus(localAudioPaths(agentRoot))?.state).toBe("joined"))
     expect(await runLocalAudioStatus("slugger", h.deps)).toContain("local-audio-abc")
     expect(await runLocalAudioLeave("slugger", h.deps)).toContain("Left local audio session local-audio-abc")
     await joined
@@ -587,11 +586,11 @@ describe("defaultLocalAudioJoinDeps", () => {
   })
 })
 
-describe("remaining branches", voiceTestOptions, () => {
+describe("remaining branches", () => {
   it("covers notices without participants or occasion, unknown end reasons, and non-Error failures", async () => {
     const h = makeDeps()
     const joined = runLocalAudioJoin({ agentName: "slugger", notify: request.notify }, h.deps)
-    await waitForVoice(() => expect(h.notices).toHaveLength(1))
+    await vi.waitFor(() => expect(h.notices).toHaveLength(1))
     expect(h.notices[0]!.text).not.toContain("Participants")
     expect(h.notices[0]!.text).not.toContain("Occasion")
     h.transport.finish("something_new")
@@ -630,7 +629,7 @@ describe("remaining branches", voiceTestOptions, () => {
   it("gives the unused speech services a clear refusal and defaults to the real agent root", async () => {
     const h = makeDeps()
     const joined = runLocalAudioJoin(request, h.deps)
-    await waitForVoice(() => expect(h.bridge()).toBeDefined())
+    await vi.waitFor(() => expect(h.bridge()).toBeDefined())
     const bridge = h.bridge() as { transcriber: { transcribe: () => Promise<never> }; tts: { synthesize: () => Promise<never> } }
     await expect(bridge.transcriber.transcribe()).rejects.toThrow(/not used by local audio/)
     await expect(bridge.tts.synthesize()).rejects.toThrow(/not used by local audio/)
@@ -640,7 +639,7 @@ describe("remaining branches", voiceTestOptions, () => {
   })
 })
 
-describe("local-audio startup and exit utterance sweeps", voiceTestOptions, () => {
+describe("local-audio startup and exit utterance sweeps", () => {
   it("sweeps crashed local-audio leftovers on start and loose leftovers on exit while leaving live sessions and phone utterances alone", async () => {
     const paths = localAudioPaths(agentRoot)
     const stoppedPid = spawnSync(process.execPath, ["-e", ""]).pid!
@@ -661,7 +660,7 @@ describe("local-audio startup and exit utterance sweeps", voiceTestOptions, () =
 
       const h = makeDeps()
       const joined = runLocalAudioJoin({ agentName: "slugger" }, h.deps)
-      await waitForVoice(() => expect(readJoinStatus(paths)?.state).toBe("joined"))
+      await vi.waitFor(() => expect(readJoinStatus(paths)?.state).toBe("joined"))
       expect(journal.outcome("local-audio-crashed-join")).toMatchObject({
         outcome: "failed", detail: "the local audio session restarted before this was answered; live audio is not replayed",
       })

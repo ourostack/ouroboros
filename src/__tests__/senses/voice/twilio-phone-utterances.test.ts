@@ -3,7 +3,6 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { spawnSync } from "node:child_process"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { voiceTestOptions, waitForVoice } from "./voice-waits"
 import { buildVoiceTranscript, closeTwilioPhoneBridgeServer } from "../../../senses/voice"
 import * as nerves from "../../../nerves/runtime"
 import type { VoiceCallIdentity } from "../../../senses/voice/call-auth"
@@ -58,7 +57,7 @@ function emitted(name: string): unknown[] {
   return vi.mocked(nerves.emitNervesEvent).mock.calls.map(([event]) => event).filter((event) => event.event === name)
 }
 
-describe("Twilio recording outcomes", voiceTestOptions, () => {
+describe("Twilio recording outcomes", () => {
   it("records a recording's turn as answered, and runs a repeated callback for it only once", async () => {
     const f = await fixture({ transportMode: "record-play" })
     vi.spyOn(nerves, "emitNervesEvent")
@@ -84,7 +83,7 @@ describe("Twilio recording outcomes", voiceTestOptions, () => {
     })
     const first = f.post("/voice/twilio/recording", recording("REslow"))
     const retry = f.post("/voice/twilio/recording", recording("REslow"))
-    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalledTimes(1))
     release.resolve()
     const [firstReply, retryReply] = await Promise.all([first, retry])
     expect(f.runSenseTurn).toHaveBeenCalledTimes(1)
@@ -107,7 +106,7 @@ describe("Twilio recording outcomes", voiceTestOptions, () => {
     const duringTurn = await f.post("/voice/twilio/recording", recording("REstreamed"))
     expect(duringTurn.body).toEqual(first.body)
     release.resolve()
-    await waitForVoice(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-REstreamed")).toMatchObject({ outcome: "answered" }))
+    await vi.waitFor(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-REstreamed")).toMatchObject({ outcome: "answered" }))
     const afterTurn = await f.post("/voice/twilio/recording", recording("REstreamed"))
     expect(afterTurn.body).toEqual(first.body)
     expect(f.runSenseTurn).toHaveBeenCalledTimes(1)
@@ -137,11 +136,11 @@ describe("Twilio recording outcomes", voiceTestOptions, () => {
   it("records a streamed recording's turn, and one that could not be downloaded as failed", async () => {
     const f = await fixture({ transportMode: "record-play", playbackMode: "stream" })
     await f.post("/voice/twilio/recording", recording("REstream"))
-    await waitForVoice(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-REstream")).toMatchObject({ outcome: "answered" }))
+    await vi.waitFor(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-REstream")).toMatchObject({ outcome: "answered" }))
 
     vi.mocked(f.options.downloadRecording!).mockRejectedValueOnce(new Error("twilio 404"))
     await f.post("/voice/twilio/recording", recording("REgone"))
-    await waitForVoice(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-REgone")).toMatchObject({
+    await vi.waitFor(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-REgone")).toMatchObject({
       outcome: "failed", detail: "the turn failed: twilio 404",
     }))
   })
@@ -158,16 +157,16 @@ describe("Twilio recording outcomes", voiceTestOptions, () => {
   })
 })
 
-describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
+describe("Twilio Media Stream utterance outcomes", () => {
   it("records what the caller said as answered once the reply is spoken", async () => {
     const f = await fixture({ mediaMinSpeechMs: 20, mediaSilenceEndMs: 40 })
     const fake = fakeSocket()
     const session = new TwilioMediaStreamSession(fake.socket, identity(), f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAone", {}))
-    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalled())
+    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalled())
     speak(session)
-    await waitForVoice(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({ outcome: "answered", attempts: 1 }))
+    await vi.waitFor(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({ outcome: "answered", attempts: 1 }))
     expect(voiceUtterances(f.outputDir).pending()).toEqual([])
   })
 
@@ -183,22 +182,22 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     const session = new TwilioMediaStreamSession(fake.socket, identity(), f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAone", {}))
-    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalled())
+    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalled())
     speak(session)
-    await waitForVoice(() => expect(transcribe).toHaveBeenCalled())
+    await vi.waitFor(() => expect(transcribe).toHaveBeenCalled())
     session.handleRawMessage(JSON.stringify({ event: "stop" }))
     release.resolve()
-    await waitForVoice(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({
+    await vi.waitFor(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({
       outcome: "failed", detail: "the call ended before this was answered",
     }))
 
     const second = new TwilioMediaStreamSession(fakeSocket().socket, identity({ callSid: "CAtwo" }), f.options, new TwilioAudioStreamJobStore())
     second.attach()
     second.handleRawMessage(start("CAtwo", {}))
-    await waitForVoice(() => expect(f.runSenseTurn.mock.calls.length).toBeGreaterThanOrEqual(2))
+    await vi.waitFor(() => expect(f.runSenseTurn.mock.calls.length).toBeGreaterThanOrEqual(2))
     transcribe.mockRejectedValueOnce(new Error("whisper crashed"))
     speak(second)
-    await waitForVoice(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAtwo-1")).toMatchObject({
+    await vi.waitFor(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAtwo-1")).toMatchObject({
       outcome: "failed", detail: "the turn failed: whisper crashed",
     }))
   })
@@ -209,7 +208,7 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     const session = new TwilioMediaStreamSession(fake.socket, identity(), f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAone", {}))
-    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalled())
+    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalled())
     const release = Promise.withResolvers<void>()
     const turn = f.runSenseTurn.getMockImplementation()!
     f.runSenseTurn.mockImplementationOnce(async (request) => {
@@ -218,10 +217,10 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     })
     const greetingTurns = f.runSenseTurn.mock.calls.length
     speak(session)
-    await waitForVoice(() => expect(f.runSenseTurn.mock.calls.length).toBe(greetingTurns + 1))
+    await vi.waitFor(() => expect(f.runSenseTurn.mock.calls.length).toBe(greetingTurns + 1))
     session.handleRawMessage(JSON.stringify({ event: "stop" }))
     release.resolve()
-    await waitForVoice(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({
+    await vi.waitFor(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({
       outcome: "failed", detail: "the call ended before the reply was played",
     }))
   })
@@ -231,7 +230,7 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     const session = new TwilioMediaStreamSession(fakeSocket().socket, identity(), f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAone", {}))
-    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalled())
+    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalled())
     const release = Promise.withResolvers<void>()
     const turn = f.runSenseTurn.getMockImplementation()!
     f.runSenseTurn.mockImplementationOnce(async (request) => {
@@ -240,10 +239,10 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     })
     const greetingTurns = f.runSenseTurn.mock.calls.length
     speak(session)
-    await waitForVoice(() => expect(f.runSenseTurn.mock.calls.length).toBe(greetingTurns + 1))
+    await vi.waitFor(() => expect(f.runSenseTurn.mock.calls.length).toBe(greetingTurns + 1))
     for (let i = 0; i < 4; i += 1) session.handleRawMessage(media(0x00))
     release.resolve()
-    await waitForVoice(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({
+    await vi.waitFor(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({
       outcome: "failed", detail: "the caller spoke again before the reply was played",
     }))
 
@@ -251,10 +250,10 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     const second = new TwilioMediaStreamSession(fakeSocket().socket, identity({ callSid: "CAtwo" }), f.options, new TwilioAudioStreamJobStore())
     second.attach()
     second.handleRawMessage(start("CAtwo", {}))
-    await waitForVoice(() => expect(f.runSenseTurn.mock.calls.length).toBe(before + 1))
+    await vi.waitFor(() => expect(f.runSenseTurn.mock.calls.length).toBe(before + 1))
     f.runSenseTurn.mockRejectedValueOnce(new Error("provider down"))
     speak(second)
-    await waitForVoice(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAtwo-1")).toMatchObject({
+    await vi.waitFor(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAtwo-1")).toMatchObject({
       outcome: "failed", detail: "the turn failed: provider down",
     }))
   })
@@ -264,7 +263,7 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     const session = new TwilioMediaStreamSession(fakeSocket().socket, identity(), f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAone", {}))
-    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalled())
+    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalled())
     const firstChunk = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     const synthesize = f.options.tts.synthesize
@@ -278,7 +277,7 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     await firstChunk.promise
     for (let i = 0; i < 4; i += 1) session.handleRawMessage(media(0x00))
     release.resolve()
-    await waitForVoice(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({ outcome: "answered" }))
+    await vi.waitFor(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({ outcome: "answered" }))
   })
 
   it("records a reply a tool's audio took the place of as failed, naming the tool audio", async () => {
@@ -286,13 +285,13 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     const session = new TwilioMediaStreamSession(fakeSocket().socket, identity(), f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAone", {}))
-    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalled())
+    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalled())
     f.runSenseTurn.mockImplementationOnce(async (request: { toolContext?: { voiceCall?: { playAudio?: (r: unknown) => Promise<unknown> } } }) => {
       await request.toolContext!.voiceCall!.playAudio!({ source: "tone", durationMs: 40 })
       return { response: "That was the tone.", ponderDeferred: false }
     })
     speak(session)
-    await waitForVoice(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({
+    await vi.waitFor(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({
       outcome: "failed", detail: "audio a tool played took its place before the reply was played",
     }))
   })
@@ -302,12 +301,12 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     const session = new TwilioMediaStreamSession(fakeSocket().socket, identity(), f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAone", {}))
-    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalled())
+    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalled())
     vi.mocked(f.options.tts.synthesize).mockImplementation(async (request) => ({
       utteranceId: request.utteranceId, audio: Buffer.alloc(0), byteLength: 0, chunkCount: 0, modelId: "m", voiceId: "v", mimeType: "audio/x-mulaw",
     }))
     speak(session)
-    await waitForVoice(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({
+    await vi.waitFor(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({
       outcome: "failed", detail: "the reply could not be sent down the call",
     }))
   })
@@ -318,12 +317,12 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     const session = new TwilioMediaStreamSession(fake.socket, identity({ direction: "outbound" }), f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAone", {}))
-    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalled())
+    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalled())
     vi.mocked(f.options.transcriber.transcribe).mockResolvedValueOnce(buildVoiceTranscript({
       utteranceId: "twilio-CAone-1", text: "If you are satisfied with the message, press 1.", source: "whisper.cpp",
     }))
     speak(session)
-    await waitForVoice(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({
+    await vi.waitFor(() => expect(voiceUtterances(f.outputDir).outcome("twilio-CAone-1")).toMatchObject({
       outcome: "silent", detail: "a voicemail menu answered the call, so it was ended",
     }))
   })
@@ -348,12 +347,12 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     const session1 = new TwilioMediaStreamSession(syncCloseSocket, identity({ callSid: "CAamd1", direction: "outbound" }), f1.options, new TwilioAudioStreamJobStore())
     session1.attach()
     session1.handleRawMessage(start("CAamd1", {}))
-    await waitForVoice(() => expect(f1.runSenseTurn).toHaveBeenCalled())
+    await vi.waitFor(() => expect(f1.runSenseTurn).toHaveBeenCalled())
     speak(session1)
-    await waitForVoice(() => expect(f1.options.transcriber.transcribe).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(f1.options.transcriber.transcribe).toHaveBeenCalledOnce())
     session1.end(machineReason)
     releaseTranscribe.resolve()
-    await waitForVoice(() => expect(voiceUtterances(f1.outputDir).outcome("twilio-CAamd1-1")).toMatchObject({
+    await vi.waitFor(() => expect(voiceUtterances(f1.outputDir).outcome("twilio-CAamd1-1")).toMatchObject({
       outcome: "silent", detail: machineReason,
     }))
 
@@ -362,7 +361,7 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     const session2 = new TwilioMediaStreamSession(fakeSocket().socket, identity({ callSid: "CAamd2", direction: "outbound" }), f2.options, new TwilioAudioStreamJobStore())
     session2.attach()
     session2.handleRawMessage(start("CAamd2", {}))
-    await waitForVoice(() => expect(f2.runSenseTurn).toHaveBeenCalled())
+    await vi.waitFor(() => expect(f2.runSenseTurn).toHaveBeenCalled())
     const releaseTurn = Promise.withResolvers<void>()
     const realTurn = f2.runSenseTurn.getMockImplementation()!
     f2.runSenseTurn.mockImplementationOnce(async (request) => {
@@ -371,12 +370,12 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
     })
     const greetingTurns = f2.runSenseTurn.mock.calls.length
     speak(session2)
-    await waitForVoice(() => expect(f2.runSenseTurn.mock.calls.length).toBe(greetingTurns + 1))
+    await vi.waitFor(() => expect(f2.runSenseTurn.mock.calls.length).toBe(greetingTurns + 1))
     // Feed voiced frames without trailing silence so `inSpeech` is true when async AMD ends the call.
     for (let i = 0; i < 4; i += 1) session2.handleRawMessage(media(0x00))
     session2.end(machineReason)
     releaseTurn.resolve()
-    await waitForVoice(() => expect(voiceUtterances(f2.outputDir).outcome("twilio-CAamd2-1")).toMatchObject({
+    await vi.waitFor(() => expect(voiceUtterances(f2.outputDir).outcome("twilio-CAamd2-1")).toMatchObject({
       outcome: "silent", detail: machineReason,
     }))
     // The mid-flight voicemail audio did not enqueue a second utterance.
@@ -385,7 +384,7 @@ describe("Twilio Media Stream utterance outcomes", voiceTestOptions, () => {
   })
 })
 
-describe("voice utterances a stopped process left", voiceTestOptions, () => {
+describe("voice utterances a stopped process left", () => {
   it("records them as failed once the bridge is listening, and its own unanswered ones when it shuts down", async () => {
     const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-voice-leftover-"))
     const release = Promise.withResolvers<void>()
@@ -404,7 +403,7 @@ describe("voice utterances a stopped process left", voiceTestOptions, () => {
         return turn(request)
       })
       void signedPost(server.bridge, "/voice/twilio/recording", recording("REheld"))
-      await waitForVoice(() => expect(voiceUtterances(outputDir).get("twilio-CAone-REheld")).not.toBeNull())
+      await vi.waitFor(() => expect(voiceUtterances(outputDir).get("twilio-CAone-REheld")).not.toBeNull())
       await closeTwilioPhoneBridgeServer(server)
       expect(voiceUtterances(outputDir).outcome("twilio-CAone-REheld")).toMatchObject({
         outcome: "failed", detail: "the voice sense shut down before this was answered; live audio is not replayed",
@@ -425,7 +424,7 @@ describe("voice utterances a stopped process left", voiceTestOptions, () => {
       return turn(request)
     })
     const call = f.post("/voice/twilio/recording", recording("RElive"))
-    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalledTimes(1))
     const second = await startTwilioPhoneBridgeServer({ ...f.options, port: 0, host: "127.0.0.1" })
     expect(voiceUtterances(f.outputDir).get("twilio-CAone-RElive")).not.toBeNull()
     await closeTwilioPhoneBridgeServer(second)

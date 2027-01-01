@@ -4,7 +4,6 @@ import * as path from "node:path"
 import type { WebSocket } from "ws"
 import { loopbackWebSocketServer } from "../../test-helpers/loopback-websocket-server"
 import { afterEach, describe, expect, it, onTestFailed, onTestFinished, vi } from "vitest"
-import { voiceTestOptions, waitForVoice } from "./voice-waits"
 import { buildVoiceTranscript, closeTwilioPhoneBridgeServer } from "../../../senses/voice"
 import * as atomicFile from "../../../heart/atomic-file"
 import * as mcp from "../../../repertoire/mcp-manager"
@@ -223,12 +222,12 @@ async function realtimeCall(call: { initialAudio?: string } = {}) {
   session.attach()
   cleanups.push(() => session.end())
   session.handleRawMessage(JSON.stringify({ event: "start", start: { streamSid: "MZone", callSid: "CAone", customParameters: {} } }))
-  await waitForVoice(() => expect(openai.creates()).toHaveLength(1))
+  await vi.waitFor(() => expect(openai.creates()).toHaveLength(1))
   // The greeting is a reply the call asked for itself.
   openai.send({ type: "response.created", response: { id: "greeting" } })
   openai.send({ type: "response.output_audio.delta", response_id: "greeting", item_id: "item-greeting", content_index: 0, delta: AUDIO })
   openai.send({ type: "response.done", response: { id: "greeting" } })
-  await waitForVoice(() => expect(twilio.marks()).toHaveLength(1))
+  await vi.waitFor(() => expect(twilio.marks()).toHaveLength(1))
   session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: twilio.marks()[0] } }))
   const journal = voiceUtterances(outputDir)
   let lastReplyReport: string | null = null
@@ -240,11 +239,12 @@ async function realtimeCall(call: { initialAudio?: string } = {}) {
     async callerSays(itemId: string) {
       const before = openai.creates().length
       openai.send({ type: "conversation.item.input_audio_transcription.completed", item_id: itemId, transcript: "what's the weather?" })
-      await waitForVoice(() => expect(journal.get(`realtime-CAone-${itemId}`)).not.toBeNull())
-      await waitForVoice(() => expect(openai.creates()).toHaveLength(before + 1))
+      await vi.waitFor(() => expect(journal.get(`realtime-CAone-${itemId}`)).not.toBeNull())
+      await vi.waitFor(() => expect(openai.creates()).toHaveLength(before + 1))
     },
-    /** OpenAI starts a reply and sends some of its audio, which the call passes to Twilio with a mark. */
-    async replies(responseId: string) {
+    /** OpenAI starts a reply and sends some of its audio, which the call passes to Twilio with a mark.
+     * `stuckAt` names the step a test stops the reply at: once it is reached, the wait for the mark gives up quickly. */
+    async replies(responseId: string, stuckAt?: string) {
       const marks = twilio.marks().length
       const diagnostics = replyMarkDiagnostics(session, journal, twilio, responseId)
       let settled = false
@@ -265,7 +265,8 @@ async function realtimeCall(call: { initialAudio?: string } = {}) {
         diagnostics.mark("response.created sent")
         openai.send({ type: "response.output_audio.delta", response_id: responseId, item_id: `item-${responseId}`, content_index: 0, delta: AUDIO })
         diagnostics.mark("audio delta sent")
-        await waitForVoice(() => expect(twilio.marks()).toHaveLength(marks + 1))
+        if (stuckAt) await vi.waitFor(() => expect(diagnostics.report("on its way to where it stops")).toContain(stuckAt))
+        await vi.waitFor(() => expect(twilio.marks()).toHaveLength(marks + 1), stuckAt ? { timeout: 200 } : {})
       } catch (error) {
         report = diagnostics.report("mark wait rejected")
         lastReplyReport = report
@@ -281,7 +282,7 @@ async function realtimeCall(call: { initialAudio?: string } = {}) {
 
 const loud = JSON.stringify({ event: "media", media: { payload: Buffer.alloc(160, 0x00).toString("base64") } })
 
-describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
+describe("OpenAI Realtime utterance outcomes", () => {
   it("records what the caller said before asking for a reply, notes the reply before its audio goes, and answers it once Twilio played it", async () => {
     const call = await realtimeCall()
     const id = "realtime-CAone-item-1"
@@ -315,9 +316,9 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
     await call.replies("resp-1")
     for (let i = 0; i < 14; i += 1) call.session.handleRawMessage(loud)
     call.openai.send({ type: "input_audio_buffer.speech_started" })
-    await waitForVoice(() => expect(call.twilio.sent.some((event) => event.event === "clear")).toBe(true))
+    await vi.waitFor(() => expect(call.twilio.sent.some((event) => event.event === "clear")).toBe(true))
     call.openai.send({ type: "response.done", response: { id: "resp-1" } })
-    await waitForVoice(() => expect(call.journal.outcome("realtime-CAone-item-1")).toMatchObject({
+    await vi.waitFor(() => expect(call.journal.outcome("realtime-CAone-item-1")).toMatchObject({
       outcome: "failed", detail: "the caller spoke again before the reply was played",
     }))
     // Twilio hands back the cleared marks, which do not count as played.
@@ -336,11 +337,11 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
     await call.replies("resp-1")
     for (let i = 0; i < 14; i += 1) call.session.handleRawMessage(loud)
     call.openai.send({ type: "input_audio_buffer.speech_started" })
-    await waitForVoice(() => expect(call.twilio.sent.some((event) => event.event === "clear")).toBe(true))
+    await vi.waitFor(() => expect(call.twilio.sent.some((event) => event.event === "clear")).toBe(true))
     const marks = call.twilio.marks().length
     call.openai.send({ type: "response.output_audio.delta", response_id: "resp-1", item_id: "item-resp-1", content_index: 0, delta: AUDIO })
     call.openai.send({ type: "response.done", response: { id: "resp-1" } })
-    await waitForVoice(() => expect(call.twilio.marks()).toHaveLength(marks + 1))
+    await vi.waitFor(() => expect(call.twilio.marks()).toHaveLength(marks + 1))
     expect(call.journal.outcome("realtime-CAone-item-1")).toBeNull()
     call.session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: call.twilio.marks().at(-1) } }))
     expect(call.journal.outcome("realtime-CAone-item-1")).toMatchObject({ outcome: "answered" })
@@ -355,7 +356,7 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
       arguments: JSON.stringify({ source: "tone", durationMs: 80, label: "beep" }),
     })
     call.openai.send({ type: "response.done", response: { id: "resp-1" } })
-    await waitForVoice(() => expect(call.journal.outcome("realtime-CAone-item-1")).toMatchObject({
+    await vi.waitFor(() => expect(call.journal.outcome("realtime-CAone-item-1")).toMatchObject({
       outcome: "failed", detail: "audio a tool played took its place before the reply was played",
     }))
   })
@@ -372,7 +373,7 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
     await call.callerSays("item-1")
     const mark = await call.replies("resp-1")
     fetched.resolve()
-    await waitForVoice(() => expect(call.twilio.marks().some((name) => name.startsWith("tool-audio-"))).toBe(true))
+    await vi.waitFor(() => expect(call.twilio.marks().some((name) => name.startsWith("tool-audio-"))).toBe(true))
     // It goes after what is playing rather than in its place.
     expect(call.twilio.sent.some((event) => event.event === "clear")).toBe(false)
     call.session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: mark } }))
@@ -398,7 +399,7 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
       arguments: JSON.stringify({ friendId: "ari", channel: "bluebubbles", content: "on my way" }),
     })
     call.openai.send({ type: "response.done", response: { id: "resp-tool" } })
-    await waitForVoice(() => expect(call.openai.creates()).toHaveLength(3))
+    await vi.waitFor(() => expect(call.openai.creates()).toHaveLength(3))
     expect(spokeWhenRun).toEqual([[], ["tool:send_message"]])
 
     const mark = await call.replies("resp-follow-up")
@@ -411,7 +412,7 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
     await call.callerSays("item-1")
     call.openai.send({ type: "response.created", response: {} })
     call.openai.send({ type: "response.output_audio.delta", item_id: "item-unnamed", content_index: 0, delta: AUDIO })
-    await waitForVoice(() => expect(call.twilio.marks()).toHaveLength(2))
+    await vi.waitFor(() => expect(call.twilio.marks()).toHaveLength(2))
     call.session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: call.twilio.marks()[1] } }))
     call.session.handleRawMessage(JSON.stringify({ event: "stop" }))
     expect(call.journal.outcome("realtime-CAone-item-1")).toMatchObject({ outcome: "failed", detail: "the call ended before this was answered" })
@@ -428,7 +429,7 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
       type: "response.function_call_arguments.done", response_id: "resp-tool", call_id: "call-send", name: "send_message",
       arguments: JSON.stringify({ friendId: "ari", channel: "bluebubbles", content: "on my way" }),
     })
-    await waitForVoice(() => expect(call.openai.received.some((event) => event.type === "conversation.item.create"
+    await vi.waitFor(() => expect(call.openai.received.some((event) => event.type === "conversation.item.create"
       && (event.item as { output?: string }).output === "rejected: relationship authorization required")).toBe(true))
     expect(call.journal.get("realtime-CAone-item-1")).toMatchObject({ spoke: false })
   })
@@ -446,10 +447,10 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
     await call.callerSays("item-1")
     exec.mockImplementationOnce(async (_name, _args, ctx) => { ctx?.attachResultNote?.("The release owns it."); return "saved" })
     ask("one")
-    await waitForVoice(() => expect(heard()).toHaveLength(1))
+    await vi.waitFor(() => expect(heard()).toHaveLength(1))
     exec.mockImplementationOnce(async (_name, _args, ctx) => { ctx?.attachResultNote?.("The release owns it."); throw new Error("exit 1") })
     ask("two")
-    await waitForVoice(() => expect(heard()).toHaveLength(2))
+    await vi.waitFor(() => expect(heard()).toHaveLength(2))
     expect(heard()[0]).toBe("saved\n\n[about this call] The release owns it.")
     expect(heard()[1]).toContain("exit 1\n\n[about this call] The release owns it.")
   })
@@ -464,7 +465,7 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
     await call.callerSays("item-1")
     call.openai.send({ type: "response.created", response: { id: "resp-bye" } })
     call.openai.send({ type: "response.function_call_arguments.done", response_id: "resp-bye", call_id: "call-end", name: "voice_end_call", arguments: "{}" })
-    await waitForVoice(() => expect(tools.execTool).toHaveBeenCalled())
+    await vi.waitFor(() => expect(tools.execTool).toHaveBeenCalled())
     call.session.handleRawMessage(JSON.stringify({ event: "stop" }))
     expect(call.journal.outcome("realtime-CAone-item-1")).toMatchObject({ outcome: "silent", detail: "the call was ended without a spoken reply" })
   })
@@ -488,7 +489,7 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
       type: "response.function_call_arguments.done", response_id: "resp-tool", call_id: "call-send", name: "send_message",
       arguments: JSON.stringify({ friendId: "ari", channel: "bluebubbles", content: "on my way" }),
     })
-    await waitForVoice(() => expect(call.openai.received.some((event) => event.type === "conversation.item.create"
+    await vi.waitFor(() => expect(call.openai.received.some((event) => event.type === "conversation.item.create"
       && (event.item as { output?: string }).output === "refused: nobody can approve this on a call")).toBe(true))
     expect(exec).not.toHaveBeenCalled()
     expect(call.journal.get("realtime-CAone-item-1")).toMatchObject({ spoke: false })
@@ -529,7 +530,7 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
     expect(sentMedia).toEqual([])
 
     release.resolve()
-    await waitForVoice(() => expect(sentMedia).toEqual([delta1, delta2]))
+    await vi.waitFor(() => expect(sentMedia).toEqual([delta1, delta2]))
   })
 
   it("drops queued Realtime audio deltas if barge-in clears playback before the async speech note lands", async () => {
@@ -552,7 +553,7 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
 
     for (let i = 0; i < 14; i += 1) call.session.handleRawMessage(loud)
     call.openai.send({ type: "input_audio_buffer.speech_started" })
-    await waitForVoice(() => expect(call.twilio.sent.some((event) => event.event === "clear")).toBe(true))
+    await vi.waitFor(() => expect(call.twilio.sent.some((event) => event.event === "clear")).toBe(true))
 
     release.resolve()
     await new Promise((resolve) => setTimeout(resolve, 30))
@@ -572,7 +573,7 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
         return realWrite(filePath, value)
       })
       try {
-        const error = await call.replies("resp-1").catch((caught: unknown) => caught)
+        const error = await call.replies("resp-1", "audio delta handled, held for the speech note").catch((caught: unknown) => caught)
         expect(String(error)).toContain("expected [ 'rt-1' ] to have a length of 2 but got 1")
         const report = call.replyReport()!
         const order = [
@@ -593,7 +594,7 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
         release.resolve()
       }
       // The withheld write lands inside this case, so nothing is left running into the next one.
-      await waitForVoice(() => expect(call.twilio.marks()).toHaveLength(2))
+      await vi.waitFor(() => expect(call.twilio.marks()).toHaveLength(2))
     })
 
     it("says nothing when a speech note delays the reply mark past one second", async () => {
@@ -630,7 +631,7 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
         expect(returned).toBe(written)
         await expect(returned).rejects.toBe(failure)
         expect(stub).toHaveBeenCalledWith("realtime-CAone-item-1")
-        await waitForVoice(() => expect(diagnostics.report("check")).toContain("speech note writes started/settled/rejected/pending: 1/0/1/0"))
+        await vi.waitFor(() => expect(diagnostics.report("check")).toContain("speech note writes started/settled/rejected/pending: 1/0/1/0"))
       } finally {
         diagnostics.dispose()
       }
@@ -671,7 +672,7 @@ async function sipCall() {
     method: "POST", path: "/voice/sip", body: payload,
     headers: { "webhook-id": "wh_1", "webhook-timestamp": timestamp, "webhook-signature": `v1,${computeOpenAIWebhookSignature({ secret: WEBHOOK_SECRET, webhookId: "wh_1", timestamp, payload })}` },
   })
-  await waitForVoice(() => expect(openai.creates()).toHaveLength(1))
+  await vi.waitFor(() => expect(openai.creates()).toHaveLength(1))
   openai.send({ type: "response.created", response: { id: "greeting" } })
   openai.send({ type: "response.content_part.added", response_id: "greeting", part: { type: "audio" } })
   openai.send({ type: "output_audio_buffer.started", response_id: "greeting" })
@@ -682,13 +683,13 @@ async function sipCall() {
     async callerSays(itemId: string) {
       const before = openai.creates().length
       openai.send({ type: "conversation.item.input_audio_transcription.completed", item_id: itemId, transcript: "what's the weather?" })
-      await waitForVoice(() => expect(journal.get(`sip-call_one-${itemId}`)).not.toBeNull())
-      await waitForVoice(() => expect(openai.creates()).toHaveLength(before + 1))
+      await vi.waitFor(() => expect(journal.get(`sip-call_one-${itemId}`)).not.toBeNull())
+      await vi.waitFor(() => expect(openai.creates()).toHaveLength(before + 1))
     },
   }
 }
 
-describe("OpenAI SIP utterance outcomes", voiceTestOptions, () => {
+describe("OpenAI SIP utterance outcomes", () => {
   it("records what the caller said, notes the reply's audio as it starts, and answers it once OpenAI streams it to the caller", async () => {
     const call = await sipCall()
     const id = "sip-call_one-item-1"
@@ -697,10 +698,10 @@ describe("OpenAI SIP utterance outcomes", voiceTestOptions, () => {
     call.openai.send({ type: "response.created", response: { id: "resp-1" } })
     call.openai.send({ type: "response.content_part.added", response_id: "resp-1", part: { type: "output_text" } })
     call.openai.send({ type: "response.content_part.added", response_id: "resp-1", part: { type: "output_audio" } })
-    await waitForVoice(() => expect(call.journal.get(id)).toMatchObject({ spoke: true, spokeRecords: [expect.objectContaining({ kind: "speech:audio" })] }))
+    await vi.waitFor(() => expect(call.journal.get(id)).toMatchObject({ spoke: true, spokeRecords: [expect.objectContaining({ kind: "speech:audio" })] }))
     expect(call.journal.outcome(id)).toBeNull()
     call.openai.send({ type: "output_audio_buffer.started", response_id: "resp-1" })
-    await waitForVoice(() => expect(call.journal.outcome(id)).toMatchObject({ outcome: "answered", attempts: 1 }))
+    await vi.waitFor(() => expect(call.journal.outcome(id)).toMatchObject({ outcome: "answered", attempts: 1 }))
   })
 
   it("hands a reply that made no audio on to the next, and keeps one that did until its audio starts", async () => {
@@ -715,7 +716,7 @@ describe("OpenAI SIP utterance outcomes", voiceTestOptions, () => {
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(call.journal.outcome(id)).toBeNull()
     call.openai.send({ type: "response.output_audio.delta", response_id: "resp-2", delta: AUDIO })
-    await waitForVoice(() => expect(call.journal.outcome(id)).toMatchObject({ outcome: "answered" }))
+    await vi.waitFor(() => expect(call.journal.outcome(id)).toMatchObject({ outcome: "answered" }))
     expect(call.journal.outcome("sip-call_one-item-2")).toMatchObject({ outcome: "answered" })
   })
 
@@ -736,7 +737,7 @@ describe("OpenAI SIP utterance outcomes", voiceTestOptions, () => {
       type: "response.function_call_arguments.done", response_id: "resp-tool", call_id: "call-send", name: "send_message",
       arguments: JSON.stringify({ friendId: "ari", channel: "bluebubbles", content: "on my way" }),
     })
-    await waitForVoice(() => expect(spokeWhenRun).toEqual([[], ["tool:send_message"]]))
+    await vi.waitFor(() => expect(spokeWhenRun).toEqual([[], ["tool:send_message"]]))
   })
 
   it("does not note a send the tool's own checks refused before it ran", async () => {
@@ -750,7 +751,7 @@ describe("OpenAI SIP utterance outcomes", voiceTestOptions, () => {
       type: "response.function_call_arguments.done", response_id: "resp-tool", call_id: "call-send", name: "send_message",
       arguments: JSON.stringify({ friendId: "ari", channel: "bluebubbles", content: "on my way" }),
     })
-    await waitForVoice(() => expect(call.openai.received.some((event) => event.type === "conversation.item.create"
+    await vi.waitFor(() => expect(call.openai.received.some((event) => event.type === "conversation.item.create"
       && (event.item as { output?: string }).output === "rejected: relationship authorization required")).toBe(true))
     expect(call.journal.get("sip-call_one-item-1")).toMatchObject({ spoke: false })
   })
@@ -765,9 +766,9 @@ describe("OpenAI SIP utterance outcomes", voiceTestOptions, () => {
     await call.callerSays("item-1")
     call.openai.send({ type: "response.created", response: { id: "resp-bye" } })
     call.openai.send({ type: "response.function_call_arguments.done", response_id: "resp-bye", call_id: "call-end", name: "voice_end_call", arguments: "{}" })
-    await waitForVoice(() => expect(tools.execTool).toHaveBeenCalled())
+    await vi.waitFor(() => expect(tools.execTool).toHaveBeenCalled())
     call.openai.sockets[0]!.close()
-    await waitForVoice(() => expect(call.journal.outcome("sip-call_one-item-1")).toMatchObject({
+    await vi.waitFor(() => expect(call.journal.outcome("sip-call_one-item-1")).toMatchObject({
       outcome: "silent", detail: "the call was ended without a spoken reply",
     }))
   })
@@ -779,7 +780,7 @@ describe("OpenAI SIP utterance outcomes", voiceTestOptions, () => {
     call.openai.send({ type: "output_audio_buffer.started" })
     await new Promise((resolve) => setTimeout(resolve, 50))
     call.openai.sockets[0]!.close()
-    await waitForVoice(() => expect(call.journal.outcome("sip-call_one-item-1")).toMatchObject({
+    await vi.waitFor(() => expect(call.journal.outcome("sip-call_one-item-1")).toMatchObject({
       outcome: "failed", detail: "the call ended before this was answered",
     }))
   })
@@ -789,9 +790,9 @@ describe("OpenAI SIP utterance outcomes", voiceTestOptions, () => {
     await call.callerSays("item-1")
     call.openai.send({ type: "response.created", response: { id: "resp-1" } })
     call.openai.send({ type: "response.content_part.added", response_id: "resp-1", part: { type: "audio" } })
-    await waitForVoice(() => expect(call.journal.get("sip-call_one-item-1")).toMatchObject({ spoke: true }))
+    await vi.waitFor(() => expect(call.journal.get("sip-call_one-item-1")).toMatchObject({ spoke: true }))
     call.openai.sockets[0]!.close()
-    await waitForVoice(() => expect(call.journal.outcome("sip-call_one-item-1")).toMatchObject({
+    await vi.waitFor(() => expect(call.journal.outcome("sip-call_one-item-1")).toMatchObject({
       outcome: "failed", detail: "the call ended before the reply was played",
     }))
   })
@@ -883,15 +884,15 @@ async function localAudioCall(options: { disclosure?: "spoken" | "silent"; owner
   cleanups.push(() => session.end())
   session.handleRawMessage(JSON.stringify({ event: "start", start: { streamSid: "MZlocal-audio-room1", callSid: "local-audio-room1", customParameters: {} } }))
   if (disclosure === "spoken") {
-    await waitForVoice(() => expect(openai.creates()).toHaveLength(1))
+    await vi.waitFor(() => expect(openai.creates()).toHaveLength(1))
     openai.send({ type: "response.created", response: { id: "disclosure-1" } })
     openai.send({ type: "response.output_audio.delta", response_id: "disclosure-1", item_id: "item-disc", content_index: 0, delta: AUDIO })
     openai.send({ type: "response.output_audio_transcript.done", response_id: "disclosure-1", item_id: "item-disc", transcript: "I'm slugger, Ari's AI assistant; I'm transcribing." })
     openai.send({ type: "response.done", response: { id: "disclosure-1", status: "completed" } })
-    await waitForVoice(() => expect(socket.marks().some((name) => name.startsWith("disclosure-"))).toBe(true))
+    await vi.waitFor(() => expect(socket.marks().some((name) => name.startsWith("disclosure-"))).toBe(true))
     for (const mark of socket.marks()) session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: mark } }))
   } else {
-    await waitForVoice(() => expect(openai.received.some((event) => event.type === "session.update")).toBe(true))
+    await vi.waitFor(() => expect(openai.received.some((event) => event.type === "session.update")).toBe(true))
   }
   let nextMark = Promise.withResolvers<void>()
   socket.onSend.push(({ event }) => {
@@ -905,8 +906,8 @@ async function localAudioCall(options: { disclosure?: "spoken" | "silent"; owner
     async roomSays(itemId: string, transcript = "Hey Slugger, what do you think?") {
       const before = openai.creates().length
       openai.send({ type: "conversation.item.input_audio_transcription.completed", item_id: itemId, transcript })
-      await waitForVoice(() => expect(journal.get(`local-audio-local-audio-room1-${itemId}`)).not.toBeNull())
-      await waitForVoice(() => expect(openai.creates()).toHaveLength(before + 1))
+      await vi.waitFor(() => expect(journal.get(`local-audio-local-audio-room1-${itemId}`)).not.toBeNull())
+      await vi.waitFor(() => expect(openai.creates()).toHaveLength(before + 1))
     },
     async replies(responseId: string) {
       const before = socket.sent.length
@@ -929,7 +930,7 @@ async function localAudioCall(options: { disclosure?: "spoken" | "silent"; owner
   }
 }
 
-describe("Local audio room Realtime utterance outcomes", voiceTestOptions, () => {
+describe("Local audio room Realtime utterance outcomes", () => {
   it("records local-audio transport, waits for async speech note before playback, and settles answered only after mark echo", async () => {
     const call = await localAudioCall()
     const id = "local-audio-local-audio-room1-item-1"
@@ -977,7 +978,7 @@ describe("Local audio room Realtime utterance outcomes", voiceTestOptions, () =>
     expect(sentMedia).toEqual([])
 
     release.resolve()
-    await waitForVoice(() => expect(sentMedia).toEqual([delta1, delta2]))
+    await vi.waitFor(() => expect(sentMedia).toEqual([delta1, delta2]))
     call.openai.send({ type: "response.done", response: { id: "resp-1", status: "completed" } })
     await new Promise((resolve) => setTimeout(resolve, 40))
     expect(call.journal.outcome(id)).toBeNull()
@@ -994,7 +995,7 @@ describe("Local audio room Realtime utterance outcomes", voiceTestOptions, () =>
     await call.roomSays("item-chatter", "Sam, did you see the game last night?")
     call.openai.send({ type: "response.created", response: { id: "resp-quiet" } })
     call.openai.send({ type: "response.done", response: { id: "resp-quiet", status: "completed", output: [] } })
-    await waitForVoice(() => expect(call.journal.outcome(silentId)).toMatchObject({
+    await vi.waitFor(() => expect(call.journal.outcome(silentId)).toMatchObject({
       outcome: "silent", detail: "stayed silent in the local audio room", attempts: 1,
     }))
 
@@ -1016,12 +1017,12 @@ describe("Local audio room Realtime utterance outcomes", voiceTestOptions, () =>
       arguments: JSON.stringify({ source: "tone", durationMs: 40, label: "beep" }),
     })
     call.openai.send({ type: "response.done", response: { id: "resp-tool", status: "completed", output: [{ type: "function_call" }] } })
-    await waitForVoice(() => expect(call.openai.creates()).toHaveLength(2))
+    await vi.waitFor(() => expect(call.openai.creates()).toHaveLength(2))
     // A slow tool can prompt a holding phrase. Finish it so the session can ask for the actual answer.
     if (call.openai.creates()[1]?.response?.instructions) {
       call.openai.send({ type: "response.created", response: { id: "resp-holding" } })
       call.openai.send({ type: "response.done", response: { id: "resp-holding", status: "completed" } })
-      await waitForVoice(() => expect(call.openai.creates()).toHaveLength(3))
+      await vi.waitFor(() => expect(call.openai.creates()).toHaveLength(3))
     }
     expect(call.openai.creates().filter((request) => !request.response?.instructions)).toHaveLength(2)
     expect(call.socket.marks()).toEqual([expect.stringMatching(/^tool-audio-/)])
@@ -1045,7 +1046,7 @@ describe("Local audio room Realtime utterance outcomes", voiceTestOptions, () =>
     call.openai.send({ type: "response.created", response: { id: "resp-bye" } })
     call.openai.send({ type: "response.function_call_arguments.done", response_id: "resp-bye", call_id: "call-end", name: "voice_end_call", arguments: "{}" })
     call.openai.send({ type: "response.done", response: { id: "resp-bye", status: "completed", output: [{ type: "function_call" }] } })
-    await waitForVoice(() => expect(tools.execTool).toHaveBeenCalled())
+    await vi.waitFor(() => expect(tools.execTool).toHaveBeenCalled())
     call.session.handleRawMessage(JSON.stringify({ event: "stop" }))
     expect(call.journal.outcome(byeId)).toMatchObject({
       outcome: "silent", detail: "the local audio session was ended without a spoken reply",
@@ -1060,9 +1061,9 @@ describe("Local audio room Realtime utterance outcomes", voiceTestOptions, () =>
     await call.replies("resp-barge")
     for (let i = 0; i < 14; i += 1) call.session.handleRawMessage(loud)
     call.openai.send({ type: "input_audio_buffer.speech_started" })
-    await waitForVoice(() => expect(call.socket.sent.some((event) => event.event === "clear")).toBe(true))
+    await vi.waitFor(() => expect(call.socket.sent.some((event) => event.event === "clear")).toBe(true))
     call.openai.send({ type: "response.done", response: { id: "resp-barge", status: "cancelled" } })
-    await waitForVoice(() => expect(call.journal.outcome("local-audio-local-audio-room1-item-barge")).toMatchObject({
+    await vi.waitFor(() => expect(call.journal.outcome("local-audio-local-audio-room1-item-barge")).toMatchObject({
       outcome: "failed", detail: "someone in the room spoke before the reply was played",
     }))
 
@@ -1070,7 +1071,7 @@ describe("Local audio room Realtime utterance outcomes", voiceTestOptions, () =>
     await call.roomSays("item-err", "Slugger, try again.")
     call.openai.send({ type: "response.created", response: { id: "resp-err" } })
     call.openai.send({ type: "response.done", response: { id: "resp-err", status: "failed", output: [] } })
-    await waitForVoice(() => expect(call.journal.outcome("local-audio-local-audio-room1-item-err")).toMatchObject({
+    await vi.waitFor(() => expect(call.journal.outcome("local-audio-local-audio-room1-item-err")).toMatchObject({
       outcome: "failed", detail: "the Realtime response failed before audio played",
     }))
 
@@ -1078,7 +1079,7 @@ describe("Local audio room Realtime utterance outcomes", voiceTestOptions, () =>
     await call.roomSays("item-unplayed", "Slugger, one more thing.")
     await call.replies("resp-unplayed")
     call.openai.send({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-waiting", transcript: "Actually never mind." })
-    await waitForVoice(() => expect(call.journal.get("local-audio-local-audio-room1-item-waiting")).not.toBeNull())
+    await vi.waitFor(() => expect(call.journal.get("local-audio-local-audio-room1-item-waiting")).not.toBeNull())
     call.session.leave("the local audio session left without a spoken reply")
     expect(call.journal.outcome("local-audio-local-audio-room1-item-unplayed")).toMatchObject({
       outcome: "failed", detail: "the local audio session ended before the reply was played",
@@ -1091,7 +1092,7 @@ describe("Local audio room Realtime utterance outcomes", voiceTestOptions, () =>
     const disconnected = await localAudioCall({ disclosure: "silent" })
     await disconnected.roomSays("item-drop", "Slugger?")
     disconnected.openai.sockets[0]!.close()
-    await waitForVoice(() => expect(disconnected.journal.outcome("local-audio-local-audio-room1-item-drop")).toMatchObject({
+    await vi.waitFor(() => expect(disconnected.journal.outcome("local-audio-local-audio-room1-item-drop")).toMatchObject({
       outcome: "failed", detail: "the local audio session ended before this was answered",
     }))
   })

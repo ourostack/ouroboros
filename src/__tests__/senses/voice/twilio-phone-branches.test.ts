@@ -3,7 +3,6 @@ import * as path from "path"
 import { WebSocket } from "ws"
 import { closeWebSocketServer, loopbackWebSocketServer } from "../../test-helpers/loopback-websocket-server"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { voiceTestOptions, waitForVoice } from "./voice-waits"
 import { buildVoiceTranscript } from "../../../senses/voice"
 import * as nerves from "../../../nerves/runtime"
 import type { VoiceCallIdentity } from "../../../senses/voice/call-auth"
@@ -405,7 +404,7 @@ function media(byte: number, extra: Record<string, unknown> = {}): string {
   return JSON.stringify({ event: "media", media: { payload: Buffer.alloc(160, byte).toString("base64") }, ...extra })
 }
 
-describe("cascade media stream session edges", voiceTestOptions, () => {
+describe("cascade media stream session edges", () => {
   const identity = (overrides: Partial<VoiceCallIdentity> = {}): VoiceCallIdentity => ({
     callSid: "CAedge", agentName: "slugger", direction: "inbound", from: CALLER, to: LINE, engine: "cascade", ...overrides,
   })
@@ -417,7 +416,7 @@ describe("cascade media stream session edges", voiceTestOptions, () => {
     session.attach()
     session.handleRawMessage("123")
     session.handleRawMessage(start("CAedge", {}))
-    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalled())
+    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalled())
 
     session.handleRawMessage(JSON.stringify({ event: "media", media: {} }))
     session.handleRawMessage(JSON.stringify({ event: "media", media: { payload: "=" } }))
@@ -442,14 +441,14 @@ describe("cascade media stream session edges", voiceTestOptions, () => {
     const session = new TwilioMediaStreamSession(fake.socket, identity(), f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAedge", {}))
-    await vi.waitFor(() => expect(fake.sent.some((raw) => raw.includes('"mark"'))).toBe(true), { timeout: 10_000 })
+    await vi.waitFor(() => expect(fake.sent.some((raw) => raw.includes('"mark"'))).toBe(true))
     const mark = (JSON.parse(fake.sent.find((raw) => raw.includes('"mark"'))!) as { mark: { name: string } }).mark.name
     session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: mark } }))
 
     const turns = f.runSenseTurn.mock.calls.length
     for (let i = 0; i < 4; i += 1) session.handleRawMessage(media(0x00))
     for (let i = 0; i < 4; i += 1) session.handleRawMessage(media(0xff))
-    await waitForVoice(() => expect(f.runSenseTurn.mock.calls.length).toBeGreaterThan(turns))
+    await vi.waitFor(() => expect(f.runSenseTurn.mock.calls.length).toBeGreaterThan(turns))
     expect(fake.sent.some((raw) => raw.includes('"clear"'))).toBe(false)
   })
 
@@ -481,7 +480,7 @@ describe("cascade media stream session edges", voiceTestOptions, () => {
     const session = new TwilioMediaStreamSession(fake.socket, identity(), f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAedge", {}))
-    await vi.waitFor(() => expect(fake.sent.some((raw) => raw.includes('"mark"'))).toBe(true), { timeout: 10_000 })
+    await vi.waitFor(() => expect(fake.sent.some((raw) => raw.includes('"mark"'))).toBe(true))
     const internals = session as unknown as {
       sendAudioChunk(chunk: Uint8Array, generation: number): void
       sendMark(generation: number, utteranceId: string): void
@@ -508,7 +507,7 @@ describe("cascade media stream session edges", voiceTestOptions, () => {
     const session = new TwilioMediaStreamSession(fake.socket, identity(), f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAedge", {}))
-    await vi.waitFor(() => expect(fake.sent.some((raw) => raw.includes('"mark"'))).toBe(true), { timeout: 10_000 })
+    await vi.waitFor(() => expect(fake.sent.some((raw) => raw.includes('"mark"'))).toBe(true))
     fake.state.open = false
     // Playback is active, but the socket is gone: voiced audio must not try to clear it.
     session.handleRawMessage(media(0x00))
@@ -523,7 +522,7 @@ describe("cascade media stream session edges", voiceTestOptions, () => {
       const session = new TwilioMediaStreamSession(fake.socket, identity({ direction: "outbound", outboundId: "out-1", friendId, callSid: `CAout${friendId ? "bad" : "none"}` }), f.options, new TwilioAudioStreamJobStore())
       session.attach()
       session.handleRawMessage(start(`CAout${friendId ? "bad" : "none"}`, {}))
-      await waitForVoice(() => expect(mediaStarts(events).some((started) => started.sessionKey.includes("configured-friend"))).toBe(true))
+      await vi.waitFor(() => expect(mediaStarts(events).some((started) => started.sessionKey.includes("configured-friend"))).toBe(true))
       events.mockRestore()
     }
   })
@@ -561,10 +560,10 @@ describe("cascade media stream session edges", voiceTestOptions, () => {
       const session = new TwilioMediaStreamSession(fake.socket, identity({ direction: "outbound", outboundId, friendId: "job-friend" }), f.options, new TwilioAudioStreamJobStore())
       session.attach()
       session.handleRawMessage(start("CAedge", {}))
-      await vi.waitFor(() => expect(fake.sent.some((raw) => raw.includes('"mark"'))).toBe(true), { timeout: 10_000 })
+      await vi.waitFor(() => expect(fake.sent.some((raw) => raw.includes('"mark"'))).toBe(true))
       for (let i = 0; i < 3; i += 1) session.handleRawMessage(media(0x00))
       for (let i = 0; i < 4; i += 1) session.handleRawMessage(media(0xff))
-      await waitForVoice(() => expect(fake.state.open).toBe(false))
+      await vi.waitFor(() => expect(fake.state.open).toBe(false))
     }
   })
 
@@ -578,16 +577,16 @@ describe("cascade media stream session edges", voiceTestOptions, () => {
     const session = new TwilioMediaStreamSession(fake.socket, identity(), f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAedge", {}))
-    await vi.waitFor(() => expect(fake.sent.some((raw) => raw.includes('"mark"'))).toBe(true), { timeout: 10_000 })
+    await vi.waitFor(() => expect(fake.sent.some((raw) => raw.includes('"mark"'))).toBe(true))
     const turns = f.runSenseTurn.mock.calls.length
     for (let i = 0; i < 3; i += 1) session.handleRawMessage(media(0x00))
     for (let i = 0; i < 4; i += 1) session.handleRawMessage(media(0xff))
-    await waitForVoice(() => expect(f.runSenseTurn.mock.calls.length).toBeGreaterThan(turns))
+    await vi.waitFor(() => expect(f.runSenseTurn.mock.calls.length).toBeGreaterThan(turns))
     expect((f.runSenseTurn.mock.calls.at(-1)![0] as { userMessage?: string }).userMessage).toContain("interruption")
   })
 })
 
-describe("OpenAI Realtime media stream session over a VoiceSessionSocket", voiceTestOptions, () => {
+describe("OpenAI Realtime media stream session over a VoiceSessionSocket", () => {
   async function realtime(identityOverrides: Partial<VoiceCallIdentity> = {}) {
     const f = await fixture()
     const openaiSockets: WebSocket[] = []
@@ -617,7 +616,7 @@ describe("OpenAI Realtime media stream session over a VoiceSessionSocket", voice
   it("greets as the agent: the greeting response names the agent because it replaces the session instructions", async () => {
     const { fake, received } = await realtime()
     fake.handlers.message!(start("CArt", {}) as never)
-    await vi.waitFor(() => expect(received.some((event) => event.type === "response.create")).toBe(true), { timeout: 10_000 })
+    await vi.waitFor(() => expect(received.some((event) => event.type === "response.create")).toBe(true))
     const greeting = received.find((event) => event.type === "response.create") as { response?: { instructions?: string } }
     expect(greeting.response?.instructions).toContain("You are slugger.")
     expect(greeting.response?.instructions).toContain("never call yourself ChatGPT")
@@ -629,7 +628,7 @@ describe("OpenAI Realtime media stream session over a VoiceSessionSocket", voice
     const events = vi.spyOn(nerves, "emitNervesEvent")
     session.handleRawMessage("not json")
     fake.handlers.message!(start("CArt", {}) as never)
-    await waitForVoice(() => expect(openaiSockets).toHaveLength(1))
+    await vi.waitFor(() => expect(openaiSockets).toHaveLength(1))
     session.handleRawMessage(start("CArt", {}))
     session.handleRawMessage(JSON.stringify({ event: "media", media: { payload: Buffer.alloc(160, 0xff).toString("base64") } }))
     session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: "unknown" } }))
@@ -656,7 +655,7 @@ describe("OpenAI Realtime media stream session over a VoiceSessionSocket", voice
     }
     await expect(internals.playPreparedAudio({ source: "tone", label: "x", toneHz: 440, durationMs: 40 })).rejects.toThrow("not ready")
     fake.handlers.message!(start("CArt", {}) as never)
-    await waitForVoice(() => expect(openaiSockets).toHaveLength(1))
+    await vi.waitFor(() => expect(openaiSockets).toHaveLength(1))
     await settle(100)
     internals.appendTranscript("user", "   ")
 
