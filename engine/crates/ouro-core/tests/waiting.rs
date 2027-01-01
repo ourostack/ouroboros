@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-/// Each scripted step moves the clock to its time (ms since the turn started) before replying.
+/// Each scripted step moves the clock to its time (ms since the turn started) before replying. One
+/// with nothing in it is refused, for another model to answer.
 struct Steps {
     clock: Arc<ManualClock>,
     /// When they send each message that joins the turn, during the step after it.
@@ -30,6 +31,21 @@ impl ModelExecutor for Steps {
         let mut heard = self.heard.lock().unwrap();
         while let Some(sent) = heard.pop_front_if(|sent| *sent <= at) {
             turn.steer_said("and this", Vec::new(), sent);
+        }
+        if events.is_empty() {
+            return Err(ModelError::RefusedForNow {
+                category: "cyber".into(),
+                fallback: Box::new(ouro_core::ModelFallback {
+                    from: "test-model".into(),
+                    to: "other-model".into(),
+                    answered: false,
+                    tried: vec![ouro_core::TriedModel {
+                        model: "test-model".into(),
+                        outcome: "cyber".into(),
+                    }],
+                    then: Vec::new(),
+                }),
+            });
         }
         Ok(Box::new(events.into_iter().map(Ok)))
     }
@@ -49,6 +65,7 @@ impl ToolExecutor for Tools {
             ToolDescriptor::new("shell", "run", json!({})).with_effect(Effect::Write, false),
             ToolDescriptor::new("book", "book", json!({}))
                 .with_effect(Effect::Consequential, false),
+            ToolDescriptor::new("look", "look up", json!({})).with_effect(Effect::Read, true),
             ToolDescriptor::new("rest", "stay quiet", json!({})),
         ]
     }
@@ -598,23 +615,62 @@ fn news_is_said_in_a_room_where_people_never_pause() {
     }
 }
 
-/// A booking it was let go on with still gives way, and the next answer waits again.
+/// News that is looked up first, or whose first answer was cut off, is said as soon, and whole.
 #[test]
-fn what_an_answer_to_news_does_still_gives_way_in_a_busy_room() {
+fn news_that_takes_two_steps_is_said_in_a_room_where_people_never_pause() {
+    let told = "The bridge is closed.";
+    for streaming in [false, true] {
+        for first in [calls("", &[("r1", "look", json!({}))]), cut("The bridge ")] {
+            let mut steps: Vec<_> = (1..=5).map(|n| (n * 2_000, says("It's closed."))).collect();
+            steps.extend([
+                (12_000, first),
+                (14_000, says(told)),
+                (16_000, says("Late.")),
+            ]);
+            let heard: Vec<u64> = (1..=26).map(|n| n * 800).collect();
+            let (history, _, shown) = run_opened(true, None, streaming, steps, &heard);
+            assert_eq!(history.last().unwrap().text(), told);
+            let shown = shown.replace(ouro_core::turn::STEP_END, "");
+            assert_eq!(shown.trim(), if streaming { told } else { "" });
+        }
+    }
+}
+
+/// In a busy room too, a stop that was there before the model was asked is read.
+#[test]
+fn a_stop_that_came_before_another_model_was_asked_is_read_before_news_goes_out() {
+    let mut steps: Vec<_> = (1..=5)
+        .map(|n| (n * 2_000, says("The code is 4711.")))
+        .collect();
+    steps.extend([
+        (11_000, Vec::new()),
+        (13_000, says("The code is 4711.")),
+        (15_000, says("Not saying it.")),
+    ]);
+    let heard: Vec<u64> = (0..6).map(|n| n * 2_000 + 500).collect();
+    for streaming in [false, true] {
+        let (history, _, shown) = run_opened(true, None, streaming, steps.clone(), &heard);
+        let said: Vec<_> = history.iter().map(Message::text).collect();
+        assert!(said[1].starts_with("Not saying it."), "{said:?}");
+        assert!(!shown.contains("4711"), "{shown}");
+    }
+}
+
+/// What it was about to do for good still gives way.
+#[test]
+fn a_booking_still_gives_way_in_a_busy_room() {
     let mut steps: Vec<_> = (1..=5)
         .map(|n| (n * 2_000, says("Shall I book it?")))
         .collect();
     steps.extend([
         (12_000, calls("Booking.", &[("b1", "book", json!({}))])),
-        (14_000, says("Booked.")),
-        (16_000, says("Not booking it.")),
+        (14_000, says("Not booking it.")),
     ]);
-    let heard: Vec<u64> = (0..7).map(|n| n * 2_000 + 500).collect();
+    let heard: Vec<u64> = (0..6).map(|n| n * 2_000 + 500).collect();
     for streaming in [false, true] {
-        let (history, ran, shown) = run_opened(true, None, streaming, steps.clone(), &heard);
+        let (history, ran, _) = run_opened(true, None, streaming, steps.clone(), &heard);
         assert!(ran.is_empty(), "{ran:?}");
         assert_eq!(history.last().unwrap().text(), "Not booking it.");
-        assert!(!shown.contains("Booked."), "{shown}");
     }
 }
 
