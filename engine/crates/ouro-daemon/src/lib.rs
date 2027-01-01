@@ -7230,14 +7230,35 @@ impl Daemon {
         }
         let root = self.bundle().root();
         let audience = if let Some(id) = heart::hand_off::job_in(&req.session) {
-            // A task's turn doesn't say who asked for it. Its record does.
-            match heart::hand_off::of(arc, id).and_then(|job| job.origin) {
-                Some(origin) => Audience::of_run(arc, root, whole, &origin),
+            // A task's turn doesn't say who asked for it or where it reports. Its records do.
+            let job = heart::hand_off::of(arc, id);
+            let task = arc.get_record(ouro_arc::KIND_SCHEDULED_TASKS, id).ok()?;
+            let task = task.map(|task| task.body).unwrap_or_default();
+            let to = job.as_ref().and_then(|job| job.answer_to.clone());
+            let reports = [
+                (&task["target_sense"], &task["target_conversation_id"]),
+                to.as_ref().map_or((&Value::Null, &Value::Null), |to| {
+                    (&to["sense"], &to["conversation_id"])
+                }),
+            ];
+            // Whoever reads a chat it wasn't asked for in isn't who its remarks were said to.
+            let elsewhere = |chat: &str| {
+                reports.iter().any(|(sense, to)| {
+                    (sense.as_str().zip(to.as_str()))
+                        .is_some_and(|(sense, to)| chat != format!("{sense}:{to}"))
+                })
+            };
+            match job.and_then(|job| job.origin) {
+                Some(ouro_arc::HabitOrigin::Requested { chat, .. }) if elsewhere(&chat) => None,
+                Some(origin) => Audience::of_run(arc, root, &origin),
                 None => {
                     let source = arc.record_source(ouro_arc::KIND_SCHEDULED_TASKS, id).ok()?;
                     let ouro_arc::Place::Chat(chat) = source.place else {
                         return None;
                     };
+                    if elsewhere(&chat) {
+                        return None;
+                    }
                     Audience::in_chat(arc, root, &source.said_by?, &chat)
                 }
             }
