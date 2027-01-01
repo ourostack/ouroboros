@@ -1451,15 +1451,17 @@ pub(crate) fn write_session_history_raw(
         return Err("simulated session history write failure".to_string());
     }
     let tmp = unique_temp_path(path);
-    if let Err(e) = ouro_core::private_files::write(&tmp, text) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    Ok(())
+    ouro_arc::with_hidden_history(state, text, |hidden| {
+        if let Err(e) = ouro_core::private_files::write(&tmp, hidden) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(())
+    })
 }
 
 /// Replaces a session's history in one step (a unique temporary file renamed over it). The error

@@ -101,6 +101,28 @@ impl SecretRedactor {
         }
     }
 
+    /// Known-shaped values only. Ordinary long identifiers are not credentials.
+    pub fn shaped_secrets(&self, input: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for pattern in &self.patterns {
+            for captures in pattern.re.captures_iter(input) {
+                let Some(whole) = captures.get(0) else {
+                    continue;
+                };
+                let start = if pattern.keep_prefix {
+                    captures.get(1).map_or(whole.start(), |prefix| prefix.end())
+                } else {
+                    whole.start()
+                };
+                let value = &input[start..whole.end()];
+                if !found.iter().any(|v| v == value) {
+                    found.push(value.to_string());
+                }
+            }
+        }
+        found
+    }
+
     /// Reject an entire identifier rather than storing a partly redacted one.
     pub fn contains_secret(&self, input: &str) -> bool {
         let Ok(values) = self.vault_values.read() else {
