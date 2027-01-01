@@ -284,7 +284,7 @@ const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
 /// Said with a person's message, except below Family, whose turns are never shown what was saved.
 /// Left to the tool's own description, no model called it, and the same request in the system
 /// prompt got Claude Sonnet 5.5 to only 13 of 25 remarks (`examples/heard_once.rs`, 1 January 2027).
-const REMARK: &str = "First, even if this needs no answer, decide whether it should be remembered: would knowing it change what you do another time? It would if it puts you right about them, their people, things or ways (units, an address, who decides, how a device works), or if they're glad, relieved or pleased about how you did something. Then call record_feedback with the id of the message that says so. Fixing it here isn't remembering it. Bare thanks, a typo, a change of mind or a detail of this one job doesn't count.";
+const REMARK: &str = "First, even if this needs no answer, decide whether it should be remembered. If it puts you right on anything that can come up again (units, an address, whose something is, who decides, how a device works, what someone can't be trusted with, their style), or says or shows they're glad of something you did (loved it, found it useful, were relieved), call record_feedback with the id of the message that says so. Fixing it here isn't remembering it. Bare thanks, a typo, a change of mind or a detail of this one job doesn't count.";
 
 /// Told in a chat that streams, so the agent's own text is its voice there and `send_message`,
 /// which arrives whole and silences that text, is not.
