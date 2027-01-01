@@ -8206,6 +8206,9 @@ fn a_text_cut_off_by_a_restart_is_answered_once_when_the_other_copy_has_imessage
     assert_eq!(restarted_while_answering_a_text(true, false).1, 1);
 }
 
+#[cfg(unix)]
+mod slow_remote;
+
 mod reconnect {
     use super::*;
     use ouro_sense_host::host::Say;
