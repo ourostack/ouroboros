@@ -4948,7 +4948,7 @@ impl Host {
         let told = match unchecked {
             Some(why) => format!(
                 "{who} wrote and got no turn, because checking whether they belong here \
-                 failed ({why}). They may"
+                 failed ({why}). They may belong"
             ),
             None if call => self.call_held(kind, p),
             None => format!("{kind}, {who}, wrote, and strangers don't start a turn"),

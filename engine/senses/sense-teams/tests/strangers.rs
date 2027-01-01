@@ -36,18 +36,21 @@ impl TurnRunner for Turns {
 }
 
 /// What one message led to: the turns it started, how it was noted if it
-/// started none, and how many times Teams was asked who sent it.
+/// started none, how many times Teams was asked who sent it, and whether they
+/// got the line a stranger gets.
 #[derive(Debug, PartialEq)]
 struct Outcome {
     turns: Vec<Trust>,
     note: Option<&'static str>,
     lookups: usize,
+    told: bool,
 }
 
 const BLOCKED: Outcome = Outcome {
     turns: vec![],
     note: Some("a stranger"),
     lookups: 1,
+    told: false,
 };
 
 /// Sends one message in a `kind` conversation hosted by `tenant-1`, from `aad-user-1`, whose
@@ -149,21 +152,27 @@ fn send_through(
     let noted = store.get_side_effect(&format!("stranger:{key}")).unwrap();
     let note = noted.map(|row| {
         let said = row.receipt.unwrap()["reason"].to_string();
-        ["a stranger", "may be one"]
+        ["a stranger", "may belong"]
             .into_iter()
             .find(|kind| said.contains(kind))
             .unwrap_or_else(|| panic!("{said}"))
     });
     let turns = turns.0.lock().unwrap().clone();
+    let posts: Vec<_> = (requests.iter())
+        .filter(|r| r.path.ends_with("/activities"))
+        .collect();
+    let told = (posts.iter()).any(|r| r.body.to_string().contains("only talk with people I know"));
     assert_eq!(
-        requests.iter().any(|r| r.path.ends_with("/activities")),
-        !turns.is_empty(),
-        "only a turn posts to the chat: {requests:?}"
+        posts.is_empty(),
+        turns.is_empty() && !told,
+        "only a turn or the line for a stranger posts to the chat: {requests:?}"
     );
+    assert!(!told || posts.len() == 1, "the line goes alone: {posts:?}");
     Outcome {
         turns,
         note,
         lookups: requests.iter().filter(|r| r.path == MEMBER).count(),
+        told,
     }
 }
 
@@ -172,6 +181,7 @@ fn answered_as(trust: Trust, lookups: usize) -> Outcome {
         turns: vec![trust],
         note: None,
         lookups,
+        told: false,
     }
 }
 
@@ -212,7 +222,7 @@ fn a_failed_lookup_starts_no_turn_and_says_they_may_be_a_colleague() {
     assert_eq!(
         got,
         Outcome {
-            note: Some("may be one"),
+            note: Some("may belong"),
             ..BLOCKED
         }
     );
@@ -230,7 +240,7 @@ fn a_lookup_that_fails_in_passing_is_made_again() {
     assert_eq!(
         got,
         Outcome {
-            note: Some("may be one"),
+            note: Some("may belong"),
             lookups: 3,
             ..BLOCKED
         }
@@ -239,13 +249,15 @@ fn a_lookup_that_fails_in_passing_is_made_again() {
 
 #[test]
 fn with_no_tenant_named_teams_is_open() {
-    for kind in ["personal", "groupChat"] {
+    // In a group they get the line only when they speak to the agent.
+    for (kind, told) in [("personal", true), ("groupChat", false)] {
         let colleague = json!({"id": "29:user-1", "tenantId": "tenant-1", "userRole": "user"});
         let got = send(&[], kind, Some(colleague), None);
         assert_eq!(
             got,
             Outcome {
                 lookups: 0,
+                told,
                 ..BLOCKED
             },
             "{kind}"
