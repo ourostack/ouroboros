@@ -41,6 +41,7 @@ mod no_roster;
 mod ouro_update;
 mod peer_board_cli;
 mod previous;
+mod push_line_check;
 mod restart_cli;
 mod sense_connect;
 mod serve;

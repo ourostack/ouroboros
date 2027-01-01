@@ -135,6 +135,7 @@ pub(super) fn report_with(
         .map(|_| json!({"senses": {"daemon_silent": true}}));
     imessage_health::extend_doctor(daemon, status.as_ref().or(unasked.as_ref()), &mut data);
     crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
+    crate::push_line_check::extend_doctor(&mut data);
     if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
         if failed.severity == ouro_mind::Severity::Error {
             data["ok"] = json!(false);
@@ -3035,6 +3036,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
 
     let behind_builds = |d: &Value| d["code"] == crate::launchd_check::BEHIND_BUILDS;
+    let apple_line = |d: &Value| d["code"] == crate::push_line_check::UNWATCHED;
     let is_other = |d: &&Value| {
         let code = text(&d["code"]);
         !sense_codes.contains(&code.as_str())
@@ -3045,6 +3047,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             && code != STATE_PERMISSIONS_LOOSE
             && !lane_red.iter().any(|l| l["code"] == d["code"])
             && !behind_builds(d)
+            && !apple_line(d)
             && !cannot_run(d)
     };
     let errors: Vec<&Value> = diagnostics
@@ -3103,6 +3106,20 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     let behind = diagnostics.iter().filter(|d| behind_builds(d));
     out.extend(behind.map(|d| Line::red("priority", d)));
+    let unwatched = diagnostics.iter().filter(|d| apple_line(d));
+    let problem = Some(crate::push_line_check::UNWATCHED.to_string());
+    out.extend(unwatched.map(|d| Line {
+        problem: problem.clone(),
+        ..Line::red(crate::push_line_check::AREA, d)
+    }));
+    if let Some(why) = data["apple_line"]["unread"].as_str() {
+        let says = format!("couldn't check the job that finds a dead line to Apple: {why}");
+        out.push(Line {
+            unread: true,
+            problem,
+            ..Line::green(crate::push_line_check::AREA, says)
+        });
+    }
     if data["memory"].is_object() {
         out.push(crate::memory::line(&data["memory"]));
     }

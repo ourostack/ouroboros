@@ -219,6 +219,8 @@ Key protocol invariants:
 
 On a Mac, a person installs BlueBubbles there, signs in to Messages with the agent's own Apple account and turns on [BlueBubbles' Private API](https://docs.bluebubbles.app/private-api) (`human-required`). Then run `ouro connect imessage --agent <agent>` (`agent-runnable` with `--api-key-file`). It takes the password, address and port the agent used on v1, or asks for BlueBubbles' password; tests that BlueBubbles can send; keeps the password in the login keychain; turns the sense on and v1's off; writes and loads the LaunchAgent `bot.ouro.v2.<agent>.imessage`; tells BlueBubbles where to post texts; restarts the agent if it has to; and waits until it is connected. Run it again when BlueBubbles' password or address (`--server-url`) changes. A LaunchAgent you made by hand is left alone. BlueBubbles has to be open for texts to arrive, so have it start at login.
 
+A Mac's line to Apple can die without the Mac noticing, and texts then wait up to 10 minutes. [Housesitter](https://github.com/ourostack/housesitter) has a job that finds a dead line within a minute or so. If the Mac doesn't have it, `ouro connect imessage` ends with the command that adds it, and `ouro-v2 doctor` gives the same one: run `npx --yes 'github:ourostack/housesitter#semver:*' push-line --install` in Terminal on that Mac. It needs Node 22.18 or later and git, asks for an administrator's password once, and sets up nothing else of Housesitter. A work Mac goes without it, because it sends packets of its own.
+
 The agent holds messages from people it doesn't know. Text it, then tell the agent in `ouro chat <agent>` that it was you.
 
 By hand, and on other systems:
