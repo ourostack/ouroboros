@@ -2249,8 +2249,7 @@ fn a_message_for_an_earlier_start_of_the_machine_neither_goes_on_nor_starts() {
     assert_eq!(post("porch", FAILED, EARLIER), "cancelled");
     // Its answer was saved before the machine went down.
     assert_eq!(post("hall", ANSWERED, EARLIER), "duplicate");
-    // Nobody is asked to approve what somebody else may have done.
-    assert_eq!(post("shed", ASKS, EARLIER), "cancelled");
+    // Nobody is asked to approve what somebody else may have done, not even before it is sent again.
     assert!(store.list_approvals(None).unwrap().is_empty());
     assert_eq!(post("shed", ASKS, EARLIER), "cancelled");
     // One the machine went down with before it got here.
