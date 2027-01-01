@@ -7876,9 +7876,9 @@ fn process_calls(
         let seen: Vec<&ContentBlock> = (history.iter().flat_map(|m| &m.content))
             .chain(results)
             .collect();
-        cut_off_call(&call.input)
-            .is_none()
-            .then(|| remind.before(call, &seen))?
+        let runs =
+            cut_off_call(&call.input).is_none() && descriptors.iter().any(|d| d.name == call.name);
+        runs.then(|| remind.before(call, &seen))?
     };
     let waited = forced.is_some();
     let mut forced_disposition: Option<ApprovalDisposition> = None;

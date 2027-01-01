@@ -2866,6 +2866,53 @@ fn a_message_has_the_same_key_however_its_lines_are_worded() {
     assert_ne!(key("write_note", "one"), key("write_note", "two"));
 }
 
+/// Says the same of each tool until it can be seen.
+#[derive(Debug)]
+struct SaidOnce;
+
+impl ouro_core::turn::Remind for SaidOnce {
+    fn before(&self, call: &ToolCall, seen: &[&ContentBlock]) -> Option<String> {
+        let words = format!("about {}", call.name);
+        let there = |b: &&ContentBlock| match b {
+            ContentBlock::ToolResult { content, .. } => content.contains(&words),
+            _ => false,
+        };
+        (!seen.iter().any(there)).then_some(words)
+    }
+}
+
+#[test]
+fn what_was_said_about_a_tool_comes_with_a_read_and_before_a_change() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[
+            ("r1", "read", json!({"tag": "a"})),
+            ("r2", "read", json!({"tag": "b"})),
+            ("w1", "write_note", json!({})),
+            ("w2", "deploy", json!({})),
+        ]),
+        calls(&[("w3", "write_note", json!({}))]),
+        calls(&[("p1", "send_money", json!({}))]),
+        calls(&[("p2", "send_money", json!({}))]),
+    ]));
+    let mut cfg = cfg();
+    cfg.remind = Some(Arc::new(SaidOnce));
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(asked) = rig.run(&cfg, &mut history) else {
+        panic!("paying asks first");
+    };
+    // The question to a person is about the call as it is once the words were read.
+    assert_eq!(asked.tool_call.id, "p2");
+    let first = tool_results(&history[2]);
+    assert!(first[0].1.contains("alone") && first[0].1.contains("about read"));
+    assert!(!first[1].1.contains("about read"));
+    assert!(first[2].1.contains("did not run yet") && first[2].1.contains("about write_note"));
+    assert!(first[3].1.contains("held for you to read"));
+    for id in ["w1", "w2", "p1", "p2"] {
+        assert!(!rig.tools.started(id), "{id}");
+    }
+    assert!(rig.tools.started("w3"));
+}
+
 #[test]
 fn only_the_two_lines_are_left_out_of_what_a_message_does() {
     let deed = |tool: &str, input: serde_json::Value| ouro_core::deed(tool, &input).into_owned();
