@@ -172,7 +172,12 @@ impl Saves<'_> {
     pub fn result(&self, cfg: &TurnConfig, result: &ContentBlock) {
         let result = self.small(cfg, &[Message::user(vec![result.clone()])]);
         let result = serde_json::to_value(&result[0].content[0]).ok();
-        if !result.is_some_and(|result| self.children.keep_result(self.id, result)) {
+        // Tried again, as for a turn's own calls.
+        let keep = |result: Value| {
+            let mut tries = std::iter::repeat_n(result, 3);
+            tries.any(|result| self.children.keep_result(self.id, result))
+        };
+        if !result.is_some_and(keep) {
             self.failed("subagent_result_not_kept");
         }
     }

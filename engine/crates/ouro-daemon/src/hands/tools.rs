@@ -4270,6 +4270,12 @@ fn status_label(status: &SubagentStatus) -> String {
         .unwrap_or_default()
 }
 
+/// Whether `tool` only reads, as the turn loop takes it: one it doesn't know runs with the reads.
+pub(crate) fn only_reads(tools: &[ToolDescriptor], tool: &str) -> bool {
+    let tool = tools.iter().find(|t| t.name == tool);
+    tool.is_none_or(|tool| tool.effect == Effect::Read)
+}
+
 fn successful_tool_ids(history: &[Message]) -> Vec<String> {
     history
         .iter()
@@ -4302,7 +4308,9 @@ fn run_child(
         steps.count_ended(&kept, &cfg);
     }
     let req = crate::TurnRequest::new(&cfg.session_id, &spec.task);
-    let found = crate::resume::find_with(&rt.store, &req, id, &mut history, || Ok(kept));
+    let tools = rt.tools.descriptors();
+    let is_read = |tool: &str| only_reads(&tools, tool);
+    let found = crate::resume::find_with(&rt.store, &req, id, &mut history, &is_read, || Ok(kept));
     let opening = match found {
         Ok(Before::Steps { ask, .. }) => ask,
         Ok(Before::Reply(text)) => {

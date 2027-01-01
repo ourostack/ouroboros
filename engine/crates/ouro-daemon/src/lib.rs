@@ -4903,10 +4903,7 @@ impl Daemon {
             // Unless their own folder shows that they did.
             let began = |id: &String| left.iter().any(|(_, asked)| asked.call == *id);
             for (id, name) in after.filter(|(id, _)| open.contains(id) && !began(id)) {
-                let why = format!(
-                    "`{name}` did not run: the daemon restarted before its turn came. Call it again if you still want it."
-                );
-                let result = ContentBlock::tool_result(id, why, true);
+                let result = ContentBlock::tool_result(id, resume::never_began(name), true);
                 let result = serde_json::to_value(&result).map_err(ArcError::from)?;
                 shared.arc.keep_call_result(key, attempt, &result)?;
             }
@@ -4938,7 +4935,7 @@ impl Daemon {
     /// Whether turn `key` saved its reply before it was cut off. Running it again only hands that over.
     fn has_reply(&self, arc: &ArcStore, req: &TurnRequest, key: &str) -> Result<bool> {
         let mut history = self.load_history(&req.session)?;
-        let found = resume::find(arc, req, key, &mut history)?;
+        let found = resume::find(arc, req, key, &mut history, &|_| true)?;
         Ok(matches!(found, Found::Reply(_)))
     }
 
@@ -7922,7 +7919,7 @@ impl Daemon {
             let over = earlier_boot(req.boot_id.as_deref());
             let mut status = status;
             let mut text = text;
-            match resume::find(arc, req, &key, &mut history)? {
+            match resume::find(arc, req, &key, &mut history, &|_| true)? {
                 Found::Approval(cp) if !over || !drop_approval(arc, &cp)? => {
                     return Ok(self.render(&key, TurnOutcome::AwaitingApproval(cp), 0));
                 }
@@ -8193,7 +8190,7 @@ impl Daemon {
             return Ok(Some(report(key, "abandoned", &why)));
         }
         let mut history = self.load_history(&req.session)?;
-        let mut ended = match resume::find(&arc, &req, &by, &mut history)? {
+        let mut ended = match resume::find(&arc, &req, &by, &mut history, &|_| true)? {
             Found::Approval(cp) => self.render(key, TurnOutcome::AwaitingApproval(cp), 0),
             Found::Reply(text) => report(key, "completed", &text),
             _ => report(key, "abandoned", "the turn ended without a saved reply"),
@@ -8455,7 +8452,12 @@ impl Daemon {
         let _apart = self.commands_apart.of_turn(&req.session, key);
         // The results a restart just added are in no saved history yet.
         let mut unsaved = None;
-        let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
+        let tools = OnceLock::new();
+        let is_read = |tool: &str| {
+            let tools = tools.get_or_init(|| self.live_tools(shared).descriptors());
+            hands::tools::only_reads(tools, tool)
+        };
+        let cut_off = match resume::find(&shared.arc, req, key, &mut history, &is_read)? {
             Found::Nothing => {
                 if let Err(error) = shared.arc.note_turn_runs(key, crate::ENGINE_VERSION) {
                     // Only what a turn hears of an upgrade in its first step depends on it.
@@ -9060,9 +9062,13 @@ impl Daemon {
                 self.sink.as_ref(),
                 self.clock.as_ref(),
             );
-            let kept = serde_json::to_value(&result[0].content[0])
-                .map_err(ouro_arc::ArcError::from)
-                .and_then(|result| shared.arc.keep_call_result(key, attempt, &result));
+            let keep = || {
+                let result = serde_json::to_value(&result[0].content[0])?;
+                shared.arc.keep_call_result(key, attempt, &result)
+            };
+            // Tried again, because the next attempt takes those after a wait for a sub-agent that
+            // has no result for calls that never began.
+            let kept = keep().or_else(|_| keep()).or_else(|_| keep());
             if let Err(error) = kept {
                 // If this turn is cut off now, the next attempt reads that nobody knows how this
                 // call ended, unless a receipt shows it.

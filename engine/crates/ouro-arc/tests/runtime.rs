@@ -395,7 +395,8 @@ fn kept_call_results_block_no_turn_and_outlive_none() {
         [],
     )
     .unwrap();
-    assert!(s.kept_call_results("running").unwrap().is_empty());
+    // Nobody can say which calls these were of, only that there were some.
+    assert_eq!(s.kept_call_results("running").unwrap(), [json!(null)]);
 }
 
 #[test]

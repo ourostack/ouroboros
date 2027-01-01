@@ -1714,9 +1714,9 @@ impl ArcStore {
                 )
                 .optional()?;
             // Unreadable, they cost what they said and not the turn: its calls then read as unknown.
-            Ok(kept
-                .and_then(|kept| serde_json::from_str(&kept).ok())
-                .unwrap_or_default())
+            // That something was kept is still told, by one that is no result.
+            let read = |kept: String| serde_json::from_str(&kept).unwrap_or(vec![Value::Null]);
+            Ok(kept.map(read).unwrap_or_default())
         })
     }
 
