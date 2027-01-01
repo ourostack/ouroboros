@@ -19,6 +19,7 @@
 
 use crate::ax::{AxRef, OutcomeBuilder, Postcondition};
 use crate::doctor_report::{self, Line};
+use ouro_daemon::senses::peers::OWNER_DECIDES;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -581,12 +582,25 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
         Err(why) => vec![red(
             "doctor",
             format!("couldn't reach {} on {host}: {why}", m.agent),
-            format!(
-                "check that `ssh {host}` works without a prompt and that {} is there",
-                m.binary.as_deref().unwrap_or(DEFAULT_REMOTE_BINARY)
+            unanswered_fix(
+                host,
+                m.binary.as_deref().unwrap_or(DEFAULT_REMOTE_BINARY),
+                &why,
             ),
         )],
     }
+}
+
+/// What to do when `ssh host` gave no report from `binary`, by `why` ([`run_with_limit`]). A shell
+/// that finds no such program exits 127, and `ssh` itself 255.
+fn unanswered_fix(host: &str, binary: &str, why: &str) -> String {
+    if why.starts_with("exit status: 127") || why.starts_with("exit code: 127") {
+        return format!(
+            "{binary} isn't on {host}: find out why, only by reading. If security software removed \
+             it, or you can't tell what did, {OWNER_DECIDES} If it was never installed there, install it"
+        );
+    }
+    format!("check that `ssh {host}` works without a prompt and that {binary} is there")
 }
 
 /// `fleet: all green` or `fleet: N of M agents red`, then `  agent  area  green|red  says`.
@@ -1021,6 +1035,13 @@ mod tests {
             lines[0]
                 .says
                 .starts_with("couldn't reach ghost on no-such-host.invalid")
+        );
+
+        let missing = "exit status: 127: zsh:1: no such file or directory: ouro-v2";
+        assert!(unanswered_fix("mini", "ouro-v2", missing).contains(OWNER_DECIDES));
+        assert_eq!(
+            unanswered_fix("mini", "ouro-v2", "exit status: 255: timed out"),
+            "check that `ssh mini` works without a prompt and that ouro-v2 is there"
         );
 
         let old = json!({"data": {"lanes": {}, "diagnostics": [], "checks": []}});

@@ -22,6 +22,7 @@ pub mod handoff;
 pub mod health;
 pub mod keystore;
 pub mod peers;
+pub mod program;
 pub mod relay;
 pub mod seen;
 pub mod sense;
@@ -43,6 +44,7 @@ pub use peers::{
     peers_file_in, publish_own_did, publish_own_dids, published_own_did, relay_in,
     resolve_peers_file, set_relay,
 };
+pub use program::DaemonProgram;
 pub use relay::{RelayClient, RelayError};
 pub use seen::{FileSeenLedger, MemorySeenLedger, SEEN_RETENTION_MS, SeenLedger};
 pub use sense::{A2AConfig, A2AHandler, A2ASense, PeerEndpoint, ShutdownSignal, capabilities};
