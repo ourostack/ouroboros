@@ -2380,11 +2380,26 @@ impl BackgroundScheduler {
             recent.as_deref(),
             &format!("{}{monitor}", if cut_off { MAY_HAVE_ACTED } else { "" }),
         );
-        if let Some((sense, chat)) = &target
-            && crate::HANDS_OFF_IN.contains(&sense.as_str())
+        if let (Some(sense), Some(chat)) = (
+            &claimed.task.target_sense,
+            &claimed.task.target_conversation_id,
+        ) && crate::HANDS_OFF_IN.contains(&sense.as_str())
         {
             prompt.push('\n');
             prompt.push_str(&self.daemon.reply_guidance(&format!("{sense}:{chat}")));
+            let recipient = self
+                .daemon
+                .sense_host()
+                .and_then(|host| host.direct_recipient(sense, chat));
+            let clock = recipient.and_then(|id| {
+                let rhythm = crate::local_time::rhythm(self.daemon.bundle().root(), &id);
+                crate::local_time::clock(now_ms, &rhythm, false)
+            });
+            prompt.push_str("\nRecipient's local time: ");
+            match clock {
+                Some(time) => prompt.push_str(&time.line("recipient's")),
+                None => prompt.push_str("unknown. Name the time zone you use."),
+            }
         }
         let mut req = TurnRequest::new(&run_session, &prompt);
         req.lane = scheduler_lane(&self.daemon);

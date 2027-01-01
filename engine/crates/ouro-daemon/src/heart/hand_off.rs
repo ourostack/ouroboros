@@ -956,9 +956,16 @@ struct Asked {
     friend: Option<String>,
     wanted: Option<Wanted>,
     since_ms: u64,
-    opening: Option<(Option<ReplyTo>, String)>,
+    opening: Option<Opening>,
     store: Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
+}
+
+/// The request and, after an approval, the separate turn key that later corrections join.
+pub(crate) struct Opening {
+    pub to: Option<ReplyTo>,
+    pub key: String,
+    pub continued: Option<String>,
 }
 
 /// `tools`, with the jobs made through them keeping who asked and where.
@@ -966,7 +973,7 @@ pub(crate) fn asked_by(
     origin: Option<HabitOrigin>,
     friend: Option<String>,
     message: Option<&Answering>,
-    opening: Option<(Option<&ReplyTo>, &str)>,
+    opening: Option<Opening>,
     store: &Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 ) -> Arc<dyn ToolExecutor> {
@@ -978,7 +985,7 @@ pub(crate) fn asked_by(
         origin,
         wanted: message.map(Wanted::of),
         since_ms: message.map_or(0, Answering::knows_ms),
-        opening: opening.map(|(to, key)| (to.cloned(), key.to_owned())),
+        opening,
         store: Arc::clone(store),
         tools: Arc::clone(&tools),
     };
@@ -988,7 +995,7 @@ pub(crate) fn asked_by(
 impl Asked {
     /// Keep the request's constraints even when the job summary leaves them out.
     fn addressed(&self, call: &ToolCall) -> Result<Option<ToolCall>, String> {
-        let Some((to, key)) = &self.opening else {
+        let Some(opening) = &self.opening else {
             return Ok(None);
         };
         if call.name != "hand_off" || text(&call.input, "job").is_none() {
@@ -998,12 +1005,17 @@ impl Asked {
         let named = !call.input["answer_to"].is_null();
         let supplied = text(&call.input, "words");
         if (!named || supplied.is_none())
-            && let Some(words) = request_words(&self.store, key, named)?
+            && let Some(words) = request_words(
+                &self.store,
+                &opening.key,
+                opening.continued.as_deref(),
+                named,
+            )?
             && supplied.is_none()
         {
             call.input["words"] = json!(words);
         }
-        if !named && let Some(to) = to {
+        if !named && let Some(to) = &opening.to {
             call.input["answer_to"] = to.arguments();
         }
         Ok(Some(call))
@@ -1011,7 +1023,12 @@ impl Asked {
 }
 
 /// Never give the worker a quote, delivery notice or approval status as the person's words.
-fn request_words(store: &ArcStore, key: &str, named: bool) -> Result<Option<String>, String> {
+fn request_words(
+    store: &ArcStore,
+    key: &str,
+    continued: Option<&str>,
+    named: bool,
+) -> Result<Option<String>, String> {
     let inbound = |key: &str| crate::chat_detail::inbound(store, key).map_err(|e| e.to_string());
     let Some((sense, first)) = inbound(key)? else {
         let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1 AND json_type(payload, '$.params') IS NULL";
@@ -1024,7 +1041,10 @@ fn request_words(store: &ArcStore, key: &str, named: bool) -> Result<Option<Stri
             .or_else(|| p.thread_id.clone())
     };
     let mut messages = Vec::new();
-    let joined = store.joined_to(key).map_err(|e| e.to_string())?;
+    let mut joined = store.joined_to(key).map_err(|e| e.to_string())?;
+    if let Some(current) = continued.filter(|c| *c != key) {
+        joined.extend(store.joined_to(current).map_err(|e| e.to_string())?);
+    }
     for other in joined {
         let Some((from, next)) = inbound(&other)? else {
             continue;
@@ -1351,7 +1371,12 @@ fn start(
             );
         }
     };
-    if answer_to.is_some() && words.is_none() {
+    // An attachment-only chat message (for instance a voice note) has no verbatim text.
+    let chat = ctx
+        .session_id
+        .split_once(':')
+        .is_some_and(|(sense, _)| crate::HANDS_OFF_IN.contains(&sense));
+    if answer_to.is_some() && words.is_none() && !chat {
         return Err("`words` is required with `answer_to`: copy what the person wrote".into());
     }
     let tries = match &input["tries"] {
@@ -4674,15 +4699,18 @@ mod turn_tests {
         };
         record("first", "east", "Compare the fares.");
         record("second", "east", "Don't buy.");
-        arc.join_turn("first", "second", 1).unwrap();
+        record("approval", "east", "Yes");
+        arc.join_turn("approval", "second", 1).unwrap();
         assert_eq!(
-            request_words(&arc, "first", false).unwrap().as_deref(),
+            request_words(&arc, "first", Some("approval"), false)
+                .unwrap()
+                .as_deref(),
             Some("Compare the fares.\nDon't buy.")
         );
         record("third", "west", "Check the bus instead.");
         arc.join_turn("first", "third", 2).unwrap();
         assert!(
-            request_words(&arc, "first", false)
+            request_words(&arc, "first", Some("approval"), false)
                 .unwrap_err()
                 .contains("answer_to")
         );

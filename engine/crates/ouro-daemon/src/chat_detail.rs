@@ -90,12 +90,14 @@ pub(crate) fn inbound(
 fn save(arc: &ArcStore, chat: &str, choice: Choice) -> ouro_arc::Result<()> {
     let id = sanitize(chat);
     arc.transaction(|tx| {
-        if let Some(previous) = tx.get_record(KIND, &id)?
-            && serde_json::from_value::<Choice>(previous.body)?.seq >= choice.seq
-        {
-            return Ok(());
+        let body = serde_json::to_value(&choice)?;
+        if let Some(previous) = tx.get_record(KIND, &id)? {
+            if serde_json::from_value::<Choice>(previous.body)?.seq < choice.seq {
+                tx.cas_update(KIND, &id, previous.generation, &body)?;
+            }
+        } else {
+            tx.put_record(KIND, &id, &body)?;
         }
-        tx.put_record(KIND, &id, &serde_json::to_value(choice)?)?;
         Ok(())
     })
 }

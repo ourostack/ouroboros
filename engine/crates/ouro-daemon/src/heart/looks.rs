@@ -193,6 +193,7 @@ impl Silence {
 /// The chat whose turn makes the looks.
 pub(crate) struct Chat {
     pub session: String,
+    pub host: Option<ouro_sense_host::host::Host>,
     pub trust: Trust,
     pub to: Value,
     pub asked: String,
@@ -561,7 +562,14 @@ impl ToolExecutor for Looks {
             }
             return out;
         }
-        if !looks {
+        if !looks
+            || self
+                .after
+                .chat
+                .host
+                .as_ref()
+                .is_some_and(|host| host.reads_several_threads(&self.after.chat.session))
+        {
             let out = self.tools.execute_cancellable(call, ctx, cancel);
             // A word to them starts the next silence afresh.
             if call.name == "send_message" && !out.is_error {

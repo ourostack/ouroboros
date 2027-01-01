@@ -375,6 +375,12 @@ fn delayed_results_follow_the_destination_chats_detail_choice() {
             tide_on("Friday")
         }
     });
+    std::fs::create_dir_all(w.root.join("friends/_rhythms")).unwrap();
+    std::fs::write(
+        w.root.join("friends/_rhythms/nora.json"),
+        r#"{"timeZone":"Asia/Tokyo"}"#,
+    )
+    .unwrap();
     w.teams
         .as_ref()
         .unwrap()
@@ -387,6 +393,7 @@ fn delayed_results_follow_the_destination_chats_detail_choice() {
         "{sent:?}"
     );
     assert!(sent.last().unwrap().contains("detail: less."), "{sent:?}");
+    assert!(sent.last().unwrap().contains("Asia/Tokyo"), "{sent:?}");
 }
 
 #[test]

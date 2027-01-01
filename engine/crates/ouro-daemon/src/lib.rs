@@ -9862,9 +9862,13 @@ impl Daemon {
                                 ),
                                 friend: req.friend_id.clone(),
                             },
-                            HANDS_OFF_IN
-                                .contains(&turn_sense(req))
-                                .then_some((req.reply_to.as_ref(), key)),
+                            HANDS_OFF_IN.contains(&turn_sense(req)).then(|| {
+                                heart::hand_off::Opening {
+                                    to: req.reply_to.clone(),
+                                    key: answers.into(),
+                                    continued: (key != answers).then(|| key.into()),
+                                }
+                            }),
                             shared,
                             &hooks,
                             (
@@ -10678,6 +10682,7 @@ impl Daemon {
         };
         let chat = heart::looks::Chat {
             session: req.session.clone(),
+            host: self.sense_host(),
             trust: req.trust,
             to: to.arguments(),
             asked: asked.into(),
@@ -10814,7 +10819,7 @@ impl Daemon {
     fn tools_with_subagents(
         &self,
         asked: AskedBy,
-        opening: Option<(Option<&ReplyTo>, &str)>,
+        opening: Option<heart::hand_off::Opening>,
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
         (cfg_preview, turn_clock, look): (TurnConfig, ouro_core::TurnClock, Option<TurnConfig>),
@@ -11228,15 +11233,25 @@ impl Daemon {
         cfg.steps_are_messages |= steps_are_messages(sense);
         let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
         let brief = request.map(spoken_text).unwrap_or_default();
+        let answering = match &mailbox {
+            TurnMailbox::Caller(cancel) => self
+                .sense_host()
+                .and_then(|host| host.mailbox_turn(cancel).map(|key| (host, key))),
+            TurnMailbox::Own { .. } => None,
+        };
         let mut tools = self.tools_with_subagents(
             AskedBy {
                 habit: habit_origin,
                 friend,
             },
             original_key
-                .as_deref()
+                .as_ref()
                 .filter(|_| in_chat)
-                .map(|key| (opening_reply_to.as_ref(), key)),
+                .map(|key| heart::hand_off::Opening {
+                    to: opening_reply_to.clone(),
+                    key: key.clone(),
+                    continued: answering.as_ref().map(|(_, key)| key.clone()),
+                }),
             shared,
             &hooks,
             (
@@ -11557,9 +11572,6 @@ impl Daemon {
             news.extend(jobs);
             Ok(news)
         };
-        let answering = self
-            .sense_host()
-            .and_then(|host| host.mailbox_turn(&cancel).map(|key| (host, key)));
         let wrote = Cell::new(0);
         if let Some((_, key)) = &answering {
             let steps = match &checkpoint {

@@ -3123,6 +3123,22 @@ impl Host {
         hears.then(|| relay::asked(&person))
     }
 
+    /// Whose clock applies to a scheduled reply. No one person's clock stands for a group.
+    pub fn direct_recipient(&self, sense: &str, chat: &str) -> Option<String> {
+        let person = self.person_in(sense, chat)?;
+        if self.group_in(&person).is_some() {
+            return None;
+        }
+        self.inner
+            .friends
+            .lookup_in_tenant(
+                &person.transport,
+                &person.sender_external_id,
+                tenant_of(&person),
+            )
+            .map(|friend| friend.id)
+    }
+
     fn who_has(&self, number: &str) -> Vec<FriendRecord> {
         let calls =
             |id: &friends::ExternalId| friends::CALLER.iter().any(|t| id.matches(t, number, None));
@@ -3770,6 +3786,25 @@ impl Host {
             }
             conv.turn.absorbed.push(job);
         }
+    }
+
+    /// A delayed lookup can't inherit a single destination once a turn has read several threads.
+    pub fn reads_several_threads(&self, session: &str) -> bool {
+        let mut convs = lock(&self.inner.convs);
+        let Some(conv) = convs
+            .running
+            .values_mut()
+            .find(|c| c.turn.session_id == session)
+        else {
+            return false;
+        };
+        let turn = &mut conv.turn;
+        let original = turn.asked_in.as_ref().map_or_else(
+            || reply_target(&turn.opening.params),
+            |place| place.thread.clone(),
+        );
+        turn.read()
+            .any(|job| !job.is_news() && reply_target(&job.params) != original)
     }
 
     /// The key of the turn that asked for the approval `turn_key` answers.

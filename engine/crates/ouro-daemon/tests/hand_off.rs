@@ -377,6 +377,49 @@ fn later_news_goes_back_to_the_thread_it_was_asked_in() {
 }
 
 #[test]
+fn a_recovered_voice_request_keeps_its_thread_without_quoting_the_approval() {
+    let w = world(hands_off_with(json!({})));
+    let arc = w.arc();
+    let params = ouro_sense_sdk::InboundParams {
+        idempotency_key: "voice".into(),
+        transport: "teams".into(),
+        conversation_id: "conv-nora".into(),
+        thread_id: None,
+        sender_external_id: "nora-ext".into(),
+        sent_at: 1,
+        content_blocks: vec![],
+        attachments: vec![ouro_sense_sdk::AttachmentRef {
+            handle: "voice".into(),
+            mime: "audio/mp4".into(),
+            bytes: 100,
+            name: None,
+            path: None,
+        }],
+        transport_meta: json!({"message_id":"msg-8","reply_to":{"message_id":"msg-7"}}),
+    };
+    arc.record_inbound(
+        &ouro_arc::InboundEvent {
+            transport: "teams",
+            idempotency_key: "voice",
+            payload: &json!({"sense_id": "teams", "params": params}),
+        },
+        1,
+    )
+    .unwrap();
+    let mut req = noras_message("The approval was already used.");
+    req.answers = Some("voice".into());
+    w.daemon.run_turn_arc(&req, w.model.clone()).unwrap();
+    assert_eq!(w.trams_answer_to(), comparison()["answer_to"]);
+    let tasks = arc.list_scheduled_tasks().unwrap();
+    let job = tasks
+        .iter()
+        .find(|t| t.title.contains("Compare tram A"))
+        .unwrap();
+    assert!(!job.prompt.contains("The approval was already used."));
+    assert!(!job.prompt.contains("What they asked, in their words:"));
+}
+
+#[test]
 fn news_goes_where_the_hand_off_says_when_it_names_a_place() {
     let elsewhere = json!({"sense": "teams", "conversation_id": "conv-fares"});
     let w = world(hands_off_with(json!({"answer_to": elsewhere})));
