@@ -17,6 +17,7 @@ pub(crate) mod refused_sign_in;
 pub mod schedule_tools;
 pub mod scheduler;
 pub mod sign_ins;
+pub mod sync_now;
 pub mod upkeep;
 
 pub(crate) mod hand_off;
