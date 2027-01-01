@@ -39,6 +39,25 @@ pub(super) struct Snapshot {
     /// Some chats, not heard from this week, aren't told of at all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cut: bool,
+    /// What [`cards`] tells.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cards: Vec<cards::Told>,
+    /// Its changed cards couldn't be read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cards_unread: bool,
+}
+
+impl Snapshot {
+    /// Whether it quotes the turn `key` or names it as left out.
+    fn tells_of(&self, key: &str) -> bool {
+        self.omitted.iter().any(|(_, k)| k == key)
+            || (self.exchanges.iter()).any(|e| e.key == key || e.joined.iter().any(|k| k == key))
+    }
+
+    /// The cards it tells of, and whether it couldn't read them.
+    pub(super) fn cards(&self) -> (&[cards::Told], bool) {
+        (&self.cards, self.cards_unread)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -511,6 +530,7 @@ impl Copies {
                     TelemetryEvent::new("copies", "conversation_unavailable", Level::Warn, now)
                         .attr("reason", reason),
                 );
+                lock(&self.state).told_cards = self.cards_seen();
                 // No blob has this id, so the others say that something may be missing.
                 Some(String::new())
             }
@@ -522,9 +542,12 @@ impl Copies {
         daemon: &Daemon,
         key: &XChaCha20Poly1305,
     ) -> Result<String, &'static str> {
-        let words = self
+        let mut words = self
             .snapshot(daemon)
             .map_err(|_| "can't read chat history")?;
+        let (cards, seen) = self.cards_to_tell(daemon);
+        words.cards_unread = cards.is_none();
+        words.cards = cards.unwrap_or_default();
         let bytes = serde_json::to_vec(&words).map_err(|_| "can't encode chat history")?;
         let previous = lock(&self.state).sealed_conversation.take();
         let sealed = previous
@@ -534,7 +557,10 @@ impl Copies {
         let id = self
             .commit_words(&sealed)
             .map_err(|_| "can't store encrypted chat history")?;
-        lock(&self.state).sealed_conversation = Some(sealed);
+        let mut state = lock(&self.state);
+        state.sealed_conversation = Some(sealed);
+        state.told_cards = seen;
+        drop(state);
         Ok(id)
     }
 
@@ -561,6 +587,13 @@ impl Copies {
         Ok(id)
     }
 
+    pub(super) fn words_at(&self, id: &str) -> Option<String> {
+        match &self.handed {
+            Some(handed) => Some(lock(handed).get(&format!("{WORDS}{id}"))?.1.clone()),
+            None => self.git(&["cat-file", "blob", id], None).ok(),
+        }
+    }
+
     pub(super) fn read_conversations(&self, notes: &mut [Note]) {
         let Some(key) = key(&self.place.bundle) else {
             return;
@@ -578,10 +611,7 @@ impl Copies {
                 if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return None;
                 }
-                let sealed = match &self.handed {
-                    Some(handed) => lock(handed).get(&format!("{WORDS}{id}"))?.1.clone(),
-                    None => self.git(&["cat-file", "blob", id], None).ok()?,
-                };
+                let sealed = self.words_at(id)?;
                 unseal(&sealed, &key).map(Arc::new)
             });
         }
@@ -673,14 +703,29 @@ impl Copies {
 
     /// Only this request gets the quote. In particular it cannot be quoted again to a different
     /// audience from an earlier turn's saved evidence, even in a session with the same name.
-    pub(crate) fn conversation(&self, req: &TurnRequest, history: &[Message]) -> Option<String> {
-        let key = req.inbound_key.as_deref()?;
-        let transport = req.transport.as_deref()?;
-        if req.clean_context
+    /// `missed` is set when the newest notes couldn't be read, for the cards told from them, which
+    /// are only for a turn that is `whole`.
+    pub(crate) fn conversation(
+        &self,
+        req: &TurnRequest,
+        history: &[Message],
+        whole: bool,
+        missed: &mut bool,
+    ) -> Option<String> {
+        let key = req.inbound_key.as_deref();
+        let transport = req.transport.as_deref().unwrap_or_default();
+        let unquoted = key.is_none()
+            || transport.is_empty()
+            || req.clean_context
             || req.trust == Trust::Stranger
             || (req.reply_to.is_none() && req.group.is_none() && !QUOTED.contains(&transport))
-            || !req.session.starts_with(&format!("{transport}:"))
-        {
+            || !req.session.starts_with(&format!("{transport}:"));
+        // Started a moment ago, it may not have read a note yet, nor know whom it hasn't heard.
+        let unmet = || lock(&self.state).read_ms == 0 && !self.was_alone();
+        if unquoted {
+            // Work that isn't a chat, and a chat that is never quoted, don't wait for the remote:
+            // cards as of the last beat do.
+            *missed = whole && unmet();
             return None;
         }
         let now = self.clock.now_ms();
@@ -691,8 +736,9 @@ impl Copies {
         // A reply can have been published since the last beat. Don't keep trying an offline
         // remote here once a beat has found it so.
         let unread = refresh && !self.read_for_chat();
-        // Started a moment ago, it may not have read a note yet, nor know whom it hasn't heard.
-        let unmet = lock(&self.state).read_ms == 0 && !self.was_alone();
+        let unmet = unmet();
+        *missed = unmet || unread && lock(&self.state).heard_within(now, FORGOTTEN);
+        let key = key?;
         let opening = opening(&self.store, key).ok().flatten();
         let opening = opening
             .as_ref()
@@ -721,7 +767,12 @@ impl Copies {
                     let open = p.note.turns.iter().filter(|t| {
                         chat_id(&t.chat) == chat
                             && (t.state != "done"
-                                || p.note.words.is_none() && t.started_ms.is_some())
+                                || t.started_ms.is_some()
+                                    && p.note.words.as_ref().is_none_or(|words| {
+                                        // Of a daemon that a signal ended, the words are from
+                                        // before its last turns.
+                                        p.note.stopped && !words.tells_of(&t.key)
+                                    }))
                     });
                     let open: Vec<_> = open.map(|t| t.key.clone()).collect();
                     let unreadable = p.note.words.is_none() && p.note.conversation.is_some();

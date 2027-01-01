@@ -2560,6 +2560,7 @@ pub struct ToolContext {
     /// this machine or another: whoever carries the call out can tell a repeat by it. `None` when
     /// nothing with a key of its own caused the turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// For a `shell` call it can also name the job to start (`ouro_hands::jobs::START_AS`).
     pub action_key: Option<String>,
 }
 

@@ -623,6 +623,32 @@ fn habit_exports_never_replace_a_newer_synced_last_run_with_an_older_store_time(
 }
 
 #[test]
+fn an_export_keeps_the_earlier_first_due_time_that_sync_brought() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.put_record(
+        "habit_first_due",
+        "heartbeat",
+        &json!({"at_ms": 5, "cadence": "30m"}),
+    )
+    .unwrap();
+    let file = b.path().join("arc/habit_first_due/heartbeat.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    for (there, kept) in [
+        (json!({"at_ms": 4, "cadence": "30m"}), 4),
+        (json!({"at_ms": 6, "cadence": "30m"}), 5),
+        (json!({"at_ms": 4, "cadence": "weekly"}), 5),
+    ] {
+        fs::write(&file, serde_json::to_vec_pretty(&there).unwrap()).unwrap();
+        export_snapshots(&s, b.path()).unwrap();
+        assert_eq!(
+            read_json(file.clone()),
+            json!({"at_ms": kept, "cadence": "30m"})
+        );
+    }
+}
+
+#[test]
 fn stale_pruning_removes_only_deleted_owned_exports_and_protects_v1_and_edits() {
     let b = bundle();
     synthetic_v1(b.path());

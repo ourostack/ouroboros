@@ -4064,3 +4064,265 @@ fn a_restarted_script_has_all_its_tries() {
     assert_eq!(w.record(&id).relaunches, 0);
     w.call("cancel_scheduled_task", json!({"id": id}));
 }
+
+/// The world of a daemon that ends now, and starts again a minute later on the same bundle.
+#[cfg(unix)]
+fn after_a_crash(w: World) -> World {
+    let World { _dir, root, .. } = w;
+    let w = open_world(_dir, root);
+    w.clock.advance(60_000);
+    w.daemon.job_manager().unwrap();
+    w
+}
+
+/// The daemon can be killed after it starts a watch's command again and before it saves the new
+/// job's id.
+#[cfg(unix)]
+#[test]
+fn a_command_started_by_a_daemon_that_ended_before_saving_so_is_the_only_copy() {
+    for next in [
+        "watching",
+        "asked",
+        "restarted",
+        "expired",
+        "paused",
+        "cancelled",
+    ] {
+        let w = world();
+        let input = json!({"wake_on": "line", "match": "^READY", "max_wakes": 5});
+        let id = w
+            .monitor("echo up >> starts; echo started; sleep 60", input)
+            .unwrap();
+        w.wait_output(&id, "started");
+        if next == "asked" {
+            let saved = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+            let mut body = saved.body;
+            body["resume_job"] = json!(true);
+            body["start_again"] = json!(true);
+            w.arc()
+                .cas_update(KIND_JOB_MONITORS, &id, saved.generation, &body)
+                .unwrap();
+        } else {
+            lose_job(&w, &id);
+        }
+        let before = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+        w.scheduler.tick();
+        w.wait_output(&id, "started");
+        let started = w.job(&id);
+        let mut unsaved = before.body;
+        assert_ne!(unsaved["job_id"], started.job_id);
+        if next == "expired" {
+            unsaved["expires_at_ms"] = json!(parse_iso8601_utc_ms("2026-12-21T17:00:30Z").unwrap());
+        }
+        let now = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+        w.arc()
+            .cas_update(KIND_JOB_MONITORS, &id, now.generation, &unsaved)
+            .unwrap();
+
+        let w = after_a_crash(w);
+        match next {
+            "paused" => drop(w.tune(&id, "paused")),
+            "restarted" => {
+                // It had ended by itself, still unsaved, when the agent asked for a fresh start.
+                let jobs = w.daemon.job_manager().unwrap();
+                let ended = jobs.kill(&started.job_id).unwrap();
+                w.arc()
+                    .set_job_status(&ended.job_id, ended.generation, JobStatus::Exited, Some(0))
+                    .unwrap();
+                let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+                assert!(!failed, "{reply}");
+            }
+            "cancelled" => drop(w.call("cancel_scheduled_task", json!({"id": id}))),
+            _ => {}
+        }
+        w.scheduler.tick();
+        w.scheduler.tick();
+        let running = w.arc().list_jobs(Some(JobStatus::Running)).unwrap();
+        let running: Vec<_> = running.iter().map(|job| &job.job_id).collect();
+        if next == "restarted" {
+            w.wait_output(&id, "started");
+            assert_eq!(running, [&w.record(&id).job_id]);
+            assert_ne!(w.record(&id).job_id, started.job_id);
+            w.call("cancel_scheduled_task", json!({"id": id}));
+            w.scheduler.tick();
+        } else if matches!(next, "watching" | "asked") {
+            assert_eq!(running, [&started.job_id], "{next}");
+            assert_eq!(w.record(&id).job_id, started.job_id, "{next}");
+            assert_eq!(w.record(&id).relaunches, u32::from(next == "watching"));
+            w.call("cancel_scheduled_task", json!({"id": id}));
+            w.scheduler.tick();
+        } else {
+            assert!(running.is_empty(), "{next}: {running:?}");
+        }
+        assert!(wait_for(|| !ouro_sandbox::is_alive(started.pid)), "{next}");
+        let starts = std::fs::read_to_string(w.root.join("starts")).unwrap();
+        let runs = if next == "restarted" { 3 } else { 2 };
+        assert_eq!(starts, "up\n".repeat(runs), "{next}");
+    }
+}
+
+/// A watch paused while its command was started, unsaved, runs one copy once it is resumed.
+#[cfg(unix)]
+#[test]
+fn a_watch_paused_after_an_unsaved_start_runs_one_copy_when_resumed() {
+    let w = world();
+    let id = w
+        .monitor("echo started; sleep 60", json!({"wake_on": "exit"}))
+        .unwrap();
+    lose_job(&w, &id);
+    let before = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    w.scheduler.tick();
+    let now = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    w.arc()
+        .cas_update(KIND_JOB_MONITORS, &id, now.generation, &before.body)
+        .unwrap();
+    let w = after_a_crash(w);
+    w.tune(&id, "paused");
+    assert!(
+        w.arc()
+            .list_jobs(Some(JobStatus::Running))
+            .unwrap()
+            .is_empty()
+    );
+    w.tune(&id, "watching");
+    w.scheduler.tick();
+    assert!(w.scheduler.tick().monitors_fired.is_empty());
+    let running = w.arc().list_jobs(Some(JobStatus::Running)).unwrap();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].job_id, w.record(&id).job_id);
+    w.call("cancel_scheduled_task", json!({"id": id}));
+    w.scheduler.tick();
+}
+
+/// A `line` watch woken for its first run's line. That run is lost, and the daemon is killed after
+/// it starts the second and before it saves so. Its id, and the id of each run's job.
+#[cfg(unix)]
+fn watch_with_an_unsaved_start() -> (World, String, [String; 2]) {
+    let w = world();
+    let id = w
+        .monitor(
+            "n=$(cat starts 2>/dev/null || echo 0); n=$((n + 1)); echo $n > starts; \
+             echo 'READY common'; echo \"READY run $n\"; sleep 60",
+            json!({"wake_on": "line", "match": "^READY", "max_wakes": 5}),
+        )
+        .unwrap();
+    w.wait_output(&id, "READY run 1");
+    assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+    w.scheduler.tick();
+    assert!(w.record(&id).wake.is_none());
+    lose_job(&w, &id);
+    let before = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    let first = w.record(&id).job_id;
+    w.scheduler.tick();
+    w.wait_output(&id, "READY run 2");
+    let second = w.record(&id).job_id;
+    let now = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    w.arc()
+        .cas_update(KIND_JOB_MONITORS, &id, now.generation, &before.body)
+        .unwrap();
+    (after_a_crash(w), id, [first, second])
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_an_unsaved_start_gives_its_unread_lines_and_keeps_repeats_apart() {
+    let (w, id, [_, second]) = watch_with_an_unsaved_start();
+    let started = w.arc().get_job(&second).unwrap().unwrap();
+    for _ in 0..2 {
+        let (answer, failed) = w.call("cancel_scheduled_task", json!({"id": id}));
+        assert!(!failed, "{answer}");
+        assert_eq!(answer["unsent_lines"], json!(["READY run 2"]), "{answer}");
+        assert_eq!(
+            answer["unsent_repeats"],
+            json!(["READY common"]),
+            "{answer}"
+        );
+    }
+    assert!(wait_for(|| !ouro_sandbox::is_alive(started.pid)));
+    assert!(
+        w.arc()
+            .list_jobs(Some(JobStatus::Running))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The agent can act on the watch before a scan has found the unsaved run.
+#[cfg(unix)]
+#[test]
+fn restarting_or_pausing_after_an_unsaved_start_loses_no_runs_lines() {
+    for (paused, killed) in [(false, false), (true, false), (true, true)] {
+        let (w, id, [first, _]) = watch_with_an_unsaved_start();
+        let job = w.arc().get_job(&first).unwrap().unwrap();
+        if killed {
+            // Its shell outlived the command and wrote down how it ended.
+            w.arc()
+                .set_job_status(&first, job.generation, JobStatus::Exited, Some(137))
+                .unwrap();
+        }
+        let log = job.log_path;
+        let mut said = std::fs::read_to_string(&log).unwrap();
+        said.push_str("READY last of run 1\n");
+        std::fs::write(&log, said).unwrap();
+        if paused {
+            w.tune(&id, "paused");
+            w.tune(&id, "watching");
+        } else {
+            let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+            assert!(!failed, "{reply}");
+        }
+        let mut heard = Vec::new();
+        assert!(
+            wait_for(|| {
+                w.clock.advance(1_000);
+                if !w.scheduler.tick().tasks_ran.is_empty() {
+                    heard.extend(w.record(&id).wake.unwrap().lines);
+                }
+                heard.contains(&"READY run 3".to_string())
+            }),
+            "{heard:?}"
+        );
+        let all = ["READY last of run 1", "READY run 2", "READY run 3"];
+        assert_eq!(heard, all, "paused: {paused}, killed: {killed}");
+        w.call("cancel_scheduled_task", json!({"id": id}));
+        w.scheduler.tick();
+    }
+}
+
+/// A command started unsaved can end before the agent asks for a fresh start. Its end is what the
+/// watch waits for, so that is told instead.
+#[cfg(unix)]
+#[test]
+fn the_end_of_an_unsaved_start_is_told_though_a_restart_was_asked_for() {
+    let w = world();
+    let id = w
+        .monitor("echo started; sleep 60", json!({"wake_on": "exit"}))
+        .unwrap();
+    lose_job(&w, &id);
+    let before = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    w.scheduler.tick();
+    let started = w.job(&id);
+    let now = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    w.arc()
+        .cas_update(KIND_JOB_MONITORS, &id, now.generation, &before.body)
+        .unwrap();
+    let w = after_a_crash(w);
+    let jobs = w.daemon.job_manager().unwrap();
+    let ended = jobs.kill(&started.job_id).unwrap();
+    w.arc()
+        .set_job_status(&ended.job_id, ended.generation, JobStatus::Exited, Some(3))
+        .unwrap();
+
+    let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+    assert!(
+        failed && reply.to_string().contains("the command has ended"),
+        "{reply}"
+    );
+    let fired = w.scheduler.tick().monitors_fired.len() + w.scheduler.tick().monitors_fired.len();
+    assert_eq!(fired, 1);
+    let watch = w.record(&id);
+    assert_eq!(watch.job_id, started.job_id);
+    assert_eq!(watch.ended.unwrap().exit_code, Some(3));
+    let running = w.arc().list_jobs(Some(JobStatus::Running)).unwrap();
+    assert!(running.is_empty(), "{running:?}");
+}
