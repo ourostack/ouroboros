@@ -3598,7 +3598,13 @@ impl Host {
         let mut limits = self.inner.config.limits.clone();
         limits.max_inflight = limits.max_inflight.min(hello.max_inflight.max(1));
         let nonce = self.new_nonce(&hello.sense_id);
-        let paused = self.inner.notices.is_paused().unwrap_or(false);
+        let Some(paused) = self.sense_is_paused(&hello.sense_id) else {
+            return reject(
+                &mut out,
+                code::RETRYABLE,
+                "could not read pause state; retry the connection",
+            );
+        };
         let result = HandshakeResult {
             agent_id: self.inner.config.agent_id.clone(),
             session_nonce: nonce.clone(),
@@ -6683,7 +6689,7 @@ impl Host {
         };
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
-            l.tell_pause(paused);
+            self.catch_up_pause(&l);
         }
         self.emit("control", Level::Info, &[("paused", json!(paused))]);
         self.deliver(
@@ -8656,14 +8662,41 @@ impl Host {
     /// while the daemon was frozen. A sense that refuses sends while paused must know before it is
     /// handed one. Each heartbeat checks too, so none stays paused after a resume.
     fn catch_up_pause(&self, link: &SenseLink) {
-        link.catch_up_pause(|| self.inner.notices.is_paused().ok());
+        link.catch_up_pause(|| self.sense_is_paused(&link.sense_id));
+    }
+
+    fn sense_is_paused(&self, sense_id: &str) -> Option<bool> {
+        let state = self.inner.notices.is_paused().and_then(|agent| {
+            self.inner
+                .store
+                .flag(&sense_pause_flag(sense_id))
+                .map(|sense| agent || sense)
+        });
+        match state {
+            Ok(paused) => Some(paused),
+            Err(error) => {
+                self.alert("pause_state_not_read", sense_id, &error.to_string());
+                None
+            }
+        }
+    }
+
+    /// Tells one sense its effective pause state, without resuming an agent-wide pause.
+    pub fn notify_sense_pause(&self, sense_id: &str) {
+        let link = lock(&self.inner.links).get(sense_id).cloned();
+        if let Some(link) = link {
+            self.catch_up_pause(&link);
+            if self.sense_is_paused(sense_id) == Some(false) {
+                self.replay_owed(sense_id);
+            }
+        }
     }
 
     /// Broadcasts a pause/resume notification to all connected senses.
     pub fn notify_pause(&self, paused: bool) {
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in &links {
-            l.tell_pause(paused);
+            self.catch_up_pause(l);
         }
         if !paused {
             // Owed messages held by the pause get their turn now.
@@ -10618,6 +10651,21 @@ impl Host {
         let link = self.link_for(sense_id)?;
         let n = self.inner.action_seq.fetch_add(1, Ordering::SeqCst);
         let request_id = format!("act-{n}");
+        if action == ActionName::VoicePlaceCall {
+            let mut readable = true;
+            link.catch_up_pause(|| {
+                let state = self.sense_is_paused(sense_id);
+                readable = state.is_some();
+                state
+            });
+            if !readable {
+                return Err(ActionError::Send(
+                    request_id,
+                    "could not read pause state; retry after restoring access to agent state"
+                        .into(),
+                ));
+            }
+        }
         let request = ActionRequest {
             meta: SenseLink::blank_meta(),
             request_id: request_id.clone(),
