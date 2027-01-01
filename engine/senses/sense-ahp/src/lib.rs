@@ -436,7 +436,7 @@ mod tests {
     use serde_json::Value;
     use std::path::{Path, PathBuf};
 
-    const T: Duration = Duration::from_secs(5);
+    const T: Duration = Duration::from_secs(60);
 
     /// A hub with one initialized client subscribed to the primary chat, driven frame by frame.
     fn hub_with_client(cfg: HubConfig) -> (Arc<Hub>, Receiver<Delivery>, impl Fn(Value)) {

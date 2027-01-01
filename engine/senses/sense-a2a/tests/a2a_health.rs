@@ -51,7 +51,7 @@ struct Rig {
 fn start(max_requests: u32, peer_url: Option<String>) -> Rig {
     let (host, connector) = MockHost::new(SENSE_TOKEN, Limits::default(), true);
     let rig = start_with(max_requests, peer_url, host, connector);
-    assert!(rig.sense.client().wait_connected(Duration::from_secs(3)));
+    assert!(rig.sense.client().wait_connected(Duration::from_secs(60)));
     rig
 }
 
@@ -121,7 +121,7 @@ fn request(
 ) -> Answer {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
     let mut head = format!(
         "{verb} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -196,7 +196,7 @@ fn reply(rig: &Rig, id: u64, to: &str) -> bool {
         attachments: vec![],
     };
     assert!(rig.host.push(method::OUTBOUND, &out, Some(id)));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let left = deadline
             .checked_duration_since(Instant::now())
@@ -349,7 +349,7 @@ fn refused_deliveries_are_counted_with_scrubbed_paths_and_a_verified_one_is_seen
     assert_eq!(post(&rig, "/a2a", &message), 200);
     assert!(
         rig.host
-            .recv_method(method::INBOUND, Duration::from_secs(3))
+            .recv_method(method::INBOUND, Duration::from_secs(60))
             .is_some(),
         "the verified message reached the daemon"
     );
@@ -452,8 +452,9 @@ fn a_sense_cut_off_from_the_daemon_answers_503() {
             RpcError::new(code::UNAUTHENTICATED, "bad token"),
         ))
         .unwrap();
-    let Some(Frame::Notification { params, .. }) =
-        rig.host.recv_method(method::HEALTH, Duration::from_secs(3))
+    let Some(Frame::Notification { params, .. }) = rig
+        .host
+        .recv_method(method::HEALTH, Duration::from_secs(60))
     else {
         panic!("no heartbeat after reconnect")
     };

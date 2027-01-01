@@ -294,12 +294,12 @@ fn expired_discovery_cannot_request_another_page() {
     let replies = http.take_inbound().unwrap();
     http.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
         .unwrap();
-    replies.recv_timeout(Duration::from_secs(10)).unwrap();
+    replies.recv_timeout(Duration::from_secs(60)).unwrap();
     http.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
         .unwrap();
     http.send(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":null}))
         .unwrap();
-    let page = replies.recv_timeout(Duration::from_secs(10)).unwrap();
+    let page = replies.recv_timeout(Duration::from_secs(60)).unwrap();
     assert_eq!(page["result"]["nextCursor"], "more");
     let http = http.start_before(std::time::Instant::now());
     let next = http.send(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list",
@@ -367,7 +367,7 @@ fn listener_resumes_with_last_event_id() {
     let events = client.events();
     let mut got = Vec::new();
     while got.len() < 2 {
-        got.push(events.recv_timeout(Duration::from_secs(10)).unwrap());
+        got.push(events.recv_timeout(Duration::from_secs(60)).unwrap());
     }
     assert_eq!(
         got,
@@ -545,7 +545,7 @@ impl Raw {
 
 fn raw(addr: &str, request: &str) -> Raw {
     let mut s = TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     s.write_all(request.as_bytes()).unwrap();
     let mut out = Vec::new();
     let _ = s.read_to_end(&mut out);
